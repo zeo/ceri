@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fmt;
+use std::path::PathBuf;
 
 // windows job object limit flags from winnt.h
 const JOB_OBJECT_LIMIT_ACTIVE_PROCESS: u32 = 0x0000_0008;
@@ -267,6 +269,30 @@ impl MitigationPolicy {
         } else {
             0
         }
+    }
+
+    // 64-bit process creation mitigation policy bitmask from winbase.h
+    pub const fn creation_mitigation_mask(&self) -> u64 {
+        let mut mask = 0u64;
+        if self.strict_handle_checks {
+            mask |= 1u64 << 24;
+        }
+        if self.disable_extension_points {
+            mask |= 1u64 << 32;
+        }
+        if self.prohibit_dynamic_code {
+            mask |= 1u64 << 36;
+        }
+        if self.no_remote_images {
+            mask |= 1u64 << 52;
+        }
+        if self.no_low_label_images {
+            mask |= 1u64 << 56;
+        }
+        if self.prefer_system32_images {
+            mask |= 1u64 << 60;
+        }
+        mask
     }
 }
 
@@ -539,24 +565,217 @@ impl SeccompFilter {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct SandboxedCommand {
+    program: OsString,
+    args: Vec<OsString>,
+    current_dir: Option<PathBuf>,
+    job_limits: Option<JobLimits>,
+    mitigations: Option<MitigationPolicy>,
+    restricted_token: Option<RestrictedTokenConfig>,
+    resource_limits: Option<ResourceLimits>,
+    no_new_privs: bool,
+    dumpable: Option<bool>,
+    seccomp: Option<SeccompFilter>,
+}
+
+impl SandboxedCommand {
+    pub fn new(program: impl Into<OsString>) -> Self {
+        Self {
+            program: program.into(),
+            args: Vec::new(),
+            current_dir: None,
+            job_limits: None,
+            mitigations: None,
+            restricted_token: None,
+            resource_limits: None,
+            no_new_privs: false,
+            dumpable: None,
+            seccomp: None,
+        }
+    }
+
+    pub fn arg(&mut self, arg: impl Into<OsString>) -> &mut Self {
+        self.args.push(arg.into());
+        self
+    }
+
+    pub fn args<I, S>(&mut self, args: I) -> &mut Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<OsString>,
+    {
+        for arg in args {
+            self.args.push(arg.into());
+        }
+        self
+    }
+
+    pub fn current_dir(&mut self, dir: impl Into<PathBuf>) -> &mut Self {
+        self.current_dir = Some(dir.into());
+        self
+    }
+
+    pub fn job_limits(&mut self, limits: JobLimits) -> &mut Self {
+        self.job_limits = Some(limits);
+        self
+    }
+
+    pub fn mitigations(&mut self, policy: MitigationPolicy) -> &mut Self {
+        self.mitigations = Some(policy);
+        self
+    }
+
+    pub fn restricted_token(&mut self, config: RestrictedTokenConfig) -> &mut Self {
+        self.restricted_token = Some(config);
+        self
+    }
+
+    pub fn resource_limits(&mut self, limits: ResourceLimits) -> &mut Self {
+        self.resource_limits = Some(limits);
+        self
+    }
+
+    pub fn no_new_privs(&mut self, enabled: bool) -> &mut Self {
+        self.no_new_privs = enabled;
+        self
+    }
+
+    pub fn dumpable(&mut self, dumpable: bool) -> &mut Self {
+        self.dumpable = Some(dumpable);
+        self
+    }
+
+    pub fn seccomp(&mut self, filter: SeccompFilter) -> &mut Self {
+        self.seccomp = Some(filter);
+        self
+    }
+
+    pub fn spawn(&self) -> Result<SandboxedChild, SandboxError> {
+        #[cfg(target_os = "windows")]
+        {
+            win::spawn_sandboxed(self)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            linux::spawn_sandboxed(self)
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        {
+            let mut cmd = std::process::Command::new(&self.program);
+            cmd.args(&self.args);
+            if let Some(dir) = &self.current_dir {
+                cmd.current_dir(dir);
+            }
+            let child = cmd
+                .spawn()
+                .map_err(|error| SandboxError::new("spawn", error.to_string()))?;
+            Ok(SandboxedChild { child })
+        }
+    }
+}
+
+// encodes one argument using microsoft c runtime argv quoting rules
+#[cfg(any(target_os = "windows", test))]
+fn quote_windows_arg(arg: &str) -> String {
+    if !arg.is_empty()
+        && !arg
+            .chars()
+            .any(|c| matches!(c, ' ' | '\t' | '\n' | '\r' | '"'))
+    {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            for _ in 0..(backslashes * 2 + 1) {
+                out.push('\\');
+            }
+            out.push('"');
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            backslashes = 0;
+            out.push(ch);
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+#[cfg(target_os = "windows")]
+fn build_windows_command_line(program: &std::ffi::OsStr, args: &[OsString]) -> String {
+    let mut line = quote_windows_arg(&program.to_string_lossy());
+    for arg in args {
+        line.push(' ');
+        line.push_str(&quote_windows_arg(&arg.to_string_lossy()));
+    }
+    line
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+pub struct SandboxedChild {
+    child: std::process::Child,
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+impl SandboxedChild {
+    pub fn id(&self) -> u32 {
+        self.child.id()
+    }
+
+    pub fn wait(&mut self) -> Result<i32, SandboxError> {
+        let status = self
+            .child
+            .wait()
+            .map_err(|error| SandboxError::new("wait", error.to_string()))?;
+        Ok(status.code().unwrap_or(-1))
+    }
+
+    pub fn kill(&mut self) -> Result<(), SandboxError> {
+        self.child
+            .kill()
+            .map_err(|error| SandboxError::new("kill", error.to_string()))
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod win {
     use super::*;
     use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
     use std::sync::OnceLock;
-    use windows::Win32::Foundation::{CloseHandle, GetLastError, HANDLE};
+    use windows::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, WAIT_OBJECT_0};
     use windows::Win32::Security::{
         CREATE_RESTRICTED_TOKEN_FLAGS, CreateRestrictedToken, CreateWellKnownSid,
-        IsTokenRestricted, PSID, SID_AND_ATTRIBUTES, TOKEN_DUPLICATE, TOKEN_QUERY,
-        WinRestrictedCodeSid,
+        IsTokenRestricted, PSID, SID_AND_ATTRIBUTES, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE,
+        TOKEN_QUERY, WinRestrictedCodeSid,
     };
     use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
     use windows::Win32::System::Threading::{
-        GetCurrentProcess, GetProcessMitigationPolicy, OpenProcessToken, PROCESS_MITIGATION_POLICY,
+        CREATE_SUSPENDED, CreateProcessAsUserW, CreateProcessW, DETACHED_PROCESS,
+        DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
+        GetExitCodeProcess, GetProcessMitigationPolicy, INFINITE,
+        InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcessToken,
+        PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY, PROCESS_INFORMATION, PROCESS_MITIGATION_POLICY,
         ProcessChildProcessPolicy, ProcessDynamicCodePolicy, ProcessExtensionPointDisablePolicy,
-        ProcessImageLoadPolicy, ProcessStrictHandleCheckPolicy, SetProcessMitigationPolicy,
+        ProcessImageLoadPolicy, ProcessStrictHandleCheckPolicy, ResumeThread, STARTUPINFOEXW,
+        SetProcessMitigationPolicy, TerminateProcess, UpdateProcThreadAttribute,
+        WaitForSingleObject,
     };
-    use windows::core::{s, w};
+    use windows::core::{PCWSTR, PWSTR, s, w};
+
+    const PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY: usize = 0x0002_000E;
+    const PROCESS_CREATION_CHILD_PROCESS_RESTRICTED: u32 = 1;
 
     const JOB_OBJECT_BASIC_UI_RESTRICTIONS_CLASS: i32 = 4;
     const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
@@ -882,9 +1101,7 @@ mod win {
         Ok(())
     }
 
-    pub fn query_process_mitigations() -> Result<MitigationStatus, SandboxError> {
-        // safety: GetCurrentProcess returns a pseudo-handle valid for the calling process
-        let process = unsafe { GetCurrentProcess() };
+    fn query_mitigations_for_handle(process: HANDLE) -> Result<MitigationStatus, SandboxError> {
         let dynamic = get_u32_mitigation(
             process,
             ProcessDynamicCodePolicy,
@@ -921,6 +1138,12 @@ mod win {
         })
     }
 
+    pub fn query_process_mitigations() -> Result<MitigationStatus, SandboxError> {
+        // safety: current process pseudo-handle is valid for the calling process
+        let process = unsafe { GetCurrentProcess() };
+        query_mitigations_for_handle(process)
+    }
+
     struct OwnedHandle(HANDLE);
 
     impl Drop for OwnedHandle {
@@ -947,7 +1170,7 @@ mod win {
             unsafe {
                 OpenProcessToken(
                     GetCurrentProcess(),
-                    TOKEN_DUPLICATE | TOKEN_QUERY,
+                    TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_QUERY,
                     &raw mut raw_token,
                 )
             }
@@ -1009,10 +1232,251 @@ mod win {
             }
         }
     }
+
+    struct ProcThreadAttrList {
+        _storage: Vec<u64>,
+        ptr: LPPROC_THREAD_ATTRIBUTE_LIST,
+    }
+
+    impl ProcThreadAttrList {
+        fn new(attribute_count: u32) -> Result<Self, SandboxError> {
+            let mut size = 0usize;
+            // safety: first call queries the required byte length for the attribute list
+            let _ = unsafe {
+                InitializeProcThreadAttributeList(None, attribute_count, Some(0), &raw mut size)
+            };
+            if size == 0 {
+                return Err(last_win32_error("InitializeProcThreadAttributeList(size)"));
+            }
+            let words = size.div_ceil(size_of::<u64>());
+            let mut storage = vec![0u64; words];
+            let ptr = LPPROC_THREAD_ATTRIBUTE_LIST(storage.as_mut_ptr().cast());
+            // safety: storage is 8-byte aligned and at least `size` bytes long
+            unsafe {
+                InitializeProcThreadAttributeList(
+                    Some(ptr),
+                    attribute_count,
+                    Some(0),
+                    &raw mut size,
+                )
+            }
+            .map_err(|error| {
+                SandboxError::new("InitializeProcThreadAttributeList", error.to_string())
+            })?;
+            Ok(Self {
+                _storage: storage,
+                ptr,
+            })
+        }
+
+        unsafe fn update(
+            &self,
+            attribute: usize,
+            value: *const c_void,
+            size: usize,
+        ) -> Result<(), SandboxError> {
+            // safety: caller guarantees value outlives the attribute list and matches attribute size
+            unsafe {
+                UpdateProcThreadAttribute(self.ptr, 0, attribute, Some(value), size, None, None)
+            }
+            .map_err(|error| SandboxError::new("UpdateProcThreadAttribute", error.to_string()))
+        }
+    }
+
+    impl Drop for ProcThreadAttrList {
+        fn drop(&mut self) {
+            // safety: ptr was initialized as a proc thread attribute list and outlives uses
+            unsafe { DeleteProcThreadAttributeList(self.ptr) };
+        }
+    }
+
+    pub struct SandboxedChild {
+        pid: u32,
+        process: OwnedHandle,
+        job: Option<JobObject>,
+    }
+
+    // safety: process and job handles are thread-safe windows kernel objects
+    unsafe impl Send for SandboxedChild {}
+
+    impl SandboxedChild {
+        pub fn id(&self) -> u32 {
+            self.pid
+        }
+
+        pub fn job(&self) -> Option<&JobObject> {
+            self.job.as_ref()
+        }
+
+        pub fn query_mitigations(&self) -> Result<MitigationStatus, SandboxError> {
+            query_mitigations_for_handle(self.process.0)
+        }
+
+        pub fn wait(&mut self) -> Result<i32, SandboxError> {
+            // safety: self.process.0 is an owned open process handle
+            let wait = unsafe { WaitForSingleObject(self.process.0, INFINITE) };
+            if wait != WAIT_OBJECT_0 {
+                return Err(last_win32_error("WaitForSingleObject"));
+            }
+            let mut code = 0u32;
+            // safety: process has exited and code receives the exit status
+            unsafe { GetExitCodeProcess(self.process.0, &raw mut code) }
+                .map_err(|error| SandboxError::new("GetExitCodeProcess", error.to_string()))?;
+            Ok(code as i32)
+        }
+
+        pub fn kill(&mut self) -> Result<(), SandboxError> {
+            // safety: self.process.0 is an owned open process handle
+            unsafe { TerminateProcess(self.process.0, 1) }
+                .map_err(|error| SandboxError::new("TerminateProcess", error.to_string()))
+        }
+    }
+
+    fn to_wide_null(text: &std::ffi::OsStr) -> Vec<u16> {
+        text.encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    pub(super) fn spawn_sandboxed(cmd: &SandboxedCommand) -> Result<SandboxedChild, SandboxError> {
+        let command_line = build_windows_command_line(&cmd.program, &cmd.args);
+        let mut wide_cmd: Vec<u16> = command_line
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let wide_dir = cmd
+            .current_dir
+            .as_ref()
+            .map(|dir| to_wide_null(dir.as_os_str()));
+
+        let mitigation_mask = cmd
+            .mitigations
+            .map_or(0, |policy| policy.creation_mitigation_mask());
+        let child_policy_val = PROCESS_CREATION_CHILD_PROCESS_RESTRICTED;
+        let restrict_children = cmd
+            .mitigations
+            .is_some_and(|policy| policy.no_child_process_creation);
+
+        let attr_count = u32::from(mitigation_mask != 0) + u32::from(restrict_children);
+        let attr_list = if attr_count > 0 {
+            let list = ProcThreadAttrList::new(attr_count)?;
+            if mitigation_mask != 0 {
+                // safety: mitigation_mask stays live on the stack until after process creation
+                unsafe {
+                    list.update(
+                        PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY as usize,
+                        (&raw const mitigation_mask).cast(),
+                        size_of::<u64>(),
+                    )?;
+                }
+            }
+            if restrict_children {
+                // safety: child_policy_val stays live on the stack until after process creation
+                unsafe {
+                    list.update(
+                        PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY,
+                        (&raw const child_policy_val).cast(),
+                        size_of::<u32>(),
+                    )?;
+                }
+            }
+            Some(list)
+        } else {
+            None
+        };
+
+        let mut startup = STARTUPINFOEXW::default();
+        startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+        if let Some(list) = &attr_list {
+            startup.lpAttributeList = list.ptr;
+        }
+
+        let token = match &cmd.restricted_token {
+            Some(cfg) => Some(RestrictedToken::from_current_process(cfg)?),
+            None => None,
+        };
+
+        // detached_process avoids spawning conhost.exe which child-process restriction blocks
+        let flags = CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT | DETACHED_PROCESS;
+        let dir_ptr = wide_dir
+            .as_ref()
+            .map_or(PCWSTR::null(), |buf| PCWSTR(buf.as_ptr()));
+        let mut info = PROCESS_INFORMATION::default();
+        // safety: wide_cmd is mutable null-terminated utf-16, startup.cb matches extended startupinfo,
+        // and attr_list + attribute payloads stay live across the call
+        let created = unsafe {
+            if let Some(token) = &token {
+                CreateProcessAsUserW(
+                    Some(token.raw_handle()),
+                    PCWSTR::null(),
+                    Some(PWSTR(wide_cmd.as_mut_ptr())),
+                    None,
+                    None,
+                    false,
+                    flags,
+                    None,
+                    dir_ptr,
+                    (&raw const startup).cast(),
+                    &raw mut info,
+                )
+            } else {
+                CreateProcessW(
+                    PCWSTR::null(),
+                    Some(PWSTR(wide_cmd.as_mut_ptr())),
+                    None,
+                    None,
+                    false,
+                    flags,
+                    None,
+                    dir_ptr,
+                    (&raw const startup).cast(),
+                    &raw mut info,
+                )
+            }
+        };
+        created.map_err(|error| SandboxError::new("CreateProcess", error.to_string()))?;
+
+        let process = OwnedHandle(info.hProcess);
+        let thread = OwnedHandle(info.hThread);
+
+        let job = if let Some(limits) = &cmd.job_limits {
+            let job = match JobObject::with_limits(limits) {
+                Ok(job) => job,
+                Err(error) => {
+                    // safety: kill suspended child so no orphan leaks on setup failure
+                    let _ = unsafe { TerminateProcess(process.0, 1) };
+                    return Err(error);
+                }
+            };
+            if let Err(error) = job.assign_process(process.0) {
+                // safety: kill suspended child if job assignment fails
+                let _ = unsafe { TerminateProcess(process.0, 1) };
+                return Err(error);
+            }
+            Some(job)
+        } else {
+            None
+        };
+
+        // safety: thread.0 is the suspended primary thread of the newly created process
+        if unsafe { ResumeThread(thread.0) } == u32::MAX {
+            let err = last_win32_error("ResumeThread");
+            // safety: terminate child that failed to resume
+            let _ = unsafe { TerminateProcess(process.0, 1) };
+            return Err(err);
+        }
+
+        Ok(SandboxedChild {
+            pid: info.dwProcessId,
+            process,
+            job,
+        })
+    }
 }
 
 #[cfg(target_os = "windows")]
-pub use win::{JobObject, RestrictedToken, apply_process_mitigations, query_process_mitigations};
+pub use win::{
+    JobObject, RestrictedToken, SandboxedChild, apply_process_mitigations,
+    query_process_mitigations,
+};
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -1179,11 +1643,138 @@ mod linux {
             Ok(())
         }
     }
+
+    pub struct SandboxedChild {
+        child: std::process::Child,
+    }
+
+    impl SandboxedChild {
+        pub fn id(&self) -> u32 {
+            self.child.id()
+        }
+
+        pub fn wait(&mut self) -> Result<i32, SandboxError> {
+            let status = self
+                .child
+                .wait()
+                .map_err(|error| SandboxError::new("wait", error.to_string()))?;
+            Ok(status.code().unwrap_or(-1))
+        }
+
+        pub fn kill(&mut self) -> Result<(), SandboxError> {
+            self.child
+                .kill()
+                .map_err(|error| SandboxError::new("kill", error.to_string()))
+        }
+    }
+
+    fn cap_rlimit_raw(resource: i32, cap: u64) -> io::Result<()> {
+        let mut current = RLimit::default();
+        // safety: async-signal-safe getrlimit syscall into stack struct
+        if unsafe { getrlimit(resource, &raw mut current) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let target = cap.min(current.rlim_max);
+        let next = RLimit {
+            rlim_cur: target.min(current.rlim_cur),
+            rlim_max: target,
+        };
+        // safety: async-signal-safe setrlimit syscall lowering or preserving rlim_max
+        if unsafe { setrlimit(resource, &raw const next) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    pub(super) fn spawn_sandboxed(spec: &SandboxedCommand) -> Result<SandboxedChild, SandboxError> {
+        use std::os::unix::process::CommandExt;
+
+        // compile seccomp bpf before fork so pre_exec performs zero heap allocations
+        let compiled_seccomp = match &spec.seccomp {
+            Some(filter) => {
+                let current = SeccompArch::current().ok_or_else(|| {
+                    SandboxError::new("seccomp_install", "unsupported target architecture")
+                })?;
+                if filter.arch() != current {
+                    return Err(SandboxError::new(
+                        "seccomp_install",
+                        "filter architecture does not match host architecture",
+                    ));
+                }
+                Some(filter.compile()?)
+            }
+            None => None,
+        };
+
+        let rlimits = spec.resource_limits;
+        let dumpable = spec.dumpable;
+        let want_no_new_privs = spec.no_new_privs || compiled_seccomp.is_some();
+
+        let mut command = std::process::Command::new(&spec.program);
+        command.args(&spec.args);
+        if let Some(dir) = &spec.current_dir {
+            command.current_dir(dir);
+        }
+        // safety: closure invokes only async-signal-safe prctl and getrlimit/setrlimit syscalls
+        // with no heap allocations or locks after fork
+        unsafe {
+            command.pre_exec(move || {
+                if let Some(flag) = dumpable {
+                    let rc = prctl(PR_SET_DUMPABLE, usize::from(flag), 0usize, 0usize, 0usize);
+                    if rc != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+                if let Some(limits) = rlimits {
+                    if let Some(core) = limits.core_bytes {
+                        cap_rlimit_raw(RLIMIT_CORE, core)?;
+                    }
+                    if let Some(nofile) = limits.max_open_files {
+                        cap_rlimit_raw(RLIMIT_NOFILE, nofile)?;
+                    }
+                    if let Some(as_bytes) = limits.address_space_bytes {
+                        cap_rlimit_raw(RLIMIT_AS, as_bytes)?;
+                    }
+                    if let Some(nproc) = limits.max_processes {
+                        cap_rlimit_raw(RLIMIT_NPROC, nproc)?;
+                    }
+                }
+                if want_no_new_privs {
+                    let rc = prctl(PR_SET_NO_NEW_PRIVS, 1usize, 0usize, 0usize, 0usize);
+                    if rc != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+                if let Some(instructions) = &compiled_seccomp {
+                    let prog = SockFprog {
+                        len: instructions.len() as u16,
+                        filter: instructions.as_ptr(),
+                    };
+                    let rc = prctl(
+                        PR_SET_SECCOMP,
+                        SECCOMP_MODE_FILTER,
+                        (&raw const prog) as usize,
+                        0usize,
+                        0usize,
+                    );
+                    if rc != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+        let child = command
+            .spawn()
+            .map_err(|error| SandboxError::new("spawn", error.to_string()))?;
+        Ok(SandboxedChild { child })
+    }
 }
 
 #[cfg(target_os = "linux")]
 pub use linux::{
-    apply_rlimits, is_dumpable, no_new_privs, query_rlimits, set_dumpable, set_no_new_privs,
+    SandboxedChild, apply_rlimits, is_dumpable, no_new_privs, query_rlimits, set_dumpable,
+    set_no_new_privs,
 };
 
 #[cfg(test)]
@@ -1484,5 +2075,68 @@ mod tests {
             exited && exit_code == 0,
             "child sandbox check failed (status=0x{status:x}, code={exit_code})"
         );
+    }
+
+    #[test]
+    fn windows_command_line_quoting_and_creation_mitigation_mask() {
+        assert_eq!(quote_windows_arg("plain"), "plain");
+        assert_eq!(quote_windows_arg("with space"), "\"with space\"");
+        assert_eq!(quote_windows_arg(r#"a"b"#), r#""a\"b""#);
+        assert_eq!(quote_windows_arg(r"C:\path\"), r"C:\path\");
+        assert_eq!(quote_windows_arg(r"C:\my path\"), r#""C:\my path\\""#);
+
+        let with_jit = MitigationPolicy::renderer_default(true).creation_mitigation_mask();
+        assert_eq!(with_jit & (1u64 << 36), 0);
+        assert_ne!(with_jit & (1u64 << 24), 0);
+        assert_ne!(with_jit & (1u64 << 32), 0);
+        assert_ne!(with_jit & (1u64 << 52), 0);
+        assert_ne!(with_jit & (1u64 << 56), 0);
+        assert_ne!(with_jit & (1u64 << 60), 0);
+
+        let no_jit = MitigationPolicy::renderer_default(false).creation_mitigation_mask();
+        assert_ne!(no_jit & (1u64 << 36), 0);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_sandboxed_command_launches_in_job_with_mitigations() {
+        let exe = std::env::current_exe().expect("test executable path");
+        let mut cmd = SandboxedCommand::new(exe);
+        cmd.args(["--exact", "__ceri_sandbox_noop__", "--quiet"])
+            .job_limits(JobLimits::renderer_default())
+            .mitigations(MitigationPolicy::renderer_default(true));
+        let mut child = cmd.spawn().expect("sandboxed child should spawn");
+        assert!(child.id() > 0);
+        let queried = child
+            .job()
+            .expect("child should carry job handle")
+            .query_limits()
+            .expect("job limits should query");
+        assert_eq!(queried, JobLimits::renderer_default());
+        let mit = child
+            .query_mitigations()
+            .expect("child mitigations should query");
+        assert!(!mit.prohibit_dynamic_code);
+        assert!(mit.strict_handle_checks);
+        assert!(mit.disable_extension_points);
+        assert!(mit.no_remote_images);
+        assert!(mit.no_low_label_images);
+        assert!(mit.prefer_system32_images);
+        assert!(mit.no_child_process_creation);
+        assert_eq!(child.wait().expect("child should exit"), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_sandboxed_command_launches_with_no_new_privs_and_rlimits() {
+        let exe = std::env::current_exe().expect("test executable path");
+        let mut cmd = SandboxedCommand::new(exe);
+        cmd.args(["--exact", "__ceri_sandbox_noop__", "--quiet"])
+            .no_new_privs(true)
+            .dumpable(false)
+            .resource_limits(ResourceLimits::renderer_default());
+        let mut child = cmd.spawn().expect("sandboxed linux child should spawn");
+        assert!(child.id() > 0);
+        assert_eq!(child.wait().expect("child should exit"), 0);
     }
 }
