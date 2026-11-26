@@ -18537,4 +18537,130 @@ mod tests {
         assert_eq!(pixel_at(&persp_res, 50, 50), [255, 255, 255, 255]);
         assert_eq!(persp_res.hit_test(120.0, 120.0), Some(pop_id));
     }
+
+    #[test]
+    fn svg_gradients_clip_path_mask_filter_and_dashed_strokes_render_pixels() {
+        let viewport = Size {
+            width: 240.0,
+            height: 200.0,
+        };
+        let render_px = |markup: &str| {
+            let doc = Document::parse_markup(markup).expect("svg doc");
+            let sheet = Stylesheet::parse(&doc.style_text()).expect("svg css");
+            let res = layout(&doc, &sheet, viewport);
+            res.paint()
+        };
+        let px = |canvas: &crate::paint::Canvas, x: usize, y: usize| -> [u8; 4] {
+            let idx = (y * canvas.width() as usize + x) * 4;
+            canvas.rgba_pixels()[idx..idx + 4].try_into().unwrap()
+        };
+
+        // linear gradient + href inheritance + radial gradient + missing fallback + dashed stroke
+        let grad_canvas = render_px(
+            r##"<style>body { margin: 0; }</style>
+            <svg width="200" height="160" viewBox="0 0 200 160">
+                <defs>
+                    <linearGradient id="baseStops">
+                        <stop offset="0%" stop-color="#ff0000"/>
+                        <stop offset="100%" stop-color="#0000ff"/>
+                    </linearGradient>
+                    <linearGradient id="lin" href="#baseStops" x1="0%" y1="0%" x2="100%" y2="0%"/>
+                    <radialGradient id="rad" cx="50%" cy="50%" r="50%">
+                        <stop offset="0%" stop-color="#ffffff"/>
+                        <stop offset="100%" stop-color="#0000ff"/>
+                    </radialGradient>
+                </defs>
+                <rect x="0" y="0" width="100" height="40" fill="url(#lin)"/>
+                <rect x="100" y="0" width="80" height="80" fill="url(#rad)"/>
+                <rect x="0" y="50" width="40" height="30" fill="url(#missing) #00cc44"/>
+                <line x1="0" y1="110" x2="100" y2="110" stroke="#ff0000" stroke-width="6" stroke-dasharray="10 10"/>
+            </svg>"##,
+        );
+        let left = px(&grad_canvas, 2, 20);
+        let mid = px(&grad_canvas, 50, 20);
+        let right = px(&grad_canvas, 97, 20);
+        assert!(left[0] > 230 && left[2] < 25, "left={left:?}");
+        assert!(
+            (mid[0] as i32 - 128).abs() < 12 && (mid[2] as i32 - 128).abs() < 12,
+            "mid={mid:?}"
+        );
+        assert!(right[2] > 230 && right[0] < 25, "right={right:?}");
+        let rad_center = px(&grad_canvas, 140, 40);
+        let rad_edge = px(&grad_canvas, 178, 40);
+        assert!(rad_center[0] > 230 && rad_center[1] > 230 && rad_center[2] > 230);
+        assert!(
+            rad_edge[2] > 220 && rad_edge[0] < 40,
+            "rad_edge={rad_edge:?}"
+        );
+        assert_eq!(px(&grad_canvas, 20, 65), [0, 0xcc, 0x44, 255]);
+        assert_eq!(px(&grad_canvas, 5, 110), [255, 0, 0, 255]);
+        assert_eq!(px(&grad_canvas, 15, 110), [255, 255, 255, 255]);
+        assert_eq!(px(&grad_canvas, 25, 110), [255, 0, 0, 255]);
+
+        // clipPath (userSpaceOnUse + objectBoundingBox) and mask (luminance + alpha)
+        let clip_mask_canvas = render_px(
+            r##"<style>body { margin: 0; }</style>
+            <svg width="200" height="160" viewBox="0 0 200 160">
+                <defs>
+                    <clipPath id="halfClip"><rect x="0" y="0" width="40" height="40"/></clipPath>
+                    <clipPath id="bboxClip" clipPathUnits="objectBoundingBox"><rect x="0.5" y="0" width="0.5" height="1"/></clipPath>
+                    <mask id="lumMask">
+                        <rect x="0" y="60" width="40" height="40" fill="#ffffff"/>
+                        <rect x="40" y="60" width="40" height="40" fill="#000000"/>
+                    </mask>
+                    <mask id="alphaMask" style="mask-type: alpha">
+                        <rect x="100" y="60" width="40" height="40" fill="#000000" fill-opacity="1"/>
+                    </mask>
+                </defs>
+                <rect x="0" y="0" width="80" height="40" fill="#ff0000" clip-path="url(#halfClip)"/>
+                <rect x="100" y="0" width="80" height="40" fill="#0000ff" clip-path="url(#bboxClip)"/>
+                <rect x="0" y="60" width="80" height="40" fill="#008800" mask="url(#lumMask)"/>
+                <rect x="100" y="60" width="80" height="40" fill="#880088" mask="url(#alphaMask)"/>
+            </svg>"##,
+        );
+        assert_eq!(px(&clip_mask_canvas, 20, 20), [255, 0, 0, 255]);
+        assert_eq!(px(&clip_mask_canvas, 60, 20), [255, 255, 255, 255]);
+        assert_eq!(px(&clip_mask_canvas, 120, 20), [255, 255, 255, 255]);
+        assert_eq!(px(&clip_mask_canvas, 160, 20), [0, 0, 255, 255]);
+        assert_eq!(px(&clip_mask_canvas, 20, 80), [0, 0x88, 0, 255]);
+        assert_eq!(px(&clip_mask_canvas, 60, 80), [255, 255, 255, 255]);
+        assert_eq!(px(&clip_mask_canvas, 120, 80), [0x88, 0, 0x88, 255]);
+        assert_eq!(px(&clip_mask_canvas, 160, 80), [255, 255, 255, 255]);
+
+        // svg <filter>: feGaussianBlur, feOffset, feColorMatrix saturate(0)
+        let filter_canvas = render_px(
+            r##"<style>body { margin: 0; }</style>
+            <svg width="200" height="160" viewBox="0 0 200 160">
+                <defs>
+                    <filter id="blurF" x="-50%" y="-50%" width="200%" height="200%">
+                        <feGaussianBlur stdDeviation="4"/>
+                    </filter>
+                    <filter id="shiftF" x="-50%" y="-50%" width="300%" height="200%">
+                        <feOffset dx="30" dy="0"/>
+                    </filter>
+                    <filter id="grayF">
+                        <feColorMatrix type="saturate" values="0"/>
+                    </filter>
+                </defs>
+                <rect x="20" y="20" width="30" height="30" fill="#ff0000" filter="url(#blurF)"/>
+                <rect x="10" y="90" width="20" height="20" fill="#0000ff" filter="url(#shiftF)"/>
+                <rect x="120" y="20" width="30" height="30" fill="#ff0000" filter="url(#grayF)"/>
+            </svg>"##,
+        );
+        // blur spreads red tint past the 20..50 rect boundary
+        let halo = px(&filter_canvas, 53, 35);
+        assert!(halo[0] > halo[1] + 20, "expected blur halo, got {halo:?}");
+        // feOffset moves blue rect from x=10..30 to x=40..60
+        assert_eq!(px(&filter_canvas, 15, 100), [255, 255, 255, 255]);
+        assert_eq!(px(&filter_canvas, 50, 100), [0, 0, 255, 255]);
+        // feColorMatrix saturate(0) desaturates red to neutral gray
+        let gray = px(&filter_canvas, 135, 35);
+        assert!(
+            (gray[0] as i32 - gray[1] as i32).abs() <= 2
+                && (gray[1] as i32 - gray[2] as i32).abs() <= 2
+                && gray[0] > 30
+                && gray[0] < 100,
+            "gray={gray:?}"
+        );
+    }
 }

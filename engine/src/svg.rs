@@ -1,6 +1,9 @@
 use crate::css::{Color, Display, Length, Style, Visibility};
 use crate::dom::{Document, Element, Namespace, NodeId};
+use crate::hashing::HashMap;
 use crate::image::Image;
+use std::cell::RefCell;
+use std::rc::Rc;
 
 type Point = (f32, f32);
 // a b c d e f, mapping (x, y) to (a x + c y + e, b x + d y + f)
@@ -23,33 +26,269 @@ pub(crate) const PROPERTIES: &[&str] = &[
     "stroke-linecap",
     "stroke-linejoin",
     "stroke-miterlimit",
+    "stroke-dasharray",
+    "stroke-dashoffset",
     "fill-rule",
+    "clip-rule",
     "fill-opacity",
     "stroke-opacity",
     "vector-effect",
+    "mask-type",
+    "stop-color",
+    "stop-opacity",
 ];
 
 // attributes of svg elements that act as author style below every author rule
-pub(crate) const PRESENTATION_ATTRIBUTES: &[&str] = &[
-    "fill",
-    "stroke",
-    "stroke-width",
-    "stroke-linecap",
-    "stroke-linejoin",
-    "stroke-miterlimit",
-    "fill-rule",
-    "fill-opacity",
-    "stroke-opacity",
-    "vector-effect",
-    "opacity",
-    "color",
-    "display",
-    "visibility",
-    "font-family",
-    "font-size",
-    "font-style",
-    "font-weight",
-];
+#[inline]
+pub(crate) fn presentation_attribute_name(name: &str) -> Option<&'static str> {
+    match name {
+        "fill" => Some("fill"),
+        "stroke" => Some("stroke"),
+        "stroke-width" => Some("stroke-width"),
+        "stroke-linecap" => Some("stroke-linecap"),
+        "stroke-linejoin" => Some("stroke-linejoin"),
+        "stroke-miterlimit" => Some("stroke-miterlimit"),
+        "stroke-dasharray" => Some("stroke-dasharray"),
+        "stroke-dashoffset" => Some("stroke-dashoffset"),
+        "fill-rule" => Some("fill-rule"),
+        "clip-rule" => Some("clip-rule"),
+        "fill-opacity" => Some("fill-opacity"),
+        "stroke-opacity" => Some("stroke-opacity"),
+        "vector-effect" => Some("vector-effect"),
+        "clip-path" => Some("clip-path"),
+        "mask" => Some("mask"),
+        "mask-type" => Some("mask-type"),
+        "filter" => Some("filter"),
+        "stop-color" => Some("stop-color"),
+        "stop-opacity" => Some("stop-opacity"),
+        "opacity" => Some("opacity"),
+        "color" => Some("color"),
+        "display" => Some("display"),
+        "visibility" => Some("visibility"),
+        "font-family" => Some("font-family"),
+        "font-size" => Some("font-size"),
+        "font-style" => Some("font-style"),
+        "font-weight" => Some("font-weight"),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PaintServerRef {
+    id: u32,
+    fallback: Option<Color>,
+    fallback_current: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SvgExtras {
+    miter_limit: f32,
+    stroke_dasharray: u32,
+    stroke_dashoffset: f32,
+    clip_rule_even_odd: bool,
+    clip_path_url: u32,
+    mask_url: u32,
+    mask_type_alpha: bool,
+    filter_url: u32,
+    stop_color: Paint,
+    stop_opacity: f32,
+}
+
+impl Default for SvgExtras {
+    fn default() -> Self {
+        Self {
+            miter_limit: 4.0,
+            stroke_dasharray: 0,
+            stroke_dashoffset: 0.0,
+            clip_rule_even_odd: false,
+            clip_path_url: 0,
+            mask_url: 0,
+            mask_type_alpha: false,
+            filter_url: 0,
+            stop_color: Paint::Color(Color::BLACK),
+            stop_opacity: 1.0,
+        }
+    }
+}
+
+type ServerKey = (u32, Option<[u8; 4]>, bool);
+type ExtrasKey = (u32, u32, u32, bool, u32, u32, bool, u32, (u8, u32), u32);
+
+fn color_bytes(color: Color) -> [u8; 4] {
+    [color.red, color.green, color.blue, color.alpha]
+}
+
+fn paint_key(paint: Paint) -> (u8, u32) {
+    match paint {
+        Paint::None => (0, 0),
+        Paint::Color(color) => (1, u32::from_ne_bytes(color_bytes(color))),
+        Paint::CurrentColor => (2, 0),
+        Paint::Server(handle) => (3, handle),
+    }
+}
+
+fn extras_key(extras: SvgExtras) -> ExtrasKey {
+    (
+        extras.miter_limit.to_bits(),
+        extras.stroke_dasharray,
+        extras.stroke_dashoffset.to_bits(),
+        extras.clip_rule_even_odd,
+        extras.clip_path_url,
+        extras.mask_url,
+        extras.mask_type_alpha,
+        extras.filter_url,
+        paint_key(extras.stop_color),
+        extras.stop_opacity.to_bits(),
+    )
+}
+
+#[derive(Default)]
+struct InternedRefs {
+    names: Vec<Rc<str>>,
+    by_name: HashMap<String, u32>,
+    dashes: Vec<Rc<[f32]>>,
+    by_dash: HashMap<String, u32>,
+    servers: Vec<PaintServerRef>,
+    by_server: HashMap<ServerKey, u32>,
+    extras: Vec<SvgExtras>,
+    by_extras: HashMap<ExtrasKey, u32>,
+}
+
+thread_local! {
+    static INTERNED_REFS: RefCell<InternedRefs> = RefCell::new(InternedRefs::default());
+}
+
+fn intern_ref(id: &str) -> u32 {
+    INTERNED_REFS.with(|cell| {
+        let mut table = cell.borrow_mut();
+        if let Some(&handle) = table.by_name.get(id) {
+            return handle;
+        }
+        let handle = (table.names.len() + 1) as u32;
+        table.names.push(Rc::from(id));
+        table.by_name.insert(id.to_string(), handle);
+        handle
+    })
+}
+
+fn ref_name(handle: u32) -> Option<Rc<str>> {
+    if handle == 0 {
+        return None;
+    }
+    INTERNED_REFS.with(|cell| cell.borrow().names.get(handle as usize - 1).cloned())
+}
+
+fn intern_dash(key: &str, values: Vec<f32>) -> u32 {
+    INTERNED_REFS.with(|cell| {
+        let mut table = cell.borrow_mut();
+        if let Some(&handle) = table.by_dash.get(key) {
+            return handle;
+        }
+        let handle = (table.dashes.len() + 1) as u32;
+        table.dashes.push(Rc::from(values));
+        table.by_dash.insert(key.to_string(), handle);
+        handle
+    })
+}
+
+fn dash_values(handle: u32) -> Option<Rc<[f32]>> {
+    if handle == 0 {
+        return None;
+    }
+    INTERNED_REFS.with(|cell| cell.borrow().dashes.get(handle as usize - 1).cloned())
+}
+
+fn intern_server(server: PaintServerRef) -> u32 {
+    let key = (
+        server.id,
+        server.fallback.map(color_bytes),
+        server.fallback_current,
+    );
+    INTERNED_REFS.with(|cell| {
+        let mut table = cell.borrow_mut();
+        if let Some(&handle) = table.by_server.get(&key) {
+            return handle;
+        }
+        let handle = (table.servers.len() + 1) as u32;
+        table.servers.push(server);
+        table.by_server.insert(key, handle);
+        handle
+    })
+}
+
+fn server_ref(handle: u32) -> Option<PaintServerRef> {
+    if handle == 0 {
+        return None;
+    }
+    INTERNED_REFS.with(|cell| cell.borrow().servers.get(handle as usize - 1).copied())
+}
+
+fn intern_extras(extras: SvgExtras) -> u32 {
+    if extras == SvgExtras::default() {
+        return 0;
+    }
+    let key = extras_key(extras);
+    INTERNED_REFS.with(|cell| {
+        let mut table = cell.borrow_mut();
+        if let Some(&handle) = table.by_extras.get(&key) {
+            return handle;
+        }
+        let handle = (table.extras.len() + 1) as u32;
+        table.extras.push(extras);
+        table.by_extras.insert(key, handle);
+        handle
+    })
+}
+
+fn get_extras(handle: u32) -> SvgExtras {
+    if handle == 0 {
+        return SvgExtras::default();
+    }
+    INTERNED_REFS.with(|cell| {
+        cell.borrow()
+            .extras
+            .get(handle as usize - 1)
+            .copied()
+            .unwrap_or_default()
+    })
+}
+
+// extracts a fragment-only `#id` reference from `url(#id)`, `url("#id")` or `url('#id')`
+pub(crate) fn parse_url_ref(value: &str) -> Option<u32> {
+    let trimmed = value.trim();
+    let (id, rest) = split_url_fragment(trimmed)?;
+    rest.trim().is_empty().then(|| intern_ref(id))
+}
+
+fn split_url_fragment(value: &str) -> Option<(&str, &str)> {
+    if value.len() < 4 || !value[..4].eq_ignore_ascii_case("url(") {
+        return None;
+    }
+    let after_open = &value[4..];
+    let close = after_open.find(')')?;
+    let inside = after_open[..close].trim();
+    let unquoted = inside
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .or_else(|| {
+            inside
+                .strip_prefix('\'')
+                .and_then(|rest| rest.strip_suffix('\''))
+        })
+        .unwrap_or(inside)
+        .trim();
+    let id = unquoted.strip_prefix('#').filter(|id| !id.is_empty())?;
+    Some((id, &after_open[close + 1..]))
+}
+
+// case-insensitive attribute lookup so inline html5-lowercased svg and xml svg both work
+fn svg_attr<'a>(element: &'a Element, name: &str) -> Option<&'a str> {
+    element
+        .attrs
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.as_str())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Paint {
@@ -57,6 +296,8 @@ pub(crate) enum Paint {
     Color(Color),
     // resolved against each element's own color when it paints
     CurrentColor,
+    // interned PaintServerRef handle
+    Server(u32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,7 +314,7 @@ pub(crate) enum LineJoin {
     Bevel,
 }
 
-// the inherited svg painting properties
+// the svg painting properties carried on computed style
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Presentation {
     pub(crate) fill: Paint,
@@ -81,13 +322,13 @@ pub(crate) struct Presentation {
     pub(crate) stroke_width: Length,
     pub(crate) line_cap: LineCap,
     pub(crate) line_join: LineJoin,
-    pub(crate) miter_limit: f32,
     pub(crate) even_odd: bool,
     pub(crate) fill_opacity: f32,
     pub(crate) stroke_opacity: f32,
-    // vector-effect: non-scaling-stroke, which is not inherited: the stroke keeps its width
-    // in the page's pixels however the shape is scaled
+    // vector-effect: non-scaling-stroke, which is not inherited
     pub(crate) non_scaling_stroke: bool,
+    // interned handle for rare svg properties (0 means all defaults)
+    extras: u32,
 }
 
 impl Default for Presentation {
@@ -98,11 +339,108 @@ impl Default for Presentation {
             stroke_width: Length::px(1.0),
             line_cap: LineCap::Butt,
             line_join: LineJoin::Miter,
-            miter_limit: 4.0,
             even_odd: false,
             fill_opacity: 1.0,
             stroke_opacity: 1.0,
             non_scaling_stroke: false,
+            extras: 0,
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn inherited_extras(handle: u32) -> u32 {
+    let mut next = get_extras(handle);
+    next.clip_path_url = 0;
+    next.mask_url = 0;
+    next.mask_type_alpha = false;
+    next.filter_url = 0;
+    next.stop_color = Paint::Color(Color::BLACK);
+    next.stop_opacity = 1.0;
+    intern_extras(next)
+}
+
+impl Presentation {
+    #[inline]
+    fn extras(&self) -> SvgExtras {
+        if self.extras == 0 {
+            SvgExtras::default()
+        } else {
+            get_extras(self.extras)
+        }
+    }
+
+    #[inline(never)]
+    fn update_extras(&mut self, edit: impl FnOnce(&mut SvgExtras)) {
+        let mut extras = self.extras();
+        edit(&mut extras);
+        self.extras = intern_extras(extras);
+    }
+
+    #[inline]
+    pub(crate) fn clip_path_url(&self) -> u32 {
+        if self.extras == 0 {
+            0
+        } else {
+            get_extras(self.extras).clip_path_url
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_clip_path_url(&mut self, handle: u32) {
+        if self.extras == 0 && handle == 0 {
+            return;
+        }
+        self.update_extras(|extras| extras.clip_path_url = handle);
+    }
+
+    #[inline]
+    pub(crate) fn mask_url(&self) -> u32 {
+        if self.extras == 0 {
+            0
+        } else {
+            get_extras(self.extras).mask_url
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_mask_url(&mut self, handle: u32) {
+        if self.extras == 0 && handle == 0 {
+            return;
+        }
+        self.update_extras(|extras| extras.mask_url = handle);
+    }
+
+    #[inline]
+    pub(crate) fn filter_url(&self) -> u32 {
+        if self.extras == 0 {
+            0
+        } else {
+            get_extras(self.extras).filter_url
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_filter_url(&mut self, handle: u32) {
+        if self.extras == 0 && handle == 0 {
+            return;
+        }
+        self.update_extras(|extras| extras.filter_url = handle);
+    }
+
+    // copies inherited svg properties while resetting non-inherited ones
+    #[inline]
+    pub(crate) fn inherited(self) -> Self {
+        let extras = if self.extras == 0 {
+            0
+        } else {
+            inherited_extras(self.extras)
+        };
+        Self {
+            non_scaling_stroke: false,
+            extras,
+            ..self
         }
     }
 }
@@ -117,12 +455,12 @@ pub(crate) fn apply_property(
     let keyword = value.to_ascii_lowercase();
     match property {
         "fill" => {
-            if let Some(paint) = parse_paint(&keyword, current) {
+            if let Some(paint) = parse_paint(value, current) {
                 presentation.fill = paint;
             }
         }
         "stroke" => {
-            if let Some(paint) = parse_paint(&keyword, current) {
+            if let Some(paint) = parse_paint(value, current) {
                 presentation.stroke = paint;
             }
         }
@@ -133,6 +471,19 @@ pub(crate) fn apply_property(
                 .filter(|width| *width != Length::Auto);
             if let Some(width) = width {
                 presentation.stroke_width = width;
+            }
+        }
+        "stroke-dasharray" => {
+            if let Some(handle) = parse_dasharray(value) {
+                presentation.update_extras(|extras| extras.stroke_dasharray = handle);
+            }
+        }
+        "stroke-dashoffset" => {
+            let offset = parse_number(value)
+                .or_else(|| crate::css::parse_length(value)?.resolve(0.0, 16.0))
+                .filter(|value| value.is_finite());
+            if let Some(offset) = offset {
+                presentation.update_extras(|extras| extras.stroke_dashoffset = offset);
             }
         }
         "vector-effect" => presentation.non_scaling_stroke = keyword == "non-scaling-stroke",
@@ -150,7 +501,7 @@ pub(crate) fn apply_property(
         },
         "stroke-miterlimit" => {
             if let Some(limit) = parse_number(value).filter(|limit| *limit >= 1.0) {
-                presentation.miter_limit = limit;
+                presentation.update_extras(|extras| extras.miter_limit = limit);
             }
         }
         "fill-rule" => match keyword.as_str() {
@@ -158,16 +509,31 @@ pub(crate) fn apply_property(
             "evenodd" => presentation.even_odd = true,
             _ => {}
         },
-        "fill-opacity" | "stroke-opacity" => {
+        "clip-rule" => match keyword.as_str() {
+            "nonzero" => presentation.update_extras(|extras| extras.clip_rule_even_odd = false),
+            "evenodd" => presentation.update_extras(|extras| extras.clip_rule_even_odd = true),
+            _ => {}
+        },
+        "mask-type" => match keyword.as_str() {
+            "alpha" => presentation.update_extras(|extras| extras.mask_type_alpha = true),
+            "luminance" => presentation.update_extras(|extras| extras.mask_type_alpha = false),
+            _ => {}
+        },
+        "stop-color" => {
+            if let Some(paint) = parse_paint(value, current) {
+                presentation.update_extras(|extras| extras.stop_color = paint);
+            }
+        }
+        "fill-opacity" | "stroke-opacity" | "stop-opacity" => {
             let opacity = match value.strip_suffix('%') {
                 Some(percent) => parse_number(percent).map(|percent| percent / 100.0),
                 None => parse_number(value),
             };
             if let Some(opacity) = opacity.map(|opacity| opacity.clamp(0.0, 1.0)) {
-                if property == "fill-opacity" {
-                    presentation.fill_opacity = opacity;
-                } else {
-                    presentation.stroke_opacity = opacity;
+                match property {
+                    "fill-opacity" => presentation.fill_opacity = opacity,
+                    "stroke-opacity" => presentation.stroke_opacity = opacity,
+                    _ => presentation.update_extras(|extras| extras.stop_opacity = opacity),
                 }
             }
         }
@@ -182,25 +548,93 @@ pub(crate) fn reset_property(presentation: &mut Presentation, from: &Presentatio
         "stroke-width" => presentation.stroke_width = from.stroke_width,
         "stroke-linecap" => presentation.line_cap = from.line_cap,
         "stroke-linejoin" => presentation.line_join = from.line_join,
-        "stroke-miterlimit" => presentation.miter_limit = from.miter_limit,
         "fill-rule" => presentation.even_odd = from.even_odd,
         "fill-opacity" => presentation.fill_opacity = from.fill_opacity,
         "stroke-opacity" => presentation.stroke_opacity = from.stroke_opacity,
         "vector-effect" => presentation.non_scaling_stroke = from.non_scaling_stroke,
+        "stroke-miterlimit" | "stroke-dasharray" | "stroke-dashoffset" | "clip-rule"
+        | "mask-type" | "stop-color" | "stop-opacity"
+            if presentation.extras != 0 || from.extras != 0 =>
+        {
+            let source = from.extras();
+            presentation.update_extras(|extras| match property {
+                "stroke-miterlimit" => extras.miter_limit = source.miter_limit,
+                "stroke-dasharray" => extras.stroke_dasharray = source.stroke_dasharray,
+                "stroke-dashoffset" => extras.stroke_dashoffset = source.stroke_dashoffset,
+                "clip-rule" => extras.clip_rule_even_odd = source.clip_rule_even_odd,
+                "mask-type" => extras.mask_type_alpha = source.mask_type_alpha,
+                "stop-color" => extras.stop_color = source.stop_color,
+                "stop-opacity" => extras.stop_opacity = source.stop_opacity,
+                _ => {}
+            });
+        }
         _ => {}
     }
 }
 
-// a paint server reference draws its fallback color, or nothing without one
+fn parse_dasharray(value: &str) -> Option<u32> {
+    let trimmed = value.trim();
+    if trimmed.eq_ignore_ascii_case("none") {
+        return Some(0);
+    }
+    let mut values = Vec::new();
+    for part in trimmed.split(|character: char| character.is_ascii_whitespace() || character == ',')
+    {
+        if part.is_empty() {
+            continue;
+        }
+        let length = parse_number(part)
+            .or_else(|| crate::css::parse_length(part)?.resolve(0.0, 16.0))
+            .filter(|v| v.is_finite() && *v >= 0.0)?;
+        values.push(length);
+    }
+    if values.is_empty() {
+        return None;
+    }
+    if values.iter().all(|&v| v == 0.0) {
+        return Some(0);
+    }
+    // an odd-length dasharray repeats itself to form draw/gap pairs per svg 2
+    if values.len() % 2 == 1 {
+        values.extend_from_within(..);
+    }
+    Some(intern_dash(trimmed, values))
+}
+
 fn parse_paint(value: &str, current: Color) -> Option<Paint> {
-    let value = match value.strip_prefix("url(") {
+    let trimmed = value.trim();
+    if let Some((id, rest)) = split_url_fragment(trimmed) {
+        let handle = intern_ref(id);
+        let fallback = rest.trim();
+        let lower = fallback.to_ascii_lowercase();
+        let server = match lower.as_str() {
+            "" | "none" => PaintServerRef {
+                id: handle,
+                fallback: None,
+                fallback_current: false,
+            },
+            "currentcolor" => PaintServerRef {
+                id: handle,
+                fallback: None,
+                fallback_current: true,
+            },
+            _ => PaintServerRef {
+                id: handle,
+                fallback: Some(crate::colors::parse(&lower, current)?),
+                fallback_current: false,
+            },
+        };
+        return Some(Paint::Server(intern_server(server)));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let lower = match lower.strip_prefix("url(") {
         Some(rest) => rest.split_once(')')?.1.trim(),
-        None => value,
+        None => lower.as_str(),
     };
-    match value {
+    match lower {
         "none" | "" => Some(Paint::None),
         "currentcolor" => Some(Paint::CurrentColor),
-        _ => crate::colors::parse(value, current).map(Paint::Color),
+        _ => crate::colors::parse(lower, current).map(Paint::Color),
     }
 }
 
@@ -946,23 +1380,130 @@ fn shape_path(element: &Element, viewport: Point, font_size: f32) -> Option<Vec<
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SpreadMethod {
+    Pad,
+    Reflect,
+    Repeat,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum GradientKind {
+    Linear {
+        x1: f32,
+        y1: f32,
+        x2: f32,
+        y2: f32,
+    },
+    Radial {
+        cx: f32,
+        cy: f32,
+        r: f32,
+        fx: f32,
+        fy: f32,
+        fr: f32,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct ResolvedGradient {
+    kind: GradientKind,
+    // maps gradient coordinate space into the shape's own user space
+    to_user: Affine,
+    spread: SpreadMethod,
+    stops: Vec<(f32, Color)>,
+    opacity: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum FillPaint {
+    Solid(Color),
+    Gradient(Box<ResolvedGradient>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
 struct Stroke {
-    color: Color,
+    paint: FillPaint,
     width: f32,
     // the width is in the pixels of the page the scene is drawn into, not in user units
     non_scaling: bool,
     cap: LineCap,
     join: LineJoin,
     miter_limit: f32,
+    dash: Vec<f32>,
+    dash_offset: f32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 struct Shape {
     path: Vec<Segment>,
     transform: Affine,
-    fill: Option<(Color, bool)>,
+    fill: Option<(FillPaint, bool)>,
     stroke: Option<Stroke>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct ClipRegion {
+    shapes: Vec<(Vec<Segment>, Affine, bool)>,
+    nested: Option<Box<ClipRegion>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CompositeOp {
+    Over,
+    In,
+    Out,
+    Atop,
+    Xor,
+    Arithmetic,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BlendMode {
+    Normal,
+    Multiply,
+    Screen,
+    Darken,
+    Lighten,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum FilterOp {
+    GaussianBlur {
+        sigma_x: f32,
+        sigma_y: f32,
+    },
+    DropShadow {
+        dx: f32,
+        dy: f32,
+        sigma: f32,
+        color: Color,
+    },
+    Offset {
+        dx: f32,
+        dy: f32,
+    },
+    Flood {
+        color: Color,
+    },
+    ColorMatrix([f32; 20]),
+    Composite {
+        in2: Option<String>,
+        op: CompositeOp,
+        k: [f32; 4],
+    },
+    Blend {
+        in2: Option<String>,
+        mode: BlendMode,
+    },
+    Merge(Vec<Option<String>>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct FilterPrimitive {
+    input: Option<String>,
+    result: Option<String>,
+    op: FilterOp,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -970,6 +1511,25 @@ enum Item {
     Shape(Shape),
     // children composited together, then faded as one
     Group(f32, Vec<Item>),
+    // children clipped to the union of clip paths (with optional nested clip)
+    Clip {
+        region: ClipRegion,
+        children: Vec<Item>,
+    },
+    // children masked by luminance (default) or alpha of mask items
+    Mask {
+        alpha_mode: bool,
+        region: Option<(Extent, Affine)>,
+        mask: Vec<Item>,
+        children: Vec<Item>,
+    },
+    // children filtered through an svg <filter> primitive graph
+    Filter {
+        primitives: Vec<FilterPrimitive>,
+        region: Option<(Extent, Affine)>,
+        user_to_scene: Affine,
+        children: Vec<Item>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1174,6 +1734,27 @@ fn render_children(
     })
 }
 
+fn is_non_rendering_tag(name: &str) -> bool {
+    matches!(
+        name,
+        "defs"
+            | "symbol"
+            | "clippath"
+            | "clipPath"
+            | "mask"
+            | "filter"
+            | "lineargradient"
+            | "linearGradient"
+            | "radialgradient"
+            | "radialGradient"
+            | "title"
+            | "desc"
+            | "metadata"
+    ) || name.eq_ignore_ascii_case("clippath")
+        || name.eq_ignore_ascii_case("lineargradient")
+        || name.eq_ignore_ascii_case("radialgradient")
+}
+
 fn render(
     walk: &mut Walk<'_>,
     node: NodeId,
@@ -1189,6 +1770,9 @@ fn render(
     let element = document
         .element(node)
         .filter(|element| element.namespace == Namespace::Svg)?;
+    if is_non_rendering_tag(element.name.as_str()) {
+        return None;
+    }
     let (style, font_size) = (walk.style_of)(node, parent.0, parent.1);
     if style.display == Display::None {
         return None;
@@ -1201,9 +1785,20 @@ fn render(
     if walk.using.is_empty() {
         walk.frames.push((node, frame.transform));
     }
+    let (filter_url, clip_path_url, mask_url) = if style.svg.extras == 0 {
+        (0, 0, 0)
+    } else {
+        let extras = style.svg.extras();
+        (extras.filter_url, extras.clip_path_url, extras.mask_url)
+    };
+    let has_effects = filter_url != 0 || clip_path_url != 0 || mask_url != 0;
+    let needs_own = has_effects || style.opacity < 1.0;
+    let outlines_start = walk.outlines.len();
     let mut own = Vec::new();
+    let target = if needs_own { &mut own } else { &mut *items };
+    let mut local_bbox: Option<Extent> = None;
     let extent = match element.name.as_str() {
-        "g" | "a" => render_children(walk, node, (&style, font_size), frame, &mut own),
+        "g" | "a" => render_children(walk, node, (&style, font_size), frame, target),
         "svg" => {
             let x = length_attribute(element, "x", frame.size.0, font_size).unwrap_or(0.0);
             let y = length_attribute(element, "y", frame.size.1, font_size).unwrap_or(0.0);
@@ -1218,22 +1813,32 @@ fn render(
                 (&style, font_size),
                 frame,
                 (x, y, size),
-                &mut own,
+                target,
             )
         }
         "use" => {
             let owner = walk.use_owner;
             walk.use_owner = owner.or(Some(node));
-            let extent = render_use(walk, element, (&style, font_size), frame, &mut own);
+            let extent = render_use(walk, element, (&style, font_size), frame, target);
             walk.use_owner = owner;
             extent
         }
-        _ => if element.name == "text" {
+        tag => if tag == "text" {
             text_path(document, node, element, &style, font_size, frame.size)
         } else {
             shape_path(element, frame.size, font_size)
         }
         .and_then(|path| {
+            let shape_bbox = if has_effects
+                || matches!(style.svg.fill, Paint::Server(_))
+                || matches!(style.svg.stroke, Paint::Server(_))
+            {
+                let bbox = extent(&path, IDENTITY);
+                local_bbox = bbox;
+                bbox
+            } else {
+                None
+            };
             let extent = extent(&path, frame.transform);
             walk.outlines.push((
                 walk.use_owner.unwrap_or(node),
@@ -1241,7 +1846,9 @@ fn render(
                 frame.transform,
             ));
             if style.visibility == Visibility::Visible {
-                own.push(Item::Shape(painted(path, frame, &style, font_size)));
+                target.push(Item::Shape(painted(
+                    walk, path, shape_bbox, frame, &style, font_size,
+                )));
             }
             extent
         }),
@@ -1252,10 +1859,56 @@ fn render(
     {
         walk.extents.push((node, extent));
     }
-    if style.opacity < 1.0 && !own.is_empty() {
-        items.push(Item::Group(style.opacity.max(0.0), own));
-    } else {
-        items.extend(own);
+    if needs_own && !own.is_empty() {
+        let bbox = if has_effects {
+            local_bbox.or_else(|| {
+                let into = invert(frame.transform)?;
+                walk.outlines[outlines_start..]
+                    .iter()
+                    .fold(None, |all, (_, path, matrix)| {
+                        union(all, self::extent(path, multiply(into, *matrix)))
+                    })
+            })
+        } else {
+            None
+        };
+        if filter_url != 0
+            && let Some((primitives, region)) =
+                build_filter(walk, filter_url, frame, bbox, (&style, font_size))
+        {
+            own = vec![Item::Filter {
+                primitives,
+                region,
+                user_to_scene: frame.transform,
+                children: own,
+            }];
+        }
+        if clip_path_url != 0
+            && let Some(region) =
+                build_clip_region(walk, clip_path_url, frame, bbox, (&style, font_size))
+        {
+            own = vec![Item::Clip {
+                region,
+                children: own,
+            }];
+        }
+        if mask_url != 0
+            && let Some(masked) = build_mask(
+                walk,
+                mask_url,
+                frame,
+                bbox,
+                (&style, font_size),
+                own.clone(),
+            )
+        {
+            own = vec![masked];
+        }
+        if style.opacity < 1.0 {
+            items.push(Item::Group(style.opacity.max(0.0), own));
+        } else {
+            items.extend(own);
+        }
     }
     extent
 }
@@ -1354,38 +2007,809 @@ fn render_use(
     extent
 }
 
-fn painted(path: Vec<Segment>, frame: Frame, style: &Style, font_size: f32) -> Shape {
+fn painted(
+    walk: &mut Walk<'_>,
+    path: Vec<Segment>,
+    bbox: Option<Extent>,
+    frame: Frame,
+    style: &Style,
+    font_size: f32,
+) -> Shape {
     let presentation = style.svg;
-    let resolve = |paint: Paint, opacity: f32| {
-        match paint {
-            Paint::None => None,
-            Paint::Color(color) => Some(color),
-            Paint::CurrentColor => Some(style.color),
-        }
-        .map(|color| color.scale_alpha(opacity))
-        .filter(|color| color.alpha > 0)
-    };
     let diagonal = frame.size.0.hypot(frame.size.1) / std::f32::consts::SQRT_2;
     let width = presentation
         .stroke_width
         .resolve(diagonal, font_size)
         .unwrap_or(1.0);
-    Shape {
-        path,
-        transform: frame.transform,
-        fill: resolve(presentation.fill, presentation.fill_opacity)
-            .map(|color| (color, presentation.even_odd)),
-        stroke: resolve(presentation.stroke, presentation.stroke_opacity)
-            .filter(|_| width > 0.0)
-            .map(|color| Stroke {
-                color,
+    let fill = resolve_paint(
+        walk,
+        presentation.fill,
+        presentation.fill_opacity,
+        bbox,
+        frame,
+        style,
+        font_size,
+    )
+    .map(|paint| (paint, presentation.even_odd));
+    let stroke = (width > 0.0)
+        .then(|| {
+            resolve_paint(
+                walk,
+                presentation.stroke,
+                presentation.stroke_opacity,
+                bbox,
+                frame,
+                style,
+                font_size,
+            )
+        })
+        .flatten()
+        .map(|paint| {
+            let (miter_limit, dash, dash_offset) = if presentation.extras == 0 {
+                (4.0, Vec::new(), 0.0)
+            } else {
+                let extras = presentation.extras();
+                (
+                    extras.miter_limit,
+                    dash_values(extras.stroke_dasharray)
+                        .map(|dash| dash.to_vec())
+                        .unwrap_or_default(),
+                    extras.stroke_dashoffset,
+                )
+            };
+            Stroke {
+                paint,
                 width,
                 non_scaling: presentation.non_scaling_stroke,
                 cap: presentation.line_cap,
                 join: presentation.line_join,
-                miter_limit: presentation.miter_limit,
-            }),
+                miter_limit,
+                dash,
+                dash_offset,
+            }
+        });
+    Shape {
+        path,
+        transform: frame.transform,
+        fill,
+        stroke,
     }
+}
+
+fn resolve_paint(
+    walk: &mut Walk<'_>,
+    paint: Paint,
+    opacity: f32,
+    bbox: Option<Extent>,
+    frame: Frame,
+    style: &Style,
+    font_size: f32,
+) -> Option<FillPaint> {
+    if opacity <= 0.0 {
+        return None;
+    }
+    match paint {
+        Paint::None => None,
+        Paint::Color(color) => {
+            let scaled = color.scale_alpha(opacity);
+            (scaled.alpha > 0).then_some(FillPaint::Solid(scaled))
+        }
+        Paint::CurrentColor => {
+            let scaled = style.color.scale_alpha(opacity);
+            (scaled.alpha > 0).then_some(FillPaint::Solid(scaled))
+        }
+        Paint::Server(handle) => {
+            let server = server_ref(handle)?;
+            if let Some(resolved) =
+                resolve_gradient(walk, server.id, opacity, bbox, frame, (style, font_size))
+            {
+                return Some(resolved);
+            }
+            let fallback = if server.fallback_current {
+                Some(style.color)
+            } else {
+                server.fallback
+            };
+            fallback
+                .map(|color| color.scale_alpha(opacity))
+                .filter(|color| color.alpha > 0)
+                .map(FillPaint::Solid)
+        }
+    }
+}
+
+fn parse_unit_coord(value: &str, object_bbox: bool, reference: f32, font_size: f32) -> Option<f32> {
+    let trimmed = value.trim();
+    if object_bbox {
+        if let Some(percent) = trimmed.strip_suffix('%') {
+            return parse_number(percent).map(|v| v / 100.0);
+        }
+        return parse_number(trimmed);
+    }
+    parse_number(trimmed)
+        .or_else(|| crate::css::parse_length(trimmed)?.resolve(reference, font_size))
+        .filter(|v| v.is_finite())
+}
+
+fn parse_stop_offset(value: &str) -> Option<f32> {
+    let trimmed = value.trim();
+    let offset = match trimmed.strip_suffix('%') {
+        Some(percent) => parse_number(percent)? / 100.0,
+        None => parse_number(trimmed)?,
+    };
+    Some(offset.clamp(0.0, 1.0))
+}
+
+fn resolve_gradient(
+    walk: &mut Walk<'_>,
+    handle: u32,
+    opacity: f32,
+    bbox: Option<Extent>,
+    frame: Frame,
+    parent: (&Style, f32),
+) -> Option<FillPaint> {
+    let id = ref_name(handle)?;
+    note_reference_read();
+    let document = walk.document;
+    let start = document.find_element_by_id(&id)?;
+    let start_el = document
+        .element(start)
+        .filter(|el| el.namespace == Namespace::Svg)?;
+    let start_tag = start_el.name.to_ascii_lowercase();
+    let is_linear = match start_tag.as_str() {
+        "lineargradient" => true,
+        "radialgradient" => false,
+        _ => return None,
+    };
+    // follow href / xlink:href template chain with cycle protection
+    let mut chain = vec![start];
+    let mut current = start;
+    for _ in 0..16 {
+        let Some(el) = document.element(current) else {
+            break;
+        };
+        let next = svg_attr(el, "href")
+            .or_else(|| svg_attr(el, "xlink:href"))
+            .and_then(|href| href.trim().strip_prefix('#'))
+            .and_then(|ref_id| document.find_element_by_id(ref_id));
+        let Some(next_id) = next else {
+            break;
+        };
+        if chain.contains(&next_id) {
+            break;
+        }
+        let Some(next_el) = document
+            .element(next_id)
+            .filter(|el| el.namespace == Namespace::Svg)
+        else {
+            break;
+        };
+        let next_tag = next_el.name.to_ascii_lowercase();
+        if !matches!(next_tag.as_str(), "lineargradient" | "radialgradient") {
+            break;
+        }
+        chain.push(next_id);
+        current = next_id;
+    }
+    let attr_in_chain = |name: &str| -> Option<&str> {
+        chain
+            .iter()
+            .find_map(|&node_id| document.element(node_id).and_then(|el| svg_attr(el, name)))
+    };
+    let object_bbox = !attr_in_chain("gradientUnits")
+        .is_some_and(|u| u.trim().eq_ignore_ascii_case("userSpaceOnUse"));
+    let spread = match attr_in_chain("spreadMethod")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("reflect") => SpreadMethod::Reflect,
+        Some("repeat") => SpreadMethod::Repeat,
+        _ => SpreadMethod::Pad,
+    };
+    let grad_transform = attr_in_chain("gradientTransform")
+        .and_then(parse_transform)
+        .unwrap_or(IDENTITY);
+
+    // stops come from the first gradient in the href chain that declares any <stop> child
+    let mut stops = Vec::new();
+    for &grad_node in &chain {
+        let stop_nodes = document
+            .element_children(grad_node)
+            .filter(|&child| {
+                document.element(child).is_some_and(|el| {
+                    el.namespace == Namespace::Svg && el.name.eq_ignore_ascii_case("stop")
+                })
+            })
+            .collect::<Vec<_>>();
+        if stop_nodes.is_empty() {
+            continue;
+        }
+        let (grad_style, grad_font) = (walk.style_of)(grad_node, parent.0, parent.1);
+        let mut prev_offset = 0.0_f32;
+        for stop_node in stop_nodes {
+            let Some(stop_el) = document.element(stop_node) else {
+                continue;
+            };
+            let offset = svg_attr(stop_el, "offset")
+                .and_then(parse_stop_offset)
+                .unwrap_or(0.0)
+                .max(prev_offset);
+            prev_offset = offset;
+            let (stop_style, _) = (walk.style_of)(stop_node, &grad_style, grad_font);
+            let stop_extras = stop_style.svg.extras();
+            let base = match stop_extras.stop_color {
+                Paint::None => Color::transparent(),
+                Paint::Color(color) => color,
+                Paint::CurrentColor => stop_style.color,
+                Paint::Server(handle) => server_ref(handle)
+                    .and_then(|server| {
+                        if server.fallback_current {
+                            Some(stop_style.color)
+                        } else {
+                            server.fallback
+                        }
+                    })
+                    .unwrap_or(Color::BLACK),
+            };
+            stops.push((offset, base.scale_alpha(stop_extras.stop_opacity)));
+        }
+        break;
+    }
+    if stops.is_empty() {
+        return None;
+    }
+    if stops.len() == 1 {
+        let solid = stops[0].1.scale_alpha(opacity);
+        return (solid.alpha > 0).then_some(FillPaint::Solid(solid));
+    }
+    let to_user = if object_bbox {
+        let [bx, by, bx2, by2] = bbox?;
+        let bw = bx2 - bx;
+        let bh = by2 - by;
+        if bw <= 0.0 && bh <= 0.0 {
+            let solid = stops.last()?.1.scale_alpha(opacity);
+            return (solid.alpha > 0).then_some(FillPaint::Solid(solid));
+        }
+        let sx = if bw > 0.0 { bw } else { 1e-4 };
+        let sy = if bh > 0.0 { bh } else { 1e-4 };
+        multiply([sx, 0.0, 0.0, sy, bx, by], grad_transform)
+    } else {
+        grad_transform
+    };
+    let (vw, vh) = frame.size;
+    let diag = vw.hypot(vh) / std::f32::consts::SQRT_2;
+    let coord = |name: &str, reference: f32, default_bbox: f32, default_user: f32| {
+        attr_in_chain(name)
+            .and_then(|v| parse_unit_coord(v, object_bbox, reference, parent.1))
+            .unwrap_or(if object_bbox {
+                default_bbox
+            } else {
+                default_user
+            })
+    };
+    let kind = if is_linear {
+        GradientKind::Linear {
+            x1: coord("x1", vw, 0.0, 0.0),
+            y1: coord("y1", vh, 0.0, 0.0),
+            x2: coord("x2", vw, 1.0, vw),
+            y2: coord("y2", vh, 0.0, 0.0),
+        }
+    } else {
+        let cx = coord("cx", vw, 0.5, vw * 0.5);
+        let cy = coord("cy", vh, 0.5, vh * 0.5);
+        let r = coord("r", diag, 0.5, diag * 0.5).max(0.0);
+        let fx = coord("fx", vw, cx, cx);
+        let fy = coord("fy", vh, cy, cy);
+        let fr = coord("fr", diag, 0.0, 0.0).max(0.0);
+        GradientKind::Radial {
+            cx,
+            cy,
+            r,
+            fx,
+            fy,
+            fr,
+        }
+    };
+    Some(FillPaint::Gradient(Box::new(ResolvedGradient {
+        kind,
+        to_user,
+        spread,
+        stops,
+        opacity,
+    })))
+}
+
+fn collect_clip_shapes(
+    walk: &mut Walk<'_>,
+    node: NodeId,
+    parent_style: (&Style, f32),
+    frame: Frame,
+    out: &mut Vec<(Vec<Segment>, Affine, bool)>,
+) {
+    if walk.budget == 0 || frame.depth >= MAX_DEPTH {
+        return;
+    }
+    let children = walk.document.element_children(node).collect::<Vec<_>>();
+    for child in children {
+        let Some(element) = walk
+            .document
+            .element(child)
+            .filter(|el| el.namespace == Namespace::Svg)
+        else {
+            continue;
+        };
+        let (style, font_size) = (walk.style_of)(child, parent_style.0, parent_style.1);
+        if style.display == Display::None || style.visibility != Visibility::Visible {
+            continue;
+        }
+        let child_frame = Frame {
+            transform: multiply(frame.transform, local_transform(element, &style, font_size)),
+            depth: frame.depth + 1,
+            ..frame
+        };
+        let tag = element.name.to_ascii_lowercase();
+        if tag == "use" {
+            note_reference_read();
+            if let Some(target) = svg_attr(element, "href")
+                .or_else(|| svg_attr(element, "xlink:href"))
+                .and_then(|href| href.trim().strip_prefix('#'))
+                .and_then(|id| walk.document.find_element_by_id(id))
+                && !walk.using.contains(&target)
+            {
+                let x =
+                    length_attribute(element, "x", child_frame.size.0, font_size).unwrap_or(0.0);
+                let y =
+                    length_attribute(element, "y", child_frame.size.1, font_size).unwrap_or(0.0);
+                let use_frame = Frame {
+                    transform: multiply(child_frame.transform, translation(x, y)),
+                    ..child_frame
+                };
+                walk.using.push(target);
+                if let Some(target_el) = walk
+                    .document
+                    .element(target)
+                    .filter(|el| el.namespace == Namespace::Svg)
+                {
+                    let (t_style, t_font) = (walk.style_of)(target, &style, font_size);
+                    if t_style.display != Display::None && t_style.visibility == Visibility::Visible
+                    {
+                        let t_frame = Frame {
+                            transform: multiply(
+                                use_frame.transform,
+                                local_transform(target_el, &t_style, t_font),
+                            ),
+                            depth: use_frame.depth + 1,
+                            ..use_frame
+                        };
+                        let t_tag = target_el.name.to_ascii_lowercase();
+                        let path = if t_tag == "text" {
+                            text_path(
+                                walk.document,
+                                target,
+                                target_el,
+                                &t_style,
+                                t_font,
+                                t_frame.size,
+                            )
+                        } else {
+                            shape_path(target_el, t_frame.size, t_font)
+                        };
+                        if let Some(path) = path {
+                            out.push((
+                                path,
+                                t_frame.transform,
+                                t_style.svg.extras().clip_rule_even_odd,
+                            ));
+                        }
+                    }
+                }
+                walk.using.pop();
+            }
+            continue;
+        }
+        let path = if tag == "text" {
+            text_path(
+                walk.document,
+                child,
+                element,
+                &style,
+                font_size,
+                child_frame.size,
+            )
+        } else {
+            shape_path(element, child_frame.size, font_size)
+        };
+        if let Some(path) = path {
+            out.push((
+                path,
+                child_frame.transform,
+                style.svg.extras().clip_rule_even_odd,
+            ));
+        }
+    }
+}
+
+fn build_clip_region(
+    walk: &mut Walk<'_>,
+    handle: u32,
+    frame: Frame,
+    local_bbox: Option<Extent>,
+    parent_style: (&Style, f32),
+) -> Option<ClipRegion> {
+    let id = ref_name(handle)?;
+    note_reference_read();
+    let clip_node = walk.document.find_element_by_id(&id)?;
+    if walk.using.contains(&clip_node) {
+        return None;
+    }
+    let clip_el = walk
+        .document
+        .element(clip_node)
+        .filter(|el| el.namespace == Namespace::Svg && el.name.eq_ignore_ascii_case("clippath"))?;
+    let (clip_style, clip_font) = (walk.style_of)(clip_node, parent_style.0, parent_style.1);
+    let object_bbox = svg_attr(clip_el, "clipPathUnits")
+        .is_some_and(|u| u.trim().eq_ignore_ascii_case("objectBoundingBox"));
+    let base_transform = if object_bbox {
+        let Some([bx, by, bx2, by2]) = local_bbox else {
+            return Some(ClipRegion {
+                shapes: Vec::new(),
+                nested: None,
+            });
+        };
+        let (bw, bh) = (bx2 - bx, by2 - by);
+        if bw <= 0.0 || bh <= 0.0 {
+            return Some(ClipRegion {
+                shapes: Vec::new(),
+                nested: None,
+            });
+        }
+        multiply(frame.transform, [bw, 0.0, 0.0, bh, bx, by])
+    } else {
+        frame.transform
+    };
+    let clip_frame = Frame {
+        transform: multiply(
+            base_transform,
+            local_transform(clip_el, &clip_style, clip_font),
+        ),
+        size: if object_bbox { (1.0, 1.0) } else { frame.size },
+        depth: frame.depth + 1,
+    };
+    walk.using.push(clip_node);
+    let mut shapes = Vec::new();
+    collect_clip_shapes(
+        walk,
+        clip_node,
+        (&clip_style, clip_font),
+        clip_frame,
+        &mut shapes,
+    );
+    let nested = if clip_style.svg.clip_path_url() != 0 {
+        build_clip_region(
+            walk,
+            clip_style.svg.clip_path_url(),
+            frame,
+            local_bbox,
+            (&clip_style, clip_font),
+        )
+        .map(Box::new)
+    } else {
+        None
+    };
+    walk.using.pop();
+    Some(ClipRegion { shapes, nested })
+}
+
+fn parse_box_region(
+    element: &Element,
+    units_attr: &str,
+    frame: Frame,
+    local_bbox: Option<Extent>,
+    font_size: f32,
+) -> Option<(Extent, Affine)> {
+    let object_bbox = !svg_attr(element, units_attr)
+        .is_some_and(|u| u.trim().eq_ignore_ascii_case("userSpaceOnUse"));
+    let coord = |name: &str, reference: f32, def_bbox: f32, def_user: f32| {
+        svg_attr(element, name)
+            .and_then(|v| parse_unit_coord(v, object_bbox, reference, font_size))
+            .unwrap_or(if object_bbox { def_bbox } else { def_user })
+    };
+    if object_bbox {
+        let [bx, by, bx2, by2] = local_bbox?;
+        let (bw, bh) = (bx2 - bx, by2 - by);
+        let x = coord("x", 1.0, -0.1, -0.1);
+        let y = coord("y", 1.0, -0.1, -0.1);
+        let w = coord("width", 1.0, 1.2, 1.2);
+        let h = coord("height", 1.0, 1.2, 1.2);
+        let extent = [
+            bx + x * bw,
+            by + y * bh,
+            bx + (x + w) * bw,
+            by + (y + h) * bh,
+        ];
+        Some((extent, frame.transform))
+    } else {
+        let (vw, vh) = frame.size;
+        let x = coord("x", vw, -0.1, -0.1 * vw);
+        let y = coord("y", vh, -0.1, -0.1 * vh);
+        let w = coord("width", vw, 1.2, 1.2 * vw);
+        let h = coord("height", vh, 1.2, 1.2 * vh);
+        Some(([x, y, x + w, y + h], frame.transform))
+    }
+}
+
+fn build_mask(
+    walk: &mut Walk<'_>,
+    handle: u32,
+    frame: Frame,
+    local_bbox: Option<Extent>,
+    parent_style: (&Style, f32),
+    children: Vec<Item>,
+) -> Option<Item> {
+    let id = ref_name(handle)?;
+    note_reference_read();
+    let mask_node = walk.document.find_element_by_id(&id)?;
+    if walk.using.contains(&mask_node) {
+        return None;
+    }
+    let mask_el = walk
+        .document
+        .element(mask_node)
+        .filter(|el| el.namespace == Namespace::Svg && el.name.eq_ignore_ascii_case("mask"))?;
+    let (mask_style, mask_font) = (walk.style_of)(mask_node, parent_style.0, parent_style.1);
+    let region = parse_box_region(mask_el, "maskUnits", frame, local_bbox, mask_font);
+    let content_bbox = svg_attr(mask_el, "maskContentUnits")
+        .is_some_and(|u| u.trim().eq_ignore_ascii_case("objectBoundingBox"));
+    let content_transform = if content_bbox {
+        let [bx, by, bx2, by2] = local_bbox?;
+        multiply(frame.transform, [bx2 - bx, 0.0, 0.0, by2 - by, bx, by])
+    } else {
+        frame.transform
+    };
+    let mask_frame = Frame {
+        transform: content_transform,
+        size: if content_bbox { (1.0, 1.0) } else { frame.size },
+        depth: frame.depth + 1,
+    };
+    walk.using.push(mask_node);
+    let mut mask_items = Vec::new();
+    render_children(
+        walk,
+        mask_node,
+        (&mask_style, mask_font),
+        mask_frame,
+        &mut mask_items,
+    );
+    walk.using.pop();
+    Some(Item::Mask {
+        alpha_mode: mask_style.svg.extras().mask_type_alpha,
+        region,
+        mask: mask_items,
+        children,
+    })
+}
+
+fn parse_filter_color(element: &Element, style: &Style) -> Color {
+    let base = svg_attr(element, "flood-color")
+        .and_then(|v| {
+            let trimmed = v.trim();
+            if trimmed.eq_ignore_ascii_case("currentcolor") {
+                Some(style.color)
+            } else {
+                crate::colors::parse(&trimmed.to_ascii_lowercase(), style.color)
+            }
+        })
+        .unwrap_or(Color::BLACK);
+    let opacity = svg_attr(element, "flood-opacity")
+        .and_then(|v| {
+            let trimmed = v.trim();
+            match trimmed.strip_suffix('%') {
+                Some(p) => parse_number(p).map(|n| n / 100.0),
+                None => parse_number(trimmed),
+            }
+        })
+        .unwrap_or(1.0)
+        .clamp(0.0, 1.0);
+    base.scale_alpha(opacity)
+}
+
+fn svg_saturate_matrix(s: f32) -> [f32; 20] {
+    [
+        0.213 + 0.787 * s,
+        0.715 - 0.715 * s,
+        0.072 - 0.072 * s,
+        0.0,
+        0.0,
+        0.213 - 0.213 * s,
+        0.715 + 0.285 * s,
+        0.072 - 0.072 * s,
+        0.0,
+        0.0,
+        0.213 - 0.213 * s,
+        0.715 - 0.715 * s,
+        0.072 + 0.928 * s,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+    ]
+}
+
+fn svg_hue_rotate_matrix(degrees: f32) -> [f32; 20] {
+    let (sin, cos) = degrees.to_radians().sin_cos();
+    [
+        0.213 + cos * 0.787 - sin * 0.213,
+        0.715 - cos * 0.715 - sin * 0.715,
+        0.072 - cos * 0.072 + sin * 0.928,
+        0.0,
+        0.0,
+        0.213 - cos * 0.213 + sin * 0.143,
+        0.715 + cos * 0.285 + sin * 0.140,
+        0.072 - cos * 0.072 - sin * 0.283,
+        0.0,
+        0.0,
+        0.213 - cos * 0.213 - sin * 0.787,
+        0.715 - cos * 0.715 + sin * 0.715,
+        0.072 + cos * 0.928 + sin * 0.072,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+    ]
+}
+
+type BuiltFilter = (Vec<FilterPrimitive>, Option<(Extent, Affine)>);
+
+fn build_filter(
+    walk: &mut Walk<'_>,
+    handle: u32,
+    frame: Frame,
+    local_bbox: Option<Extent>,
+    parent_style: (&Style, f32),
+) -> Option<BuiltFilter> {
+    let id = ref_name(handle)?;
+    note_reference_read();
+    let filter_node = walk.document.find_element_by_id(&id)?;
+    if walk.using.contains(&filter_node) {
+        return None;
+    }
+    let filter_el = walk
+        .document
+        .element(filter_node)
+        .filter(|el| el.namespace == Namespace::Svg && el.name.eq_ignore_ascii_case("filter"))?;
+    let (filter_style, filter_font) = (walk.style_of)(filter_node, parent_style.0, parent_style.1);
+    let region = parse_box_region(filter_el, "filterUnits", frame, local_bbox, filter_font);
+    let mut primitives = Vec::new();
+    for child in walk.document.element_children(filter_node) {
+        let Some(el) = walk
+            .document
+            .element(child)
+            .filter(|el| el.namespace == Namespace::Svg)
+        else {
+            continue;
+        };
+        let input = svg_attr(el, "in").map(|s| s.trim().to_string());
+        let result = svg_attr(el, "result").map(|s| s.trim().to_string());
+        let tag = el.name.to_ascii_lowercase();
+        let op = match tag.as_str() {
+            "fegaussianblur" => {
+                let nums = svg_attr(el, "stdDeviation")
+                    .and_then(parse_numbers)
+                    .unwrap_or_default();
+                let (sx, sy) = match nums.as_slice() {
+                    &[s] => (s.max(0.0), s.max(0.0)),
+                    &[sx, sy, ..] => (sx.max(0.0), sy.max(0.0)),
+                    [] => (0.0, 0.0),
+                };
+                FilterOp::GaussianBlur {
+                    sigma_x: sx,
+                    sigma_y: sy,
+                }
+            }
+            "fedropshadow" => {
+                let dx = svg_attr(el, "dx").and_then(parse_number).unwrap_or(2.0);
+                let dy = svg_attr(el, "dy").and_then(parse_number).unwrap_or(2.0);
+                let sigma = svg_attr(el, "stdDeviation")
+                    .and_then(parse_numbers)
+                    .and_then(|v| v.first().copied())
+                    .unwrap_or(2.0)
+                    .max(0.0);
+                let color = parse_filter_color(el, &filter_style);
+                FilterOp::DropShadow {
+                    dx,
+                    dy,
+                    sigma,
+                    color,
+                }
+            }
+            "feoffset" => FilterOp::Offset {
+                dx: svg_attr(el, "dx").and_then(parse_number).unwrap_or(0.0),
+                dy: svg_attr(el, "dy").and_then(parse_number).unwrap_or(0.0),
+            },
+            "feflood" => FilterOp::Flood {
+                color: parse_filter_color(el, &filter_style),
+            },
+            "fecolormatrix" => {
+                let kind = svg_attr(el, "type")
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .unwrap_or_else(|| "matrix".to_string());
+                let nums = svg_attr(el, "values")
+                    .and_then(parse_numbers)
+                    .unwrap_or_default();
+                let matrix = match kind.as_str() {
+                    "saturate" => svg_saturate_matrix(nums.first().copied().unwrap_or(1.0)),
+                    "huerotate" => svg_hue_rotate_matrix(nums.first().copied().unwrap_or(0.0)),
+                    "luminancetoalpha" => [
+                        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                        0.2126, 0.7152, 0.0722, 0.0, 0.0,
+                    ],
+                    _ if nums.len() == 20 => nums.try_into().unwrap_or([0.0; 20]),
+                    _ => [
+                        1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
+                        0.0, 0.0, 0.0, 1.0, 0.0,
+                    ],
+                };
+                FilterOp::ColorMatrix(matrix)
+            }
+            "fecomposite" => {
+                let in2 = svg_attr(el, "in2").map(|s| s.trim().to_string());
+                let op = match svg_attr(el, "operator")
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .as_deref()
+                {
+                    Some("in") => CompositeOp::In,
+                    Some("out") => CompositeOp::Out,
+                    Some("atop") => CompositeOp::Atop,
+                    Some("xor") => CompositeOp::Xor,
+                    Some("arithmetic") => CompositeOp::Arithmetic,
+                    _ => CompositeOp::Over,
+                };
+                let k = [
+                    svg_attr(el, "k1").and_then(parse_number).unwrap_or(0.0),
+                    svg_attr(el, "k2").and_then(parse_number).unwrap_or(0.0),
+                    svg_attr(el, "k3").and_then(parse_number).unwrap_or(0.0),
+                    svg_attr(el, "k4").and_then(parse_number).unwrap_or(0.0),
+                ];
+                FilterOp::Composite { in2, op, k }
+            }
+            "feblend" => {
+                let in2 = svg_attr(el, "in2").map(|s| s.trim().to_string());
+                let mode = match svg_attr(el, "mode")
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .as_deref()
+                {
+                    Some("multiply") => BlendMode::Multiply,
+                    Some("screen") => BlendMode::Screen,
+                    Some("darken") => BlendMode::Darken,
+                    Some("lighten") => BlendMode::Lighten,
+                    _ => BlendMode::Normal,
+                };
+                FilterOp::Blend { in2, mode }
+            }
+            "femerge" => {
+                let nodes = walk
+                    .document
+                    .element_children(child)
+                    .filter_map(|node_id| {
+                        let node_el = walk.document.element(node_id)?;
+                        (node_el.namespace == Namespace::Svg
+                            && node_el.name.eq_ignore_ascii_case("femergenode"))
+                        .then(|| svg_attr(node_el, "in").map(|s| s.trim().to_string()))
+                    })
+                    .collect::<Vec<_>>();
+                FilterOp::Merge(nodes)
+            }
+            _ => continue,
+        };
+        primitives.push(FilterPrimitive { input, result, op });
+    }
+    (!primitives.is_empty()).then_some((primitives, region))
 }
 
 // paints the scene into the image, with `transform` mapping the scene's border box space to
@@ -1412,6 +2836,496 @@ fn paint_items(items: &[Item], image: &mut Image, transform: Affine, fade: f32, 
                     }
                 }
             }
+            Item::Clip { region, children } => {
+                let size = (image.width, image.height);
+                let Some(mask) = rasterize_clip_region(region, transform, size) else {
+                    continue;
+                };
+                let mut layer = Image::new(image.width, image.height);
+                paint_items(children, &mut layer, transform, 1.0, layers + 1);
+                for (index, color) in layer.pixels.iter().enumerate() {
+                    let cov = mask[index];
+                    if color.alpha > 0 && cov > 0 {
+                        let x = (index % image.width as usize) as i32;
+                        let y = (index / image.width as usize) as i32;
+                        let alpha = fade * (f32::from(cov) / 255.0);
+                        image.blend_pixel(x, y, color.scale_alpha(alpha));
+                    }
+                }
+            }
+            Item::Mask {
+                alpha_mode,
+                region,
+                mask,
+                children,
+            } => {
+                let mut layer = Image::new(image.width, image.height);
+                paint_items(children, &mut layer, transform, 1.0, layers + 1);
+                let mut mask_image = Image::new(image.width, image.height);
+                paint_items(mask, &mut mask_image, transform, 1.0, layers + 1);
+                let region_inv = region.and_then(|(ext, xform)| {
+                    invert(multiply(transform, xform)).map(|inv| (ext, inv))
+                });
+                let width = image.width as usize;
+                for (index, color) in layer.pixels.iter().enumerate() {
+                    if color.alpha == 0 {
+                        continue;
+                    }
+                    let x = (index % width) as i32;
+                    let y = (index / width) as i32;
+                    if let Some((ext, inv)) = region_inv {
+                        let p = map(inv, (x as f32 + 0.5, y as f32 + 0.5));
+                        if p.0 < ext[0] || p.0 > ext[2] || p.1 < ext[1] || p.1 > ext[3] {
+                            continue;
+                        }
+                    }
+                    let m = mask_image.pixels[index];
+                    if m.alpha == 0 {
+                        continue;
+                    }
+                    let ma = f32::from(m.alpha) / 255.0;
+                    let factor = if *alpha_mode {
+                        ma
+                    } else {
+                        let lum = (0.2126 * f32::from(m.red)
+                            + 0.7152 * f32::from(m.green)
+                            + 0.0722 * f32::from(m.blue))
+                            / 255.0;
+                        (lum * ma).clamp(0.0, 1.0)
+                    };
+                    if factor > 0.0 {
+                        image.blend_pixel(x, y, color.scale_alpha(fade * factor));
+                    }
+                }
+            }
+            Item::Filter {
+                primitives,
+                region,
+                user_to_scene,
+                children,
+            } => {
+                let mut layer = Image::new(image.width, image.height);
+                paint_items(children, &mut layer, transform, 1.0, layers + 1);
+                let full = multiply(transform, *user_to_scene);
+                let scale = full[0].hypot(full[1]).max(full[2].hypot(full[3])).max(1e-3);
+                let filtered = run_svg_filter(
+                    primitives,
+                    &layer,
+                    scale,
+                    region.and_then(|(ext, xform)| {
+                        invert(multiply(transform, xform)).map(|inv| (ext, inv))
+                    }),
+                );
+                blend_premul_onto_image(&filtered, image, fade);
+            }
+        }
+    }
+}
+
+fn rasterize_clip_region(
+    region: &ClipRegion,
+    transform: Affine,
+    size: (u32, u32),
+) -> Option<Vec<u8>> {
+    if region.shapes.is_empty() {
+        return None;
+    }
+    let width = size.0 as usize;
+    let total = width.checked_mul(size.1 as usize)?;
+    let mut mask = vec![0_u8; total];
+    let mut any = false;
+    for (path, shape_xform, even_odd) in &region.shapes {
+        let matrix = multiply(transform, *shape_xform);
+        let Some(cov) = path_coverage(path, matrix, None, *even_odd, size) else {
+            continue;
+        };
+        any = true;
+        for (i, &val) in cov.values.iter().enumerate() {
+            if val == 0 {
+                continue;
+            }
+            let x = cov.left + (i % cov.width) as i32;
+            let y = cov.top + (i / cov.width) as i32;
+            if x < 0 || y < 0 || x >= size.0 as i32 || y >= size.1 as i32 {
+                continue;
+            }
+            let idx = y as usize * width + x as usize;
+            let cur = u32::from(mask[idx]);
+            let add = u32::from(val);
+            mask[idx] = (cur + add - (cur * add + 127) / 255).min(255) as u8;
+        }
+    }
+    if !any {
+        return None;
+    }
+    if let Some(nested) = &region.nested {
+        let nested_mask = rasterize_clip_region(nested, transform, size)?;
+        for (dst, src) in mask.iter_mut().zip(nested_mask) {
+            *dst = ((u32::from(*dst) * u32::from(src) + 127) / 255) as u8;
+        }
+    }
+    Some(mask)
+}
+
+fn image_to_premul(image: &Image) -> Vec<u8> {
+    let mut out = Vec::with_capacity(image.pixels.len() * 4);
+    for color in &image.pixels {
+        let a = u32::from(color.alpha);
+        out.push(((u32::from(color.red) * a + 127) / 255) as u8);
+        out.push(((u32::from(color.green) * a + 127) / 255) as u8);
+        out.push(((u32::from(color.blue) * a + 127) / 255) as u8);
+        out.push(color.alpha);
+    }
+    out
+}
+
+fn blend_premul_onto_image(premul: &[u8], image: &mut Image, fade: f32) {
+    let width = image.width as usize;
+    for (index, pixel) in premul.as_chunks::<4>().0.iter().enumerate() {
+        let a = pixel[3];
+        if a == 0 {
+            continue;
+        }
+        let inv = 255.0 / f32::from(a);
+        let straight = Color {
+            red: (f32::from(pixel[0]) * inv).round().clamp(0.0, 255.0) as u8,
+            green: (f32::from(pixel[1]) * inv).round().clamp(0.0, 255.0) as u8,
+            blue: (f32::from(pixel[2]) * inv).round().clamp(0.0, 255.0) as u8,
+            alpha: a,
+        };
+        let x = (index % width) as i32;
+        let y = (index / width) as i32;
+        image.blend_pixel(x, y, straight.scale_alpha(fade));
+    }
+}
+
+fn source_alpha_of(source_graphic: &[u8]) -> Vec<u8> {
+    let mut out = vec![0_u8; source_graphic.len()];
+    for (dst, src) in out
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(source_graphic.as_chunks::<4>().0)
+    {
+        dst[3] = src[3];
+    }
+    out
+}
+
+fn run_svg_filter(
+    primitives: &[FilterPrimitive],
+    source: &Image,
+    scale: f32,
+    region_inv: Option<(Extent, Affine)>,
+) -> Vec<u8> {
+    let width = source.width as usize;
+    let height = source.height as usize;
+    let total_bytes = width * height * 4;
+    let source_graphic = image_to_premul(source);
+    let mut named: HashMap<String, Vec<u8>> = HashMap::default();
+    let mut last = source_graphic.clone();
+    let resolve_input =
+        |name: Option<&str>, last: &[u8], named: &HashMap<String, Vec<u8>>| -> Vec<u8> {
+            match name {
+                None | Some("") => last.to_vec(),
+                Some("SourceGraphic") => source_graphic.clone(),
+                Some("SourceAlpha") => source_alpha_of(&source_graphic),
+                Some(key) => named.get(key).cloned().unwrap_or_else(|| last.to_vec()),
+            }
+        };
+    for primitive in primitives {
+        let mut out = match &primitive.op {
+            FilterOp::GaussianBlur { sigma_x, sigma_y } => {
+                let mut buf = resolve_input(primitive.input.as_deref(), &last, &named);
+                crate::filter::blur_xy(&mut buf, (width, height), sigma_x * scale, sigma_y * scale);
+                buf
+            }
+            FilterOp::DropShadow {
+                dx,
+                dy,
+                sigma,
+                color,
+            } => {
+                let mut buf = resolve_input(primitive.input.as_deref(), &last, &named);
+                let shift = ((dx * scale).round() as isize, (dy * scale).round() as isize);
+                crate::filter::apply_drop_shadow(
+                    &mut buf,
+                    (width, height),
+                    shift,
+                    sigma * scale,
+                    *color,
+                );
+                buf
+            }
+            FilterOp::Offset { dx, dy } => {
+                let src = resolve_input(primitive.input.as_deref(), &last, &named);
+                let shift_x = (dx * scale).round() as isize;
+                let shift_y = (dy * scale).round() as isize;
+                let mut buf = vec![0_u8; total_bytes];
+                for y in 0..height {
+                    let sy = y as isize - shift_y;
+                    if !(0..height as isize).contains(&sy) {
+                        continue;
+                    }
+                    for x in 0..width {
+                        let sx = x as isize - shift_x;
+                        if !(0..width as isize).contains(&sx) {
+                            continue;
+                        }
+                        let dst_i = (y * width + x) * 4;
+                        let src_i = (sy as usize * width + sx as usize) * 4;
+                        buf[dst_i..dst_i + 4].copy_from_slice(&src[src_i..src_i + 4]);
+                    }
+                }
+                buf
+            }
+            FilterOp::Flood { color } => {
+                let a = u32::from(color.alpha);
+                let px = [
+                    ((u32::from(color.red) * a + 127) / 255) as u8,
+                    ((u32::from(color.green) * a + 127) / 255) as u8,
+                    ((u32::from(color.blue) * a + 127) / 255) as u8,
+                    color.alpha,
+                ];
+                let mut buf = vec![0_u8; total_bytes];
+                for dst in buf.as_chunks_mut::<4>().0 {
+                    *dst = px;
+                }
+                buf
+            }
+            FilterOp::ColorMatrix(matrix) => {
+                let mut buf = resolve_input(primitive.input.as_deref(), &last, &named);
+                crate::filter::apply_color_matrix(&mut buf, matrix);
+                buf
+            }
+            FilterOp::Composite { in2, op, k } => {
+                let in1 = resolve_input(primitive.input.as_deref(), &last, &named);
+                let in2 = resolve_input(in2.as_deref(), &last, &named);
+                let mut buf = vec![0_u8; total_bytes];
+                for ((dst, p1), p2) in buf
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(in1.as_chunks::<4>().0)
+                    .zip(in2.as_chunks::<4>().0)
+                {
+                    let a1 = f32::from(p1[3]) / 255.0;
+                    let a2 = f32::from(p2[3]) / 255.0;
+                    for c in 0..4 {
+                        let c1 = f32::from(p1[c]) / 255.0;
+                        let c2 = f32::from(p2[c]) / 255.0;
+                        let v = match op {
+                            CompositeOp::Over => c1 + c2 * (1.0 - a1),
+                            CompositeOp::In => c1 * a2,
+                            CompositeOp::Out => c1 * (1.0 - a2),
+                            CompositeOp::Atop => c1 * a2 + c2 * (1.0 - a1),
+                            CompositeOp::Xor => c1 * (1.0 - a2) + c2 * (1.0 - a1),
+                            CompositeOp::Arithmetic => {
+                                k[0] * c1 * c2 + k[1] * c1 + k[2] * c2 + k[3]
+                            }
+                        };
+                        dst[c] = (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                    }
+                }
+                buf
+            }
+            FilterOp::Blend { in2, mode } => {
+                let in1 = resolve_input(primitive.input.as_deref(), &last, &named);
+                let in2 = resolve_input(in2.as_deref(), &last, &named);
+                let mut buf = vec![0_u8; total_bytes];
+                for ((dst, p1), p2) in buf
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(in1.as_chunks::<4>().0)
+                    .zip(in2.as_chunks::<4>().0)
+                {
+                    let a1 = f32::from(p1[3]) / 255.0;
+                    let a2 = f32::from(p2[3]) / 255.0;
+                    let out_a = (a1 + a2 - a1 * a2).clamp(0.0, 1.0);
+                    for c in 0..3 {
+                        let c1 = f32::from(p1[c]) / 255.0;
+                        let c2 = f32::from(p2[c]) / 255.0;
+                        let v = match mode {
+                            BlendMode::Normal => c1 + c2 * (1.0 - a1),
+                            BlendMode::Multiply => (1.0 - a1) * c2 + (1.0 - a2) * c1 + c1 * c2,
+                            BlendMode::Screen => c1 + c2 - c1 * c2,
+                            BlendMode::Darken => (c1 + (1.0 - a1) * c2).min(c2 + (1.0 - a2) * c1),
+                            BlendMode::Lighten => (c1 + (1.0 - a1) * c2).max(c2 + (1.0 - a2) * c1),
+                        };
+                        dst[c] = (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                    }
+                    dst[3] = (out_a * 255.0 + 0.5) as u8;
+                }
+                buf
+            }
+            FilterOp::Merge(nodes) => {
+                let mut buf = vec![0_u8; total_bytes];
+                for node_in in nodes {
+                    let src = resolve_input(node_in.as_deref(), &last, &named);
+                    for (dst, p) in buf
+                        .as_chunks_mut::<4>()
+                        .0
+                        .iter_mut()
+                        .zip(src.as_chunks::<4>().0)
+                    {
+                        let sa = u32::from(p[3]);
+                        if sa == 0 {
+                            continue;
+                        }
+                        let inv = 255 - sa;
+                        for c in 0..4 {
+                            dst[c] = (u32::from(p[c]) + (u32::from(dst[c]) * inv + 127) / 255)
+                                .min(255) as u8;
+                        }
+                    }
+                }
+                buf
+            }
+        };
+        if let Some((ext, inv)) = region_inv {
+            for y in 0..height {
+                for x in 0..width {
+                    let p = map(inv, (x as f32 + 0.5, y as f32 + 0.5));
+                    if p.0 < ext[0] || p.0 > ext[2] || p.1 < ext[1] || p.1 > ext[3] {
+                        let i = (y * width + x) * 4;
+                        out[i..i + 4].fill(0);
+                    }
+                }
+            }
+        }
+        if let Some(name) = &primitive.result {
+            named.insert(name.clone(), out.clone());
+        }
+        last = out;
+    }
+    last
+}
+
+fn sample_gradient(gradient: &ResolvedGradient, device_to_grad: Affine, x: i32, y: i32) -> Color {
+    let (gx, gy) = map(device_to_grad, (x as f32 + 0.5, y as f32 + 0.5));
+    let raw_t = match gradient.kind {
+        GradientKind::Linear { x1, y1, x2, y2 } => {
+            let (dx, dy) = (x2 - x1, y2 - y1);
+            let len2 = dx * dx + dy * dy;
+            if len2 <= 1e-12 {
+                1.0
+            } else {
+                ((gx - x1) * dx + (gy - y1) * dy) / len2
+            }
+        }
+        GradientKind::Radial {
+            cx,
+            cy,
+            r,
+            fx,
+            fy,
+            fr,
+        } => {
+            if (fx - cx).abs() < 1e-6 && (fy - cy).abs() < 1e-6 && fr.abs() < 1e-6 {
+                if r <= 1e-6 {
+                    1.0
+                } else {
+                    (gx - cx).hypot(gy - cy) / r
+                }
+            } else {
+                let (dr, dcx, dcy) = (r - fr, cx - fx, cy - fy);
+                let (px, py) = (gx - fx, gy - fy);
+                let a = dcx * dcx + dcy * dcy - dr * dr;
+                let b = -2.0 * (px * dcx + py * dcy + fr * dr);
+                let c = px * px + py * py - fr * fr;
+                if a.abs() < 1e-9 {
+                    if b.abs() < 1e-9 { 1.0 } else { -c / b }
+                } else {
+                    let disc = b * b - 4.0 * a * c;
+                    if disc < 0.0 {
+                        return Color::transparent();
+                    }
+                    let root = disc.sqrt();
+                    let t1 = (-b + root) / (2.0 * a);
+                    let t2 = (-b - root) / (2.0 * a);
+                    let (hi, lo) = (t1.max(t2), t1.min(t2));
+                    if fr + hi * dr >= 0.0 {
+                        hi
+                    } else if fr + lo * dr >= 0.0 {
+                        lo
+                    } else {
+                        return Color::transparent();
+                    }
+                }
+            }
+        }
+    };
+    let t = match gradient.spread {
+        SpreadMethod::Pad => raw_t.clamp(0.0, 1.0),
+        SpreadMethod::Repeat => raw_t.rem_euclid(1.0),
+        SpreadMethod::Reflect => {
+            let m = raw_t.rem_euclid(2.0);
+            if m > 1.0 { 2.0 - m } else { m }
+        }
+    };
+    let stops = &gradient.stops;
+    let color = if t <= stops[0].0 {
+        stops[0].1
+    } else if t >= stops[stops.len() - 1].0 {
+        stops[stops.len() - 1].1
+    } else {
+        let mut chosen = stops[stops.len() - 1].1;
+        for window in stops.windows(2) {
+            let ((o0, c0), (o1, c1)) = (window[0], window[1]);
+            if t >= o0 && t <= o1 {
+                let span = o1 - o0;
+                let u = if span <= 1e-6 { 1.0 } else { (t - o0) / span };
+                let lerp = |a: u8, b: u8| -> u8 {
+                    (f32::from(a) + (f32::from(b) - f32::from(a)) * u)
+                        .round()
+                        .clamp(0.0, 255.0) as u8
+                };
+                chosen = Color {
+                    red: lerp(c0.red, c1.red),
+                    green: lerp(c0.green, c1.green),
+                    blue: lerp(c0.blue, c1.blue),
+                    alpha: lerp(c0.alpha, c1.alpha),
+                };
+                break;
+            }
+        }
+        chosen
+    };
+    color.scale_alpha(gradient.opacity)
+}
+
+fn fill_edges_paint(
+    image: &mut Image,
+    edges: &[crate::font::Segment],
+    even_odd: bool,
+    paint: &FillPaint,
+    shape_to_device: Affine,
+    fade: f32,
+) {
+    match paint {
+        FillPaint::Solid(color) => fill_edges(image, edges, even_odd, color.scale_alpha(fade)),
+        FillPaint::Gradient(gradient) => {
+            if edges.is_empty() || fade <= 0.0 || gradient.opacity <= 0.0 {
+                return;
+            }
+            let Some(device_to_grad) = invert(multiply(shape_to_device, gradient.to_user)) else {
+                return;
+            };
+            let Some(cov) = edge_coverage(edges, even_odd, (image.width, image.height)) else {
+                return;
+            };
+            for (index, &value) in cov.values.iter().enumerate() {
+                if value == 0 {
+                    continue;
+                }
+                let x = cov.left + (index % cov.width) as i32;
+                let y = cov.top + (index / cov.width) as i32;
+                let color = sample_gradient(gradient, device_to_grad, x, y);
+                if color.alpha > 0 {
+                    image.blend_pixel(x, y, color.scale_alpha(fade * f32::from(value) / 255.0));
+                }
+            }
         }
     }
 }
@@ -1419,19 +3333,19 @@ fn paint_items(items: &[Item], image: &mut Image, transform: Affine, fade: f32, 
 fn paint_shape(shape: &Shape, image: &mut Image, transform: Affine, fade: f32) {
     let matrix = multiply(transform, shape.transform);
     let subpaths = flatten(&shape.path, matrix);
-    if let Some((color, even_odd)) = shape.fill {
+    if let Some((paint, even_odd)) = &shape.fill {
         let mut edges = Vec::new();
         for (points, _) in &subpaths {
             let device = points.iter().map(|&point| map(matrix, point));
             let next = device.clone().cycle().skip(1);
             edges.extend(device.zip(next));
         }
-        fill_edges(image, &edges, even_odd, color.scale_alpha(fade));
+        fill_edges_paint(image, &edges, *even_odd, paint, matrix, fade);
     }
-    if let Some(stroke) = shape.stroke {
+    if let Some(stroke) = &shape.stroke {
         let scale_of = |matrix: Affine| matrix[0].hypot(matrix[1]).max(matrix[2].hypot(matrix[3]));
         // a non-scaling stroke is outlined around the path as it lands on the image
-        let (stroke, subpaths, matrix) = if stroke.non_scaling {
+        let (stroke_local, subpaths, stroke_matrix) = if stroke.non_scaling {
             let landed = subpaths
                 .iter()
                 .map(|(points, closed)| {
@@ -1439,28 +3353,40 @@ fn paint_shape(shape: &Shape, image: &mut Image, transform: Affine, fade: f32) {
                     (points.collect::<Vec<_>>(), *closed)
                 })
                 .collect::<Vec<_>>();
-            let stroke = Stroke {
-                width: stroke.width * scale_of(transform),
-                ..stroke
-            };
-            (stroke, landed, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0])
+            let scale = scale_of(transform);
+            let mut scaled = stroke.clone();
+            scaled.width *= scale;
+            scaled.dash.iter_mut().for_each(|v| *v *= scale);
+            scaled.dash_offset *= scale;
+            (scaled, landed, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0])
         } else {
-            (stroke, subpaths, matrix)
+            (stroke.clone(), subpaths, matrix)
         };
-        let disc_steps = disc_steps(stroke.width / 2.0 * scale_of(matrix));
+        let disc_steps = disc_steps(stroke_local.width / 2.0 * scale_of(stroke_matrix));
         let mut polygons = Vec::new();
         for (points, closed) in &subpaths {
-            stroke_polygons(points, *closed, &stroke, disc_steps, &mut polygons);
+            if stroke_local.dash.is_empty() || points.len() < 2 {
+                stroke_polygons(points, *closed, &stroke_local, disc_steps, &mut polygons);
+            } else {
+                for piece in dashed(
+                    points,
+                    *closed,
+                    &stroke_local.dash,
+                    stroke_local.dash_offset,
+                ) {
+                    stroke_polygons(&piece, false, &stroke_local, disc_steps, &mut polygons);
+                }
+            }
         }
         let mut edges = Vec::new();
         for polygon in polygons {
             let device = polygon
                 .into_iter()
-                .map(|point| map(matrix, point))
+                .map(|point| map(stroke_matrix, point))
                 .collect::<Vec<_>>();
             crate::font::push_polygon(&mut edges, &device);
         }
-        fill_edges(image, &edges, false, stroke.color.scale_alpha(fade));
+        fill_edges_paint(image, &edges, false, &stroke.paint, matrix, fade);
     }
 }
 
@@ -1562,12 +3488,14 @@ pub(crate) fn path_coverage(
         }
         Some(pen) => {
             let stroke = Stroke {
-                color: Color::BLACK,
+                paint: FillPaint::Solid(Color::BLACK),
                 width: pen.width,
                 non_scaling: false,
                 cap: pen.cap,
                 join: pen.join,
                 miter_limit: pen.miter_limit,
+                dash: Vec::new(),
+                dash_offset: 0.0,
             };
             let scale = matrix[0].hypot(matrix[1]).max(matrix[2].hypot(matrix[3]));
             let mut polygons = Vec::new();
@@ -2116,5 +4044,46 @@ mod tests {
         assert_eq!(coverage(&[half, half], 2, 1), vec![128, 128]);
         let band: &[Point] = &[(0.0, 0.85), (1.0, 0.85), (1.0, 2.15), (0.0, 2.15)];
         assert_eq!(coverage(&[band], 1, 3), vec![64, 255, 64]);
+    }
+
+    #[test]
+    fn parses_url_refs_dasharrays_and_gradient_spread_methods() {
+        let id = parse_url_ref("url(#MyGrad)").expect("unquoted url ref");
+        assert_eq!(ref_name(id).as_deref(), Some("MyGrad"));
+        assert_eq!(parse_url_ref("url('#MyGrad')"), Some(id));
+        assert_eq!(parse_url_ref("url(\"#MyGrad\")"), Some(id));
+        assert_eq!(parse_url_ref("url(image.png)"), None);
+        assert_eq!(parse_url_ref("url(#MyGrad) red"), None);
+
+        // odd-length stroke-dasharray doubles per svg 2
+        let odd = parse_dasharray("5, 2, 1").expect("odd dasharray");
+        assert_eq!(
+            dash_values(odd).as_deref(),
+            Some(&[5.0, 2.0, 1.0, 5.0, 2.0, 1.0][..])
+        );
+        assert_eq!(parse_dasharray("none"), Some(0));
+        assert_eq!(parse_dasharray("-4 4"), None);
+
+        let grad = ResolvedGradient {
+            kind: GradientKind::Linear {
+                x1: 0.0,
+                y1: 0.0,
+                x2: 10.0,
+                y2: 0.0,
+            },
+            to_user: IDENTITY,
+            spread: SpreadMethod::Reflect,
+            stops: vec![
+                (0.0, Color::opaque(255, 0, 0)),
+                (1.0, Color::opaque(0, 0, 255)),
+            ],
+            opacity: 1.0,
+        };
+        // at x = 15 (t = 1.55), reflect maps 1.55 -> 0.45 (midpoint blend)
+        let reflected = sample_gradient(&grad, IDENTITY, 15, 0);
+        assert!(reflected.red > 100 && reflected.blue > 100, "{reflected:?}");
+        // at x = 19 (t = 1.95), reflect maps back near red
+        let back_red = sample_gradient(&grad, IDENTITY, 19, 0);
+        assert!(back_red.red > 220 && back_red.blue < 35, "{back_red:?}");
     }
 }

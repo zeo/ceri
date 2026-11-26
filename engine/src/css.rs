@@ -2676,10 +2676,7 @@ impl Style {
             contain_intrinsic: None,
             cursor: parent_text.cursor,
             drag_region: parent_text.drag_region,
-            svg: crate::svg::Presentation {
-                non_scaling_stroke: false,
-                ..parent_text.svg
-            },
+            svg: parent_text.svg.inherited(),
             pointer_events: parent_text.pointer_events,
             selectable: parent_text.selectable,
             keep_colors: parent_text.keep_colors,
@@ -2855,6 +2852,8 @@ pub struct Stylesheet {
     // the pseudo-elements some rule styles, so the rest are not cascaded for nothing
     styled_pseudo_elements: Vec<PseudoElement>,
     font_faces: Vec<FontFaceRule>,
+    // enclosing @scope chains referenced by Rule.scopes (1-based; empty for unscoped sheets)
+    scope_chains: Vec<Box<[Rc<ScopeBlock>]>>,
 }
 
 // a compound that carries :hover: the tag, id and classes an element needs to match it, and
@@ -2867,21 +2866,80 @@ struct HoverUse {
     subject: bool,
 }
 
-fn hover_uses(rules: &[Rule]) -> Option<Vec<HoverUse>> {
+fn rule_scope_slice<'a>(
+    rule: &Rule,
+    scope_chains: &'a [Box<[Rc<ScopeBlock>]>],
+) -> &'a [Rc<ScopeBlock>] {
+    if rule.scopes == 0 {
+        &[]
+    } else {
+        scope_chains
+            .get(rule.scopes as usize - 1)
+            .map_or(&[], Box::as_ref)
+    }
+}
+
+fn all_rule_selectors<'a>(
+    rules: &'a [Rule],
+    scope_chains: &'a [Box<[Rc<ScopeBlock>]>],
+) -> impl Iterator<Item = &'a Selector> {
+    rules.iter().flat_map(|rule| {
+        rule.selectors.iter().chain(
+            rule_scope_slice(rule, scope_chains)
+                .iter()
+                .flat_map(|scope| {
+                    scope
+                        .start
+                        .iter()
+                        .flatten()
+                        .chain(scope.end.iter().flatten())
+                }),
+        )
+    })
+}
+
+fn hover_uses(rules: &[Rule], scope_chains: &[Box<[Rc<ScopeBlock>]>]) -> Option<Vec<HoverUse>> {
     let mut uses = Vec::new();
-    for selector in rules.iter().flat_map(|rule| &rule.selectors) {
-        for (index, part) in selector.parts.iter().enumerate() {
-            let compound = &part.compound;
-            for class in &compound.pseudo_classes {
-                if matches!(class, PseudoClass::Hover) {
-                    uses.push(HoverUse {
-                        tag: compound.tag.clone(),
-                        id: compound.id.clone(),
-                        classes: compound.classes.clone(),
-                        subject: index + 1 == selector.parts.len(),
-                    });
-                } else if class.inner().into_iter().any(Selector::mentions_hover) {
-                    return None;
+    for rule in rules {
+        for selector in &rule.selectors {
+            for (index, part) in selector.parts.iter().enumerate() {
+                let compound = &part.compound;
+                for class in &compound.pseudo_classes {
+                    if matches!(class, PseudoClass::Hover) {
+                        uses.push(HoverUse {
+                            tag: compound.tag.clone(),
+                            id: compound.id.clone(),
+                            classes: compound.classes.clone(),
+                            subject: index + 1 == selector.parts.len(),
+                        });
+                    } else if class.inner().into_iter().any(Selector::mentions_hover) {
+                        return None;
+                    }
+                }
+            }
+        }
+        // a :hover on a scope root or limit affects every descendant of that element
+        for scope in rule_scope_slice(rule, scope_chains) {
+            for selector in scope
+                .start
+                .iter()
+                .flatten()
+                .chain(scope.end.iter().flatten())
+            {
+                for part in &selector.parts {
+                    let compound = &part.compound;
+                    for class in &compound.pseudo_classes {
+                        if matches!(class, PseudoClass::Hover) {
+                            uses.push(HoverUse {
+                                tag: compound.tag.clone(),
+                                id: compound.id.clone(),
+                                classes: compound.classes.clone(),
+                                subject: false,
+                            });
+                        } else if class.inner().into_iter().any(Selector::mentions_hover) {
+                            return None;
+                        }
+                    }
                 }
             }
         }
@@ -2901,9 +2959,9 @@ fn media_lists(rules: &[Rule]) -> Vec<Rc<crate::media::MediaQueryList>> {
     lists
 }
 
-fn has_anchors(rules: &[Rule]) -> Option<Vec<HoverUse>> {
+fn has_anchors(rules: &[Rule], scope_chains: &[Box<[Rc<ScopeBlock>]>]) -> Option<Vec<HoverUse>> {
     let mut anchors = Vec::new();
-    for selector in rules.iter().flat_map(|rule| &rule.selectors) {
+    for selector in all_rule_selectors(rules, scope_chains) {
         for part in &selector.parts {
             let compound = &part.compound;
             for class in &compound.pseudo_classes {
@@ -2942,11 +3000,8 @@ fn next_identity() -> u64 {
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
-fn reads_unversioned(rules: &[Rule]) -> bool {
-    rules
-        .iter()
-        .flat_map(|rule| &rule.selectors)
-        .any(Selector::reads_unversioned)
+fn reads_unversioned(rules: &[Rule], scope_chains: &[Box<[Rc<ScopeBlock>]>]) -> bool {
+    all_rule_selectors(rules, scope_chains).any(Selector::reads_unversioned)
 }
 
 // how far past an element's own subtree a change to its attributes can restyle, so a layout
@@ -2962,18 +3017,19 @@ pub(crate) enum SelectorReach {
     Anywhere,
 }
 
-fn selector_reach(rules: &[Rule]) -> SelectorReach {
-    rules
-        .iter()
-        .flat_map(|rule| &rule.selectors)
+fn selector_reach(rules: &[Rule], scope_chains: &[Box<[Rc<ScopeBlock>]>]) -> SelectorReach {
+    all_rule_selectors(rules, scope_chains)
         .map(Selector::reach)
         .max()
         .unwrap_or_default()
 }
 
-fn sibling_keys(rules: &[Rule]) -> std::collections::BTreeSet<String> {
+fn sibling_keys(
+    rules: &[Rule],
+    scope_chains: &[Box<[Rc<ScopeBlock>]>],
+) -> std::collections::BTreeSet<String> {
     let mut keys = std::collections::BTreeSet::new();
-    for selector in rules.iter().flat_map(|rule| &rule.selectors) {
+    for selector in all_rule_selectors(rules, scope_chains) {
         selector.sibling_keys(&mut keys);
     }
     keys
@@ -3992,7 +4048,7 @@ fn collect_shadow_selectors(rules: &[Rule]) -> (ShadowSelectors, ShadowSelectors
 impl Stylesheet {
     pub fn parse(source: &str) -> Result<Self, String> {
         let (source, shifts) = strip_comments(source);
-        let (mut rules, keyframes, font_faces) = parse_stylesheet(&source, None)?;
+        let (mut rules, keyframes, font_faces, scope_chains) = parse_stylesheet(&source, None)?;
         unshift_rules(&mut rules, &shifts);
         let index = RuleIndex::build(&rules);
         let (slotted_selectors, part_selectors) = collect_shadow_selectors(&rules);
@@ -4001,10 +4057,16 @@ impl Stylesheet {
         let custom_rules = custom_property_rules(&rules);
         let has_custom_properties = !custom_rules.is_empty();
         let custom_props_read_unversioned = custom_rules.iter().any(|&index| {
-            rules[index]
-                .selectors
-                .iter()
-                .any(Selector::reads_unversioned)
+            let rule = &rules[index];
+            rule.selectors.iter().any(Selector::reads_unversioned)
+                || rule_scope_slice(rule, &scope_chains).iter().any(|scope| {
+                    scope
+                        .start
+                        .iter()
+                        .flatten()
+                        .chain(scope.end.iter().flatten())
+                        .any(Selector::reads_unversioned)
+                })
         });
         let custom_prop_index = RuleIndex::build_subset(&rules, &custom_rules);
         let content_rules = generated_content_rules(&rules);
@@ -4033,13 +4095,13 @@ impl Stylesheet {
         let styled_pseudo = styled_pseudo_elements(&rules);
         Ok(Self {
             identity: next_identity(),
-            hovers: hover_uses(&rules),
-            has_anchors: has_anchors(&rules),
+            hovers: hover_uses(&rules, &scope_chains),
+            has_anchors: has_anchors(&rules, &scope_chains),
             media: media_lists(&rules),
-            reads_unversioned: reads_unversioned(&rules),
+            reads_unversioned: reads_unversioned(&rules, &scope_chains),
             custom_props_read_unversioned,
-            reach: selector_reach(&rules),
-            sibling_keys: sibling_keys(&rules),
+            reach: selector_reach(&rules, &scope_chains),
+            sibling_keys: sibling_keys(&rules, &scope_chains),
             cascades: RefCell::default(),
             rules,
             keyframes,
@@ -4057,6 +4119,7 @@ impl Stylesheet {
             shadow_sheets: RefCell::default(),
             styled_pseudo_elements: styled_pseudo,
             font_faces,
+            scope_chains,
         })
     }
 
@@ -4064,7 +4127,7 @@ impl Stylesheet {
     pub fn parse_recovering(source: &str) -> (Self, Vec<String>) {
         let (source, shifts) = strip_comments(source);
         let mut dropped = Vec::new();
-        let (mut rules, keyframes, font_faces) =
+        let (mut rules, keyframes, font_faces, scope_chains) =
             parse_stylesheet(&source, Some(&mut dropped)).unwrap_or_default();
         unshift_rules(&mut rules, &shifts);
         let index = RuleIndex::build(&rules);
@@ -4074,10 +4137,16 @@ impl Stylesheet {
         let custom_rules = custom_property_rules(&rules);
         let has_custom_properties = !custom_rules.is_empty();
         let custom_props_read_unversioned = custom_rules.iter().any(|&index| {
-            rules[index]
-                .selectors
-                .iter()
-                .any(Selector::reads_unversioned)
+            let rule = &rules[index];
+            rule.selectors.iter().any(Selector::reads_unversioned)
+                || rule_scope_slice(rule, &scope_chains).iter().any(|scope| {
+                    scope
+                        .start
+                        .iter()
+                        .flatten()
+                        .chain(scope.end.iter().flatten())
+                        .any(Selector::reads_unversioned)
+                })
         });
         let custom_prop_index = RuleIndex::build_subset(&rules, &custom_rules);
         let content_rules = generated_content_rules(&rules);
@@ -4107,13 +4176,13 @@ impl Stylesheet {
         (
             Self {
                 identity: next_identity(),
-                hovers: hover_uses(&rules),
-                has_anchors: has_anchors(&rules),
+                hovers: hover_uses(&rules, &scope_chains),
+                has_anchors: has_anchors(&rules, &scope_chains),
                 media: media_lists(&rules),
-                reads_unversioned: reads_unversioned(&rules),
+                reads_unversioned: reads_unversioned(&rules, &scope_chains),
                 custom_props_read_unversioned,
-                reach: selector_reach(&rules),
-                sibling_keys: sibling_keys(&rules),
+                reach: selector_reach(&rules, &scope_chains),
+                sibling_keys: sibling_keys(&rules, &scope_chains),
                 cascades: RefCell::default(),
                 rules,
                 keyframes,
@@ -4131,6 +4200,7 @@ impl Stylesheet {
                 shadow_sheets: RefCell::default(),
                 styled_pseudo_elements: styled_pseudo,
                 font_faces,
+                scope_chains,
             },
             dropped,
         )
@@ -4433,9 +4503,23 @@ impl Stylesheet {
                     return false;
                 }
                 let rule = &self.rules[entry.rule as usize];
-                rule.applies(document, node, state)
-                    && rule.selectors[entry.selector_index()]
-                        .matches_checked(document, node, None, state)
+                let selector = &rule.selectors[entry.selector_index()];
+                if !rule.applies(document, node, state) {
+                    return false;
+                }
+                if rule.scopes == 0 {
+                    selector.matches_checked(document, node, None, state)
+                } else {
+                    match_scoped_rule(
+                        &self.scope_chains[rule.scopes as usize - 1],
+                        selector,
+                        document,
+                        node,
+                        None,
+                        state,
+                    )
+                    .is_some()
+                }
             })
     }
 
@@ -4715,13 +4799,28 @@ impl Stylesheet {
                         return false;
                     }
                     let rule = &self.rules[entry.rule as usize];
-                    rule.applies(context.document, context.node, context.state)
-                        && rule.selectors[entry.selector_index()].matches_checked(
+                    if !rule.applies(context.document, context.node, context.state) {
+                        return false;
+                    }
+                    let selector = &rule.selectors[entry.selector_index()];
+                    if rule.scopes == 0 {
+                        selector.matches_checked(
                             context.document,
                             context.node,
                             context.pseudo,
                             context.state,
                         )
+                    } else {
+                        match_scoped_rule(
+                            &self.scope_chains[rule.scopes as usize - 1],
+                            selector,
+                            context.document,
+                            context.node,
+                            context.pseudo,
+                            context.state,
+                        )
+                        .is_some()
+                    }
                 },
             );
             if !may_generate {
@@ -5421,22 +5520,40 @@ impl Stylesheet {
                     if !rule.applies(document, node, state) {
                         continue;
                     }
-                    let matching: Vec<_> = (0..rule.selectors.len())
-                        .filter(|&index| {
-                            rule.selectors[index].matches(document, node, pseudo, state)
-                        })
-                        .collect();
-                    let Some(specificity) = matching
-                        .iter()
-                        .map(|&index| rule.selectors[index].specificity())
-                        .max()
-                    else {
+                    let mut matching = Vec::new();
+                    let mut best: Option<(Specificity, usize)> = None;
+                    for (index, selector) in rule.selectors.iter().enumerate() {
+                        let proximity = if rule.scopes == 0 {
+                            if !selector.matches_checked(document, node, pseudo, state) {
+                                continue;
+                            }
+                            0
+                        } else {
+                            let Some(hops) = match_scoped_rule(
+                                &sheet.scope_chains[rule.scopes as usize - 1],
+                                selector,
+                                document,
+                                node,
+                                pseudo,
+                                state,
+                            ) else {
+                                continue;
+                            };
+                            scope_proximity_bits(hops)
+                        };
+                        matching.push(index);
+                        let candidate = (selector.specificity(), proximity);
+                        if best.is_none_or(|current| candidate > current) {
+                            best = Some(candidate);
+                        }
+                    }
+                    let Some((specificity, proximity)) = best else {
                         continue;
                     };
                     let rank = (
                         user_agent,
                         specificity.ranked(false, rule.layer),
-                        rule.order,
+                        proximity | rule.order,
                     );
                     matched.push((
                         rank,
@@ -5512,18 +5629,36 @@ impl Stylesheet {
                 return;
             };
             let selector = &rule.selectors[entry.selector_index()];
-            if (host_only && !selector.names_host())
-                || !rule.applies(document, node, state)
-                || !selector.matches_checked(document, node, pseudo, state)
-            {
+            if host_only && !selector.names_host() {
                 return;
             }
+            if !rule.applies(document, node, state) {
+                return;
+            }
+            let proximity = if rule.scopes == 0 {
+                if !selector.matches_checked(document, node, pseudo, state) {
+                    return;
+                }
+                0
+            } else {
+                let Some(hops) = match_scoped_rule(
+                    &self.scope_chains[rule.scopes as usize - 1],
+                    selector,
+                    document,
+                    node,
+                    pseudo,
+                    state,
+                ) else {
+                    return;
+                };
+                scope_proximity_bits(hops)
+            };
             let specificity = selector.specificity();
             // later declarations in a rule follow earlier ones in the cascade order
             for (position, declaration) in rule.declarations.iter().enumerate() {
                 let candidate = (
                     specificity.ranked(declaration.important, rule.layer),
-                    (rule.order << 16) | position,
+                    proximity | (rule.order << 16) | position,
                     Cow::Borrowed(declaration.value.as_str()),
                 );
                 let replace = values
@@ -5599,9 +5734,23 @@ impl Stylesheet {
                     return false;
                 }
                 let rule = &self.rules[entry.rule as usize];
-                rule.applies(document, node, state)
-                    && rule.selectors[entry.selector_index()]
-                        .matches_checked(document, node, None, state)
+                let selector = &rule.selectors[entry.selector_index()];
+                if !rule.applies(document, node, state) {
+                    return false;
+                }
+                if rule.scopes == 0 {
+                    selector.matches_checked(document, node, None, state)
+                } else {
+                    match_scoped_rule(
+                        &self.scope_chains[rule.scopes as usize - 1],
+                        selector,
+                        document,
+                        node,
+                        None,
+                        state,
+                    )
+                    .is_some()
+                }
             })
     }
 
@@ -6368,13 +6517,8 @@ fn presentation_hints(element: &Element) -> impl Iterator<Item = (&'static str, 
             "width"
         } else if is_svg && attr_name == "height" {
             "height"
-        } else if let Some(&hint) = crate::svg::PRESENTATION_ATTRIBUTES
-            .iter()
-            .find(|&&hint| hint == attr_name.as_str())
-        {
-            hint
         } else {
-            return None;
+            crate::svg::presentation_attribute_name(attr_name.as_str())?
         };
         let value = raw.trim();
         let pixels =
@@ -6410,6 +6554,8 @@ struct Rule {
     order: usize,
     // media and container conditions that must all hold
     conditions: Vec<RuleCondition>,
+    // 1-based index into Stylesheet.scope_chains (0 means unscoped)
+    scopes: u32,
     // the rule's rank among cascade layers, with unlayered rules above every layer
     layer: u32,
 }
@@ -6702,6 +6848,7 @@ struct RelativeSelector {
 #[derive(Clone, Debug)]
 enum PseudoClass {
     Root,
+    Scope,
     Hover,
     Focus,
     FocusVisible,
@@ -7112,6 +7259,7 @@ fn compound_keys(compound: &CompoundSelector, keys: &mut std::collections::BTree
     for class in &compound.pseudo_classes {
         match class {
             PseudoClass::Root
+            | PseudoClass::Scope
             | PseudoClass::FirstChild
             | PseudoClass::LastChild
             | PseudoClass::OnlyChild
@@ -7314,6 +7462,7 @@ impl PseudoClass {
     fn allowed_after_part(&self) -> bool {
         match self {
             Self::Root
+            | Self::Scope
             | Self::FirstChild
             | Self::LastChild
             | Self::OnlyChild
@@ -7374,6 +7523,15 @@ impl PseudoClass {
             Self::Root => state.root.map_or_else(
                 || document.document_element() == Some(node),
                 |root| root == node,
+            ),
+            Self::Scope => ACTIVE_SCOPE_ROOT.with(std::cell::Cell::get).map_or_else(
+                || {
+                    state.root.map_or_else(
+                        || document.document_element() == Some(node),
+                        |root| root == node,
+                    )
+                },
+                |scope_root| scope_root == node,
             ),
             Self::Hover => state.is_hovered(document, node) || state.forces(node, "hover"),
             Self::Focus => state.focused == Some(node) || state.forces(node, "focus"),
@@ -7777,7 +7935,8 @@ fn parse_compound_selector(source: &str, cursor: &mut usize) -> Result<CompoundS
                     PseudoClass::Host(Vec::new())
                 } else {
                     match name.as_str() {
-                        "root" | "scope" => PseudoClass::Root,
+                        "root" => PseudoClass::Root,
+                        "scope" => PseudoClass::Scope,
                         "hover" => PseudoClass::Hover,
                         // focus moved by the keyboard or by script shows a ring, so every
                         // focus is visible focus here
@@ -8367,6 +8526,38 @@ fn matching_brace(source: &str, open: usize) -> Result<usize, String> {
 }
 
 #[derive(Clone, Debug)]
+struct ScopeBlock {
+    // none when <scope-start> is omitted; some(empty) matches no roots
+    start: Option<Vec<Selector>>,
+    // none when no `to (...)` limit is given
+    end: Option<Vec<Selector>>,
+}
+
+thread_local! {
+    static ACTIVE_SCOPE_ROOT: std::cell::Cell<Option<NodeId>> = const { std::cell::Cell::new(None) };
+}
+
+struct ScopeRootGuard(Option<NodeId>);
+
+impl ScopeRootGuard {
+    fn enter(root: Option<NodeId>) -> Self {
+        Self(ACTIVE_SCOPE_ROOT.with(|cell| cell.replace(root)))
+    }
+}
+
+impl Drop for ScopeRootGuard {
+    fn drop(&mut self) {
+        ACTIVE_SCOPE_ROOT.with(|cell| cell.set(self.0));
+    }
+}
+
+#[inline]
+fn scope_proximity_bits(hops: usize) -> usize {
+    let rank = 0xffff_usize.saturating_sub(hops.min(0xfffe));
+    rank << (usize::BITS - 16)
+}
+
+#[derive(Clone, Debug)]
 enum RuleCondition {
     Media(Rc<MediaQueryList>),
     Container(Rc<ContainerQuery>),
@@ -8379,6 +8570,95 @@ impl Rule {
             RuleCondition::Container(query) => query.matches(document, node, state),
         })
     }
+}
+
+#[cold]
+#[inline(never)]
+fn match_scoped_rule(
+    scopes: &[Rc<ScopeBlock>],
+    selector: &Selector,
+    document: &Document,
+    node: NodeId,
+    pseudo: Option<PseudoElement>,
+    state: &StyleState,
+) -> Option<usize> {
+    // chain[0] is node, chain[hops] is the ancestor `hops` generations up
+    let mut chain = Vec::with_capacity(8);
+    let mut current = Some(node);
+    while let Some(id) = current {
+        if document.element(id).is_some() {
+            chain.push(id);
+        }
+        current = document.parent(id);
+    }
+    if chain.is_empty() {
+        return None;
+    }
+    match_nested_scopes(
+        scopes,
+        &chain,
+        chain.len() - 1,
+        selector,
+        document,
+        node,
+        pseudo,
+        state,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn match_nested_scopes(
+    scopes: &[Rc<ScopeBlock>],
+    chain: &[NodeId],
+    max_hops: usize,
+    selector: &Selector,
+    document: &Document,
+    node: NodeId,
+    pseudo: Option<PseudoElement>,
+    state: &StyleState,
+) -> Option<usize> {
+    let (scope, rest) = scopes.split_first()?;
+    let mut best: Option<usize> = None;
+    for hops in 0..=max_hops {
+        let candidate = chain[hops];
+        let is_root = match &scope.start {
+            Some(selectors) => selectors
+                .iter()
+                .any(|start| start.matches(document, candidate, None, state)),
+            None => state.root.map_or_else(
+                || document.document_element() == Some(candidate),
+                |root| root == candidate,
+            ),
+        };
+        if !is_root {
+            continue;
+        }
+        let _guard = ScopeRootGuard::enter(Some(candidate));
+        if let Some(limits) = &scope.end {
+            // scoping limits exclude strict descendants matching the limit and their subtrees
+            let excluded = chain[..hops].iter().any(|&desc| {
+                limits
+                    .iter()
+                    .any(|limit| limit.matches(document, desc, None, state))
+            });
+            if excluded {
+                continue;
+            }
+        }
+        if rest.is_empty() {
+            if selector.matches_checked(document, node, pseudo, state) {
+                return Some(hops);
+            }
+        } else if let Some(inner_hops) =
+            match_nested_scopes(rest, chain, hops, selector, document, node, pseudo, state)
+        {
+            best = Some(best.map_or(inner_hops, |current| current.min(inner_hops)));
+            if inner_hops == 0 {
+                return best;
+            }
+        }
+    }
+    best
 }
 
 // where parsed rules go, with the cascade layers in the order they first appeared
@@ -8397,6 +8677,7 @@ struct RuleSink<'a> {
     layer_order: Vec<usize>,
     anonymous_layers: usize,
     font_faces: Vec<FontFaceRule>,
+    scope_chains: Vec<Box<[Rc<ScopeBlock>]>>,
     dropped: Option<&'a mut Vec<String>>,
     // where the text being parsed starts, so a slice of it gives its place
     base: usize,
@@ -8548,6 +8829,17 @@ impl RuleSink<'_> {
         id
     }
 
+    fn push_scope(&mut self, parent: u32, block: Rc<ScopeBlock>) -> u32 {
+        let mut chain = if parent == 0 {
+            Vec::with_capacity(1)
+        } else {
+            self.scope_chains[parent as usize - 1].to_vec()
+        };
+        chain.push(block);
+        self.scope_chains.push(chain.into_boxed_slice());
+        self.scope_chains.len() as u32
+    }
+
     fn finish(mut self) -> ParsedSheet {
         let ranks = self
             .layer_order
@@ -8565,21 +8857,32 @@ impl RuleSink<'_> {
                     .min(UNLAYERED - 1)
             };
         }
-        (self.rules, self.keyframes, self.font_faces)
+        (
+            self.rules,
+            self.keyframes,
+            self.font_faces,
+            self.scope_chains,
+        )
     }
 }
 
 #[derive(Clone, Default)]
 struct RuleScope {
     conditions: Vec<RuleCondition>,
+    scopes: u32,
     layer: Option<String>,
     // the selector of the style rule this text is nested in, and where it was written
     parent: Option<String>,
     parent_header: Range<usize>,
 }
 
-// a stylesheet's rules, keyframes and font faces
-type ParsedSheet = (Vec<Rule>, Vec<Keyframes>, Vec<FontFaceRule>);
+// a stylesheet's rules, keyframes, font faces and @scope chains
+type ParsedSheet = (
+    Vec<Rule>,
+    Vec<Keyframes>,
+    Vec<FontFaceRule>,
+    Vec<Box<[Rc<ScopeBlock>]>>,
+);
 
 fn parse_stylesheet(
     source: &str,
@@ -8592,6 +8895,7 @@ fn parse_stylesheet(
         layer_order: Vec::new(),
         anonymous_layers: 0,
         font_faces: Vec::new(),
+        scope_chains: Vec::new(),
         dropped,
         base: source.as_ptr() as usize,
     };
@@ -8681,6 +8985,18 @@ fn parse_at_rule(
                     prelude,
                 ))))
         }
+        "scope" => {
+            let Some(block) = parse_scope_prelude(prelude) else {
+                return sink.drop_or_fail(format!("unsupported @scope prelude: {header}"));
+            };
+            inner.scopes = sink.push_scope(inner.scopes, Rc::new(block));
+            return match inner.parent.clone() {
+                Some(parent) => {
+                    parse_rule_body(&parent, inner.parent_header.clone(), body, &inner, sink)
+                }
+                None => parse_scope_body(sink.span(header), body, &inner, sink),
+            };
+        }
         "supports" => {
             if !crate::media::supports(prelude) {
                 return Ok(());
@@ -8718,6 +9034,168 @@ fn parse_at_rule(
         Some(parent) => parse_rule_body(&parent, inner.parent_header.clone(), body, &inner, sink),
         None => parse_rules(body, &inner, sink),
     }
+}
+
+// parses `[(<scope-start>)]? [to (<scope-end>)]?` per css cascade 6
+fn parse_scope_prelude(prelude: &str) -> Option<ScopeBlock> {
+    let mut rest = prelude.trim();
+    let start = if rest.starts_with('(') {
+        let (inside, after) = take_paren_group(rest)?;
+        rest = after.trim_start();
+        Some(parse_scope_selector_list(inside))
+    } else {
+        None
+    };
+    let end = if rest.len() >= 2
+        && rest[..2].eq_ignore_ascii_case("to")
+        && rest
+            .as_bytes()
+            .get(2)
+            .is_some_and(|byte| byte.is_ascii_whitespace() || *byte == b'(')
+    {
+        rest = rest[2..].trim_start();
+        let (inside, after) = take_paren_group(rest)?;
+        rest = after.trim_start();
+        Some(parse_scope_selector_list(inside))
+    } else {
+        None
+    };
+    rest.is_empty().then_some(ScopeBlock { start, end })
+}
+
+fn take_paren_group(input: &str) -> Option<(&str, &str)> {
+    let bytes = input.as_bytes();
+    if bytes.first() != Some(&b'(') {
+        return None;
+    }
+    let mut depth = 0_usize;
+    let mut quote = None;
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if let Some(q) = quote {
+            if byte == b'\\' {
+                index += 2;
+                continue;
+            }
+            if byte == q {
+                quote = None;
+            }
+        } else {
+            match byte {
+                b'"' | b'\'' => quote = Some(byte),
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some((&input[1..index], &input[index + 1..]));
+                    }
+                }
+                _ => {}
+            }
+        }
+        index += 1;
+    }
+    None
+}
+
+// a forgiving selector list for @scope start/end, turning leading combinators into `:scope ...`
+fn parse_scope_selector_list(source: &str) -> Vec<Selector> {
+    split_selector_list(source)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|part| {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let normalized = if trimmed.starts_with(['>', '+', '~']) {
+                format!(":scope {trimmed}")
+            } else {
+                trimmed.to_string()
+            };
+            Selector::parse(&normalized).ok()
+        })
+        .collect()
+}
+
+fn normalize_scoped_selector(header: &str) -> String {
+    let Ok(parts) = split_selector_list(header) else {
+        return header.to_string();
+    };
+    parts
+        .into_iter()
+        .map(|part| {
+            let trimmed = part.trim();
+            if trimmed.starts_with(['>', '+', '~']) {
+                format!(":scope {trimmed}")
+            } else if trimmed.contains('&') {
+                trimmed.replace('&', ":scope")
+            } else {
+                trimmed.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+// body of a top-level @scope block: may hold both direct declarations (for :where(:scope)) and rules
+fn parse_scope_body(
+    header_span: Range<usize>,
+    body: &str,
+    scope: &RuleScope,
+    sink: &mut RuleSink<'_>,
+) -> Result<(), String> {
+    let mut direct_declarations = Vec::new();
+    let mut nested = Vec::new();
+    let mut cursor = 0;
+    while let Some(item) = next_css_item(body, &mut cursor) {
+        match item {
+            Err(error) => {
+                sink.drop_or_fail(error)?;
+                break;
+            }
+            Ok(CssItem::Statement(text)) => {
+                if text.starts_with('@') {
+                    parse_statement(text, scope, sink)?;
+                } else {
+                    match parse_declaration(text) {
+                        Ok(declaration) => direct_declarations.push(declaration),
+                        Err(error) => sink.drop_or_fail(error)?,
+                    }
+                }
+            }
+            Ok(CssItem::Block { header, body }) => nested.push((header, body)),
+        }
+    }
+    if !direct_declarations.is_empty() {
+        let layer = match &scope.layer {
+            Some(name) => sink.layer(name) as u32,
+            None => UNLAYERED,
+        };
+        let order = sink.rules.len();
+        sink.rules.push(Rule {
+            selectors: Selector::parse_list(":where(:scope)").unwrap_or_default(),
+            declarations: direct_declarations,
+            header: header_span,
+            block: sink.span(body),
+            order,
+            conditions: scope.conditions.clone(),
+            scopes: scope.scopes,
+            layer,
+        });
+    }
+    for (header, nested_body) in nested {
+        if header.is_empty() {
+            sink.drop_or_fail("stylesheet rule has no selector".to_string())?;
+        } else if header.starts_with('@') {
+            parse_at_rule(header, nested_body, scope, sink)?;
+        } else {
+            let selector = normalize_scoped_selector(header);
+            parse_rule_body(&selector, sink.span(header), nested_body, scope, sink)?;
+        }
+    }
+    Ok(())
 }
 
 // a nested selector refers to its parent through &, or is a descendant of it
@@ -8781,25 +9259,28 @@ fn parse_rule_body(
             block: sink.span(body),
             order,
             conditions: scope.conditions.clone(),
+            scopes: scope.scopes,
             layer,
         });
     }
-    let child_scope = RuleScope {
-        parent: Some(selector.to_string()),
-        parent_header: header,
-        ..scope.clone()
-    };
-    for (header, nested_body) in nested {
-        if header.starts_with('@') {
-            parse_at_rule(header, nested_body, &child_scope, sink)?;
-        } else {
-            parse_rule_body(
-                &nest_selector(header, Some(selector)),
-                sink.span(header),
-                nested_body,
-                &child_scope,
-                sink,
-            )?;
+    if !nested.is_empty() {
+        let child_scope = RuleScope {
+            parent: Some(selector.to_string()),
+            parent_header: header,
+            ..scope.clone()
+        };
+        for (header, nested_body) in nested {
+            if header.starts_with('@') {
+                parse_at_rule(header, nested_body, &child_scope, sink)?;
+            } else {
+                parse_rule_body(
+                    &nest_selector(header, Some(selector)),
+                    sink.span(header),
+                    nested_body,
+                    &child_scope,
+                    sink,
+                )?;
+            }
         }
     }
     Ok(())
@@ -8976,7 +9457,18 @@ fn reset_property(style: &mut Style, from: &Style, property: &str) {
         "border-radius" => style.border_radius = from.border_radius,
         "outline" => style.outline = from.outline,
         "box-shadow" => style.shadows = from.shadows,
-        "filter" => style.filter = from.filter,
+        "filter" => {
+            style.filter = from.filter;
+            style.svg.set_filter_url(from.svg.filter_url());
+        }
+        "clip-path" => {
+            style.clip_path = from.clip_path;
+            style.svg.set_clip_path_url(from.svg.clip_path_url());
+        }
+        "mask" => {
+            style.masks = from.masks;
+            style.svg.set_mask_url(from.svg.mask_url());
+        }
         "backdrop-filter" => style.backdrop_filter = from.backdrop_filter,
         "opacity" => style.opacity = from.opacity,
         "gap" => {
@@ -9083,11 +9575,17 @@ const SUPPORTED_PROPERTIES: &[&str] = &[
     "fill-opacity",
     "fill-rule",
     "stroke",
+    "stroke-dasharray",
+    "stroke-dashoffset",
     "stroke-linecap",
     "stroke-linejoin",
     "stroke-miterlimit",
     "stroke-opacity",
     "stroke-width",
+    "clip-rule",
+    "mask-type",
+    "stop-color",
+    "stop-opacity",
     "text-decoration",
     "text-decoration-line",
     "text-decoration-style",
@@ -10080,7 +10578,17 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
                 .split_ascii_whitespace()
                 .any(|word| word.eq_ignore_ascii_case("stable"));
         }
-        "filter" => style.filter = parse_filter_list(value).unwrap_or(style.filter),
+        "filter" => {
+            if value.trim().eq_ignore_ascii_case("none") {
+                style.filter = None;
+                style.svg.set_filter_url(0);
+            } else if let Some(id) = crate::svg::parse_url_ref(value) {
+                style.svg.set_filter_url(id);
+            } else if let Some(parsed) = parse_filter_list(value) {
+                style.filter = parsed;
+                style.svg.set_filter_url(0);
+            }
+        }
         "backdrop-filter" => {
             style.backdrop_filter = parse_filter_list(value).unwrap_or(style.backdrop_filter);
         }
@@ -10214,8 +10722,14 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
             }
         }
         "mask" | "-webkit-mask" => {
-            if let Some((layers, _)) = parse_layer_shorthand(value, true) {
+            if value.trim().eq_ignore_ascii_case("none") {
+                style.masks = None;
+                style.svg.set_mask_url(0);
+            } else if let Some(id) = crate::svg::parse_url_ref(value) {
+                style.svg.set_mask_url(id);
+            } else if let Some((layers, _)) = parse_layer_shorthand(value, true) {
                 style.masks = Some(intern_layers(None, property, value, layers));
+                style.svg.set_mask_url(0);
             }
         }
         "mask-image"
@@ -10255,8 +10769,12 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
         "clip-path" => {
             if value.trim().eq_ignore_ascii_case("none") {
                 style.clip_path = None;
+                style.svg.set_clip_path_url(0);
+            } else if let Some(id) = crate::svg::parse_url_ref(value) {
+                style.svg.set_clip_path_url(id);
             } else if let Some(path) = crate::clip_path::ClipPath::parse(value) {
                 style.clip_path = Some(path);
+                style.svg.set_clip_path_url(0);
             }
         }
         "transform" => {
@@ -13620,5 +14138,122 @@ mod tests {
         assert!(style.backface_hidden);
         apply_declaration(&mut style, "backface-visibility", "visible");
         assert!(!style.backface_hidden);
+    }
+
+    #[test]
+    fn at_scope_roots_donut_limits_proximity_nesting_and_recheck() {
+        let mut doc = Document::parse_markup(
+            r#"
+            <div class="theme">
+                <p id="outside"></p>
+                <div class="card" id="card">
+                    <p id="in-card"></p>
+                    <span id="direct-child"></span>
+                    <div><span id="deep-child"></span></div>
+                    <div class="slot" id="slot"><p id="in-slot"></p></div>
+                    <div class="card" id="nested-card"><p id="in-nested-card"></p></div>
+                </div>
+                <div class="dark">
+                    <div class="light">
+                        <p id="prox"></p>
+                        <p id="spec-wins" class="hi"></p>
+                    </div>
+                </div>
+                <div class="box"><p id="scoped-vs-unscoped"></p></div>
+                <div class="direct" id="direct"></div>
+                <div class="outer"><div class="inner"><b id="nested-ok"></b></div></div>
+                <div class="inner"><b id="nested-no"></b></div>
+            </div>
+            "#,
+        )
+        .expect("doc should parse");
+
+        let (sheet, dropped) = Stylesheet::parse_recovering(
+            r#"
+            @scope .bad { p { color: #ff00ff; } }
+            @scope (.card) to (.slot, .card) {
+                :scope { background-color: #112233; }
+                p { color: #00aa00; }
+                > span { color: #cc5500; }
+                .theme p { border-top-color: #7700ff; }
+            }
+            @scope (.light) { p { color: #111111; } }
+            @scope (.dark) {
+                p { color: #eeeeee; }
+                p.hi { color: #eeeeee; }
+            }
+            @scope (.box) { p { color: #aa00aa; } }
+            p { color: #222222; }
+            @scope (.direct) { color: #336699; }
+            @scope (.outer) {
+                @scope (.inner) {
+                    b { color: #009999; }
+                }
+            }
+            "#,
+        );
+        assert_eq!(dropped.len(), 1);
+        let state = StyleState::default();
+        let color_of = |doc: &Document, id: &str| {
+            let node = doc.find_element_by_id(id).expect(id);
+            sheet.style_for(document_context(doc, node, &state)).color
+        };
+        let bg_of = |doc: &Document, id: &str| {
+            let node = doc.find_element_by_id(id).expect(id);
+            sheet
+                .style_for(document_context(doc, node, &state))
+                .background
+        };
+
+        // outside card falls back to unscoped p rule
+        assert_eq!(color_of(&doc, "outside"), Color::opaque(0x22, 0x22, 0x22));
+        // inside card matches @scope; :scope matches both outer and nested card roots
+        assert_eq!(color_of(&doc, "in-card"), Color::opaque(0x00, 0xaa, 0x00));
+        assert_eq!(bg_of(&doc, "card"), Color::opaque(0x11, 0x22, 0x33));
+        assert_eq!(bg_of(&doc, "nested-card"), Color::opaque(0x11, 0x22, 0x33));
+        assert_eq!(
+            color_of(&doc, "in-nested-card"),
+            Color::opaque(0x00, 0xaa, 0x00)
+        );
+        // donut limit excludes .slot and its descendants
+        assert_eq!(color_of(&doc, "in-slot"), Color::opaque(0x22, 0x22, 0x22));
+        // relative combinator > matches only direct child of :scope
+        assert_eq!(
+            color_of(&doc, "direct-child"),
+            Color::opaque(0xcc, 0x55, 0x00)
+        );
+        assert_eq!(color_of(&doc, "deep-child"), Color::BLACK);
+        // ancestor outside scope (.theme) still matches full document tree
+        let in_card = doc.find_element_by_id("in-card").unwrap();
+        assert_eq!(
+            sheet
+                .style_for(document_context(&doc, in_card, &state))
+                .border[0]
+                .color,
+            Some(Color::opaque(0x77, 0x00, 0xff))
+        );
+        // closer scoping root (.light, hops=1) beats later outer scope (.dark, hops=2)
+        assert_eq!(color_of(&doc, "prox"), Color::opaque(0x11, 0x11, 0x11));
+        // higher specificity still beats closer proximity
+        assert_eq!(color_of(&doc, "spec-wins"), Color::opaque(0xee, 0xee, 0xee));
+        // scoped beats unscoped at equal specificity even when declared earlier
+        assert_eq!(
+            color_of(&doc, "scoped-vs-unscoped"),
+            Color::opaque(0xaa, 0x00, 0xaa)
+        );
+        // direct declarations inside @scope target :where(:scope)
+        assert_eq!(color_of(&doc, "direct"), Color::opaque(0x33, 0x66, 0x99));
+        // nested @scope requires both outer and inner roots
+        assert_eq!(color_of(&doc, "nested-ok"), Color::opaque(0x00, 0x99, 0x99));
+        assert_eq!(color_of(&doc, "nested-no"), Color::BLACK);
+
+        // mutating a scope limit class invalidates kept cascades cleanly
+        let _memo = memoize_styles();
+        assert_eq!(color_of(&doc, "in-slot"), Color::opaque(0x22, 0x22, 0x22));
+        let slot = doc.find_element_by_id("slot").unwrap();
+        doc.set_attribute(slot, "class", String::new());
+        drop(_memo);
+        let _memo2 = memoize_styles();
+        assert_eq!(color_of(&doc, "in-slot"), Color::opaque(0x00, 0xaa, 0x00));
     }
 }

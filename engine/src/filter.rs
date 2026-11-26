@@ -261,6 +261,38 @@ pub(crate) fn apply(
     }
 }
 
+pub(crate) fn apply_color_matrix(pixels: &mut [u8], matrix: &[f32; 20]) {
+    apply_matrices(pixels, &[matrix]);
+}
+
+pub(crate) fn apply_drop_shadow(
+    pixels: &mut [u8],
+    size: (usize, usize),
+    shift: (isize, isize),
+    sigma: f32,
+    color: Color,
+) {
+    drop_shadow(pixels, size, shift, sigma, color, false);
+}
+
+pub(crate) fn blur_xy(
+    pixels: &mut [u8],
+    (width, height): (usize, usize),
+    sigma_x: f32,
+    sigma_y: f32,
+) {
+    if let Some(mut pass) = ThreeBox::new(sigma_x.clamp(0.0, MAX_SIGMA)) {
+        for row in 0..height {
+            pass.pass(pixels, (row * width, 1), width);
+        }
+    }
+    if let Some(mut pass) = ThreeBox::new(sigma_y.clamp(0.0, MAX_SIGMA)) {
+        for column in 0..width {
+            pass.pass(pixels, (column, width), height);
+        }
+    }
+}
+
 fn apply_matrices(pixels: &mut [u8], matrices: &[&[f32; 20]]) {
     for pixel in pixels.as_chunks_mut::<4>().0 {
         if pixel[3] == 0 {
