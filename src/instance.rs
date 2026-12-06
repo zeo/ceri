@@ -15,6 +15,17 @@ const FORWARD_TIMEOUT: Duration = Duration::from_secs(3);
 // held for the life of the first copy; the lock goes with the process
 pub(crate) struct Instance {
     _lock: File,
+    #[cfg(not(target_os = "windows"))]
+    socket: Option<PathBuf>,
+}
+
+#[cfg(not(target_os = "windows"))]
+impl Drop for Instance {
+    fn drop(&mut self) {
+        if let Some(socket) = self.socket.take() {
+            let _ = std::fs::remove_file(socket);
+        }
+    }
 }
 
 // none when a running copy took the launch and this one should exit
@@ -36,10 +47,15 @@ pub(crate) fn claim(
     let address = platform::address(profile, identifier);
     match lock.try_lock() {
         Ok(()) => {
-            if let Err(error) = platform::listen(&address, on_launch) {
+            let listening = platform::listen(&address, on_launch);
+            if let Err(error) = &listening {
                 eprintln!("ceri: later launches cannot reach this copy: {error}");
             }
-            Ok(Some(Instance { _lock: lock }))
+            Ok(Some(Instance {
+                _lock: lock,
+                #[cfg(not(target_os = "windows"))]
+                socket: listening.ok().map(|()| address),
+            }))
         }
         Err(TryLockError::WouldBlock) => {
             let directory = std::env::current_dir().unwrap_or_default();
@@ -221,19 +237,48 @@ mod platform {
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 
+    // unix sockaddr_un.sun_path holds at most 108 bytes on linux; hash long paths into temp_dir
+    const MAX_UNIX_SOCKET_PATH: usize = 100;
+
+    fn hashed_socket(profile: &Path, identifier: &str, base: &Path) -> PathBuf {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for byte in profile
+            .as_os_str()
+            .as_bytes()
+            .iter()
+            .chain(b"\0")
+            .chain(identifier.as_bytes())
+        {
+            hash = (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3);
+        }
+        base.join(format!("ceri-{hash:016x}.sock"))
+    }
+
     // the runtime directory is private to its owner; the profile stands in when it is missing or
     // belongs to someone else, as WSLg's shared one can
     pub(super) fn address(profile: &Path, identifier: &str) -> PathBuf {
         let owner = |path: &Path| std::fs::metadata(path).map(|metadata| metadata.uid()).ok();
-        std::env::var_os("XDG_RUNTIME_DIR")
+        let runtime = std::env::var_os("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
             .filter(|directory| {
                 directory.is_absolute()
                     && owner(directory)
                         .is_some_and(|uid| Some(uid) == owner(Path::new("/proc/self")))
-            })
-            .map(|directory| directory.join(format!("ceri-{identifier}.sock")))
-            .unwrap_or_else(|| profile.join("instance.sock"))
+            });
+        let candidate = match &runtime {
+            Some(directory) => directory.join(format!("ceri-{identifier}.sock")),
+            None => profile.join("instance.sock"),
+        };
+        if candidate.as_os_str().as_bytes().len() <= MAX_UNIX_SOCKET_PATH {
+            return candidate;
+        }
+        let fallback_dir = runtime.unwrap_or_else(std::env::temp_dir);
+        let hashed = hashed_socket(profile, identifier, &fallback_dir);
+        if hashed.as_os_str().as_bytes().len() <= MAX_UNIX_SOCKET_PATH {
+            hashed
+        } else {
+            hashed_socket(profile, identifier, &std::env::temp_dir())
+        }
     }
 
     pub(super) fn listen(address: &Path, on_launch: LaunchHandler) -> Result<(), String> {
@@ -312,5 +357,53 @@ mod tests {
         assert!(decode(&launch).is_some());
         assert_eq!(decode(&launch[..launch.len() - 1]), None);
         assert_eq!(decode(&[]), None);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn long_profile_path_uses_short_socket_and_cleans_up_on_drop() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let base = std::env::temp_dir().join(format!("ceri-long-inst-{}", std::process::id()));
+        let profile = base
+            .join("aaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+            .join("bbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+            .join("cccccccccccccccccccccccccccc")
+            .join("dddddddddddddddddddddddddddd");
+        let identifier = format!("ceri-long-id-{}-{}", std::process::id(), "x".repeat(90));
+        let sock = platform::address(&profile, &identifier);
+        assert!(
+            sock.as_os_str().as_bytes().len() <= 100,
+            "socket path should stay under sun_path limit: {}",
+            sock.display()
+        );
+        let (sent, received) = mpsc::channel();
+        let first = claim(
+            &profile,
+            &identifier,
+            &[],
+            Box::new(move |args, dir| sent.send((args, dir)).unwrap()),
+        )
+        .expect("long-path first claim")
+        .expect("owns instance");
+        assert!(sock.exists(), "socket should exist while instance is alive");
+        let second = claim(
+            &profile,
+            &identifier,
+            &[OsString::from("clip://open")],
+            Box::new(|_, _| ()),
+        )
+        .expect("long-path forward");
+        assert!(second.is_none());
+        let (args, _) = received
+            .recv_timeout(FORWARD_TIMEOUT)
+            .expect("forwarded args");
+        assert_eq!(args, vec![OsString::from("clip://open")]);
+        drop(first);
+        assert!(
+            !sock.exists(),
+            "dropping Instance should unlink its unix socket"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

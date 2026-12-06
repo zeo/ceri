@@ -1,5 +1,6 @@
 use super::{Change, MenuItem, Shared, TrayEvent, TrayHandler, lock, pixels};
 use crate::dbus::{Bus, Message, NO_REPLY_EXPECTED, SIGNAL, Value};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, mpsc};
 
 const ITEM_PATH: &str = "/StatusNotifierItem";
@@ -9,6 +10,8 @@ const MENU: &str = "com.canonical.dbusmenu";
 const WATCHER: &str = "org.kde.StatusNotifierWatcher";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 const ICON_SIZES: [u32; 5] = [16, 22, 32, 48, 64];
+
+static ITEM_SEQ: AtomicU32 = AtomicU32::new(1);
 
 type Reply = Result<Vec<Value>, (&'static str, String)>;
 
@@ -53,36 +56,54 @@ impl Backend {
         state: Shared,
         handler: TrayHandler,
     ) -> Result<Self, String> {
+        let address = crate::dbus::session_address()?;
+        Self::create_at(&address, identifier, state, handler)
+    }
+
+    pub(crate) fn create_at(
+        address: &str,
+        identifier: &str,
+        state: Shared,
+        handler: TrayHandler,
+    ) -> Result<Self, String> {
         // handlers run apart from the bus reader, so one that calls back into the bus cannot stall it
         let (events, received) = mpsc::channel();
         std::thread::Builder::new()
             .name("ceri-tray".into())
             .spawn(move || received.iter().for_each(handler))
             .map_err(|error| format!("could not start the tray thread: {error}"))?;
-        let name = format!("org.kde.StatusNotifierItem-{}-1", std::process::id());
+        let seq = ITEM_SEQ.fetch_add(1, Ordering::Relaxed);
+        let name = format!("org.kde.StatusNotifierItem-{}-{seq}", std::process::id());
         let item = Item {
             state: state.clone(),
             events,
             id: identifier.to_string(),
             name: name.clone(),
         };
-        let bus = Bus::session(move |bus, message| item.receive(bus, message))?;
-        // 4 asks not to queue behind another owner
-        let owned = bus.call(bus_call(
-            "RequestName",
-            vec![Value::str(name.as_str()), Value::Uint32(4)],
-        ))?;
-        if owned.first() != Some(&Value::Uint32(1)) {
-            return Err(format!("the bus name {name} is taken"));
+        let bus = Bus::at(address, move |bus, message| item.receive(bus, message))?;
+        let setup = (|| {
+            // 4 asks not to queue behind another owner
+            let owned = bus.call(bus_call(
+                "RequestName",
+                vec![Value::str(name.as_str()), Value::Uint32(4)],
+            ))?;
+            if owned.first() != Some(&Value::Uint32(1)) {
+                return Err(format!("the bus name {name} is taken"));
+            }
+            bus.call(bus_call(
+                "AddMatch",
+                vec![Value::str(format!(
+                    "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',\
+                     member='NameOwnerChanged',arg0='{WATCHER}'"
+                ))],
+            ))?;
+            register(&bus, &name);
+            Ok(())
+        })();
+        if let Err(error) = setup {
+            bus.close();
+            return Err(error);
         }
-        bus.call(bus_call(
-            "AddMatch",
-            vec![Value::str(format!(
-                "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',\
-                 member='NameOwnerChanged',arg0='{WATCHER}'"
-            ))],
-        ))?;
-        register(&bus, &name);
         Ok(Self { bus, state })
     }
 
@@ -445,13 +466,27 @@ fn introspection(path: &str) -> String {
         }
         _ => "",
     };
+    let standard = match path {
+        ITEM_PATH | MENU_PATH => {
+            r#"<interface name="org.freedesktop.DBus.Properties">
+<method name="Get"><arg name="interface" type="s" direction="in"/><arg name="property" type="s" direction="in"/><arg name="value" type="v" direction="out"/></method>
+<method name="GetAll"><arg name="interface" type="s" direction="in"/><arg name="properties" type="a{sv}" direction="out"/></method>
+<method name="Set"><arg name="interface" type="s" direction="in"/><arg name="property" type="s" direction="in"/><arg name="value" type="v" direction="in"/></method>
+</interface><interface name="org.freedesktop.DBus.Introspectable">
+<method name="Introspect"><arg name="xml" type="s" direction="out"/></method>
+</interface><interface name="org.freedesktop.DBus.Peer">
+<method name="Ping"/>
+</interface>"#
+        }
+        _ => "",
+    };
     let children = match path {
         "/" => r#"<node name="StatusNotifierItem"/><node name="MenuBar"/>"#,
         _ => "",
     };
     format!(
         "<!DOCTYPE node PUBLIC \"-//freedesktop//DTD D-BUS Object Introspection 1.0//EN\" \
-         \"http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd\">\n<node>{body}{children}</node>"
+         \"http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd\">\n<node>{body}{standard}{children}</node>"
     )
 }
 
@@ -591,5 +626,185 @@ mod tests {
                 .as_str()
                 .is_some_and(|xml| xml.contains("MenuBar"))
         );
+    }
+
+    #[test]
+    fn live_dbus_tray_registers_serves_menu_and_supports_multiple_items() {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Child, Command, Stdio};
+        use std::time::Duration;
+
+        struct Daemon(Child);
+        impl Drop for Daemon {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let Ok(mut child) = Command::new("dbus-daemon")
+            .args(["--session", "--nofork", "--print-address=1"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return;
+        };
+        let mut address = String::new();
+        BufReader::new(child.stdout.take().expect("daemon stdout"))
+            .read_line(&mut address)
+            .expect("daemon prints address");
+        let _daemon = Daemon(child);
+        let address = address.trim().to_string();
+
+        let (reg_tx, reg_rx) = mpsc::channel::<String>();
+        let (sig_tx, sig_rx) = mpsc::channel::<(String, Vec<Value>)>();
+        let watcher = Bus::at(&address, move |bus, msg| {
+            if msg.kind == crate::dbus::METHOD_CALL
+                && msg.member.as_deref() == Some("RegisterStatusNotifierItem")
+            {
+                if let Some(name) = msg.body.first().and_then(Value::as_str) {
+                    let _ = reg_tx.send(name.to_string());
+                }
+                if msg.wants_reply() {
+                    let _ = bus.send(&msg.reply(Vec::new()));
+                }
+            } else if msg.kind == SIGNAL
+                && matches!(msg.interface.as_deref(), Some(ITEM | MENU))
+                && let Some(member) = msg.member
+            {
+                let _ = sig_tx.send((member, msg.body));
+            }
+        })
+        .expect("watcher connects");
+        assert_eq!(
+            watcher
+                .call(bus_call(
+                    "RequestName",
+                    vec![Value::str(WATCHER), Value::Uint32(4)],
+                ))
+                .expect("watcher claims name")[0],
+            Value::Uint32(1)
+        );
+        for rule in [
+            format!("type='signal',interface='{ITEM}'"),
+            format!("type='signal',interface='{MENU}'"),
+        ] {
+            watcher
+                .call(bus_call("AddMatch", vec![Value::Str(rule)]))
+                .expect("watcher match");
+        }
+
+        let state1 = Arc::new(Mutex::new(State {
+            icon: None,
+            tooltip: "first tray".into(),
+            menu: vec![
+                MenuItem::new("open", "Open"),
+                MenuItem::check("mute", "Mute", false),
+            ],
+            revision: 1,
+        }));
+        let (ev1_tx, ev1_rx) = mpsc::channel();
+        let tray1 = Backend::create_at(
+            &address,
+            "dev.ceri.tray1",
+            state1.clone(),
+            Box::new(move |ev| {
+                let _ = ev1_tx.send(ev);
+            }),
+        )
+        .expect("first tray creates");
+
+        // second tray in the same process gets a unique sequential bus name without collision
+        let state2 = Arc::new(Mutex::new(State {
+            icon: None,
+            tooltip: "second tray".into(),
+            menu: Vec::new(),
+            revision: 1,
+        }));
+        let tray2 = Backend::create_at(&address, "dev.ceri.tray2", state2, Box::new(|_| {}))
+            .expect("second tray creates alongside first");
+
+        let name1 = reg_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first item registered");
+        let name2 = reg_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("second item registered");
+        assert_ne!(name1, name2);
+
+        // live introspection exposes the standard dbus properties interface
+        let xml = watcher
+            .call(Message::call(
+                &name1,
+                ITEM_PATH,
+                "org.freedesktop.DBus.Introspectable",
+                "Introspect",
+                Vec::new(),
+            ))
+            .expect("live introspect");
+        assert!(
+            xml[0]
+                .as_str()
+                .is_some_and(|s| s.contains("org.freedesktop.DBus.Properties"))
+        );
+
+        let props = watcher
+            .call(Message::call(
+                &name1,
+                ITEM_PATH,
+                PROPERTIES,
+                "GetAll",
+                vec![Value::str(ITEM)],
+            ))
+            .expect("live GetAll");
+        assert_eq!(props[0].get("Id"), Some(&Value::str("dev.ceri.tray1")));
+
+        watcher
+            .call(Message::call(
+                &name1,
+                ITEM_PATH,
+                ITEM,
+                "Activate",
+                vec![Value::Int32(0), Value::Int32(0)],
+            ))
+            .expect("live Activate");
+        assert_eq!(
+            ev1_rx.recv_timeout(Duration::from_secs(5)),
+            Ok(TrayEvent::Click)
+        );
+
+        watcher
+            .call(Message::call(
+                &name1,
+                MENU_PATH,
+                MENU,
+                "Event",
+                vec![
+                    Value::Int32(2),
+                    Value::str("clicked"),
+                    Value::variant(Value::Int32(0)),
+                    Value::Uint32(0),
+                ],
+            ))
+            .expect("live check click");
+        assert_eq!(
+            ev1_rx.recv_timeout(Duration::from_secs(5)),
+            Ok(TrayEvent::Menu("mute".into()))
+        );
+        let (member, _) = sig_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("LayoutUpdated signal");
+        assert_eq!(member, "LayoutUpdated");
+
+        tray1.refresh(Change::Icon);
+        let (member, _) = sig_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("NewIcon signal");
+        assert_eq!(member, "NewIcon");
+
+        tray1.remove();
+        tray2.remove();
+        watcher.close();
     }
 }

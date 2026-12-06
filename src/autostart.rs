@@ -172,26 +172,41 @@ mod platform {
     use super::Autostart;
     use std::path::{Path, PathBuf};
 
+    fn entry_in(config: &Path, autostart: &Autostart) -> PathBuf {
+        config
+            .join("autostart")
+            .join(format!("{}.desktop", autostart.identifier))
+    }
+
     fn entry(autostart: &Autostart) -> Result<PathBuf, String> {
         let config =
             crate::dirs::config().ok_or_else(|| "no config folder: HOME is not set".to_string())?;
-        Ok(config
-            .join("autostart")
-            .join(format!("{}.desktop", autostart.identifier)))
+        Ok(entry_in(&config, autostart))
     }
 
     pub(super) fn enable(autostart: &Autostart, program: &Path) -> Result<(), String> {
         let entry = entry(autostart)?;
+        enable_at(&entry, autostart, program)
+    }
+
+    pub(super) fn enable_at(
+        entry: &Path,
+        autostart: &Autostart,
+        program: &Path,
+    ) -> Result<(), String> {
         let written = entry
             .parent()
             .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| std::fs::write(&entry, desktop_entry(autostart, program)));
+            .and_then(|()| std::fs::write(entry, desktop_entry(autostart, program)));
         written.map_err(|error| format!("could not write {}: {error}", entry.display()))
     }
 
     pub(super) fn disable(autostart: &Autostart) -> Result<(), String> {
-        let entry = entry(autostart)?;
-        match std::fs::remove_file(&entry) {
+        disable_at(&entry(autostart)?)
+    }
+
+    pub(super) fn disable_at(entry: &Path) -> Result<(), String> {
+        match std::fs::remove_file(entry) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
                 Err(format!("could not remove {}: {error}", entry.display()))
             }
@@ -200,7 +215,46 @@ mod platform {
     }
 
     pub(super) fn is_enabled(autostart: &Autostart) -> Result<bool, String> {
-        Ok(entry(autostart)?.is_file())
+        is_enabled_at(&entry(autostart)?)
+    }
+
+    // freedesktop autostart entries disable via hidden=true or gnome autostart-enabled=false
+    pub(super) fn is_enabled_at(entry: &Path) -> Result<bool, String> {
+        let text = match std::fs::read_to_string(entry) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(format!("could not read {}: {error}", entry.display())),
+        };
+        let mut in_entry = false;
+        for raw in text.lines() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if line.starts_with('[') && line.ends_with(']') {
+                in_entry = line == "[Desktop Entry]";
+                continue;
+            }
+            if !in_entry {
+                continue;
+            }
+            if let Some((key, value)) = line.split_once('=') {
+                let key = key.trim();
+                let value = value.trim();
+                if key == "Hidden" && value.eq_ignore_ascii_case("true") {
+                    return Ok(false);
+                }
+                if key == "X-GNOME-Autostart-enabled" && value.eq_ignore_ascii_case("false") {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    #[cfg(test)]
+    pub(super) fn entry_path_in(config: &Path, autostart: &Autostart) -> PathBuf {
+        entry_in(config, autostart)
     }
 
     pub(super) fn desktop_entry(autostart: &Autostart, program: &Path) -> String {
@@ -306,5 +360,45 @@ mod tests {
                 "\nX-GNOME-Autostart-enabled=true\n"
             )
         );
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn desktop_autostart_roundtrip_and_hidden_disable_flags() {
+        let dir = std::env::temp_dir().join(format!("ceri-autostart-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let autostart = Autostart::new("dev.ceri.autostart-test", "Ceri Auto").arguments(["--bg"]);
+        let entry = platform::entry_path_in(&dir, &autostart);
+
+        assert!(!platform::is_enabled_at(&entry).expect("missing is false"));
+        platform::enable_at(&entry, &autostart, std::path::Path::new("/usr/bin/ceri"))
+            .expect("enable");
+        assert!(platform::is_enabled_at(&entry).expect("enabled after write"));
+
+        // freedesktop hidden flag disables entry without deleting it
+        std::fs::write(
+            &entry,
+            "[Desktop Entry]\nType=Application\nName=Ceri Auto\nExec=/usr/bin/ceri\nHidden=true\n",
+        )
+        .expect("write hidden");
+        assert!(!platform::is_enabled_at(&entry).expect("hidden is disabled"));
+
+        // gnome autostart-enabled=false also disables entry
+        std::fs::write(
+            &entry,
+            "[Desktop Entry]\nType=Application\nName=Ceri Auto\nExec=/usr/bin/ceri\nX-GNOME-Autostart-enabled=false\n",
+        )
+        .expect("write gnome disabled");
+        assert!(!platform::is_enabled_at(&entry).expect("gnome disabled is false"));
+
+        // re-enabling overwrites disabled flags and disable removes cleanly
+        platform::enable_at(&entry, &autostart, std::path::Path::new("/usr/bin/ceri"))
+            .expect("re-enable");
+        assert!(platform::is_enabled_at(&entry).expect("re-enabled"));
+        platform::disable_at(&entry).expect("disable");
+        assert!(!platform::is_enabled_at(&entry).expect("disabled after remove"));
+        platform::disable_at(&entry).expect("disable is idempotent");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

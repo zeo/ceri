@@ -178,37 +178,55 @@ mod platform {
         title: &str,
         body: &str,
     ) -> Result<(), String> {
-        let bus = Bus::session(|_, _| {})?;
-        let shown = (|| {
-            // a server that reads markup in the body would drop a bare < and what follows
-            let capabilities = bus.call(call("GetCapabilities", Vec::new()))?;
-            let markup = capabilities.first().is_some_and(|list| {
+        let address = crate::dbus::session_address()
+            .map_err(|error| format!("could not show the notification: {error}"))?;
+        show_at(&address, notifier, icon, title, body)
+    }
+
+    pub(super) fn show_at(
+        address: &str,
+        notifier: &Notifier,
+        icon: Option<&Path>,
+        title: &str,
+        body: &str,
+    ) -> Result<(), String> {
+        let bus = Bus::at(address, |_, _| {})
+            .map_err(|error| format!("could not show the notification: {error}"))?;
+        // servers with markup drop a bare < and what follows, minimal daemons omit capabilities
+        let markup = bus
+            .call(call("GetCapabilities", Vec::new()))
+            .ok()
+            .and_then(|capabilities| capabilities.into_iter().next())
+            .is_some_and(|list| {
                 list.items()
                     .iter()
                     .any(|item| item.as_str() == Some("body-markup"))
             });
-            let body = match markup {
-                true => escape(body),
-                false => body.to_string(),
-            };
-            let icon = icon
-                .map(|icon| icon.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            bus.call(call(
-                "Notify",
-                vec![
-                    Value::str(notifier.name.as_str()),
-                    Value::Uint32(0),
-                    Value::str(icon),
-                    Value::str(title),
-                    Value::str(body),
-                    Value::Array("s".to_string(), Vec::new()),
-                    // the desktop file named for the app id, which desktops group notices by
-                    Value::dict([("desktop-entry", Value::str(notifier.identifier.as_str()))]),
-                    Value::Int32(-1),
-                ],
-            ))
-        })();
+        let body = match markup {
+            true => escape(body),
+            false => body.to_string(),
+        };
+        let icon_str = icon
+            .map(|icon| icon.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        // the desktop file named for the app id, plus image-path per freedesktop spec 1.2
+        let mut hints = vec![("desktop-entry", Value::str(notifier.identifier.as_str()))];
+        if let Some(icon) = icon {
+            hints.push(("image-path", Value::str(crate::opener::file_uri(icon))));
+        }
+        let shown = bus.call(call(
+            "Notify",
+            vec![
+                Value::str(notifier.name.as_str()),
+                Value::Uint32(0),
+                Value::str(icon_str),
+                Value::str(title),
+                Value::str(body),
+                Value::Array("s".to_string(), Vec::new()),
+                Value::dict(hints),
+                Value::Int32(-1),
+            ],
+        ));
         bus.close();
         shown
             .map(drop)
@@ -266,5 +284,127 @@ mod tests {
             .expect("the test key goes");
         assert_eq!(name, "Ceri Test");
         assert_eq!(icon_uri, icon.to_string_lossy());
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn live_dbus_notifications_handle_markup_hints_and_missing_capabilities() {
+        use crate::dbus::{Bus, METHOD_CALL, Message, Value};
+        use std::io::{BufRead, BufReader};
+        use std::process::{Child, Command, Stdio};
+        use std::sync::atomic::{AtomicU8, Ordering};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        struct Daemon(Child);
+        impl Drop for Daemon {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let Ok(mut child) = Command::new("dbus-daemon")
+            .args(["--session", "--nofork", "--print-address=1"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return;
+        };
+        let mut address = String::new();
+        BufReader::new(child.stdout.take().expect("daemon stdout"))
+            .read_line(&mut address)
+            .expect("daemon prints address");
+        let _daemon = Daemon(child);
+        let address = address.trim().to_string();
+
+        // 0 = body-markup, 1 = no markup, 2 = capabilities returns dbus error
+        let mode = Arc::new(AtomicU8::new(0));
+        let server_mode = mode.clone();
+        let (seen_tx, seen_rx) = mpsc::channel::<Vec<Value>>();
+        let server = Bus::at(&address, move |bus, msg| {
+            if msg.kind != METHOD_CALL {
+                return;
+            }
+            match msg.member.as_deref() {
+                Some("GetCapabilities") => match server_mode.load(Ordering::Relaxed) {
+                    0 => {
+                        let _ = bus.send(&msg.reply(vec![Value::Array(
+                            "s".into(),
+                            vec![Value::str("body"), Value::str("body-markup")],
+                        )]));
+                    }
+                    1 => {
+                        let _ = bus.send(&msg.reply(vec![Value::Array("s".into(), Vec::new())]));
+                    }
+                    _ => {
+                        let _ = bus.send(&msg.error(
+                            "org.freedesktop.DBus.Error.UnknownMethod",
+                            "no capabilities",
+                        ));
+                    }
+                },
+                Some("Notify") => {
+                    let _ = seen_tx.send(msg.body.clone());
+                    let _ = bus.send(&msg.reply(vec![Value::Uint32(42)]));
+                }
+                _ => {}
+            }
+        })
+        .expect("server connects");
+        server
+            .call(Message::call(
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "RequestName",
+                vec![
+                    Value::str("org.freedesktop.Notifications"),
+                    Value::Uint32(4),
+                ],
+            ))
+            .expect("server claims Notifications");
+
+        let notifier = Notifier::new(
+            "dev.ceri.notify-test",
+            "Ceri Notify",
+            None,
+            Path::new("/tmp"),
+        );
+        let icon = Path::new("/tmp/my icon.png");
+
+        // with body-markup and icon: body xml-escaped, desktop-entry and image-path hints present
+        platform::show_at(&address, &notifier, Some(icon), "Alert", "5 < 6 & ok")
+            .expect("notify with markup");
+        let call1 = seen_rx.recv_timeout(Duration::from_secs(5)).expect("call1");
+        assert_eq!(call1[0], Value::str("Ceri Notify"));
+        assert_eq!(call1[2], Value::str("/tmp/my icon.png"));
+        assert_eq!(call1[3], Value::str("Alert"));
+        assert_eq!(call1[4], Value::str("5 &lt; 6 &amp; ok"));
+        assert_eq!(
+            call1[6].get("desktop-entry"),
+            Some(&Value::str("dev.ceri.notify-test"))
+        );
+        assert_eq!(
+            call1[6].get("image-path"),
+            Some(&Value::str("file:///tmp/my%20icon.png"))
+        );
+
+        // without body-markup: plain body preserved
+        mode.store(1, Ordering::Relaxed);
+        platform::show_at(&address, &notifier, None, "Plain", "a < b").expect("notify plain");
+        let call2 = seen_rx.recv_timeout(Duration::from_secs(5)).expect("call2");
+        assert_eq!(call2[4], Value::str("a < b"));
+        assert_eq!(call2[6].get("image-path"), None);
+
+        // capabilities error falls back to plain body instead of failing
+        mode.store(2, Ordering::Relaxed);
+        platform::show_at(&address, &notifier, None, "Fallback", "x & y")
+            .expect("notify when GetCapabilities errors");
+        let call3 = seen_rx.recv_timeout(Duration::from_secs(5)).expect("call3");
+        assert_eq!(call3[4], Value::str("x & y"));
+
+        server.close();
     }
 }

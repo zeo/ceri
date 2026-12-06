@@ -199,8 +199,475 @@ mod nv12 {
     }
 }
 
+mod hdr {
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
+    pub(super) const DEFAULT_PEAK_NITS: f32 = 1000.0;
+    const SDR_WHITE_NITS: f32 = 203.0;
+
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum HdrTransfer {
+        Pq,
+        Hlg,
+    }
+
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
+    #[derive(Clone, Copy, Debug)]
+    pub(super) struct HdrSpec {
+        pub(super) kr: f32,
+        pub(super) kb: f32,
+        pub(super) studio: bool,
+        pub(super) bt2020_primaries: bool,
+        pub(super) transfer: HdrTransfer,
+        pub(super) peak_nits: f32,
+    }
+
+    // smpte st 2094-50 reference white hermite log2 gain curve matching chromium's sdr tone map
+    pub(super) fn sdr_curve(peak_nits: f32) -> [[f32; 4]; 9] {
+        let mut curve = [[0.0; 4]; 9];
+        let peak = if peak_nits.is_finite() && peak_nits > 0.0 {
+            peak_nits
+        } else {
+            DEFAULT_PEAK_NITS
+        };
+        let headroom = (peak / SDR_WHITE_NITS).log2().min(6.0);
+        if headroom.is_nan() || headroom <= 0.0 {
+            return curve;
+        }
+        let white = 1.0 - 0.5 * (headroom / (1000.0f32 / SDR_WHITE_NITS).log2()).min(1.0);
+        let kappa = 0.65;
+        let (knee, top) = ((1.0, white), (headroom.exp2(), 1.0f32));
+        let middle = (
+            (1.0 - kappa) * knee.0 + kappa * knee.0 * top.1 / knee.1,
+            (1.0 - kappa) * knee.1 + kappa * top.1,
+        );
+        let a = (
+            knee.0 - 2.0 * middle.0 + top.0,
+            knee.1 - 2.0 * middle.1 + top.1,
+        );
+        let b = (2.0 * (middle.0 - knee.0), 2.0 * (middle.1 - knee.1));
+        for (index, point) in curve[..8].iter_mut().enumerate() {
+            let t = index as f32 / 7.0;
+            let x = knee.0 + t * (b.0 + t * a.0);
+            let y = knee.1 + t * (b.1 + t * a.1);
+            let slope = (2.0 * a.1 * t + b.1) / (2.0 * a.0 * t + b.0);
+            *point = [
+                x,
+                (y / x).log2(),
+                (x * slope - y) / (std::f32::consts::LN_2 * x * y),
+                0.0,
+            ];
+        }
+        curve[8][0] = 8.0;
+        curve
+    }
+
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
+    fn eval_gain(curve: &[[f32; 4]; 9], x: f32) -> f32 {
+        let count = curve[8][0] as usize;
+        if count == 0 || x <= 0.0 {
+            return 0.0;
+        }
+        let last = (count - 1).min(7);
+        if x <= curve[0][0] {
+            return curve[0][1];
+        }
+        if x >= curve[last][0] {
+            return curve[last][1] + (curve[last][0] / x).log2();
+        }
+        let mut i = 0;
+        for (j, point) in curve.iter().enumerate().take(last).skip(1) {
+            if x >= point[0] {
+                i = j;
+            }
+        }
+        let a = curve[i];
+        let b = curve[i + 1];
+        let h = b[0] - a[0];
+        let ma = a[2] * h;
+        let mb = b[2] * h;
+        let t = (x - a[0]) / h;
+        let c3 = 2.0 * a[1] + ma - 2.0 * b[1] + mb;
+        let c2 = -3.0 * a[1] + 3.0 * b[1] - 2.0 * ma - mb;
+        ((c3 * t + c2) * t + ma) * t + a[1]
+    }
+
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
+    fn pq_eotf(v: f32) -> f32 {
+        const M1: f32 = 2610.0 / 16_384.0;
+        const M2: f32 = 2523.0 / 32.0;
+        const C1: f32 = 3424.0 / 4096.0;
+        const C2: f32 = 2413.0 / 128.0;
+        const C3: f32 = 2392.0 / 128.0;
+        let v = v.clamp(0.0, 1.0);
+        if v <= 0.0 {
+            return 0.0;
+        }
+        let e = v.powf(1.0 / M2);
+        let num = (e - C1).max(0.0);
+        let den = (C2 - C3 * e).max(1e-6);
+        if num <= 0.0 {
+            return 0.0;
+        }
+        (num / den).powf(1.0 / M1) * (10_000.0 / SDR_WHITE_NITS)
+    }
+
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
+    fn hlg_inv_oetf(v: f32) -> f32 {
+        let v = v.clamp(0.0, 1.0);
+        if v <= 0.5 {
+            (v * v) / 3.0
+        } else {
+            (((v - 0.559_910_7) / 0.178_832_77).exp() + 0.284_668_92) / 12.0
+        }
+    }
+
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
+    fn hlg_eotf_rgb(rgb: [f32; 3], peak_nits: f32) -> [f32; 3] {
+        let s = [
+            hlg_inv_oetf(rgb[0]),
+            hlg_inv_oetf(rgb[1]),
+            hlg_inv_oetf(rgb[2]),
+        ];
+        let ys = (0.2627 * s[0] + 0.6780 * s[1] + 0.0593 * s[2]).max(0.0);
+        let peak = if peak_nits.is_finite() && peak_nits > 0.0 {
+            peak_nits
+        } else {
+            DEFAULT_PEAK_NITS
+        };
+        let gamma = (1.2 + 0.42 * (peak / 1000.0).log10()).clamp(1.0, 1.5);
+        let ootf = if ys > 0.0 { ys.powf(gamma - 1.0) } else { 0.0 };
+        let scale = (peak / SDR_WHITE_NITS) * ootf;
+        [s[0] * scale, s[1] * scale, s[2] * scale]
+    }
+
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
+    fn linear_to_srgb(v: f32) -> f32 {
+        let v = v.clamp(0.0, 1.0);
+        if v <= 0.0031308 {
+            12.92 * v
+        } else {
+            1.055 * v.powf(1.0 / 2.4) - 0.055
+        }
+    }
+
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
+    fn tone_map_rgb(rgb: [f32; 3], spec: HdrSpec, curve: &[[f32; 4]; 9]) -> [u8; 4] {
+        let mut c = match spec.transfer {
+            HdrTransfer::Pq => [pq_eotf(rgb[0]), pq_eotf(rgb[1]), pq_eotf(rgb[2])],
+            HdrTransfer::Hlg => hlg_eotf_rgb(rgb, spec.peak_nits),
+        };
+        let max_rgb = c[0].max(c[1]).max(c[2]);
+        if curve[8][0] > 0.5 && max_rgb > 0.0 {
+            let scale = eval_gain(curve, max_rgb).exp2();
+            c[0] *= scale;
+            c[1] *= scale;
+            c[2] *= scale;
+        }
+        if spec.bt2020_primaries {
+            c = [
+                1.660_491 * c[0] - 0.587_641 * c[1] - 0.072_85 * c[2],
+                -0.124_55 * c[0] + 1.132_9 * c[1] - 0.008_349 * c[2],
+                -0.018_151 * c[0] - 0.100_579 * c[1] + 1.118_73 * c[2],
+            ];
+        }
+        [
+            (linear_to_srgb(c[2]) * 255.0).round() as u8,
+            (linear_to_srgb(c[1]) * 255.0).round() as u8,
+            (linear_to_srgb(c[0]) * 255.0).round() as u8,
+            255,
+        ]
+    }
+
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
+    fn yuv_matrix(kr: f32, kb: f32) -> (f32, f32, f32, f32) {
+        let kg = 1.0 - kr - kb;
+        let rv = 2.0 * (1.0 - kr);
+        let gu = -2.0 * (1.0 - kb) * kb / kg;
+        let gv = -2.0 * (1.0 - kr) * kr / kg;
+        let bu = 2.0 * (1.0 - kb);
+        (rv, gu, gv, bu)
+    }
+
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
+    #[inline]
+    fn read_u16_le(buf: &[u8], offset: usize) -> u16 {
+        u16::from_le_bytes([buf[offset], buf[offset + 1]])
+    }
+
+    // unpacks planar 10-bit yuv420p10le (low 10 bits in u16) with hdr pq/hlg tone-mapping to bgra
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn unpack_yuv420p10le_hdr(
+        y_plane: &[u8],
+        y_stride: usize,
+        u_plane: &[u8],
+        u_stride: usize,
+        v_plane: &[u8],
+        v_stride: usize,
+        (width, height): (u32, u32),
+        spec: HdrSpec,
+    ) -> Result<Vec<u8>, String> {
+        let (w, h) = (width as usize, height as usize);
+        if w == 0 || h == 0 {
+            return Err("empty 10-bit hdr frame".to_string());
+        }
+        let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+        if y_stride < w * 2 || u_stride < cw * 2 || v_stride < cw * 2 {
+            return Err("10-bit hdr stride is narrower than the plane".to_string());
+        }
+        let y_needed = (h - 1) * y_stride + w * 2;
+        let uv_needed_u = (ch - 1) * u_stride + cw * 2;
+        let uv_needed_v = (ch - 1) * v_stride + cw * 2;
+        if y_plane.len() < y_needed || u_plane.len() < uv_needed_u || v_plane.len() < uv_needed_v {
+            return Err("10-bit hdr buffer is truncated".to_string());
+        }
+        let (rv, gu, gv, bu) = yuv_matrix(spec.kr, spec.kb);
+        let (y_off, y_scale, uv_scale) = if spec.studio {
+            (64.0f32, 1.0 / 876.0f32, 1.0 / 896.0f32)
+        } else {
+            (0.0f32, 1.0 / 1023.0f32, 1.0 / 1023.0f32)
+        };
+        let curve = sdr_curve(spec.peak_nits);
+        let mut bgra = vec![0u8; w * h * 4];
+        let mut u_row = vec![0u32; cw];
+        let mut v_row = vec![0u32; cw];
+        for row in 0..h {
+            let cy0 = (row / 2).min(ch - 1);
+            let cy1 = if row & 1 == 0 {
+                cy0.saturating_sub(1)
+            } else {
+                (cy0 + 1).min(ch - 1)
+            };
+            let u0 = &u_plane[cy0 * u_stride..cy0 * u_stride + cw * 2];
+            let u1 = &u_plane[cy1 * u_stride..cy1 * u_stride + cw * 2];
+            let v0 = &v_plane[cy0 * v_stride..cy0 * v_stride + cw * 2];
+            let v1 = &v_plane[cy1 * v_stride..cy1 * v_stride + cw * 2];
+            for cx in 0..cw {
+                let off = cx * 2;
+                u_row[cx] = u32::from(read_u16_le(u0, off) & 0x3ff) * 3
+                    + u32::from(read_u16_le(u1, off) & 0x3ff);
+                v_row[cx] = u32::from(read_u16_le(v0, off) & 0x3ff) * 3
+                    + u32::from(read_u16_le(v1, off) & 0x3ff);
+            }
+            let y_line = &y_plane[row * y_stride..row * y_stride + w * 2];
+            let out = &mut bgra[row * w * 4..(row + 1) * w * 4];
+            for (col, pixel) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let cx0 = (col / 2).min(cw - 1);
+                let cx1 = if col & 1 == 0 {
+                    cx0.saturating_sub(1)
+                } else {
+                    (cx0 + 1).min(cw - 1)
+                };
+                let y10 = f32::from(read_u16_le(y_line, col * 2) & 0x3ff);
+                let u10 = (u_row[cx0] * 3 + u_row[cx1]) as f32 * (1.0 / 16.0);
+                let v10 = (v_row[cx0] * 3 + v_row[cx1]) as f32 * (1.0 / 16.0);
+                let y = (y10 - y_off) * y_scale;
+                let cb = (u10 - 512.0) * uv_scale;
+                let cr = (v10 - 512.0) * uv_scale;
+                let rgb = [
+                    (y + rv * cr).clamp(0.0, 1.0),
+                    (y + gu * cb + gv * cr).clamp(0.0, 1.0),
+                    (y + bu * cb).clamp(0.0, 1.0),
+                ];
+                *pixel = tone_map_rgb(rgb, spec, &curve);
+            }
+        }
+        Ok(bgra)
+    }
+
+    // unpacks semi-planar 10-bit p010le (msb-aligned in u16) with hdr pq/hlg tone-mapping to bgra
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn unpack_p010le_hdr(
+        y_plane: &[u8],
+        y_stride: usize,
+        uv_plane: &[u8],
+        uv_stride: usize,
+        (width, height): (u32, u32),
+        spec: HdrSpec,
+    ) -> Result<Vec<u8>, String> {
+        let (w, h) = (width as usize, height as usize);
+        if w == 0 || h == 0 {
+            return Err("empty p010 hdr frame".to_string());
+        }
+        let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+        if y_stride < w * 2 || uv_stride < cw * 4 {
+            return Err("p010 hdr stride is narrower than the plane".to_string());
+        }
+        let y_needed = (h - 1) * y_stride + w * 2;
+        let uv_needed = (ch - 1) * uv_stride + cw * 4;
+        if y_plane.len() < y_needed || uv_plane.len() < uv_needed {
+            return Err("p010 hdr buffer is truncated".to_string());
+        }
+        let (rv, gu, gv, bu) = yuv_matrix(spec.kr, spec.kb);
+        let (y_off, y_scale, uv_scale) = if spec.studio {
+            (64.0f32, 1.0 / 876.0f32, 1.0 / 896.0f32)
+        } else {
+            (0.0f32, 1.0 / 1023.0f32, 1.0 / 1023.0f32)
+        };
+        let curve = sdr_curve(spec.peak_nits);
+        let mut bgra = vec![0u8; w * h * 4];
+        let mut uv_row = vec![0u32; cw * 2];
+        for row in 0..h {
+            let cy0 = (row / 2).min(ch - 1);
+            let cy1 = if row & 1 == 0 {
+                cy0.saturating_sub(1)
+            } else {
+                (cy0 + 1).min(ch - 1)
+            };
+            let uv0 = &uv_plane[cy0 * uv_stride..cy0 * uv_stride + cw * 4];
+            let uv1 = &uv_plane[cy1 * uv_stride..cy1 * uv_stride + cw * 4];
+            for (i, slot) in uv_row.iter_mut().enumerate() {
+                let off = i * 2;
+                *slot = u32::from(read_u16_le(uv0, off) >> 6) * 3
+                    + u32::from(read_u16_le(uv1, off) >> 6);
+            }
+            let y_line = &y_plane[row * y_stride..row * y_stride + w * 2];
+            let out = &mut bgra[row * w * 4..(row + 1) * w * 4];
+            for (col, pixel) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let cx0 = (col / 2).min(cw - 1);
+                let cx1 = if col & 1 == 0 {
+                    cx0.saturating_sub(1)
+                } else {
+                    (cx0 + 1).min(cw - 1)
+                };
+                let y10 = f32::from(read_u16_le(y_line, col * 2) >> 6);
+                let u10 = (uv_row[cx0 * 2] * 3 + uv_row[cx1 * 2]) as f32 * (1.0 / 16.0);
+                let v10 = (uv_row[cx0 * 2 + 1] * 3 + uv_row[cx1 * 2 + 1]) as f32 * (1.0 / 16.0);
+                let y = (y10 - y_off) * y_scale;
+                let cb = (u10 - 512.0) * uv_scale;
+                let cr = (v10 - 512.0) * uv_scale;
+                let rgb = [
+                    (y + rv * cr).clamp(0.0, 1.0),
+                    (y + gu * cb + gv * cr).clamp(0.0, 1.0),
+                    (y + bu * cb).clamp(0.0, 1.0),
+                ];
+                *pixel = tone_map_rgb(rgb, spec, &curve);
+            }
+        }
+        Ok(bgra)
+    }
+
+    // unpacks 8-bit semi-planar nv12 tagged with pq/hlg transfer to sdr bgra
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn unpack_nv12_hdr(
+        y_plane: &[u8],
+        y_stride: usize,
+        uv_plane: &[u8],
+        uv_stride: usize,
+        (width, height): (u32, u32),
+        spec: HdrSpec,
+    ) -> Result<Vec<u8>, String> {
+        let (w, h) = (width as usize, height as usize);
+        if w == 0 || h == 0 {
+            return Err("empty nv12 hdr frame".to_string());
+        }
+        let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+        if y_stride < w || uv_stride < cw * 2 {
+            return Err("nv12 hdr stride is narrower than the plane".to_string());
+        }
+        let y_needed = (h - 1) * y_stride + w;
+        let uv_needed = (ch - 1) * uv_stride + cw * 2;
+        if y_plane.len() < y_needed || uv_plane.len() < uv_needed {
+            return Err("nv12 hdr buffer is truncated".to_string());
+        }
+        let (rv, gu, gv, bu) = yuv_matrix(spec.kr, spec.kb);
+        let (y_off, y_scale, uv_scale) = if spec.studio {
+            (16.0f32, 1.0 / 219.0f32, 1.0 / 224.0f32)
+        } else {
+            (0.0f32, 1.0 / 255.0f32, 1.0 / 255.0f32)
+        };
+        let curve = sdr_curve(spec.peak_nits);
+        let mut bgra = vec![0u8; w * h * 4];
+        let mut uv_row = vec![0u16; cw * 2];
+        for row in 0..h {
+            let cy0 = (row / 2).min(ch - 1);
+            let cy1 = if row & 1 == 0 {
+                cy0.saturating_sub(1)
+            } else {
+                (cy0 + 1).min(ch - 1)
+            };
+            let uv0 = &uv_plane[cy0 * uv_stride..cy0 * uv_stride + cw * 2];
+            let uv1 = &uv_plane[cy1 * uv_stride..cy1 * uv_stride + cw * 2];
+            for i in 0..cw * 2 {
+                uv_row[i] = u16::from(uv0[i]) * 3 + u16::from(uv1[i]);
+            }
+            let y_line = &y_plane[row * y_stride..row * y_stride + w];
+            let out = &mut bgra[row * w * 4..(row + 1) * w * 4];
+            for (col, (&y_byte, pixel)) in y_line
+                .iter()
+                .zip(out.as_chunks_mut::<4>().0.iter_mut())
+                .enumerate()
+            {
+                let cx0 = (col / 2).min(cw - 1);
+                let cx1 = if col & 1 == 0 {
+                    cx0.saturating_sub(1)
+                } else {
+                    (cx0 + 1).min(cw - 1)
+                };
+                let u8f =
+                    (f32::from(uv_row[cx0 * 2]) * 3.0 + f32::from(uv_row[cx1 * 2])) * (1.0 / 16.0);
+                let v8f = (f32::from(uv_row[cx0 * 2 + 1]) * 3.0 + f32::from(uv_row[cx1 * 2 + 1]))
+                    * (1.0 / 16.0);
+                let y = (f32::from(y_byte) - y_off) * y_scale;
+                let cb = (u8f - 128.0) * uv_scale;
+                let cr = (v8f - 128.0) * uv_scale;
+                let rgb = [
+                    (y + rv * cr).clamp(0.0, 1.0),
+                    (y + gu * cb + gv * cr).clamp(0.0, 1.0),
+                    (y + bu * cb).clamp(0.0, 1.0),
+                ];
+                *pixel = tone_map_rgb(rgb, spec, &curve);
+            }
+        }
+        Ok(bgra)
+    }
+
+    #[cfg_attr(target_os = "windows", allow(dead_code))]
+    pub(super) fn scale_bgra_bilinear(
+        src: &[u8],
+        (src_w, src_h): (u32, u32),
+        (dst_w, dst_h): (u32, u32),
+    ) -> Vec<u8> {
+        let mut out = vec![0u8; dst_w as usize * dst_h as usize * 4];
+        let sx_scale = src_w as f32 / dst_w as f32;
+        let sy_scale = src_h as f32 / dst_h as f32;
+        let max_x = (src_w - 1) as f32;
+        let max_y = (src_h - 1) as f32;
+        for y in 0..dst_h as usize {
+            let fy = ((y as f32 + 0.5) * sy_scale - 0.5).clamp(0.0, max_y);
+            let y0 = fy.floor() as usize;
+            let y1 = (y0 + 1).min(src_h as usize - 1);
+            let wy = fy - y0 as f32;
+            let row0 = y0 * src_w as usize * 4;
+            let row1 = y1 * src_w as usize * 4;
+            let dst_row = &mut out[y * dst_w as usize * 4..(y + 1) * dst_w as usize * 4];
+            for (x, px) in dst_row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let fx = ((x as f32 + 0.5) * sx_scale - 0.5).clamp(0.0, max_x);
+                let x0 = fx.floor() as usize;
+                let x1 = (x0 + 1).min(src_w as usize - 1);
+                let wx = fx - x0 as f32;
+                let p00 = &src[row0 + x0 * 4..row0 + x0 * 4 + 4];
+                let p10 = &src[row0 + x1 * 4..row0 + x1 * 4 + 4];
+                let p01 = &src[row1 + x0 * 4..row1 + x0 * 4 + 4];
+                let p11 = &src[row1 + x1 * 4..row1 + x1 * 4 + 4];
+                for c in 0..3 {
+                    let top = f32::from(p00[c]) * (1.0 - wx) + f32::from(p10[c]) * wx;
+                    let bot = f32::from(p01[c]) * (1.0 - wx) + f32::from(p11[c]) * wx;
+                    px[c] = (top * (1.0 - wy) + bot * wy).round().clamp(0.0, 255.0) as u8;
+                }
+                px[3] = 255;
+            }
+        }
+        out
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod platform {
+    use super::hdr::sdr_curve;
     use super::mp4::{edit_shift, fragmented_end, headers};
     use super::nv12::ycbcr_rows;
     pub(super) use super::nv12::{Area, CpuUnpack, natural_size, unpack_nv12};
@@ -1052,44 +1519,6 @@ float4 pixels(float4 at : SV_Position) : SV_Target {
             .ok_or_else(|| "Direct3D returned no shader".to_string())
     }
 
-    // skia's tone map for pq and hlg that carry no agtm metadata, the reference white tone
-    // mapping operator of smpte st 2094-50, as chromium applies it for an sdr target: hermite
-    // control points of a log2 gain over maxrgb, with 203 nits as 1 and the peak from the
-    // stream's metadata or 1000 nits; none when the peak is no brighter than white
-    fn sdr_curve(peak: f32) -> [[f32; 4]; 9] {
-        let mut curve = [[0.0; 4]; 9];
-        let headroom = (peak / 203.0).log2().min(6.0);
-        if headroom.is_nan() || headroom <= 0.0 {
-            return curve;
-        }
-        let white = 1.0 - 0.5 * (headroom / (1000.0f32 / 203.0).log2()).min(1.0);
-        let kappa = 0.65;
-        let (knee, top) = ((1.0, white), (headroom.exp2(), 1.0f32));
-        let middle = (
-            (1.0 - kappa) * knee.0 + kappa * knee.0 * top.1 / knee.1,
-            (1.0 - kappa) * knee.1 + kappa * top.1,
-        );
-        let a = (
-            knee.0 - 2.0 * middle.0 + top.0,
-            knee.1 - 2.0 * middle.1 + top.1,
-        );
-        let b = (2.0 * (middle.0 - knee.0), 2.0 * (middle.1 - knee.1));
-        for (index, point) in curve[..8].iter_mut().enumerate() {
-            let t = index as f32 / 7.0;
-            let x = knee.0 + t * (b.0 + t * a.0);
-            let y = knee.1 + t * (b.1 + t * a.1);
-            let slope = (2.0 * a.1 * t + b.1) / (2.0 * a.0 * t + b.0);
-            *point = [
-                x,
-                (y / x).log2(),
-                (x * slope - y) / (std::f32::consts::LN_2 * x * y),
-                0.0,
-            ];
-        }
-        curve[8][0] = 8.0;
-        curve
-    }
-
     const SDR: DXGI_COLOR_SPACE_TYPE = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
     const HDR10: DXGI_COLOR_SPACE_TYPE = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
 
@@ -1352,19 +1781,22 @@ float4 pixels(float4 at : SV_Position) : SV_Target {
             space: DXGI_COLOR_SPACE_TYPE,
             shown: Area,
         ) -> Result<Arc<Picture>, String> {
+            let color_space = video_color_space(space)
+                .ok_or_else(|| "unsupported nv12 colour space".to_string())?;
+            let crop = [shown.left, shown.top, shown.width, shown.height];
             if let Some(free) = self.pictures.iter().find(|picture| {
                 Arc::strong_count(picture) == 1
-                    && picture.nv12.is_some_and(|(info, _)| info.coded == coded)
+                    && picture.nv12.is_some_and(|(info, _)| {
+                        info.coded == coded && info.crop == crop && info.color_space == color_space
+                    })
             }) {
                 return Ok(free.clone());
             }
-            let color_space = video_color_space(space)
-                .ok_or_else(|| "unsupported nv12 colour space".to_string())?;
             let rows = unpacking_rows(space, shown, coded)
                 .ok_or_else(|| "the colour space has no rows".to_string())?;
             let info = Nv12SurfaceInfo {
                 coded,
-                crop: [shown.left, shown.top, shown.width, shown.height],
+                crop,
                 color_space,
             };
             unsafe {
@@ -3334,6 +3766,10 @@ mod platform {
 
     #[cfg(target_pointer_width = "64")]
     pub(super) mod ffmpeg {
+        use super::super::hdr::{
+            DEFAULT_PEAK_NITS, HdrSpec, HdrTransfer, scale_bgra_bilinear, unpack_nv12_hdr,
+            unpack_p010le_hdr, unpack_yuv420p10le_hdr,
+        };
         use super::super::nv12::{Area, CpuUnpack, natural_size, unpack_nv12, ycbcr_rows};
         use super::{
             AudioChunk, AudioInfo, AudioReader, MediaInfo, MediaSource, VideoFrame, VideoReader,
@@ -3364,6 +3800,11 @@ mod platform {
         const SWS_BILINEAR: c_int = 2;
         const AV_FRAME_FLAG_DISCARD: c_int = 1 << 2;
         const AV_COL_RANGE_JPEG: c_int = 2;
+        const AV_COL_PRI_BT709: c_int = 1;
+        const AV_COL_PRI_UNSPECIFIED: c_int = 2;
+        const AV_COL_TRC_UNSPECIFIED: c_int = 2;
+        const AV_COL_TRC_SMPTE2084: c_int = 16;
+        const AV_COL_TRC_ARIB_STD_B67: c_int = 18;
         const AV_COL_SPC_BT709: c_int = 1;
         const AV_COL_SPC_FCC: c_int = 4;
         const AV_COL_SPC_BT470BG: c_int = 5;
@@ -3371,6 +3812,8 @@ mod platform {
         const AV_COL_SPC_SMPTE240M: c_int = 7;
         const AV_COL_SPC_BT2020_NCL: c_int = 9;
         const AV_COL_SPC_BT2020_CL: c_int = 10;
+        const AV_FRAME_DATA_MASTERING_DISPLAY_METADATA: c_int = 11;
+        const AV_FRAME_DATA_CONTENT_LIGHT_LEVEL: c_int = 14;
         const SWS_CS_ITU709: c_int = 1;
         const SWS_CS_FCC: c_int = 4;
         const SWS_CS_ITU601: c_int = 5;
@@ -3588,6 +4031,32 @@ mod platform {
             pub(in crate::video) ch_layout: AvChannelLayout,
         }
 
+        // public head of frame side data in libavutil 59
+        #[repr(C)]
+        pub(in crate::video) struct AvFrameSideData {
+            pub(in crate::video) kind: c_int,
+            pub(in crate::video) data: *mut u8,
+            pub(in crate::video) size: usize,
+        }
+
+        // public layout of content light level metadata in libavutil 59
+        #[repr(C)]
+        pub(in crate::video) struct AvContentLightMetadata {
+            pub(in crate::video) max_cll: c_uint,
+            pub(in crate::video) max_fall: c_uint,
+        }
+
+        // public layout of mastering display metadata in libavutil 59
+        #[repr(C)]
+        pub(in crate::video) struct AvMasteringDisplayMetadata {
+            pub(in crate::video) display_primaries: [[AvRational; 2]; 3],
+            pub(in crate::video) white_point: [AvRational; 2],
+            pub(in crate::video) min_luminance: AvRational,
+            pub(in crate::video) max_luminance: AvRational,
+            pub(in crate::video) has_primaries: c_int,
+            pub(in crate::video) has_luminance: c_int,
+        }
+
         type ReadPacketFn = unsafe extern "C" fn(*mut c_void, *mut u8, c_int) -> c_int;
         type SeekPacketFn = unsafe extern "C" fn(*mut c_void, i64, c_int) -> i64;
 
@@ -3646,6 +4115,8 @@ mod platform {
             av_frame_alloc: unsafe extern "C" fn() -> *mut AvFrame,
             av_frame_unref: unsafe extern "C" fn(*mut AvFrame),
             av_frame_free: unsafe extern "C" fn(*mut *mut AvFrame),
+            av_frame_get_side_data:
+                Option<unsafe extern "C" fn(*const AvFrame, c_int) -> *const AvFrameSideData>,
             av_malloc: unsafe extern "C" fn(usize) -> *mut c_void,
             av_freep: unsafe extern "C" fn(*mut c_void),
             av_dict_get: unsafe extern "C" fn(
@@ -3894,6 +4365,7 @@ mod platform {
                         av_frame_alloc: load_sym(avutil, c"av_frame_alloc")?,
                         av_frame_unref: load_sym(avutil, c"av_frame_unref")?,
                         av_frame_free: load_sym(avutil, c"av_frame_free")?,
+                        av_frame_get_side_data: load_sym(avutil, c"av_frame_get_side_data"),
                         av_malloc: load_sym(avutil, c"av_malloc")?,
                         av_freep: load_sym(avutil, c"av_freep")?,
                         av_dict_get: load_sym(avutil, c"av_dict_get")?,
@@ -4575,6 +5047,54 @@ mod platform {
             }
         }
 
+        // resolves mastering or content light level peak luminance from frame side data
+        unsafe fn frame_hdr_peak_nits(
+            ff: &Ffmpeg,
+            primary: *const AvFrame,
+            secondary: *const AvFrame,
+        ) -> f32 {
+            let Some(get_side_data) = ff.av_frame_get_side_data else {
+                return DEFAULT_PEAK_NITS;
+            };
+            let frames = if std::ptr::eq(primary, secondary) {
+                [secondary, std::ptr::null()]
+            } else {
+                [secondary, primary]
+            };
+            // safety: non-null frame pointers refer to live decoded frames owned by demuxer or video
+            unsafe {
+                for frame in frames.into_iter().filter(|p| !p.is_null()) {
+                    let cll = get_side_data(frame, AV_FRAME_DATA_CONTENT_LIGHT_LEVEL);
+                    if !cll.is_null()
+                        && !(*cll).data.is_null()
+                        && (*cll).size >= size_of::<AvContentLightMetadata>()
+                    {
+                        let meta =
+                            std::ptr::read_unaligned((*cll).data.cast::<AvContentLightMetadata>());
+                        if meta.max_cll > 0 {
+                            return meta.max_cll as f32;
+                        }
+                    }
+                    let mdcv = get_side_data(frame, AV_FRAME_DATA_MASTERING_DISPLAY_METADATA);
+                    if !mdcv.is_null()
+                        && !(*mdcv).data.is_null()
+                        && (*mdcv).size >= size_of::<AvMasteringDisplayMetadata>()
+                    {
+                        let meta = std::ptr::read_unaligned(
+                            (*mdcv).data.cast::<AvMasteringDisplayMetadata>(),
+                        );
+                        if meta.has_luminance != 0
+                            && meta.max_luminance.num > 0
+                            && meta.max_luminance.den > 0
+                        {
+                            return meta.max_luminance.num as f32 / meta.max_luminance.den as f32;
+                        }
+                    }
+                }
+            }
+            DEFAULT_PEAK_NITS
+        }
+
         pub(in crate::video) struct Video {
             demux: Demuxer,
             info: MediaInfo,
@@ -4659,6 +5179,12 @@ mod platform {
                         if (*self.sw_frame).color_range == 0 {
                             (*self.sw_frame).color_range = (*frame).color_range;
                         }
+                        if matches!((*self.sw_frame).color_trc, 0 | AV_COL_TRC_UNSPECIFIED) {
+                            (*self.sw_frame).color_trc = (*frame).color_trc;
+                        }
+                        if matches!((*self.sw_frame).color_primaries, 0 | AV_COL_PRI_UNSPECIFIED) {
+                            (*self.sw_frame).color_primaries = (*frame).color_primaries;
+                        }
                         frame = self.sw_frame;
                     }
                     let src_w = (*frame).width;
@@ -4699,6 +5225,86 @@ mod platform {
                     }
                     if let Some(time) = self.demux.frame_time() {
                         self.last = time;
+                    }
+
+                    // tone-map hdr10 pq (smpte2084) and hlg (arib-std-b67) frames to sdr srgb bgra
+                    let hdr_transfer = match (*frame).color_trc {
+                        AV_COL_TRC_SMPTE2084 => Some(HdrTransfer::Pq),
+                        AV_COL_TRC_ARIB_STD_B67 => Some(HdrTransfer::Hlg),
+                        _ => None,
+                    };
+                    if let Some(transfer) = hdr_transfer {
+                        let (kr, kb) = match (*frame).colorspace {
+                            AV_COL_SPC_BT470BG | AV_COL_SPC_SMPTE170M => (0.299, 0.114),
+                            AV_COL_SPC_BT709 => (0.2126, 0.0722),
+                            // pq/hlg streams default to bt.2020 matrix when unspecified
+                            _ => (0.2627, 0.0593),
+                        };
+                        let spec = HdrSpec {
+                            kr,
+                            kb,
+                            studio: (*frame).color_range != AV_COL_RANGE_JPEG,
+                            bt2020_primaries: (*frame).color_primaries != AV_COL_PRI_BT709,
+                            transfer,
+                            peak_nits: frame_hdr_peak_nits(ff, self.demux.frame, frame),
+                        };
+                        let (w, h) = (src_w as u32, src_h as u32);
+                        let ch = (h as usize).div_ceil(2);
+                        let mapped = if ff.pix_fmt_yuv420p10le >= 0
+                            && src_fmt == ff.pix_fmt_yuv420p10le
+                            && !(*frame).data[0].is_null()
+                            && !(*frame).data[1].is_null()
+                            && !(*frame).data[2].is_null()
+                            && (*frame).linesize[0] > 0
+                            && (*frame).linesize[1] > 0
+                            && (*frame).linesize[2] > 0
+                        {
+                            let ys = (*frame).linesize[0] as usize;
+                            let us = (*frame).linesize[1] as usize;
+                            let vs = (*frame).linesize[2] as usize;
+                            let yp = std::slice::from_raw_parts((*frame).data[0], ys * h as usize);
+                            let up = std::slice::from_raw_parts((*frame).data[1], us * ch);
+                            let vp = std::slice::from_raw_parts((*frame).data[2], vs * ch);
+                            Some(unpack_yuv420p10le_hdr(yp, ys, up, us, vp, vs, (w, h), spec))
+                        } else if ff.pix_fmt_p010le >= 0
+                            && src_fmt == ff.pix_fmt_p010le
+                            && !(*frame).data[0].is_null()
+                            && !(*frame).data[1].is_null()
+                            && (*frame).linesize[0] > 0
+                            && (*frame).linesize[1] > 0
+                        {
+                            let ys = (*frame).linesize[0] as usize;
+                            let uvs = (*frame).linesize[1] as usize;
+                            let yp = std::slice::from_raw_parts((*frame).data[0], ys * h as usize);
+                            let uvp = std::slice::from_raw_parts((*frame).data[1], uvs * ch);
+                            Some(unpack_p010le_hdr(yp, ys, uvp, uvs, (w, h), spec))
+                        } else if ff.pix_fmt_nv12 >= 0
+                            && src_fmt == ff.pix_fmt_nv12
+                            && !(*frame).data[0].is_null()
+                            && !(*frame).data[1].is_null()
+                            && (*frame).linesize[0] > 0
+                            && (*frame).linesize[1] > 0
+                        {
+                            let ys = (*frame).linesize[0] as usize;
+                            let uvs = (*frame).linesize[1] as usize;
+                            let yp = std::slice::from_raw_parts((*frame).data[0], ys * h as usize);
+                            let uvp = std::slice::from_raw_parts((*frame).data[1], uvs * ch);
+                            Some(unpack_nv12_hdr(yp, ys, uvp, uvs, (w, h), spec))
+                        } else {
+                            None
+                        };
+                        if let Some(Ok(mut bgra)) = mapped {
+                            if (dst_w, dst_h) != (w, h) {
+                                bgra = scale_bgra_bilinear(&bgra, (w, h), (dst_w, dst_h));
+                            }
+                            return Ok(Some(VideoFrame {
+                                time: self.last,
+                                width: dst_w,
+                                height: dst_h,
+                                bgra,
+                                surface: None,
+                            }));
+                        }
                     }
 
                     // reuse shared cpu nv12 unpacker for square-pixel 8-bit nv12 frames
@@ -5859,10 +6465,15 @@ mod tests {
     #[test]
     fn ffmpeg_abi_struct_offsets_match_libav_7_1() {
         use super::platform::ffmpeg::{
-            AvChannelLayout, AvCodecParametersHead, AvFormatContext, AvFrame, AvIoContext,
-            AvPacket, AvStream,
+            AvChannelLayout, AvCodecParametersHead, AvContentLightMetadata, AvFormatContext,
+            AvFrame, AvFrameSideData, AvIoContext, AvMasteringDisplayMetadata, AvPacket, AvStream,
         };
         use std::mem::offset_of;
+
+        assert_eq!(offset_of!(AvFrameSideData, data), 0x08);
+        assert_eq!(offset_of!(AvFrameSideData, size), 0x10);
+        assert_eq!(size_of::<AvContentLightMetadata>(), 8);
+        assert_eq!(size_of::<AvMasteringDisplayMetadata>(), 88);
 
         assert_eq!(offset_of!(AvCodecParametersHead, codec_id), 0x04);
         assert_eq!(offset_of!(AvIoContext, buffer), 0x08);
@@ -6343,5 +6954,207 @@ mod tests {
             .expect("frame 0 present");
         assert_eq!((frame.width, frame.height), (64, 32));
         assert_eq!(frame.bgra.len(), 64 * 32 * 4);
+    }
+
+    #[test]
+    fn hdr_pq_and_hlg_10bit_unpackers_tone_map_accurately() {
+        use super::hdr::{
+            DEFAULT_PEAK_NITS, HdrSpec, HdrTransfer, unpack_p010le_hdr, unpack_yuv420p10le_hdr,
+        };
+
+        let (w, h) = (64u32, 16u32);
+        let pq_luma: [u16; 8] = [118, 195, 333, 509, 572, 635, 722, 854];
+        let mut y_10 = Vec::with_capacity(64 * 16 * 2);
+        let mut y_p010 = Vec::with_capacity(64 * 16 * 2);
+        for _ in 0..16 {
+            for &luma in &pq_luma {
+                for _ in 0..8 {
+                    y_10.extend_from_slice(&luma.to_le_bytes());
+                    y_p010.extend_from_slice(&(luma << 6).to_le_bytes());
+                }
+            }
+        }
+        let u_10: Vec<u8> = [512u16; 32 * 8]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let v_10 = u_10.clone();
+        let uv_p010: Vec<u8> = [512u16 << 6; 64 * 8]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+
+        let pq_spec = HdrSpec {
+            kr: 0.2627,
+            kb: 0.0593,
+            studio: true,
+            bt2020_primaries: true,
+            transfer: HdrTransfer::Pq,
+            peak_nits: DEFAULT_PEAK_NITS,
+        };
+        let pq_planar = unpack_yuv420p10le_hdr(&y_10, 128, &u_10, 64, &v_10, 64, (w, h), pq_spec)
+            .expect("planar pq unpack");
+        let pq_semi = unpack_p010le_hdr(&y_p010, 128, &uv_p010, 128, (w, h), pq_spec)
+            .expect("p010 pq unpack");
+        assert_eq!(pq_planar, pq_semi);
+        let chromium = [1u8, 8, 45, 135, 185, 223, 254, 255];
+        for (band, &expected) in chromium.iter().enumerate() {
+            let at = (8 * 64 + band * 8 + 4) * 4;
+            let px = [pq_planar[at + 2], pq_planar[at + 1], pq_planar[at]];
+            assert!(
+                px.iter().all(|&c| c.abs_diff(expected) <= 3),
+                "pq band {band} expected ~{expected}, got {px:?}"
+            );
+            assert_eq!(pq_planar[at + 3], 255);
+        }
+
+        // hlg 10-bit ramp: black (64), mid (502), 75% reference white (721 = 203 nits), peak (940)
+        let hlg_luma: [u16; 8] = [64, 174, 283, 393, 502, 612, 721, 940];
+        let mut hy_10 = Vec::with_capacity(64 * 16 * 2);
+        let mut hy_p010 = Vec::with_capacity(64 * 16 * 2);
+        for _ in 0..16 {
+            for &luma in &hlg_luma {
+                for _ in 0..8 {
+                    hy_10.extend_from_slice(&luma.to_le_bytes());
+                    hy_p010.extend_from_slice(&(luma << 6).to_le_bytes());
+                }
+            }
+        }
+        let hlg_spec = HdrSpec {
+            transfer: HdrTransfer::Hlg,
+            ..pq_spec
+        };
+        let hlg_planar =
+            unpack_yuv420p10le_hdr(&hy_10, 128, &u_10, 64, &v_10, 64, (w, h), hlg_spec)
+                .expect("planar hlg unpack");
+        let hlg_semi = unpack_p010le_hdr(&hy_p010, 128, &uv_p010, 128, (w, h), hlg_spec)
+            .expect("p010 hlg unpack");
+        assert_eq!(hlg_planar, hlg_semi);
+        let hlg_vals: Vec<u8> = (0..8)
+            .map(|band| {
+                let at = (8 * 64 + band * 8 + 4) * 4;
+                assert_eq!(hlg_planar[at], hlg_planar[at + 1]);
+                assert_eq!(hlg_planar[at], hlg_planar[at + 2]);
+                hlg_planar[at + 2]
+            })
+            .collect();
+        assert_eq!(hlg_vals[0], 0);
+        assert!(hlg_vals.windows(2).all(|w| w[0] < w[1]), "{hlg_vals:?}");
+        assert!((180..=195).contains(&hlg_vals[6]), "{hlg_vals:?}");
+        assert!(hlg_vals[7] >= 253, "{hlg_vals:?}");
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn linux_ffmpeg_tone_maps_hdr10_pq_and_hlg_to_sdr() {
+        use super::platform::ffmpeg;
+        use ceri_engine::VideoReader;
+        use std::process::Command;
+
+        if !ffmpeg::available() {
+            return;
+        }
+        // decode pq.mp4 and verify chromium sdr tone-map band parity
+        let pq_path: PathBuf = [env!("CARGO_MANIFEST_DIR"), "tests", "fixtures", "pq.mp4"]
+            .iter()
+            .collect();
+        let mut pq = ffmpeg::Video::open(&MediaSource::File(pq_path)).expect("open pq.mp4");
+        assert_eq!((pq.info().width, pq.info().height), (256, 144));
+        let frame = pq.read().expect("decode pq frame").expect("frame 0");
+        assert_eq!(frame.bgra.len(), 256 * 144 * 4);
+        let chromium = [1u8, 8, 45, 135, 185, 223, 254, 255];
+        let bands: Vec<[u8; 3]> = (0..8)
+            .map(|band| {
+                let at = (72 * 256 + band * 32 + 16) * 4;
+                assert_eq!(frame.bgra[at + 3], 255);
+                [frame.bgra[at + 2], frame.bgra[at + 1], frame.bgra[at]]
+            })
+            .collect();
+        for (index, (band, &expected)) in bands.iter().zip(&chromium).enumerate() {
+            assert!(
+                band.iter().all(|&ch| ch.abs_diff(expected) <= 4),
+                "linux pq.mp4 band {index} expected ~{expected}, got {band:?} (all={bands:?})"
+            );
+        }
+
+        // synthesize a 10-bit yuv420p10le hlg (arib std-b67) bt.2020 clip via ffmpeg
+        let has_cli = Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .is_ok_and(|out| out.status.success());
+        if !has_cli {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "ceri-hlg-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp hlg dir");
+        let hlg_webm = dir.join("hlg.webm");
+        let status = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "nullsrc=s=128x32:d=0.3:r=10,format=yuv420p10le,geq=\
+                 lum='if(lt(X,32),64,if(lt(X,64),502,if(lt(X,96),721,940)))':\
+                 cb='512':cr='512'",
+                "-c:v",
+                "libvpx-vp9",
+                "-profile:v",
+                "2",
+                "-lossless",
+                "1",
+                "-pix_fmt",
+                "yuv420p10le",
+                "-color_primaries",
+                "bt2020",
+                "-color_trc",
+                "arib-std-b67",
+                "-colorspace",
+                "bt2020nc",
+                "-color_range",
+                "tv",
+            ])
+            .arg(&hlg_webm)
+            .status()
+            .expect("run ffmpeg hlg encode");
+        assert!(status.success(), "ffmpeg hlg encode failed");
+
+        let mut hlg = ffmpeg::Video::open(&MediaSource::File(hlg_webm)).expect("open hlg.webm");
+        let hlg_frame = hlg.read().expect("decode hlg frame").expect("hlg frame 0");
+        let sample = |x: usize| -> [u8; 3] {
+            let at = (16 * 128 + x) * 4;
+            assert_eq!(hlg_frame.bgra[at + 3], 255);
+            [
+                hlg_frame.bgra[at + 2],
+                hlg_frame.bgra[at + 1],
+                hlg_frame.bgra[at],
+            ]
+        };
+        let b0 = sample(16);
+        let b1 = sample(48);
+        let b2 = sample(80);
+        let b3 = sample(112);
+        assert!(b0[0] <= 2, "hlg black expected ~0, got {b0:?}");
+        assert!(
+            b0[0] < b1[0] && b1[0] < b2[0] && b2[0] < b3[0],
+            "hlg bands should ascend monotonically: {b0:?} {b1:?} {b2:?} {b3:?}"
+        );
+        assert!(
+            (180..=196).contains(&b2[0])
+                && b2[0].abs_diff(b2[1]) <= 2
+                && b2[0].abs_diff(b2[2]) <= 2,
+            "75% hlg diffuse white expected ~188 neutral grey, got {b2:?}"
+        );
+        assert!(b3[0] >= 250, "100% hlg peak expected ~255, got {b3:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

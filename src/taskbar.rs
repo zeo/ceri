@@ -345,7 +345,7 @@ mod platform {
             }
         }
 
-        // the launcher shows one progress for the whole app, and has no indeterminate state
+        // the launcher shows one progress for the whole app, and uses urgent for error parity
         pub(crate) fn set_progress(
             &self,
             control: &WindowControl,
@@ -355,15 +355,7 @@ mod platform {
             control
                 .state(window)
                 .ok_or_else(|| window_missing(window))?;
-            self.update(match progress {
-                Progress::None | Progress::Indeterminate => {
-                    vec![("progress-visible", Value::Bool(false))]
-                }
-                Progress::Normal(done) | Progress::Paused(done) | Progress::Error(done) => vec![
-                    ("progress", Value::Double(fraction(done))),
-                    ("progress-visible", Value::Bool(true)),
-                ],
-            })
+            self.update(progress_properties(progress))
         }
 
         pub(crate) fn set_badge_count(
@@ -388,6 +380,25 @@ mod platform {
                 .map_err(Clone::clone)?;
             bus.send(&launcher_update(&self.identifier, properties))
                 .map(drop)
+        }
+    }
+
+    pub(super) fn progress_properties(progress: Progress) -> Vec<(&'static str, Value)> {
+        match progress {
+            Progress::None | Progress::Indeterminate => vec![
+                ("progress-visible", Value::Bool(false)),
+                ("urgent", Value::Bool(false)),
+            ],
+            Progress::Normal(done) | Progress::Paused(done) => vec![
+                ("progress", Value::Double(fraction(done))),
+                ("progress-visible", Value::Bool(true)),
+                ("urgent", Value::Bool(false)),
+            ],
+            Progress::Error(done) => vec![
+                ("progress", Value::Double(fraction(done))),
+                ("progress-visible", Value::Bool(true)),
+                ("urgent", Value::Bool(true)),
+            ],
         }
     }
 
@@ -490,6 +501,18 @@ mod tests {
         );
         assert_eq!(body[1].get("count"), Some(&Value::Int64(4)));
         assert_eq!(body[1].get("count-visible"), Some(&Value::Bool(true)));
+        taskbar
+            .update(platform::progress_properties(Progress::Error(0.5)))
+            .expect("the error progress update should send");
+        let err_body = hearing
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the dock should hear error urgency");
+        assert_eq!(err_body[1].get("progress"), Some(&Value::Double(0.5)));
+        assert_eq!(
+            err_body[1].get("progress-visible"),
+            Some(&Value::Bool(true))
+        );
+        assert_eq!(err_body[1].get("urgent"), Some(&Value::Bool(true)));
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -514,5 +537,24 @@ mod tests {
         );
         assert_eq!(message.body[1].signature(), "a{sv}");
         assert_eq!(message.body[1].get("count"), Some(&Value::Int64(3)));
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn progress_properties_report_error_urgency_and_clear_on_reset() {
+        use crate::dbus::Value;
+        let err = Value::dict(platform::progress_properties(Progress::Error(0.4)));
+        assert_eq!(err.get("progress"), Some(&Value::Double(0.4)));
+        assert_eq!(err.get("progress-visible"), Some(&Value::Bool(true)));
+        assert_eq!(err.get("urgent"), Some(&Value::Bool(true)));
+
+        let normal = Value::dict(platform::progress_properties(Progress::Normal(0.75)));
+        assert_eq!(normal.get("progress"), Some(&Value::Double(0.75)));
+        assert_eq!(normal.get("progress-visible"), Some(&Value::Bool(true)));
+        assert_eq!(normal.get("urgent"), Some(&Value::Bool(false)));
+
+        let none = Value::dict(platform::progress_properties(Progress::None));
+        assert_eq!(none.get("progress-visible"), Some(&Value::Bool(false)));
+        assert_eq!(none.get("urgent"), Some(&Value::Bool(false)));
     }
 }

@@ -77,6 +77,10 @@ pub enum VideoColorSpace {
     Bt709Full,
     Bt2020Limited,
     Bt2020Full,
+    Bt2020PqLimited,
+    Bt2020PqFull,
+    Bt2020HlgLimited,
+    Bt2020HlgFull,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

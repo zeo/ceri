@@ -35,8 +35,9 @@ use windows::Win32::Graphics::DirectComposition::{
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE, DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_PREMULTIPLIED,
     DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM,
-    DXGI_FORMAT_NV12, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
-    DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT_NV12, DXGI_FORMAT_P010, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM,
+    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16_UNORM,
+    DXGI_FORMAT_R16G16_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
     DXGI_PRESENT, DXGI_PRESENT_PARAMETERS, DXGI_SCALING_STRETCH,
@@ -1200,6 +1201,50 @@ impl Presenter {
         Ok(backend)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn present_p010_scaled(
+        &mut self,
+        y_plane: &[u16],
+        y_stride: usize,
+        uv_plane: &[u16],
+        uv_stride: usize,
+        coded: (u32, u32),
+        crop: Nv12Rect,
+        space: Nv12ColorSpace,
+        peak_nits: f32,
+        target_size: (u32, u32),
+    ) -> Result<Nv12ConvertBackend, String> {
+        validate_p010_planes(y_plane, y_stride, uv_plane, uv_stride, coded, crop)?;
+        if target_size.0 == 0 || target_size.1 == 0 {
+            return Err("p010 target size must be non-zero".to_string());
+        }
+        self.ensure_surface_ready(target_size)?;
+        let frame = self
+            .frame
+            .as_ref()
+            .ok_or_else(|| "no frame texture available".to_string())?
+            .clone();
+        let backend = self
+            .nv12
+            .get_or_insert_with(|| Box::new(Nv12Converter::default()))
+            .convert_p010_planes_scaled(
+                &self.device,
+                &self.context,
+                y_plane,
+                y_stride,
+                uv_plane,
+                uv_stride,
+                coded,
+                crop,
+                space,
+                peak_nits,
+                &frame,
+                target_size,
+            )?;
+        self.present_frame_texture(&frame, target_size)?;
+        Ok(backend)
+    }
+
     fn ensure_surface_ready(&mut self, surface: (u32, u32)) -> Result<(), String> {
         let surface = (surface.0.max(1), surface.1.max(1));
         if surface != self.size {
@@ -1429,6 +1474,10 @@ pub enum Nv12ColorSpace {
     Bt709Full,
     Bt2020Limited,
     Bt2020Full,
+    Bt2020PqLimited,
+    Bt2020PqFull,
+    Bt2020HlgLimited,
+    Bt2020HlgFull,
 }
 
 impl From<VideoColorSpace> for Nv12ColorSpace {
@@ -1440,33 +1489,252 @@ impl From<VideoColorSpace> for Nv12ColorSpace {
             VideoColorSpace::Bt709Full => Self::Bt709Full,
             VideoColorSpace::Bt2020Limited => Self::Bt2020Limited,
             VideoColorSpace::Bt2020Full => Self::Bt2020Full,
+            VideoColorSpace::Bt2020PqLimited => Self::Bt2020PqLimited,
+            VideoColorSpace::Bt2020PqFull => Self::Bt2020PqFull,
+            VideoColorSpace::Bt2020HlgLimited => Self::Bt2020HlgLimited,
+            VideoColorSpace::Bt2020HlgFull => Self::Bt2020HlgFull,
         }
     }
 }
 
+const DEFAULT_HDR_PEAK_NITS: f32 = 1000.0;
+const SDR_WHITE_NITS: f32 = 203.0;
+const NV12_CBUFFER_ROWS: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HdrTransfer {
+    Sdr,
+    Pq,
+    Hlg,
+}
+
+// smpte st 2094-50 reference white hermite log2 gain curve matching chromium's sdr tone map
+fn sdr_tone_curve(peak_nits: f32) -> [[f32; 4]; 9] {
+    let mut curve = [[0.0; 4]; 9];
+    let peak = if peak_nits.is_finite() && peak_nits > 0.0 {
+        peak_nits
+    } else {
+        DEFAULT_HDR_PEAK_NITS
+    };
+    let headroom = (peak / SDR_WHITE_NITS).log2().min(6.0);
+    if headroom.is_nan() || headroom <= 0.0 {
+        return curve;
+    }
+    let white = 1.0 - 0.5 * (headroom / (1000.0f32 / SDR_WHITE_NITS).log2()).min(1.0);
+    let kappa = 0.65;
+    let (knee, top) = ((1.0, white), (headroom.exp2(), 1.0f32));
+    let middle = (
+        (1.0 - kappa) * knee.0 + kappa * knee.0 * top.1 / knee.1,
+        (1.0 - kappa) * knee.1 + kappa * top.1,
+    );
+    let a = (
+        knee.0 - 2.0 * middle.0 + top.0,
+        knee.1 - 2.0 * middle.1 + top.1,
+    );
+    let b = (2.0 * (middle.0 - knee.0), 2.0 * (middle.1 - knee.1));
+    for (index, point) in curve[..8].iter_mut().enumerate() {
+        let t = index as f32 / 7.0;
+        let x = knee.0 + t * (b.0 + t * a.0);
+        let y = knee.1 + t * (b.1 + t * a.1);
+        let slope = (2.0 * a.1 * t + b.1) / (2.0 * a.0 * t + b.0);
+        *point = [
+            x,
+            (y / x).log2(),
+            (x * slope - y) / (std::f32::consts::LN_2 * x * y),
+            0.0,
+        ];
+    }
+    curve[8][0] = 8.0;
+    curve
+}
+
+fn eval_tone_gain(curve: &[[f32; 4]; 9], x: f32) -> f32 {
+    let count = curve[8][0] as usize;
+    if count == 0 || x <= 0.0 {
+        return 0.0;
+    }
+    let last = (count - 1).min(7);
+    if x <= curve[0][0] {
+        return curve[0][1];
+    }
+    if x >= curve[last][0] {
+        return curve[last][1] + (curve[last][0] / x).log2();
+    }
+    let mut i = 0;
+    for (j, point) in curve.iter().enumerate().take(last).skip(1) {
+        if x >= point[0] {
+            i = j;
+        }
+    }
+    let a = curve[i];
+    let b = curve[i + 1];
+    let h = b[0] - a[0];
+    let ma = a[2] * h;
+    let mb = b[2] * h;
+    let t = (x - a[0]) / h;
+    let c3 = 2.0 * a[1] + ma - 2.0 * b[1] + mb;
+    let c2 = -3.0 * a[1] + 3.0 * b[1] - 2.0 * ma - mb;
+    ((c3 * t + c2) * t + ma) * t + a[1]
+}
+
+fn pq_eotf(v: f32) -> f32 {
+    const M1: f32 = 2610.0 / 16_384.0;
+    const M2: f32 = 2523.0 / 32.0;
+    const C1: f32 = 3424.0 / 4096.0;
+    const C2: f32 = 2413.0 / 128.0;
+    const C3: f32 = 2392.0 / 128.0;
+    let v = v.clamp(0.0, 1.0);
+    if v <= 0.0 {
+        return 0.0;
+    }
+    let e = v.powf(1.0 / M2);
+    let num = (e - C1).max(0.0);
+    let den = (C2 - C3 * e).max(1e-6);
+    if num <= 0.0 {
+        return 0.0;
+    }
+    (num / den).powf(1.0 / M1) * (10_000.0 / SDR_WHITE_NITS)
+}
+
+fn hlg_inv_oetf(v: f32) -> f32 {
+    let v = v.clamp(0.0, 1.0);
+    if v <= 0.5 {
+        (v * v) / 3.0
+    } else {
+        (((v - 0.559_910_7) / 0.178_832_77).exp() + 0.284_668_92) / 12.0
+    }
+}
+
+fn hlg_eotf_rgb(rgb: [f32; 3], peak_nits: f32) -> [f32; 3] {
+    let s = [
+        hlg_inv_oetf(rgb[0]),
+        hlg_inv_oetf(rgb[1]),
+        hlg_inv_oetf(rgb[2]),
+    ];
+    let ys = (0.2627 * s[0] + 0.6780 * s[1] + 0.0593 * s[2]).max(0.0);
+    let peak = if peak_nits.is_finite() && peak_nits > 0.0 {
+        peak_nits
+    } else {
+        DEFAULT_HDR_PEAK_NITS
+    };
+    let gamma = (1.2 + 0.42 * (peak / 1000.0).log10()).clamp(1.0, 1.5);
+    let ootf = if ys > 0.0 { ys.powf(gamma - 1.0) } else { 0.0 };
+    let scale = (peak / SDR_WHITE_NITS) * ootf;
+    [s[0] * scale, s[1] * scale, s[2] * scale]
+}
+
+fn linear_to_srgb(v: f32) -> f32 {
+    let v = v.clamp(0.0, 1.0);
+    if v <= 0.0031308 {
+        12.92 * v
+    } else {
+        1.055 * v.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+fn tone_map_hdr_rgb_to_srgb_bgra(
+    rgb: [f32; 3],
+    transfer: HdrTransfer,
+    curve: &[[f32; 4]; 9],
+    peak_nits: f32,
+    gamut_2020: bool,
+) -> [u8; 4] {
+    let mut c = match transfer {
+        HdrTransfer::Sdr => rgb,
+        HdrTransfer::Pq => [pq_eotf(rgb[0]), pq_eotf(rgb[1]), pq_eotf(rgb[2])],
+        HdrTransfer::Hlg => hlg_eotf_rgb(rgb, peak_nits),
+    };
+    if transfer != HdrTransfer::Sdr {
+        let max_rgb = c[0].max(c[1]).max(c[2]);
+        if curve[8][0] > 0.5 && max_rgb > 0.0 {
+            let scale = eval_tone_gain(curve, max_rgb).exp2();
+            c[0] *= scale;
+            c[1] *= scale;
+            c[2] *= scale;
+        }
+        if gamut_2020 {
+            c = [
+                1.660_491 * c[0] - 0.587_641 * c[1] - 0.072_85 * c[2],
+                -0.124_55 * c[0] + 1.132_9 * c[1] - 0.008_349 * c[2],
+                -0.018_151 * c[0] - 0.100_579 * c[1] + 1.118_73 * c[2],
+            ];
+        }
+        c = [
+            linear_to_srgb(c[0]),
+            linear_to_srgb(c[1]),
+            linear_to_srgb(c[2]),
+        ];
+    }
+    [
+        (c[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (c[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+        (c[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+        255,
+    ]
+}
+
 impl Nv12ColorSpace {
-    // 3x4 ycbcr-to-rgb matrix rows plus frame, scale, luma clamp, and chroma clamp bounds
-    fn ycbcr_rows(self, crop: Nv12Rect, coded: (u32, u32), target: (u32, u32)) -> [[f32; 4]; 7] {
+    fn transfer(self) -> HdrTransfer {
+        match self {
+            Self::Bt2020PqLimited | Self::Bt2020PqFull => HdrTransfer::Pq,
+            Self::Bt2020HlgLimited | Self::Bt2020HlgFull => HdrTransfer::Hlg,
+            _ => HdrTransfer::Sdr,
+        }
+    }
+
+    fn is_bt2020_gamut(self) -> bool {
+        matches!(
+            self,
+            Self::Bt2020PqLimited
+                | Self::Bt2020PqFull
+                | Self::Bt2020HlgLimited
+                | Self::Bt2020HlgFull
+        )
+    }
+
+    // 3x4 ycbcr-to-rgb matrix rows plus frame, scale, luma/chroma clamp, hdr params, and tone curve
+    fn shader_constants(
+        self,
+        crop: Nv12Rect,
+        coded: (u32, u32),
+        target: (u32, u32),
+        ten_bit_p010: bool,
+        peak_nits: f32,
+    ) -> [[f32; 4]; NV12_CBUFFER_ROWS] {
         let (kr, kb, studio) = match self {
             Self::Bt601Limited => (0.299, 0.114, true),
             Self::Bt601Full => (0.299, 0.114, false),
             Self::Bt709Limited => (0.2126, 0.0722, true),
             Self::Bt709Full => (0.2126, 0.0722, false),
-            Self::Bt2020Limited => (0.2627, 0.0593, true),
-            Self::Bt2020Full => (0.2627, 0.0593, false),
+            Self::Bt2020Limited | Self::Bt2020PqLimited | Self::Bt2020HlgLimited => {
+                (0.2627, 0.0593, true)
+            }
+            Self::Bt2020Full | Self::Bt2020PqFull | Self::Bt2020HlgFull => (0.2627, 0.0593, false),
         };
         let kg = 1.0 - kr - kb;
-        let (luma, chroma, black) = if studio {
-            (255.0 / 219.0, 255.0 / 224.0, 16.0 / 255.0)
-        } else {
-            (1.0, 1.0, 0.0)
+        // p010 places 10-bit values in the top bits of u16, normalized by 65535 when bound as r16_unorm
+        let (luma, chroma, black, neutral) = match (ten_bit_p010, studio) {
+            (false, true) => (255.0 / 219.0, 255.0 / 224.0, 16.0 / 255.0, 128.0 / 255.0),
+            (false, false) => (1.0, 1.0, 0.0, 128.0 / 255.0),
+            (true, true) => (
+                65_535.0 / (876.0 * 64.0),
+                65_535.0 / (896.0 * 64.0),
+                (64.0 * 64.0) / 65_535.0,
+                (512.0 * 64.0) / 65_535.0,
+            ),
+            (true, false) => (
+                65_535.0 / (1023.0 * 64.0),
+                65_535.0 / (1023.0 * 64.0),
+                0.0,
+                (512.0 * 64.0) / 65_535.0,
+            ),
         };
         let row = |u: f32, v: f32| {
             [
                 luma,
                 u * chroma,
                 v * chroma,
-                -black * luma - 128.0 / 255.0 * chroma * (u + v),
+                -black * luma - neutral * chroma * (u + v),
             ]
         };
         let scaled = target != (crop.width, crop.height);
@@ -1480,25 +1748,48 @@ impl Nv12ColorSpace {
         let uv_min_y = ((crop.top / 2) * 2 + 1) as f32;
         let uv_max_x = (((crop.left + crop.width - 1) / 2) * 2 + 1) as f32;
         let uv_max_y = (((crop.top + crop.height - 1) / 2) * 2 + 1) as f32;
-        [
-            row(0.0, 2.0 * (1.0 - kr)),
-            row(-2.0 * (1.0 - kb) * kb / kg, -2.0 * (1.0 - kr) * kr / kg),
-            row(2.0 * (1.0 - kb), 0.0),
-            [
-                crop.left as f32,
-                crop.top as f32,
-                coded.0 as f32,
-                coded.1 as f32,
-            ],
-            [scale_x, scale_y, if scaled { 1.0 } else { 0.0 }, 0.0],
-            [min_x, min_y, max_x, max_y],
-            [
-                uv_min_x,
-                uv_min_y,
-                uv_max_x.max(uv_min_x),
-                uv_max_y.max(uv_min_y),
-            ],
-        ]
+        let transfer = self.transfer();
+        let effective_peak = if peak_nits.is_finite() && peak_nits > 0.0 {
+            peak_nits
+        } else {
+            DEFAULT_HDR_PEAK_NITS
+        };
+        let curve = if transfer == HdrTransfer::Sdr {
+            [[0.0; 4]; 9]
+        } else {
+            sdr_tone_curve(effective_peak)
+        };
+        let transfer_id = match transfer {
+            HdrTransfer::Sdr => 0.0,
+            HdrTransfer::Pq => 1.0,
+            HdrTransfer::Hlg => 2.0,
+        };
+        let mut out = [[0.0; 4]; NV12_CBUFFER_ROWS];
+        out[0] = row(0.0, 2.0 * (1.0 - kr));
+        out[1] = row(-2.0 * (1.0 - kb) * kb / kg, -2.0 * (1.0 - kr) * kr / kg);
+        out[2] = row(2.0 * (1.0 - kb), 0.0);
+        out[3] = [
+            crop.left as f32,
+            crop.top as f32,
+            coded.0 as f32,
+            coded.1 as f32,
+        ];
+        out[4] = [scale_x, scale_y, if scaled { 1.0 } else { 0.0 }, 0.0];
+        out[5] = [min_x, min_y, max_x, max_y];
+        out[6] = [
+            uv_min_x,
+            uv_min_y,
+            uv_max_x.max(uv_min_x),
+            uv_max_y.max(uv_min_y),
+        ];
+        out[7] = [
+            transfer_id,
+            effective_peak,
+            curve[8][0],
+            if self.is_bt2020_gamut() { 1.0 } else { 0.0 },
+        ];
+        out[8..16].copy_from_slice(&curve[..8]);
+        out
     }
 }
 
@@ -1513,6 +1804,7 @@ pub struct Nv12Rect {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Nv12ConvertBackend {
     GpuNv12,
+    GpuP010,
     GpuSplitPlanes,
     CpuFallback,
 }
@@ -1526,6 +1818,8 @@ cbuffer Matrix : register(b0) {
     float4 scale;
     float4 clamp_box;
     float4 uv_clamp;
+    float4 hdr_params;
+    float4 curve[8];
 };
 Texture2D<float> luma : register(t0);
 Texture2D<float2> chroma : register(t1);
@@ -1534,6 +1828,42 @@ SamplerState between : register(s0);
 float4 vertices(uint id : SV_VertexID) : SV_Position {
     float2 at = float2((id << 1) & 2, id & 2);
     return float4(at * float2(2, -2) + float2(-1, 1), 0, 1);
+}
+
+float hdr_gain(float x) {
+    int count = (int)hdr_params.z;
+    if (count <= 0 || x <= 0.0) return 0.0;
+    int last = count - 1;
+    if (x <= curve[0].x) return curve[0].y;
+    if (x >= curve[last].x) return curve[last].y + log2(curve[last].x / x);
+    int i = 0;
+    [unroll] for (int j = 1; j < 7; j++) if (j < last && x >= curve[j].x) i = j;
+    float4 a = curve[i];
+    float4 b = curve[i + 1];
+    float h = b.x - a.x;
+    float ma = a.z * h;
+    float mb = b.z * h;
+    float t = (x - a.x) / h;
+    float c3 = 2.0 * a.y + ma - 2.0 * b.y + mb;
+    float c2 = -3.0 * a.y + 3.0 * b.y - 2.0 * ma - mb;
+    return ((c3 * t + c2) * t + ma) * t + a.y;
+}
+
+float safe_pow(float base, float exp_val) {
+    return base > 0.0 ? pow(max(base, 1e-12), exp_val) : 0.0;
+}
+
+float pq_eotf_ch(float v) {
+    float e = safe_pow(saturate(v), 1.0 / 78.84375);
+    float num = max(e - 0.8359375, 0.0);
+    float den = max(18.8515625 - 18.6875 * e, 1e-6);
+    return safe_pow(num / den, 1.0 / 0.1593017578125) * (10000.0 / 203.0);
+}
+
+float hlg_inv_oetf_ch(float v) {
+    v = saturate(v);
+    if (v <= 0.5) return (v * v) / 3.0;
+    return (exp((v - 0.55991073) / 0.17883277) + 0.28466892) / 12.0;
 }
 
 float4 pixels(float4 at : SV_Position) : SV_Target {
@@ -1550,11 +1880,44 @@ float4 pixels(float4 at : SV_Position) : SV_Target {
         y_sample,
         chroma.SampleLevel(between, uv_spot / frame.zw, 0)
     );
-    return float4(saturate(float3(
+    float3 rgb = saturate(float3(
         dot(red.xyz, yuv) + red.w,
         dot(green.xyz, yuv) + green.w,
         dot(blue.xyz, yuv) + blue.w
-    )), 1);
+    ));
+    if (hdr_params.x > 0.5) {
+        float3 c;
+        if (hdr_params.x < 1.5) {
+            c = float3(pq_eotf_ch(rgb.r), pq_eotf_ch(rgb.g), pq_eotf_ch(rgb.b));
+        } else {
+            float3 s = float3(
+                hlg_inv_oetf_ch(rgb.r),
+                hlg_inv_oetf_ch(rgb.g),
+                hlg_inv_oetf_ch(rgb.b)
+            );
+            float ys = max(0.2627 * s.r + 0.6780 * s.g + 0.0593 * s.b, 0.0);
+            float gamma = clamp(1.2 + 0.42 * log10(max(hdr_params.y, 1.0) / 1000.0), 1.0, 1.5);
+            float ootf = safe_pow(ys, gamma - 1.0);
+            c = s * ((hdr_params.y / 203.0) * ootf);
+        }
+        float peak = max(max(c.r, c.g), c.b);
+        if (hdr_params.z > 0.5 && peak > 0.0) {
+            c *= exp2(hdr_gain(peak));
+        }
+        if (hdr_params.w > 0.5) {
+            c = mul(float3x3(
+                1.660491, -0.587641, -0.072850,
+                -0.124550, 1.132900, -0.008349,
+                -0.018151, -0.100579, 1.118730), c);
+        }
+        c = saturate(c);
+        rgb = float3(
+            c.r <= 0.0031308 ? 12.92 * c.r : 1.055 * pow(c.r, 1.0 / 2.4) - 0.055,
+            c.g <= 0.0031308 ? 12.92 * c.g : 1.055 * pow(c.g, 1.0 / 2.4) - 0.055,
+            c.b <= 0.0031308 ? 12.92 * c.b : 1.055 * pow(c.b, 1.0 / 2.4) - 0.055
+        );
+    }
+    return float4(rgb, 1);
 }
 ";
 
@@ -1654,6 +2017,43 @@ fn validate_nv12_planes(
     Ok(())
 }
 
+fn validate_p010_planes(
+    y_plane: &[u16],
+    y_stride: usize,
+    uv_plane: &[u16],
+    uv_stride: usize,
+    coded: (u32, u32),
+    crop: Nv12Rect,
+) -> Result<(), String> {
+    let (cw, ch) = ((coded.0 / 2) as usize, (coded.1 / 2) as usize);
+    if cw == 0 || ch == 0 || coded.0 & 1 != 0 || coded.1 & 1 != 0 {
+        return Err("p010 coded dimensions must be positive even integers".to_string());
+    }
+    if y_stride < coded.0 as usize || uv_stride < cw * 2 {
+        return Err("p010 stride is narrower than the coded plane".to_string());
+    }
+    if crop.width == 0 || crop.height == 0 {
+        return Err("p010 crop rectangle is empty".to_string());
+    }
+    if crop.left.saturating_add(crop.width) > coded.0
+        || crop.top.saturating_add(crop.height) > coded.1
+    {
+        return Err("p010 crop rectangle exceeds coded dimensions".to_string());
+    }
+    let y_needed = (coded.1 as usize - 1)
+        .checked_mul(y_stride)
+        .and_then(|v| v.checked_add(coded.0 as usize))
+        .ok_or_else(|| "p010 luma size overflowed".to_string())?;
+    let uv_needed = (ch - 1)
+        .checked_mul(uv_stride)
+        .and_then(|v| v.checked_add(cw * 2))
+        .ok_or_else(|| "p010 chroma size overflowed".to_string())?;
+    if y_plane.len() < y_needed || uv_plane.len() < uv_needed {
+        return Err("p010 plane buffer is truncated".to_string());
+    }
+    Ok(())
+}
+
 // centered-chroma bilinear cpu nv12->bgra converter matching the d3d11 hlsl shader
 pub fn convert_nv12_to_bgra_cpu(
     y_plane: &[u8],
@@ -1665,7 +2065,75 @@ pub fn convert_nv12_to_bgra_cpu(
     space: Nv12ColorSpace,
 ) -> Result<Vec<u8>, String> {
     validate_nv12_planes(y_plane, y_stride, uv_plane, uv_stride, coded, crop)?;
-    let rows = space.ycbcr_rows(crop, coded, (crop.width, crop.height));
+    let rows = space.shader_constants(
+        crop,
+        coded,
+        (crop.width, crop.height),
+        false,
+        DEFAULT_HDR_PEAK_NITS,
+    );
+    let (cw, ch) = ((coded.0 / 2) as usize, (coded.1 / 2) as usize);
+    let (left, top) = (crop.left as usize, crop.top as usize);
+    let (width, height) = (crop.width as usize, crop.height as usize);
+    let (cx_min, cx_max) = (left / 2, ((left + width - 1) / 2).min(cw - 1));
+    let (cy_min, cy_max) = (top / 2, ((top + height - 1) / 2).min(ch - 1));
+    let mut bgra = vec![0u8; width * height * 4];
+    let mut uv_row = vec![0u16; cw * 2];
+
+    let transfer = space.transfer();
+    if transfer != HdrTransfer::Sdr {
+        let curve = sdr_tone_curve(DEFAULT_HDR_PEAK_NITS);
+        let gamut_2020 = space.is_bt2020_gamut();
+        let inv_y = 1.0 / 255.0;
+        let inv_uv = 1.0 / (255.0 * 16.0);
+        for row in 0..height {
+            let sy = top + row;
+            let cy0 = sy / 2;
+            let cy1 = if sy & 1 == 0 {
+                cy0.saturating_sub(1).max(cy_min)
+            } else {
+                (cy0 + 1).min(cy_max)
+            };
+            let uv0 = &uv_plane[cy0 * uv_stride..cy0 * uv_stride + cw * 2];
+            let uv1 = &uv_plane[cy1 * uv_stride..cy1 * uv_stride + cw * 2];
+            for i in 0..cw * 2 {
+                uv_row[i] = u16::from(uv0[i]) * 3 + u16::from(uv1[i]);
+            }
+            let y_line = &y_plane[sy * y_stride + left..sy * y_stride + left + width];
+            let out = &mut bgra[row * width * 4..(row + 1) * width * 4];
+            for (col, (&y_byte, pixel)) in y_line
+                .iter()
+                .zip(out.as_chunks_mut::<4>().0.iter_mut())
+                .enumerate()
+            {
+                let sx = left + col;
+                let cx0 = sx / 2;
+                let cx1 = if sx & 1 == 0 {
+                    cx0.saturating_sub(1).max(cx_min)
+                } else {
+                    (cx0 + 1).min(cx_max)
+                };
+                let y = f32::from(y_byte) * inv_y;
+                let u = (f32::from(uv_row[cx0 * 2]) * 3.0 + f32::from(uv_row[cx1 * 2])) * inv_uv;
+                let v = (f32::from(uv_row[cx0 * 2 + 1]) * 3.0 + f32::from(uv_row[cx1 * 2 + 1]))
+                    * inv_uv;
+                let rgb = [
+                    (rows[0][0] * y + rows[0][1] * u + rows[0][2] * v + rows[0][3]).clamp(0.0, 1.0),
+                    (rows[1][0] * y + rows[1][1] * u + rows[1][2] * v + rows[1][3]).clamp(0.0, 1.0),
+                    (rows[2][0] * y + rows[2][1] * u + rows[2][2] * v + rows[2][3]).clamp(0.0, 1.0),
+                ];
+                *pixel = tone_map_hdr_rgb_to_srgb_bgra(
+                    rgb,
+                    transfer,
+                    &curve,
+                    DEFAULT_HDR_PEAK_NITS,
+                    gamut_2020,
+                );
+            }
+        }
+        return Ok(bgra);
+    }
+
     const SCALE: f32 = 16_384.0;
     const CHROMA: f32 = SCALE / 16.0;
     let bias = |offset: f32| (offset * 255.0 * SCALE).round() as i32 + (SCALE as i32 / 2);
@@ -1678,13 +2146,6 @@ pub fn convert_nv12_to_bgra_cpu(
     let bu = (rows[2][1] * CHROMA).round() as i32;
     let bb = bias(rows[2][3]);
 
-    let (cw, ch) = ((coded.0 / 2) as usize, (coded.1 / 2) as usize);
-    let (left, top) = (crop.left as usize, crop.top as usize);
-    let (width, height) = (crop.width as usize, crop.height as usize);
-    let (cx_min, cx_max) = (left / 2, ((left + width - 1) / 2).min(cw - 1));
-    let (cy_min, cy_max) = (top / 2, ((top + height - 1) / 2).min(ch - 1));
-    let mut bgra = vec![0u8; width * height * 4];
-    let mut uv_row = vec![0u16; cw * 2];
     for row in 0..height {
         let sy = top + row;
         let cy0 = sy / 2;
@@ -1719,6 +2180,83 @@ pub fn convert_nv12_to_bgra_cpu(
             pixel[1] = ((y_term + gu * u16 + gv * v16 + gb) >> 14).clamp(0, 255) as u8;
             pixel[2] = ((y_term + rv * v16 + rb) >> 14).clamp(0, 255) as u8;
             pixel[3] = 255;
+        }
+    }
+    Ok(bgra)
+}
+
+// centered-chroma bilinear cpu 10-bit p010->bgra converter matching the d3d11 hlsl shader
+#[allow(clippy::too_many_arguments)]
+pub fn convert_p010_to_bgra_cpu(
+    y_plane: &[u16],
+    y_stride: usize,
+    uv_plane: &[u16],
+    uv_stride: usize,
+    coded: (u32, u32),
+    crop: Nv12Rect,
+    space: Nv12ColorSpace,
+    peak_nits: f32,
+) -> Result<Vec<u8>, String> {
+    validate_p010_planes(y_plane, y_stride, uv_plane, uv_stride, coded, crop)?;
+    let effective_peak = if peak_nits.is_finite() && peak_nits > 0.0 {
+        peak_nits
+    } else {
+        DEFAULT_HDR_PEAK_NITS
+    };
+    let rows = space.shader_constants(crop, coded, (crop.width, crop.height), true, effective_peak);
+    let transfer = space.transfer();
+    let curve = if transfer == HdrTransfer::Sdr {
+        [[0.0; 4]; 9]
+    } else {
+        sdr_tone_curve(effective_peak)
+    };
+    let gamut_2020 = space.is_bt2020_gamut();
+    let (cw, ch) = ((coded.0 / 2) as usize, (coded.1 / 2) as usize);
+    let (left, top) = (crop.left as usize, crop.top as usize);
+    let (width, height) = (crop.width as usize, crop.height as usize);
+    let (cx_min, cx_max) = (left / 2, ((left + width - 1) / 2).min(cw - 1));
+    let (cy_min, cy_max) = (top / 2, ((top + height - 1) / 2).min(ch - 1));
+    let mut bgra = vec![0u8; width * height * 4];
+    let mut uv_row = vec![0u32; cw * 2];
+    let inv_y = 1.0 / 65_535.0;
+    let inv_uv = 1.0 / (65_535.0 * 16.0);
+    for row in 0..height {
+        let sy = top + row;
+        let cy0 = sy / 2;
+        let cy1 = if sy & 1 == 0 {
+            cy0.saturating_sub(1).max(cy_min)
+        } else {
+            (cy0 + 1).min(cy_max)
+        };
+        let uv0 = &uv_plane[cy0 * uv_stride..cy0 * uv_stride + cw * 2];
+        let uv1 = &uv_plane[cy1 * uv_stride..cy1 * uv_stride + cw * 2];
+        for i in 0..cw * 2 {
+            uv_row[i] = u32::from(uv0[i]) * 3 + u32::from(uv1[i]);
+        }
+        let y_line = &y_plane[sy * y_stride + left..sy * y_stride + left + width];
+        let out = &mut bgra[row * width * 4..(row + 1) * width * 4];
+        for (col, (&y_word, pixel)) in y_line
+            .iter()
+            .zip(out.as_chunks_mut::<4>().0.iter_mut())
+            .enumerate()
+        {
+            let sx = left + col;
+            let cx0 = sx / 2;
+            let cx1 = if sx & 1 == 0 {
+                cx0.saturating_sub(1).max(cx_min)
+            } else {
+                (cx0 + 1).min(cx_max)
+            };
+            let y = f32::from(y_word) * inv_y;
+            let u = (uv_row[cx0 * 2] * 3 + uv_row[cx1 * 2]) as f32 * inv_uv;
+            let v = (uv_row[cx0 * 2 + 1] * 3 + uv_row[cx1 * 2 + 1]) as f32 * inv_uv;
+            let rgb = [
+                (rows[0][0] * y + rows[0][1] * u + rows[0][2] * v + rows[0][3]).clamp(0.0, 1.0),
+                (rows[1][0] * y + rows[1][1] * u + rows[1][2] * v + rows[1][3]).clamp(0.0, 1.0),
+                (rows[2][0] * y + rows[2][1] * u + rows[2][2] * v + rows[2][3]).clamp(0.0, 1.0),
+            ];
+            *pixel =
+                tone_map_hdr_rgb_to_srgb_bgra(rgb, transfer, &curve, effective_peak, gamut_2020);
         }
     }
     Ok(bgra)
@@ -1792,7 +2330,7 @@ impl Nv12GpuPipeline {
             ..Default::default()
         };
         let cbuf_desc = D3D11_BUFFER_DESC {
-            ByteWidth: (size_of::<[[f32; 4]; 7]>()) as u32,
+            ByteWidth: (size_of::<[[f32; 4]; NV12_CBUFFER_ROWS]>()) as u32,
             Usage: D3D11_USAGE_DEFAULT,
             BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
             ..Default::default()
@@ -1824,7 +2362,7 @@ impl Nv12GpuPipeline {
         &self,
         context: &ID3D11DeviceContext,
         (y_srv, uv_srv): (&ID3D11ShaderResourceView, &ID3D11ShaderResourceView),
-        rows: &[[f32; 4]; 7],
+        rows: &[[f32; 4]; NV12_CBUFFER_ROWS],
         rtv: &ID3D11RenderTargetView,
         (width, height): (u32, u32),
     ) {
@@ -1861,6 +2399,20 @@ enum Nv12UploadCache {
         packed: Vec<u8>,
     },
     SplitPlanes {
+        coded: (u32, u32),
+        y_tex: ID3D11Texture2D,
+        uv_tex: ID3D11Texture2D,
+        y_srv: ID3D11ShaderResourceView,
+        uv_srv: ID3D11ShaderResourceView,
+    },
+    SingleP010 {
+        coded: (u32, u32),
+        texture: ID3D11Texture2D,
+        y_srv: ID3D11ShaderResourceView,
+        uv_srv: ID3D11ShaderResourceView,
+        packed: Vec<u16>,
+    },
+    SplitP010 {
         coded: (u32, u32),
         y_tex: ID3D11Texture2D,
         uv_tex: ID3D11Texture2D,
@@ -1980,7 +2532,7 @@ impl Nv12Converter {
         let matches = match &self.upload {
             Some(Nv12UploadCache::SingleNv12 { coded: c, .. })
             | Some(Nv12UploadCache::SplitPlanes { coded: c, .. }) => *c == coded,
-            None => false,
+            _ => false,
         };
         if !matches {
             // prefer native single nv12 texture when driver supports r8/r8g8 srvs
@@ -2020,7 +2572,55 @@ impl Nv12Converter {
         Ok(self.upload.as_mut().expect("upload cache initialized"))
     }
 
-    // zero-copy conversion and optional direct scaling of a gpu nv12 texture into a bgra target
+    fn ensure_p010_upload_cache(
+        &mut self,
+        device: &ID3D11Device,
+        coded: (u32, u32),
+    ) -> Result<&mut Nv12UploadCache, String> {
+        let matches = match &self.upload {
+            Some(Nv12UploadCache::SingleP010 { coded: c, .. })
+            | Some(Nv12UploadCache::SplitP010 { coded: c, .. }) => *c == coded,
+            _ => false,
+        };
+        if !matches {
+            // prefer native single p010 texture when driver supports r16/r16g16 srvs
+            let single = create_srv_texture(device, coded, DXGI_FORMAT_P010).and_then(|texture| {
+                let y_srv = create_plane_srv(device, &texture, DXGI_FORMAT_R16_UNORM)?;
+                let uv_srv = create_plane_srv(device, &texture, DXGI_FORMAT_R16G16_UNORM)?;
+                Ok(Nv12UploadCache::SingleP010 {
+                    coded,
+                    texture,
+                    y_srv,
+                    uv_srv,
+                    packed: Vec::new(),
+                })
+            });
+            let cache = match single {
+                Ok(cache) => cache,
+                Err(_) => {
+                    let y_tex = create_srv_texture(device, coded, DXGI_FORMAT_R16_UNORM)?;
+                    let uv_tex = create_srv_texture(
+                        device,
+                        (coded.0 / 2, coded.1 / 2),
+                        DXGI_FORMAT_R16G16_UNORM,
+                    )?;
+                    let y_srv = create_plane_srv(device, &y_tex, DXGI_FORMAT_R16_UNORM)?;
+                    let uv_srv = create_plane_srv(device, &uv_tex, DXGI_FORMAT_R16G16_UNORM)?;
+                    Nv12UploadCache::SplitP010 {
+                        coded,
+                        y_tex,
+                        uv_tex,
+                        y_srv,
+                        uv_srv,
+                    }
+                }
+            };
+            self.upload = Some(cache);
+        }
+        Ok(self.upload.as_mut().expect("p010 upload cache initialized"))
+    }
+
+    // zero-copy conversion and optional direct scaling of a gpu nv12/p010 texture into a bgra target
     #[allow(clippy::too_many_arguments)]
     fn convert_gpu_texture_scaled(
         &mut self,
@@ -2056,13 +2656,22 @@ impl Nv12Converter {
         target_size: (u32, u32),
         cache_rtv: bool,
     ) -> Result<Option<(ID3D11ShaderResourceView, ID3D11ShaderResourceView)>, String> {
-        let rows = space.ycbcr_rows(crop, coded, target_size);
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        // safety: reads immutable texture metadata into a local struct
+        unsafe { source_nv12.GetDesc(&mut desc) };
+        let is_p010 = desc.Format == DXGI_FORMAT_P010;
+        let rows = space.shader_constants(crop, coded, target_size, is_p010, DEFAULT_HDR_PEAK_NITS);
         let (newly_created, y_srv, uv_srv) = if let Some((y, uv)) = cached_srvs {
             self.srv_cache_hits = self.srv_cache_hits.saturating_add(1);
             (None, y.clone(), uv.clone())
         } else {
-            let y_srv = create_plane_srv(device, source_nv12, DXGI_FORMAT_R8_UNORM)?;
-            let uv_srv = create_plane_srv(device, source_nv12, DXGI_FORMAT_R8G8_UNORM)?;
+            let (y_fmt, uv_fmt) = if is_p010 {
+                (DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16G16_UNORM)
+            } else {
+                (DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM)
+            };
+            let y_srv = create_plane_srv(device, source_nv12, y_fmt)?;
+            let uv_srv = create_plane_srv(device, source_nv12, uv_fmt)?;
             (Some((y_srv.clone(), uv_srv.clone())), y_srv, uv_srv)
         };
         let rtv = self.resolve_rtv(device, target, cache_rtv)?;
@@ -2147,7 +2756,7 @@ impl Nv12Converter {
     ) -> Result<Nv12ConvertBackend, String> {
         // initialize pipeline before allocating upload textures so shader failures exit early
         let _ = self.ensure_pipeline(device)?;
-        let rows = space.ycbcr_rows(crop, coded, target_size);
+        let rows = space.shader_constants(crop, coded, target_size, false, DEFAULT_HDR_PEAK_NITS);
         let (backend, y_srv, uv_srv) = {
             let cache = self.ensure_upload_cache(device, coded)?;
             match cache {
@@ -2214,6 +2823,167 @@ impl Nv12Converter {
                         y_srv.clone(),
                         uv_srv.clone(),
                     )
+                }
+                Nv12UploadCache::SingleP010 { .. } | Nv12UploadCache::SplitP010 { .. } => {
+                    unreachable!("ensure_upload_cache selects 8-bit nv12 cache")
+                }
+            }
+        };
+        let rtv = self.resolve_rtv(device, target, true)?;
+        let pipeline = self.ensure_pipeline(device)?;
+        pipeline.draw_rtv(context, (&y_srv, &uv_srv), &rows, &rtv, target_size);
+        Ok(backend)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn convert_p010_planes_scaled(
+        &mut self,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        y_plane: &[u16],
+        y_stride: usize,
+        uv_plane: &[u16],
+        uv_stride: usize,
+        coded: (u32, u32),
+        crop: Nv12Rect,
+        space: Nv12ColorSpace,
+        peak_nits: f32,
+        target: &ID3D11Texture2D,
+        target_size: (u32, u32),
+    ) -> Result<Nv12ConvertBackend, String> {
+        if !self.force_cpu
+            && let Ok(backend) = self.try_convert_p010_planes_gpu(
+                device,
+                context,
+                y_plane,
+                y_stride,
+                uv_plane,
+                uv_stride,
+                coded,
+                crop,
+                space,
+                peak_nits,
+                target,
+                target_size,
+            )
+        {
+            return Ok(backend);
+        }
+        let bgra = convert_p010_to_bgra_cpu(
+            y_plane, y_stride, uv_plane, uv_stride, coded, crop, space, peak_nits,
+        )?;
+        let upload_slice: &[u8] = if target_size == (crop.width, crop.height) {
+            &bgra
+        } else {
+            scale_bgra_bilinear_into(
+                &bgra,
+                (crop.width, crop.height),
+                target_size,
+                &mut self.cpu_scaled,
+            );
+            &self.cpu_scaled
+        };
+        // safety: target matches target_size in b8g8r8a8 unorm format
+        unsafe {
+            context.UpdateSubresource(
+                target,
+                0,
+                None,
+                upload_slice.as_ptr().cast(),
+                target_size.0 * 4,
+                0,
+            );
+        }
+        Ok(Nv12ConvertBackend::CpuFallback)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_convert_p010_planes_gpu(
+        &mut self,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        y_plane: &[u16],
+        y_stride: usize,
+        uv_plane: &[u16],
+        uv_stride: usize,
+        coded: (u32, u32),
+        crop: Nv12Rect,
+        space: Nv12ColorSpace,
+        peak_nits: f32,
+        target: &ID3D11Texture2D,
+        target_size: (u32, u32),
+    ) -> Result<Nv12ConvertBackend, String> {
+        let _ = self.ensure_pipeline(device)?;
+        let rows = space.shader_constants(crop, coded, target_size, true, peak_nits);
+        let (backend, y_srv, uv_srv) = {
+            let cache = self.ensure_p010_upload_cache(device, coded)?;
+            match cache {
+                Nv12UploadCache::SingleP010 {
+                    texture,
+                    y_srv,
+                    uv_srv,
+                    packed,
+                    ..
+                } => {
+                    let w = coded.0 as usize;
+                    let h = coded.1 as usize;
+                    let uv_h = h / 2;
+                    let total = w * (h + uv_h);
+                    packed.clear();
+                    packed.reserve(total);
+                    for row in 0..h {
+                        packed.extend_from_slice(&y_plane[row * y_stride..row * y_stride + w]);
+                    }
+                    for row in 0..uv_h {
+                        packed.extend_from_slice(&uv_plane[row * uv_stride..row * uv_stride + w]);
+                    }
+                    // safety: packed holds tightly-packed u16 y followed by uv at pitch coded.0 * 2
+                    unsafe {
+                        context.UpdateSubresource(
+                            &*texture,
+                            0,
+                            None,
+                            packed.as_ptr().cast(),
+                            coded.0 * 2,
+                            0,
+                        );
+                    }
+                    (Nv12ConvertBackend::GpuP010, y_srv.clone(), uv_srv.clone())
+                }
+                Nv12UploadCache::SplitP010 {
+                    y_tex,
+                    uv_tex,
+                    y_srv,
+                    uv_srv,
+                    ..
+                } => {
+                    // safety: y_plane and uv_plane were validated against coded dimensions and strides
+                    unsafe {
+                        context.UpdateSubresource(
+                            &*y_tex,
+                            0,
+                            None,
+                            y_plane.as_ptr().cast(),
+                            (y_stride * 2) as u32,
+                            0,
+                        );
+                        context.UpdateSubresource(
+                            &*uv_tex,
+                            0,
+                            None,
+                            uv_plane.as_ptr().cast(),
+                            (uv_stride * 2) as u32,
+                            0,
+                        );
+                    }
+                    (
+                        Nv12ConvertBackend::GpuSplitPlanes,
+                        y_srv.clone(),
+                        uv_srv.clone(),
+                    )
+                }
+                Nv12UploadCache::SingleNv12 { .. } | Nv12UploadCache::SplitPlanes { .. } => {
+                    unreachable!("ensure_p010_upload_cache selects 10-bit p010 cache")
                 }
             }
         };
@@ -2410,6 +3180,57 @@ impl HeadlessD3d11Presenter {
             coded,
             crop,
             space,
+            target_size,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn present_p010(
+        &mut self,
+        y_plane: &[u16],
+        y_stride: usize,
+        uv_plane: &[u16],
+        uv_stride: usize,
+        coded: (u32, u32),
+        crop: Nv12Rect,
+        space: Nv12ColorSpace,
+        peak_nits: f32,
+    ) -> Result<Nv12ConvertBackend, String> {
+        self.0.present_p010_scaled(
+            y_plane,
+            y_stride,
+            uv_plane,
+            uv_stride,
+            coded,
+            crop,
+            space,
+            peak_nits,
+            (crop.width, crop.height),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn present_p010_scaled(
+        &mut self,
+        y_plane: &[u16],
+        y_stride: usize,
+        uv_plane: &[u16],
+        uv_stride: usize,
+        coded: (u32, u32),
+        crop: Nv12Rect,
+        space: Nv12ColorSpace,
+        peak_nits: f32,
+        target_size: (u32, u32),
+    ) -> Result<Nv12ConvertBackend, String> {
+        self.0.present_p010_scaled(
+            y_plane,
+            y_stride,
+            uv_plane,
+            uv_stride,
+            coded,
+            crop,
+            space,
+            peak_nits,
             target_size,
         )
     }
@@ -3023,5 +3844,248 @@ mod tests {
             presenter.readback_frame_bgra().expect("readback"),
             fallback_bgra
         );
+    }
+
+    #[test]
+    fn headless_d3d11_warp_p010_and_nv12_hdr_pq_hlg_tone_mapping_matches_cpu() {
+        // 8 upright bands matching tests/fixtures/pq.mp4: 0.1, 1, 10, 100, 203, 400, 1000, 4000 nits
+        let coded = (64u32, 16u32);
+        let crop = Nv12Rect {
+            left: 0,
+            top: 0,
+            width: 64,
+            height: 16,
+        };
+        let pq_luma_10bit: [u16; 8] = [118, 195, 333, 509, 572, 635, 722, 854];
+        let mut pq_y = vec![0u16; 64 * 16];
+        for row in 0..16 {
+            for (band, &luma) in pq_luma_10bit.iter().enumerate() {
+                for col in 0..8 {
+                    pq_y[row * 64 + band * 8 + col] = luma << 6;
+                }
+            }
+        }
+        let neutral_uv = vec![512u16 << 6; 64 * 8];
+        let mut presenter = HeadlessD3d11Presenter::new(64, 16).expect("warp presenter");
+
+        // 10-bit p010 pq (st.2084) gpu hlsl vs cpu fallback and chromium reference
+        let pq_backend = presenter
+            .present_p010(
+                &pq_y,
+                64,
+                &neutral_uv,
+                64,
+                coded,
+                crop,
+                Nv12ColorSpace::Bt2020PqLimited,
+                1000.0,
+            )
+            .expect("p010 pq gpu present");
+        assert_ne!(pq_backend, Nv12ConvertBackend::CpuFallback);
+        let pq_gpu = presenter.readback_frame_bgra().expect("readback p010 pq");
+        let pq_cpu = convert_p010_to_bgra_cpu(
+            &pq_y,
+            64,
+            &neutral_uv,
+            64,
+            coded,
+            crop,
+            Nv12ColorSpace::Bt2020PqLimited,
+            1000.0,
+        )
+        .expect("cpu p010 pq");
+        let pq_diff = pq_gpu
+            .iter()
+            .zip(&pq_cpu)
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap_or(u8::MAX);
+        assert!(pq_diff <= 1, "p010 pq gpu vs cpu diff {pq_diff}");
+
+        let chromium = [1u8, 8, 45, 135, 185, 223, 254, 255];
+        for (band, &expected) in chromium.iter().enumerate() {
+            let at = (8 * 64 + band * 8 + 4) * 4;
+            let px = [pq_gpu[at + 2], pq_gpu[at + 1], pq_gpu[at]];
+            assert!(
+                px.iter().all(|&c| c.abs_diff(expected) <= 3),
+                "p010 pq band {band} expected ~{expected}, got {px:?}"
+            );
+            assert_eq!(pq_gpu[at + 3], 255);
+        }
+
+        // higher 4000-nit mastering peak rolls off 1000-nit band below 4000-nit peak
+        let pq_4000 = convert_p010_to_bgra_cpu(
+            &pq_y,
+            64,
+            &neutral_uv,
+            64,
+            coded,
+            crop,
+            Nv12ColorSpace::Bt2020PqLimited,
+            4000.0,
+        )
+        .expect("cpu p010 pq 4000");
+        let b1000 = pq_4000[(8 * 64 + 6 * 8 + 4) * 4 + 2];
+        let b4000 = pq_4000[(8 * 64 + 7 * 8 + 4) * 4 + 2];
+        assert!(
+            b1000 < b4000 && b4000 >= 253,
+            "4000-nit peak should separate 1000-nit ({b1000}) from 4000-nit ({b4000})"
+        );
+
+        // 10-bit p010 hlg (arib std-b67) ramp: black, 25%, 50%, 75% (203 nits), 100%
+        let hlg_luma_10bit: [u16; 8] = [64, 174, 283, 393, 502, 612, 721, 940];
+        let mut hlg_y = vec![0u16; 64 * 16];
+        for row in 0..16 {
+            for (band, &luma) in hlg_luma_10bit.iter().enumerate() {
+                for col in 0..8 {
+                    hlg_y[row * 64 + band * 8 + col] = luma << 6;
+                }
+            }
+        }
+        let hlg_backend = presenter
+            .present_p010(
+                &hlg_y,
+                64,
+                &neutral_uv,
+                64,
+                coded,
+                crop,
+                Nv12ColorSpace::Bt2020HlgLimited,
+                1000.0,
+            )
+            .expect("p010 hlg gpu present");
+        assert_ne!(hlg_backend, Nv12ConvertBackend::CpuFallback);
+        let hlg_gpu = presenter.readback_frame_bgra().expect("readback p010 hlg");
+        let hlg_cpu = convert_p010_to_bgra_cpu(
+            &hlg_y,
+            64,
+            &neutral_uv,
+            64,
+            coded,
+            crop,
+            Nv12ColorSpace::Bt2020HlgLimited,
+            1000.0,
+        )
+        .expect("cpu p010 hlg");
+        let hlg_diff = hlg_gpu
+            .iter()
+            .zip(&hlg_cpu)
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap_or(u8::MAX);
+        assert!(hlg_diff <= 1, "p010 hlg gpu vs cpu diff {hlg_diff}");
+
+        let hlg_vals: Vec<u8> = (0..8)
+            .map(|band| {
+                let at = (8 * 64 + band * 8 + 4) * 4;
+                assert!(
+                    hlg_gpu[at].abs_diff(hlg_gpu[at + 1]) <= 1
+                        && hlg_gpu[at].abs_diff(hlg_gpu[at + 2]) <= 1,
+                    "neutral hlg band {band} drifted from grey: {:?}",
+                    &hlg_gpu[at..at + 4]
+                );
+                hlg_gpu[at + 2]
+            })
+            .collect();
+        assert_eq!(hlg_vals[0], 0, "hlg black should stay 0: {hlg_vals:?}");
+        assert!(
+            hlg_vals.windows(2).all(|w| w[0] < w[1]),
+            "hlg ramp should be strictly monotonic: {hlg_vals:?}"
+        );
+        assert!(
+            (180..=195).contains(&hlg_vals[6]),
+            "75% hlg reference white expected ~188, got {hlg_vals:?}"
+        );
+        assert!(
+            hlg_vals[7] >= 253,
+            "100% hlg peak expected ~255, got {hlg_vals:?}"
+        );
+
+        // scaled p010 gpu vs cpu fallback parity (2x upscale and 0.5x downscale)
+        for target in [(128u32, 32u32), (32u32, 8u32)] {
+            presenter.set_nv12_cpu_fallback(false);
+            let sb = presenter
+                .present_p010_scaled(
+                    &pq_y,
+                    64,
+                    &neutral_uv,
+                    64,
+                    coded,
+                    crop,
+                    Nv12ColorSpace::Bt2020PqLimited,
+                    1000.0,
+                    target,
+                )
+                .expect("scaled p010 gpu");
+            assert_ne!(sb, Nv12ConvertBackend::CpuFallback);
+            let s_gpu = presenter.readback_frame_bgra().expect("scaled p010 gpu rb");
+            presenter.set_nv12_cpu_fallback(true);
+            let fb = presenter
+                .present_p010_scaled(
+                    &pq_y,
+                    64,
+                    &neutral_uv,
+                    64,
+                    coded,
+                    crop,
+                    Nv12ColorSpace::Bt2020PqLimited,
+                    1000.0,
+                    target,
+                )
+                .expect("scaled p010 cpu");
+            assert_eq!(fb, Nv12ConvertBackend::CpuFallback);
+            let s_cpu = presenter.readback_frame_bgra().expect("scaled p010 cpu rb");
+            let s_diff = s_gpu
+                .iter()
+                .zip(&s_cpu)
+                .map(|(a, b)| a.abs_diff(*b))
+                .max()
+                .unwrap_or(u8::MAX);
+            // scaling in nonlinear pq vs srgb differs only at the sharp band edges; verify interior
+            let interior_max = (0..target.1 as usize)
+                .flat_map(|y| {
+                    let w = target.0 as usize;
+                    let step = w / 8;
+                    (0..8).map(move |band| (y * w + band * step + step / 2) * 4)
+                })
+                .map(|at| {
+                    (0..3)
+                        .map(|c| s_gpu[at + c].abs_diff(s_cpu[at + c]))
+                        .max()
+                        .unwrap_or(0)
+                })
+                .max()
+                .unwrap_or(u8::MAX);
+            assert!(
+                interior_max <= 2,
+                "scaled p010 interior diff {interior_max} (overall {s_diff}) for {target:?}"
+            );
+        }
+
+        // 8-bit nv12 pq and hlg gpu hlsl vs cpu fallback parity
+        presenter.set_nv12_cpu_fallback(false);
+        let y8: Vec<u8> = pq_y.iter().map(|&w| (w >> 8) as u8).collect();
+        let uv8 = vec![128u8; 64 * 8];
+        for space in [
+            Nv12ColorSpace::Bt2020PqLimited,
+            Nv12ColorSpace::Bt2020PqFull,
+            Nv12ColorSpace::Bt2020HlgLimited,
+            Nv12ColorSpace::Bt2020HlgFull,
+        ] {
+            let b = presenter
+                .present_nv12(&y8, 64, &uv8, 64, coded, crop, space)
+                .expect("8-bit hdr nv12 gpu");
+            assert_ne!(b, Nv12ConvertBackend::CpuFallback);
+            let gpu = presenter.readback_frame_bgra().expect("8-bit hdr rb");
+            let cpu = convert_nv12_to_bgra_cpu(&y8, 64, &uv8, 64, coded, crop, space)
+                .expect("8-bit hdr cpu");
+            let diff = gpu
+                .iter()
+                .zip(&cpu)
+                .map(|(a, b)| a.abs_diff(*b))
+                .max()
+                .unwrap_or(u8::MAX);
+            assert!(diff <= 1, "8-bit nv12 hdr diff {diff} for {space:?}");
+        }
     }
 }

@@ -109,8 +109,17 @@ fn options(dialog: &FileDialog, pick: Pick, token: &str) -> Vec<(&'static str, V
 }
 
 fn portal(dialog: &FileDialog, pick: Pick) -> Result<Option<Vec<PathBuf>>, String> {
+    let address = crate::dbus::session_address()?;
+    portal_at(&address, dialog, pick)
+}
+
+fn portal_at(
+    address: &str,
+    dialog: &FileDialog,
+    pick: Pick,
+) -> Result<Option<Vec<PathBuf>>, String> {
     let (signals, received) = mpsc::channel();
-    let bus = Bus::session(move |_, message| {
+    let bus = Bus::at(address, move |_, message| {
         if message.kind == SIGNAL {
             let _ = signals.send(message);
         }
@@ -197,7 +206,13 @@ fn ask_portal(
                     _ => None,
                 });
             }
-            Some("NameOwnerChanged") => {
+            Some("NameOwnerChanged")
+                if signal
+                    .body
+                    .get(2)
+                    .and_then(Value::as_str)
+                    .is_some_and(str::is_empty) =>
+            {
                 return Err("the portal went away with the dialog open".to_string());
             }
             _ => {}
@@ -406,5 +421,125 @@ mod tests {
         );
         assert_eq!(file_path(&Value::str("https://example.com/a")), None);
         assert_eq!(parent(Some(NativeHandle::Xlib { window: 0x2a })), "x11:2a");
+    }
+
+    #[test]
+    fn live_dbus_portal_file_chooser_open_save_cancel_and_owner_loss() {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Child, Command, Stdio};
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicU8;
+
+        struct Daemon(Child);
+        impl Drop for Daemon {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let Ok(mut child) = Command::new("dbus-daemon")
+            .args(["--session", "--nofork", "--print-address=1"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return;
+        };
+        let mut address = String::new();
+        BufReader::new(child.stdout.take().expect("daemon stdout"))
+            .read_line(&mut address)
+            .expect("daemon prints address");
+        let _daemon = Daemon(child);
+        let address = address.trim().to_string();
+
+        // 0 = accept, 1 = cancel, 2 = version 2 (reject folders), 3 = drop portal name mid-dialog
+        let mode = Arc::new(AtomicU8::new(0));
+        let server_mode = mode.clone();
+        let portal_bus = Bus::at(&address, move |bus, msg| {
+            if msg.kind != crate::dbus::METHOD_CALL {
+                return;
+            }
+            let cur = server_mode.load(Ordering::Relaxed);
+            match msg.member.as_deref() {
+                Some("Get") => {
+                    let version = if cur == 2 { 2u32 } else { 3u32 };
+                    let _ = bus.send(&msg.reply(vec![Value::variant(Value::Uint32(version))]));
+                }
+                Some("OpenFile" | "SaveFile") => {
+                    let token = msg
+                        .body
+                        .get(2)
+                        .and_then(|opts| opts.get("handle_token"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("tok");
+                    let req = format!("/org/freedesktop/portal/desktop/request/{token}");
+                    let _ = bus.send(&msg.reply(vec![Value::Path(req.clone())]));
+                    if cur == 3 {
+                        // drop well-known name so owner-changed fires with empty new owner
+                        let _ = bus.send(&bus_call("ReleaseName", vec![Value::str(PORTAL)]));
+                        return;
+                    }
+                    let (code, uris) = if cur == 1 {
+                        (1u32, Vec::new())
+                    } else if msg.member.as_deref() == Some("SaveFile") {
+                        let name = msg
+                            .body
+                            .get(2)
+                            .and_then(|opts| opts.get("current_name"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("out.bin");
+                        (0u32, vec![Value::str(format!("file:///tmp/{name}"))])
+                    } else {
+                        (0u32, vec![Value::str("file:///tmp/my%20clip.mp4")])
+                    };
+                    let _ = bus.send(&Message::signal(
+                        &req,
+                        "org.freedesktop.portal.Request",
+                        "Response",
+                        vec![
+                            Value::Uint32(code),
+                            Value::dict([("uris", Value::Array("s".into(), uris))]),
+                        ],
+                    ));
+                }
+                _ => {}
+            }
+        })
+        .expect("portal connects");
+        portal_bus
+            .call(bus_call(
+                "RequestName",
+                vec![Value::str(PORTAL), Value::Uint32(4)],
+            ))
+            .expect("portal claims name");
+
+        let opened = portal_at(&address, &FileDialog::default(), Pick::Files).expect("open ok");
+        assert_eq!(opened, Some(vec![PathBuf::from("/tmp/my clip.mp4")]));
+
+        let save_dialog = FileDialog {
+            default_path: Some(PathBuf::from("/tmp/report.pdf")),
+            ..FileDialog::default()
+        };
+        let saved = portal_at(&address, &save_dialog, Pick::Save).expect("save ok");
+        assert_eq!(saved, Some(vec![PathBuf::from("/tmp/report.pdf")]));
+
+        mode.store(1, Ordering::Relaxed);
+        assert_eq!(
+            portal_at(&address, &FileDialog::default(), Pick::Files).expect("cancel ok"),
+            None
+        );
+
+        // folder pick on portal v2 returns error so helper fallback can run
+        mode.store(2, Ordering::Relaxed);
+        assert!(portal_at(&address, &FileDialog::default(), Pick::Folders).is_err());
+
+        // portal losing its bus name aborts wait with error
+        mode.store(3, Ordering::Relaxed);
+        let gone = portal_at(&address, &FileDialog::default(), Pick::Files)
+            .expect_err("lost portal must error");
+        assert!(gone.contains("portal went away"), "{gone}");
+
+        portal_bus.close();
     }
 }

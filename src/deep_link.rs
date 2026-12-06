@@ -167,6 +167,9 @@ mod platform {
     use std::io::ErrorKind;
     use std::path::Path;
     use std::process::{Command, Stdio};
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static DRAFT_SEQ: AtomicU32 = AtomicU32::new(0);
 
     pub(super) fn register(
         identifier: &str,
@@ -174,9 +177,29 @@ mod platform {
         schemes: &[String],
         program: &Path,
     ) -> Result<(), String> {
-        let applications = crate::dirs::data()
-            .ok_or_else(|| "no data folder: HOME is not set".to_string())?
-            .join("applications");
+        if schemes.is_empty() {
+            return Ok(());
+        }
+        let data =
+            crate::dirs::data().ok_or_else(|| "no data folder: HOME is not set".to_string())?;
+        let config =
+            crate::dirs::config().ok_or_else(|| "no config folder: HOME is not set".to_string())?;
+        register_in(&data, &config, identifier, name, schemes, program, true)
+    }
+
+    pub(super) fn register_in(
+        data: &Path,
+        config: &Path,
+        identifier: &str,
+        name: &str,
+        schemes: &[String],
+        program: &Path,
+        run_refresh: bool,
+    ) -> Result<(), String> {
+        if schemes.is_empty() {
+            return Ok(());
+        }
+        let applications = data.join("applications");
         let id = format!("{identifier}-handler.desktop");
         let entry = applications.join(&id);
         let desktop = desktop_entry(name, program, schemes);
@@ -184,11 +207,11 @@ mod platform {
             fs::create_dir_all(&applications)
                 .and_then(|()| fs::write(&entry, &desktop))
                 .map_err(|error| format!("could not write {}: {error}", entry.display()))?;
-            refresh(&applications);
+            if run_refresh {
+                refresh(&applications);
+            }
         }
-        let list = crate::dirs::config()
-            .ok_or_else(|| "no config folder: HOME is not set".to_string())?
-            .join("mimeapps.list");
+        let list = config.join("mimeapps.list");
         // a list a dotfile manager links in stays a link
         let list = fs::canonicalize(&list).unwrap_or(list);
         let old = match fs::read_to_string(&list) {
@@ -201,7 +224,8 @@ mod platform {
             return Ok(());
         }
         // written beside and moved over, so a crash never leaves the user's list cut short
-        let draft = list.with_extension(format!("list.{}", std::process::id()));
+        let seq = DRAFT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let draft = list.with_extension(format!("list.{}.{seq}", std::process::id()));
         list.parent()
             .map_or(Ok(()), fs::create_dir_all)
             .and_then(|()| fs::write(&draft, &new))
@@ -395,5 +419,89 @@ mod tests {
         );
         let set = platform::set_defaults(list, id, &schemes);
         assert_eq!(platform::set_defaults(&set, id, &schemes), set);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn linux_deep_link_register_in_writes_desktop_and_preserves_symlinked_mimeapps() {
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!("ceri-deeplink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let data = dir.join("data");
+        let config = dir.join("config");
+        let dotfiles = dir.join("dotfiles");
+        std::fs::create_dir_all(&config).expect("config dir");
+        std::fs::create_dir_all(&dotfiles).expect("dotfiles dir");
+
+        let real_list = dotfiles.join("mimeapps.list");
+        std::fs::write(
+            &real_list,
+            "[Added Associations]\ntext/plain=editor.desktop;\n",
+        )
+        .expect("seed target");
+        let link_list = config.join("mimeapps.list");
+        symlink(&real_list, &link_list).expect("symlink mimeapps");
+
+        // empty schemes is a clean no-op
+        platform::register_in(
+            &data,
+            &config,
+            "dev.ceri.empty",
+            "Empty",
+            &[],
+            Path::new("/usr/bin/ceri"),
+            false,
+        )
+        .expect("empty register");
+        assert!(!data.join("applications").exists());
+
+        let schemes = vec!["clip".to_string(), "x-clip".to_string()];
+        platform::register_in(
+            &data,
+            &config,
+            "dev.ceri.clip",
+            "Clip",
+            &schemes,
+            Path::new("/opt/clip app/clip"),
+            false,
+        )
+        .expect("register schemes");
+
+        let desktop = std::fs::read_to_string(
+            data.join("applications")
+                .join("dev.ceri.clip-handler.desktop"),
+        )
+        .expect("desktop written");
+        assert!(desktop.contains("MimeType=x-scheme-handler/clip;x-scheme-handler/x-clip;"));
+        assert!(
+            std::fs::symlink_metadata(&link_list)
+                .expect("link meta")
+                .file_type()
+                .is_symlink(),
+            "symlinked mimeapps.list should remain a symlink"
+        );
+        let updated = std::fs::read_to_string(&real_list).expect("read target");
+        assert!(updated.contains("[Added Associations]"));
+        assert!(updated.contains("x-scheme-handler/clip=dev.ceri.clip-handler.desktop;"));
+        assert!(updated.contains("x-scheme-handler/x-clip=dev.ceri.clip-handler.desktop;"));
+
+        // second registration is idempotent
+        platform::register_in(
+            &data,
+            &config,
+            "dev.ceri.clip",
+            "Clip",
+            &schemes,
+            Path::new("/opt/clip app/clip"),
+            false,
+        )
+        .expect("idempotent register");
+        assert_eq!(
+            std::fs::read_to_string(&real_list).expect("re-read"),
+            updated
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

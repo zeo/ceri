@@ -358,7 +358,13 @@ impl Portal {
                         _ => Err(format!("the desktop portal refused {member}")),
                     };
                 }
-                Some("NameOwnerChanged") => {
+                Some("NameOwnerChanged")
+                    if signal
+                        .body
+                        .get(2)
+                        .and_then(Value::as_str)
+                        .is_some_and(str::is_empty) =>
+                {
                     return Err("the desktop portal went away".to_string());
                 }
                 _ => {}

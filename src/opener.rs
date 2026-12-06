@@ -3,6 +3,9 @@
 
 use std::path::{Path, PathBuf};
 
+#[cfg(not(target_os = "windows"))]
+pub(crate) use platform::file_uri;
+
 // any URL the system has a handler for, mailto: and custom schemes included
 pub fn open_url(url: &str) -> Result<(), String> {
     platform::open(url.as_ref())
@@ -151,20 +154,7 @@ mod platform {
 
     // the file manager selects the item; without one on the bus its folder opens instead
     pub(super) fn reveal(path: &Path) -> Result<(), String> {
-        let shown = Bus::session(|_, _| {}).and_then(|bus| {
-            let reply = bus.call(Message::call(
-                "org.freedesktop.FileManager1",
-                "/org/freedesktop/FileManager1",
-                "org.freedesktop.FileManager1",
-                "ShowItems",
-                vec![
-                    Value::Array("s".to_string(), vec![Value::str(file_uri(path))]),
-                    Value::str(""),
-                ],
-            ));
-            bus.close();
-            reply
-        });
+        let shown = crate::dbus::session_address().and_then(|addr| reveal_on_bus(&addr, path));
         match (shown, path.parent()) {
             (Ok(_), _) => Ok(()),
             (Err(_), Some(folder)) => open(folder.as_os_str()),
@@ -172,7 +162,23 @@ mod platform {
         }
     }
 
-    pub(super) fn file_uri(path: &Path) -> String {
+    pub(super) fn reveal_on_bus(address: &str, path: &Path) -> Result<(), String> {
+        let bus = Bus::at(address, |_, _| {})?;
+        let reply = bus.call(Message::call(
+            "org.freedesktop.FileManager1",
+            "/org/freedesktop/FileManager1",
+            "org.freedesktop.FileManager1",
+            "ShowItems",
+            vec![
+                Value::Array("s".to_string(), vec![Value::str(file_uri(path))]),
+                Value::str(""),
+            ],
+        ));
+        bus.close();
+        reply.map(drop)
+    }
+
+    pub(crate) fn file_uri(path: &Path) -> String {
         let mut uri = String::from("file://");
         for &byte in path.as_os_str().as_bytes() {
             match byte {
@@ -227,5 +233,70 @@ mod tests {
         let missing = std::env::temp_dir().join("ceri-opener-missing-item");
         assert!(reveal(&missing).unwrap_err().contains("does not exist"));
         assert!(open_path(&missing).unwrap_err().contains("does not exist"));
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn live_dbus_reveal_calls_file_manager1_show_items() {
+        use crate::dbus::{Bus, METHOD_CALL, Message, Value};
+        use std::io::{BufRead, BufReader};
+        use std::process::{Child, Command, Stdio};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        struct Daemon(Child);
+        impl Drop for Daemon {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let Ok(mut child) = Command::new("dbus-daemon")
+            .args(["--session", "--nofork", "--print-address=1"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return;
+        };
+        let mut address = String::new();
+        BufReader::new(child.stdout.take().expect("daemon stdout"))
+            .read_line(&mut address)
+            .expect("daemon prints address");
+        let _daemon = Daemon(child);
+        let address = address.trim().to_string();
+
+        let (seen_tx, seen_rx) = mpsc::channel::<Vec<Value>>();
+        let server = Bus::at(&address, move |bus, msg| {
+            if msg.kind == METHOD_CALL && msg.member.as_deref() == Some("ShowItems") {
+                let _ = seen_tx.send(msg.body.clone());
+                let _ = bus.send(&msg.reply(Vec::new()));
+            }
+        })
+        .expect("file manager connects");
+        server
+            .call(Message::call(
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "RequestName",
+                vec![Value::str("org.freedesktop.FileManager1"), Value::Uint32(4)],
+            ))
+            .expect("file manager claims name");
+
+        platform::reveal_on_bus(&address, Path::new("/tmp/my clip#1.mp4"))
+            .expect("reveal_on_bus succeeds");
+        let body = seen_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("ShowItems");
+        assert_eq!(
+            body[0],
+            Value::Array(
+                "s".into(),
+                vec![Value::str("file:///tmp/my%20clip%231.mp4")]
+            )
+        );
+        server.close();
     }
 }
