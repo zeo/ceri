@@ -457,17 +457,17 @@ fn to_image(width: u32, height: u32, bgra: &[u8]) -> Option<Image> {
     if area == 0 || bgra.len() < area * 4 {
         return None;
     }
-    let pixels = bgra
-        .as_chunks::<4>()
-        .0
+    let slice = &bgra.as_chunks::<4>().0[..area];
+    // treat all-zero alpha as opaque rgbx for legacy decoders and mock fixtures
+    let use_alpha = slice.iter().any(|pixel| pixel[3] != 0);
+    let pixels = slice
         .iter()
-        .map(|&[blue, green, red, _]| Color {
+        .map(|&[blue, green, red, alpha]| Color {
             red,
             green,
             blue,
-            alpha: 255,
+            alpha: if use_alpha { alpha } else { 255 },
         })
-        .take(area)
         .collect();
     Some(Image {
         levels: Default::default(),
@@ -633,5 +633,25 @@ mod tests {
             state.reached == 3 && !state.frames.is_empty()
         });
         assert_eq!(seeks.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn to_image_preserves_alpha_and_treats_all_zero_alpha_as_opaque() {
+        let alpha_frame = vec![
+            0, 0, 255, 255, // opaque red
+            0, 255, 0, 128, // semi-transparent green
+            255, 0, 0, 0, // transparent blue
+            10, 20, 30, 64,
+        ];
+        let image = to_image(2, 2, &alpha_frame).expect("alpha image");
+        assert_eq!(image.pixels[0].alpha, 255);
+        assert_eq!(image.pixels[1].alpha, 128);
+        assert_eq!(image.pixels[2].alpha, 0);
+        assert_eq!(image.pixels[3].alpha, 64);
+
+        let rgbx_frame = vec![0, 0, 200, 0, 0, 150, 0, 0];
+        let opaque = to_image(2, 1, &rgbx_frame).expect("rgbx image");
+        assert_eq!(opaque.pixels[0].alpha, 255);
+        assert_eq!(opaque.pixels[1].alpha, 255);
     }
 }

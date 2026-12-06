@@ -1547,44 +1547,96 @@ struct WorkerInitArgs {
     grants: Vec<WireGrant>,
 }
 
+// keep each by-value Browser builder step in its own frame so debug stack never stacks copies
+#[cfg_attr(debug_assertions, inline(never))]
+fn worker_new_browser(provider: Rc<IpcResourceProvider>, see_through: bool) -> Box<Browser> {
+    let mut browser = Box::new(Browser::with_resource_provider(
+        ResourceBundle::default(),
+        provider,
+    ));
+    browser.set_see_through(see_through);
+    browser
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn worker_attach_bridge(
+    browser: Box<Browser>,
+    channel: &Rc<SharedChannel>,
+    grants: Vec<WireGrant>,
+    window_label: String,
+) -> Box<Browser> {
+    let router = Rc::new(IpcCommandRouter {
+        channel: channel.clone(),
+    });
+    let caps = worker_bridge_capabilities(grants);
+    Box::new((*browser).with_host_bridge(HostBridge::new(router, caps, window_label)))
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn worker_attach_dialogs(browser: Box<Browser>, channel: &Rc<SharedChannel>) -> Box<Browser> {
+    Box::new((*browser).with_script_dialogs(Rc::new(IpcScriptDialogs {
+        channel: channel.clone(),
+    })))
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn worker_attach_csp(browser: Box<Browser>, policy: String) -> Box<Browser> {
+    Box::new((*browser).with_content_security_policy(policy))
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn worker_attach_locale(browser: Box<Browser>, locale: String) -> Box<Browser> {
+    Box::new((*browser).with_locale(locale))
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn worker_attach_runtime(
+    browser: Box<Browser>,
+    name: String,
+    state: String,
+    session: String,
+) -> Box<Browser> {
+    Box::new((*browser).with_host_runtime_info(HostRuntimeInfo::new(name, state, session)))
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn worker_build_host(
+    browser: Box<Browser>,
+    width: f32,
+    height: f32,
+    scale: f32,
+) -> Box<EngineHost> {
+    Box::new(EngineHost::with_scale(
+        *browser,
+        Size { width, height },
+        scale,
+    ))
+}
+
 #[inline(never)]
 fn worker_handle_init(channel: &Rc<SharedChannel>, args: WorkerInitArgs) -> Box<EngineHost> {
     let provider = Rc::new(IpcResourceProvider {
         channel: channel.clone(),
     });
-    let mut browser = Browser::with_resource_provider(ResourceBundle::default(), provider);
-    browser.set_see_through(args.see_through);
+    let mut browser = worker_new_browser(provider, args.see_through);
     if args.enable_host_bridge {
-        let router = Rc::new(IpcCommandRouter {
-            channel: channel.clone(),
-        });
-        let caps = worker_bridge_capabilities(args.grants);
-        browser = browser.with_host_bridge(HostBridge::new(router, caps, args.window_label));
+        browser = worker_attach_bridge(browser, channel, args.grants, args.window_label);
     }
     if args.enable_script_dialogs {
-        browser = browser.with_script_dialogs(Rc::new(IpcScriptDialogs {
-            channel: channel.clone(),
-        }));
+        browser = worker_attach_dialogs(browser, channel);
     }
     if let Some(policy) = args.content_security_policy {
-        browser = browser.with_content_security_policy(policy);
+        browser = worker_attach_csp(browser, policy);
     }
     if let Some(locale) = args.locale {
-        browser = browser.with_locale(locale);
+        browser = worker_attach_locale(browser, locale);
     }
     if let (Some(name), Some(state), Some(session)) =
         (args.runtime_name, args.runtime_state, args.runtime_session)
     {
-        browser = browser.with_host_runtime_info(HostRuntimeInfo::new(name, state, session));
+        browser = worker_attach_runtime(browser, name, state, session);
     }
-    Box::new(EngineHost::with_scale(
-        browser,
-        Size {
-            width: args.width,
-            height: args.height,
-        },
-        args.scale,
-    ))
+    worker_build_host(browser, args.width, args.height, args.scale)
 }
 
 #[inline(never)]

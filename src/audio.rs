@@ -358,6 +358,7 @@ mod speakers {
         *mut c_int,
     ) -> *mut c_void;
     type Write = unsafe extern "C" fn(*mut c_void, *const c_void, usize, *mut c_int) -> c_int;
+    type Flush = unsafe extern "C" fn(*mut c_void, *mut c_int) -> c_int;
     type Free = unsafe extern "C" fn(*mut c_void);
 
     type AlsaOpen = unsafe extern "C" fn(*mut *mut c_void, *const c_char, c_int, c_int) -> c_int;
@@ -367,6 +368,8 @@ mod speakers {
     type AlsaWritei = unsafe extern "C" fn(*mut c_void, *const c_void, usize) -> isize;
     type AlsaRecover = unsafe extern "C" fn(*mut c_void, c_int, c_int) -> c_int;
     type AlsaFormatValue = unsafe extern "C" fn(*const c_char) -> c_int;
+
+    const MAX_ALSA_RECOVERIES: usize = 8;
 
     unsafe extern "C" {
         fn dlopen(name: *const c_char, flags: c_int) -> *mut c_void;
@@ -378,6 +381,7 @@ mod speakers {
     struct Pulse {
         new: New,
         write: Write,
+        flush: Option<Flush>,
         free: Free,
     }
 
@@ -385,6 +389,7 @@ mod speakers {
     pub(super) struct Alsa {
         open: AlsaOpen,
         close: AlsaClose,
+        pub(super) drop_pcm: Option<AlsaClose>,
         set_params: AlsaSetParams,
         writei: AlsaWritei,
         recover: AlsaRecover,
@@ -411,6 +416,8 @@ mod speakers {
                         write: std::mem::transmute::<*mut c_void, Write>(symbol(
                             c"pa_simple_write",
                         )?),
+                        flush: symbol(c"pa_simple_flush")
+                            .map(|sym| std::mem::transmute::<*mut c_void, Flush>(sym)),
                         free: std::mem::transmute::<*mut c_void, Free>(symbol(c"pa_simple_free")?),
                     })
                 }
@@ -444,6 +451,8 @@ mod speakers {
                 Some(Alsa {
                     open: std::mem::transmute::<*mut c_void, AlsaOpen>(symbol(c"snd_pcm_open")?),
                     close: std::mem::transmute::<*mut c_void, AlsaClose>(symbol(c"snd_pcm_close")?),
+                    drop_pcm: symbol(c"snd_pcm_drop")
+                        .map(|sym| std::mem::transmute::<*mut c_void, AlsaClose>(sym)),
                     set_params: std::mem::transmute::<*mut c_void, AlsaSetParams>(symbol(
                         c"snd_pcm_set_params",
                     )?),
@@ -525,9 +534,46 @@ mod speakers {
 
     impl Drop for PulseStream {
         fn drop(&mut self) {
-            // SAFETY: the handle came from pa_simple_new and is freed once
-            unsafe { (self.pulse.free)(self.handle) };
+            // safety: flush drops buffered playback immediately before pa_simple_free releases handle
+            unsafe {
+                if let Some(flush) = self.pulse.flush {
+                    let mut error = 0;
+                    let _ = flush(self.handle, &mut error);
+                }
+                (self.pulse.free)(self.handle);
+            }
         }
+    }
+
+    // bounded xrun/suspend recovery loop shared between live alsa playback and unit tests
+    pub(super) fn alsa_write_loop(
+        total_frames: usize,
+        mut write_frames: impl FnMut(usize, usize) -> isize,
+        mut recover: impl FnMut(c_int) -> c_int,
+        should_stop: impl Fn() -> bool,
+    ) -> bool {
+        let mut offset = 0usize;
+        let mut recoveries = 0usize;
+        while offset < total_frames {
+            if should_stop() {
+                return false;
+            }
+            let remaining = total_frames - offset;
+            let written = write_frames(offset, remaining);
+            if written < 0 {
+                recoveries += 1;
+                if recoveries > MAX_ALSA_RECOVERIES || recover(written as c_int) < 0 {
+                    return false;
+                }
+                continue;
+            }
+            if written == 0 {
+                return false;
+            }
+            recoveries = 0;
+            offset += (written as usize).min(remaining);
+        }
+        true
     }
 
     struct AlsaStream {
@@ -563,41 +609,38 @@ mod speakers {
             Some(Self { alsa, handle })
         }
 
-        fn write(&self, samples: &[f32]) -> bool {
-            let mut offset = 0usize;
+        fn write(&self, samples: &[f32], stop: &AtomicBool) -> bool {
             let total_frames = samples.len() / 2;
-            while offset < total_frames {
-                let remaining = total_frames - offset;
-                // safety: handle is open and samples slice covers remaining stereo f32 frames
-                let written = unsafe {
-                    (self.alsa.writei)(
-                        self.handle,
-                        samples[offset * 2..].as_ptr().cast(),
-                        remaining,
-                    )
-                };
-                if written < 0 {
-                    // safety: recover handles xrun/suspend and returns >= 0 when ready to retry
-                    let recovered =
-                        unsafe { (self.alsa.recover)(self.handle, written as c_int, 1) };
-                    if recovered < 0 {
-                        return false;
+            alsa_write_loop(
+                total_frames,
+                |offset, remaining| {
+                    // safety: handle is open and slice covers remaining stereo f32 frames
+                    unsafe {
+                        (self.alsa.writei)(
+                            self.handle,
+                            samples[offset * 2..].as_ptr().cast(),
+                            remaining,
+                        )
                     }
-                    continue;
-                }
-                if written == 0 {
-                    return false;
-                }
-                offset += written as usize;
-            }
-            true
+                },
+                |err| {
+                    // safety: recover handles xrun/suspend and returns >= 0 when ready to retry
+                    unsafe { (self.alsa.recover)(self.handle, err, 1) }
+                },
+                || stop.load(Ordering::Acquire),
+            )
         }
     }
 
     impl Drop for AlsaStream {
         fn drop(&mut self) {
-            // safety: the handle came from snd_pcm_open and is closed once
-            unsafe { (self.alsa.close)(self.handle) };
+            // safety: drop stops queued pcm frames immediately before closing the owned handle
+            unsafe {
+                if let Some(drop_pcm) = self.alsa.drop_pcm {
+                    let _ = drop_pcm(self.handle);
+                }
+                (self.alsa.close)(self.handle);
+            }
         }
     }
 
@@ -613,10 +656,10 @@ mod speakers {
                 .or_else(|| AlsaStream::open(rate).map(Self::Alsa))
         }
 
-        fn write(&self, samples: &[f32]) -> bool {
+        fn write(&self, samples: &[f32], stop: &AtomicBool) -> bool {
             match self {
                 Self::Pulse(stream) => stream.write(samples),
-                Self::Alsa(stream) => stream.write(samples),
+                Self::Alsa(stream) => stream.write(samples, stop),
             }
         }
     }
@@ -639,7 +682,7 @@ mod speakers {
             let playing = match &stream {
                 Some(current) => {
                     render.render(&mut chunk, 2);
-                    current.write(&chunk)
+                    current.write(&chunk, stop)
                 }
                 None => {
                     pace(render, rate, stop, RETRY);
@@ -699,5 +742,61 @@ mod tests {
     fn alsa_dynamic_loader_resolves_float_le_format() {
         let alsa = super::speakers::alsa().expect("libasound.so.2 should load on linux");
         assert_eq!(alsa.float_le, 14);
+        assert!(alsa.drop_pcm.is_some());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn alsa_write_loop_recovers_xrun_handles_short_writes_and_bounds_retries() {
+        use super::speakers::alsa_write_loop;
+
+        // partial write + single epipe underrun recovery + final write succeeds
+        let mut calls = 0usize;
+        let mut recoveries = 0usize;
+        let ok = alsa_write_loop(
+            480,
+            |offset, remaining| {
+                calls += 1;
+                match calls {
+                    1 => {
+                        assert_eq!((offset, remaining), (0, 480));
+                        180
+                    }
+                    2 => -32, // -EPIPE underrun
+                    3 => {
+                        assert_eq!((offset, remaining), (180, 300));
+                        300
+                    }
+                    _ => unreachable!(),
+                }
+            },
+            |err| {
+                assert_eq!(err, -32);
+                recoveries += 1;
+                0
+            },
+            || false,
+        );
+        assert!(ok);
+        assert_eq!((calls, recoveries), (3, 1));
+
+        // persistent xrun errors abort cleanly after bounded retry limit
+        let mut spin_recoveries = 0usize;
+        let bounded = alsa_write_loop(
+            480,
+            |_, _| -32,
+            |_| {
+                spin_recoveries += 1;
+                0
+            },
+            || false,
+        );
+        assert!(!bounded);
+        assert_eq!(spin_recoveries, 8);
+
+        // unrecoverable error, zero-frame write, and stop signal each fail fast
+        assert!(!alsa_write_loop(480, |_, _| -19, |_| -19, || false));
+        assert!(!alsa_write_loop(480, |_, _| 0, |_| 0, || false));
+        assert!(!alsa_write_loop(480, |_, _| 480, |_| 0, || true));
     }
 }

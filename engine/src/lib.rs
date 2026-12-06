@@ -396,7 +396,9 @@ pub use navigation::{
 };
 pub use paint::Canvas;
 #[cfg(all(feature = "windowed", target_os = "windows"))]
-pub use presenter::HeadlessD3d11Presenter;
+pub use presenter::{
+    HeadlessD3d11Presenter, Nv12ColorSpace, Nv12ConvertBackend, Nv12Rect, convert_nv12_to_bgra_cpu,
+};
 pub use script::{
     HostBridge, HostRuntimeInfo, ScriptError, ScriptRuntime, TimeZone, seed_local_storage,
 };

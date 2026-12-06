@@ -2136,6 +2136,10 @@ float4 pixels(float4 at : SV_Position) : SV_Target {
             if bgra.is_empty() {
                 return Err("the decoder gave a frame narrower than its picture".to_string());
             }
+            // media foundation rgb32 leaves the fourth byte undefined; normalize opaque alpha
+            for pixel in bgra.as_chunks_mut::<4>().0 {
+                pixel[3] = 255;
+            }
             Ok(bgra)
         }
 
@@ -3099,6 +3103,9 @@ mod platform {
                 for line in bytes.chunks(pitch).take(rows) {
                     bgra.extend_from_slice(&line[..row]);
                 }
+                for pixel in bgra.as_chunks_mut::<4>().0 {
+                    pixel[3] = 255;
+                }
                 Ok(VideoFrame {
                     time: *last,
                     width,
@@ -3204,8 +3211,24 @@ mod platform {
         const AV_FRAME_FLAG_DISCARD: c_int = 1 << 2;
         const AV_COL_RANGE_JPEG: c_int = 2;
         const AV_COL_SPC_BT709: c_int = 1;
+        const AV_COL_SPC_FCC: c_int = 4;
         const AV_COL_SPC_BT470BG: c_int = 5;
         const AV_COL_SPC_SMPTE170M: c_int = 6;
+        const AV_COL_SPC_SMPTE240M: c_int = 7;
+        const AV_COL_SPC_BT2020_NCL: c_int = 9;
+        const AV_COL_SPC_BT2020_CL: c_int = 10;
+        const SWS_CS_ITU709: c_int = 1;
+        const SWS_CS_FCC: c_int = 4;
+        const SWS_CS_ITU601: c_int = 5;
+        const SWS_CS_SMPTE240M: c_int = 7;
+        const SWS_CS_BT2020: c_int = 9;
+        const MAX_VIDEO_SIDE: u32 = 8192;
+        const MAX_VIDEO_PIXELS: usize = 33_554_432;
+        const MAX_AUDIO_CHANNELS: c_int = 16;
+        const MAX_AUDIO_FRAME_SAMPLES: usize = 1_048_576;
+        const MAX_DEMUX_PACKETS_PER_FRAME: usize = 4096;
+        const MAX_DISCARDED_FRAMES_PER_CALL: usize = 1024;
+        const MAX_DECODE_ERRORS_CONSECUTIVE: usize = 64;
         const AVERROR_EAGAIN: c_int = -11;
         const AVERROR_EINVAL: i64 = -22;
         const AVERROR_EOF: c_int = -((b'E' as c_int)
@@ -3270,6 +3293,20 @@ mod platform {
             pub(in crate::video) duration: i64,
         }
 
+        // public head of AVCodecParameters in libavcodec 61
+        #[repr(C)]
+        pub(in crate::video) struct AvCodecParametersHead {
+            pub(in crate::video) codec_type: c_int,
+            pub(in crate::video) codec_id: c_int,
+        }
+
+        // public layout of AVDictionaryEntry in libavutil 59
+        #[repr(C)]
+        pub(in crate::video) struct AvDictionaryEntry {
+            pub(in crate::video) key: *mut c_char,
+            pub(in crate::video) value: *mut c_char,
+        }
+
         // public head of AVStream in libavformat 61
         #[repr(C)]
         pub(in crate::video) struct AvStream {
@@ -3281,6 +3318,11 @@ mod platform {
             pub(in crate::video) time_base: AvRational,
             pub(in crate::video) start_time: i64,
             pub(in crate::video) duration: i64,
+            pub(in crate::video) nb_frames: i64,
+            pub(in crate::video) disposition: c_int,
+            pub(in crate::video) discard: c_int,
+            pub(in crate::video) sample_aspect_ratio: AvRational,
+            pub(in crate::video) metadata: *mut c_void,
         }
 
         // public head of AVPacket in libavcodec 61
@@ -3387,6 +3429,8 @@ mod platform {
             ) -> *mut AvIoContext,
             avio_context_free: unsafe extern "C" fn(*mut *mut AvIoContext),
 
+            avcodec_find_decoder_by_name: unsafe extern "C" fn(*const c_char) -> *const c_void,
+            avcodec_get_name: unsafe extern "C" fn(c_int) -> *const c_char,
             avcodec_alloc_context3: unsafe extern "C" fn(*const c_void) -> *mut c_void,
             avcodec_parameters_to_context:
                 unsafe extern "C" fn(*mut c_void, *const c_void) -> c_int,
@@ -3405,6 +3449,12 @@ mod platform {
             av_frame_free: unsafe extern "C" fn(*mut *mut AvFrame),
             av_malloc: unsafe extern "C" fn(usize) -> *mut c_void,
             av_freep: unsafe extern "C" fn(*mut c_void),
+            av_dict_get: unsafe extern "C" fn(
+                *const c_void,
+                *const c_char,
+                *const c_void,
+                c_int,
+            ) -> *const AvDictionaryEntry,
             av_channel_layout_default: unsafe extern "C" fn(*mut AvChannelLayout, c_int),
             av_channel_layout_uninit: unsafe extern "C" fn(*mut AvChannelLayout),
 
@@ -3420,6 +3470,17 @@ mod platform {
                 *mut c_void,
                 *const f64,
             ) -> *mut c_void,
+            sws_get_coefficients: unsafe extern "C" fn(c_int) -> *const c_int,
+            sws_set_colorspace_details: unsafe extern "C" fn(
+                *mut c_void,
+                *const c_int,
+                c_int,
+                *const c_int,
+                c_int,
+                c_int,
+                c_int,
+                c_int,
+            ) -> c_int,
             sws_scale: unsafe extern "C" fn(
                 *mut c_void,
                 *const *const u8,
@@ -3455,6 +3516,9 @@ mod platform {
 
             pix_fmt_bgra: c_int,
             pix_fmt_nv12: c_int,
+            pix_fmt_yuva420p: c_int,
+            pix_fmt_yuv420p10le: c_int,
+            pix_fmt_p010le: c_int,
             sample_fmt_flt: c_int,
         }
 
@@ -3515,6 +3579,9 @@ mod platform {
                         load_sym(avutil, c"av_get_sample_fmt")?;
                     let pix_fmt_bgra = av_get_pix_fmt(c"bgra".as_ptr());
                     let pix_fmt_nv12 = av_get_pix_fmt(c"nv12".as_ptr());
+                    let pix_fmt_yuva420p = av_get_pix_fmt(c"yuva420p".as_ptr());
+                    let pix_fmt_yuv420p10le = av_get_pix_fmt(c"yuv420p10le".as_ptr());
+                    let pix_fmt_p010le = av_get_pix_fmt(c"p010le".as_ptr());
                     let sample_fmt_flt = av_get_sample_fmt(c"flt".as_ptr());
                     if pix_fmt_bgra < 0 || sample_fmt_flt < 0 {
                         return None;
@@ -3538,6 +3605,11 @@ mod platform {
                         avio_alloc_context: load_sym(avformat, c"avio_alloc_context")?,
                         avio_context_free: load_sym(avformat, c"avio_context_free")?,
 
+                        avcodec_find_decoder_by_name: load_sym(
+                            avcodec,
+                            c"avcodec_find_decoder_by_name",
+                        )?,
+                        avcodec_get_name: load_sym(avcodec, c"avcodec_get_name")?,
                         avcodec_alloc_context3: load_sym(avcodec, c"avcodec_alloc_context3")?,
                         avcodec_parameters_to_context: load_sym(
                             avcodec,
@@ -3557,10 +3629,13 @@ mod platform {
                         av_frame_free: load_sym(avutil, c"av_frame_free")?,
                         av_malloc: load_sym(avutil, c"av_malloc")?,
                         av_freep: load_sym(avutil, c"av_freep")?,
+                        av_dict_get: load_sym(avutil, c"av_dict_get")?,
                         av_channel_layout_default: load_sym(avutil, c"av_channel_layout_default")?,
                         av_channel_layout_uninit: load_sym(avutil, c"av_channel_layout_uninit")?,
 
                         sws_get_context: load_sym(swscale, c"sws_getContext")?,
+                        sws_get_coefficients: load_sym(swscale, c"sws_getCoefficients")?,
+                        sws_set_colorspace_details: load_sym(swscale, c"sws_setColorspaceDetails")?,
                         sws_scale: load_sym(swscale, c"sws_scale")?,
                         sws_free_context: load_sym(swscale, c"sws_freeContext")?,
 
@@ -3572,6 +3647,9 @@ mod platform {
 
                         pix_fmt_bgra,
                         pix_fmt_nv12,
+                        pix_fmt_yuva420p,
+                        pix_fmt_yuv420p10le,
+                        pix_fmt_p010le,
                         sample_fmt_flt,
                     })
                 }
@@ -3758,6 +3836,39 @@ mod platform {
                     demux.time_base = (*stream).time_base;
                     demux.duration = stream_duration(demux.fmt, stream);
 
+                    // native vp8/vp9 decoders drop matroska alpha side data; prefer libvpx when alpha_mode=1
+                    if media_type == AVMEDIA_TYPE_VIDEO && !(*stream).metadata.is_null() {
+                        let alpha_tag = (ff.av_dict_get)(
+                            (*stream).metadata,
+                            c"alpha_mode".as_ptr(),
+                            std::ptr::null(),
+                            0,
+                        );
+                        let has_alpha_mode = !alpha_tag.is_null()
+                            && !(*alpha_tag).value.is_null()
+                            && std::ffi::CStr::from_ptr((*alpha_tag).value).to_bytes() == b"1";
+                        if has_alpha_mode {
+                            let codec_id =
+                                (*(*stream).codecpar.cast::<AvCodecParametersHead>()).codec_id;
+                            let name_ptr = (ff.avcodec_get_name)(codec_id);
+                            let override_name = if !name_ptr.is_null() {
+                                match std::ffi::CStr::from_ptr(name_ptr).to_bytes() {
+                                    b"vp9" => Some(c"libvpx-vp9"),
+                                    b"vp8" => Some(c"libvpx"),
+                                    _ => None,
+                                }
+                            } else {
+                                None
+                            };
+                            if let Some(name) = override_name {
+                                let alt = (ff.avcodec_find_decoder_by_name)(name.as_ptr());
+                                if !alt.is_null() {
+                                    decoder = alt;
+                                }
+                            }
+                        }
+                    }
+
                     demux.codec = (ff.avcodec_alloc_context3)(decoder);
                     if demux.codec.is_null() {
                         return Err("ffmpeg could not allocate codec context".to_string());
@@ -3786,14 +3897,31 @@ mod platform {
             }
 
             fn seek(&mut self, seconds: f64) -> Result<(), String> {
-                let seconds = seconds.max(0.0);
-                // safety: fmt and codec are valid for the lifetime of Demuxer
+                let seconds = if seconds.is_finite() {
+                    seconds.max(0.0)
+                } else {
+                    0.0
+                };
+                // safety: fmt, stream, and codec are valid for the lifetime of Demuxer
                 unsafe {
-                    let target = if self.time_base.num > 0 && self.time_base.den > 0 {
-                        (seconds * f64::from(self.time_base.den) / f64::from(self.time_base.num))
-                            .round() as i64
+                    let stream = self.stream();
+                    let start = (*stream).start_time;
+                    let start_offset = if start != AV_NOPTS_VALUE && start > 0 {
+                        start
                     } else {
-                        (seconds * AV_TIME_BASE).round() as i64
+                        0
+                    };
+                    let target = if self.time_base.num > 0 && self.time_base.den > 0 {
+                        let ticks = (seconds * f64::from(self.time_base.den)
+                            / f64::from(self.time_base.num))
+                        .round()
+                        .clamp(0.0, (i64::MAX / 2) as f64)
+                            as i64;
+                        ticks.saturating_add(start_offset)
+                    } else {
+                        (seconds * AV_TIME_BASE)
+                            .round()
+                            .clamp(0.0, (i64::MAX / 2) as f64) as i64
                     };
                     let mut status = (self.ff.av_seek_frame)(
                         self.fmt,
@@ -3802,11 +3930,20 @@ mod platform {
                         AVSEEK_FLAG_BACKWARD,
                     );
                     if status < 0 {
-                        let fallback = (seconds * AV_TIME_BASE).round() as i64;
+                        let fallback = (seconds * AV_TIME_BASE)
+                            .round()
+                            .clamp(0.0, (i64::MAX / 2) as f64)
+                            as i64;
                         status =
                             (self.ff.av_seek_frame)(self.fmt, -1, fallback, AVSEEK_FLAG_BACKWARD);
                     }
                     if status < 0 {
+                        if self.duration.is_finite() && seconds >= self.duration {
+                            (self.ff.avcodec_flush_buffers)(self.codec);
+                            self.eof = true;
+                            self.draining = true;
+                            return Ok(());
+                        }
                         return Err(format!("ffmpeg could not seek ({status})"));
                     }
                     (self.ff.avcodec_flush_buffers)(self.codec);
@@ -3818,7 +3955,13 @@ mod platform {
 
             // decodes the next non-discarded frame into self.frame; returns Ok(false) on EOF
             fn next_raw_frame(&mut self) -> Result<bool, String> {
+                if self.eof {
+                    return Ok(false);
+                }
                 let ff = self.ff;
+                let mut discarded = 0usize;
+                let mut consecutive_errors = 0usize;
+                let mut packets_scanned = 0usize;
                 // safety: codec, fmt, packet, and frame are live until Drop
                 unsafe {
                     loop {
@@ -3826,6 +3969,10 @@ mod platform {
                         let received = (ff.avcodec_receive_frame)(self.codec, self.frame);
                         if received == 0 {
                             if ((*self.frame).flags & AV_FRAME_FLAG_DISCARD) != 0 {
+                                discarded += 1;
+                                if discarded > MAX_DISCARDED_FRAMES_PER_CALL {
+                                    return Err("ffmpeg exceeded discarded frame limit".to_string());
+                                }
                                 continue;
                             }
                             return Ok(true);
@@ -3835,6 +3982,10 @@ mod platform {
                             return Ok(false);
                         }
                         if received != AVERROR_EAGAIN {
+                            consecutive_errors += 1;
+                            if consecutive_errors > MAX_DECODE_ERRORS_CONSECUTIVE {
+                                return Err(format!("ffmpeg decode failed ({received})"));
+                            }
                             return Err(format!("ffmpeg decode failed ({received})"));
                         }
                         if self.draining {
@@ -3843,6 +3994,13 @@ mod platform {
                         }
 
                         loop {
+                            packets_scanned += 1;
+                            if packets_scanned > MAX_DEMUX_PACKETS_PER_FRAME {
+                                return Err(
+                                    "ffmpeg exceeded packet scan budget without producing a frame"
+                                        .to_string(),
+                                );
+                            }
                             (ff.av_packet_unref)(self.packet);
                             let read = (ff.av_read_frame)(self.fmt, self.packet);
                             if read == AVERROR_EOF {
@@ -3862,7 +4020,11 @@ mod platform {
                             let sent = (ff.avcodec_send_packet)(self.codec, self.packet);
                             (ff.av_packet_unref)(self.packet);
                             if sent < 0 && sent != AVERROR_EAGAIN {
-                                return Err(format!("ffmpeg packet submit failed ({sent})"));
+                                consecutive_errors += 1;
+                                if consecutive_errors > MAX_DECODE_ERRORS_CONSECUTIVE {
+                                    return Err(format!("ffmpeg packet submit failed ({sent})"));
+                                }
+                                continue;
                             }
                             break;
                         }
@@ -3937,7 +4099,7 @@ mod platform {
             demux: Demuxer,
             info: MediaInfo,
             sws: *mut c_void,
-            sws_key: Option<(c_int, c_int, c_int, u32, u32)>,
+            sws_key: Option<(c_int, c_int, c_int, u32, u32, c_int, c_int)>,
             pending: Option<VideoFrame>,
             last: f64,
         }
@@ -3995,12 +4157,32 @@ mod platform {
                         (1, 1)
                     };
                     let (dst_w, dst_h) = natural_size(src_w as u32, src_h as u32, aspect);
+                    if src_w as u32 > MAX_VIDEO_SIDE
+                        || src_h as u32 > MAX_VIDEO_SIDE
+                        || dst_w == 0
+                        || dst_h == 0
+                        || dst_w > MAX_VIDEO_SIDE
+                        || dst_h > MAX_VIDEO_SIDE
+                    {
+                        return Err(format!(
+                            "ffmpeg video frame dimensions {dst_w}x{dst_h} exceed host bounds"
+                        ));
+                    }
+                    let pixels = (dst_w as usize)
+                        .checked_mul(dst_h as usize)
+                        .ok_or_else(|| "ffmpeg video frame dimensions overflowed".to_string())?;
+                    if pixels > MAX_VIDEO_PIXELS {
+                        return Err(format!(
+                            "ffmpeg video frame pixel count {pixels} exceeds host bounds"
+                        ));
+                    }
                     if let Some(time) = self.demux.frame_time() {
                         self.last = time;
                     }
 
                     // reuse shared cpu nv12 unpacker for square-pixel 8-bit nv12 frames
-                    if src_fmt == ff.pix_fmt_nv12
+                    if ff.pix_fmt_nv12 >= 0
+                        && src_fmt == ff.pix_fmt_nv12
                         && (dst_w, dst_h) == (src_w as u32, src_h as u32)
                         && (src_w & 1 == 0)
                         && (src_h & 1 == 0)
@@ -4019,6 +4201,7 @@ mod platform {
                         let (kr, kb) = match (*frame).colorspace {
                             AV_COL_SPC_BT470BG | AV_COL_SPC_SMPTE170M => (0.299, 0.114),
                             AV_COL_SPC_BT709 => (0.2126, 0.0722),
+                            AV_COL_SPC_BT2020_NCL | AV_COL_SPC_BT2020_CL => (0.2627, 0.0593),
                             _ if dst_h >= 720 => (0.2126, 0.0722),
                             _ => (0.299, 0.114),
                         };
@@ -4048,7 +4231,17 @@ mod platform {
                         }
                     }
 
-                    let key = (src_w, src_h, src_fmt, dst_w, dst_h);
+                    let sws_cs = match (*frame).colorspace {
+                        AV_COL_SPC_BT709 => SWS_CS_ITU709,
+                        AV_COL_SPC_FCC => SWS_CS_FCC,
+                        AV_COL_SPC_BT470BG | AV_COL_SPC_SMPTE170M => SWS_CS_ITU601,
+                        AV_COL_SPC_SMPTE240M => SWS_CS_SMPTE240M,
+                        AV_COL_SPC_BT2020_NCL | AV_COL_SPC_BT2020_CL => SWS_CS_BT2020,
+                        _ if dst_h >= 720 => SWS_CS_ITU709,
+                        _ => SWS_CS_ITU601,
+                    };
+                    let src_range = c_int::from((*frame).color_range == AV_COL_RANGE_JPEG);
+                    let key = (src_w, src_h, src_fmt, dst_w, dst_h, sws_cs, src_range);
                     if self.sws.is_null() || self.sws_key != Some(key) {
                         if !self.sws.is_null() {
                             (ff.sws_free_context)(self.sws);
@@ -4069,11 +4262,29 @@ mod platform {
                         if self.sws.is_null() {
                             return Err("libswscale could not create scaler context".to_string());
                         }
+                        // configure yuv colorimetry and range explicitly for 10-bit and bt.709/2020
+                        let inv_table = (ff.sws_get_coefficients)(sws_cs);
+                        let dst_table = (ff.sws_get_coefficients)(SWS_CS_ITU709);
+                        if !inv_table.is_null() && !dst_table.is_null() {
+                            let _ = (ff.sws_set_colorspace_details)(
+                                self.sws,
+                                inv_table,
+                                src_range,
+                                dst_table,
+                                1,
+                                0,
+                                1 << 16,
+                                1 << 16,
+                            );
+                        }
                         self.sws_key = Some(key);
                     }
 
                     let row_bytes = dst_w as usize * 4;
-                    let mut bgra = vec![0u8; row_bytes * dst_h as usize];
+                    let byte_len = row_bytes
+                        .checked_mul(dst_h as usize)
+                        .ok_or_else(|| "ffmpeg bgra buffer size overflowed".to_string())?;
+                    let mut bgra = vec![0u8; byte_len];
                     let src_ptrs: [*const u8; 8] = (*frame).data.map(|p| p.cast_const());
                     let dst_ptrs: [*mut u8; 4] = [
                         bgra.as_mut_ptr(),
@@ -4094,6 +4305,13 @@ mod platform {
                     if scaled <= 0 {
                         return Err("libswscale failed to convert frame".to_string());
                     }
+                    // keep alpha intact for yuva420p and force opaque alpha on opaque 10-bit/yuv paths
+                    if src_fmt == ff.pix_fmt_yuv420p10le || src_fmt == ff.pix_fmt_p010le {
+                        for pixel in bgra.as_chunks_mut::<4>().0 {
+                            pixel[3] = 255;
+                        }
+                    }
+                    let _ = ff.pix_fmt_yuva420p;
                     Ok(Some(VideoFrame {
                         time: self.last,
                         width: dst_w,
@@ -4121,7 +4339,11 @@ mod platform {
             }
 
             fn seek(&mut self, seconds: f64) -> Result<(), String> {
-                let target = seconds.max(0.0);
+                let target = if seconds.is_finite() {
+                    seconds.max(0.0)
+                } else {
+                    0.0
+                };
                 // keep the buffered frame for short forward seeks without flushing the codec
                 if let Some(pending) = &self.pending
                     && pending.time <= target + NEAR
@@ -4186,6 +4408,7 @@ mod platform {
 
             fn decode_next(&mut self, probe: bool) -> Result<Option<AudioChunk>, String> {
                 let ff = self.demux.ff;
+                let mut empty_frames = 0usize;
                 loop {
                     if !self.demux.next_raw_frame()? {
                         return Ok(None);
@@ -4195,12 +4418,22 @@ mod platform {
                     unsafe {
                         let nb_samples = (*frame).nb_samples;
                         if nb_samples <= 0 {
+                            empty_frames += 1;
+                            if empty_frames > MAX_DISCARDED_FRAMES_PER_CALL {
+                                return Err("ffmpeg exceeded empty audio frame limit".to_string());
+                            }
                             continue;
                         }
                         let rate = (*frame).sample_rate;
                         let channels = (*frame).ch_layout.nb_channels;
-                        if rate <= 0 || channels <= 0 {
+                        if rate <= 0 || channels <= 0 || channels > MAX_AUDIO_CHANNELS {
                             return Err("ffmpeg decoded audio with invalid format".to_string());
+                        }
+                        if (nb_samples as usize)
+                            .checked_mul(channels as usize)
+                            .is_none_or(|total| total > MAX_AUDIO_FRAME_SAMPLES)
+                        {
+                            return Err("ffmpeg audio frame size exceeds host bounds".to_string());
                         }
                         let channels_u16 = u16::try_from(channels)
                             .map_err(|_| format!("the media's sound has {channels} channels"))?;
@@ -4277,7 +4510,13 @@ mod platform {
                                 ));
                             }
                             let capacity = (max_out as usize).max(nb_samples as usize);
-                            let mut out = vec![0.0f32; capacity * channels as usize];
+                            let total_floats = capacity
+                                .checked_mul(channels as usize)
+                                .filter(|&total| total <= MAX_AUDIO_FRAME_SAMPLES)
+                                .ok_or_else(|| {
+                                    "libswresample output buffer exceeds host bounds".to_string()
+                                })?;
+                            let mut out = vec![0.0f32; total_floats];
                             let mut out_ptr = out.as_mut_ptr().cast::<u8>();
                             let converted = (ff.swr_convert)(
                                 self.swr,
@@ -4315,6 +4554,11 @@ mod platform {
             fn seek(&mut self, seconds: f64) -> Result<(), String> {
                 // include 80ms preroll so predictive codecs like opus converge before target
                 const AUDIO_PREROLL: f64 = 0.08;
+                let seconds = if seconds.is_finite() {
+                    seconds.max(0.0)
+                } else {
+                    0.0
+                };
                 let target = (seconds - AUDIO_PREROLL).max(0.0);
                 self.pending = None;
                 self.reset_resampler();
@@ -4986,10 +5230,12 @@ mod tests {
     #[test]
     fn ffmpeg_abi_struct_offsets_match_libav_7_1() {
         use super::platform::ffmpeg::{
-            AvChannelLayout, AvFormatContext, AvFrame, AvIoContext, AvPacket, AvStream,
+            AvChannelLayout, AvCodecParametersHead, AvFormatContext, AvFrame, AvIoContext,
+            AvPacket, AvStream,
         };
         use std::mem::offset_of;
 
+        assert_eq!(offset_of!(AvCodecParametersHead, codec_id), 0x04);
         assert_eq!(offset_of!(AvIoContext, buffer), 0x08);
         assert_eq!(offset_of!(AvFormatContext, pb), 0x20);
         assert_eq!(offset_of!(AvFormatContext, nb_streams), 0x2c);
@@ -5001,6 +5247,7 @@ mod tests {
         assert_eq!(offset_of!(AvStream, time_base), 0x20);
         assert_eq!(offset_of!(AvStream, start_time), 0x28);
         assert_eq!(offset_of!(AvStream, duration), 0x30);
+        assert_eq!(offset_of!(AvStream, metadata), 0x50);
 
         assert_eq!(offset_of!(AvPacket, pts), 0x08);
         assert_eq!(offset_of!(AvPacket, dts), 0x10);
@@ -5204,5 +5451,226 @@ mod tests {
             })
             .expect("paint video element");
         assert_eq!((canvas.width(), canvas.height()), (64, 32));
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn linux_ffmpeg_preserves_webm_yuva420p_alpha_10bit_colorimetry_and_seek_bounds() {
+        use super::platform::ffmpeg;
+        use ceri_engine::VideoReader;
+        use std::process::Command;
+
+        if !ffmpeg::available() {
+            return;
+        }
+        let has_cli = Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .is_ok_and(|out| out.status.success());
+        if !has_cli {
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "ceri-ffmpeg-w7-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp media dir");
+
+        // 1. generate a 48x32 vp9 yuva420p webm with opaque red left, translucent green middle,
+        //    and fully transparent right strip
+        let alpha_webm = dir.join("alpha.webm");
+        let alpha_status = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "nullsrc=s=48x32:d=0.4:r=10,format=rgba,geq=\
+                 r='if(lt(X,16),255,0)':\
+                 g='if(gte(X,16)*lt(X,32),255,0)':\
+                 b='if(gte(X,32),255,0)':\
+                 a='if(lt(X,16),255,if(lt(X,32),128,0))',format=yuva420p",
+                "-c:v",
+                "libvpx-vp9",
+                "-pix_fmt",
+                "yuva420p",
+                "-lossless",
+                "1",
+                "-auto-alt-ref",
+                "0",
+            ])
+            .arg(&alpha_webm)
+            .status()
+            .expect("run ffmpeg alpha encode");
+        assert!(alpha_status.success(), "ffmpeg alpha webm encode failed");
+
+        let mut alpha_reader =
+            ffmpeg::Video::open(&MediaSource::File(alpha_webm.clone())).expect("open alpha webm");
+        let alpha_frame = alpha_reader
+            .read()
+            .expect("decode alpha frame")
+            .expect("alpha frame 0");
+        assert_eq!((alpha_frame.width, alpha_frame.height), (48, 32));
+        let px = |x: usize, y: usize| -> [u8; 4] {
+            let at = (y * 48 + x) * 4;
+            [
+                alpha_frame.bgra[at],
+                alpha_frame.bgra[at + 1],
+                alpha_frame.bgra[at + 2],
+                alpha_frame.bgra[at + 3],
+            ]
+        };
+        let left = px(8, 16);
+        let mid = px(24, 16);
+        let right = px(40, 16);
+        assert!(
+            left[3] >= 245 && left[2] >= 230,
+            "opaque red left: {left:?}"
+        );
+        assert!(
+            (110..=145).contains(&mid[3]) && mid[1] >= 220,
+            "translucent green middle: {mid:?}"
+        );
+        assert!(right[3] <= 10, "transparent right strip: {right:?}");
+
+        // end-to-end html <video> paint composites transparent right strip over blue page bg
+        let mut resources = ceri_engine::ResourceBundle::default();
+        resources
+            .insert(
+                "/alpha.webm",
+                "video/webm",
+                std::fs::read(&alpha_webm).expect("read alpha webm"),
+            )
+            .expect("insert alpha webm");
+        resources
+            .insert(
+                "/index.html",
+                "text/html; charset=utf-8",
+                b"<style>html,body{margin:0;background:#0000ff}#v{display:block;width:48px;height:32px}</style>\
+                  <video id='v' src='/alpha.webm' muted></video>\
+                  <script>\
+                  const v = document.getElementById('v');\
+                  if (v.readyState >= 2) console.log('ready');\
+                  v.addEventListener('loadeddata', () => console.log('ready'));\
+                  v.addEventListener('loadedmetadata', () => console.log('meta:' + v.readyState));\
+                  v.addEventListener('error', () => console.log('err:' + (v.error && v.error.message)));\
+                  </script>"
+                    .to_vec(),
+            )
+            .expect("insert html");
+        let mut browser = ceri_engine::Browser::new(resources)
+            .with_media_decoder(std::sync::Arc::new(DesktopVideo));
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("navigate alpha page");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !browser.console_logs().iter().any(|l| l == "ready") {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for alpha webm loadeddata; logs={:?}",
+                browser.console_logs()
+            );
+            let _ = browser.pump();
+            let _ = browser.advance_time(16);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let canvas = browser
+            .paint(ceri_engine::Size {
+                width: 48.0,
+                height: 32.0,
+            })
+            .expect("paint alpha video");
+        let rgba = canvas.rgba_pixels();
+        let canvas_px = |x: usize, y: usize| -> [u8; 4] {
+            let at = (y * 48 + x) * 4;
+            [rgba[at], rgba[at + 1], rgba[at + 2], rgba[at + 3]]
+        };
+        let painted_left = canvas_px(8, 16);
+        let painted_right = canvas_px(40, 16);
+        assert!(
+            painted_left[0] >= 220 && painted_left[2] <= 30,
+            "opaque video left should stay red: {painted_left:?}"
+        );
+        assert!(
+            painted_right[2] >= 220 && painted_right[0] <= 30,
+            "transparent video right should reveal blue background: {painted_right:?}"
+        );
+
+        // 2. generate a 66x34 10-bit yuv420p10le bt.709 clip and verify accurate decode + seek
+        let tenbit_webm = dir.join("tenbit.webm");
+        let tenbit_status = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=white:s=66x34:d=0.6:r=10,format=yuv420p10le",
+                "-c:v",
+                "libvpx-vp9",
+                "-profile:v",
+                "2",
+                "-pix_fmt",
+                "yuv420p10le",
+                "-colorspace",
+                "bt709",
+                "-color_trc",
+                "bt709",
+                "-color_primaries",
+                "bt709",
+                "-color_range",
+                "tv",
+                "-g",
+                "3",
+            ])
+            .arg(&tenbit_webm)
+            .status()
+            .expect("run ffmpeg 10-bit encode");
+        assert!(tenbit_status.success(), "ffmpeg 10-bit webm encode failed");
+
+        let mut tenbit =
+            ffmpeg::Video::open(&MediaSource::File(tenbit_webm.clone())).expect("open 10-bit webm");
+        assert_eq!((tenbit.info().width, tenbit.info().height), (66, 34));
+        let frame0 = tenbit.read().expect("10-bit frame 0").expect("present");
+        assert_eq!(frame0.bgra.len(), 66 * 34 * 4);
+        let mid_px = &frame0.bgra[(17 * 66 + 33) * 4..][..4];
+        assert!(
+            mid_px[0] >= 240 && mid_px[1] >= 240 && mid_px[2] >= 240 && mid_px[3] == 255,
+            "10-bit bt.709 white frame expected ~255, got {mid_px:?}"
+        );
+
+        // backward seek, nan seek, and seek past eof stay clean and bounded
+        tenbit.seek(0.4).expect("seek forward");
+        let at_04 = tenbit.read().expect("read 0.4").expect("frame after 0.4");
+        assert!(at_04.time <= 0.45, "{}", at_04.time);
+        tenbit.seek(0.0).expect("backward seek to 0");
+        let back0 = tenbit.read().expect("read 0").expect("frame 0");
+        assert!(back0.time < 0.05, "{}", back0.time);
+        tenbit.seek(f64::NAN).expect("nan seek clamps to 0");
+        tenbit.seek(999.0).expect("seek past eof stays non-fatal");
+        // draining after past-eof seek terminates promptly
+        let mut drained = 0usize;
+        while tenbit.read().expect("drain past eof").is_some() {
+            drained += 1;
+            assert!(drained <= 20, "drain after past-eof seek did not terminate");
+        }
+
+        // truncated container fails promptly without looping
+        let mut raw = std::fs::read(&tenbit_webm).expect("read 10-bit bytes");
+        raw.truncate(raw.len() / 3);
+        let _ = ffmpeg::Video::open(&MediaSource::Bytes {
+            body: raw.into(),
+            mime_type: "video/webm".to_string(),
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

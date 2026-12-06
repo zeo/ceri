@@ -1187,12 +1187,64 @@ mod platform {
         Some((bridge, entry.raw_id))
     }
 
+    // safety: caller holds a live objc object reference (typically under registry lock)
+    unsafe fn retain_autoreleased(obj: Id) -> Id {
+        if obj.is_null() {
+            return obj;
+        }
+        unsafe {
+            let retained = msg_id(obj, sel(c"retain"));
+            msg_id(retained, sel(c"autorelease"))
+        }
+    }
+
+    fn purge_bridge_elements(bridge_addr: usize) {
+        let doomed: Vec<Id> = {
+            let mut guard = registry().lock().unwrap_or_else(PoisonError::into_inner);
+            let keys: Vec<((usize, u64), (u64, usize))> = guard
+                .by_node
+                .iter()
+                .filter(|(&(addr, _), _)| addr == bridge_addr)
+                .map(|(&k, &v)| (k, v))
+                .collect();
+            let mut ptrs = Vec::with_capacity(keys.len());
+            for (key, (token, obj_ptr)) in keys {
+                guard.by_node.remove(&key);
+                guard.entries.remove(&token);
+                let obj = obj_ptr as Id;
+                if !obj.is_null() {
+                    ptrs.push(obj);
+                }
+            }
+            ptrs
+        };
+        for obj in doomed {
+            // safety: releases the registry's owning reference outside the registry mutex
+            unsafe {
+                let _ = msg_id(obj, sel(c"release"));
+            }
+        }
+    }
+
+    fn existing_element_for(bridge: &Arc<MacAccessibilityBridge>, raw_id: u64) -> Id {
+        let key = (Arc::as_ptr(bridge) as usize, raw_id);
+        let guard = registry().lock().unwrap_or_else(PoisonError::into_inner);
+        guard
+            .by_node
+            .get(&key)
+            .map_or(std::ptr::null_mut(), |&(_, ptr)| {
+                // safety: retain+autorelease under lock prevents use-after-free if close() races
+                unsafe { retain_autoreleased(ptr as Id) }
+            })
+    }
+
     fn element_for(bridge: &Arc<MacAccessibilityBridge>, raw_id: u64) -> Id {
         let key = (Arc::as_ptr(bridge) as usize, raw_id);
         {
             let guard = registry().lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(&(_, ptr)) = guard.by_node.get(&key) {
-                return ptr as Id;
+                // safety: retain+autorelease under lock prevents use-after-free if close() races
+                return unsafe { retain_autoreleased(ptr as Id) };
             }
         }
         let Some(element_cls) = element_class() else {
@@ -1211,16 +1263,31 @@ mod platform {
         }
         let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
         write_token(obj, token);
-        let mut guard = registry().lock().unwrap_or_else(PoisonError::into_inner);
-        guard.entries.insert(
-            token,
-            ElementEntry {
-                bridge: Arc::downgrade(bridge),
-                raw_id,
-            },
-        );
-        guard.by_node.insert(key, (token, obj as usize));
-        obj
+        let (returned, duplicate) = {
+            let mut guard = registry().lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(&(_, existing)) = guard.by_node.get(&key) {
+                // safety: another thread raced to insert this node; retain existing and drop ours
+                (unsafe { retain_autoreleased(existing as Id) }, Some(obj))
+            } else {
+                guard.entries.insert(
+                    token,
+                    ElementEntry {
+                        bridge: Arc::downgrade(bridge),
+                        raw_id,
+                    },
+                );
+                guard.by_node.insert(key, (token, obj as usize));
+                // safety: registry keeps owning +1 ref; caller gets an autoreleased ref
+                (unsafe { retain_autoreleased(obj) }, None)
+            }
+        };
+        if let Some(dup) = duplicate {
+            // safety: release uninserted duplicate outside the registry mutex
+            unsafe {
+                let _ = msg_id(dup, sel(c"release"));
+            }
+        }
+        returned
     }
 
     unsafe extern "C" fn imp_role(this: Id, _cmd: Sel) -> Id {
@@ -1548,37 +1615,30 @@ mod platform {
             let Some(bridge) = self.bridge.get().and_then(Weak::upgrade) else {
                 return;
             };
-            let target = element_for(&bridge, notification.target_id);
+            let target = if notification.name == AX_UI_ELEMENT_DESTROYED {
+                existing_element_for(&bridge, notification.target_id)
+            } else {
+                element_for(&bridge, notification.target_id)
+            };
             let name = ns_string(notification.name);
             if !target.is_null() && !name.is_null() {
-                // safety: target is a live element proxy and name is a valid nsstring
+                // safety: target is a live autoreleased element proxy and name is a valid nsstring
                 unsafe { NSAccessibilityPostNotification(target, name) };
             }
             if notification.name == AX_UI_ELEMENT_DESTROYED {
-                let bridge_addr = Arc::as_ptr(&bridge) as usize;
-                let mut guard = registry().lock().unwrap_or_else(PoisonError::into_inner);
-                let doomed: Vec<((usize, u64), (u64, usize))> = guard
-                    .by_node
-                    .iter()
-                    .filter(|(&(addr, _), _)| addr == bridge_addr)
-                    .map(|(&k, &v)| (k, v))
-                    .collect();
-                for (key, (token, obj_ptr)) in doomed {
-                    guard.by_node.remove(&key);
-                    guard.entries.remove(&token);
-                    let obj = obj_ptr as Id;
-                    if !obj.is_null() {
-                        // safety: releases the bridge's owning reference to the element proxy
-                        unsafe {
-                            let _ = msg_id(obj, sel(c"release"));
-                        }
-                    }
-                }
+                purge_bridge_elements(Arc::as_ptr(&bridge) as usize);
             }
         }
     }
 
     struct OwnedMacBridge(Arc<MacAccessibilityBridge>);
+
+    impl Drop for OwnedMacBridge {
+        fn drop(&mut self) {
+            self.0.close();
+            purge_bridge_elements(Arc::as_ptr(&self.0) as usize);
+        }
+    }
 
     impl WindowAccessibility for OwnedMacBridge {
         fn rebind(&self, shared: Arc<SharedAccessibility>) {

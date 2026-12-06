@@ -1,24 +1,41 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_MODULE_ID: AtomicU64 = AtomicU64::new(1);
 
 thread_local! {
     // tracks total call depth across reentrant host->wasm->host invocations on this thread
     static WASM_CALL_DEPTH: Cell<usize> = const { Cell::new(0) };
+    // tracks remaining execution fuel across reentrant host->wasm->host calls when active
+    static WASM_ACTIVE_FUEL: Cell<Option<u64>> = const { Cell::new(None) };
 }
 
-struct CallDepthGuard(usize);
+struct HostCallGuard {
+    prev_depth: usize,
+    prev_fuel: Option<u64>,
+}
 
-impl CallDepthGuard {
-    fn enter(next_depth: usize) -> Self {
-        let prev = WASM_CALL_DEPTH.with(|cell| cell.replace(next_depth));
-        Self(prev)
+impl HostCallGuard {
+    fn enter(next_depth: usize, fuel: u64) -> Self {
+        let prev_depth = WASM_CALL_DEPTH.with(|cell| cell.replace(next_depth));
+        let prev_fuel = WASM_ACTIVE_FUEL.with(|cell| cell.replace(Some(fuel)));
+        Self {
+            prev_depth,
+            prev_fuel,
+        }
+    }
+
+    fn remaining_fuel(&self) -> Option<u64> {
+        WASM_ACTIVE_FUEL.with(Cell::get)
     }
 }
 
-impl Drop for CallDepthGuard {
+impl Drop for HostCallGuard {
     fn drop(&mut self) {
-        WASM_CALL_DEPTH.with(|cell| cell.set(self.0));
+        WASM_CALL_DEPTH.with(|cell| cell.set(self.prev_depth));
+        WASM_ACTIVE_FUEL.with(|cell| cell.set(self.prev_fuel));
     }
 }
 
@@ -33,6 +50,9 @@ const MAX_WASM_TABLE_ELEMENTS: u32 = 100_000;
 const MAX_WASM_MEMORY_PAGES: u32 = 1024;
 const SPEC_MAX_MEMORY_PAGES: u32 = 65_536;
 const PAGE_SIZE: usize = 65_536;
+pub(crate) const DEFAULT_WASM_FUEL: u64 = 50_000_000;
+const CANON_F32_NAN: u32 = 0x7FC0_0000;
+const CANON_F64_NAN: u64 = 0x7FF8_0000_0000_0000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ValueType {
@@ -219,8 +239,26 @@ impl Memory {
 }
 
 #[derive(Clone)]
+enum TableTarget {
+    Imported(HostFn),
+    // weak store breaks table -> store -> table cycles while allowing cross-module dispatch
+    Defined {
+        inner: Rc<ModuleInner>,
+        store: Weak<RefCell<Store>>,
+    },
+}
+
+#[derive(Clone)]
+struct TableEntry {
+    owner_id: u64,
+    func_index: u32,
+    func_type: FuncType,
+    target: TableTarget,
+}
+
+#[derive(Clone)]
 pub(crate) struct Table {
-    elements: Vec<Option<u32>>,
+    elements: Vec<Option<TableEntry>>,
     max: Option<u32>,
 }
 
@@ -338,6 +376,16 @@ impl Imports {
             .insert((module.into(), name.into()), ImportValue::Global(global));
         self
     }
+
+    pub(crate) fn add(
+        &mut self,
+        module: impl Into<String>,
+        name: impl Into<String>,
+        value: ImportValue,
+    ) -> &mut Self {
+        self.entries.insert((module.into(), name.into()), value);
+        self
+    }
 }
 
 #[derive(Clone)]
@@ -367,15 +415,42 @@ struct Store {
     tables: Vec<Rc<RefCell<Table>>>,
     globals: Vec<Rc<RefCell<Global>>>,
     data_segments: Vec<Vec<u8>>,
-    elem_segments: Vec<Vec<Option<u32>>>,
+    elem_segments: Vec<Vec<Option<TableEntry>>>,
+}
+
+struct ModuleInner {
+    id: u64,
+    types: Vec<FuncType>,
+    functions: Vec<FuncEntry>,
+    exports: BTreeMap<String, ExportKind>,
 }
 
 #[derive(Clone)]
 pub(crate) struct Module {
-    types: Vec<FuncType>,
-    functions: Vec<FuncEntry>,
-    exports: BTreeMap<String, ExportKind>,
+    inner: Rc<ModuleInner>,
     store: Rc<RefCell<Store>>,
+}
+
+fn make_table_entry(
+    inner: &Rc<ModuleInner>,
+    store: &Rc<RefCell<Store>>,
+    func_index: u32,
+) -> TableEntry {
+    let entry = &inner.functions[func_index as usize];
+    let func_type = inner.types[entry.type_index() as usize].clone();
+    let target = match entry {
+        FuncEntry::Imported { callback, .. } => TableTarget::Imported(callback.clone()),
+        FuncEntry::Defined(_) => TableTarget::Defined {
+            inner: Rc::clone(inner),
+            store: Rc::downgrade(store),
+        },
+    };
+    TableEntry {
+        owner_id: inner.id,
+        func_index,
+        func_type,
+        target,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -673,10 +748,13 @@ struct RawBody {
 
 impl Module {
     pub(crate) fn exported_functions(&self) -> impl Iterator<Item = (&str, u32)> {
-        self.exports.iter().filter_map(|(name, kind)| match *kind {
-            ExportKind::Function(index) => Some((name.as_str(), index)),
-            _ => None,
-        })
+        self.inner
+            .exports
+            .iter()
+            .filter_map(|(name, kind)| match *kind {
+                ExportKind::Function(index) => Some((name.as_str(), index)),
+                _ => None,
+            })
     }
 
     pub(crate) fn instantiate(bytes: &[u8]) -> Result<Self, String> {
@@ -832,7 +910,11 @@ impl Module {
                 if table_types.get(table_index as usize).is_none() {
                     return Err("WebAssembly element segment refers to a missing table".to_string());
                 }
-                validate_const_expr(offset, ValueType::I32, &global_types)?;
+                validate_const_expr(
+                    offset,
+                    ValueType::I32,
+                    &global_types[..imported_global_count],
+                )?;
             }
             for &func_idx in &elem.funcs {
                 if func_type_indices.get(func_idx as usize).is_none() {
@@ -848,7 +930,11 @@ impl Module {
                 if memory_types.get(mem_index as usize).is_none() {
                     return Err("WebAssembly data segment refers to a missing memory".to_string());
                 }
-                validate_const_expr(offset, ValueType::I32, &global_types)?;
+                validate_const_expr(
+                    offset,
+                    ValueType::I32,
+                    &global_types[..imported_global_count],
+                )?;
             }
         }
 
@@ -988,7 +1074,7 @@ impl Module {
 
         // evaluate all active segment offsets and check bounds before mutating tables/memories
         let mut active_elems = Vec::new();
-        let mut elem_segments = Vec::with_capacity(parsed_elems.len());
+        let mut raw_elem_segments = Vec::with_capacity(parsed_elems.len());
         for elem in parsed_elems {
             match elem.mode {
                 ElemMode::Active {
@@ -1005,13 +1091,13 @@ impl Module {
                     }
                     active_elems.push((table_index as usize, base as usize, elem.funcs));
                     // active element segments are dropped after instantiation
-                    elem_segments.push(Vec::new());
+                    raw_elem_segments.push(Vec::new());
                 }
                 ElemMode::Passive => {
-                    elem_segments.push(elem.funcs.into_iter().map(Some).collect());
+                    raw_elem_segments.push(elem.funcs);
                 }
                 ElemMode::Declarative => {
-                    elem_segments.push(Vec::new());
+                    raw_elem_segments.push(Vec::new());
                 }
             }
         }
@@ -1039,29 +1125,44 @@ impl Module {
             }
         }
 
-        for (table_index, base, funcs) in active_elems {
-            let mut table = tables[table_index].borrow_mut();
-            for (slot, func_idx) in funcs.into_iter().enumerate() {
-                table.elements[base + slot] = Some(func_idx);
-            }
-        }
-        for (mem_index, base, bytes) in active_data {
-            let mut memory = memories[mem_index].borrow_mut();
-            memory.data[base..base + bytes.len()].copy_from_slice(&bytes);
-        }
-
-        let module = Self {
+        let inner = Rc::new(ModuleInner {
+            id: NEXT_MODULE_ID.fetch_add(1, Ordering::Relaxed),
             types,
             functions,
             exports,
-            store: Rc::new(RefCell::new(Store {
-                memories,
-                tables,
-                globals,
-                data_segments,
-                elem_segments,
-            })),
-        };
+        });
+        let store = Rc::new(RefCell::new(Store {
+            memories,
+            tables,
+            globals,
+            data_segments,
+            elem_segments: Vec::new(),
+        }));
+        let elem_segments = raw_elem_segments
+            .into_iter()
+            .map(|funcs| {
+                funcs
+                    .into_iter()
+                    .map(|func_idx| Some(make_table_entry(&inner, &store, func_idx)))
+                    .collect()
+            })
+            .collect();
+        {
+            let mut store_mut = store.borrow_mut();
+            store_mut.elem_segments = elem_segments;
+            for (table_index, base, funcs) in active_elems {
+                let mut table = store_mut.tables[table_index].borrow_mut();
+                for (slot, func_idx) in funcs.into_iter().enumerate() {
+                    table.elements[base + slot] = Some(make_table_entry(&inner, &store, func_idx));
+                }
+            }
+            for (mem_index, base, bytes) in active_data {
+                let mut memory = store_mut.memories[mem_index].borrow_mut();
+                memory.data[base..base + bytes.len()].copy_from_slice(&bytes);
+            }
+        }
+
+        let module = Self { inner, store };
 
         if let Some(start_idx) = start_func {
             let _ = module.invoke_values(start_idx, &[])?;
@@ -1091,14 +1192,45 @@ impl Module {
         function_index: u32,
         arguments: &[Val],
     ) -> Result<Vec<Val>, String> {
+        self.invoke_values_with_fuel(function_index, arguments, DEFAULT_WASM_FUEL)
+    }
+
+    pub(crate) fn invoke_values_with_fuel(
+        &self,
+        function_index: u32,
+        arguments: &[Val],
+        fuel: u64,
+    ) -> Result<Vec<Val>, String> {
         let depth = WASM_CALL_DEPTH.with(Cell::get);
-        self.execute(function_index, arguments, depth)
+        if let Some(parent_fuel) = WASM_ACTIVE_FUEL.with(Cell::get) {
+            let start_fuel = parent_fuel.min(fuel);
+            let mut local_fuel = start_fuel;
+            let result = self.execute(function_index, arguments, depth, &mut local_fuel);
+            let spent = start_fuel - local_fuel;
+            WASM_ACTIVE_FUEL.with(|cell| cell.set(Some(parent_fuel.saturating_sub(spent))));
+            result
+        } else {
+            let mut local_fuel = fuel;
+            self.execute(function_index, arguments, depth, &mut local_fuel)
+        }
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn call(&self, export_name: &str, arguments: &[Val]) -> Result<Vec<Val>, String> {
-        match self.exports.get(export_name) {
-            Some(ExportKind::Function(index)) => self.invoke_values(*index, arguments),
+        self.call_with_fuel(export_name, arguments, DEFAULT_WASM_FUEL)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn call_with_fuel(
+        &self,
+        export_name: &str,
+        arguments: &[Val],
+        fuel: u64,
+    ) -> Result<Vec<Val>, String> {
+        match self.inner.exports.get(export_name) {
+            Some(ExportKind::Function(index)) => {
+                self.invoke_values_with_fuel(*index, arguments, fuel)
+            }
             Some(_) => Err(format!(
                 "WebAssembly export {export_name} is not a function"
             )),
@@ -1108,7 +1240,45 @@ impl Module {
 
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn export(&self, name: &str) -> Option<ExportKind> {
-        self.exports.get(name).copied()
+        self.inner.exports.get(name).copied()
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn exported_memory(&self, name: &str) -> Option<Rc<RefCell<Memory>>> {
+        let ExportKind::Memory(index) = *self.inner.exports.get(name)? else {
+            return None;
+        };
+        self.store.borrow().memories.get(index as usize).cloned()
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn exported_table(&self, name: &str) -> Option<Rc<RefCell<Table>>> {
+        let ExportKind::Table(index) = *self.inner.exports.get(name)? else {
+            return None;
+        };
+        self.store.borrow().tables.get(index as usize).cloned()
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn exported_global(&self, name: &str) -> Option<Rc<RefCell<Global>>> {
+        let ExportKind::Global(index) = *self.inner.exports.get(name)? else {
+            return None;
+        };
+        self.store.borrow().globals.get(index as usize).cloned()
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn exported_func_import(&self, name: &str) -> Option<ImportValue> {
+        let ExportKind::Function(index) = *self.inner.exports.get(name)? else {
+            return None;
+        };
+        let entry = self.inner.functions.get(index as usize)?;
+        let func_type = self.inner.types[entry.type_index() as usize].clone();
+        let target = self.clone();
+        Some(ImportValue::Function {
+            func_type,
+            callback: Rc::new(move |args| target.invoke_values(index, args)),
+        })
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -1162,7 +1332,7 @@ impl Module {
 
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn get_global(&self, export_name: &str) -> Result<Val, String> {
-        let Some(ExportKind::Global(index)) = self.exports.get(export_name) else {
+        let Some(ExportKind::Global(index)) = self.inner.exports.get(export_name) else {
             return Err(format!("WebAssembly global export {export_name} not found"));
         };
         let store = self.store.borrow();
@@ -1171,7 +1341,7 @@ impl Module {
 
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn set_global(&self, export_name: &str, value: Val) -> Result<(), String> {
-        let Some(ExportKind::Global(index)) = self.exports.get(export_name) else {
+        let Some(ExportKind::Global(index)) = self.inner.exports.get(export_name) else {
             return Err(format!("WebAssembly global export {export_name} not found"));
         };
         let store = self.store.borrow();
@@ -1186,7 +1356,7 @@ impl Module {
         Ok(())
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn validate_entry(
         &self,
         function_index: u32,
@@ -1197,10 +1367,11 @@ impl Module {
             return Err("WebAssembly call stack limit exceeded".to_string());
         }
         let entry = self
+            .inner
             .functions
             .get(function_index as usize)
             .ok_or_else(|| "WebAssembly call refers to a missing function".to_string())?;
-        let func_type = &self.types[entry.type_index() as usize];
+        let func_type = &self.inner.types[entry.type_index() as usize];
         if arguments.len() != func_type.params.len() {
             return Err(format!(
                 "WebAssembly function expected {} arguments, received {}",
@@ -1216,7 +1387,7 @@ impl Module {
         Ok((entry, func_type))
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn build_initial_frame(
         function_index: u32,
         initial_func: &DefinedFunction,
@@ -1239,15 +1410,21 @@ impl Module {
         }
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn invoke_host(
         callback: &HostFn,
         func_type: &FuncType,
         arguments: &[Val],
         next_depth: usize,
+        fuel: &mut u64,
     ) -> Result<Vec<Val>, String> {
-        let _guard = CallDepthGuard::enter(next_depth);
-        let results = callback(arguments)?;
+        let guard = HostCallGuard::enter(next_depth, *fuel);
+        let result = callback(arguments);
+        if let Some(remaining) = guard.remaining_fuel() {
+            *fuel = remaining;
+        }
+        drop(guard);
+        let results = result?;
         if results.len() != func_type.results.len()
             || results
                 .iter()
@@ -1259,7 +1436,7 @@ impl Module {
         Ok(results)
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn push_defined_frame<'a>(
         callee_index: u32,
         callee_func: &'a DefinedFunction,
@@ -1295,11 +1472,12 @@ impl Module {
         function_index: u32,
         arguments: &[Val],
         depth: usize,
+        fuel: &mut u64,
     ) -> Result<Vec<Val>, String> {
         let (entry, func_type) = self.validate_entry(function_index, arguments, depth)?;
         let initial_func = match entry {
             FuncEntry::Imported { callback, .. } => {
-                return Self::invoke_host(callback, func_type, arguments, depth + 1);
+                return Self::invoke_host(callback, func_type, arguments, depth + 1, fuel);
             }
             FuncEntry::Defined(func) => func,
         };
@@ -1312,11 +1490,20 @@ impl Module {
 
         loop {
             while active.pc < code.len() {
+                if *fuel == 0 {
+                    return Err("WebAssembly execution fuel exhausted".to_string());
+                }
+                *fuel -= 1;
                 match &code[active.pc] {
                     Instr::Call(callee) => {
-                        if let Some(next_code) =
-                            self.call_callee(*callee, depth, &mut stack, &mut frames, &mut active)?
-                        {
+                        if let Some(next_code) = self.call_callee(
+                            *callee,
+                            depth,
+                            fuel,
+                            &mut stack,
+                            &mut frames,
+                            &mut active,
+                        )? {
                             code = next_code;
                         }
                     }
@@ -1328,6 +1515,7 @@ impl Module {
                             *type_index,
                             *table_index,
                             depth,
+                            fuel,
                             &mut stack,
                             &mut frames,
                             &mut active,
@@ -1362,7 +1550,7 @@ impl Module {
             match frames.pop() {
                 Some(caller) => {
                     active = caller;
-                    code = match &self.functions[active.func_index as usize] {
+                    code = match &self.inner.functions[active.func_index as usize] {
                         FuncEntry::Defined(func) => &func.code,
                         FuncEntry::Imported { .. } => unreachable!("caller is defined"),
                     };
@@ -1372,38 +1560,67 @@ impl Module {
         }
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
+    #[allow(clippy::too_many_arguments)]
     fn exec_call_indirect<'a>(
         &'a self,
         type_index: u32,
         table_index: u32,
         depth: usize,
+        fuel: &mut u64,
         stack: &mut Vec<Val>,
         frames: &mut Vec<ExecFrame>,
         active: &mut ExecFrame,
     ) -> Result<Option<&'a [Instr]>, String> {
         let elem_index = pop_i32(stack) as u32 as usize;
-        let callee_index = {
+        let entry = {
             let store = self.store.borrow();
             let table = store.tables[table_index as usize].borrow();
             let slot = table
                 .elements
                 .get(elem_index)
                 .ok_or_else(|| "WebAssembly indirect call index out of bounds".to_string())?;
-            slot.ok_or_else(|| {
+            slot.clone().ok_or_else(|| {
                 "WebAssembly indirect call hit uninitialized table element".to_string()
             })?
         };
-        let expected_type = &self.types[type_index as usize];
-        let actual_type = &self.types[self.functions[callee_index as usize].type_index() as usize];
-        if actual_type != expected_type {
+        let expected_type = &self.inner.types[type_index as usize];
+        if &entry.func_type != expected_type {
             return Err("WebAssembly indirect call signature mismatch".to_string());
         }
-        self.call_callee(callee_index, depth, stack, frames, active)
+        if entry.owner_id == self.inner.id {
+            return self.call_callee(entry.func_index, depth, fuel, stack, frames, active);
+        }
+        let next_depth = depth + frames.len() + 1;
+        if next_depth > MAX_WASM_CALL_DEPTH {
+            return Err("WebAssembly call stack limit exceeded".to_string());
+        }
+        let base_stack = stack.len() - expected_type.params.len();
+        let args = stack.split_off(base_stack);
+        let results = match &entry.target {
+            TableTarget::Imported(callback) => {
+                Self::invoke_host(callback, expected_type, &args, next_depth, fuel)?
+            }
+            TableTarget::Defined { inner, store } => {
+                let Some(store) = store.upgrade() else {
+                    return Err("WebAssembly indirect call target instance was dropped".to_string());
+                };
+                let callee_module = Module {
+                    inner: Rc::clone(inner),
+                    store,
+                };
+                callee_module.execute(entry.func_index, &args, next_depth, fuel)?
+            }
+        };
+        for val in results {
+            push_val(stack, val)?;
+        }
+        active.pc += 1;
+        Ok(None)
     }
 
-    // outline instruction groups so debug builds do not reserve one stack frame for all opcodes
-    #[inline(never)]
+    // outline instruction groups in debug builds so one stack frame never sums all opcodes
+    #[cfg_attr(debug_assertions, inline(never))]
     fn exec_step(
         &self,
         instr: &Instr,
@@ -1561,7 +1778,7 @@ impl Module {
         }
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn exec_var_const(
         &self,
         instr: &Instr,
@@ -1607,7 +1824,7 @@ impl Module {
         }
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn exec_memory(&self, instr: &Instr, stack: &mut Vec<Val>) -> Result<(), String> {
         let loaded = match instr {
             Instr::I32Load(arg) => {
@@ -1688,7 +1905,7 @@ impl Module {
         push_val(stack, loaded)
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn exec_store(&self, instr: &Instr, stack: &mut Vec<Val>) -> Result<(), String> {
         let mut buf = [0u8; 8];
         let (addr, len) = match instr {
@@ -1740,7 +1957,7 @@ impl Module {
         self.store_bytes(addr, &buf[..len])
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn exec_bulk(&self, instr: &Instr, stack: &mut Vec<Val>) -> Result<(), String> {
         match instr {
             Instr::MemoryInit {
@@ -1806,7 +2023,7 @@ impl Module {
                 let mut table = store.tables[*table_index as usize].borrow_mut();
                 let (s_end, d_end) =
                     checked_copy_bounds(s, d, n, seg.len(), table.elements.len(), "table.init")?;
-                table.elements[d as usize..d_end].copy_from_slice(&seg[s as usize..s_end]);
+                table.elements[d as usize..d_end].clone_from_slice(&seg[s as usize..s_end]);
             }
             Instr::ElemDrop(elem_index) => {
                 self.store.borrow_mut().elem_segments[*elem_index as usize].clear();
@@ -1822,8 +2039,17 @@ impl Module {
                 if dst_table == src_table {
                     let mut table = store.tables[*dst_table as usize].borrow_mut();
                     let len = table.elements.len();
-                    let (s_end, _) = checked_copy_bounds(s, d, n, len, len, "table.copy")?;
-                    table.elements.copy_within(s as usize..s_end, d as usize);
+                    let _ = checked_copy_bounds(s, d, n, len, len, "table.copy")?;
+                    let count = n as usize;
+                    if d <= s {
+                        for i in 0..count {
+                            table.elements[d as usize + i] = table.elements[s as usize + i].clone();
+                        }
+                    } else {
+                        for i in (0..count).rev() {
+                            table.elements[d as usize + i] = table.elements[s as usize + i].clone();
+                        }
+                    }
                 } else {
                     let src = store.tables[*src_table as usize].borrow();
                     let mut dst = store.tables[*dst_table as usize].borrow_mut();
@@ -1836,7 +2062,7 @@ impl Module {
                         "table.copy",
                     )?;
                     dst.elements[d as usize..d_end]
-                        .copy_from_slice(&src.elements[s as usize..s_end]);
+                        .clone_from_slice(&src.elements[s as usize..s_end]);
                 }
             }
             _ => unreachable!("non-bulk instruction"),
@@ -1844,11 +2070,12 @@ impl Module {
         Ok(())
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn call_callee<'a>(
         &'a self,
         callee_index: u32,
         depth: usize,
+        fuel: &mut u64,
         stack: &mut Vec<Val>,
         frames: &mut Vec<ExecFrame>,
         active: &mut ExecFrame,
@@ -1857,13 +2084,13 @@ impl Module {
         if next_depth > MAX_WASM_CALL_DEPTH {
             return Err("WebAssembly call stack limit exceeded".to_string());
         }
-        let callee_entry = &self.functions[callee_index as usize];
-        let callee_type = &self.types[callee_entry.type_index() as usize];
+        let callee_entry = &self.inner.functions[callee_index as usize];
+        let callee_type = &self.inner.types[callee_entry.type_index() as usize];
         let base_stack = stack.len() - callee_type.params.len();
         match callee_entry {
             FuncEntry::Imported { callback, .. } => {
                 let args = stack.split_off(base_stack);
-                let results = Self::invoke_host(callback, callee_type, &args, next_depth)?;
+                let results = Self::invoke_host(callback, callee_type, &args, next_depth, fuel)?;
                 for val in results {
                     push_val(stack, val)?;
                 }
@@ -1935,7 +2162,7 @@ fn exec_branch(depth_idx: u32, stack: &mut Vec<Val>, labels: &mut Vec<ExecLabel>
     *pc = target.branch_pc;
 }
 
-#[inline(never)]
+#[cfg_attr(debug_assertions, inline(never))]
 fn exec_control(
     instr: &Instr,
     stack: &mut Vec<Val>,
@@ -2029,7 +2256,7 @@ fn exec_control(
     Ok(())
 }
 
-#[inline(never)]
+#[cfg_attr(debug_assertions, inline(never))]
 fn exec_i32_op(instr: &Instr, stack: &mut Vec<Val>) -> Result<(), String> {
     let out = match instr {
         Instr::I32Eqz => i32::from(pop_i32(stack) == 0),
@@ -2102,7 +2329,7 @@ fn exec_i32_op(instr: &Instr, stack: &mut Vec<Val>) -> Result<(), String> {
     push_val(stack, Val::I32(out))
 }
 
-#[inline(never)]
+#[cfg_attr(debug_assertions, inline(never))]
 fn exec_i64_op(instr: &Instr, stack: &mut Vec<Val>) -> Result<(), String> {
     let out = match instr {
         Instr::I64Eqz => Val::I32(i32::from(pop_i64(stack) == 0)),
@@ -2177,23 +2404,46 @@ fn exec_i64_op(instr: &Instr, stack: &mut Vec<Val>) -> Result<(), String> {
     push_val(stack, out)
 }
 
-#[inline(never)]
+#[inline]
+fn canon_f32(v: f32) -> f32 {
+    if v.is_nan() {
+        f32::from_bits(CANON_F32_NAN)
+    } else {
+        v
+    }
+}
+
+#[inline]
+fn canon_f64(v: f64) -> f64 {
+    if v.is_nan() {
+        f64::from_bits(CANON_F64_NAN)
+    } else {
+        v
+    }
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
 fn exec_float_op(instr: &Instr, stack: &mut Vec<Val>) -> Result<(), String> {
     let out = match instr {
-        Instr::F32Abs => Val::F32(pop_f32(stack).abs()),
-        Instr::F32Neg => Val::F32(-pop_f32(stack)),
-        Instr::F32Ceil => Val::F32(pop_f32(stack).ceil()),
-        Instr::F32Floor => Val::F32(pop_f32(stack).floor()),
-        Instr::F32Trunc => Val::F32(pop_f32(stack).trunc()),
-        Instr::F32Nearest => Val::F32(pop_f32(stack).round_ties_even()),
-        Instr::F32Sqrt => Val::F32(pop_f32(stack).sqrt()),
-        Instr::F64Abs => Val::F64(pop_f64(stack).abs()),
-        Instr::F64Neg => Val::F64(-pop_f64(stack)),
-        Instr::F64Ceil => Val::F64(pop_f64(stack).ceil()),
-        Instr::F64Floor => Val::F64(pop_f64(stack).floor()),
-        Instr::F64Trunc => Val::F64(pop_f64(stack).trunc()),
-        Instr::F64Nearest => Val::F64(pop_f64(stack).round_ties_even()),
-        Instr::F64Sqrt => Val::F64(pop_f64(stack).sqrt()),
+        // abs, neg, and copysign operate purely on the sign bit and preserve nan payload bits
+        Instr::F32Abs => Val::F32(f32::from_bits(pop_f32(stack).to_bits() & 0x7FFF_FFFF)),
+        Instr::F32Neg => Val::F32(f32::from_bits(pop_f32(stack).to_bits() ^ 0x8000_0000)),
+        Instr::F32Ceil => Val::F32(canon_f32(pop_f32(stack).ceil())),
+        Instr::F32Floor => Val::F32(canon_f32(pop_f32(stack).floor())),
+        Instr::F32Trunc => Val::F32(canon_f32(pop_f32(stack).trunc())),
+        Instr::F32Nearest => Val::F32(canon_f32(pop_f32(stack).round_ties_even())),
+        Instr::F32Sqrt => Val::F32(canon_f32(pop_f32(stack).sqrt())),
+        Instr::F64Abs => Val::F64(f64::from_bits(
+            pop_f64(stack).to_bits() & 0x7FFF_FFFF_FFFF_FFFF,
+        )),
+        Instr::F64Neg => Val::F64(f64::from_bits(
+            pop_f64(stack).to_bits() ^ 0x8000_0000_0000_0000,
+        )),
+        Instr::F64Ceil => Val::F64(canon_f64(pop_f64(stack).ceil())),
+        Instr::F64Floor => Val::F64(canon_f64(pop_f64(stack).floor())),
+        Instr::F64Trunc => Val::F64(canon_f64(pop_f64(stack).trunc())),
+        Instr::F64Nearest => Val::F64(canon_f64(pop_f64(stack).round_ties_even())),
+        Instr::F64Sqrt => Val::F64(canon_f64(pop_f64(stack).sqrt())),
         Instr::F32Eq
         | Instr::F32Ne
         | Instr::F32Lt
@@ -2216,13 +2466,15 @@ fn exec_float_op(instr: &Instr, stack: &mut Vec<Val>) -> Result<(), String> {
                 Instr::F32Gt => Val::I32(i32::from(a > b)),
                 Instr::F32Le => Val::I32(i32::from(a <= b)),
                 Instr::F32Ge => Val::I32(i32::from(a >= b)),
-                Instr::F32Add => Val::F32(a + b),
-                Instr::F32Sub => Val::F32(a - b),
-                Instr::F32Mul => Val::F32(a * b),
-                Instr::F32Div => Val::F32(a / b),
+                Instr::F32Add => Val::F32(canon_f32(a + b)),
+                Instr::F32Sub => Val::F32(canon_f32(a - b)),
+                Instr::F32Mul => Val::F32(canon_f32(a * b)),
+                Instr::F32Div => Val::F32(canon_f32(a / b)),
                 Instr::F32Min => Val::F32(wasm_min_f32(a, b)),
                 Instr::F32Max => Val::F32(wasm_max_f32(a, b)),
-                Instr::F32Copysign => Val::F32(a.copysign(b)),
+                Instr::F32Copysign => Val::F32(f32::from_bits(
+                    (a.to_bits() & 0x7FFF_FFFF) | (b.to_bits() & 0x8000_0000),
+                )),
                 _ => unreachable!("non-f32 binary instruction"),
             }
         }
@@ -2236,13 +2488,15 @@ fn exec_float_op(instr: &Instr, stack: &mut Vec<Val>) -> Result<(), String> {
                 Instr::F64Gt => Val::I32(i32::from(a > b)),
                 Instr::F64Le => Val::I32(i32::from(a <= b)),
                 Instr::F64Ge => Val::I32(i32::from(a >= b)),
-                Instr::F64Add => Val::F64(a + b),
-                Instr::F64Sub => Val::F64(a - b),
-                Instr::F64Mul => Val::F64(a * b),
-                Instr::F64Div => Val::F64(a / b),
+                Instr::F64Add => Val::F64(canon_f64(a + b)),
+                Instr::F64Sub => Val::F64(canon_f64(a - b)),
+                Instr::F64Mul => Val::F64(canon_f64(a * b)),
+                Instr::F64Div => Val::F64(canon_f64(a / b)),
                 Instr::F64Min => Val::F64(wasm_min_f64(a, b)),
                 Instr::F64Max => Val::F64(wasm_max_f64(a, b)),
-                Instr::F64Copysign => Val::F64(a.copysign(b)),
+                Instr::F64Copysign => Val::F64(f64::from_bits(
+                    (a.to_bits() & 0x7FFF_FFFF_FFFF_FFFF) | (b.to_bits() & 0x8000_0000_0000_0000),
+                )),
                 _ => unreachable!("non-f64 binary instruction"),
             }
         }
@@ -2250,7 +2504,7 @@ fn exec_float_op(instr: &Instr, stack: &mut Vec<Val>) -> Result<(), String> {
     push_val(stack, out)
 }
 
-#[inline(never)]
+#[cfg_attr(debug_assertions, inline(never))]
 fn exec_conv_op(instr: &Instr, stack: &mut Vec<Val>) -> Result<(), String> {
     let out = match instr {
         Instr::I32WrapI64 => Val::I32(pop_i64(stack) as i32),
@@ -2268,12 +2522,12 @@ fn exec_conv_op(instr: &Instr, stack: &mut Vec<Val>) -> Result<(), String> {
         Instr::F32ConvertI32U => Val::F32((pop_i32(stack) as u32) as f32),
         Instr::F32ConvertI64S => Val::F32(pop_i64(stack) as f32),
         Instr::F32ConvertI64U => Val::F32((pop_i64(stack) as u64) as f32),
-        Instr::F32DemoteF64 => Val::F32(pop_f64(stack) as f32),
+        Instr::F32DemoteF64 => Val::F32(canon_f32(pop_f64(stack) as f32)),
         Instr::F64ConvertI32S => Val::F64(f64::from(pop_i32(stack))),
         Instr::F64ConvertI32U => Val::F64(f64::from(pop_i32(stack) as u32)),
         Instr::F64ConvertI64S => Val::F64(pop_i64(stack) as f64),
         Instr::F64ConvertI64U => Val::F64((pop_i64(stack) as u64) as f64),
-        Instr::F64PromoteF32 => Val::F64(f64::from(pop_f32(stack))),
+        Instr::F64PromoteF32 => Val::F64(canon_f64(f64::from(pop_f32(stack)))),
         Instr::I32ReinterpretF32 => Val::I32(pop_f32(stack).to_bits() as i32),
         Instr::I64ReinterpretF64 => Val::I64(pop_f64(stack).to_bits() as i64),
         Instr::F32ReinterpretI32 => Val::F32(f32::from_bits(pop_i32(stack) as u32)),
@@ -2346,10 +2600,10 @@ fn pop_f64(stack: &mut Vec<Val>) -> f64 {
     }
 }
 
-// wasm min/max propagate nan and distinguish -0.0 from +0.0 unlike rust f32::min/max
+// wasm min/max propagate canonical nan and distinguish -0.0 from +0.0 unlike rust f32::min/max
 fn wasm_min_f32(a: f32, b: f32) -> f32 {
     if a.is_nan() || b.is_nan() {
-        f32::NAN
+        f32::from_bits(CANON_F32_NAN)
     } else if a == 0.0 && b == 0.0 {
         if a.is_sign_negative() || b.is_sign_negative() {
             -0.0
@@ -2365,7 +2619,7 @@ fn wasm_min_f32(a: f32, b: f32) -> f32 {
 
 fn wasm_max_f32(a: f32, b: f32) -> f32 {
     if a.is_nan() || b.is_nan() {
-        f32::NAN
+        f32::from_bits(CANON_F32_NAN)
     } else if a == 0.0 && b == 0.0 {
         if a.is_sign_positive() || b.is_sign_positive() {
             0.0
@@ -2381,7 +2635,7 @@ fn wasm_max_f32(a: f32, b: f32) -> f32 {
 
 fn wasm_min_f64(a: f64, b: f64) -> f64 {
     if a.is_nan() || b.is_nan() {
-        f64::NAN
+        f64::from_bits(CANON_F64_NAN)
     } else if a == 0.0 && b == 0.0 {
         if a.is_sign_negative() || b.is_sign_negative() {
             -0.0
@@ -2397,7 +2651,7 @@ fn wasm_min_f64(a: f64, b: f64) -> f64 {
 
 fn wasm_max_f64(a: f64, b: f64) -> f64 {
     if a.is_nan() || b.is_nan() {
-        f64::NAN
+        f64::from_bits(CANON_F64_NAN)
     } else if a == 0.0 && b == 0.0 {
         if a.is_sign_positive() || b.is_sign_positive() {
             0.0
@@ -3045,22 +3299,28 @@ impl<'a> Validator<'a> {
         }
         match opcode {
             0x3f => {
-                let mem_idx = reader.read_u32()?;
-                if mem_idx as usize >= self.ctx.memory_count {
+                let reserved = reader.read_u8()?;
+                if reserved != 0 {
+                    return Err("WebAssembly memory.size reserved byte must be zero".to_string());
+                }
+                if self.ctx.memory_count == 0 {
                     return Err("WebAssembly memory.size refers to a missing memory".to_string());
                 }
                 self.push_val(Some(ValueType::I32));
-                self.code.push(Instr::MemorySize(mem_idx));
+                self.code.push(Instr::MemorySize(0));
                 Ok(())
             }
             0x40 => {
-                let mem_idx = reader.read_u32()?;
-                if mem_idx as usize >= self.ctx.memory_count {
+                let reserved = reader.read_u8()?;
+                if reserved != 0 {
+                    return Err("WebAssembly memory.grow reserved byte must be zero".to_string());
+                }
+                if self.ctx.memory_count == 0 {
                     return Err("WebAssembly memory.grow refers to a missing memory".to_string());
                 }
                 self.pop_expect(ValueType::I32)?;
                 self.push_val(Some(ValueType::I32));
-                self.code.push(Instr::MemoryGrow(mem_idx));
+                self.code.push(Instr::MemoryGrow(0));
                 Ok(())
             }
             other => Err(format!("unsupported WebAssembly opcode 0x{other:02x}")),
@@ -3126,20 +3386,23 @@ impl<'a> Validator<'a> {
         match sub {
             8 => {
                 let data_index = reader.read_u32()?;
-                let mem_index = reader.read_u32()?;
+                let mem_index = reader.read_u8()?;
                 let count = self.ctx.data_count.ok_or_else(|| {
                     "WebAssembly memory.init requires a data count section".to_string()
                 })?;
                 if data_index >= count {
                     return Err("WebAssembly memory.init data index out of range".to_string());
                 }
-                if mem_index as usize >= self.ctx.memory_count {
+                if mem_index != 0 {
+                    return Err("WebAssembly memory.init reserved byte must be zero".to_string());
+                }
+                if self.ctx.memory_count == 0 {
                     return Err("WebAssembly memory.init memory index out of range".to_string());
                 }
                 self.pop_types(&[ValueType::I32, ValueType::I32, ValueType::I32])?;
                 self.code.push(Instr::MemoryInit {
                     data_index,
-                    mem_index,
+                    mem_index: 0,
                 });
             }
             9 => {
@@ -3153,23 +3416,30 @@ impl<'a> Validator<'a> {
                 self.code.push(Instr::DataDrop(data_index));
             }
             10 => {
-                let dst_mem = reader.read_u32()?;
-                let src_mem = reader.read_u32()?;
-                if dst_mem as usize >= self.ctx.memory_count
-                    || src_mem as usize >= self.ctx.memory_count
-                {
+                let dst_mem = reader.read_u8()?;
+                let src_mem = reader.read_u8()?;
+                if dst_mem != 0 || src_mem != 0 {
+                    return Err("WebAssembly memory.copy reserved bytes must be zero".to_string());
+                }
+                if self.ctx.memory_count == 0 {
                     return Err("WebAssembly memory.copy memory index out of range".to_string());
                 }
                 self.pop_types(&[ValueType::I32, ValueType::I32, ValueType::I32])?;
-                self.code.push(Instr::MemoryCopy { dst_mem, src_mem });
+                self.code.push(Instr::MemoryCopy {
+                    dst_mem: 0,
+                    src_mem: 0,
+                });
             }
             11 => {
-                let mem_index = reader.read_u32()?;
-                if mem_index as usize >= self.ctx.memory_count {
+                let mem_index = reader.read_u8()?;
+                if mem_index != 0 {
+                    return Err("WebAssembly memory.fill reserved byte must be zero".to_string());
+                }
+                if self.ctx.memory_count == 0 {
                     return Err("WebAssembly memory.fill memory index out of range".to_string());
                 }
                 self.pop_types(&[ValueType::I32, ValueType::I32, ValueType::I32])?;
-                self.code.push(Instr::MemoryFill(mem_index));
+                self.code.push(Instr::MemoryFill(0));
             }
             12 => {
                 let elem_index = reader.read_u32()?;
@@ -4818,5 +5088,693 @@ mod tests {
         handle
             .join()
             .expect("reentrancy thread should not overflow stack");
+    }
+
+    #[test]
+    fn unreachable_stack_polymorphism_and_validation_edge_cases() {
+        let build_single = |params: &[u8], results: &[u8], body: &[u8]| {
+            assemble(&[
+                section(1, &vec_bytes(&[func_type(params, results)])),
+                section(3, &vec_bytes(&[vec![0]])),
+                section(7, &vec_bytes(&[export_entry("f", 0, 0)])),
+                section(10, &vec_bytes(&[body_bytes(&[], body)])),
+            ])
+        };
+
+        // valid polymorphic sequences after unreachable, br, return, and select
+        let valid_cases: &[(&[u8], &[u8], Vec<u8>)] = &[
+            (&[], &[0x7f], vec![0x00, 0x6a]),       // unreachable; i32.add
+            (&[], &[0x7f], vec![0x00, 0x1b, 0x6a]), // unreachable; select; i32.add
+            (&[], &[0x7f], vec![0x41, 0x05, 0x0f, 0x1a, 0x41, 0x01]), // i32.const 5; return; drop; i32.const 1
+            (
+                &[0x7f],
+                &[0x7f],
+                vec![
+                    0x20, 0x00, // local.get 0
+                    0x04, 0x7f, // if (result i32)
+                    0x00, // unreachable
+                    0x05, // else
+                    0x41, 0x2a, // i32.const 42
+                    0x0b, // end
+                ],
+            ),
+        ];
+        for (params, results, body) in valid_cases {
+            let bytes = build_single(params, results, body);
+            Module::instantiate(&bytes).expect("spec-valid polymorphic body should validate");
+        }
+
+        // multi-value if without else with identical param and result type (i32 -> i32) is valid
+        let if_no_else_valid = assemble(&[
+            section(
+                1,
+                &vec_bytes(&[func_type(&[0x7f], &[0x7f]), func_type(&[0x7f], &[0x7f])]),
+            ),
+            section(3, &vec_bytes(&[vec![0]])),
+            section(7, &vec_bytes(&[export_entry("f", 0, 0)])),
+            section(
+                10,
+                &vec_bytes(&[body_bytes(
+                    &[],
+                    &[
+                        0x41, 0x0a, // value 10
+                        0x20, 0x00, // cond
+                        0x04, 0x01, // if (type 1: i32 -> i32)
+                        0x41, 0x05, 0x6a, // + 5
+                        0x0b, // end
+                    ],
+                )]),
+            ),
+        ]);
+        let m = Module::instantiate(&if_no_else_valid).expect("matching if without else");
+        assert_eq!(m.call("f", &[Val::I32(0)]).unwrap(), vec![Val::I32(10)]);
+        assert_eq!(m.call("f", &[Val::I32(1)]).unwrap(), vec![Val::I32(15)]);
+
+        // invalid polymorphic bodies must be rejected during validation
+        let invalid_cases: &[(&[u8], &[u8], Vec<u8>)] = &[
+            (&[], &[0x7f], vec![0x00, 0x42, 0x01, 0x6a]), // unreachable; i64.const 1; i32.add
+            (&[], &[0x7f], vec![0x00, 0x41, 0x01, 0x41, 0x02]), // unreachable; i32.const 1; i32.const 2
+            (&[], &[0x7f], vec![0x00, 0x42, 0x01, 0x41, 0x00, 0x1b]), // unreachable; i64; i32; select -> i64 != i32
+            (
+                &[0x7f],
+                &[0x7f],
+                vec![0x20, 0x00, 0x04, 0x7f, 0x41, 0x01, 0x0b], // if (result i32) without else
+            ),
+            (
+                &[],
+                &[0x7f],
+                vec![
+                    0x02, 0x7f, // block (result i32)
+                    0x02, 0x7e, // block (result i64)
+                    0x00, // unreachable
+                    0x0e, 0x01, 0x00, 0x01, // br_table 0 1 (mismatched i64 vs i32)
+                    0x0b, 0x1a, 0x41, 0x00, 0x0b,
+                ],
+            ),
+        ];
+        for (params, results, body) in invalid_cases {
+            let bytes = build_single(params, results, body);
+            assert!(
+                Module::instantiate(&bytes).is_err(),
+                "invalid body {body:02x?} must fail validation"
+            );
+        }
+
+        // memory.size with overlong LEB128 0x80 0x00 or non-zero reserved byte must fail
+        for bad_mem_size in [vec![0x3f, 0x80, 0x00], vec![0x3f, 0x01]] {
+            let bytes = assemble(&[
+                section(1, &vec_bytes(&[func_type(&[], &[0x7f])])),
+                section(3, &vec_bytes(&[vec![0]])),
+                section(5, &vec_bytes(&[vec![0x00, 0x01]])),
+                section(10, &vec_bytes(&[body_bytes(&[], &bad_mem_size)])),
+            ]);
+            assert!(
+                Module::instantiate(&bytes).is_err(),
+                "bad memory.size {bad_mem_size:02x?} must fail validation"
+            );
+        }
+
+        // active data offset referencing a defined immutable global (not imported) must fail
+        let bad_data_global = assemble(&[
+            section(5, &vec_bytes(&[vec![0x00, 0x01]])),
+            section(6, &vec_bytes(&[vec![0x7f, 0x00, 0x41, 0x00, 0x0b]])),
+            section(11, &vec_bytes(&[vec![0x00, 0x23, 0x00, 0x0b, 0x01, b'x']])),
+        ]);
+        assert!(
+            Module::instantiate(&bad_data_global).is_err(),
+            "active data offset may only reference imported immutable globals"
+        );
+    }
+
+    #[test]
+    fn canonical_nan_bitwise_float_ops_and_trunc_boundaries() {
+        let mut types = Vec::new();
+        let mut func_types = Vec::new();
+        let mut exports = Vec::new();
+        let mut bodies = Vec::new();
+        let mut add_fn = |name: &str, params: &[u8], results: &[u8], code: &[u8]| {
+            let ty_idx = types.len() as u32;
+            types.push(func_type(params, results));
+            let fn_idx = func_types.len() as u32;
+            func_types.push(vec![ty_idx as u8]);
+            exports.push(export_entry(name, 0, fn_idx));
+            bodies.push(body_bytes(&[], code));
+        };
+
+        add_fn("f32_abs", &[0x7d], &[0x7d], &[0x20, 0x00, 0x8b]);
+        add_fn("f32_neg", &[0x7d], &[0x7d], &[0x20, 0x00, 0x8c]);
+        add_fn(
+            "f32_copysign",
+            &[0x7d, 0x7d],
+            &[0x7d],
+            &[0x20, 0x00, 0x20, 0x01, 0x98],
+        );
+        add_fn(
+            "f32_add",
+            &[0x7d, 0x7d],
+            &[0x7d],
+            &[0x20, 0x00, 0x20, 0x01, 0x92],
+        );
+        add_fn(
+            "f32_div",
+            &[0x7d, 0x7d],
+            &[0x7d],
+            &[0x20, 0x00, 0x20, 0x01, 0x95],
+        );
+        add_fn("f32_sqrt", &[0x7d], &[0x7d], &[0x20, 0x00, 0x91]);
+        add_fn(
+            "f32_min",
+            &[0x7d, 0x7d],
+            &[0x7d],
+            &[0x20, 0x00, 0x20, 0x01, 0x96],
+        );
+        add_fn(
+            "f32_max",
+            &[0x7d, 0x7d],
+            &[0x7d],
+            &[0x20, 0x00, 0x20, 0x01, 0x97],
+        );
+        add_fn("f32_nearest", &[0x7d], &[0x7d], &[0x20, 0x00, 0x90]);
+        add_fn("f32_demote", &[0x7c], &[0x7d], &[0x20, 0x00, 0xb6]);
+        add_fn("f64_abs", &[0x7c], &[0x7c], &[0x20, 0x00, 0x99]);
+        add_fn("f64_neg", &[0x7c], &[0x7c], &[0x20, 0x00, 0x9a]);
+        add_fn(
+            "f64_copysign",
+            &[0x7c, 0x7c],
+            &[0x7c],
+            &[0x20, 0x00, 0x20, 0x01, 0xa6],
+        );
+        add_fn("f64_sqrt", &[0x7c], &[0x7c], &[0x20, 0x00, 0x9f]);
+        add_fn("f64_promote", &[0x7d], &[0x7c], &[0x20, 0x00, 0xbb]);
+        add_fn("i32_trunc_f32_s", &[0x7d], &[0x7f], &[0x20, 0x00, 0xa8]);
+        add_fn("i32_trunc_f32_u", &[0x7d], &[0x7f], &[0x20, 0x00, 0xa9]);
+        add_fn(
+            "i32_trunc_sat_f32_s",
+            &[0x7d],
+            &[0x7f],
+            &[0x20, 0x00, 0xfc, 0x00],
+        );
+        add_fn(
+            "i32_trunc_sat_f32_u",
+            &[0x7d],
+            &[0x7f],
+            &[0x20, 0x00, 0xfc, 0x01],
+        );
+        add_fn(
+            "i32_div_s",
+            &[0x7f, 0x7f],
+            &[0x7f],
+            &[0x20, 0x00, 0x20, 0x01, 0x6d],
+        );
+        add_fn(
+            "i32_rem_s",
+            &[0x7f, 0x7f],
+            &[0x7f],
+            &[0x20, 0x00, 0x20, 0x01, 0x6f],
+        );
+        add_fn(
+            "i64_div_s",
+            &[0x7e, 0x7e],
+            &[0x7e],
+            &[0x20, 0x00, 0x20, 0x01, 0x7f],
+        );
+        add_fn(
+            "i64_rem_s",
+            &[0x7e, 0x7e],
+            &[0x7e],
+            &[0x20, 0x00, 0x20, 0x01, 0x81],
+        );
+
+        let bytes = assemble(&[
+            section(1, &vec_bytes(&types)),
+            section(3, &vec_bytes(&func_types)),
+            section(7, &vec_bytes(&exports)),
+            section(10, &vec_bytes(&bodies)),
+        ]);
+        let m = Module::instantiate(&bytes).expect("float/int spec module");
+
+        let custom_f32_nan = f32::from_bits(0xFF81_2345);
+        let custom_f64_nan = f64::from_bits(0xFFF0_0000_1234_5678);
+        let f32_bits = |res: Vec<Val>| match res[0] {
+            Val::F32(v) => v.to_bits(),
+            _ => panic!("expected f32"),
+        };
+        let f64_bits = |res: Vec<Val>| match res[0] {
+            Val::F64(v) => v.to_bits(),
+            _ => panic!("expected f64"),
+        };
+
+        // bitwise ops preserve exact nan payload bits
+        assert_eq!(
+            f32_bits(m.call("f32_abs", &[Val::F32(custom_f32_nan)]).unwrap()),
+            0x7F81_2345
+        );
+        assert_eq!(
+            f32_bits(m.call("f32_neg", &[Val::F32(custom_f32_nan)]).unwrap()),
+            0x7F81_2345
+        );
+        assert_eq!(
+            f32_bits(
+                m.call(
+                    "f32_copysign",
+                    &[Val::F32(f32::from_bits(0x7F81_2345)), Val::F32(-0.0)]
+                )
+                .unwrap()
+            ),
+            0xFF81_2345
+        );
+        assert_eq!(
+            f64_bits(m.call("f64_abs", &[Val::F64(custom_f64_nan)]).unwrap()),
+            0x7FF0_0000_1234_5678
+        );
+        assert_eq!(
+            f64_bits(m.call("f64_neg", &[Val::F64(custom_f64_nan)]).unwrap()),
+            0x7FF0_0000_1234_5678
+        );
+        assert_eq!(
+            f64_bits(
+                m.call(
+                    "f64_copysign",
+                    &[
+                        Val::F64(f64::from_bits(0x7FF0_0000_1234_5678)),
+                        Val::F64(-1.0)
+                    ]
+                )
+                .unwrap()
+            ),
+            0xFFF0_0000_1234_5678
+        );
+
+        // arithmetic/conversion ops produce exact canonical quiet nan
+        assert_eq!(
+            f32_bits(m.call("f32_div", &[Val::F32(0.0), Val::F32(0.0)]).unwrap()),
+            CANON_F32_NAN
+        );
+        assert_eq!(
+            f32_bits(m.call("f32_sqrt", &[Val::F32(-1.0)]).unwrap()),
+            CANON_F32_NAN
+        );
+        assert_eq!(
+            f32_bits(
+                m.call("f32_add", &[Val::F32(custom_f32_nan), Val::F32(1.0)])
+                    .unwrap()
+            ),
+            CANON_F32_NAN
+        );
+        assert_eq!(
+            f32_bits(
+                m.call("f32_min", &[Val::F32(1.0), Val::F32(custom_f32_nan)])
+                    .unwrap()
+            ),
+            CANON_F32_NAN
+        );
+        assert_eq!(
+            f32_bits(
+                m.call("f32_max", &[Val::F32(custom_f32_nan), Val::F32(1.0)])
+                    .unwrap()
+            ),
+            CANON_F32_NAN
+        );
+        assert_eq!(
+            f32_bits(m.call("f32_nearest", &[Val::F32(custom_f32_nan)]).unwrap()),
+            CANON_F32_NAN
+        );
+        assert_eq!(
+            f32_bits(m.call("f32_demote", &[Val::F64(custom_f64_nan)]).unwrap()),
+            CANON_F32_NAN
+        );
+        assert_eq!(
+            f64_bits(m.call("f64_sqrt", &[Val::F64(-1.0)]).unwrap()),
+            CANON_F64_NAN
+        );
+        assert_eq!(
+            f64_bits(m.call("f64_promote", &[Val::F32(custom_f32_nan)]).unwrap()),
+            CANON_F64_NAN
+        );
+
+        // min/max signed zero handling
+        assert_eq!(
+            f32_bits(m.call("f32_min", &[Val::F32(0.0), Val::F32(-0.0)]).unwrap()),
+            (-0.0_f32).to_bits()
+        );
+        assert_eq!(
+            f32_bits(m.call("f32_max", &[Val::F32(-0.0), Val::F32(0.0)]).unwrap()),
+            0.0_f32.to_bits()
+        );
+
+        // trunc and trunc_sat boundary behavior
+        assert_eq!(
+            m.call("i32_trunc_f32_s", &[Val::F32(2_147_483_520.0)])
+                .unwrap(),
+            vec![Val::I32(2_147_483_520)]
+        );
+        assert!(
+            m.call("i32_trunc_f32_s", &[Val::F32(2_147_483_648.0)])
+                .is_err()
+        );
+        assert_eq!(
+            m.call("i32_trunc_f32_s", &[Val::F32(-2_147_483_648.0)])
+                .unwrap(),
+            vec![Val::I32(i32::MIN)]
+        );
+        assert_eq!(
+            m.call("i32_trunc_f32_u", &[Val::F32(-0.999)]).unwrap(),
+            vec![Val::I32(0)]
+        );
+        assert!(m.call("i32_trunc_f32_u", &[Val::F32(-1.0)]).is_err());
+        assert_eq!(
+            m.call("i32_trunc_sat_f32_s", &[Val::F32(custom_f32_nan)])
+                .unwrap(),
+            vec![Val::I32(0)]
+        );
+        assert_eq!(
+            m.call("i32_trunc_sat_f32_s", &[Val::F32(f32::INFINITY)])
+                .unwrap(),
+            vec![Val::I32(i32::MAX)]
+        );
+        assert_eq!(
+            m.call("i32_trunc_sat_f32_u", &[Val::F32(-5.0)]).unwrap(),
+            vec![Val::I32(0)]
+        );
+
+        // div_s overflow traps while rem_s(MIN, -1) returns 0
+        assert!(
+            m.call("i32_div_s", &[Val::I32(i32::MIN), Val::I32(-1)])
+                .is_err()
+        );
+        assert_eq!(
+            m.call("i32_rem_s", &[Val::I32(i32::MIN), Val::I32(-1)])
+                .unwrap(),
+            vec![Val::I32(0)]
+        );
+        assert!(
+            m.call("i64_div_s", &[Val::I64(i64::MIN), Val::I64(-1)])
+                .is_err()
+        );
+        assert_eq!(
+            m.call("i64_rem_s", &[Val::I64(i64::MIN), Val::I64(-1)])
+                .unwrap(),
+            vec![Val::I64(0)]
+        );
+    }
+
+    #[test]
+    fn unaligned_loads_and_u64_effective_address_overflow_trap() {
+        let mut store_load = vec![0x20, 0x00, 0x20, 0x01, 0x36, 0x00, 0x00]; // i32.store align=0 offset=0
+        store_load.extend_from_slice(&[0x20, 0x00, 0x28, 0x00, 0x00]); // i32.load align=0 offset=0
+        let overflow_load = vec![0x20, 0x00, 0x28, 0x00, 0x04]; // i32.load align=0 offset=4
+
+        let bytes = assemble(&[
+            section(
+                1,
+                &vec_bytes(&[
+                    func_type(&[0x7f, 0x7f], &[0x7f]),
+                    func_type(&[0x7f], &[0x7f]),
+                ]),
+            ),
+            section(3, &vec_bytes(&[vec![0], vec![1]])),
+            section(5, &vec_bytes(&[vec![0x00, 0x01]])),
+            section(
+                7,
+                &vec_bytes(&[export_entry("rw", 0, 0), export_entry("load_off4", 0, 1)]),
+            ),
+            section(
+                10,
+                &vec_bytes(&[
+                    body_bytes(&[], &store_load),
+                    body_bytes(&[], &overflow_load),
+                ]),
+            ),
+        ]);
+        let m = Module::instantiate(&bytes).expect("memory module");
+        assert_eq!(
+            m.call("rw", &[Val::I32(3), Val::I32(0x1122_3344)]).unwrap(),
+            vec![Val::I32(0x1122_3344)]
+        );
+        assert_eq!(
+            m.call("rw", &[Val::I32(65_532), Val::I32(0x5566_7788)])
+                .unwrap(),
+            vec![Val::I32(0x5566_7788)]
+        );
+        assert!(m.call("rw", &[Val::I32(65_533), Val::I32(1)]).is_err());
+        // base = 0xffff_ffff + offset 4 = 0x1_0000_0003 (must not wrap to 3)
+        assert!(m.call("load_off4", &[Val::I32(-1)]).is_err());
+    }
+
+    #[test]
+    fn cross_module_shared_table_memory_and_global_mutations() {
+        // module A:
+        //   defines private memory (mem 0) initialized with 100 at offset 0
+        //   defines private global 0 (immutable i32 = 7) and exported mutable global 1 (i32 = 10)
+        //   defines exported table 0 (size 4)
+        //   func 0 (i32 -> i32): param0 + global0 (7) + mem0[0] (100) + global1
+        //   func 1 (() -> i64): i64.const 999
+        //   func 2 (exported "copy_slot"): table.init 1 (slot 2 = func 0); table.copy 0 0 (dst=3, src=2, n=1)
+        //   func 3 (exported "call_tbl"): call_indirect (type 0) on table 0
+        let f0_body = vec![
+            0x20, 0x00, // local.get 0
+            0x23, 0x00, // global.get 0 (7)
+            0x6a, // i32.add
+            0x41, 0x00, 0x28, 0x02, 0x00, // i32.load 0
+            0x6a, // i32.add
+            0x23, 0x01, // global.get 1 (shared)
+            0x6a, // i32.add
+        ];
+        let f1_body = vec![0x42, 0xe7, 0x07]; // i64.const 999
+        let f2_body = vec![
+            0x41, 0x02, 0x41, 0x00, 0x41, 0x01, 0xfc, 0x0c, 0x01,
+            0x00, // table.init elem=1 tbl=0
+            0x41, 0x03, 0x41, 0x02, 0x41, 0x01, 0xfc, 0x0e, 0x00,
+            0x00, // table.copy tbl=0 <- tbl=0
+        ];
+        let f3_body = vec![
+            0x20, 0x00, // arg
+            0x20, 0x01, // table index
+            0x11, 0x00, 0x00, // call_indirect type=0 tbl=0
+        ];
+        let mut active_elem = vec![0x00, 0x41, 0x00, 0x0b]; // active tbl 0 offset 0
+        active_elem.extend_from_slice(&[0x02, 0x00, 0x01]); // [func 0, func 1]
+        let passive_elem = vec![0x01, 0x00, 0x01, 0x00]; // passive funcref [func 0]
+        let mut data_seg = vec![0x00, 0x41, 0x00, 0x0b, 0x04];
+        data_seg.extend_from_slice(&100_i32.to_le_bytes());
+
+        let mod_a_bytes = assemble(&[
+            section(
+                1,
+                &vec_bytes(&[
+                    func_type(&[0x7f], &[0x7f]),
+                    func_type(&[], &[0x7e]),
+                    func_type(&[], &[]),
+                    func_type(&[0x7f, 0x7f], &[0x7f]),
+                ]),
+            ),
+            section(3, &vec_bytes(&[vec![0], vec![1], vec![2], vec![3]])),
+            section(4, &vec_bytes(&[vec![0x70, 0x00, 0x04]])),
+            section(5, &vec_bytes(&[vec![0x00, 0x01]])),
+            section(
+                6,
+                &vec_bytes(&[
+                    vec![0x7f, 0x00, 0x41, 0x07, 0x0b],
+                    vec![0x7f, 0x01, 0x41, 0x0a, 0x0b],
+                ]),
+            ),
+            section(
+                7,
+                &vec_bytes(&[
+                    export_entry("tbl", 1, 0),
+                    export_entry("mem", 2, 0),
+                    export_entry("g", 3, 1),
+                    export_entry("copy_slot", 0, 2),
+                    export_entry("call_tbl", 0, 3),
+                ]),
+            ),
+            section(9, &vec_bytes(&[active_elem, passive_elem])),
+            section(
+                10,
+                &vec_bytes(&[
+                    body_bytes(&[], &f0_body),
+                    body_bytes(&[], &f1_body),
+                    body_bytes(&[], &f2_body),
+                    body_bytes(&[], &f3_body),
+                ]),
+            ),
+            section(11, &vec_bytes(&[data_seg])),
+        ]);
+        let mod_a = Module::instantiate(&mod_a_bytes).expect("module A should instantiate");
+        mod_a.call("copy_slot", &[]).expect("copy_slot");
+
+        // module B imports A's table, memory, and mutable global; defines its own func 0 (x * 3)
+        // and installs it into slot 0 via passive table.init on demand
+        let mut imp_tbl = name_bytes("a");
+        imp_tbl.extend_from_slice(&name_bytes("tbl"));
+        imp_tbl.extend_from_slice(&[0x01, 0x70, 0x00, 0x04]);
+        let mut imp_mem = name_bytes("a");
+        imp_mem.extend_from_slice(&name_bytes("mem"));
+        imp_mem.extend_from_slice(&[0x02, 0x00, 0x01]);
+        let mut imp_g = name_bytes("a");
+        imp_g.extend_from_slice(&name_bytes("g"));
+        imp_g.extend_from_slice(&[0x03, 0x7f, 0x01]);
+
+        let b_f0 = vec![0x20, 0x00, 0x41, 0x03, 0x6c]; // x * 3
+        let b_call_tbl = vec![0x20, 0x00, 0x20, 0x01, 0x11, 0x00, 0x00];
+        let b_mutate = vec![
+            0x41, 0x00, 0x41, 0xc8, 0x01, 0x36, 0x02, 0x00, // mem[0] = 200
+            0x41, 0x14, 0x24, 0x00, // global 0 = 20
+        ];
+        let b_override_slot0 = vec![0x41, 0x00, 0x41, 0x00, 0x41, 0x01, 0xfc, 0x0c, 0x00, 0x00];
+
+        let mod_b_bytes = assemble(&[
+            section(
+                1,
+                &vec_bytes(&[
+                    func_type(&[0x7f], &[0x7f]),
+                    func_type(&[0x7f, 0x7f], &[0x7f]),
+                    func_type(&[], &[]),
+                ]),
+            ),
+            section(2, &vec_bytes(&[imp_tbl, imp_mem, imp_g])),
+            section(3, &vec_bytes(&[vec![0], vec![1], vec![2], vec![2]])),
+            section(
+                7,
+                &vec_bytes(&[
+                    export_entry("call_tbl", 0, 1),
+                    export_entry("mutate", 0, 2),
+                    export_entry("override_slot0", 0, 3),
+                ]),
+            ),
+            section(9, &vec_bytes(&[vec![0x01, 0x00, 0x01, 0x00]])), // passive [b.func 0]
+            section(
+                10,
+                &vec_bytes(&[
+                    body_bytes(&[], &b_f0),
+                    body_bytes(&[], &b_call_tbl),
+                    body_bytes(&[], &b_mutate),
+                    body_bytes(&[], &b_override_slot0),
+                ]),
+            ),
+        ]);
+        let mut imports = Imports::default();
+        imports
+            .add_table("a", "tbl", mod_a.exported_table("tbl").expect("tbl"))
+            .add_memory("a", "mem", mod_a.exported_memory("mem").expect("mem"))
+            .add_global("a", "g", mod_a.exported_global("g").expect("g"));
+        let mod_b = Module::instantiate_with_imports(&mod_b_bytes, &imports)
+            .expect("module B should link against module A");
+
+        // B calls A's func 0 in slot 0 and copied slot 3 using A's private global & shared mem/global
+        assert_eq!(
+            mod_b.call("call_tbl", &[Val::I32(5), Val::I32(0)]).unwrap(),
+            vec![Val::I32(5 + 7 + 100 + 10)]
+        );
+        assert_eq!(
+            mod_b.call("call_tbl", &[Val::I32(5), Val::I32(3)]).unwrap(),
+            vec![Val::I32(5 + 7 + 100 + 10)]
+        );
+        // dynamic type check catches A's ()->i64 in slot 1, and bounds check catches slot 4
+        assert!(
+            mod_b
+                .call("call_tbl", &[Val::I32(5), Val::I32(1)])
+                .unwrap_err()
+                .contains("signature mismatch")
+        );
+        assert!(
+            mod_b
+                .call("call_tbl", &[Val::I32(5), Val::I32(4)])
+                .unwrap_err()
+                .contains("out of bounds")
+        );
+
+        // shared memory and mutable global writes in B are immediately visible to A
+        mod_b.call("mutate", &[]).expect("mutate shared state");
+        assert_eq!(
+            mod_b.call("call_tbl", &[Val::I32(5), Val::I32(3)]).unwrap(),
+            vec![Val::I32(5 + 7 + 200 + 20)]
+        );
+        assert_eq!(mod_a.get_global("g").unwrap(), Val::I32(20));
+
+        // B installs its own function into slot 0; A calls slot 0 and runs B's x * 3
+        mod_b.call("override_slot0", &[]).expect("override slot 0");
+        assert_eq!(
+            mod_a.call("call_tbl", &[Val::I32(9), Val::I32(0)]).unwrap(),
+            vec![Val::I32(27)]
+        );
+
+        // link an exported function from module A into module C via Imports::add
+        {
+            let exported_fn = mod_a.exported_func_import("call_tbl").expect("call_tbl");
+            let mut imp_call = name_bytes("a");
+            imp_call.extend_from_slice(&name_bytes("call_tbl"));
+            imp_call.extend_from_slice(&[0x00, 0x00]);
+            let mod_c_bytes = assemble(&[
+                section(1, &vec_bytes(&[func_type(&[0x7f, 0x7f], &[0x7f])])),
+                section(2, &vec_bytes(&[imp_call])),
+                section(3, &vec_bytes(&[vec![0]])),
+                section(7, &vec_bytes(&[export_entry("fwd", 0, 1)])),
+                section(
+                    10,
+                    &vec_bytes(&[body_bytes(&[], &[0x20, 0x00, 0x20, 0x01, 0x10, 0x00])]),
+                ),
+            ]);
+            let mut c_imports = Imports::default();
+            c_imports.add("a", "call_tbl", exported_fn);
+            let mod_c = Module::instantiate_with_imports(&mod_c_bytes, &c_imports)
+                .expect("module C should link exported func from module A");
+            assert_eq!(
+                mod_c.call("fwd", &[Val::I32(4), Val::I32(0)]).unwrap(),
+                vec![Val::I32(12)]
+            );
+        }
+
+        // dropping module A leaves no cycle and cleanly traps if B calls A's slot 3
+        drop(mod_a);
+        assert!(
+            mod_b
+                .call("call_tbl", &[Val::I32(5), Val::I32(3)])
+                .unwrap_err()
+                .contains("dropped")
+        );
+    }
+
+    #[test]
+    fn execution_fuel_traps_infinite_loops_and_recovers_cleanly() {
+        let spin_body = vec![0x03, 0x40, 0x0c, 0x00, 0x0b]; // loop br 0 end
+        let add_body = vec![0x20, 0x00, 0x41, 0x01, 0x6a]; // x + 1
+        let bytes = assemble(&[
+            section(
+                1,
+                &vec_bytes(&[func_type(&[], &[]), func_type(&[0x7f], &[0x7f])]),
+            ),
+            section(3, &vec_bytes(&[vec![0], vec![1]])),
+            section(
+                7,
+                &vec_bytes(&[export_entry("spin", 0, 0), export_entry("inc", 0, 1)]),
+            ),
+            section(
+                10,
+                &vec_bytes(&[body_bytes(&[], &spin_body), body_bytes(&[], &add_body)]),
+            ),
+        ]);
+        let m = Module::instantiate(&bytes).expect("instantiate fuel module");
+        let err = m
+            .call_with_fuel("spin", &[], 200)
+            .expect_err("infinite loop must exhaust fuel");
+        assert!(err.contains("fuel exhausted"), "unexpected error: {err}");
+        // subsequent calls continue cleanly after a fuel trap
+        assert_eq!(m.call("inc", &[Val::I32(41)]).unwrap(), vec![Val::I32(42)]);
+
+        // infinite loop inside start section must also abort cleanly during instantiation
+        let spin_start = assemble(&[
+            section(1, &vec_bytes(&[func_type(&[], &[])])),
+            section(3, &vec_bytes(&[vec![0]])),
+            section(8, &[0]),
+            section(10, &vec_bytes(&[body_bytes(&[], &spin_body)])),
+        ]);
+        // cap via thread-local or verify bounded default fuel aborts fast
+        let started = std::time::Instant::now();
+        let err = Module::instantiate(&spin_start)
+            .err()
+            .expect("start loop traps");
+        assert!(err.contains("fuel exhausted"), "unexpected error: {err}");
+        assert!(started.elapsed().as_secs() < 10);
     }
 }
