@@ -355,6 +355,56 @@ impl Output {
         }
     }
 
+    // presents a host-gpu texture via d3d11 shared srv, layered bgra, or software xrgb blit
+    #[allow(dead_code)]
+    fn present_gpu_texture(
+        &mut self,
+        device: &crate::host::GpuDevice,
+        texture: crate::host::GpuTexture,
+        background: [u8; 3],
+        width: NonZeroU32,
+        height: NonZeroU32,
+        revision_id: Option<u64>,
+    ) -> Result<(), String> {
+        match self {
+            #[cfg(target_os = "windows")]
+            Self::Composition(presenter) => {
+                presenter.set_edge(background);
+                presenter
+                    .present_gpu_texture(device, texture, revision_id)
+                    .map(|_| ())
+            }
+            #[cfg(target_os = "windows")]
+            Self::Layered(layered) => layered.present_gpu_texture(device, texture, width, height),
+            Self::Software(surface, state, _) => {
+                let size = (width.get(), height.get());
+                state.invalidate_history();
+                if state.surface_size != Some(size) {
+                    if let Err(error) = surface.resize(width, height) {
+                        state.invalidate_all();
+                        return Err(format!("window surface resize failed: {error}"));
+                    }
+                    state.surface_size = Some(size);
+                }
+                let mut buffer = match surface.buffer_mut() {
+                    Ok(buffer) => buffer,
+                    Err(error) => {
+                        state.invalidate_all();
+                        return Err(format!("window surface buffer failed: {error}"));
+                    }
+                };
+                blit_gpu_texture_to_xrgb(device, texture, size, background, &mut buffer)?;
+                buffer
+                    .present()
+                    .map_err(|error| format!("window surface present failed: {error}"))?;
+                if let Some(id) = revision_id {
+                    state.record(id, size, vec![[0, 0, size.0, size.1]]);
+                }
+                Ok(())
+            }
+        }
+    }
+
     // a frame laid out for an earlier size, shown while the new size's frame is made: its
     // pixels where they fall inside the window, and past its edges the page's canvas colour
     // (or transparent on a layered window)
@@ -782,6 +832,21 @@ impl LayeredSurface {
             return Ok(());
         };
         self.present_stale(&last, width, height)
+    }
+
+    #[allow(dead_code)]
+    fn present_gpu_texture(
+        &mut self,
+        device: &crate::host::GpuDevice,
+        texture: crate::host::GpuTexture,
+        width: NonZeroU32,
+        height: NonZeroU32,
+    ) -> Result<(), String> {
+        let size = (width.get(), height.get());
+        self.shown = None;
+        self.resize(size.0, size.1)?;
+        blit_gpu_texture_to_premultiplied_bgra(device, texture, size, self.pixels_mut())?;
+        self.commit(None)
     }
 }
 
@@ -3563,6 +3628,137 @@ fn damage_boxes(
     damage_boxes_from_damage(damage.as_ref(), shown, can_reuse, size, size)
 }
 
+// blits a host-gpu rgba8 or bgra8 texture into a software xrgb framebuffer with background padding
+pub fn blit_gpu_texture_to_xrgb(
+    device: &crate::host::GpuDevice,
+    texture: crate::host::GpuTexture,
+    dst_size: (u32, u32),
+    background: [u8; 3],
+    dst: &mut [u32],
+) -> Result<(), String> {
+    let is_bgra = match texture.format() {
+        crate::host::GpuTextureFormat::Rgba8Unorm => false,
+        crate::host::GpuTextureFormat::Bgra8Unorm => true,
+        other => {
+            return Err(format!(
+                "blit_gpu_texture_to_xrgb requires Rgba8Unorm or Bgra8Unorm, got {other:?}"
+            ));
+        }
+    };
+    let dst_w = dst_size.0 as usize;
+    let dst_h = dst_size.1 as usize;
+    let expected = dst_w
+        .checked_mul(dst_h)
+        .ok_or_else(|| "destination xrgb dimensions overflow".to_string())?;
+    if dst.len() < expected {
+        return Err(format!(
+            "destination xrgb buffer len {} < {expected}",
+            dst.len()
+        ));
+    }
+    let pixels = device.read_texture(texture)?;
+    let src_w = texture.width() as usize;
+    let src_h = texture.height() as usize;
+    let copy_w = src_w.min(dst_w);
+    let copy_h = src_h.min(dst_h);
+    let fill =
+        u32::from(background[0]) << 16 | u32::from(background[1]) << 8 | u32::from(background[2]);
+    let src_stride = src_w * 4;
+    for y in 0..dst_h {
+        let row_dst = &mut dst[y * dst_w..(y + 1) * dst_w];
+        if y < copy_h {
+            let row_src = &pixels[y * src_stride..y * src_stride + copy_w * 4];
+            if !is_bgra {
+                rgba_to_xrgb_span(row_src, &mut row_dst[..copy_w]);
+            } else {
+                for (px, out) in row_src
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(&mut row_dst[..copy_w])
+                {
+                    *out = u32::from(px[2]) << 16 | u32::from(px[1]) << 8 | u32::from(px[0]);
+                }
+            }
+            if copy_w < dst_w {
+                row_dst[copy_w..].fill(fill);
+            }
+        } else {
+            row_dst.fill(fill);
+        }
+    }
+    Ok(())
+}
+
+// blits a host-gpu rgba8 or bgra8 texture into a premultiplied bgra layered-window dib buffer
+pub fn blit_gpu_texture_to_premultiplied_bgra(
+    device: &crate::host::GpuDevice,
+    texture: crate::host::GpuTexture,
+    dst_size: (u32, u32),
+    dst: &mut [u8],
+) -> Result<(), String> {
+    let is_bgra = match texture.format() {
+        crate::host::GpuTextureFormat::Rgba8Unorm => false,
+        crate::host::GpuTextureFormat::Bgra8Unorm => true,
+        other => {
+            return Err(format!(
+                "blit_gpu_texture_to_premultiplied_bgra requires Rgba8Unorm or Bgra8Unorm, got {other:?}"
+            ));
+        }
+    };
+    let dst_w = dst_size.0 as usize;
+    let dst_h = dst_size.1 as usize;
+    let expected = dst_w
+        .checked_mul(dst_h)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "destination layered dimensions overflow".to_string())?;
+    if dst.len() < expected {
+        return Err(format!(
+            "destination layered buffer len {} < {expected}",
+            dst.len()
+        ));
+    }
+    let pixels = device.read_texture(texture)?;
+    let src_w = texture.width() as usize;
+    let src_h = texture.height() as usize;
+    let copy_w = src_w.min(dst_w);
+    let copy_h = src_h.min(dst_h);
+    let src_stride = src_w * 4;
+    let dst_stride = dst_w * 4;
+    for y in 0..dst_h {
+        let row_dst = &mut dst[y * dst_stride..(y + 1) * dst_stride];
+        if y < copy_h {
+            let row_src = &pixels[y * src_stride..y * src_stride + copy_w * 4];
+            for (src, out) in row_src
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(row_dst[..copy_w * 4].as_chunks_mut::<4>().0.iter_mut())
+            {
+                let (r, g, b, a) = if is_bgra {
+                    (src[2], src[1], src[0], src[3])
+                } else {
+                    (src[0], src[1], src[2], src[3])
+                };
+                if a == 255 {
+                    *out = [b, g, r, 255];
+                } else if a == 0 {
+                    *out = [0, 0, 0, 0];
+                } else {
+                    let premul = |c: u8| ((u16::from(c) * u16::from(a) + 127) / 255) as u8;
+                    *out = [premul(b), premul(g), premul(r), a];
+                }
+            }
+            if copy_w < dst_w {
+                row_dst[copy_w * 4..].fill(0);
+            }
+        } else {
+            row_dst.fill(0);
+        }
+    }
+    Ok(())
+}
+
 // copies the left, top, right and bottom box of the canvas into a surface buffer
 fn present_frame(
     frame: &Frame,
@@ -4915,5 +5111,199 @@ mod geometry_tests {
             capped_area < u64::from(size.0) * u64::from(size.1),
             "capped area {capped_area} should remain smaller than full surface"
         );
+    }
+
+    #[test]
+    fn gpu_texture_software_and_layered_blits_preserve_rgba_bgra_and_premultiplied_alpha() {
+        use crate::host::{
+            GpuAdapterOptions, GpuTextureDescriptor, GpuTextureDimension, GpuTextureFormat,
+            GpuTextureUsage, HostGpu,
+        };
+
+        let adapter =
+            HostGpu::request_adapter(&GpuAdapterOptions::software()).expect("software adapter");
+        let (device, queue) = adapter.request_device().expect("software device");
+
+        let tex_rgba = device
+            .create_texture(&GpuTextureDescriptor {
+                label: Some("sw-rgba".into()),
+                width: 2,
+                height: 2,
+                format: GpuTextureFormat::Rgba8Unorm,
+                usage: GpuTextureUsage::COPY_DST | GpuTextureUsage::COPY_SRC,
+                dimension: GpuTextureDimension::D2,
+                sample_count: 1,
+            })
+            .expect("rgba tex");
+        let rgba_pixels: [u8; 16] = [
+            200, 100, 50, 255, // opaque
+            200, 100, 50, 128, // half alpha
+            10, 20, 30, 0, // transparent
+            255, 0, 128, 255,
+        ];
+        queue
+            .write_texture(tex_rgba, &rgba_pixels, 8)
+            .expect("write rgba");
+
+        // verify xrgb blit into larger 3x3 framebuffer pads outside pixels with background
+        let mut xrgb = vec![0u32; 9];
+        super::blit_gpu_texture_to_xrgb(&device, tex_rgba, (3, 3), [7, 8, 9], &mut xrgb)
+            .expect("xrgb blit");
+        assert_eq!(xrgb[0], 0x00c8_6432);
+        assert_eq!(xrgb[2], 0x0007_0809);
+        assert_eq!(xrgb[4], 0x00ff_0080);
+        assert_eq!(xrgb[8], 0x0007_0809);
+
+        // verify premultiplied bgra layered blit
+        let mut layered = vec![0xffu8; 3 * 3 * 4];
+        super::blit_gpu_texture_to_premultiplied_bgra(&device, tex_rgba, (3, 3), &mut layered)
+            .expect("layered blit");
+        assert_eq!(&layered[0..4], &[50, 100, 200, 255]);
+        // half-alpha premultiplication: (50*128+127)/255=25, (100*128+127)/255=50, (200*128+127)/255=100
+        assert_eq!(&layered[4..8], &[25, 50, 100, 128]);
+        assert_eq!(&layered[8..12], &[0, 0, 0, 0]);
+        assert_eq!(&layered[12..16], &[0, 0, 0, 0]);
+        assert_eq!(&layered[16..20], &[128, 0, 255, 255]);
+
+        // verify bgra8 input swizzles cleanly to xrgb and premultiplied bgra
+        let tex_bgra = device
+            .create_texture(&GpuTextureDescriptor {
+                label: Some("sw-bgra".into()),
+                width: 2,
+                height: 1,
+                format: GpuTextureFormat::Bgra8Unorm,
+                usage: GpuTextureUsage::COPY_DST | GpuTextureUsage::COPY_SRC,
+                dimension: GpuTextureDimension::D2,
+                sample_count: 1,
+            })
+            .expect("bgra tex");
+        queue
+            .write_texture(tex_bgra, &[10, 20, 30, 255, 40, 80, 120, 128], 8)
+            .expect("write bgra");
+        let mut xrgb2 = vec![0u32; 2];
+        super::blit_gpu_texture_to_xrgb(&device, tex_bgra, (2, 1), [0, 0, 0], &mut xrgb2)
+            .expect("bgra xrgb");
+        assert_eq!(xrgb2[0], 0x001e_140a);
+        let mut layered2 = vec![0u8; 8];
+        super::blit_gpu_texture_to_premultiplied_bgra(&device, tex_bgra, (2, 1), &mut layered2)
+            .expect("bgra layered");
+        assert_eq!(&layered2[0..4], &[10, 20, 30, 255]);
+        assert_eq!(&layered2[4..8], &[20, 40, 60, 128]);
+    }
+
+    #[test]
+    fn headless_dpi_and_resize_damage_rect_stress_preserves_pixel_parity() {
+        use crate::css::Color;
+        use crate::host::Frame;
+        use crate::layout::Size;
+        use crate::paint::Canvas;
+        use std::sync::Arc;
+
+        // cycle through common desktop dpi scales and odd/even physical resize targets
+        let configs: &[((u32, u32), f32)] = &[
+            ((160, 120), 1.0),
+            ((200, 150), 1.25),
+            ((240, 180), 1.5),
+            ((243, 181), 1.5),
+            ((320, 240), 2.0),
+            ((120, 90), 1.0),
+            ((180, 135), 1.25),
+        ];
+
+        let mut state = super::SoftwareSurfaceState::default();
+        let mut rev = 1u64;
+        let bg = Color::opaque(244, 246, 248);
+        let mut prev_frame: Option<Frame> = None;
+        let mut prev_scale = 1.0f32;
+
+        for (phase, &(surface, scale)) in configs.iter().enumerate() {
+            // exercise dpi-ratio stale frame scaling before the resized frame arrives
+            if let Some(stale) = &prev_frame {
+                let mut stale_buf = vec![0u32; (surface.0 * surface.1) as usize];
+                super::present_stale_software_scaled(
+                    stale,
+                    surface,
+                    scale / prev_scale,
+                    &mut stale_buf,
+                );
+                assert_eq!(stale_buf.len(), (surface.0 * surface.1) as usize);
+                // verify stale background fill shows cleanly if surface grew
+                if surface.0 > stale.canvas.width() && (scale - prev_scale).abs() < 0.01 {
+                    let edge_px = stale_buf
+                        [(surface.1 as usize - 1) * surface.0 as usize + (surface.0 as usize - 1)];
+                    assert_eq!(edge_px, 0x00f4_f6f8);
+                }
+            }
+
+            // 4-slot wayland ring at each resized surface + dpi step
+            let mut ring: Vec<(Vec<u32>, Option<u64>)> =
+                vec![(vec![0u32; (surface.0 * surface.1) as usize], None); 4];
+            let mut slot = 0usize;
+            let mut overlays: Vec<([f32; 4], Color)> = Vec::new();
+            state.invalidate_history();
+
+            for tick in 0..6u32 {
+                let presents = u64::from(tick);
+                let mut rects = Vec::new();
+                if tick > 0 {
+                    let count = if tick == 4 { 20 } else { 2 };
+                    for k in 0..count {
+                        let x =
+                            ((phase as u32 * 13 + tick * 17 + k * 23) % (surface.0 - 12)).max(1);
+                        let y =
+                            ((phase as u32 * 11 + tick * 19 + k * 17) % (surface.1 - 12)).max(1);
+                        let r = (x + 10).min(surface.0);
+                        let b = (y + 10).min(surface.1);
+                        let color = Color::opaque(
+                            ((tick * 41 + k * 19) & 0xff) as u8,
+                            ((phase as u32 * 53 + k * 29) & 0xff) as u8,
+                            ((tick * 23 + phase as u32 * 37) & 0xff) as u8,
+                        );
+                        rects.push([x, y, r, b]);
+                        overlays.push(([x as f32, y as f32, r as f32, b as f32], color));
+                    }
+                }
+                let canvas = Canvas::new(surface.0, surface.1, bg).overlaid(&overlays);
+                let frame = Frame {
+                    sequence: rev,
+                    viewport: Size {
+                        width: surface.0 as f32 / scale,
+                        height: surface.1 as f32 / scale,
+                    },
+                    scale,
+                    canvas: Arc::new(canvas),
+                    title: None,
+                    background: [244, 246, 248],
+                    fullscreen: false,
+                    planes: Vec::new(),
+                };
+                let prev_rev = rev;
+                rev += 1;
+                let damage = (tick > 0).then_some((prev_rev, rects));
+                let age: u8 = match ring[slot].1 {
+                    None => 0,
+                    Some(last) => u8::try_from(presents.saturating_sub(last)).unwrap_or(255),
+                };
+                let (copy_boxes, present_boxes) =
+                    state.plan_damage(rev, damage.as_ref(), surface, age, surface);
+                assert!(copy_boxes.len() <= super::MAX_COMPOSITOR_DAMAGE_RECTS);
+                assert!(present_boxes.len() <= super::MAX_COMPOSITOR_DAMAGE_RECTS);
+                for changed in &copy_boxes {
+                    super::present_frame(&frame, surface, *changed, &mut ring[slot].0);
+                }
+                state.record(rev, surface, present_boxes);
+                ring[slot].1 = Some(presents);
+
+                let mut expected = vec![0u32; (surface.0 * surface.1) as usize];
+                super::present_frame(&frame, surface, [0, 0, surface.0, surface.1], &mut expected);
+                assert_eq!(
+                    ring[slot].0, expected,
+                    "dpi stress mismatch phase={phase} size={surface:?} scale={scale} tick={tick} age={age}"
+                );
+                slot = (slot + 1) % ring.len();
+                prev_frame = Some(frame);
+            }
+            prev_scale = scale;
+        }
     }
 }

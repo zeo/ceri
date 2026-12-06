@@ -2,8 +2,8 @@
 
 use crate::dbus::{Bus, METHOD_CALL, Message, NO_REPLY_EXPECTED, Value};
 use ceri_engine::{
-    A11yNode, AccessibilityAction, AccessibilitySnapshot, SharedAccessibility, Toggle,
-    WindowAccessibility,
+    A11yNode, AccessibilityAction, AccessibilitySnapshot, LivePoliteness, SharedAccessibility,
+    Toggle, WindowAccessibility, diff_accessibility_snapshots,
 };
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
@@ -103,6 +103,10 @@ const STATE_INDETERMINATE: u32 = 32;
 const STATE_CHECKABLE: u32 = 41;
 const STATE_READ_ONLY: u32 = 43;
 
+// atspi live politeness values from atspi-constants.h (AtspiLive)
+const ATSPI_LIVE_POLITE: i32 = 1;
+const ATSPI_LIVE_ASSERTIVE: i32 = 2;
+
 type Reply = Result<Vec<Value>, (&'static str, String)>;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -133,6 +137,7 @@ struct WindowEntry {
     scale: f64,
     shared: Arc<SharedAccessibility>,
     last_focused: u64,
+    last_snapshot: Option<Arc<AccessibilitySnapshot>>,
 }
 
 impl WindowEntry {
@@ -320,6 +325,7 @@ impl AtSpiAdapter {
             scale: 1.0,
             shared,
             last_focused: 0,
+            last_snapshot: None,
         };
         let frame_path = entry.frame_path();
         let index = {
@@ -343,6 +349,7 @@ impl AtSpiAdapter {
         if let Some(entry) = windows.get_mut(&window_id) {
             entry.shared = shared;
             entry.last_focused = 0;
+            entry.last_snapshot = None;
         }
     }
 
@@ -381,7 +388,7 @@ impl AtSpiAdapter {
     }
 
     pub fn sync_focus(&self, window_id: u64) {
-        let transition = {
+        let (focus_transition, announcements) = {
             let mut windows = self.state.lock_windows();
             let Some(entry) = windows.get_mut(&window_id) else {
                 return;
@@ -392,26 +399,41 @@ impl AtSpiAdapter {
             let Some(snapshot) = entry.shared.current() else {
                 return;
             };
+            let diff = diff_accessibility_snapshots(entry.last_snapshot.as_deref(), &snapshot);
+            entry.last_snapshot = Some(snapshot.clone());
+
             let focused_raw = snapshot
                 .focused
                 .and_then(|idx| snapshot.nodes.get(idx))
                 .map_or(0, |node| node.node.raw());
-            if focused_raw == entry.last_focused {
-                return;
-            }
-            let prev = entry.last_focused;
-            entry.last_focused = focused_raw;
-            (
-                (prev != 0).then(|| entry.node_path(prev)),
-                (focused_raw != 0).then(|| entry.node_path(focused_raw)),
-            )
+            let focus_transition = if focused_raw != entry.last_focused {
+                let prev = entry.last_focused;
+                entry.last_focused = focused_raw;
+                Some((
+                    (prev != 0).then(|| entry.node_path(prev)),
+                    (focused_raw != 0).then(|| entry.node_path(focused_raw)),
+                ))
+            } else {
+                None
+            };
+            let announcements: Vec<(String, String, LivePoliteness)> = diff
+                .live_announcements
+                .into_iter()
+                .map(|ann| (entry.node_path(ann.raw_id), ann.text, ann.politeness))
+                .collect();
+            (focus_transition, announcements)
         };
-        if let Some(prev_path) = transition.0 {
-            self.emit_state_changed(&prev_path, "focused", false);
+        if let Some((prev_path, next_path)) = focus_transition {
+            if let Some(prev_path) = prev_path {
+                self.emit_state_changed(&prev_path, "focused", false);
+            }
+            if let Some(next_path) = next_path {
+                self.emit_state_changed(&next_path, "focused", true);
+                self.emit_focus(&next_path);
+            }
         }
-        if let Some(next_path) = transition.1 {
-            self.emit_state_changed(&next_path, "focused", true);
-            self.emit_focus(&next_path);
+        for (path, text, politeness) in announcements {
+            self.emit_announcement(&path, &text, politeness);
         }
     }
 
@@ -508,6 +530,25 @@ impl AtSpiAdapter {
                 Value::Int32(0),
                 Value::Int32(0),
                 Value::variant(value),
+                Value::dict([]),
+            ],
+        ));
+    }
+
+    fn emit_announcement(&self, path: &str, text: &str, politeness: LivePoliteness) {
+        let level = match politeness {
+            LivePoliteness::Assertive => ATSPI_LIVE_ASSERTIVE,
+            LivePoliteness::Polite | LivePoliteness::Off => ATSPI_LIVE_POLITE,
+        };
+        let _ = self.bus.send(&Message::signal(
+            path,
+            IFACE_EVENT_OBJECT,
+            "Announcement",
+            vec![
+                Value::str(""),
+                Value::Int32(level),
+                Value::Int32(0),
+                Value::variant(Value::str(text)),
                 Value::dict([]),
             ],
         ));
@@ -1770,6 +1811,15 @@ fn node_attributes(node: &A11yNode) -> Vec<(String, String)> {
     if let Some(level) = node.heading_level {
         attrs.push(("level".into(), level.to_string()));
     }
+    if node.live != LivePoliteness::Off {
+        let live = node.live.as_aria_str();
+        attrs.push(("live".into(), live.into()));
+        attrs.push(("container-live".into(), live.into()));
+    }
+    if node.live_atomic {
+        attrs.push(("atomic".into(), "true".into()));
+        attrs.push(("container-atomic".into(), "true".into()));
+    }
     attrs
 }
 
@@ -2936,6 +2986,168 @@ mod tests {
 
         worker1.shutdown();
         worker2.shutdown();
+        adapter.close();
+        client.close();
+    }
+
+    #[test]
+    fn exposes_live_region_attributes_and_emits_announcement_signals_over_dbus() {
+        let (_daemon, addr) = private_bus();
+        let (sig_tx, sig_rx) = mpsc::channel();
+        let sig_tx = Mutex::new(sig_tx);
+        let client = Bus::at(&addr, move |_, msg| {
+            if msg.kind == SIGNAL {
+                let _ = sig_tx.lock().unwrap().send(msg);
+            }
+        })
+        .expect("connect client");
+        client
+            .call(Message::call(
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "AddMatch",
+                vec![Value::str(
+                    "type='signal',interface='org.a11y.atspi.Event.Object'",
+                )],
+            ))
+            .expect("AddMatch");
+
+        let adapter = AtSpiAdapter::connect_at(&addr, "CeriLive").expect("connect adapter");
+        let app_bus = adapter.unique_name().to_string();
+
+        let html = r#"<!doctype html><title>Live</title><body style="margin:0">
+            <div id="status" role="status">Idle</div>
+            <div id="alert" role="alert"></div>
+            <button id="go" style="display:block;width:120px;height:32px">Go</button>
+            <script>
+                document.getElementById('go').onclick = () => {
+                    document.getElementById('status').textContent = 'Synced';
+                    document.getElementById('alert').textContent = 'Connection lost';
+                };
+            </script>
+        </body>"#;
+        let mut resources = ResourceBundle::default();
+        resources
+            .insert("/", "text/html; charset=utf-8", html.as_bytes().to_vec())
+            .expect("html");
+        let mut worker = EngineWorker::spawn_live(
+            Size {
+                width: 480.0,
+                height: 320.0,
+            },
+            move || Ok(Browser::new(resources)),
+            Arc::new(|| {}),
+        )
+        .expect("spawn worker");
+        worker.navigate("https://app.ceri.invalid/").expect("nav");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if worker
+                .poll()
+                .iter()
+                .any(|e| matches!(e, ceri_engine::EngineWorkerEvent::Navigated { .. }))
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let shared = worker.accessibility();
+        let handle = adapter.attach_window("main", "Live", shared.clone());
+        let snap0 = shared.activate_and_fetch().expect("initial snapshot");
+        let find_path = |id: &str| {
+            let raw = snap0
+                .nodes
+                .iter()
+                .find(|n| n.automation_id.as_deref() == Some(id))
+                .expect("node by id")
+                .node
+                .raw();
+            format!("{}/n{raw}", handle.frame_path())
+        };
+        let status_path = find_path("status");
+        let alert_path = find_path("alert");
+        let go_path = find_path("go");
+
+        // verify live and atomic object attributes over d-bus
+        let status_attrs = client
+            .call(Message::call(
+                &app_bus,
+                &status_path,
+                IFACE_ACCESSIBLE,
+                "GetAttributes",
+                Vec::new(),
+            ))
+            .expect("status GetAttributes");
+        assert_eq!(
+            status_attrs[0].get("live").and_then(Value::as_str),
+            Some("polite")
+        );
+        assert_eq!(
+            status_attrs[0].get("atomic").and_then(Value::as_str),
+            Some("true")
+        );
+        let alert_attrs = client
+            .call(Message::call(
+                &app_bus,
+                &alert_path,
+                IFACE_ACCESSIBLE,
+                "GetAttributes",
+                Vec::new(),
+            ))
+            .expect("alert GetAttributes");
+        assert_eq!(
+            alert_attrs[0].get("live").and_then(Value::as_str),
+            Some("assertive")
+        );
+
+        // seed baseline snapshot then trigger live mutations via DoAction
+        handle.sync_focus();
+        let invoked = client
+            .call(Message::call(
+                &app_bus,
+                &go_path,
+                IFACE_ACTION,
+                "DoAction",
+                vec![Value::Int32(0)],
+            ))
+            .expect("DoAction go");
+        assert_eq!(invoked[0], Value::Bool(true));
+        wait_for_snapshot(&shared, |snap| {
+            snap.nodes
+                .iter()
+                .any(|n| n.automation_id.as_deref() == Some("alert") && n.name == "Connection lost")
+        });
+
+        handle.sync_focus();
+        let mut received = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while received.len() < 2 && Instant::now() < deadline {
+            if let Ok(sig) = sig_rx.recv_timeout(Duration::from_millis(200))
+                && sig.member.as_deref() == Some("Announcement")
+            {
+                let level = sig.body.get(1).and_then(Value::as_i64).unwrap_or(-1) as i32;
+                let text = sig
+                    .body
+                    .get(3)
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                received.push((sig.path.unwrap_or_default(), level, text));
+            }
+        }
+        assert_eq!(
+            received,
+            vec![
+                (alert_path, ATSPI_LIVE_ASSERTIVE, "Connection lost".into()),
+                (status_path, ATSPI_LIVE_POLITE, "Synced".into()),
+            ]
+        );
+
+        drop(handle);
+        worker.shutdown();
         adapter.close();
         client.close();
     }

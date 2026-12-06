@@ -292,6 +292,12 @@ impl Drop for LatencyWaitableHandle {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpuPresentPath {
+    D3d11ZeroCopySrv,
+    CpuFallback,
+}
+
 pub(crate) struct Presenter {
     hwnd: isize,
     device: ID3D11Device,
@@ -325,6 +331,8 @@ pub(crate) struct Presenter {
     last_overlay_boxes: Vec<[u32; 4]>,
     // number of frames presented via inline zero-readback gpu overlay compositing
     inline_overlay_presents: u64,
+    // number of host-gpu textures presented via zero-copy shared d3d11 srv composition
+    zero_copy_gpu_presents: u64,
     // upload, copy, and Present1 dirty rect counts from the most recent present
     last_plan_counts: (usize, usize, usize),
     // the page's canvas colour, swizzled, which fills the window past a frame made for a
@@ -530,6 +538,7 @@ impl Presenter {
                 last_boxes: vec![[0, 0, width, height]],
                 last_overlay_boxes: Vec::new(),
                 inline_overlay_presents: 0,
+                zero_copy_gpu_presents: 0,
                 last_plan_counts: (0, 0, 0),
                 edge: [0, 0, 0, 255],
                 staging: Vec::new(),
@@ -1000,6 +1009,129 @@ impl Presenter {
     // last frame stays where it was and the rest takes its edge colour, where the window
     // would otherwise show through blank
     #[cfg_attr(not(test), allow(dead_code))]
+    // presents a host-gpu rgba8 or bgra8 texture via zero-copy d3d11 shared srv blit when backed
+    // by d3d11, falling back to cpu upload only for software gpu devices
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub(crate) fn present_gpu_texture(
+        &mut self,
+        device: &crate::host::GpuDevice,
+        texture: crate::host::GpuTexture,
+        revision_id: Option<u64>,
+    ) -> Result<GpuPresentPath, String> {
+        if texture.sample_count() != 1 {
+            return Err("present_gpu_texture requires a single-sampled texture".to_string());
+        }
+        if !matches!(
+            texture.format(),
+            crate::host::GpuTextureFormat::Rgba8Unorm | crate::host::GpuTextureFormat::Bgra8Unorm
+        ) {
+            return Err(format!(
+                "present_gpu_texture requires Rgba8Unorm or Bgra8Unorm, got {:?}",
+                texture.format()
+            ));
+        }
+        if let Some(shared) = device.export_shared_d3d11_texture(texture)? {
+            let surface = (shared.width.max(1), shared.height.max(1));
+            self.show_planes(&[])?;
+            if surface != self.size {
+                if let Some(nv12) = self.nv12.as_mut() {
+                    nv12.rtv_cache = None;
+                }
+                self.frame = None;
+                self.shown = None;
+                self.presented = false;
+                self.last_boxes.clear();
+                self.last_overlay_boxes.clear();
+                // safety: no back buffer reference is held across resize
+                unsafe {
+                    self.swapchain.ResizeBuffers(
+                        BUFFER_COUNT,
+                        surface.0,
+                        surface.1,
+                        DXGI_FORMAT_B8G8R8A8_UNORM,
+                        self.swapchain_flags,
+                    )
+                }
+                .map_err(|error| format!("the swapchain could not resize: {error}"))?;
+                self.size = surface;
+            }
+            let frame = match &self.frame {
+                Some(frame) => frame.clone(),
+                None => {
+                    let frame = self.frame_texture(surface)?;
+                    self.frame = Some(frame.clone());
+                    frame
+                }
+            };
+            // safety: shared handle is owned by `shared` for the full scope of this call
+            let shared_tex: ID3D11Texture2D = unsafe {
+                self.device
+                    .cast::<ID3D11Device1>()
+                    .map_err(failed("ID3D11Device1 unavailable for shared gpu texture"))?
+                    .OpenSharedResource1(HANDLE(shared.raw_handle() as *mut _))
+                    .map_err(failed("OpenSharedResource1 failed for host gpu texture"))?
+            };
+            let mutex: IDXGIKeyedMutex = shared_tex
+                .cast()
+                .map_err(failed("shared host gpu texture missing keyed mutex"))?;
+            // safety: keyed mutex key 0 serializes producer gpu copy and presenter srv blit
+            unsafe {
+                mutex
+                    .AcquireSync(0, 1000)
+                    .map_err(failed("shared host gpu texture AcquireSync failed"))?;
+            }
+            let blitted = self
+                .bgra_blit
+                .get_or_insert_with(|| Box::new(BgraBlitPipeline::default()))
+                .blit(
+                    &self.device,
+                    &self.context,
+                    &shared_tex,
+                    &frame,
+                    surface,
+                    (1.0, 1.0),
+                );
+            // safety: always release key 0 before propagating any blit error
+            unsafe {
+                let _ = mutex.ReleaseSync(0);
+            }
+            blitted?;
+            let buffer: ID3D11Texture2D = unsafe {
+                self.swapchain
+                    .GetBuffer(0)
+                    .map_err(|error| format!("no back buffer: {error}"))?
+            };
+            self.pace_attached_present();
+            let params = DXGI_PRESENT_PARAMETERS::default();
+            // safety: frame and backbuffer share identical surface dimensions and format
+            unsafe {
+                self.context.CopyResource(&buffer, &frame);
+                drop(buffer);
+                self.swapchain
+                    .Present1(1, DXGI_PRESENT(0), &params)
+                    .ok()
+                    .map_err(|error| format!("the gpu frame could not be presented: {error}"))?;
+            }
+            self.presented = true;
+            self.shown = revision_id;
+            self.last_boxes = vec![[0, 0, surface.0, surface.1]];
+            self.last_overlay_boxes.clear();
+            self.last_plan_counts = (0, 1, 0);
+            self.zero_copy_gpu_presents = self.zero_copy_gpu_presents.saturating_add(1);
+            return Ok(GpuPresentPath::D3d11ZeroCopySrv);
+        }
+
+        let mut pixels = device.read_texture(texture)?;
+        if texture.format() == crate::host::GpuTextureFormat::Bgra8Unorm {
+            for px in pixels.as_chunks_mut::<4>().0 {
+                px.swap(0, 2);
+            }
+        }
+        let size = (texture.width(), texture.height());
+        self.present_with_damage(&pixels, size, size, revision_id, None, None, &[])?;
+        Ok(GpuPresentPath::CpuFallback)
+    }
+
     pub(crate) fn extend(&mut self, surface: (u32, u32)) -> Result<(), String> {
         self.extend_scaled(surface, 1.0)
     }
@@ -4885,23 +5017,12 @@ impl HeadlessD3d11Presenter {
         device: &crate::host::GpuDevice,
         texture: crate::host::GpuTexture,
         revision_id: Option<u64>,
-    ) -> Result<(), String> {
-        let mut pixels = device.read_texture(texture)?;
-        match texture.format() {
-            crate::host::GpuTextureFormat::Rgba8Unorm => {}
-            crate::host::GpuTextureFormat::Bgra8Unorm => {
-                for px in pixels.as_chunks_mut::<4>().0 {
-                    px.swap(0, 2);
-                }
-            }
-            other => {
-                return Err(format!(
-                    "present_gpu_texture requires Rgba8Unorm or Bgra8Unorm, got {other:?}"
-                ));
-            }
-        }
-        let size = (texture.width(), texture.height());
-        self.present_damage(&pixels, size, size, revision_id, None, None)
+    ) -> Result<GpuPresentPath, String> {
+        self.0.present_gpu_texture(device, texture, revision_id)
+    }
+
+    pub fn zero_copy_gpu_presents(&self) -> u64 {
+        self.0.zero_copy_gpu_presents
     }
 
     #[cfg(test)]
@@ -6350,7 +6471,8 @@ mod tests {
                 width: 16,
                 height: 16,
                 format: GpuTextureFormat::Rgba8Unorm,
-                usage: GpuTextureUsage::RENDER_ATTACHMENT | GpuTextureUsage::COPY_SRC,
+                // omit COPY_SRC to prove zero-copy shared srv path never falls back to cpu readback
+                usage: GpuTextureUsage::RENDER_ATTACHMENT,
                 dimension: GpuTextureDimension::D2,
                 sample_count: 1,
             })
@@ -6387,9 +6509,12 @@ mod tests {
         queue.submit(&[enc.finish()]).expect("submit");
 
         let mut presenter = HeadlessD3d11Presenter::new(16, 16).expect("presenter");
-        presenter
+        let path = presenter
             .present_gpu_texture(&device, rt, Some(1))
             .expect("present gpu texture");
+        assert_eq!(path, GpuPresentPath::D3d11ZeroCopySrv);
+        assert_eq!(presenter.zero_copy_gpu_presents(), 1);
+        assert_eq!(presenter.last_plan_counts(), (0, 1, 0));
         let bgra = presenter.readback_frame_bgra().expect("readback");
         // presenter stores bgra8: expect b~=204, g~=153, r~=51, a=255
         let at = (8 * 16 + 8) * 4;
@@ -6397,5 +6522,135 @@ mod tests {
         assert!(bgra[at + 1].abs_diff(153) <= 2, "{:?}", &bgra[at..at + 4]);
         assert!(bgra[at + 2].abs_diff(51) <= 2, "{:?}", &bgra[at..at + 4]);
         assert_eq!(bgra[at + 3], 255);
+
+        // verify bgra8 zero-copy shared srv presentation + dynamic resize on the same presenter
+        let rt_bgra = device
+            .create_texture(&GpuTextureDescriptor {
+                label: Some("presenter-seam-bgra".to_string()),
+                width: 24,
+                height: 20,
+                format: GpuTextureFormat::Bgra8Unorm,
+                usage: GpuTextureUsage::RENDER_ATTACHMENT,
+                dimension: GpuTextureDimension::D2,
+                sample_count: 1,
+            })
+            .expect("rt bgra");
+        let shader2 = device
+            .create_shader_module(GpuShaderSource::Render(GpuRenderProgram::FullscreenSolid(
+                [0.9, 0.4, 0.1, 1.0],
+            )))
+            .expect("shader2");
+        let pipe2 = device
+            .create_render_pipeline(&GpuRenderPipelineDescriptor {
+                label: None,
+                module: shader2,
+                vertex_entry: "vs_main".to_string(),
+                fragment_entry: "ps_main".to_string(),
+                target_format: GpuTextureFormat::Bgra8Unorm,
+                topology: GpuPrimitiveTopology::TriangleList,
+                blend: GpuBlendState::Replace,
+                depth_stencil: None,
+                sample_count: 1,
+            })
+            .expect("pipeline2");
+        let mut enc2 = device.create_command_encoder();
+        {
+            let mut pass = enc2.begin_render_pass(GpuRenderPassColorAttachment {
+                texture: rt_bgra,
+                resolve_target: None,
+                load_op: GpuLoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
+                store_op: GpuStoreOp::Store,
+            });
+            pass.set_pipeline(pipe2);
+            pass.draw(3, 0);
+        }
+        queue.submit(&[enc2.finish()]).expect("submit2");
+        let path2 = presenter
+            .present_gpu_texture(&device, rt_bgra, Some(2))
+            .expect("present bgra gpu texture");
+        assert_eq!(path2, GpuPresentPath::D3d11ZeroCopySrv);
+        assert_eq!(presenter.zero_copy_gpu_presents(), 2);
+        let bgra2 = presenter.readback_frame_bgra().expect("readback2");
+        let at2 = (10 * 24 + 12) * 4;
+        assert!(bgra2[at2].abs_diff(26) <= 2, "{:?}", &bgra2[at2..at2 + 4]);
+        assert!(
+            bgra2[at2 + 1].abs_diff(102) <= 2,
+            "{:?}",
+            &bgra2[at2..at2 + 4]
+        );
+        assert!(
+            bgra2[at2 + 2].abs_diff(230) <= 2,
+            "{:?}",
+            &bgra2[at2..at2 + 4]
+        );
+        assert_eq!(bgra2[at2 + 3], 255);
+
+        // software gpu backend falls back through the cpu path
+        let sw_adapter =
+            HostGpu::request_adapter(&GpuAdapterOptions::software()).expect("sw adapter");
+        let (sw_dev, sw_q) = sw_adapter.request_device().expect("sw device");
+        let sw_rt = sw_dev
+            .create_texture(&GpuTextureDescriptor {
+                label: None,
+                width: 12,
+                height: 12,
+                format: GpuTextureFormat::Rgba8Unorm,
+                usage: GpuTextureUsage::RENDER_ATTACHMENT | GpuTextureUsage::COPY_SRC,
+                dimension: GpuTextureDimension::D2,
+                sample_count: 1,
+            })
+            .expect("sw rt");
+        let sw_sh = sw_dev
+            .create_shader_module(GpuShaderSource::Render(GpuRenderProgram::FullscreenSolid(
+                [0.1, 0.8, 0.3, 1.0],
+            )))
+            .expect("sw sh");
+        let sw_pipe = sw_dev
+            .create_render_pipeline(&GpuRenderPipelineDescriptor {
+                label: None,
+                module: sw_sh,
+                vertex_entry: "vs_main".to_string(),
+                fragment_entry: "ps_main".to_string(),
+                target_format: GpuTextureFormat::Rgba8Unorm,
+                topology: GpuPrimitiveTopology::TriangleList,
+                blend: GpuBlendState::Replace,
+                depth_stencil: None,
+                sample_count: 1,
+            })
+            .expect("sw pipe");
+        let mut sw_enc = sw_dev.create_command_encoder();
+        {
+            let mut pass = sw_enc.begin_render_pass(GpuRenderPassColorAttachment {
+                texture: sw_rt,
+                resolve_target: None,
+                load_op: GpuLoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
+                store_op: GpuStoreOp::Store,
+            });
+            pass.set_pipeline(sw_pipe);
+            pass.draw(3, 0);
+        }
+        sw_q.submit(&[sw_enc.finish()]).expect("sw submit");
+        let sw_path = presenter
+            .present_gpu_texture(&sw_dev, sw_rt, Some(3))
+            .expect("present sw texture");
+        assert_eq!(sw_path, GpuPresentPath::CpuFallback);
+        let sw_bgra = presenter.readback_frame_bgra().expect("sw readback");
+        let sw_at = (6 * 12 + 6) * 4;
+        assert!(
+            sw_bgra[sw_at].abs_diff(77) <= 2,
+            "{:?}",
+            &sw_bgra[sw_at..sw_at + 4]
+        );
+        assert!(
+            sw_bgra[sw_at + 1].abs_diff(204) <= 2,
+            "{:?}",
+            &sw_bgra[sw_at..sw_at + 4]
+        );
+        assert!(
+            sw_bgra[sw_at + 2].abs_diff(26) <= 2,
+            "{:?}",
+            &sw_bgra[sw_at..sw_at + 4]
+        );
+        assert_eq!(sw_bgra[sw_at + 3], 255);
     }
 }

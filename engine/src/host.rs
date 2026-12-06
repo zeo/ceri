@@ -25,14 +25,17 @@ pub mod pdf;
 #[cfg(all(target_os = "windows", feature = "windowed"))]
 pub(crate) mod uia;
 
-pub use a11y::{A11yNode, AccessibilityAction, AccessibilitySnapshot, SharedAccessibility, Toggle};
+pub use a11y::{
+    A11yNode, AccessibilityAction, AccessibilityDiff, AccessibilitySnapshot, LiveAnnouncement,
+    LivePoliteness, SharedAccessibility, Toggle, diff_accessibility_snapshots,
+};
 pub use gpu::{
     GpuAdapter, GpuAdapterInfo, GpuAdapterOptions, GpuAddressMode, GpuBackendKind, GpuBindGroup,
     GpuBindGroupDescriptor, GpuBindGroupEntry, GpuBindingResource, GpuBlendState, GpuBuffer,
     GpuBufferDescriptor, GpuBufferUsage, GpuCommandBuffer, GpuCommandEncoder, GpuCompareFunction,
     GpuComputePass, GpuComputePipeline, GpuComputePipelineDescriptor, GpuDepthLoadOp,
-    GpuDepthStencilState, GpuDevice, GpuFilterMode, GpuIndexFormat, GpuLimits, GpuLoadOp,
-    GpuPowerPreference, GpuPrimitiveTopology, GpuQueue, GpuRenderPass,
+    GpuDepthStencilState, GpuDevice, GpuFilterMode, GpuIndexFormat, GpuLimits, GpuLinuxSurfaceCaps,
+    GpuLoadOp, GpuPowerPreference, GpuPrimitiveTopology, GpuQueue, GpuRenderPass,
     GpuRenderPassColorAttachment, GpuRenderPassDepthStencilAttachment, GpuRenderPipeline,
     GpuRenderPipelineDescriptor, GpuRenderProgram, GpuSampler, GpuSamplerDescriptor,
     GpuShaderModule, GpuShaderSource, GpuStoreOp, GpuTexture, GpuTextureDescriptor,
@@ -3636,6 +3639,14 @@ mod tests {
         // the status paragraph runs past the viewport's foot
         assert!(metrics["cssContentSize"]["height"].as_f64() > Some(100.0));
 
+        assert_devtools_screenshots(&mut host, &mut call);
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_devtools_screenshots(
+        host: &mut EngineHost,
+        call: &mut dyn FnMut(&mut EngineHost, &str, Json) -> Json,
+    ) {
         let shot = |host: &mut EngineHost,
                     call: &mut dyn FnMut(&mut EngineHost, &str, Json) -> Json,
                     params: Json| {
@@ -3647,14 +3658,14 @@ mod tests {
             let image = crate::png::decode_png(&bytes).expect("the data should be a png");
             (image.width, image.height)
         };
-        assert_eq!(shot(&mut host, &mut call, json!({})), (160, 100));
+        assert_eq!(shot(host, call, json!({})), (160, 100));
         let clip = json!({ "clip": { "x": 0, "y": 0, "width": 80, "height": 40, "scale": 1 } });
-        assert_eq!(shot(&mut host, &mut call, clip), (80, 40));
+        assert_eq!(shot(host, call, clip), (80, 40));
         let zoomed = json!({ "clip": { "x": 10, "y": 10, "width": 20, "height": 10, "scale": 2 } });
-        assert_eq!(shot(&mut host, &mut call, zoomed), (40, 20));
+        assert_eq!(shot(host, call, zoomed), (40, 20));
         // a jpeg starts with its marker ff d8 ff, and any other format is refused
         let jpeg = call(
-            &mut host,
+            host,
             "Page.captureScreenshot",
             json!({ "format": "jpeg", "quality": 50 }),
         );
@@ -3673,7 +3684,7 @@ mod tests {
         // a clip on the last half pixel takes the edge pixel, where it used to panic
         let edge =
             json!({ "clip": { "x": 159.5, "y": 99.5, "width": 1, "height": 1, "scale": 1 } });
-        assert_eq!(shot(&mut host, &mut call, edge), (1, 1));
+        assert_eq!(shot(host, call, edge), (1, 1));
         // a runaway scale is refused instead of overflowing the image size
         let message = json!({ "id": 99, "method": "Page.captureScreenshot", "params": { "clip": { "x": 0, "y": 0, "width": 10, "height": 10, "scale": 1e9 } } });
         let reply = host

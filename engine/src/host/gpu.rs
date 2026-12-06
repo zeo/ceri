@@ -43,6 +43,44 @@ impl GpuAdapterOptions {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GpuLinuxSurfaceCaps {
+    pub egl: bool,
+    pub opengl: bool,
+    pub gbm_dmabuf: bool,
+    pub vaapi: bool,
+    pub render_nodes: Vec<String>,
+}
+
+#[cfg(all(target_os = "windows", feature = "windowed"))]
+pub(crate) struct SharedD3d11TextureHandle {
+    handle: usize,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+}
+
+#[cfg(all(target_os = "windows", feature = "windowed"))]
+impl SharedD3d11TextureHandle {
+    pub(crate) fn raw_handle(&self) -> usize {
+        self.handle
+    }
+}
+
+#[cfg(all(target_os = "windows", feature = "windowed"))]
+impl Drop for SharedD3d11TextureHandle {
+    fn drop(&mut self) {
+        if self.handle != 0 {
+            // safety: handle was created by CreateSharedHandle and is owned exclusively here
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(
+                    windows::Win32::Foundation::HANDLE(self.handle as *mut _),
+                );
+            }
+            self.handle = 0;
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GpuAdapterInfo {
     pub name: String,
@@ -4288,6 +4326,14 @@ trait GpuBackend: Send {
     fn write_texture(&mut self, id: u64, data: &[u8], bytes_per_row: u32) -> Result<(), String>;
     fn read_texture(&mut self, id: u64) -> Result<Vec<u8>, String>;
 
+    #[cfg(all(target_os = "windows", feature = "windowed"))]
+    fn export_shared_texture(
+        &mut self,
+        _id: u64,
+    ) -> Result<Option<SharedD3d11TextureHandle>, String> {
+        Ok(None)
+    }
+
     fn create_sampler(&mut self, id: u64, desc: &GpuSamplerDescriptor) -> Result<(), String>;
     fn destroy_sampler(&mut self, id: u64);
 
@@ -6011,6 +6057,10 @@ mod d3d11 {
         ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11UnorderedAccessView,
         ID3D11VertexShader,
     };
+    #[cfg(feature = "windowed")]
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX, D3D11_RESOURCE_MISC_SHARED_NTHANDLE,
+    };
     use windows::Win32::Graphics::Dxgi::Common::{
         DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_D24_UNORM_S8_UINT,
         DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16_UINT,
@@ -6018,7 +6068,13 @@ mod d3d11 {
         DXGI_FORMAT_R32G32_FLOAT, DXGI_FORMAT_R32G32B32_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT,
         DXGI_SAMPLE_DESC,
     };
+    #[cfg(feature = "windowed")]
+    use windows::Win32::Graphics::Dxgi::{
+        DXGI_SHARED_RESOURCE_READ, DXGI_SHARED_RESOURCE_WRITE, IDXGIKeyedMutex, IDXGIResource1,
+    };
     use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    #[cfg(feature = "windowed")]
+    use windows::core::PCWSTR;
     use windows::core::{HRESULT, Interface, PCSTR, s, w};
 
     const MAX_UAV_SLOTS: usize = wgsl::MAX_UAV_SLOTS as usize;
@@ -6228,6 +6284,9 @@ mod d3d11 {
         dsv: Option<ID3D11DepthStencilView>,
         srv: Option<ID3D11ShaderResourceView>,
         uav: Option<ID3D11UnorderedAccessView>,
+        // lazily created keyed-mutex shared export surface for zero-readback presenter handoff
+        #[cfg(feature = "windowed")]
+        shared_export: Option<(ID3D11Texture2D, IDXGIKeyedMutex)>,
     }
 
     struct D3dComputePipeline {
@@ -7099,6 +7158,8 @@ mod d3d11 {
                     dsv,
                     srv,
                     uav,
+                    #[cfg(feature = "windowed")]
+                    shared_export: None,
                 },
             );
             Ok(())
@@ -7214,6 +7275,88 @@ mod d3d11 {
                 self.context.Unmap(&staging, 0);
                 Ok(out)
             }
+        }
+
+        #[cfg(feature = "windowed")]
+        #[cfg_attr(debug_assertions, inline(never))]
+        fn export_shared_texture(
+            &mut self,
+            id: u64,
+        ) -> Result<Option<SharedD3d11TextureHandle>, String> {
+            let tex = self
+                .textures
+                .get_mut(&id)
+                .ok_or_else(|| format!("unknown gpu texture {id}"))?;
+            if tex.sample_count != 1 {
+                return Err("cannot present multisampled texture directly".to_string());
+            }
+            if !matches!(
+                tex.format,
+                GpuTextureFormat::Rgba8Unorm | GpuTextureFormat::Bgra8Unorm
+            ) {
+                return Err(format!(
+                    "presentable gpu texture requires Rgba8Unorm or Bgra8Unorm, got {:?}",
+                    tex.format
+                ));
+            }
+            if tex.shared_export.is_none() {
+                let shared_desc = D3D11_TEXTURE2D_DESC {
+                    Width: tex.width,
+                    Height: tex.height,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: dxgi_format(tex.format),
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                    MiscFlags: (D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0
+                        | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX.0)
+                        as u32,
+                    ..Default::default()
+                };
+                let mut created = None;
+                // safety: allocates a keyed-mutex shared texture on the same d3d11 device
+                unsafe {
+                    self.device
+                        .CreateTexture2D(&shared_desc, None, Some(&mut created))
+                }
+                .map_err(|e| format!("d3d11 shared export CreateTexture2D failed: {e}"))?;
+                let shared_tex = created.ok_or("d3d11 shared export returned none")?;
+                let mutex: IDXGIKeyedMutex = shared_tex
+                    .cast()
+                    .map_err(|e| format!("shared export missing keyed mutex: {e}"))?;
+                tex.shared_export = Some((shared_tex, mutex));
+            }
+            let (export_tex, mutex) = tex.shared_export.as_ref().unwrap();
+            // safety: acquires key 0 for gpu-to-gpu CopyResource, flushes, and releases key 0
+            unsafe {
+                mutex
+                    .AcquireSync(0, 1000)
+                    .map_err(|e| format!("shared export AcquireSync failed: {e}"))?;
+                self.context.CopyResource(export_tex, &tex.resource);
+                self.context.Flush();
+                let _ = mutex.ReleaseSync(0);
+            }
+            let dxgi_res: IDXGIResource1 = export_tex
+                .cast()
+                .map_err(|e| format!("shared export missing IDXGIResource1: {e}"))?;
+            // safety: creates an owned nt handle released by SharedD3d11TextureHandle::drop
+            let handle = unsafe {
+                dxgi_res.CreateSharedHandle(
+                    None,
+                    DXGI_SHARED_RESOURCE_READ.0 | DXGI_SHARED_RESOURCE_WRITE.0,
+                    PCWSTR::null(),
+                )
+            }
+            .map_err(|e| format!("CreateSharedHandle failed: {e}"))?;
+            Ok(Some(SharedD3d11TextureHandle {
+                handle: handle.0 as usize,
+                width: tex.width,
+                height: tex.height,
+            }))
         }
 
         fn create_sampler(&mut self, id: u64, desc: &GpuSamplerDescriptor) -> Result<(), String> {
@@ -8524,6 +8667,33 @@ pub struct GpuAdapter {
 pub struct HostGpu;
 
 impl HostGpu {
+    pub fn probe_linux_surface_caps() -> GpuLinuxSurfaceCaps {
+        #[cfg(target_os = "linux")]
+        {
+            use std::ffi::{c_char, c_int, c_void};
+            const RTLD_NOW: c_int = 2;
+            unsafe extern "C" {
+                fn dlopen(name: *const c_char, flags: c_int) -> *mut c_void;
+            }
+            let has_lib = |name: &std::ffi::CStr| {
+                // safety: dlopen probes optional shared graphics libraries without unloading them
+                unsafe { !dlopen(name.as_ptr(), RTLD_NOW).is_null() }
+            };
+            let render_nodes = enumerate_linux_render_nodes_in(std::path::Path::new("/dev/dri"));
+            GpuLinuxSurfaceCaps {
+                egl: has_lib(c"libEGL.so.1"),
+                opengl: has_lib(c"libGL.so.1"),
+                gbm_dmabuf: has_lib(c"libgbm.so.1") && !render_nodes.is_empty(),
+                vaapi: has_lib(c"libva.so.2") && has_lib(c"libva-drm.so.2"),
+                render_nodes,
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            GpuLinuxSurfaceCaps::default()
+        }
+    }
+
     pub fn enumerate_adapters() -> Vec<GpuAdapterInfo> {
         let mut out = Vec::with_capacity(3);
         #[cfg(target_os = "windows")]
@@ -8921,6 +9091,35 @@ impl GpuDevice {
     pub fn read_texture(&self, texture: GpuTexture) -> Result<Vec<u8>, String> {
         self.lock().backend.read_texture(texture.id())
     }
+
+    #[cfg(all(target_os = "windows", feature = "windowed"))]
+    pub(crate) fn export_shared_d3d11_texture(
+        &self,
+        texture: GpuTexture,
+    ) -> Result<Option<SharedD3d11TextureHandle>, String> {
+        self.lock().backend.export_shared_texture(texture.id())
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn enumerate_linux_render_nodes_in(dir: &std::path::Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut nodes: Vec<(u32, String)> = entries
+        .filter_map(|entry| {
+            let path = entry.ok()?.path();
+            let name = path.file_name()?.to_str()?;
+            let suffix = name.strip_prefix("renderD")?;
+            if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let number = suffix.parse::<u32>().ok()?;
+            Some((number, path.to_string_lossy().into_owned()))
+        })
+        .collect();
+    nodes.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    nodes.into_iter().map(|(_, path)| path).collect()
 }
 
 impl GpuQueue {
@@ -11089,6 +11288,56 @@ mod tests {
                 w_msaa[i],
                 s_msaa[i]
             );
+        }
+    }
+
+    #[test]
+    fn gpu_adapter_enumeration_and_linux_surface_caps_probe_cleanly() {
+        let adapters = HostGpu::enumerate_adapters();
+        assert!(
+            adapters
+                .iter()
+                .any(|info| info.backend == GpuBackendKind::Software),
+            "software fallback adapter must always be enumerated: {adapters:?}"
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "ceri-gpu-dri-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dri dir");
+        for name in [
+            "card0",
+            "renderD1000",
+            "renderD129",
+            "renderD128",
+            "renderDx",
+        ] {
+            std::fs::write(dir.join(name), b"").expect("write mock node");
+        }
+        let nodes = enumerate_linux_render_nodes_in(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        let names: Vec<&str> = nodes
+            .iter()
+            .filter_map(|p| std::path::Path::new(p).file_name()?.to_str())
+            .collect();
+        assert_eq!(names, vec!["renderD128", "renderD129", "renderD1000"]);
+
+        let caps = HostGpu::probe_linux_surface_caps();
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(caps, GpuLinuxSurfaceCaps::default());
+        #[cfg(target_os = "linux")]
+        {
+            if caps.render_nodes.is_empty() {
+                assert!(!caps.gbm_dmabuf);
+            }
+            for node in &caps.render_nodes {
+                assert!(node.contains("renderD"), "unexpected node {node}");
+            }
         }
     }
 }

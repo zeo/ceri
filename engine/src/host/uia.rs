@@ -2,7 +2,10 @@
 // uiautomationcore.dll and oleaut32.dll lazily on first assistive-technology query so normal
 // windows and tray-only processes pay zero dll or memory overhead
 
-use super::a11y::{AccessibilityAction, AccessibilitySnapshot, SharedAccessibility, Toggle};
+use super::a11y::{
+    AccessibilityAction, AccessibilitySnapshot, LivePoliteness, SharedAccessibility, Toggle,
+    diff_accessibility_snapshots,
+};
 use crate::hashing::HashMap;
 use std::ffi::c_void;
 use std::mem::offset_of;
@@ -27,12 +30,13 @@ use windows::Win32::UI::Accessibility::{
     UIA_InvokePatternId, UIA_IsContentElementPropertyId, UIA_IsControlElementPropertyId,
     UIA_IsEnabledPropertyId, UIA_IsKeyboardFocusablePropertyId, UIA_IsOffscreenPropertyId,
     UIA_IsPasswordPropertyId, UIA_LandmarkTypePropertyId, UIA_ListControlTypeId,
-    UIA_ListItemControlTypeId, UIA_LocalizedControlTypePropertyId, UIA_MainLandmarkTypeId,
-    UIA_NamePropertyId, UIA_NavigationLandmarkTypeId, UIA_PATTERN_ID, UIA_PROPERTY_ID,
-    UIA_PaneControlTypeId, UIA_ProgressBarControlTypeId, UIA_ProviderDescriptionPropertyId,
-    UIA_RadioButtonControlTypeId, UIA_SliderControlTypeId, UIA_TabControlTypeId,
-    UIA_TabItemControlTypeId, UIA_TableControlTypeId, UIA_TextControlTypeId, UIA_TogglePatternId,
-    UIA_ValuePatternId, UIA_WindowControlTypeId, UiaAppendRuntimeId, UiaRect, UiaRootObjectId,
+    UIA_ListItemControlTypeId, UIA_LiveRegionChangedEventId, UIA_LiveSettingPropertyId,
+    UIA_LocalizedControlTypePropertyId, UIA_MainLandmarkTypeId, UIA_NamePropertyId,
+    UIA_NavigationLandmarkTypeId, UIA_PATTERN_ID, UIA_PROPERTY_ID, UIA_PaneControlTypeId,
+    UIA_ProgressBarControlTypeId, UIA_ProviderDescriptionPropertyId, UIA_RadioButtonControlTypeId,
+    UIA_SliderControlTypeId, UIA_TabControlTypeId, UIA_TabItemControlTypeId,
+    UIA_TableControlTypeId, UIA_TextControlTypeId, UIA_TogglePatternId, UIA_ValuePatternId,
+    UIA_WindowControlTypeId, UiaAppendRuntimeId, UiaRect, UiaRootObjectId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, GWLP_WNDPROC, WM_GETOBJECT, WM_NCDESTROY, WNDPROC,
@@ -316,6 +320,7 @@ struct WindowUiaState {
     // raw simple provider pointer handed to uia; owned ref disconnected on window close
     root_provider: Mutex<Option<usize>>,
     last_focused: AtomicU64,
+    last_snapshot: Mutex<Option<Arc<AccessibilitySnapshot>>>,
 }
 
 impl WindowUiaState {
@@ -325,6 +330,36 @@ impl WindowUiaState {
 
     fn current_snapshot(&self) -> Option<Arc<AccessibilitySnapshot>> {
         self.shared.current().or_else(|| self.snapshot())
+    }
+
+    fn collect_pending_events(&self) -> Vec<(u64, UIA_EVENT_ID)> {
+        if !self.shared.is_active() {
+            return Vec::new();
+        }
+        let Some(snapshot) = self.shared.current() else {
+            return Vec::new();
+        };
+        let mut last = self
+            .last_snapshot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let diff = diff_accessibility_snapshots(last.as_deref(), &snapshot);
+        *last = Some(snapshot.clone());
+        drop(last);
+
+        let mut events = Vec::new();
+        let focused_raw = snapshot
+            .focused
+            .and_then(|idx| snapshot.nodes.get(idx))
+            .map_or(0, |entry| entry.node.raw());
+        let prev = self.last_focused.swap(focused_raw, Ordering::AcqRel);
+        if focused_raw != 0 && focused_raw != prev {
+            events.push((focused_raw, UIA_AutomationFocusChangedEventId));
+        }
+        for announcement in diff.live_announcements {
+            events.push((announcement.raw_id, UIA_LiveRegionChangedEventId));
+        }
+        events
     }
 
     fn root_simple(self: &Arc<Self>) -> *mut c_void {
@@ -649,6 +684,11 @@ unsafe extern "system" fn simple_get_property_value(
             Some(level) => RawVariant::i4(HeadingLevel1.0 + i32::from(level.saturating_sub(1))),
             None => RawVariant::empty(),
         },
+        id if id == UIA_LiveSettingPropertyId => RawVariant::i4(match entry.live {
+            LivePoliteness::Off => 0,
+            LivePoliteness::Polite => 1,
+            LivePoliteness::Assertive => 2,
+        }),
         id if id == UIA_IsEnabledPropertyId => RawVariant::bool_val(!entry.disabled),
         id if id == UIA_IsKeyboardFocusablePropertyId => RawVariant::bool_val(entry.focusable),
         id if id == UIA_HasKeyboardFocusPropertyId => RawVariant::bool_val(entry.focused),
@@ -1102,6 +1142,7 @@ impl WindowUiaBridge {
             shared,
             root_provider: Mutex::new(None),
             last_focused: AtomicU64::new(0),
+            last_snapshot: Mutex::new(None),
         });
         let raw_hwnd = HWND(hwnd as *mut _);
         let proc_addr = uia_wndproc as *const () as usize as isize;
@@ -1131,6 +1172,7 @@ impl WindowUiaBridge {
             shared,
             root_provider: Mutex::new(None),
             last_focused: AtomicU64::new(0),
+            last_snapshot: Mutex::new(None),
         });
         self.state.disconnect_root();
         if let Some(entry) = subclasses()
@@ -1143,29 +1185,21 @@ impl WindowUiaBridge {
         self.state = next;
     }
 
-    // notifies assistive technology of keyboard focus movement only when uia is already active
+    // notifies assistive technology of focus and live-region updates only when uia is active
     pub(crate) fn sync_focus(&self) {
-        if !self.state.shared.is_active() {
-            return;
-        }
-        let Some(snapshot) = self.state.shared.current() else {
-            return;
-        };
-        let focused_raw = snapshot
-            .focused
-            .and_then(|idx| snapshot.nodes.get(idx))
-            .map_or(0, |entry| entry.node.raw());
-        let prev = self.state.last_focused.swap(focused_raw, Ordering::AcqRel);
-        if focused_raw == 0 || focused_raw == prev {
+        let events = self.state.collect_pending_events();
+        if events.is_empty() {
             return;
         }
         let Some(api) = uia_api() else {
             return;
         };
-        let simple = UiaNodeBox::new_simple(self.state.clone(), focused_raw, false);
-        // safety: simple is a live simple provider released right after raising the event
-        let _ = unsafe { (api.raise_event)(simple, UIA_AutomationFocusChangedEventId) };
-        unsafe { release_simple(simple) };
+        for (raw_id, event_id) in events {
+            let simple = UiaNodeBox::new_simple(self.state.clone(), raw_id, false);
+            // safety: simple is a live simple provider released right after raising the event
+            let _ = unsafe { (api.raise_event)(simple, event_id) };
+            unsafe { release_simple(simple) };
+        }
     }
 }
 
@@ -1280,6 +1314,7 @@ mod tests {
             shared: shared.clone(),
             root_provider: Mutex::new(None),
             last_focused: AtomicU64::new(0),
+            last_snapshot: Mutex::new(None),
         });
         let root_simple = UiaNodeBox::new_simple(state.clone(), 0, true);
 
@@ -1609,6 +1644,7 @@ mod tests {
             shared: a11y.clone(),
             root_provider: Mutex::new(None),
             last_focused: AtomicU64::new(0),
+            last_snapshot: Mutex::new(None),
         });
         let btn_simple = UiaNodeBox::new_simple(live_state.clone(), act_id, false);
         let chk_simple = UiaNodeBox::new_simple(live_state.clone(), opt_id, false);
@@ -1690,5 +1726,99 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         worker.shutdown();
+    }
+
+    #[test]
+    fn uia_exposes_live_setting_property_and_diffs_live_region_events_headless() {
+        let html = r#"<!doctype html><title>LiveUIA</title><body style="margin:0">
+            <div id="plain">Static</div>
+            <div id="status" role="status">Idle</div>
+            <div id="alert" role="alert"></div>
+            <button id="trigger" style="display:block;width:120px;height:32px">Go</button>
+            <script>
+                document.getElementById('trigger').onclick = () => {
+                    document.getElementById('status').textContent = 'Saved';
+                    document.getElementById('alert').textContent = 'Warning';
+                };
+            </script>
+        </body>"#;
+        let mut resources = ResourceBundle::default();
+        resources
+            .insert("/", "text/html; charset=utf-8", html.as_bytes().to_vec())
+            .expect("html");
+        let mut host = EngineHost::new(
+            Browser::new(resources),
+            Size {
+                width: 640.0,
+                height: 480.0,
+            },
+        );
+        host.navigate("https://app.ceri.invalid/")
+            .expect("navigate");
+        let (tx, _rx) = std::sync::mpsc::sync_channel(8);
+        let shared = Arc::new(SharedAccessibility::new(tx));
+        let snap0 = Arc::new(host.accessibility_snapshot().expect("snap0"));
+        shared.publish(Some(snap0.clone()));
+        let state = Arc::new(WindowUiaState {
+            hwnd: 0,
+            shared: shared.clone(),
+            root_provider: Mutex::new(None),
+            last_focused: AtomicU64::new(0),
+            last_snapshot: Mutex::new(None),
+        });
+        let find_raw = |snap: &AccessibilitySnapshot, id: &str| {
+            snap.nodes
+                .iter()
+                .find(|n| n.automation_id.as_deref() == Some(id))
+                .expect("node by id")
+                .node
+                .raw()
+        };
+        let plain_id = find_raw(&snap0, "plain");
+        let status_id = find_raw(&snap0, "status");
+        let alert_id = find_raw(&snap0, "alert");
+        let trigger_id = find_raw(&snap0, "trigger");
+
+        // verify UIA_LiveSettingPropertyId reports 0 (off), 1 (polite), 2 (assertive)
+        for (raw_id, expected) in [(plain_id, 0), (status_id, 1), (alert_id, 2)] {
+            let simple = UiaNodeBox::new_simple(state.clone(), raw_id, false);
+            // safety: queries our own simple provider vtable and releases it immediately
+            unsafe {
+                let vtbl = &*(*simple.cast::<*const SimpleVtbl>());
+                let mut prop = RawVariant::empty();
+                assert_eq!(
+                    (vtbl.get_property_value)(simple, UIA_LiveSettingPropertyId, &mut prop),
+                    S_OK
+                );
+                assert_eq!(variant_i4(prop), expected);
+                release_simple(simple);
+            }
+        }
+
+        // inactive accessibility produces zero events
+        assert!(state.collect_pending_events().is_empty());
+
+        // activate via cached snapshot path without invoking uiautomationcore.dll
+        let _ = shared.activate_and_fetch();
+        let initial = state.collect_pending_events();
+        assert!(initial.is_empty(), "empty initial alert emits no event");
+
+        // trigger js mutation updating both status and alert regions and moving focus
+        assert!(
+            host.perform_accessibility_action(AccessibilityAction::Invoke(trigger_id))
+                .expect("invoke trigger")
+        );
+        let snap1 = Arc::new(host.accessibility_snapshot().expect("snap1"));
+        shared.publish(Some(snap1));
+        let events = state.collect_pending_events();
+        assert_eq!(
+            events,
+            vec![
+                (trigger_id, UIA_AutomationFocusChangedEventId),
+                (alert_id, UIA_LiveRegionChangedEventId),
+                (status_id, UIA_LiveRegionChangedEventId),
+            ]
+        );
+        assert!(state.collect_pending_events().is_empty());
     }
 }

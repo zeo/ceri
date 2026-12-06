@@ -358,7 +358,10 @@ mod weburl;
 mod window;
 mod woff;
 
-pub use audio::{AudioDevice, AudioOutput, AudioRender};
+pub use audio::{
+    AnalyserTap, AudioDevice, AudioGraph, AudioGraphNode, AudioOutput, AudioRender, BiquadFilter,
+    BiquadFilterType, BiquadParams, GainStage,
+};
 pub use bridge::{
     Capabilities, CommandCall, CommandError, CommandReply, CommandResult, CommandRouter, Grant,
 };
@@ -373,20 +376,22 @@ pub use font::{
     FontFace, FontSet, FontSource, FontStack, FontStyle, GlyphBitmap, intern_font_stack,
 };
 pub use host::{
-    A11yNode, AccessibilityAction, AccessibilitySnapshot, DecodedImageFrame, ENGINE_STACK,
-    EngineHost, EngineWorker, EngineWorkerEvent, Frame, GpuAdapter, GpuAdapterInfo,
+    A11yNode, AccessibilityAction, AccessibilityDiff, AccessibilitySnapshot, DecodedImageFrame,
+    ENGINE_STACK, EngineHost, EngineWorker, EngineWorkerEvent, Frame, GpuAdapter, GpuAdapterInfo,
     GpuAdapterOptions, GpuAddressMode, GpuBackendKind, GpuBindGroup, GpuBindGroupDescriptor,
     GpuBindGroupEntry, GpuBindingResource, GpuBlendState, GpuBuffer, GpuBufferDescriptor,
     GpuBufferUsage, GpuCommandBuffer, GpuCommandEncoder, GpuCompareFunction, GpuComputePass,
     GpuComputePipeline, GpuComputePipelineDescriptor, GpuDepthLoadOp, GpuDepthStencilState,
-    GpuDevice, GpuFilterMode, GpuIndexFormat, GpuLimits, GpuLoadOp, GpuPowerPreference,
-    GpuPrimitiveTopology, GpuQueue, GpuRenderPass, GpuRenderPassColorAttachment,
-    GpuRenderPassDepthStencilAttachment, GpuRenderPipeline, GpuRenderPipelineDescriptor,
-    GpuRenderProgram, GpuSampler, GpuSamplerDescriptor, GpuShaderModule, GpuShaderSource,
-    GpuStoreOp, GpuTexture, GpuTextureDescriptor, GpuTextureDimension, GpuTextureFormat,
-    GpuTextureUsage, HostGpu, HostImageDecoder, ImageDecodeOptions, ImageDecoderConfig,
-    ImageTrackInfo, InputEvent, InputResult, KeyModifiers, PointerButton, PrintDocument,
-    PrintOptions, PrintPage, PrintProvider, RegionPress, SharedAccessibility, Toggle, encode_pdf,
+    GpuDevice, GpuFilterMode, GpuIndexFormat, GpuLimits, GpuLinuxSurfaceCaps, GpuLoadOp,
+    GpuPowerPreference, GpuPrimitiveTopology, GpuQueue, GpuRenderPass,
+    GpuRenderPassColorAttachment, GpuRenderPassDepthStencilAttachment, GpuRenderPipeline,
+    GpuRenderPipelineDescriptor, GpuRenderProgram, GpuSampler, GpuSamplerDescriptor,
+    GpuShaderModule, GpuShaderSource, GpuStoreOp, GpuTexture, GpuTextureDescriptor,
+    GpuTextureDimension, GpuTextureFormat, GpuTextureUsage, HostGpu, HostImageDecoder,
+    ImageDecodeOptions, ImageDecoderConfig, ImageTrackInfo, InputEvent, InputResult, KeyModifiers,
+    LiveAnnouncement, LivePoliteness, PointerButton, PrintDocument, PrintOptions, PrintPage,
+    PrintProvider, RegionPress, SharedAccessibility, Toggle, diff_accessibility_snapshots,
+    encode_pdf,
 };
 pub use image::{decode_rgba, icon_png, rasterize_icon};
 
@@ -408,9 +413,9 @@ pub use navigation::{
 pub use paint::Canvas;
 #[cfg(all(feature = "windowed", target_os = "windows"))]
 pub use presenter::{
-    HeadlessD3d11Presenter, Nv12ColorSpace, Nv12ConvertBackend, Nv12Rect, VideoOverlayBlend,
-    VideoOverlayFallback, VideoOverlayRect, VideoOverlayResult, convert_nv12_to_bgra_cpu,
-    convert_p010_to_bgra_cpu,
+    GpuPresentPath, HeadlessD3d11Presenter, Nv12ColorSpace, Nv12ConvertBackend, Nv12Rect,
+    VideoOverlayBlend, VideoOverlayFallback, VideoOverlayRect, VideoOverlayResult,
+    convert_nv12_to_bgra_cpu, convert_p010_to_bgra_cpu,
 };
 pub use script::{
     HostBridge, HostRuntimeInfo, ScriptError, ScriptRuntime, TimeZone, seed_local_storage,
@@ -432,7 +437,8 @@ pub use video::{
 #[cfg(feature = "windowed")]
 pub use window::{
     AccessibilityHook, Lifecycle, Monitor, NativeHandle, WindowAccessibility, WindowAction,
-    WindowConfig, WindowContext, WindowControl, WindowState, run as run_window,
+    WindowConfig, WindowContext, WindowControl, WindowState,
+    blit_gpu_texture_to_premultiplied_bgra, blit_gpu_texture_to_xrgb, run as run_window,
     run_with as run_window_with,
 };
 #[cfg(feature = "windowed")]

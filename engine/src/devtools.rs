@@ -1787,6 +1787,62 @@ mod tests {
         worker.shutdown();
     }
 
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_cdp_print_to_pdf(
+        socket: &mut TcpStream,
+        call: &dyn Fn(&mut TcpStream, u64, &str, Json) -> Json,
+    ) {
+        // verify Page.printToPDF with @page, @media print, and break-before: page
+        let full_pdf_res = call(
+            socket,
+            1,
+            "Page.printToPDF",
+            json!({ "printBackground": true, "scale": 1.0 }),
+        );
+        let full_b64 = full_pdf_res["result"]["data"]
+            .as_str()
+            .expect("printToPDF data");
+        let full_pdf = crate::image::decode_base64(full_b64).expect("base64 pdf");
+        assert!(full_pdf.starts_with(b"%PDF-1.4\n"), "missing pdf header");
+        assert!(full_pdf.ends_with(b"%%EOF\n"), "missing pdf trailer");
+        let full_pdf_lossy = String::from_utf8_lossy(&full_pdf);
+        assert!(
+            full_pdf_lossy.contains("/Count 2"),
+            "expected 2 paginated pages from break-before: page"
+        );
+        // @page { size: 4in 5in } -> 288 x 360 pt MediaBox
+        assert!(
+            full_pdf_lossy.contains("/MediaBox [0 0 288.0000 360.0000]"),
+            "expected @page MediaBox 288x360 pt"
+        );
+
+        let range_pdf_res = call(
+            socket,
+            2,
+            "Page.printToPDF",
+            json!({ "printBackground": true, "pageRanges": "2" }),
+        );
+        let range_pdf = crate::image::decode_base64(
+            range_pdf_res["result"]["data"].as_str().expect("range pdf"),
+        )
+        .expect("decode range pdf");
+        assert!(
+            String::from_utf8_lossy(&range_pdf).contains("/Count 1"),
+            "pageRanges '2' should yield 1 page"
+        );
+
+        // invalid pageRanges and out-of-range scale return -32602
+        let bad_range = call(
+            socket,
+            3,
+            "Page.printToPDF",
+            json!({ "pageRanges": "9-10" }),
+        );
+        assert_eq!(bad_range["error"]["code"], -32602);
+        let bad_scale = call(socket, 4, "Page.printToPDF", json!({ "scale": 5.0 }));
+        assert_eq!(bad_scale["error"]["code"], -32602);
+    }
+
     #[test]
     fn print_to_pdf_touch_dispatch_and_device_metrics_override_over_cdp() {
         let _guard = lock(&TEST_LOCK);
@@ -1862,55 +1918,7 @@ mod tests {
             recv_reply(socket, id, None)
         };
 
-        // verify Page.printToPDF with @page, @media print, and break-before: page
-        let full_pdf_res = call(
-            &mut socket,
-            1,
-            "Page.printToPDF",
-            json!({ "printBackground": true, "scale": 1.0 }),
-        );
-        let full_b64 = full_pdf_res["result"]["data"]
-            .as_str()
-            .expect("printToPDF data");
-        let full_pdf = crate::image::decode_base64(full_b64).expect("base64 pdf");
-        assert!(full_pdf.starts_with(b"%PDF-1.4\n"), "missing pdf header");
-        assert!(full_pdf.ends_with(b"%%EOF\n"), "missing pdf trailer");
-        let full_pdf_lossy = String::from_utf8_lossy(&full_pdf);
-        assert!(
-            full_pdf_lossy.contains("/Count 2"),
-            "expected 2 paginated pages from break-before: page"
-        );
-        // @page { size: 4in 5in } -> 288 x 360 pt MediaBox
-        assert!(
-            full_pdf_lossy.contains("/MediaBox [0 0 288.0000 360.0000]"),
-            "expected @page MediaBox 288x360 pt"
-        );
-
-        let range_pdf_res = call(
-            &mut socket,
-            2,
-            "Page.printToPDF",
-            json!({ "printBackground": true, "pageRanges": "2" }),
-        );
-        let range_pdf = crate::image::decode_base64(
-            range_pdf_res["result"]["data"].as_str().expect("range pdf"),
-        )
-        .expect("decode range pdf");
-        assert!(
-            String::from_utf8_lossy(&range_pdf).contains("/Count 1"),
-            "pageRanges '2' should yield 1 page"
-        );
-
-        // invalid pageRanges and out-of-range scale return -32602
-        let bad_range = call(
-            &mut socket,
-            3,
-            "Page.printToPDF",
-            json!({ "pageRanges": "9-10" }),
-        );
-        assert_eq!(bad_range["error"]["code"], -32602);
-        let bad_scale = call(&mut socket, 4, "Page.printToPDF", json!({ "scale": 5.0 }));
-        assert_eq!(bad_scale["error"]["code"], -32602);
+        assert_cdp_print_to_pdf(&mut socket, &call);
 
         // verify Emulation.setDeviceMetricsOverride and clearDeviceMetricsOverride
         let set_emul = call(

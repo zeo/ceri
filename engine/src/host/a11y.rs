@@ -18,6 +18,55 @@ pub enum Toggle {
     Indeterminate,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LivePoliteness {
+    #[default]
+    Off,
+    Polite,
+    Assertive,
+}
+
+impl LivePoliteness {
+    pub fn as_aria_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Polite => "polite",
+            Self::Assertive => "assertive",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveAnnouncement {
+    pub raw_id: u64,
+    pub politeness: LivePoliteness,
+    pub text: String,
+    pub role: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AccessibilityDiff {
+    pub focus_changed: Option<u64>,
+    pub title_changed: bool,
+    pub structure_changed: bool,
+    pub name_changed: Vec<u64>,
+    pub value_changed: Vec<u64>,
+    pub toggle_changed: Vec<u64>,
+    pub live_announcements: Vec<LiveAnnouncement>,
+}
+
+impl AccessibilityDiff {
+    pub fn is_empty(&self) -> bool {
+        self.focus_changed.is_none()
+            && !self.title_changed
+            && !self.structure_changed
+            && self.name_changed.is_empty()
+            && self.value_changed.is_empty()
+            && self.toggle_changed.is_empty()
+            && self.live_announcements.is_empty()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct A11yNode {
     pub node: NodeId,
@@ -37,6 +86,8 @@ pub struct A11yNode {
     pub password: bool,
     pub toggle: Option<Toggle>,
     pub heading_level: Option<u8>,
+    pub live: LivePoliteness,
+    pub live_atomic: bool,
     // css pixels relative to the viewport top-left corner: [x, y, width, height]
     pub bounds: Option<[f32; 4]>,
     pub visible: bool,
@@ -248,6 +299,65 @@ fn parse_toggle_attr(value: &str) -> Option<Toggle> {
     }
 }
 
+fn parse_live_attr(value: &str) -> Option<LivePoliteness> {
+    let trimmed = value.trim();
+    if trimmed.eq_ignore_ascii_case("assertive") {
+        Some(LivePoliteness::Assertive)
+    } else if trimmed.eq_ignore_ascii_case("polite") {
+        Some(LivePoliteness::Polite)
+    } else if trimmed.eq_ignore_ascii_case("off") {
+        Some(LivePoliteness::Off)
+    } else {
+        None
+    }
+}
+
+fn resolve_live_region(
+    element: Option<&crate::dom::Element>,
+    role: &str,
+    inherited: (LivePoliteness, bool),
+) -> (LivePoliteness, bool) {
+    let explicit_live = element
+        .and_then(|el| el.attr("aria-live"))
+        .and_then(parse_live_attr);
+    let implicit = match role {
+        "alert" => Some((LivePoliteness::Assertive, true)),
+        "status" => Some((LivePoliteness::Polite, true)),
+        "log" => Some((LivePoliteness::Polite, false)),
+        _ if element.is_some_and(|el| el.name == "output") => Some((LivePoliteness::Polite, true)),
+        _ => None,
+    };
+    let explicit_atomic = element
+        .and_then(|el| el.attr("aria-atomic"))
+        .and_then(|val| {
+            let trimmed = val.trim();
+            if trimmed.eq_ignore_ascii_case("true") {
+                Some(true)
+            } else if trimmed.eq_ignore_ascii_case("false") {
+                Some(false)
+            } else {
+                None
+            }
+        });
+    match explicit_live {
+        Some(LivePoliteness::Off) => (LivePoliteness::Off, false),
+        Some(live) => {
+            let default_atomic = implicit.is_some_and(|(_, atomic)| atomic);
+            (live, explicit_atomic.unwrap_or(default_atomic))
+        }
+        None => match implicit {
+            Some((live, default_atomic)) => (live, explicit_atomic.unwrap_or(default_atomic)),
+            None => {
+                if inherited.0 == LivePoliteness::Off {
+                    (LivePoliteness::Off, false)
+                } else {
+                    (inherited.0, explicit_atomic.unwrap_or(inherited.1))
+                }
+            }
+        },
+    }
+}
+
 fn heading_level(document: &Document, node: NodeId, role: &str) -> Option<u8> {
     if role != "heading" {
         return None;
@@ -372,6 +482,10 @@ impl AccessibilitySnapshot {
                 source.name.clone()
             };
             let heading = document.and_then(|doc| heading_level(doc, source.node, &source.role));
+            let inherited_live = parent
+                .and_then(|idx| nodes.get(idx))
+                .map_or((LivePoliteness::Off, false), |p| (p.live, p.live_atomic));
+            let (live, live_atomic) = resolve_live_region(element, &source.role, inherited_live);
 
             nodes.push(A11yNode {
                 node: source.node,
@@ -391,6 +505,8 @@ impl AccessibilitySnapshot {
                 password,
                 toggle,
                 heading_level: heading,
+                live,
+                live_atomic,
                 bounds,
                 visible,
             });
@@ -566,6 +682,180 @@ impl AccessibilitySnapshot {
             "textbox" | "searchbox" | "combobox" | "spinbutton" | "slider"
         )
     }
+
+    pub fn is_live_region_root(&self, index: usize) -> bool {
+        let Some(node) = self.nodes.get(index) else {
+            return false;
+        };
+        if node.live == LivePoliteness::Off {
+            return false;
+        }
+        match node.parent.and_then(|parent| self.nodes.get(parent)) {
+            None => true,
+            Some(parent) => parent.live != node.live || (node.live_atomic && !parent.live_atomic),
+        }
+    }
+
+    pub fn live_text(&self, index: usize) -> String {
+        let Some(root) = self.nodes.get(index) else {
+            return String::new();
+        };
+        if root.live == LivePoliteness::Off {
+            return String::new();
+        }
+        let mut parts = Vec::new();
+        fn collect(
+            snapshot: &AccessibilitySnapshot,
+            current: usize,
+            is_root: bool,
+            region_live: LivePoliteness,
+            parts: &mut Vec<String>,
+        ) {
+            let node = &snapshot.nodes[current];
+            if !is_root {
+                // nested off subtrees stay muted and distinct live roots announce independently
+                if node.live == LivePoliteness::Off || snapshot.is_live_region_root(current) {
+                    return;
+                }
+                if node.live != region_live {
+                    return;
+                }
+            }
+            let own = node.name.trim();
+            if !own.is_empty() {
+                parts.push(own.to_string());
+            } else if !node.password
+                && let Some(val) = node.value.as_deref().map(str::trim)
+                && !val.is_empty()
+            {
+                parts.push(val.to_string());
+            }
+            let mut child = node.first_child;
+            while let Some(child_idx) = child {
+                collect(snapshot, child_idx, false, region_live, parts);
+                child = snapshot.nodes[child_idx].next_sibling;
+            }
+        }
+        collect(self, index, true, root.live, &mut parts);
+        parts
+            .join(" ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
+pub fn diff_accessibility_snapshots(
+    prev: Option<&AccessibilitySnapshot>,
+    next: &AccessibilitySnapshot,
+) -> AccessibilityDiff {
+    let mut diff = AccessibilityDiff::default();
+    let next_focused = next
+        .focused
+        .and_then(|idx| next.nodes.get(idx))
+        .map(|node| node.node.raw());
+    let Some(prev) = prev else {
+        diff.focus_changed = next_focused;
+        diff.structure_changed = !next.nodes.is_empty();
+        for (idx, node) in next.nodes.iter().enumerate() {
+            if next.is_live_region_root(idx) && node.role == "alert" {
+                let text = next.live_text(idx);
+                if !text.is_empty() {
+                    diff.live_announcements.push(LiveAnnouncement {
+                        raw_id: node.node.raw(),
+                        politeness: node.live,
+                        text,
+                        role: node.role.clone(),
+                    });
+                }
+            }
+        }
+        return diff;
+    };
+
+    let prev_focused = prev
+        .focused
+        .and_then(|idx| prev.nodes.get(idx))
+        .map(|node| node.node.raw());
+    if prev_focused != next_focused {
+        diff.focus_changed = next_focused;
+    }
+    diff.title_changed = prev.title != next.title;
+
+    let mut prev_by_id: HashMap<u64, usize> = HashMap::default();
+    for (idx, node) in prev.nodes.iter().enumerate() {
+        prev_by_id.insert(node.node.raw(), idx);
+    }
+
+    let mut structure_changed = prev.nodes.len() != next.nodes.len();
+    let mut assertive = Vec::new();
+    let mut polite = Vec::new();
+
+    for (idx, curr) in next.nodes.iter().enumerate() {
+        let raw_id = curr.node.raw();
+        let prev_idx = prev_by_id.get(&raw_id).copied();
+        match prev_idx {
+            None => {
+                structure_changed = true;
+            }
+            Some(old_idx) => {
+                let old = &prev.nodes[old_idx];
+                let old_parent = old
+                    .parent
+                    .and_then(|p| prev.nodes.get(p))
+                    .map(|n| n.node.raw());
+                let curr_parent = curr
+                    .parent
+                    .and_then(|p| next.nodes.get(p))
+                    .map(|n| n.node.raw());
+                if old_parent != curr_parent || old.role != curr.role || old.visible != curr.visible
+                {
+                    structure_changed = true;
+                }
+                if old.name != curr.name {
+                    diff.name_changed.push(raw_id);
+                }
+                if old.value != curr.value {
+                    diff.value_changed.push(raw_id);
+                }
+                if old.toggle != curr.toggle {
+                    diff.toggle_changed.push(raw_id);
+                }
+            }
+        }
+
+        if next.is_live_region_root(idx) {
+            let next_text = next.live_text(idx);
+            if next_text.is_empty() {
+                continue;
+            }
+            let should_announce = match prev_idx {
+                None => true,
+                Some(old_idx) => {
+                    let old_node = &prev.nodes[old_idx];
+                    old_node.live == LivePoliteness::Off || prev.live_text(old_idx) != next_text
+                }
+            };
+            if should_announce {
+                let item = LiveAnnouncement {
+                    raw_id,
+                    politeness: curr.live,
+                    text: next_text,
+                    role: curr.role.clone(),
+                };
+                match curr.live {
+                    LivePoliteness::Assertive => assertive.push(item),
+                    LivePoliteness::Polite => polite.push(item),
+                    LivePoliteness::Off => {}
+                }
+            }
+        }
+    }
+
+    diff.structure_changed = structure_changed;
+    diff.live_announcements.extend(assertive);
+    diff.live_announcements.extend(polite);
+    diff
 }
 
 impl EngineHost {
@@ -905,5 +1195,107 @@ mod tests {
                 .as_deref(),
             Some("fixed")
         );
+    }
+
+    #[test]
+    fn live_regions_inherit_politeness_mute_off_subtrees_and_diff_announcements() {
+        let mut host = host_for(
+            r#"<!doctype html><title>Live</title><body style="margin:0">
+                <div id="status" role="status">Ready</div>
+                <div id="polite" aria-live="polite">
+                    <span id="p_text">Idle</span>
+                    <span id="p_muted" aria-live="off">Muted</span>
+                </div>
+                <div id="alert" role="alert"></div>
+                <button id="go" style="display:block;width:120px;height:32px">Update</button>
+                <button id="mute" style="display:block;width:120px;height:32px">MuteChange</button>
+                <script>
+                    document.getElementById('go').onclick = () => {
+                        document.getElementById('status').textContent = 'Saved draft';
+                        document.getElementById('p_text').textContent = 'Synced 2 items';
+                        document.getElementById('alert').textContent = 'Disk full';
+                    };
+                    document.getElementById('mute').onclick = () => {
+                        document.getElementById('p_muted').textContent = 'Still muted';
+                    };
+                </script>
+            </body>"#,
+        );
+        let snap0 = host.accessibility_snapshot().expect("initial snapshot");
+        fn by_id<'a>(snap: &'a AccessibilitySnapshot, id: &str) -> (usize, &'a A11yNode) {
+            snap.nodes
+                .iter()
+                .enumerate()
+                .find(|(_, n)| n.automation_id.as_deref() == Some(id))
+                .unwrap_or_else(|| panic!("missing node #{id}"))
+        }
+
+        let (status_idx, status_node) = by_id(&snap0, "status");
+        assert_eq!(status_node.live, LivePoliteness::Polite);
+        assert!(status_node.live_atomic);
+        assert!(snap0.is_live_region_root(status_idx));
+        assert_eq!(snap0.live_text(status_idx), "Ready");
+
+        let (polite_idx, polite_node) = by_id(&snap0, "polite");
+        assert_eq!(polite_node.live, LivePoliteness::Polite);
+        assert!(!polite_node.live_atomic);
+        assert_eq!(snap0.live_text(polite_idx), "Idle");
+
+        let (_, p_text_node) = by_id(&snap0, "p_text");
+        assert_eq!(p_text_node.live, LivePoliteness::Polite);
+        let (_, p_muted_node) = by_id(&snap0, "p_muted");
+        assert_eq!(p_muted_node.live, LivePoliteness::Off);
+
+        let (_, alert_node) = by_id(&snap0, "alert");
+        assert_eq!(alert_node.live, LivePoliteness::Assertive);
+        assert!(alert_node.live_atomic);
+
+        // identical snapshots emit an empty diff with zero announcements
+        let idle_diff = diff_accessibility_snapshots(Some(&snap0), &snap0);
+        assert!(idle_diff.is_empty(), "expected empty diff: {idle_diff:?}");
+
+        // mutating a child inside aria-live="off" must not trigger a live announcement
+        let mute_btn = by_id(&snap0, "mute").1.node.raw();
+        assert!(
+            host.perform_accessibility_action(AccessibilityAction::Invoke(mute_btn))
+                .expect("invoke mute")
+        );
+        let snap1 = host.accessibility_snapshot().expect("after mute");
+        let mute_diff = diff_accessibility_snapshots(Some(&snap0), &snap1);
+        assert!(
+            mute_diff.live_announcements.is_empty(),
+            "aria-live=off child must not announce: {:?}",
+            mute_diff.live_announcements
+        );
+
+        // mutating status, polite container, and alert orders assertive ahead of polite
+        let go_btn = by_id(&snap1, "go").1.node.raw();
+        assert!(
+            host.perform_accessibility_action(AccessibilityAction::Invoke(go_btn))
+                .expect("invoke go")
+        );
+        let snap2 = host.accessibility_snapshot().expect("after go");
+        let update_diff = diff_accessibility_snapshots(Some(&snap1), &snap2);
+        assert_eq!(update_diff.live_announcements.len(), 3);
+        assert_eq!(
+            update_diff.live_announcements[0].politeness,
+            LivePoliteness::Assertive
+        );
+        assert_eq!(update_diff.live_announcements[0].text, "Disk full");
+        assert_eq!(
+            update_diff.live_announcements[1].politeness,
+            LivePoliteness::Polite
+        );
+        assert_eq!(update_diff.live_announcements[1].text, "Saved draft");
+        assert_eq!(
+            update_diff.live_announcements[2].politeness,
+            LivePoliteness::Polite
+        );
+        assert_eq!(update_diff.live_announcements[2].text, "Synced 2 items");
+        assert_eq!(update_diff.focus_changed, Some(go_btn));
+
+        // subsequent unchanged diff does not repeat live announcements
+        let repeat_diff = diff_accessibility_snapshots(Some(&snap2), &snap2);
+        assert!(repeat_diff.live_announcements.is_empty());
     }
 }

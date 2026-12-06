@@ -1015,6 +1015,71 @@ fn capture_sandboxed(
     Ok(())
 }
 
+// split builder chains across outlined stages so debug frames stay under 16 kib
+#[cfg_attr(debug_assertions, inline(never))]
+fn create_packaged_browser(
+    assets: Arc<AssetOrigin>,
+    storage: &Path,
+    allowed_origins: Vec<String>,
+    files: FileScope,
+    dev: Option<DevServer>,
+) -> Result<Box<Browser>, String> {
+    let browser = Browser::with_resource_provider(
+        ResourceBundle::default(),
+        Rc::new(PackagedAssets {
+            assets,
+            allowed_origins,
+            files,
+            dev,
+        }),
+    )
+    .with_storage_directory(storage)
+    .map_err(|error| {
+        format!(
+            "could not open the app storage bucket {}: {error}",
+            storage.display()
+        )
+    })?;
+    Ok(Box::new(browser))
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn attach_browser_runtime(browser: Box<Browser>, bridge: HostBridge) -> Box<Browser> {
+    let browser = (*browser)
+        .with_host_runtime_info(runtime_info())
+        .with_host_bridge(bridge)
+        .with_fonts(Rc::new(system_font_set()));
+    Box::new(browser)
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn attach_browser_devices(browser: Box<Browser>) -> Box<Browser> {
+    let browser = (*browser)
+        .with_clipboard_provider(Rc::new(DesktopClipboard::default()))
+        .with_audio_device(Rc::new(DesktopAudio))
+        .with_media_decoder(Arc::new(DesktopVideo));
+    Box::new(browser)
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn attach_browser_policy(
+    browser: Box<Browser>,
+    content_security_policy: Option<String>,
+) -> Box<Browser> {
+    let browser = (*browser)
+        .with_time_zone(Rc::new(DesktopTimeZone))
+        .with_file_picker(Rc::new(DesktopFilePicker));
+    let browser = match content_security_policy {
+        Some(policy) => browser.with_content_security_policy(policy),
+        None => browser,
+    };
+    Box::new(match user_locale() {
+        Some(locale) => browser.with_locale(locale),
+        None => browser,
+    })
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
 fn build_browser(
     assets: Arc<AssetOrigin>,
     storage: PathBuf,
@@ -1026,38 +1091,11 @@ fn build_browser(
 ) -> Result<Browser, String> {
     fs::create_dir_all(&storage)
         .map_err(|error| format!("could not create {}: {error}", storage.display()))?;
-    let browser = Browser::with_resource_provider(
-        ResourceBundle::default(),
-        Rc::new(PackagedAssets {
-            assets,
-            allowed_origins,
-            files,
-            dev,
-        }),
-    )
-    .with_storage_directory(&storage)
-    .map_err(|error| {
-        format!(
-            "could not open the app storage bucket {}: {error}",
-            storage.display()
-        )
-    })?
-    .with_host_runtime_info(runtime_info())
-    .with_host_bridge(bridge)
-    .with_fonts(Rc::new(system_font_set()))
-    .with_clipboard_provider(Rc::new(DesktopClipboard::default()))
-    .with_audio_device(Rc::new(DesktopAudio))
-    .with_media_decoder(Arc::new(DesktopVideo))
-    .with_time_zone(Rc::new(DesktopTimeZone))
-    .with_file_picker(Rc::new(DesktopFilePicker));
-    let browser = match content_security_policy {
-        Some(policy) => browser.with_content_security_policy(policy),
-        None => browser,
-    };
-    Ok(match user_locale() {
-        Some(locale) => browser.with_locale(locale),
-        None => browser,
-    })
+    let browser = create_packaged_browser(assets, &storage, allowed_origins, files, dev)?;
+    let browser = attach_browser_runtime(browser, bridge);
+    let browser = attach_browser_devices(browser);
+    let browser = attach_browser_policy(browser, content_security_policy);
+    Ok(*browser)
 }
 
 fn compact_icon(bytes: Vec<u8>) -> Arc<[u8]> {

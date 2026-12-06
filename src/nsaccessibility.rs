@@ -1,8 +1,8 @@
 // macos nsaccessibility projection, notification diffing, and objective-c runtime bridge
 
 use ceri_engine::{
-    A11yNode, AccessibilityAction, AccessibilitySnapshot, SharedAccessibility, Toggle,
-    WindowAccessibility,
+    A11yNode, AccessibilityAction, AccessibilitySnapshot, LivePoliteness, SharedAccessibility,
+    Toggle, WindowAccessibility,
 };
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -61,6 +61,13 @@ pub const AX_VALUE_CHANGED: &str = "AXValueChanged";
 pub const AX_TITLE_CHANGED: &str = "AXTitleChanged";
 pub const AX_LAYOUT_CHANGED: &str = "AXLayoutChanged";
 pub const AX_UI_ELEMENT_DESTROYED: &str = "AXUIElementDestroyed";
+pub const AX_LIVE_REGION_CHANGED: &str = "AXLiveRegionChanged";
+pub const AX_ANNOUNCEMENT_REQUESTED: &str = "AXAnnouncementRequested";
+
+pub const AX_ANNOUNCEMENT_KEY: &str = "AXAnnouncement";
+pub const AX_PRIORITY_KEY: &str = "AXPriority";
+pub const AX_PRIORITY_MEDIUM: i64 = 50;
+pub const AX_PRIORITY_HIGH: i64 = 90;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RoleMapping {
@@ -421,6 +428,10 @@ pub struct AxElement {
     pub identifier: Option<String>,
     pub value: AxValue,
     pub heading_level: Option<u8>,
+    pub live: LivePoliteness,
+    pub live_atomic: bool,
+    pub live_root: bool,
+    pub live_text: String,
     pub enabled: bool,
     pub focused: bool,
     pub focusable: bool,
@@ -500,6 +511,12 @@ impl AxTree {
                 && (node.password
                     || matches!(node.role.as_str(), "textbox" | "searchbox" | "spinbutton"));
             let actions = supported_actions(node);
+            let live_root = snapshot.is_live_region_root(index);
+            let live_text = if live_root {
+                snapshot.live_text(index)
+            } else {
+                String::new()
+            };
 
             order.push(raw_id);
             elements.insert(
@@ -515,6 +532,10 @@ impl AxTree {
                     identifier: node.automation_id.clone(),
                     value,
                     heading_level: node.heading_level,
+                    live: node.live,
+                    live_atomic: node.live_atomic,
+                    live_root,
+                    live_text,
                     enabled: !node.disabled,
                     focused: node.focused,
                     focusable: node.focusable,
@@ -589,6 +610,32 @@ impl AxTree {
 pub struct AxNotification {
     pub name: &'static str,
     pub target_id: u64,
+    pub announcement: Option<String>,
+    pub priority: Option<i64>,
+}
+
+impl AxNotification {
+    pub fn simple(name: &'static str, target_id: u64) -> Self {
+        Self {
+            name,
+            target_id,
+            announcement: None,
+            priority: None,
+        }
+    }
+
+    pub fn announcement(target_id: u64, text: String, politeness: LivePoliteness) -> Self {
+        let priority = match politeness {
+            LivePoliteness::Assertive => AX_PRIORITY_HIGH,
+            LivePoliteness::Polite | LivePoliteness::Off => AX_PRIORITY_MEDIUM,
+        };
+        Self {
+            name: AX_ANNOUNCEMENT_REQUESTED,
+            target_id,
+            announcement: Some(text),
+            priority: Some(priority),
+        }
+    }
 }
 
 pub fn diff_trees(prev: Option<&AxTree>, next: &AxTree) -> Vec<AxNotification> {
@@ -597,59 +644,87 @@ pub fn diff_trees(prev: Option<&AxTree>, next: &AxTree) -> Vec<AxNotification> {
         return events;
     };
     let Some(prev) = prev else {
-        events.push(AxNotification {
-            name: AX_LAYOUT_CHANGED,
-            target_id: root_id,
-        });
+        events.push(AxNotification::simple(AX_LAYOUT_CHANGED, root_id));
         if let Some(focused) = next.focused_id {
-            events.push(AxNotification {
-                name: AX_FOCUSED_UI_ELEMENT_CHANGED,
-                target_id: focused,
-            });
+            events.push(AxNotification::simple(
+                AX_FOCUSED_UI_ELEMENT_CHANGED,
+                focused,
+            ));
+        }
+        for &id in &next.order {
+            if let Some(curr) = next.elements.get(&id)
+                && curr.live_root
+                && curr.subrole == Some(AX_APPLICATION_ALERT)
+                && !curr.live_text.is_empty()
+            {
+                events.push(AxNotification::simple(AX_LIVE_REGION_CHANGED, id));
+                events.push(AxNotification::announcement(
+                    root_id,
+                    curr.live_text.clone(),
+                    curr.live,
+                ));
+            }
         }
         return events;
     };
 
     if prev.title != next.title {
-        events.push(AxNotification {
-            name: AX_TITLE_CHANGED,
-            target_id: root_id,
-        });
+        events.push(AxNotification::simple(AX_TITLE_CHANGED, root_id));
     }
     if prev.focused_id != next.focused_id
         && let Some(focused) = next.focused_id
     {
-        events.push(AxNotification {
-            name: AX_FOCUSED_UI_ELEMENT_CHANGED,
-            target_id: focused,
-        });
+        events.push(AxNotification::simple(
+            AX_FOCUSED_UI_ELEMENT_CHANGED,
+            focused,
+        ));
     }
 
     let mut layout_changed = prev.order != next.order;
+    let mut assertive_live = Vec::new();
+    let mut polite_live = Vec::new();
     for &id in &next.order {
         let Some(curr) = next.elements.get(&id) else {
             continue;
         };
-        let Some(old) = prev.elements.get(&id) else {
-            layout_changed = true;
-            continue;
-        };
-        if old.value != curr.value {
-            events.push(AxNotification {
-                name: AX_VALUE_CHANGED,
-                target_id: id,
-            });
+        let old = prev.elements.get(&id);
+        match old {
+            None => {
+                layout_changed = true;
+            }
+            Some(old) => {
+                if old.value != curr.value {
+                    events.push(AxNotification::simple(AX_VALUE_CHANGED, id));
+                }
+                if old.child_ids != curr.child_ids
+                    || old.frame != curr.frame
+                    || old.visible != curr.visible
+                {
+                    layout_changed = true;
+                }
+            }
         }
-        if old.child_ids != curr.child_ids || old.frame != curr.frame || old.visible != curr.visible
-        {
-            layout_changed = true;
+        if curr.live_root && !curr.live_text.is_empty() {
+            let changed = match old {
+                None => true,
+                Some(old) => old.live == LivePoliteness::Off || old.live_text != curr.live_text,
+            };
+            if changed {
+                let pair = (id, curr.live_text.clone(), curr.live);
+                match curr.live {
+                    LivePoliteness::Assertive => assertive_live.push(pair),
+                    LivePoliteness::Polite => polite_live.push(pair),
+                    LivePoliteness::Off => {}
+                }
+            }
         }
     }
+    for (id, text, politeness) in assertive_live.into_iter().chain(polite_live) {
+        events.push(AxNotification::simple(AX_LIVE_REGION_CHANGED, id));
+        events.push(AxNotification::announcement(root_id, text, politeness));
+    }
     if layout_changed {
-        events.push(AxNotification {
-            name: AX_LAYOUT_CHANGED,
-            target_id: root_id,
-        });
+        events.push(AxNotification::simple(AX_LAYOUT_CHANGED, root_id));
     }
     events
 }
@@ -895,10 +970,8 @@ impl WindowAccessibility for MacAccessibilityBridge {
             state.last_tree.take().and_then(|tree| tree.root_id)
         };
         if let Some(root_id) = root_id {
-            self.notifier.notify(&AxNotification {
-                name: AX_UI_ELEMENT_DESTROYED,
-                target_id: root_id,
-            });
+            self.notifier
+                .notify(&AxNotification::simple(AX_UI_ELEMENT_DESTROYED, root_id));
         }
     }
 }
@@ -915,8 +988,8 @@ pub fn attach_window(
 #[cfg(target_os = "macos")]
 mod platform {
     use super::{
-        AX_UI_ELEMENT_DESTROYED, AxAction, AxNotification, AxNotifier, AxPoint, AxValue,
-        MacAccessibilityBridge,
+        AX_ANNOUNCEMENT_KEY, AX_PRIORITY_KEY, AX_PRIORITY_MEDIUM, AX_UI_ELEMENT_DESTROYED,
+        AxAction, AxNotification, AxNotifier, AxPoint, AxValue, MacAccessibilityBridge,
     };
     use ceri_engine::{SharedAccessibility, WindowAccessibility};
     use std::collections::HashMap;
@@ -981,6 +1054,11 @@ mod platform {
     #[link(name = "AppKit", kind = "framework")]
     unsafe extern "C" {
         fn NSAccessibilityPostNotification(element: Id, notification: Id);
+        fn NSAccessibilityPostNotificationWithUserInfo(
+            element: Id,
+            notification: Id,
+            user_info: Id,
+        );
     }
 
     const TOKEN_IVAR: &CStr = c"_ceriAxToken";
@@ -1117,6 +1195,33 @@ mod platform {
                 }
             }
             array
+        }
+    }
+
+    fn ns_announcement_user_info(text: &str, priority: i64) -> Id {
+        let dict_cls = cls(c"NSMutableDictionary");
+        if dict_cls.is_null() {
+            return std::ptr::null_mut();
+        }
+        let msg = ns_string(text);
+        let msg_key = ns_string(AX_ANNOUNCEMENT_KEY);
+        let prio = ns_number_i64(priority);
+        let prio_key = ns_string(AX_PRIORITY_KEY);
+        if msg.is_null() || msg_key.is_null() || prio.is_null() || prio_key.is_null() {
+            return std::ptr::null_mut();
+        }
+        // safety: populates an autoreleased mutable dictionary with valid objc keys and values
+        unsafe {
+            let dict = msg_id(dict_cls, sel(c"dictionary"));
+            if dict.is_null() {
+                return dict;
+            }
+            let set_sel = sel(c"setObject:forKey:");
+            let set: unsafe extern "C" fn(Id, Sel, Id, Id) =
+                std::mem::transmute(objc_msgSend as *const ());
+            set(dict, set_sel, msg, msg_key);
+            set(dict, set_sel, prio, prio_key);
+            dict
         }
     }
 
@@ -1622,8 +1727,24 @@ mod platform {
             };
             let name = ns_string(notification.name);
             if !target.is_null() && !name.is_null() {
-                // safety: target is a live autoreleased element proxy and name is a valid nsstring
-                unsafe { NSAccessibilityPostNotification(target, name) };
+                if let Some(text) = &notification.announcement {
+                    let user_info = ns_announcement_user_info(
+                        text,
+                        notification.priority.unwrap_or(AX_PRIORITY_MEDIUM),
+                    );
+                    if !user_info.is_null() {
+                        // safety: target, name, and user_info are live autoreleased objc objects
+                        unsafe {
+                            NSAccessibilityPostNotificationWithUserInfo(target, name, user_info)
+                        };
+                    } else {
+                        // safety: target is a live autoreleased element proxy and name is valid
+                        unsafe { NSAccessibilityPostNotification(target, name) };
+                    }
+                } else {
+                    // safety: target is a live autoreleased element proxy and name is a valid nsstring
+                    unsafe { NSAccessibilityPostNotification(target, name) };
+                }
             }
             if notification.name == AX_UI_ELEMENT_DESTROYED {
                 purge_bridge_elements(Arc::as_ptr(&bridge) as usize);
@@ -1963,12 +2084,95 @@ mod tests {
         let closed_events = notifier.take();
         assert_eq!(
             closed_events,
-            vec![AxNotification {
-                name: AX_UI_ELEMENT_DESTROYED,
-                target_id: root.raw_id,
-            }]
+            vec![AxNotification::simple(AX_UI_ELEMENT_DESTROYED, root.raw_id)]
         );
         assert!(bridge.snapshot_tree().is_none());
+        worker.shutdown();
+    }
+
+    #[test]
+    fn bridge_projects_live_regions_and_emits_announcement_diffs() {
+        let worker = spawn_worker(
+            r#"<title>Live Mac</title>
+            <div id="status" role="status">Idle</div>
+            <div id="alert" role="alert"></div>
+            <button id="go" style="display:block;width:120px;height:36px">Announce</button>
+            <script>
+                document.getElementById("go").addEventListener("click", () => {
+                    document.getElementById("status").textContent = "Backup complete";
+                    document.getElementById("alert").textContent = "Battery critical";
+                });
+            </script>"#,
+        );
+        let notifier = Arc::new(RecordingNotifier::new());
+        let bridge = MacAccessibilityBridge::with_notifier(
+            "main",
+            "Live Mac",
+            worker.accessibility(),
+            1000.0,
+            notifier.clone(),
+        );
+        bridge.update_bounds((0, 0), (400, 300), 1.0);
+        let _ = notifier.take();
+
+        let tree0 = bridge.snapshot_tree().expect("initial tree");
+        let root_id = tree0.root().expect("root").raw_id;
+        let find_id = |id: &str| {
+            tree0
+                .elements
+                .values()
+                .find(|elem| elem.identifier.as_deref() == Some(id))
+                .unwrap_or_else(|| panic!("missing #{id}"))
+        };
+        let status = find_id("status");
+        assert_eq!(status.live, LivePoliteness::Polite);
+        assert!(status.live_atomic);
+        assert!(status.live_root);
+        assert_eq!(status.live_text, "Idle");
+
+        let alert = find_id("alert");
+        assert_eq!(alert.live, LivePoliteness::Assertive);
+        assert_eq!(alert.subrole, Some(AX_APPLICATION_ALERT));
+        assert!(alert.live_root);
+
+        let go_id = find_id("go").raw_id;
+        let status_id = status.raw_id;
+        let alert_id = alert.raw_id;
+
+        // pressing the button mutates both live regions; assertive must precede polite
+        assert!(bridge.perform_action(go_id, AxAction::Press));
+        let events = bridge.sync_and_notify();
+        let announcements: Vec<_> = events
+            .iter()
+            .filter(|e| e.name == AX_ANNOUNCEMENT_REQUESTED)
+            .collect();
+        assert_eq!(
+            announcements,
+            vec![
+                &AxNotification::announcement(
+                    root_id,
+                    "Battery critical".to_string(),
+                    LivePoliteness::Assertive
+                ),
+                &AxNotification::announcement(
+                    root_id,
+                    "Backup complete".to_string(),
+                    LivePoliteness::Polite
+                ),
+            ]
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e.name == AX_LIVE_REGION_CHANGED && e.target_id == alert_id)
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e.name == AX_LIVE_REGION_CHANGED && e.target_id == status_id)
+        );
+        // repeated sync without mutations emits zero announcements
+        assert!(bridge.sync_and_notify().is_empty());
         worker.shutdown();
     }
 }

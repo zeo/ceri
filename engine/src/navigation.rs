@@ -1002,7 +1002,7 @@ struct LoadedResource {
 
 struct Page {
     document: Rc<RefCell<Document>>,
-    runtime: ScriptRuntime,
+    runtime: Box<ScriptRuntime>,
     // the parsed stylesheet, shared with the runtime so script can lay out the document to
     // measure it
     layout_inputs: Rc<RefCell<LayoutInputs>>,
@@ -1345,7 +1345,72 @@ impl Drop for Browser {
 }
 
 impl Browser {
+    // keeps by-value ScriptRuntime construction out of navigate_request's debug stack frame
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn alloc_page_runtime(
+        &self,
+        document: Rc<RefCell<Document>>,
+        url: AppUrl,
+    ) -> Box<ScriptRuntime> {
+        Box::new(ScriptRuntime::with_resources_and_storage_and_runtime_info(
+            document,
+            self.resources.clone(),
+            self.resource_provider.clone(),
+            url,
+            self.local_storage.clone(),
+            self.session_storage.clone(),
+            self.host_runtime_info.clone(),
+        ))
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn configure_page_runtime(
+        &self,
+        runtime: &mut ScriptRuntime,
+        attach_bridge: bool,
+        start_hidden: bool,
+        inspecting: bool,
+    ) {
+        runtime.set_file_picker(self.file_picker.clone());
+        runtime.set_clipboard_provider(self.clipboard_provider.clone());
+        runtime.set_script_dialogs(self.script_dialogs.clone());
+        runtime.set_audio(self.audio_device.clone(), self.waker.clone());
+        runtime.set_media_decoder(self.media_decoder.clone(), self.waker.clone());
+        runtime.set_socket_waker(self.waker.clone());
+        if attach_bridge && let Some(bridge) = &self.host_bridge {
+            runtime.set_host_bridge(bridge.clone(), APP_ORIGIN.to_string(), self.waker.clone());
+        }
+        if let Some(time_zone) = &self.time_zone {
+            runtime.set_time_zone(time_zone.clone());
+        }
+        if let Some(locale) = &self.locale {
+            runtime.set_locale(locale.clone());
+        }
+        runtime.set_viewport_metrics(self.viewport);
+        runtime.set_frame_interval(self.frame_interval);
+        if start_hidden {
+            runtime.start_hidden(!self.visible);
+        }
+        runtime.set_pointer_modifiers(self.pointer_modifiers);
+        if inspecting {
+            runtime.capture_console();
+            runtime.set_debugger(self.inspection.debug.clone());
+        }
+    }
+
+    // keeps by-value ScriptRuntime construction out of install_error_page's debug stack frame
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn alloc_error_runtime(&self, document: Rc<RefCell<Document>>) -> Box<ScriptRuntime> {
+        Box::new(ScriptRuntime::with_storage_and_runtime_info(
+            document,
+            self.local_storage.clone(),
+            self.session_storage.clone(),
+            self.host_runtime_info.clone(),
+        ))
+    }
+
     // lets the page go and the cycles its script made with it
+    #[cfg_attr(debug_assertions, inline(never))]
     fn drop_page(&mut self) {
         self.motion_read = None;
         self.motion_since = 0;
@@ -1889,39 +1954,9 @@ impl Browser {
                 (source, text.unwrap_or_default())
             })
             .collect::<Vec<_>>();
-        let mut runtime = ScriptRuntime::with_resources_and_storage_and_runtime_info(
-            document.clone(),
-            self.resources.clone(),
-            self.resource_provider.clone(),
-            url.clone(),
-            self.local_storage.clone(),
-            self.session_storage.clone(),
-            self.host_runtime_info.clone(),
-        );
-        runtime.set_file_picker(self.file_picker.clone());
-        runtime.set_clipboard_provider(self.clipboard_provider.clone());
-        runtime.set_script_dialogs(self.script_dialogs.clone());
-        runtime.set_audio(self.audio_device.clone(), self.waker.clone());
-        runtime.set_media_decoder(self.media_decoder.clone(), self.waker.clone());
-        runtime.set_socket_waker(self.waker.clone());
-        if let Some(bridge) = &self.host_bridge {
-            runtime.set_host_bridge(bridge.clone(), APP_ORIGIN.to_string(), self.waker.clone());
-        }
-        if let Some(time_zone) = &self.time_zone {
-            runtime.set_time_zone(time_zone.clone());
-        }
-        if let Some(locale) = &self.locale {
-            runtime.set_locale(locale.clone());
-        }
-        runtime.set_viewport_metrics(self.viewport);
-        runtime.set_frame_interval(self.frame_interval);
-        runtime.start_hidden(!self.visible);
-        runtime.set_pointer_modifiers(self.pointer_modifiers);
+        let mut runtime = self.alloc_page_runtime(document.clone(), url.clone());
         let inspecting = crate::devtools_serving() || self.inspection.attached();
-        if inspecting {
-            runtime.capture_console();
-            runtime.set_debugger(self.inspection.debug.clone());
-        }
+        self.configure_page_runtime(&mut runtime, true, true, inspecting);
         for failure in failed_sheets {
             runtime.report(failure);
         }
@@ -4424,33 +4459,12 @@ impl Browser {
             .collect::<Vec<_>>();
         let stylesheet = Stylesheet::parse_recovering(&joined_sheets(&sheets)).0;
         let layout_inputs = self.layout_inputs(stylesheet, sheets, &document.borrow());
+        let mut runtime = self.alloc_error_runtime(document.clone());
+        self.configure_page_runtime(&mut runtime, false, false, false);
+        runtime.set_layout_inputs(layout_inputs.clone());
         self.drop_page();
         self.page = Some(Page {
-            runtime: {
-                let mut runtime = ScriptRuntime::with_storage_and_runtime_info(
-                    document.clone(),
-                    self.local_storage.clone(),
-                    self.session_storage.clone(),
-                    self.host_runtime_info.clone(),
-                );
-                runtime.set_file_picker(self.file_picker.clone());
-                runtime.set_clipboard_provider(self.clipboard_provider.clone());
-                runtime.set_script_dialogs(self.script_dialogs.clone());
-                runtime.set_audio(self.audio_device.clone(), self.waker.clone());
-                runtime.set_media_decoder(self.media_decoder.clone(), self.waker.clone());
-                runtime.set_socket_waker(self.waker.clone());
-                if let Some(time_zone) = &self.time_zone {
-                    runtime.set_time_zone(time_zone.clone());
-                }
-                if let Some(locale) = &self.locale {
-                    runtime.set_locale(locale.clone());
-                }
-                runtime.set_viewport_metrics(self.viewport);
-                runtime.set_frame_interval(self.frame_interval);
-                runtime.set_pointer_modifiers(self.pointer_modifiers);
-                runtime.set_layout_inputs(layout_inputs.clone());
-                runtime
-            },
+            runtime,
             document,
             layout_inputs,
             animation_wake: Cell::new(None),

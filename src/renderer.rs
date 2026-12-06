@@ -4536,63 +4536,10 @@ impl SandboxedRenderer {
         let (frame, tree) = std::thread::Builder::new()
             .name("ceri-recovery".to_string())
             .stack_size(ENGINE_STACK)
-            .spawn(move || {
-                let _allocator = ceri_engine::enter_engine_allocator();
-                let mut browser = Browser::new(ResourceBundle::default());
-                browser.set_see_through(see_through);
-                browser.show_recovery(500, &summary_for_thread);
-                let mut host = EngineHost::with_scale(browser, viewport, scale);
-                let frame = host
-                    .render()
-                    .ok()
-                    .flatten()
-                    .map(|f| RenderedFrame::from_engine(&f))
-                    .unwrap_or_else(|| {
-                        let w = (viewport.width * scale).round().max(1.0) as u32;
-                        let h = (viewport.height * scale).round().max(1.0) as u32;
-                        RenderedFrame {
-                            sequence: 1,
-                            revision: 1,
-                            base_revision: None,
-                            viewport,
-                            scale,
-                            width: w,
-                            height: h,
-                            background: [248, 250, 252],
-                            fullscreen: false,
-                            title: Some("Recovery".to_string()),
-                            rgba: vec![248; w as usize * h as usize * 4],
-                            dirty_rects: vec![[0, 0, w, h]],
-                            full_frame: true,
-                        }
-                    });
-                let tree = host
-                    .accessibility_tree()
-                    .map(|node| WireA11yNode::from_engine(&node));
-                (frame, tree)
-            })
+            .spawn(move || recovery_render_page(viewport, scale, see_through, &summary_for_thread))
             .ok()
             .and_then(|handle| handle.join().ok())
-            .unwrap_or_else(|| {
-                (
-                    RenderedFrame {
-                        sequence: 1,
-                        revision: 1,
-                        base_revision: None,
-                        viewport,
-                        scale,
-                        width: 1,
-                        height: 1,
-                        background: [248, 250, 252],
-                        fullscreen: false,
-                        title: Some("Recovery".to_string()),
-                        rgba: vec![248, 250, 252, 255],
-                        dirty_rects: vec![[0, 0, 1, 1]],
-                        full_frame: true,
-                    },
-                    None,
-                )
-            });
+            .unwrap_or_else(|| recovery_fallback_frame(viewport, scale));
 
         self.recovery = Some(RecoveryState {
             status: 500,
@@ -4973,6 +4920,70 @@ impl Drop for SandboxedRendererPool {
     fn drop(&mut self) {
         self.shutdown_all();
     }
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn recovery_render_page(
+    viewport: Size,
+    scale: f32,
+    see_through: bool,
+    summary: &str,
+) -> (RenderedFrame, Option<WireA11yNode>) {
+    let _allocator = ceri_engine::enter_engine_allocator();
+    let mut browser = Box::new(Browser::new(ResourceBundle::default()));
+    browser.set_see_through(see_through);
+    browser.show_recovery(500, summary);
+    let mut host = Box::new(EngineHost::with_scale(*browser, viewport, scale));
+    let frame = host
+        .render()
+        .ok()
+        .flatten()
+        .map(|f| RenderedFrame::from_engine(&f))
+        .unwrap_or_else(|| {
+            let w = (viewport.width * scale).round().max(1.0) as u32;
+            let h = (viewport.height * scale).round().max(1.0) as u32;
+            RenderedFrame {
+                sequence: 1,
+                revision: 1,
+                base_revision: None,
+                viewport,
+                scale,
+                width: w,
+                height: h,
+                background: [248, 250, 252],
+                fullscreen: false,
+                title: Some("Recovery".to_string()),
+                rgba: vec![248; w as usize * h as usize * 4],
+                dirty_rects: vec![[0, 0, w, h]],
+                full_frame: true,
+            }
+        });
+    let tree = host
+        .accessibility_tree()
+        .map(|node| WireA11yNode::from_engine(&node));
+    (frame, tree)
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn recovery_fallback_frame(viewport: Size, scale: f32) -> (RenderedFrame, Option<WireA11yNode>) {
+    (
+        RenderedFrame {
+            sequence: 1,
+            revision: 1,
+            base_revision: None,
+            viewport,
+            scale,
+            width: 1,
+            height: 1,
+            background: [248, 250, 252],
+            fullscreen: false,
+            title: Some("Recovery".to_string()),
+            rgba: vec![248, 250, 252, 255],
+            dirty_rects: vec![[0, 0, 1, 1]],
+            full_frame: true,
+        },
+        None,
+    )
 }
 
 fn origin_of_url(url: &str) -> Option<String> {
