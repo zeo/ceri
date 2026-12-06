@@ -1696,4 +1696,94 @@ mod tests {
             assert_eq!(u16::from_be_bytes([close_head[2], close_head[3]]), 1002);
         }
     }
+
+    #[test]
+    fn cdp_request_animation_frame_flushes_promptly_after_dom_updates() {
+        let _guard = lock(&TEST_LOCK);
+        let address = server_address();
+        let worker = spawn_live_page(
+            r#"<title>CDP RAF Pacing</title>
+            <div id="swatch" style="width:40px;height:40px;background:#cc0000"></div>
+            <p id="status">init</p>"#,
+        );
+
+        let (_, list) = exchange(
+            address,
+            "GET /json/list HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        );
+        let body: Vec<Json> = serde_json::from_str(list.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let target_id = body
+            .iter()
+            .find(|entry| entry["title"] == "CDP RAF Pacing")
+            .expect("raf page should appear in /json/list")["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let (mut socket, accepted) = exchange(address, &handshake(&target_id, ""));
+        assert!(accepted.starts_with("HTTP/1.1 101"), "{accepted}");
+
+        let call = |socket: &mut TcpStream, id: u64, method: &str, params: Json| -> Json {
+            send(
+                socket,
+                &json!({ "id": id, "method": method, "params": params }).to_string(),
+            );
+            recv_reply(socket, id, None)
+        };
+
+        // mutate dom synchronously and chain two raf callbacks; awaited promise must settle promptly
+        let started = Instant::now();
+        let eval = call(
+            &mut socket,
+            1,
+            "Runtime.evaluate",
+            json!({
+                "expression": r##"new Promise(resolve => {
+                    const st = document.getElementById("status");
+                    const sw = document.getElementById("swatch");
+                    st.textContent = "sync";
+                    requestAnimationFrame(t1 => {
+                        st.textContent = "raf1";
+                        requestAnimationFrame(t2 => {
+                            st.textContent = "raf2";
+                            sw.style.background = "#00cc44";
+                            resolve({ text: st.textContent, advanced: t2 >= t1 });
+                        });
+                    });
+                })"##,
+                "awaitPromise": true,
+                "returnByValue": true,
+            }),
+        );
+        let elapsed = started.elapsed();
+        assert_eq!(
+            eval["result"]["result"]["value"],
+            json!({ "text": "raf2", "advanced": true }),
+            "raf chain failed: {eval}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(750),
+            "chained raf under background/cdp took too long: {elapsed:?}"
+        );
+
+        let shot = call(
+            &mut socket,
+            2,
+            "Page.captureScreenshot",
+            json!({ "format": "png", "clip": { "x": 4, "y": 4, "width": 8, "height": 8, "scale": 1 } }),
+        );
+        let png_b64 = shot["result"]["data"].as_str().expect("png screenshot");
+        let png = crate::image::decode_base64(png_b64).expect("base64 png");
+        let (w, h, rgba) = crate::image::decode_rgba(&png).expect("decode png");
+        assert_eq!((w, h), (8, 8));
+        // top-left swatch pixel should reflect the green background applied inside raf2
+        assert!(
+            rgba[0] <= 10 && rgba[1] >= 190 && rgba[2] <= 80,
+            "{:?}",
+            &rgba[..4]
+        );
+
+        drop(socket);
+        worker.shutdown();
+    }
 }

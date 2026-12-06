@@ -373,17 +373,20 @@ pub use font::{
     FontFace, FontSet, FontSource, FontStack, FontStyle, GlyphBitmap, intern_font_stack,
 };
 pub use host::{
-    A11yNode, AccessibilityAction, AccessibilitySnapshot, ENGINE_STACK, EngineHost, EngineWorker,
-    EngineWorkerEvent, Frame, GpuAdapter, GpuAdapterInfo, GpuAdapterOptions, GpuBackendKind,
-    GpuBindGroup, GpuBindGroupDescriptor, GpuBindGroupEntry, GpuBindingResource, GpuBlendState,
-    GpuBuffer, GpuBufferDescriptor, GpuBufferUsage, GpuCommandBuffer, GpuCommandEncoder,
-    GpuComputePass, GpuComputePipeline, GpuComputePipelineDescriptor, GpuDevice, GpuLimits,
-    GpuLoadOp, GpuPowerPreference, GpuPrimitiveTopology, GpuQueue, GpuRenderPass,
-    GpuRenderPassColorAttachment, GpuRenderPipeline, GpuRenderPipelineDescriptor, GpuRenderProgram,
-    GpuShaderModule, GpuShaderSource, GpuStoreOp, GpuTexture, GpuTextureDescriptor,
-    GpuTextureDimension, GpuTextureFormat, GpuTextureUsage, HostGpu, InputEvent, InputResult,
-    KeyModifiers, PointerButton, PrintDocument, PrintOptions, PrintPage, PrintProvider,
-    RegionPress, SharedAccessibility, Toggle,
+    A11yNode, AccessibilityAction, AccessibilitySnapshot, DecodedImageFrame, ENGINE_STACK,
+    EngineHost, EngineWorker, EngineWorkerEvent, Frame, GpuAdapter, GpuAdapterInfo,
+    GpuAdapterOptions, GpuAddressMode, GpuBackendKind, GpuBindGroup, GpuBindGroupDescriptor,
+    GpuBindGroupEntry, GpuBindingResource, GpuBlendState, GpuBuffer, GpuBufferDescriptor,
+    GpuBufferUsage, GpuCommandBuffer, GpuCommandEncoder, GpuCompareFunction, GpuComputePass,
+    GpuComputePipeline, GpuComputePipelineDescriptor, GpuDepthLoadOp, GpuDepthStencilState,
+    GpuDevice, GpuFilterMode, GpuIndexFormat, GpuLimits, GpuLoadOp, GpuPowerPreference,
+    GpuPrimitiveTopology, GpuQueue, GpuRenderPass, GpuRenderPassColorAttachment,
+    GpuRenderPassDepthStencilAttachment, GpuRenderPipeline, GpuRenderPipelineDescriptor,
+    GpuRenderProgram, GpuSampler, GpuSamplerDescriptor, GpuShaderModule, GpuShaderSource,
+    GpuStoreOp, GpuTexture, GpuTextureDescriptor, GpuTextureDimension, GpuTextureFormat,
+    GpuTextureUsage, HostGpu, HostImageDecoder, ImageDecodeOptions, ImageDecoderConfig,
+    ImageTrackInfo, InputEvent, InputResult, KeyModifiers, PointerButton, PrintDocument,
+    PrintOptions, PrintPage, PrintProvider, RegionPress, SharedAccessibility, Toggle,
 };
 pub use image::{decode_rgba, icon_png, rasterize_icon};
 

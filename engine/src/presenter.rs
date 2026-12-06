@@ -6368,6 +6368,7 @@ mod tests {
                 target_format: GpuTextureFormat::Rgba8Unorm,
                 topology: GpuPrimitiveTopology::TriangleList,
                 blend: GpuBlendState::Replace,
+                depth_stencil: None,
             })
             .expect("pipeline");
         let mut enc = device.create_command_encoder();

@@ -91,63 +91,65 @@ impl EngineHost {
         let modifiers = decode_modifiers(params);
         let previous_modifiers = self.browser.pointer_modifiers();
         self.browser.set_pointer_modifiers(modifiers);
-        let outcome = match params["type"].as_str().unwrap_or_default() {
-            "mouseMoved" => {
-                let explicit_buttons = params["buttons"].as_u64().map(|bits| (bits & 0x7) as u8);
-                let previous_buttons = self.pointer_buttons;
-                if let Some(mask) = explicit_buttons {
-                    self.apply_button_mask(mask);
+        let outcome = (|| -> Result<InputResult, Failure> {
+            match params["type"].as_str().unwrap_or_default() {
+                "mouseMoved" => {
+                    let explicit_buttons =
+                        json_u64(&params["buttons"]).map(|bits| (bits & 0x7) as u8);
+                    let previous_buttons = self.pointer_buttons;
+                    if let Some(mask) = explicit_buttons {
+                        self.apply_button_mask(mask);
+                    }
+                    let moved = self.deliver(InputEvent::PointerMove { x, y });
+                    if explicit_buttons.is_some() {
+                        self.apply_button_mask(previous_buttons);
+                    }
+                    moved
                 }
-                let moved = self.deliver(InputEvent::PointerMove { x, y });
-                if explicit_buttons.is_some() {
-                    self.apply_button_mask(previous_buttons);
+                "mousePressed" => {
+                    let button = pressed(button)?;
+                    // the press series is the protocol's clickCount, not the host clock's guess
+                    let count = json_u64(&params["clickCount"])
+                        .unwrap_or(1)
+                        .clamp(1, u32::MAX as u64) as u32;
+                    self.last_press = (count > 1).then_some(Press {
+                        time: self.clock,
+                        x,
+                        y,
+                        count: count - 1,
+                    });
+                    self.deliver(InputEvent::PointerDown { x, y, button })
                 }
-                moved
-            }
-            "mousePressed" => {
-                let button = pressed(button)?;
-                // the press series is the protocol's clickCount, not the host clock's guess
-                let count = params["clickCount"]
-                    .as_u64()
-                    .unwrap_or(1)
-                    .clamp(1, u32::MAX as u64) as u32;
-                self.last_press = (count > 1).then_some(Press {
-                    time: self.clock,
+                // a window follows a primary release with its click, unless click count is zero
+                "mouseReleased" => {
+                    let button = pressed(button)?;
+                    let explicit_count = json_u64(&params["clickCount"]);
+                    let up = self.deliver(InputEvent::PointerUp { x, y, button })?;
+                    match button {
+                        PointerButton::Primary if explicit_count == Some(0) => Ok(up),
+                        PointerButton::Primary => {
+                            if let Some(count) = explicit_count {
+                                self.last_press = Some(Press {
+                                    time: self.clock,
+                                    x,
+                                    y,
+                                    count: count.clamp(1, u32::MAX as u64) as u32,
+                                });
+                            }
+                            Ok(merge_input(up, self.deliver(InputEvent::Click { x, y })?))
+                        }
+                        _ => Ok(up),
+                    }
+                }
+                "mouseWheel" => self.deliver(InputEvent::Scroll {
                     x,
                     y,
-                    count: count - 1,
-                });
-                self.deliver(InputEvent::PointerDown { x, y, button })
+                    delta_x: params["deltaX"].as_f64().unwrap_or_default() as f32,
+                    delta_y: params["deltaY"].as_f64().unwrap_or_default() as f32,
+                }),
+                _ => Err((-32602, "Invalid parameters: type".to_string())),
             }
-            // a window follows a primary release with its click, unless click count is zero
-            "mouseReleased" => {
-                let button = pressed(button)?;
-                let explicit_count = params["clickCount"].as_u64();
-                let up = self.deliver(InputEvent::PointerUp { x, y, button })?;
-                match button {
-                    PointerButton::Primary if explicit_count == Some(0) => Ok(up),
-                    PointerButton::Primary => {
-                        if let Some(count) = explicit_count {
-                            self.last_press = Some(Press {
-                                time: self.clock,
-                                x,
-                                y,
-                                count: count.clamp(1, u32::MAX as u64) as u32,
-                            });
-                        }
-                        Ok(merge_input(up, self.deliver(InputEvent::Click { x, y })?))
-                    }
-                    _ => Ok(up),
-                }
-            }
-            "mouseWheel" => self.deliver(InputEvent::Scroll {
-                x,
-                y,
-                delta_x: params["deltaX"].as_f64().unwrap_or_default() as f32,
-                delta_y: params["deltaY"].as_f64().unwrap_or_default() as f32,
-            }),
-            _ => Err((-32602, "Invalid parameters: type".to_string())),
-        };
+        })();
         self.browser.set_pointer_modifiers(previous_modifiers);
         outcome
     }
@@ -165,7 +167,7 @@ impl EngineHost {
             .unwrap_or_default()
             .to_string();
         let raw_code = params["code"].as_str().unwrap_or_default();
-        let vk = params["windowsVirtualKeyCode"].as_u64();
+        let vk = json_u64(&params["windowsVirtualKeyCode"]);
         let key = match params["key"].as_str() {
             Some(key) if !key.is_empty() => key.to_string(),
             _ if !text.is_empty() && !text.chars().all(char::is_control) => text.clone(),
@@ -459,8 +461,17 @@ impl EngineHost {
     }
 }
 
+fn json_u64(value: &Json) -> Option<u64> {
+    value.as_u64().or_else(|| {
+        value
+            .as_f64()
+            .filter(|&v| v.is_finite() && v >= 0.0 && v.fract() == 0.0 && v <= u64::MAX as f64)
+            .map(|v| v as u64)
+    })
+}
+
 fn decode_modifiers(params: &Json) -> KeyModifiers {
-    let flags = params["modifiers"].as_u64().unwrap_or_default();
+    let flags = json_u64(&params["modifiers"]).unwrap_or_default();
     KeyModifiers {
         alt: flags & 1 != 0,
         control: flags & 2 != 0,

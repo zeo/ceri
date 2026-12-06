@@ -980,10 +980,11 @@ mod platform {
         MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
         MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
         MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFVideoArea, MFVideoFormat_AV1,
-        MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoFormat_P010, MFVideoFormat_RGB32,
-        MFVideoFormat_VP90, MFVideoTransFunc_2084, MFVideoTransFunc_HLG, MFVideoTransferFunction,
-        MFVideoTransferMatrix, MFVideoTransferMatrix_BT601, MFVideoTransferMatrix_BT709,
-        MFVideoTransferMatrix_BT2020_10, MFVideoTransferMatrix_BT2020_12,
+        MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoFormat_P010,
+        MFVideoFormat_RGB32, MFVideoFormat_VP90, MFVideoTransFunc_2084, MFVideoTransFunc_HLG,
+        MFVideoTransferFunction, MFVideoTransferMatrix, MFVideoTransferMatrix_BT601,
+        MFVideoTransferMatrix_BT709, MFVideoTransferMatrix_BT2020_10,
+        MFVideoTransferMatrix_BT2020_12,
     };
     use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
     use windows::Win32::System::Com::{
@@ -1224,6 +1225,11 @@ mod platform {
                     MFMediaType_Video,
                     MFVideoFormat_H264,
                 ),
+                hevc: detail(
+                    MFT_CATEGORY_VIDEO_DECODER,
+                    MFMediaType_Video,
+                    MFVideoFormat_HEVC,
+                ),
                 vp9: detail(
                     MFT_CATEGORY_VIDEO_DECODER,
                     MFMediaType_Video,
@@ -1273,6 +1279,7 @@ mod platform {
             .ok_or_else(|| format!("unsupported video codec: {}", config.codec))?;
         let subtype = match codec {
             MediaCodec::H264 => MFVideoFormat_H264,
+            MediaCodec::Hevc => MFVideoFormat_HEVC,
             MediaCodec::Vp9 => MFVideoFormat_VP90,
             MediaCodec::Av1 => MFVideoFormat_AV1,
             MediaCodec::Opus | MediaCodec::Aac => unreachable!(),
@@ -1735,7 +1742,9 @@ mod platform {
         let subtype = match codec {
             MediaCodec::Aac => MFAudioFormat_AAC,
             MediaCodec::Opus => MFAudioFormat_Opus,
-            MediaCodec::H264 | MediaCodec::Vp9 | MediaCodec::Av1 => unreachable!(),
+            MediaCodec::H264 | MediaCodec::Hevc | MediaCodec::Vp9 | MediaCodec::Av1 => {
+                unreachable!()
+            }
         };
         let _apartment = apartment()?;
         let mf = mfplat()?;
@@ -1798,7 +1807,9 @@ mod platform {
                 config.number_of_channels,
                 config.description.as_deref(),
             )?,
-            MediaCodec::H264 | MediaCodec::Vp9 | MediaCodec::Av1 => unreachable!(),
+            MediaCodec::H264 | MediaCodec::Hevc | MediaCodec::Vp9 | MediaCodec::Av1 => {
+                unreachable!()
+            }
         };
 
         // safety: configures newly activated audio decoder mft on the current mta thread
@@ -5883,6 +5894,7 @@ mod platform {
                 };
                 CodecCapabilityMatrix {
                     h264: video_detail(&[c"h264", c"libopenh264"], &[c"h264_vaapi"]),
+                    hevc: video_detail(&[c"hevc"], &[c"hevc_vaapi"]),
                     vp9: video_detail(&[c"vp9", c"libvpx-vp9"], &[c"vp9_vaapi"]),
                     av1: video_detail(&[c"av1", c"libdav1d", c"libaom-av1"], &[c"av1_vaapi"]),
                     opus: audio_detail(&[c"opus", c"libopus"]),
@@ -5936,6 +5948,7 @@ mod platform {
             }
             let names: &[&std::ffi::CStr] = match codec {
                 MediaCodec::H264 => &[c"h264", c"libopenh264"],
+                MediaCodec::Hevc => &[c"hevc"],
                 MediaCodec::Vp9 => &[c"vp9", c"libvpx-vp9"],
                 MediaCodec::Av1 => &[c"av1", c"libdav1d", c"libaom-av1"],
                 MediaCodec::Opus | MediaCodec::Aac => unreachable!(),
@@ -6332,7 +6345,9 @@ mod platform {
             let names: &[&std::ffi::CStr] = match codec {
                 MediaCodec::Opus => &[c"opus", c"libopus"],
                 MediaCodec::Aac => &[c"aac", c"aac_fixed", c"libfdk_aac"],
-                MediaCodec::H264 | MediaCodec::Vp9 | MediaCodec::Av1 => unreachable!(),
+                MediaCodec::H264 | MediaCodec::Hevc | MediaCodec::Vp9 | MediaCodec::Av1 => {
+                    unreachable!()
+                }
             };
             let decoder = names
                 .iter()
@@ -6353,7 +6368,9 @@ mod platform {
                     config.number_of_channels,
                     config.description.as_deref(),
                 )?,
-                MediaCodec::H264 | MediaCodec::Vp9 | MediaCodec::Av1 => unreachable!(),
+                MediaCodec::H264 | MediaCodec::Hevc | MediaCodec::Vp9 | MediaCodec::Av1 => {
+                    unreachable!()
+                }
             };
             // safety: allocates and opens a private libavcodec audio context, packet, and frame
             unsafe {
@@ -8493,6 +8510,24 @@ mod tests {
                 .is_config_supported(&VideoDecoderConfig::new("mp4a.40.2"))
                 .supported
         );
+
+        // probe vp9, av1, and hevc capabilities and verify unsupported codec configure fails cleanly
+        // without poisoning the queue before reconfiguring h264
+        for (token, expected) in [
+            ("vp09.00.10.08", MediaCodec::Vp9),
+            ("av01.0.04M.08", MediaCodec::Av1),
+            ("hvc1.1.6.L93.B0", MediaCodec::Hevc),
+        ] {
+            let probed = queue.is_config_supported(&VideoDecoderConfig::new(token));
+            assert_eq!(probed.codec, Some(expected));
+            assert_eq!(probed.supported, matrix.detail(expected).available());
+        }
+        assert!(
+            queue
+                .configure(VideoDecoderConfig::new("bogus-codec"))
+                .is_err()
+        );
+        assert_eq!(queue.state(), DecoderQueueState::Unconfigured);
 
         queue.configure(config.clone()).expect("configure h264");
         assert_eq!(queue.state(), DecoderQueueState::Configured);

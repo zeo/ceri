@@ -3028,43 +3028,12 @@ const BACKGROUND_ORIGIN: (i32, i32) = (-20000, 0);
 // every display, never take focus or a taskbar button, never move onto a display, and their
 // pages run as shown
 fn background_mode() -> bool {
-    static BACKGROUND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *BACKGROUND
-        .get_or_init(|| std::env::var_os("CERI_BACKGROUND").is_some_and(|value| value == "1"))
+    crate::host::background_mode()
 }
 
-// windows 11 ignores high-resolution timers and applies ecoqos throttling to processes whose
-// windows sit off every display; opt background runs out so animation frames keep monitor pacing
-#[cfg(target_os = "windows")]
 fn disable_background_throttling() {
-    use std::sync::Once;
-    use windows::Win32::System::Threading::{
-        GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
-        PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling, SetProcessInformation,
-    };
-    static APPLIED: Once = Once::new();
-    APPLIED.call_once(|| {
-        let state = PROCESS_POWER_THROTTLING_STATE {
-            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-            ControlMask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
-                | PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-            StateMask: 0,
-        };
-        // safety: state matches the win32 power throttling struct layout and size
-        unsafe {
-            let _ = SetProcessInformation(
-                GetCurrentProcess(),
-                ProcessPowerThrottling,
-                (&raw const state).cast(),
-                size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
-            );
-        }
-    });
+    crate::host::disable_background_throttling();
 }
-
-#[cfg(not(target_os = "windows"))]
-fn disable_background_throttling() {}
 
 fn show_inactive(window: &Window) {
     #[cfg(target_os = "windows")]

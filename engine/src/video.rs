@@ -179,6 +179,7 @@ impl Picture {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MediaCodec {
     H264,
+    Hevc,
     Vp9,
     Av1,
     Opus,
@@ -186,7 +187,7 @@ pub enum MediaCodec {
 }
 
 impl MediaCodec {
-    // maps rfc 6381 codec strings (e.g. avc1.42e01e, vp09.00.10.08, av01.0.04m.08, opus, mp4a.40.2)
+    // maps rfc 6381 codec strings (e.g. avc1.42e01e, hvc1.1.6.l93.b0, vp09.00.10.08, av01.0.04m.08)
     pub fn from_rfc6381(token: &str) -> Option<Self> {
         let trimmed = token.trim().trim_matches('"').trim_matches('\'').trim();
         if trimmed.is_empty()
@@ -205,6 +206,13 @@ impl MediaCodec {
         };
         if valid_dotted("avc1") || valid_dotted("avc3") || lower == "h264" || lower == "h.264" {
             Some(Self::H264)
+        } else if valid_dotted("hvc1")
+            || valid_dotted("hev1")
+            || lower == "hevc"
+            || lower == "h265"
+            || lower == "h.265"
+        {
+            Some(Self::Hevc)
         } else if lower == "vp9" || valid_dotted("vp09") {
             Some(Self::Vp9)
         } else if lower == "av1" || valid_dotted("av01") {
@@ -219,7 +227,7 @@ impl MediaCodec {
     }
 
     pub const fn is_video(self) -> bool {
-        matches!(self, Self::H264 | Self::Vp9 | Self::Av1)
+        matches!(self, Self::H264 | Self::Hevc | Self::Vp9 | Self::Av1)
     }
 
     pub const fn is_audio(self) -> bool {
@@ -250,6 +258,7 @@ impl CodecCapabilityDetail {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CodecCapabilityMatrix {
     pub h264: CodecCapabilityDetail,
+    pub hevc: CodecCapabilityDetail,
     pub vp9: CodecCapabilityDetail,
     pub av1: CodecCapabilityDetail,
     pub opus: CodecCapabilityDetail,
@@ -260,6 +269,7 @@ impl CodecCapabilityMatrix {
     pub const fn detail(self, codec: MediaCodec) -> CodecCapabilityDetail {
         match codec {
             MediaCodec::H264 => self.h264,
+            MediaCodec::Hevc => self.hevc,
             MediaCodec::Vp9 => self.vp9,
             MediaCodec::Av1 => self.av1,
             MediaCodec::Opus => self.opus,
@@ -270,6 +280,7 @@ impl CodecCapabilityMatrix {
     pub const fn summary(self) -> CodecCapabilities {
         CodecCapabilities {
             h264: self.h264.available(),
+            hevc: self.hevc.available(),
             vp9: self.vp9.available(),
             av1: self.av1.available(),
             opus: self.opus.available(),
@@ -281,6 +292,10 @@ impl CodecCapabilityMatrix {
         Self {
             h264: CodecCapabilityDetail {
                 software: caps.h264,
+                hardware: false,
+            },
+            hevc: CodecCapabilityDetail {
+                software: caps.hevc,
                 hardware: false,
             },
             vp9: CodecCapabilityDetail {
@@ -631,6 +646,7 @@ pub trait VideoPacketDecoder: Send {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CodecCapabilities {
     pub h264: bool,
+    pub hevc: bool,
     pub vp9: bool,
     pub av1: bool,
     pub opus: bool,
@@ -641,6 +657,7 @@ impl CodecCapabilities {
     pub fn supports(self, codec: MediaCodec) -> bool {
         match codec {
             MediaCodec::H264 => self.h264,
+            MediaCodec::Hevc => self.hevc,
             MediaCodec::Vp9 => self.vp9,
             MediaCodec::Av1 => self.av1,
             MediaCodec::Opus => self.opus,
@@ -2178,6 +2195,7 @@ mod tests {
         let containers = &["video/mp4", "video/webm", "audio/mp4", "audio/webm"];
         let caps = CodecCapabilities {
             h264: true,
+            hevc: true,
             vp9: true,
             av1: false,
             opus: true,
@@ -2191,6 +2209,18 @@ mod tests {
                 caps
             ),
             "probably"
+        );
+        assert_eq!(
+            can_play_mime(
+                "video/mp4; codecs=\"hvc1.1.6.L93.B0, mp4a.40.2\"",
+                containers,
+                caps
+            ),
+            "probably"
+        );
+        assert_eq!(
+            can_play_mime("video/webm; codecs=\"hev1.1.6.L93.B0\"", containers, caps),
+            ""
         );
         assert_eq!(
             can_play_mime(
@@ -2361,6 +2391,10 @@ mod tests {
                 software: true,
                 hardware: true,
             },
+            hevc: CodecCapabilityDetail {
+                software: false,
+                hardware: true,
+            },
             vp9: CodecCapabilityDetail {
                 software: true,
                 hardware: false,
@@ -2410,6 +2444,13 @@ mod tests {
             ..VideoDecoderConfig::new("vp09.00.10.08")
         });
         assert!(vp9_hw.supported && !vp9_hw.hardware_accelerated);
+
+        let hevc_hw = queue.is_config_supported(&VideoDecoderConfig {
+            hardware_acceleration: HardwareAcceleration::PreferHardware,
+            ..VideoDecoderConfig::new("hvc1.1.6.L93.B0")
+        });
+        assert!(hevc_hw.supported && hevc_hw.hardware_accelerated);
+        assert_eq!(hevc_hw.codec, Some(MediaCodec::Hevc));
 
         // audio codecs, unavailable codecs, and zero/oversized dimensions are unsupported
         assert!(
@@ -2584,6 +2625,7 @@ mod tests {
                 software: true,
                 hardware: false,
             },
+            hevc: CodecCapabilityDetail::default(),
             vp9: CodecCapabilityDetail::default(),
             av1: CodecCapabilityDetail::default(),
             opus: CodecCapabilityDetail {

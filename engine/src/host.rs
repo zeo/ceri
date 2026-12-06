@@ -20,19 +20,25 @@ use std::time::{Duration, Instant};
 mod a11y;
 mod automation;
 pub mod gpu;
+pub mod image_decoder;
 #[cfg(all(target_os = "windows", feature = "windowed"))]
 pub(crate) mod uia;
 
 pub use a11y::{A11yNode, AccessibilityAction, AccessibilitySnapshot, SharedAccessibility, Toggle};
 pub use gpu::{
-    GpuAdapter, GpuAdapterInfo, GpuAdapterOptions, GpuBackendKind, GpuBindGroup,
+    GpuAdapter, GpuAdapterInfo, GpuAdapterOptions, GpuAddressMode, GpuBackendKind, GpuBindGroup,
     GpuBindGroupDescriptor, GpuBindGroupEntry, GpuBindingResource, GpuBlendState, GpuBuffer,
-    GpuBufferDescriptor, GpuBufferUsage, GpuCommandBuffer, GpuCommandEncoder, GpuComputePass,
-    GpuComputePipeline, GpuComputePipelineDescriptor, GpuDevice, GpuLimits, GpuLoadOp,
+    GpuBufferDescriptor, GpuBufferUsage, GpuCommandBuffer, GpuCommandEncoder, GpuCompareFunction,
+    GpuComputePass, GpuComputePipeline, GpuComputePipelineDescriptor, GpuDepthLoadOp,
+    GpuDepthStencilState, GpuDevice, GpuFilterMode, GpuIndexFormat, GpuLimits, GpuLoadOp,
     GpuPowerPreference, GpuPrimitiveTopology, GpuQueue, GpuRenderPass,
-    GpuRenderPassColorAttachment, GpuRenderPipeline, GpuRenderPipelineDescriptor, GpuRenderProgram,
+    GpuRenderPassColorAttachment, GpuRenderPassDepthStencilAttachment, GpuRenderPipeline,
+    GpuRenderPipelineDescriptor, GpuRenderProgram, GpuSampler, GpuSamplerDescriptor,
     GpuShaderModule, GpuShaderSource, GpuStoreOp, GpuTexture, GpuTextureDescriptor,
     GpuTextureDimension, GpuTextureFormat, GpuTextureUsage, HostGpu,
+};
+pub use image_decoder::{
+    DecodedImageFrame, HostImageDecoder, ImageDecodeOptions, ImageDecoderConfig, ImageTrackInfo,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -926,6 +932,9 @@ fn run_live_engine_worker(
 ) {
     let commands = Rc::new(commands);
     let queued = Rc::new(RefCell::new(VecDeque::new()));
+    if background_mode() {
+        disable_background_throttling();
+    }
     host.browser.set_pause_source(Rc::new(PausedQueue {
         commands: commands.clone(),
         queued: queued.clone(),
@@ -1109,9 +1118,49 @@ fn next_worker_wait(
     wake.into_iter().chain(slot).min()
 }
 
+// background mode runs automated and headless sessions without stealing focus or timer pacing
+pub(crate) fn background_mode() -> bool {
+    static BACKGROUND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *BACKGROUND
+        .get_or_init(|| std::env::var_os("CERI_BACKGROUND").is_some_and(|value| value == "1"))
+}
+
+// windows 11 ignores high-resolution timers and applies ecoqos throttling to background processes;
+// opt background runs out so headless and off-display raf callbacks keep display pacing
+#[cfg(target_os = "windows")]
+pub(crate) fn disable_background_throttling() {
+    use std::sync::Once;
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+        PROCESS_POWER_THROTTLING_STATE, ProcessPowerThrottling, SetProcessInformation,
+    };
+    static APPLIED: Once = Once::new();
+    APPLIED.call_once(|| {
+        let state = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
+                | PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+            StateMask: 0,
+        };
+        // safety: state matches the win32 power throttling struct layout and size
+        unsafe {
+            let _ = SetProcessInformation(
+                GetCurrentProcess(),
+                ProcessPowerThrottling,
+                (&raw const state).cast(),
+                size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+            );
+        }
+    });
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn disable_background_throttling() {}
+
 // windows rounds channel timeouts up to its default 15.6 ms tick, which holds animations near
 // 40 fps, so the 1 ms tick is held only while a wait that short is pending
-#[cfg(all(target_os = "windows", feature = "windowed"))]
+#[cfg(target_os = "windows")]
 fn hold_fine_timer(held: &mut bool, wanted: bool) {
     use std::sync::OnceLock;
     use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
@@ -1152,7 +1201,7 @@ fn hold_fine_timer(held: &mut bool, wanted: bool) {
     *held = wanted;
 }
 
-#[cfg(not(all(target_os = "windows", feature = "windowed")))]
+#[cfg(not(target_os = "windows"))]
 fn hold_fine_timer(_: &mut bool, _: bool) {}
 
 // the worker's queue as a page paused in its debugger reads it: devtools messages go to the
@@ -5156,6 +5205,27 @@ mod tests {
         );
         assert_eq!(take_log(&host), "wheel:0001:0,40;");
         assert!((scroll_offset_y(&host) - 40.0).abs() < 1e-3);
+
+        // float-encoded json modifiers (e.g. 15.0) must decode identically to integers
+        cdp_mouse(
+            &mut host,
+            json!({ "type": "mouseMoved", "x": 30, "y": 30, "modifiers": 15.0 }),
+        );
+        assert_eq!(take_log(&host), "pointermove:1111;mousemove:1111;");
+        assert_eq!(host.browser().pointer_modifiers(), live_shift);
+
+        // malformed cdp mouse press (missing button) must restore live modifiers on error
+        let bad = json!({
+            "id": 99,
+            "method": "Input.dispatchMouseEvent",
+            "params": { "type": "mousePressed", "x": 20, "y": 20, "modifiers": 15 },
+        })
+        .to_string();
+        let bad_reply = host
+            .automation_call(&bad)
+            .expect("bad dispatchMouseEvent should still reply");
+        assert!(bad_reply.answer.is_err());
+        assert_eq!(host.browser().pointer_modifiers(), live_shift);
 
         // subsequent live window click still sees preserved live shift modifier
         host.input(InputEvent::Click { x: 20.0, y: 20.0 })
