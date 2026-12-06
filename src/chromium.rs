@@ -1,13 +1,36 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::Path;
+
+const MAX_LEVELDB_FILE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_RECORD_BYTES: usize = 16 * 1024 * 1024;
+const MAX_SNAPPY_BYTES: usize = 16 * 1024 * 1024;
+
+fn read_bounded(path: &Path, limit: u64) -> io::Result<Option<Vec<u8>>> {
+    let file = fs::File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() > limit {
+        return Ok(None);
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Ok(None);
+    }
+    Ok(Some(bytes))
+}
 
 // the localStorage one origin kept in a Chromium profile's `Local Storage/leveldb`, as Electron
 // and WebView2 apps leave it; a missing folder holds nothing, and a damaged file or record is
 // skipped as LevelDB's own recovery would drop it
 pub(crate) fn local_storage(directory: &Path, origin: &str) -> io::Result<Vec<(String, String)>> {
-    let files = match fs::read_dir(directory) {
+    let root = match fs::canonicalize(directory) {
+        Ok(root) => root,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let files = match fs::read_dir(&root) {
         Ok(files) => files,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error),
@@ -15,14 +38,25 @@ pub(crate) fn local_storage(directory: &Path, origin: &str) -> io::Result<Vec<(S
     let mut latest = Latest::default();
     for file in files {
         let path = file?.path();
+        let Ok(real) = fs::canonicalize(&path) else {
+            continue;
+        };
+        // ignore symlinks inside the profile directory that point outside it
+        if !real.starts_with(&root) {
+            continue;
+        }
         match path.extension().and_then(|extension| extension.to_str()) {
             Some("log") => {
-                for batch in log_records(&fs::read(&path)?) {
-                    latest.apply_batch(&batch);
+                if let Some(bytes) = read_bounded(&real, MAX_LEVELDB_FILE_BYTES)? {
+                    for batch in log_records(&bytes) {
+                        latest.apply_batch(&batch);
+                    }
                 }
             }
             Some("ldb" | "sst") => {
-                latest.read_table(&fs::read(&path)?);
+                if let Some(bytes) = read_bounded(&real, MAX_LEVELDB_FILE_BYTES)? {
+                    latest.read_table(&bytes);
+                }
             }
             _ => {}
         }
@@ -66,7 +100,7 @@ impl Latest {
                 0 => None,
                 _ => return None,
             };
-            self.keep(key, sequence + index, value);
+            self.keep(key, sequence.checked_add(index)?, value);
         }
         Some(())
     }
@@ -121,8 +155,16 @@ fn log_records(bytes: &[u8]) -> Vec<Vec<u8>> {
             match kind {
                 1 => records.push(data.to_vec()),
                 2 => pending = data.to_vec(),
-                3 => pending.extend_from_slice(data),
+                3 => {
+                    if pending.len().saturating_add(data.len()) > MAX_RECORD_BYTES {
+                        return records;
+                    }
+                    pending.extend_from_slice(data);
+                }
                 4 => {
+                    if pending.len().saturating_add(data.len()) > MAX_RECORD_BYTES {
+                        return records;
+                    }
                     pending.extend_from_slice(data);
                     records.push(std::mem::take(&mut pending));
                 }
@@ -198,7 +240,10 @@ fn slice<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> {
 fn snappy(input: &[u8]) -> Option<Vec<u8>> {
     let mut rest = input;
     let length = usize::try_from(varint(&mut rest)?).ok()?;
-    let mut out = Vec::with_capacity(length.min(1 << 24));
+    if length > MAX_SNAPPY_BYTES {
+        return None;
+    }
+    let mut out = Vec::with_capacity(length.min(64 * 1024));
     while let Some((&tag, tail)) = rest.split_first() {
         rest = tail;
         let (copied, offset) = match tag & 3 {
@@ -212,7 +257,11 @@ fn snappy(input: &[u8]) -> Option<Vec<u8>> {
                         .rev()
                         .fold(0, |sum, &byte| sum << 8 | usize::from(byte));
                 }
-                let (bytes, tail) = rest.split_at_checked(literal.checked_add(1)?)?;
+                let literal_len = literal.checked_add(1)?;
+                if out.len().checked_add(literal_len)? > length {
+                    return None;
+                }
+                let (bytes, tail) = rest.split_at_checked(literal_len)?;
                 rest = tail;
                 out.extend_from_slice(bytes);
                 continue;
@@ -243,7 +292,7 @@ fn snappy(input: &[u8]) -> Option<Vec<u8>> {
             }
         };
         let start = out.len().checked_sub(offset).filter(|_| offset > 0)?;
-        if out.len() + copied > length {
+        if out.len().checked_add(copied)? > length {
             return None;
         }
         // a copy may overlap what it writes, repeating a short run
@@ -393,5 +442,45 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn rejects_snappy_zip_bombs_literal_overflow_batch_wrap_and_symlink_escapes() {
+        // declared length exceeding max_snappy_bytes (16 mib) is rejected without allocating
+        let huge_varint = [0x80, 0x80, 0x80, 0x80, 0x04, 0x00, b'a'];
+        assert_eq!(snappy(&huge_varint), None);
+
+        // literal longer than declared uncompressed length must fail
+        assert_eq!(snappy(&[2, 3 << 2, b'a', b'b', b'c', b'd']), None);
+
+        // copy extending past declared uncompressed length must fail
+        assert_eq!(snappy(&[3, 0, b'a', 1 | (4 << 2), 1]), None);
+
+        // sequence number u64::max + 1 must fail cleanly instead of panicking
+        let mut latest = Latest::default();
+        let overflow_batch = batch(u64::MAX, &[(b"a", Some(b"\x01x")), (b"b", Some(b"\x01y"))]);
+        assert!(latest.apply_batch(&overflow_batch).is_none());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let root =
+                std::env::temp_dir().join(format!("ceri-chromium-sym-{}", std::process::id()));
+            let leveldb = root.join("leveldb");
+            let outside = root.join("outside");
+            fs::create_dir_all(&leveldb).unwrap();
+            fs::create_dir_all(&outside).unwrap();
+            let key = b"_https://app.test\0\x01secret";
+            let data = batch(1, &[(key.as_slice(), Some(b"\x01leaked"))]);
+            let outside_log = outside.join("000001.log");
+            fs::write(&outside_log, record(1, &data)).unwrap();
+            symlink(&outside_log, leveldb.join("000001.log")).unwrap();
+            let found = local_storage(&leveldb, "https://app.test").unwrap();
+            fs::remove_dir_all(&root).unwrap();
+            assert!(
+                found.is_empty(),
+                "symlinked log outside profile directory must be skipped"
+            );
+        }
     }
 }

@@ -232,9 +232,20 @@ impl FilePicker for DesktopFilePicker {
 
 // the renderer receives bytes and metadata, never the host path
 fn read_selection(path: &Path) -> Result<FileSelection, NavigationError> {
-    let metadata = std::fs::metadata(path).map_err(|error| {
+    use std::io::Read;
+
+    let file = std::fs::File::open(path).map_err(|error| {
         NavigationError::FilePicker(format!("could not read {}: {error}", path.display()))
     })?;
+    let metadata = file.metadata().map_err(|error| {
+        NavigationError::FilePicker(format!("could not read {}: {error}", path.display()))
+    })?;
+    if !metadata.is_file() {
+        return Err(NavigationError::FilePicker(format!(
+            "{} is not a regular file",
+            path.display()
+        )));
+    }
     if metadata.len() > MAX_PICKED_BYTES {
         return Err(NavigationError::FilePicker(format!(
             "{} is larger than {} MiB",
@@ -242,9 +253,19 @@ fn read_selection(path: &Path) -> Result<FileSelection, NavigationError> {
             MAX_PICKED_BYTES / (1024 * 1024)
         )));
     }
-    let bytes = std::fs::read(path).map_err(|error| {
-        NavigationError::FilePicker(format!("could not read {}: {error}", path.display()))
-    })?;
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(MAX_PICKED_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| {
+            NavigationError::FilePicker(format!("could not read {}: {error}", path.display()))
+        })?;
+    if bytes.len() as u64 > MAX_PICKED_BYTES {
+        return Err(NavigationError::FilePicker(format!(
+            "{} is larger than {} MiB",
+            path.display(),
+            MAX_PICKED_BYTES / (1024 * 1024)
+        )));
+    }
     let name = path
         .file_name()
         .and_then(|name| name.to_str())

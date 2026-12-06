@@ -130,9 +130,14 @@ impl CommandRoutes {
                 .and_then(|switch| act(WindowAction::Fullscreen(switch.on))),
             "window:set-always-on-top" => arguments::<Switch>(call)
                 .and_then(|switch| act(WindowAction::AlwaysOnTop(switch.on))),
-            "window:set-size" => arguments::<Extent>(call).and_then(|size| act(size.size())),
-            "window:set-minimum-size" => arguments::<Extent>(call)
-                .and_then(|size| act(WindowAction::MinimumSize(size.width, size.height))),
+            "window:set-size" => arguments::<Extent>(call).and_then(|size| {
+                size.validate_size()?;
+                act(size.size())
+            }),
+            "window:set-minimum-size" => arguments::<Extent>(call).and_then(|size| {
+                size.validate_minimum_size()?;
+                act(WindowAction::MinimumSize(size.width, size.height))
+            }),
             "window:set-position" => {
                 arguments::<Place>(call).and_then(|at| act(WindowAction::Position(at.x, at.y)))
             }
@@ -171,12 +176,13 @@ impl CommandRoutes {
                 json(&monitors)
             }
             "window:set-zoom" => {
-                arguments::<Zoom>(call).and_then(|zoom| act(WindowAction::Zoom(zoom.zoom)))
+                arguments::<Zoom>(call).and_then(|zoom| act(WindowAction::Zoom(zoom.validate()?)))
             }
             "window:set-title" => {
                 arguments::<Title>(call).and_then(|title| act(WindowAction::Title(title.title)))
             }
             "window:set-progress" => arguments::<ProgressRequest>(call).and_then(|request| {
+                request.validate()?;
                 self.taskbar()?
                     .set_progress(control, label, request.into())
                     .map_err(CommandError::failed)?;
@@ -228,6 +234,18 @@ struct ProgressRequest {
     progress: Option<f64>,
 }
 
+impl ProgressRequest {
+    fn validate(&self) -> Result<(), CommandError> {
+        if self.progress.is_some_and(|value| !value.is_finite()) {
+            return Err(CommandError::new(
+                "invalid-payload",
+                "window progress must be a finite number",
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl From<ProgressRequest> for Progress {
     fn from(request: ProgressRequest) -> Self {
         let done = request.progress.unwrap_or(0.0);
@@ -254,6 +272,18 @@ struct Switch {
 #[derive(Deserialize)]
 struct Zoom {
     zoom: f32,
+}
+
+impl Zoom {
+    fn validate(&self) -> Result<f32, CommandError> {
+        if !self.zoom.is_finite() || !(0.25..=5.0).contains(&self.zoom) {
+            return Err(CommandError::new(
+                "invalid-payload",
+                "window zoom must be a finite factor within 0.25..=5.0",
+            ));
+        }
+        Ok(self.zoom)
+    }
 }
 
 // an edge or corner by Tauri's names, North to SouthWest
@@ -286,6 +316,26 @@ struct Extent {
 }
 
 impl Extent {
+    fn validate_size(&self) -> Result<(), CommandError> {
+        if self.width == 0 || self.height == 0 || self.width > 16_384 || self.height > 16_384 {
+            return Err(CommandError::new(
+                "invalid-payload",
+                "window size must be within 1..=16384",
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_minimum_size(&self) -> Result<(), CommandError> {
+        if self.width > 16_384 || self.height > 16_384 {
+            return Err(CommandError::new(
+                "invalid-payload",
+                "window minimum size must be at most 16384",
+            ));
+        }
+        Ok(())
+    }
+
     fn size(self) -> WindowAction {
         match self.physical {
             true => WindowAction::PhysicalSize(self.width, self.height),
@@ -766,5 +816,71 @@ mod tests {
         assert_eq!(both(&with(r#"{"n":2}"#)), Ok("\"main 2\"".to_string()));
         let nothing = crate::command!(|| Ok::<_, CommandError>(()));
         assert_eq!(nothing(&with("null")), Ok("null".to_string()));
+    }
+
+    #[test]
+    fn window_command_bounds_reject_zero_oversized_and_out_of_range_values() {
+        for bad in [
+            Extent {
+                width: 0,
+                height: 600,
+                physical: false,
+            },
+            Extent {
+                width: 800,
+                height: 0,
+                physical: true,
+            },
+            Extent {
+                width: 16_385,
+                height: 600,
+                physical: false,
+            },
+        ] {
+            assert_eq!(
+                bad.validate_size().expect_err("out of bounds size").code,
+                "invalid-payload"
+            );
+        }
+        assert!(
+            Extent {
+                width: 0,
+                height: 0,
+                physical: false,
+            }
+            .validate_minimum_size()
+            .is_ok()
+        );
+        assert_eq!(
+            Extent {
+                width: 16_385,
+                height: 100,
+                physical: false,
+            }
+            .validate_minimum_size()
+            .expect_err("oversized minimum")
+            .code,
+            "invalid-payload"
+        );
+        for bad in [0.0, 0.24, 5.01, f32::NAN, f32::INFINITY, -1.0] {
+            assert_eq!(
+                Zoom { zoom: bad }
+                    .validate()
+                    .expect_err("out of bounds zoom")
+                    .code,
+                "invalid-payload"
+            );
+        }
+        assert_eq!(Zoom { zoom: 1.5 }.validate(), Ok(1.5));
+        assert_eq!(
+            ProgressRequest {
+                state: Some(ProgressState::Normal),
+                progress: Some(f64::NAN),
+            }
+            .validate()
+            .expect_err("nan progress")
+            .code,
+            "invalid-payload"
+        );
     }
 }

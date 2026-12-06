@@ -80,7 +80,14 @@ pub(crate) fn claim(
 
 fn serve(stream: impl Read, on_launch: &LaunchHandler) {
     let mut launch = Vec::new();
-    if stream.take(MAX_LAUNCH).read_to_end(&mut launch).is_err() {
+    if stream
+        .take(MAX_LAUNCH + 1)
+        .read_to_end(&mut launch)
+        .is_err()
+    {
+        return;
+    }
+    if launch.len() as u64 > MAX_LAUNCH {
         return;
     }
     if let Some((directory, arguments)) = decode(&launch) {

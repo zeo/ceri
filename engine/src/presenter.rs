@@ -18,14 +18,16 @@ use windows::Win32::Graphics::Direct3D::{
     D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_SHADER_MACRO, D3D11_SRV_DIMENSION_TEXTURE2D, ID3DBlob,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX,
-    D3D11_BUFFER_DESC, D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_READ,
-    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG,
-    D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
-    D3D11_SAMPLER_DESC, D3D11_SDK_VERSION, D3D11_SHADER_RESOURCE_VIEW_DESC,
-    D3D11_SHADER_RESOURCE_VIEW_DESC_0, D3D11_TEX2D_SRV, D3D11_TEXTURE_ADDRESS_CLAMP,
-    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11_VIEWPORT, ID3D11Buffer,
-    ID3D11Device, ID3D11Device1, ID3D11DeviceContext, ID3D11PixelShader, ID3D11RenderTargetView,
+    D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
+    D3D11_BLEND_DESC, D3D11_BLEND_INV_DEST_ALPHA, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE,
+    D3D11_BLEND_OP_ADD, D3D11_BOX, D3D11_BUFFER_DESC, D3D11_COLOR_WRITE_ENABLE_ALL,
+    D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11_CREATE_DEVICE_FLAG, D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT, D3D11_MAP_READ,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_RENDER_TARGET_BLEND_DESC, D3D11_SAMPLER_DESC,
+    D3D11_SDK_VERSION, D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC_0,
+    D3D11_TEX2D_SRV, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    D3D11_USAGE_STAGING, D3D11_VIEWPORT, ID3D11BlendState, ID3D11Buffer, ID3D11Device,
+    ID3D11Device1, ID3D11DeviceContext, ID3D11PixelShader, ID3D11RenderTargetView,
     ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
 };
 use windows::Win32::Graphics::DirectComposition::{
@@ -296,6 +298,10 @@ pub(crate) struct Presenter {
     presented: bool,
     // boxes changed by the previous present, copied again into the two-frame-old back buffer
     last_boxes: Vec<[u32; 4]>,
+    // rects where inline gpu video overlays drew on the previous swapchain present
+    last_overlay_boxes: Vec<[u32; 4]>,
+    // number of frames presented via inline zero-readback gpu overlay compositing
+    inline_overlay_presents: u64,
     // upload, copy, and Present1 dirty rect counts from the most recent present
     last_plan_counts: (usize, usize, usize),
     // the page's canvas colour, swizzled, which fills the window past a frame made for a
@@ -315,11 +321,18 @@ pub(crate) struct Presenter {
     nv12: Option<Box<Nv12Converter>>,
 }
 
+type Nv12SrvPair = (ID3D11ShaderResourceView, ID3D11ShaderResourceView);
+type ResolvedPlaneSrvs = (
+    Option<Nv12SrvPair>,
+    ID3D11ShaderResourceView,
+    ID3D11ShaderResourceView,
+);
+
 struct OpenedSurface {
     surface: Weak<dyn VideoSurface>,
     texture: ID3D11Texture2D,
     mutex: IDXGIKeyedMutex,
-    nv12_srvs: Option<(ID3D11ShaderResourceView, ID3D11ShaderResourceView)>,
+    nv12_srvs: Option<Nv12SrvPair>,
 }
 
 // a video frame's swapchain, in a visual that places and scales it inside one that clips it
@@ -334,7 +347,7 @@ struct ShownPlane {
 }
 
 // heavy d3d11, dxgi and directcomposition setup built off the ui thread before hwnd attach
-pub(crate) struct PreparedPresenter(Presenter);
+pub(crate) struct PreparedPresenter(Box<Presenter>);
 
 // safety: d3d11, dxgi and directcomposition objects are free-threaded before hwnd attach,
 // and ownership moves exclusively to the ui thread before attach_to or present runs
@@ -349,13 +362,13 @@ impl Presenter {
     pub(crate) fn prepare_for_video(width: u32, height: u32) -> Result<PreparedPresenter, String> {
         Self::build_detached(width, height, false)
             .or_else(|_| Self::build_detached(width, height, true))
-            .map(PreparedPresenter)
+            .map(|presenter| PreparedPresenter(Box::new(presenter)))
     }
 
     pub(crate) fn attach_to(mut prepared: PreparedPresenter, hwnd: isize) -> Result<Self, String> {
         prepared.0.hwnd = hwnd;
         prepared.0.target = Some(prepared.0.attach()?);
-        Ok(prepared.0)
+        Ok(*prepared.0)
     }
 
     // a decoder's frames are shared with the GPU's own device without a copy, so a window
@@ -486,6 +499,8 @@ impl Presenter {
                 shown: None,
                 presented: false,
                 last_boxes: vec![[0, 0, width, height]],
+                last_overlay_boxes: Vec::new(),
+                inline_overlay_presents: 0,
                 last_plan_counts: (0, 0, 0),
                 edge: [0, 0, 0, 255],
                 staging: Vec::new(),
@@ -541,10 +556,15 @@ impl Presenter {
         raw_boxes: Option<&[[u32; 4]]>,
         planes: &[PlaneFrame],
     ) -> Result<(), String> {
-        self.show_planes(planes)?;
         let surface = (surface.0.max(1), surface.1.max(1));
         let (columns, rows) = surface;
         let whole = [0, 0, columns, rows];
+        let inline_planes = self.plan_inline_overlays(planes, surface);
+        if inline_planes.is_some() {
+            self.show_planes(&[])?;
+        } else {
+            self.show_planes(planes)?;
+        }
         if surface != self.size {
             if let Some(nv12) = self.nv12.as_mut() {
                 nv12.rtv_cache = None;
@@ -553,6 +573,7 @@ impl Presenter {
             self.shown = None;
             self.presented = false;
             self.last_boxes.clear();
+            self.last_overlay_boxes.clear();
             // SAFETY: no back buffer reference is held across the resize
             unsafe {
                 self.swapchain.ResizeBuffers(
@@ -576,11 +597,18 @@ impl Presenter {
                 self.shown = None;
                 self.presented = false;
                 self.last_boxes = vec![whole];
+                self.last_overlay_boxes.clear();
                 self.frame = Some(frame.clone());
                 frame
             }
         };
-        let plan = match plan_present(
+        let prev_overlays = std::mem::take(&mut self.last_overlay_boxes);
+        let curr_overlays: Vec<[u32; 4]> = inline_planes
+            .as_ref()
+            .map(|items| items.iter().map(|item| item.bounds).collect())
+            .unwrap_or_default();
+        let has_overlay_activity = !prev_overlays.is_empty() || !curr_overlays.is_empty();
+        let mut plan = match plan_present(
             surface,
             (width, height),
             revision_id,
@@ -590,9 +618,64 @@ impl Presenter {
             self.presented,
             &self.last_boxes,
         ) {
-            PresentAction::Skip => return Ok(()),
+            PresentAction::Skip if !has_overlay_activity => return Ok(()),
+            PresentAction::Skip => {
+                let last_was_whole = self.last_boxes.is_empty()
+                    || (self.last_boxes.len() == 1 && self.last_boxes[0] == whole);
+                let mut combined = Vec::with_capacity(
+                    self.last_boxes.len() + prev_overlays.len() + curr_overlays.len(),
+                );
+                combined.extend_from_slice(&prev_overlays);
+                combined.extend_from_slice(&curr_overlays);
+                let dirty_rects = if !self.presented {
+                    Vec::new()
+                } else {
+                    let merged = coalesce_rects(&combined, surface);
+                    if merged.len() == 1 && merged[0] == whole {
+                        Vec::new()
+                    } else {
+                        merged
+                    }
+                };
+                let copies = if !self.presented || last_was_whole {
+                    vec![whole]
+                } else {
+                    combined.extend_from_slice(&self.last_boxes);
+                    coalesce_rects(&combined, surface)
+                };
+                PresentPlan {
+                    uploads: Vec::new(),
+                    copies,
+                    dirty_rects,
+                }
+            }
             PresentAction::Frame(plan) => plan,
         };
+        if has_overlay_activity && !plan.uploads.is_empty() {
+            if !(plan.copies.len() == 1 && plan.copies[0] == whole) {
+                let mut combined = Vec::with_capacity(
+                    plan.copies.len() + prev_overlays.len() + curr_overlays.len(),
+                );
+                combined.extend_from_slice(&plan.copies);
+                combined.extend_from_slice(&prev_overlays);
+                combined.extend_from_slice(&curr_overlays);
+                plan.copies = coalesce_rects(&combined, surface);
+            }
+            if !plan.dirty_rects.is_empty() {
+                let mut combined = Vec::with_capacity(
+                    plan.dirty_rects.len() + prev_overlays.len() + curr_overlays.len(),
+                );
+                combined.extend_from_slice(&plan.dirty_rects);
+                combined.extend_from_slice(&prev_overlays);
+                combined.extend_from_slice(&curr_overlays);
+                let merged = coalesce_rects(&combined, surface);
+                plan.dirty_rects = if merged.len() == 1 && merged[0] == whole {
+                    Vec::new()
+                } else {
+                    merged
+                };
+            }
+        }
         let region = |[left, top, right, bottom]: [u32; 4]| D3D11_BOX {
             left,
             top,
@@ -672,13 +755,13 @@ impl Presenter {
                 pScrollOffset: std::ptr::null_mut(),
             }
         };
-        // safety: every copied box lies inside textures of surface size, and dirty_rects
-        // outlives Present1
-        unsafe {
-            let buffer: ID3D11Texture2D = self
-                .swapchain
+        let buffer: ID3D11Texture2D = unsafe {
+            self.swapchain
                 .GetBuffer(0)
-                .map_err(|error| format!("no back buffer: {error}"))?;
+                .map_err(|error| format!("no back buffer: {error}"))?
+        };
+        // safety: every copied box lies inside textures of surface size
+        unsafe {
             if plan.copies.len() == 1 && plan.copies[0] == whole {
                 self.context.CopyResource(&buffer, &frame);
             } else {
@@ -695,10 +778,83 @@ impl Presenter {
                     );
                 }
             }
+        }
+        let mut drew_inline = false;
+        if let Some(items) = inline_planes {
+            for item in items {
+                let texture = self.opened[item.opened_at].texture.clone();
+                let mutex = self.opened[item.opened_at].mutex.clone();
+                let cached_srvs = self.opened[item.opened_at].nv12_srvs.clone();
+                // safety: keyed mutex serializes decoder writes and presenter shader reads on key 0
+                let res = unsafe {
+                    mutex
+                        .AcquireSync(0, u32::MAX)
+                        .map_err(failed("a video frame stayed locked"))?;
+                    let drawn = self
+                        .nv12
+                        .get_or_insert_with(|| Box::new(Nv12Converter::default()))
+                        .composite_gpu_texture_overlay(
+                            &self.device,
+                            &self.context,
+                            &texture,
+                            cached_srvs.as_ref(),
+                            (item.coded, item.crop, item.space),
+                            &buffer,
+                            surface,
+                            item.overlay,
+                            false,
+                        );
+                    mutex
+                        .ReleaseSync(0)
+                        .map_err(failed("a video frame could not be unlocked"))?;
+                    drawn
+                };
+                match res {
+                    Ok((_, Some(srvs))) => {
+                        self.opened[item.opened_at].nv12_srvs = Some(srvs);
+                        drew_inline = true;
+                    }
+                    Ok((_, None)) => {
+                        drew_inline = true;
+                    }
+                    Err(_) => {
+                        // restore pure canvas and fall back to composition visuals if shader draw fails
+                        drop(buffer);
+                        self.show_planes(planes)?;
+                        let fallback_buf: ID3D11Texture2D = unsafe {
+                            self.swapchain
+                                .GetBuffer(0)
+                                .map_err(|error| format!("no back buffer: {error}"))?
+                        };
+                        unsafe {
+                            self.context.CopyResource(&fallback_buf, &frame);
+                            drop(fallback_buf);
+                            self.swapchain
+                                .Present(1, DXGI_PRESENT(0))
+                                .ok()
+                                .map_err(|error| {
+                                    format!("the frame could not be presented: {error}")
+                                })?;
+                        }
+                        self.presented = true;
+                        self.shown = revision_id;
+                        self.last_boxes = vec![whole];
+                        self.last_overlay_boxes.clear();
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        // safety: back buffer is released before present1 and dirty_rects outlives the call
+        unsafe {
+            drop(buffer);
             self.swapchain
                 .Present1(1, DXGI_PRESENT(0), &params)
                 .ok()
                 .map_err(|error| format!("the frame could not be presented: {error}"))?;
+        }
+        if drew_inline {
+            self.inline_overlay_presents = self.inline_overlay_presents.saturating_add(1);
         }
         self.presented = true;
         self.shown = revision_id;
@@ -707,8 +863,81 @@ impl Presenter {
             plan.copies.len(),
             plan.dirty_rects.len(),
         );
-        self.last_boxes = plan.uploads;
+        self.last_boxes = if has_overlay_activity {
+            let mut next =
+                Vec::with_capacity(plan.uploads.len() + prev_overlays.len() + curr_overlays.len());
+            next.extend_from_slice(&plan.uploads);
+            next.extend_from_slice(&prev_overlays);
+            next.extend_from_slice(&curr_overlays);
+            coalesce_rects(&next, surface)
+        } else {
+            plan.uploads
+        };
+        self.last_overlay_boxes = curr_overlays;
         Ok(())
+    }
+
+    // selects direct zero-readback swapchain compositing when every plane is an openable sdr nv12/p010 surface
+    fn plan_inline_overlays(
+        &mut self,
+        planes: &[PlaneFrame],
+        surface: (u32, u32),
+    ) -> Option<Vec<InlineOverlayPlan>> {
+        if planes.is_empty() {
+            return None;
+        }
+        let force_cpu = self
+            .nv12
+            .as_ref()
+            .is_some_and(|converter| converter.force_cpu);
+        if force_cpu {
+            return None;
+        }
+        let hdr =
+            planes.iter().any(|(_, _, s)| s.is_some()) && !self.sdr_only && self.display_hdr();
+        for (_, _, surf) in planes {
+            if let Some(surf) = surf {
+                surf.show_hdr(hdr);
+            }
+        }
+        let mut items = Vec::with_capacity(planes.len());
+        for (plane, _, surf) in planes {
+            let surf = surf.as_ref()?;
+            if hdr && surf.hdr10() {
+                return None;
+            }
+            let nv12 = surf.nv12_info()?;
+            let overlay =
+                VideoOverlayRect::from_plane(plane.bounds, plane.origin, plane.scale, plane.size);
+            if !overlay.eligible_for_gpu_overlay() {
+                return None;
+            }
+            let bounds = overlay.clamped_pixel_bounds(surface)?;
+            let opened_at = self.opened_at(surf)?;
+            items.push(InlineOverlayPlan {
+                opened_at,
+                coded: nv12.coded,
+                crop: Nv12Rect {
+                    left: nv12.crop[0],
+                    top: nv12.crop[1],
+                    width: nv12.crop[2],
+                    height: nv12.crop[3],
+                },
+                space: nv12.color_space.into(),
+                overlay,
+                bounds,
+            });
+        }
+        // verify hlsl pipeline initializes before tearing down directcomposition visuals
+        if self
+            .nv12
+            .get_or_insert_with(|| Box::new(Nv12Converter::default()))
+            .ensure_pipeline(&self.device)
+            .is_err()
+        {
+            return None;
+        }
+        Some(items)
     }
 
     // the colour the window takes past a frame of an earlier size: the page's canvas colour
@@ -807,6 +1036,7 @@ impl Presenter {
         self.shown = None;
         self.presented = true;
         self.last_boxes = vec![[0, 0, columns, rows]];
+        self.last_overlay_boxes.clear();
         self.last_plan_counts = (1, 1, 0);
         if self.staging.capacity() > STAGING_KEPT {
             self.staging = Vec::new();
@@ -1255,6 +1485,7 @@ impl Presenter {
             self.shown = None;
             self.presented = false;
             self.last_boxes.clear();
+            self.last_overlay_boxes.clear();
             // safety: no back buffer reference is held across the resize
             unsafe {
                 self.swapchain.ResizeBuffers(
@@ -1273,6 +1504,7 @@ impl Presenter {
             self.shown = None;
             self.presented = false;
             self.last_boxes = vec![[0, 0, surface.0, surface.1]];
+            self.last_overlay_boxes.clear();
             self.frame = Some(frame);
         }
         Ok(())
@@ -1299,6 +1531,7 @@ impl Presenter {
         self.presented = true;
         self.shown = None;
         self.last_boxes = vec![[0, 0, surface.0, surface.1]];
+        self.last_overlay_boxes.clear();
         self.last_plan_counts = (1, 1, 0);
         Ok(())
     }
@@ -1499,7 +1732,302 @@ impl From<VideoColorSpace> for Nv12ColorSpace {
 
 const DEFAULT_HDR_PEAK_NITS: f32 = 1000.0;
 const SDR_WHITE_NITS: f32 = 203.0;
-const NV12_CBUFFER_ROWS: usize = 16;
+const NV12_CBUFFER_ROWS: usize = 20;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoOverlayBlend {
+    // composites video over the existing swapchain pixels using rounded clip coverage and opacity
+    SourceOver,
+    // composites video beneath a premultiplied canvas that already punched a transparent hole
+    UnderCanvas,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VideoOverlayRect {
+    // destination rectangle [left, top, right, bottom] in target surface pixels
+    pub dst: [f32; 4],
+    // hard clip rectangle [left, top, right, bottom] in target surface pixels
+    pub clip: [f32; 4],
+    // rounded corner radii [top_left, top_right, bottom_right, bottom_left] in target pixels
+    pub radii: [f32; 4],
+    pub opacity: f32,
+    pub blend: VideoOverlayBlend,
+    pub has_filter: bool,
+    pub occluded: bool,
+    pub screenshot_capture: bool,
+}
+
+impl VideoOverlayRect {
+    pub fn new(dst: [f32; 4]) -> Self {
+        Self {
+            dst,
+            clip: dst,
+            radii: [0.0; 4],
+            opacity: 1.0,
+            blend: VideoOverlayBlend::SourceOver,
+            has_filter: false,
+            occluded: false,
+            screenshot_capture: false,
+        }
+    }
+
+    pub fn from_plane(
+        bounds: [u32; 4],
+        origin: (f32, f32),
+        scale: (f32, f32),
+        size: (u32, u32),
+    ) -> Self {
+        let dst = [
+            origin.0,
+            origin.1,
+            origin.0 + size.0 as f32 * scale.0,
+            origin.1 + size.1 as f32 * scale.1,
+        ];
+        Self {
+            dst,
+            clip: bounds.map(|edge| edge as f32),
+            radii: [0.0; 4],
+            opacity: 1.0,
+            blend: VideoOverlayBlend::UnderCanvas,
+            has_filter: false,
+            occluded: false,
+            screenshot_capture: false,
+        }
+    }
+
+    pub fn with_clip(mut self, clip: [f32; 4]) -> Self {
+        self.clip = clip;
+        self
+    }
+
+    pub fn with_radii(mut self, radii: [f32; 4]) -> Self {
+        self.radii = radii;
+        self
+    }
+
+    pub fn with_opacity(mut self, opacity: f32) -> Self {
+        self.opacity = opacity;
+        self
+    }
+
+    pub fn with_blend(mut self, blend: VideoOverlayBlend) -> Self {
+        self.blend = blend;
+        self
+    }
+
+    pub fn fallback_reason(&self) -> Option<VideoOverlayFallback> {
+        if self.screenshot_capture {
+            return Some(VideoOverlayFallback::ScreenshotCapture);
+        }
+        if self.has_filter {
+            return Some(VideoOverlayFallback::CssFilter);
+        }
+        if self.occluded {
+            return Some(VideoOverlayFallback::Occluded);
+        }
+        None
+    }
+
+    pub fn eligible_for_gpu_overlay(&self) -> bool {
+        self.fallback_reason().is_none()
+            && self.opacity.is_finite()
+            && (0.0..=1.0).contains(&self.opacity)
+            && self.dst.iter().all(|v| v.is_finite())
+            && self.clip.iter().all(|v| v.is_finite())
+            && self.radii.iter().all(|r| r.is_finite() && *r >= 0.0)
+            && self.dst[2] > self.dst[0]
+            && self.dst[3] > self.dst[1]
+            && self.clip[2] > self.clip[0]
+            && self.clip[3] > self.clip[1]
+    }
+
+    fn clamped_pixel_bounds(&self, surface: (u32, u32)) -> Option<[u32; 4]> {
+        if !self.dst.iter().all(|v| v.is_finite()) || !self.clip.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        if self.dst[2] <= self.dst[0] || self.dst[3] <= self.dst[1] {
+            return None;
+        }
+        let left = self.dst[0].max(self.clip[0]).floor().max(0.0) as u32;
+        let top = self.dst[1].max(self.clip[1]).floor().max(0.0) as u32;
+        let right = self.dst[2].min(self.clip[2]).ceil().max(0.0) as u32;
+        let bottom = self.dst[3].min(self.clip[3]).ceil().max(0.0) as u32;
+        let left = left.min(surface.0);
+        let top = top.min(surface.1);
+        let right = right.min(surface.0);
+        let bottom = bottom.min(surface.1);
+        (left < right && top < bottom).then_some([left, top, right, bottom])
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoOverlayFallback {
+    ForcedCpu,
+    CssFilter,
+    Occluded,
+    ScreenshotCapture,
+    UnopenableSurface,
+    ShaderUnavailable,
+    NonNv12Surface,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VideoOverlayResult {
+    pub backend: Nv12ConvertBackend,
+    pub zero_readback: bool,
+    pub fallback: Option<VideoOverlayFallback>,
+}
+
+struct InlineOverlayPlan {
+    opened_at: usize,
+    coded: (u32, u32),
+    crop: Nv12Rect,
+    space: Nv12ColorSpace,
+    overlay: VideoOverlayRect,
+    bounds: [u32; 4],
+}
+
+fn normalize_radii(clip: [f32; 4], radii: [f32; 4]) -> [f32; 4] {
+    let w = (clip[2] - clip[0]).max(0.0);
+    let h = (clip[3] - clip[1]).max(0.0);
+    let mut r = radii.map(|v| if v.is_finite() && v > 0.0 { v } else { 0.0 });
+    let mut factor = 1.0f32;
+    for (sum, span) in [
+        (r[0] + r[1], w),
+        (r[2] + r[3], w),
+        (r[0] + r[3], h),
+        (r[1] + r[2], h),
+    ] {
+        if sum > span && sum > 0.0 {
+            factor = factor.min(span / sum);
+        }
+    }
+    if factor < 1.0 {
+        for v in &mut r {
+            *v *= factor;
+        }
+    }
+    r
+}
+
+fn rounded_rect_coverage_cpu(px: f32, py: f32, clip: [f32; 4], radii: [f32; 4]) -> f32 {
+    let cx = 0.5 * (clip[0] + clip[2]);
+    let cy = 0.5 * (clip[1] + clip[3]);
+    let hx = 0.5 * (clip[2] - clip[0]);
+    let hy = 0.5 * (clip[3] - clip[1]);
+    let qx = px - cx;
+    let qy = py - cy;
+    let rad = if qx < 0.0 {
+        if qy < 0.0 { radii[0] } else { radii[3] }
+    } else if qy < 0.0 {
+        radii[1]
+    } else {
+        radii[2]
+    };
+    let dx = qx.abs() - (hx - rad);
+    let dy = qy.abs() - (hy - rad);
+    let ox = dx.max(0.0);
+    let oy = dy.max(0.0);
+    let dist = (ox * ox + oy * oy).sqrt() + dx.max(dy).min(0.0) - rad;
+    (0.5 - dist).clamp(0.0, 1.0)
+}
+
+fn blend_bgra_overlay_cpu(
+    canvas_bgra: &mut [u8],
+    surface: (u32, u32),
+    video_bgra: &[u8],
+    src_size: (u32, u32),
+    overlay: VideoOverlayRect,
+) -> Option<[u32; 4]> {
+    let bounds = overlay.clamped_pixel_bounds(surface)?;
+    if src_size.0 == 0 || src_size.1 == 0 {
+        return None;
+    }
+    let opacity = overlay.opacity.clamp(0.0, 1.0);
+    if opacity <= 0.0 {
+        return Some(bounds);
+    }
+    let norm_radii = normalize_radii(overlay.clip, overlay.radii);
+    let dst_w = (overlay.dst[2] - overlay.dst[0]).max(1e-6);
+    let dst_h = (overlay.dst[3] - overlay.dst[1]).max(1e-6);
+    let sx_scale = src_size.0 as f32 / dst_w;
+    let sy_scale = src_size.1 as f32 / dst_h;
+    let max_x = (src_size.0 - 1) as f32;
+    let max_y = (src_size.1 - 1) as f32;
+    let surf_w = surface.0 as usize;
+    let src_w = src_size.0 as usize;
+    let [left, top, right, bottom] = bounds;
+
+    for y in top..bottom {
+        let py = y as f32 + 0.5;
+        if py < overlay.clip[1] || py > overlay.clip[3] {
+            continue;
+        }
+        let fy = ((py - overlay.dst[1]) * sy_scale - 0.5).clamp(0.0, max_y);
+        let y0 = fy.floor() as usize;
+        let y1 = (y0 + 1).min(src_size.1 as usize - 1);
+        let wy = fy - y0 as f32;
+        let row0 = y0 * src_w * 4;
+        let row1 = y1 * src_w * 4;
+        for x in left..right {
+            let px = x as f32 + 0.5;
+            if px < overlay.clip[0] || px > overlay.clip[2] {
+                continue;
+            }
+            let cov = rounded_rect_coverage_cpu(px, py, overlay.clip, norm_radii);
+            let alpha = opacity * cov;
+            if alpha <= 0.0 {
+                continue;
+            }
+            let fx = ((px - overlay.dst[0]) * sx_scale - 0.5).clamp(0.0, max_x);
+            let x0 = fx.floor() as usize;
+            let x1 = (x0 + 1).min(src_w - 1);
+            let wx = fx - x0 as f32;
+            let p00 = &video_bgra[row0 + x0 * 4..row0 + x0 * 4 + 4];
+            let p10 = &video_bgra[row0 + x1 * 4..row0 + x1 * 4 + 4];
+            let p01 = &video_bgra[row1 + x0 * 4..row1 + x0 * 4 + 4];
+            let p11 = &video_bgra[row1 + x1 * 4..row1 + x1 * 4 + 4];
+            let mut sample = [0.0f32; 3];
+            for c in 0..3 {
+                let top_c = f32::from(p00[c]) * (1.0 - wx) + f32::from(p10[c]) * wx;
+                let bot_c = f32::from(p01[c]) * (1.0 - wx) + f32::from(p11[c]) * wx;
+                sample[c] = (top_c * (1.0 - wy) + bot_c * wy) / 255.0;
+            }
+            let at = (y as usize * surf_w + x as usize) * 4;
+            let dst = [
+                f32::from(canvas_bgra[at]) / 255.0,
+                f32::from(canvas_bgra[at + 1]) / 255.0,
+                f32::from(canvas_bgra[at + 2]) / 255.0,
+                f32::from(canvas_bgra[at + 3]) / 255.0,
+            ];
+            let src = [sample[0] * alpha, sample[1] * alpha, sample[2] * alpha];
+            let out = match overlay.blend {
+                VideoOverlayBlend::SourceOver => {
+                    let inv = 1.0 - alpha;
+                    [
+                        src[0] + dst[0] * inv,
+                        src[1] + dst[1] * inv,
+                        src[2] + dst[2] * inv,
+                        alpha + dst[3] * inv,
+                    ]
+                }
+                VideoOverlayBlend::UnderCanvas => {
+                    let inv = 1.0 - dst[3];
+                    [
+                        src[0] * inv + dst[0],
+                        src[1] * inv + dst[1],
+                        src[2] * inv + dst[2],
+                        alpha * inv + dst[3],
+                    ]
+                }
+            };
+            for c in 0..4 {
+                canvas_bgra[at + c] = (out[c].clamp(0.0, 1.0) * 255.0).round() as u8;
+            }
+        }
+    }
+    Some(bounds)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HdrTransfer {
@@ -1791,6 +2319,37 @@ impl Nv12ColorSpace {
         out[8..16].copy_from_slice(&curve[..8]);
         out
     }
+
+    fn shader_constants_overlay(
+        self,
+        crop: Nv12Rect,
+        coded: (u32, u32),
+        overlay: VideoOverlayRect,
+        ten_bit_p010: bool,
+        peak_nits: f32,
+    ) -> [[f32; 4]; NV12_CBUFFER_ROWS] {
+        let mut out = self.shader_constants(
+            crop,
+            coded,
+            (crop.width, crop.height),
+            ten_bit_p010,
+            peak_nits,
+        );
+        let dst_w = (overlay.dst[2] - overlay.dst[0]).max(1e-6);
+        let dst_h = (overlay.dst[3] - overlay.dst[1]).max(1e-6);
+        let scale_x = crop.width as f32 / dst_w;
+        let scale_y = crop.height as f32 / dst_h;
+        let scaled = (dst_w - crop.width as f32).abs() > 1e-3
+            || (dst_h - crop.height as f32).abs() > 1e-3
+            || overlay.dst[0].fract().abs() > 1e-3
+            || overlay.dst[1].fract().abs() > 1e-3;
+        out[4] = [scale_x, scale_y, if scaled { 1.0 } else { 0.0 }, 0.0];
+        out[16] = overlay.dst;
+        out[17] = overlay.clip;
+        out[18] = normalize_radii(overlay.clip, overlay.radii);
+        out[19] = [overlay.opacity.clamp(0.0, 1.0), 1.0, 0.0, 0.0];
+        out
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1820,6 +2379,10 @@ cbuffer Matrix : register(b0) {
     float4 uv_clamp;
     float4 hdr_params;
     float4 curve[8];
+    float4 dst_rect;
+    float4 clip_rect;
+    float4 radii;
+    float4 overlay_opt;
 };
 Texture2D<float> luma : register(t0);
 Texture2D<float2> chroma : register(t1);
@@ -1828,6 +2391,18 @@ SamplerState between : register(s0);
 float4 vertices(uint id : SV_VertexID) : SV_Position {
     float2 at = float2((id << 1) & 2, id & 2);
     return float4(at * float2(2, -2) + float2(-1, 1), 0, 1);
+}
+
+float rounded_rect_coverage(float2 p, float4 box, float4 r) {
+    float2 center = 0.5 * (box.xy + box.zw);
+    float2 half_size = 0.5 * (box.zw - box.xy);
+    float2 q = p - center;
+    float rad = (q.x < 0.0)
+        ? ((q.y < 0.0) ? r.x : r.w)
+        : ((q.y < 0.0) ? r.y : r.z);
+    float2 d = abs(q) - (half_size - rad);
+    float dist = length(max(d, 0.0)) + min(max(d.x, d.y), 0.0) - rad;
+    return saturate(0.5 - dist);
 }
 
 float hdr_gain(float x) {
@@ -1867,7 +2442,14 @@ float hlg_inv_oetf_ch(float v) {
 }
 
 float4 pixels(float4 at : SV_Position) : SV_Target {
-    float2 spot = at.xy * scale.xy + frame.xy;
+    float2 local = at.xy;
+    if (overlay_opt.y > 0.5) {
+        if (at.x < clip_rect.x || at.x > clip_rect.z || at.y < clip_rect.y || at.y > clip_rect.w) {
+            discard;
+        }
+        local = at.xy - dst_rect.xy;
+    }
+    float2 spot = local * scale.xy + frame.xy;
     float y_sample;
     if (scale.z > 0.5) {
         float2 clamped = clamp(spot, clamp_box.xy, clamp_box.zw);
@@ -1916,6 +2498,11 @@ float4 pixels(float4 at : SV_Position) : SV_Target {
             c.g <= 0.0031308 ? 12.92 * c.g : 1.055 * pow(c.g, 1.0 / 2.4) - 0.055,
             c.b <= 0.0031308 ? 12.92 * c.b : 1.055 * pow(c.b, 1.0 / 2.4) - 0.055
         );
+    }
+    if (overlay_opt.y > 0.5) {
+        float alpha = saturate(overlay_opt.x) * rounded_rect_coverage(at.xy, clip_rect, radii);
+        if (alpha <= 0.0) discard;
+        return float4(rgb * alpha, alpha);
     }
     return float4(rgb, 1);
 }
@@ -2310,6 +2897,8 @@ struct Nv12GpuPipeline {
     ps: ID3D11PixelShader,
     sampler: ID3D11SamplerState,
     cbuffer: ID3D11Buffer,
+    blend_source_over: ID3D11BlendState,
+    blend_under_canvas: ID3D11BlendState,
 }
 
 impl Nv12GpuPipeline {
@@ -2320,6 +2909,8 @@ impl Nv12GpuPipeline {
         let mut ps = None;
         let mut sampler = None;
         let mut cbuffer = None;
+        let mut blend_source_over = None;
+        let mut blend_under_canvas = None;
         let sampler_desc = D3D11_SAMPLER_DESC {
             Filter: D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT,
             AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
@@ -2335,7 +2926,23 @@ impl Nv12GpuPipeline {
             BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
             ..Default::default()
         };
-        // safety: bytecode slices and descriptor structs outlive each Direct3D create call
+        let make_blend = |src, dst| {
+            let mut desc = D3D11_BLEND_DESC::default();
+            desc.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
+                BlendEnable: true.into(),
+                SrcBlend: src,
+                DestBlend: dst,
+                BlendOp: D3D11_BLEND_OP_ADD,
+                SrcBlendAlpha: src,
+                DestBlendAlpha: dst,
+                BlendOpAlpha: D3D11_BLEND_OP_ADD,
+                RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
+            };
+            desc
+        };
+        let over_desc = make_blend(D3D11_BLEND_ONE, D3D11_BLEND_INV_SRC_ALPHA);
+        let under_desc = make_blend(D3D11_BLEND_INV_DEST_ALPHA, D3D11_BLEND_ONE);
+        // safety: bytecode slices and descriptor structs outlive each direct3d create call
         unsafe {
             device
                 .CreateVertexShader(&vs_bytes, None, Some(&mut vs))
@@ -2349,12 +2956,22 @@ impl Nv12GpuPipeline {
             device
                 .CreateBuffer(&cbuf_desc, None, Some(&mut cbuffer))
                 .map_err(failed("nv12 constant buffer creation failed"))?;
+            device
+                .CreateBlendState(&over_desc, Some(&mut blend_source_over))
+                .map_err(failed("nv12 source-over blend state creation failed"))?;
+            device
+                .CreateBlendState(&under_desc, Some(&mut blend_under_canvas))
+                .map_err(failed("nv12 under-canvas blend state creation failed"))?;
         }
         Ok(Self {
             vs: vs.ok_or_else(|| "Direct3D returned no vertex shader".to_string())?,
             ps: ps.ok_or_else(|| "Direct3D returned no pixel shader".to_string())?,
             sampler: sampler.ok_or_else(|| "Direct3D returned no sampler".to_string())?,
             cbuffer: cbuffer.ok_or_else(|| "Direct3D returned no constant buffer".to_string())?,
+            blend_source_over: blend_source_over
+                .ok_or_else(|| "Direct3D returned no source-over blend state".to_string())?,
+            blend_under_canvas: blend_under_canvas
+                .ok_or_else(|| "Direct3D returned no under-canvas blend state".to_string())?,
         })
     }
 
@@ -2366,6 +2983,34 @@ impl Nv12GpuPipeline {
         rtv: &ID3D11RenderTargetView,
         (width, height): (u32, u32),
     ) {
+        self.draw_rtv_rect(
+            context,
+            (y_srv, uv_srv),
+            rows,
+            rtv,
+            [0, 0, width, height],
+            None,
+        );
+    }
+
+    fn draw_rtv_rect(
+        &self,
+        context: &ID3D11DeviceContext,
+        (y_srv, uv_srv): (&ID3D11ShaderResourceView, &ID3D11ShaderResourceView),
+        rows: &[[f32; 4]; NV12_CBUFFER_ROWS],
+        rtv: &ID3D11RenderTargetView,
+        viewport_rect: [u32; 4],
+        blend: Option<VideoOverlayBlend>,
+    ) {
+        let [left, top, right, bottom] = viewport_rect;
+        if left >= right || top >= bottom {
+            return;
+        }
+        let blend_state = match blend {
+            Some(VideoOverlayBlend::SourceOver) => Some(&self.blend_source_over),
+            Some(VideoOverlayBlend::UnderCanvas) => Some(&self.blend_under_canvas),
+            None => None,
+        };
         // safety: rtv is a valid render target view and shader resources stay bound only during draw
         unsafe {
             context.UpdateSubresource(&self.cbuffer, 0, None, rows.as_ptr().cast(), 0, 0);
@@ -2376,14 +3021,18 @@ impl Nv12GpuPipeline {
             context.PSSetConstantBuffers(0, Some(&[Some(self.cbuffer.clone())]));
             context.PSSetShaderResources(0, Some(&[Some(y_srv.clone()), Some(uv_srv.clone())]));
             context.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+            context.OMSetBlendState(blend_state, None, 0xffff_ffff);
             context.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
             context.RSSetViewports(Some(&[D3D11_VIEWPORT {
-                Width: width as f32,
-                Height: height as f32,
+                TopLeftX: left as f32,
+                TopLeftY: top as f32,
+                Width: (right - left) as f32,
+                Height: (bottom - top) as f32,
+                MinDepth: 0.0,
                 MaxDepth: 1.0,
-                ..Default::default()
             }]));
             context.Draw(3, 0);
+            context.OMSetBlendState(None, None, 0xffff_ffff);
             context.PSSetShaderResources(0, Some(&[None, None]));
             context.OMSetRenderTargets(None, None);
         }
@@ -2642,6 +3291,7 @@ impl Nv12Converter {
             target_size,
             false,
         )
+        .map(|(_, srvs)| srvs)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2655,29 +3305,497 @@ impl Nv12Converter {
         target: &ID3D11Texture2D,
         target_size: (u32, u32),
         cache_rtv: bool,
-    ) -> Result<Option<(ID3D11ShaderResourceView, ID3D11ShaderResourceView)>, String> {
+    ) -> Result<
+        (
+            Nv12ConvertBackend,
+            Option<(ID3D11ShaderResourceView, ID3D11ShaderResourceView)>,
+        ),
+        String,
+    > {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         // safety: reads immutable texture metadata into a local struct
         unsafe { source_nv12.GetDesc(&mut desc) };
         let is_p010 = desc.Format == DXGI_FORMAT_P010;
         let rows = space.shader_constants(crop, coded, target_size, is_p010, DEFAULT_HDR_PEAK_NITS);
-        let (newly_created, y_srv, uv_srv) = if let Some((y, uv)) = cached_srvs {
-            self.srv_cache_hits = self.srv_cache_hits.saturating_add(1);
-            (None, y.clone(), uv.clone())
-        } else {
-            let (y_fmt, uv_fmt) = if is_p010 {
-                (DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16G16_UNORM)
-            } else {
-                (DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM)
-            };
-            let y_srv = create_plane_srv(device, source_nv12, y_fmt)?;
-            let uv_srv = create_plane_srv(device, source_nv12, uv_fmt)?;
-            (Some((y_srv.clone(), uv_srv.clone())), y_srv, uv_srv)
-        };
+        let (newly_created, y_srv, uv_srv) =
+            self.resolve_gpu_plane_srvs(device, source_nv12, cached_srvs, is_p010)?;
         let rtv = self.resolve_rtv(device, target, cache_rtv)?;
         let pipeline = self.ensure_pipeline(device)?;
         pipeline.draw_rtv(context, (&y_srv, &uv_srv), &rows, &rtv, target_size);
-        Ok(newly_created)
+        let backend = if is_p010 {
+            Nv12ConvertBackend::GpuP010
+        } else {
+            Nv12ConvertBackend::GpuNv12
+        };
+        Ok((backend, newly_created))
+    }
+
+    // renders a gpu nv12 or p010 texture straight onto a destination rect inside target with zero readback
+    #[allow(clippy::too_many_arguments)]
+    fn composite_gpu_texture_overlay(
+        &mut self,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        source_nv12: &ID3D11Texture2D,
+        cached_srvs: Option<&(ID3D11ShaderResourceView, ID3D11ShaderResourceView)>,
+        (coded, crop, space): ((u32, u32), Nv12Rect, Nv12ColorSpace),
+        target: &ID3D11Texture2D,
+        surface: (u32, u32),
+        overlay: VideoOverlayRect,
+        cache_rtv: bool,
+    ) -> Result<
+        (
+            Nv12ConvertBackend,
+            Option<(ID3D11ShaderResourceView, ID3D11ShaderResourceView)>,
+        ),
+        String,
+    > {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        // safety: reads immutable texture metadata into a local struct
+        unsafe { source_nv12.GetDesc(&mut desc) };
+        let is_p010 = desc.Format == DXGI_FORMAT_P010;
+        let backend = if is_p010 {
+            Nv12ConvertBackend::GpuP010
+        } else {
+            Nv12ConvertBackend::GpuNv12
+        };
+        let Some(viewport_rect) = overlay.clamped_pixel_bounds(surface) else {
+            return Ok((backend, None));
+        };
+        let rows =
+            space.shader_constants_overlay(crop, coded, overlay, is_p010, DEFAULT_HDR_PEAK_NITS);
+        let (newly_created, y_srv, uv_srv) =
+            self.resolve_gpu_plane_srvs(device, source_nv12, cached_srvs, is_p010)?;
+        let rtv = self.resolve_rtv(device, target, cache_rtv)?;
+        let pipeline = self.ensure_pipeline(device)?;
+        pipeline.draw_rtv_rect(
+            context,
+            (&y_srv, &uv_srv),
+            &rows,
+            &rtv,
+            viewport_rect,
+            Some(overlay.blend),
+        );
+        Ok((backend, newly_created))
+    }
+
+    fn resolve_gpu_plane_srvs(
+        &mut self,
+        device: &ID3D11Device,
+        source_nv12: &ID3D11Texture2D,
+        cached_srvs: Option<&Nv12SrvPair>,
+        is_p010: bool,
+    ) -> Result<ResolvedPlaneSrvs, String> {
+        if let Some((y, uv)) = cached_srvs {
+            self.srv_cache_hits = self.srv_cache_hits.saturating_add(1);
+            return Ok((None, y.clone(), uv.clone()));
+        }
+        let (y_fmt, uv_fmt) = if is_p010 {
+            (DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16G16_UNORM)
+        } else {
+            (DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM)
+        };
+        let y_srv = create_plane_srv(device, source_nv12, y_fmt)?;
+        let uv_srv = create_plane_srv(device, source_nv12, uv_fmt)?;
+        Ok((Some((y_srv.clone(), uv_srv.clone())), y_srv, uv_srv))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn composite_nv12_planes_overlay(
+        &mut self,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        y_plane: &[u8],
+        y_stride: usize,
+        uv_plane: &[u8],
+        uv_stride: usize,
+        coded: (u32, u32),
+        crop: Nv12Rect,
+        space: Nv12ColorSpace,
+        target: &ID3D11Texture2D,
+        surface: (u32, u32),
+        overlay: VideoOverlayRect,
+    ) -> Result<VideoOverlayResult, String> {
+        let reason = overlay
+            .fallback_reason()
+            .or(self.force_cpu.then_some(VideoOverlayFallback::ForcedCpu));
+        if reason.is_none() {
+            match self.try_composite_nv12_planes_gpu(
+                device, context, y_plane, y_stride, uv_plane, uv_stride, coded, crop, space,
+                target, surface, overlay,
+            ) {
+                Ok(backend) => {
+                    return Ok(VideoOverlayResult {
+                        backend,
+                        zero_readback: true,
+                        fallback: None,
+                    });
+                }
+                Err(_) => {
+                    let bgra = convert_nv12_to_bgra_cpu(
+                        y_plane, y_stride, uv_plane, uv_stride, coded, crop, space,
+                    )?;
+                    composite_bgra_onto_texture_cpu(
+                        device,
+                        context,
+                        target,
+                        surface,
+                        &bgra,
+                        (crop.width, crop.height),
+                        overlay,
+                    )?;
+                    return Ok(VideoOverlayResult {
+                        backend: Nv12ConvertBackend::CpuFallback,
+                        zero_readback: false,
+                        fallback: Some(VideoOverlayFallback::ShaderUnavailable),
+                    });
+                }
+            }
+        }
+        let bgra =
+            convert_nv12_to_bgra_cpu(y_plane, y_stride, uv_plane, uv_stride, coded, crop, space)?;
+        composite_bgra_onto_texture_cpu(
+            device,
+            context,
+            target,
+            surface,
+            &bgra,
+            (crop.width, crop.height),
+            overlay,
+        )?;
+        Ok(VideoOverlayResult {
+            backend: Nv12ConvertBackend::CpuFallback,
+            zero_readback: false,
+            fallback: reason,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_composite_nv12_planes_gpu(
+        &mut self,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        y_plane: &[u8],
+        y_stride: usize,
+        uv_plane: &[u8],
+        uv_stride: usize,
+        coded: (u32, u32),
+        crop: Nv12Rect,
+        space: Nv12ColorSpace,
+        target: &ID3D11Texture2D,
+        surface: (u32, u32),
+        overlay: VideoOverlayRect,
+    ) -> Result<Nv12ConvertBackend, String> {
+        let _ = self.ensure_pipeline(device)?;
+        let Some(viewport_rect) = overlay.clamped_pixel_bounds(surface) else {
+            return Ok(Nv12ConvertBackend::GpuNv12);
+        };
+        let rows =
+            space.shader_constants_overlay(crop, coded, overlay, false, DEFAULT_HDR_PEAK_NITS);
+        let (backend, y_srv, uv_srv) = self.upload_nv12_planes(
+            device, context, y_plane, y_stride, uv_plane, uv_stride, coded,
+        )?;
+        let rtv = self.resolve_rtv(device, target, true)?;
+        let pipeline = self.ensure_pipeline(device)?;
+        pipeline.draw_rtv_rect(
+            context,
+            (&y_srv, &uv_srv),
+            &rows,
+            &rtv,
+            viewport_rect,
+            Some(overlay.blend),
+        );
+        Ok(backend)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn composite_p010_planes_overlay(
+        &mut self,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        y_plane: &[u16],
+        y_stride: usize,
+        uv_plane: &[u16],
+        uv_stride: usize,
+        coded: (u32, u32),
+        crop: Nv12Rect,
+        space: Nv12ColorSpace,
+        peak_nits: f32,
+        target: &ID3D11Texture2D,
+        surface: (u32, u32),
+        overlay: VideoOverlayRect,
+    ) -> Result<VideoOverlayResult, String> {
+        let reason = overlay
+            .fallback_reason()
+            .or(self.force_cpu.then_some(VideoOverlayFallback::ForcedCpu));
+        if reason.is_none() {
+            match self.try_composite_p010_planes_gpu(
+                device, context, y_plane, y_stride, uv_plane, uv_stride, coded, crop, space,
+                peak_nits, target, surface, overlay,
+            ) {
+                Ok(backend) => {
+                    return Ok(VideoOverlayResult {
+                        backend,
+                        zero_readback: true,
+                        fallback: None,
+                    });
+                }
+                Err(_) => {
+                    let bgra = convert_p010_to_bgra_cpu(
+                        y_plane, y_stride, uv_plane, uv_stride, coded, crop, space, peak_nits,
+                    )?;
+                    composite_bgra_onto_texture_cpu(
+                        device,
+                        context,
+                        target,
+                        surface,
+                        &bgra,
+                        (crop.width, crop.height),
+                        overlay,
+                    )?;
+                    return Ok(VideoOverlayResult {
+                        backend: Nv12ConvertBackend::CpuFallback,
+                        zero_readback: false,
+                        fallback: Some(VideoOverlayFallback::ShaderUnavailable),
+                    });
+                }
+            }
+        }
+        let bgra = convert_p010_to_bgra_cpu(
+            y_plane, y_stride, uv_plane, uv_stride, coded, crop, space, peak_nits,
+        )?;
+        composite_bgra_onto_texture_cpu(
+            device,
+            context,
+            target,
+            surface,
+            &bgra,
+            (crop.width, crop.height),
+            overlay,
+        )?;
+        Ok(VideoOverlayResult {
+            backend: Nv12ConvertBackend::CpuFallback,
+            zero_readback: false,
+            fallback: reason,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_composite_p010_planes_gpu(
+        &mut self,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        y_plane: &[u16],
+        y_stride: usize,
+        uv_plane: &[u16],
+        uv_stride: usize,
+        coded: (u32, u32),
+        crop: Nv12Rect,
+        space: Nv12ColorSpace,
+        peak_nits: f32,
+        target: &ID3D11Texture2D,
+        surface: (u32, u32),
+        overlay: VideoOverlayRect,
+    ) -> Result<Nv12ConvertBackend, String> {
+        let _ = self.ensure_pipeline(device)?;
+        let Some(viewport_rect) = overlay.clamped_pixel_bounds(surface) else {
+            return Ok(Nv12ConvertBackend::GpuP010);
+        };
+        let rows = space.shader_constants_overlay(crop, coded, overlay, true, peak_nits);
+        let (backend, y_srv, uv_srv) = self.upload_p010_planes(
+            device, context, y_plane, y_stride, uv_plane, uv_stride, coded,
+        )?;
+        let rtv = self.resolve_rtv(device, target, true)?;
+        let pipeline = self.ensure_pipeline(device)?;
+        pipeline.draw_rtv_rect(
+            context,
+            (&y_srv, &uv_srv),
+            &rows,
+            &rtv,
+            viewport_rect,
+            Some(overlay.blend),
+        );
+        Ok(backend)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn upload_nv12_planes(
+        &mut self,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        y_plane: &[u8],
+        y_stride: usize,
+        uv_plane: &[u8],
+        uv_stride: usize,
+        coded: (u32, u32),
+    ) -> Result<
+        (
+            Nv12ConvertBackend,
+            ID3D11ShaderResourceView,
+            ID3D11ShaderResourceView,
+        ),
+        String,
+    > {
+        let cache = self.ensure_upload_cache(device, coded)?;
+        Ok(match cache {
+            Nv12UploadCache::SingleNv12 {
+                texture,
+                y_srv,
+                uv_srv,
+                packed,
+                ..
+            } => {
+                let w = coded.0 as usize;
+                let h = coded.1 as usize;
+                let uv_h = h / 2;
+                let total = w * (h + uv_h);
+                packed.clear();
+                packed.reserve(total);
+                for row in 0..h {
+                    packed.extend_from_slice(&y_plane[row * y_stride..row * y_stride + w]);
+                }
+                for row in 0..uv_h {
+                    packed.extend_from_slice(&uv_plane[row * uv_stride..row * uv_stride + w]);
+                }
+                // safety: packed holds tightly-packed y followed immediately by uv at pitch coded.0
+                unsafe {
+                    context.UpdateSubresource(
+                        &*texture,
+                        0,
+                        None,
+                        packed.as_ptr().cast(),
+                        coded.0,
+                        0,
+                    );
+                }
+                (Nv12ConvertBackend::GpuNv12, y_srv.clone(), uv_srv.clone())
+            }
+            Nv12UploadCache::SplitPlanes {
+                y_tex,
+                uv_tex,
+                y_srv,
+                uv_srv,
+                ..
+            } => {
+                // safety: y_plane and uv_plane were validated against coded dimensions and strides
+                unsafe {
+                    context.UpdateSubresource(
+                        &*y_tex,
+                        0,
+                        None,
+                        y_plane.as_ptr().cast(),
+                        y_stride as u32,
+                        0,
+                    );
+                    context.UpdateSubresource(
+                        &*uv_tex,
+                        0,
+                        None,
+                        uv_plane.as_ptr().cast(),
+                        uv_stride as u32,
+                        0,
+                    );
+                }
+                (
+                    Nv12ConvertBackend::GpuSplitPlanes,
+                    y_srv.clone(),
+                    uv_srv.clone(),
+                )
+            }
+            Nv12UploadCache::SingleP010 { .. } | Nv12UploadCache::SplitP010 { .. } => {
+                unreachable!("ensure_upload_cache selects 8-bit nv12 cache")
+            }
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn upload_p010_planes(
+        &mut self,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        y_plane: &[u16],
+        y_stride: usize,
+        uv_plane: &[u16],
+        uv_stride: usize,
+        coded: (u32, u32),
+    ) -> Result<
+        (
+            Nv12ConvertBackend,
+            ID3D11ShaderResourceView,
+            ID3D11ShaderResourceView,
+        ),
+        String,
+    > {
+        let cache = self.ensure_p010_upload_cache(device, coded)?;
+        Ok(match cache {
+            Nv12UploadCache::SingleP010 {
+                texture,
+                y_srv,
+                uv_srv,
+                packed,
+                ..
+            } => {
+                let w = coded.0 as usize;
+                let h = coded.1 as usize;
+                let uv_h = h / 2;
+                let total = w * (h + uv_h);
+                packed.clear();
+                packed.reserve(total);
+                for row in 0..h {
+                    packed.extend_from_slice(&y_plane[row * y_stride..row * y_stride + w]);
+                }
+                for row in 0..uv_h {
+                    packed.extend_from_slice(&uv_plane[row * uv_stride..row * uv_stride + w]);
+                }
+                // safety: packed holds tightly-packed u16 y followed by uv at pitch coded.0 * 2
+                unsafe {
+                    context.UpdateSubresource(
+                        &*texture,
+                        0,
+                        None,
+                        packed.as_ptr().cast(),
+                        coded.0 * 2,
+                        0,
+                    );
+                }
+                (Nv12ConvertBackend::GpuP010, y_srv.clone(), uv_srv.clone())
+            }
+            Nv12UploadCache::SplitP010 {
+                y_tex,
+                uv_tex,
+                y_srv,
+                uv_srv,
+                ..
+            } => {
+                // safety: y_plane and uv_plane were validated against coded dimensions and strides
+                unsafe {
+                    context.UpdateSubresource(
+                        &*y_tex,
+                        0,
+                        None,
+                        y_plane.as_ptr().cast(),
+                        (y_stride * 2) as u32,
+                        0,
+                    );
+                    context.UpdateSubresource(
+                        &*uv_tex,
+                        0,
+                        None,
+                        uv_plane.as_ptr().cast(),
+                        (uv_stride * 2) as u32,
+                        0,
+                    );
+                }
+                (
+                    Nv12ConvertBackend::GpuSplitPlanes,
+                    y_srv.clone(),
+                    uv_srv.clone(),
+                )
+            }
+            Nv12UploadCache::SingleNv12 { .. } | Nv12UploadCache::SplitPlanes { .. } => {
+                unreachable!("ensure_p010_upload_cache selects 10-bit p010 cache")
+            }
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2757,78 +3875,9 @@ impl Nv12Converter {
         // initialize pipeline before allocating upload textures so shader failures exit early
         let _ = self.ensure_pipeline(device)?;
         let rows = space.shader_constants(crop, coded, target_size, false, DEFAULT_HDR_PEAK_NITS);
-        let (backend, y_srv, uv_srv) = {
-            let cache = self.ensure_upload_cache(device, coded)?;
-            match cache {
-                Nv12UploadCache::SingleNv12 {
-                    texture,
-                    y_srv,
-                    uv_srv,
-                    packed,
-                    ..
-                } => {
-                    let w = coded.0 as usize;
-                    let h = coded.1 as usize;
-                    let uv_h = h / 2;
-                    let total = w * (h + uv_h);
-                    packed.clear();
-                    packed.reserve(total);
-                    for row in 0..h {
-                        packed.extend_from_slice(&y_plane[row * y_stride..row * y_stride + w]);
-                    }
-                    for row in 0..uv_h {
-                        packed.extend_from_slice(&uv_plane[row * uv_stride..row * uv_stride + w]);
-                    }
-                    // safety: packed holds tightly-packed y followed immediately by uv at pitch coded.0
-                    unsafe {
-                        context.UpdateSubresource(
-                            &*texture,
-                            0,
-                            None,
-                            packed.as_ptr().cast(),
-                            coded.0,
-                            0,
-                        );
-                    }
-                    (Nv12ConvertBackend::GpuNv12, y_srv.clone(), uv_srv.clone())
-                }
-                Nv12UploadCache::SplitPlanes {
-                    y_tex,
-                    uv_tex,
-                    y_srv,
-                    uv_srv,
-                    ..
-                } => {
-                    // safety: y_plane and uv_plane were validated against coded dimensions and strides
-                    unsafe {
-                        context.UpdateSubresource(
-                            &*y_tex,
-                            0,
-                            None,
-                            y_plane.as_ptr().cast(),
-                            y_stride as u32,
-                            0,
-                        );
-                        context.UpdateSubresource(
-                            &*uv_tex,
-                            0,
-                            None,
-                            uv_plane.as_ptr().cast(),
-                            uv_stride as u32,
-                            0,
-                        );
-                    }
-                    (
-                        Nv12ConvertBackend::GpuSplitPlanes,
-                        y_srv.clone(),
-                        uv_srv.clone(),
-                    )
-                }
-                Nv12UploadCache::SingleP010 { .. } | Nv12UploadCache::SplitP010 { .. } => {
-                    unreachable!("ensure_upload_cache selects 8-bit nv12 cache")
-                }
-            }
-        };
+        let (backend, y_srv, uv_srv) = self.upload_nv12_planes(
+            device, context, y_plane, y_stride, uv_plane, uv_stride, coded,
+        )?;
         let rtv = self.resolve_rtv(device, target, true)?;
         let pipeline = self.ensure_pipeline(device)?;
         pipeline.draw_rtv(context, (&y_srv, &uv_srv), &rows, &rtv, target_size);
@@ -2915,83 +3964,58 @@ impl Nv12Converter {
     ) -> Result<Nv12ConvertBackend, String> {
         let _ = self.ensure_pipeline(device)?;
         let rows = space.shader_constants(crop, coded, target_size, true, peak_nits);
-        let (backend, y_srv, uv_srv) = {
-            let cache = self.ensure_p010_upload_cache(device, coded)?;
-            match cache {
-                Nv12UploadCache::SingleP010 {
-                    texture,
-                    y_srv,
-                    uv_srv,
-                    packed,
-                    ..
-                } => {
-                    let w = coded.0 as usize;
-                    let h = coded.1 as usize;
-                    let uv_h = h / 2;
-                    let total = w * (h + uv_h);
-                    packed.clear();
-                    packed.reserve(total);
-                    for row in 0..h {
-                        packed.extend_from_slice(&y_plane[row * y_stride..row * y_stride + w]);
-                    }
-                    for row in 0..uv_h {
-                        packed.extend_from_slice(&uv_plane[row * uv_stride..row * uv_stride + w]);
-                    }
-                    // safety: packed holds tightly-packed u16 y followed by uv at pitch coded.0 * 2
-                    unsafe {
-                        context.UpdateSubresource(
-                            &*texture,
-                            0,
-                            None,
-                            packed.as_ptr().cast(),
-                            coded.0 * 2,
-                            0,
-                        );
-                    }
-                    (Nv12ConvertBackend::GpuP010, y_srv.clone(), uv_srv.clone())
-                }
-                Nv12UploadCache::SplitP010 {
-                    y_tex,
-                    uv_tex,
-                    y_srv,
-                    uv_srv,
-                    ..
-                } => {
-                    // safety: y_plane and uv_plane were validated against coded dimensions and strides
-                    unsafe {
-                        context.UpdateSubresource(
-                            &*y_tex,
-                            0,
-                            None,
-                            y_plane.as_ptr().cast(),
-                            (y_stride * 2) as u32,
-                            0,
-                        );
-                        context.UpdateSubresource(
-                            &*uv_tex,
-                            0,
-                            None,
-                            uv_plane.as_ptr().cast(),
-                            (uv_stride * 2) as u32,
-                            0,
-                        );
-                    }
-                    (
-                        Nv12ConvertBackend::GpuSplitPlanes,
-                        y_srv.clone(),
-                        uv_srv.clone(),
-                    )
-                }
-                Nv12UploadCache::SingleNv12 { .. } | Nv12UploadCache::SplitPlanes { .. } => {
-                    unreachable!("ensure_p010_upload_cache selects 10-bit p010 cache")
-                }
-            }
-        };
+        let (backend, y_srv, uv_srv) = self.upload_p010_planes(
+            device, context, y_plane, y_stride, uv_plane, uv_stride, coded,
+        )?;
         let rtv = self.resolve_rtv(device, target, true)?;
         let pipeline = self.ensure_pipeline(device)?;
         pipeline.draw_rtv(context, (&y_srv, &uv_srv), &rows, &rtv, target_size);
         Ok(backend)
     }
+}
+
+fn composite_bgra_onto_texture_cpu(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    target: &ID3D11Texture2D,
+    surface: (u32, u32),
+    video_bgra: &[u8],
+    src_size: (u32, u32),
+    overlay: VideoOverlayRect,
+) -> Result<(), String> {
+    let mut canvas = readback_texture_bgra(device, context, target, surface)?;
+    let Some([left, top, right, bottom]) =
+        blend_bgra_overlay_cpu(&mut canvas, surface, video_bgra, src_size, overlay)
+    else {
+        return Ok(());
+    };
+    let row_bytes = (right - left) as usize * 4;
+    let surf_stride = surface.0 as usize * 4;
+    let mut patch = vec![0u8; row_bytes * (bottom - top) as usize];
+    for (dst_row, y) in patch.chunks_exact_mut(row_bytes).zip(top..bottom) {
+        let start = y as usize * surf_stride + left as usize * 4;
+        dst_row.copy_from_slice(&canvas[start..start + row_bytes]);
+    }
+    let region = D3D11_BOX {
+        left,
+        top,
+        front: 0,
+        right,
+        bottom,
+        back: 1,
+    };
+    // safety: patch holds contiguous bgra rows matching region bounds inside target
+    unsafe {
+        context.UpdateSubresource(
+            target,
+            0,
+            Some(&region),
+            patch.as_ptr().cast(),
+            row_bytes as u32,
+            0,
+        );
+    }
+    Ok(())
 }
 
 // detached D3D11 WARP presenter for presenting rgba damage rects without creating an HWND
@@ -3084,11 +4108,11 @@ impl HeadlessD3d11Presenter {
                 res
             };
             match converted {
-                Ok(Some(srvs)) => {
+                Ok((backend, Some(srvs))) => {
                     self.0.opened[at].nv12_srvs = Some(srvs);
-                    Nv12ConvertBackend::GpuNv12
+                    backend
                 }
-                Ok(None) => Nv12ConvertBackend::GpuNv12,
+                Ok((backend, None)) => backend,
                 Err(_) => {
                     self.upload_surface_cpu_fallback(
                         surface,
@@ -3106,6 +4130,254 @@ impl HeadlessD3d11Presenter {
         };
         self.0.present_frame_texture(&frame, size)?;
         Ok(backend)
+    }
+
+    // composites a hardware video surface directly onto the current swapchain canvas frame rect
+    // without cpu pixel readback whenever unoccluded, falling back automatically otherwise
+    pub fn composite_video_surface_overlay(
+        &mut self,
+        surface: &Arc<dyn VideoSurface>,
+        overlay: VideoOverlayRect,
+    ) -> Result<VideoOverlayResult, String> {
+        let size = self.0.size;
+        self.0.ensure_surface_ready(size)?;
+        let frame = self
+            .0
+            .frame
+            .as_ref()
+            .ok_or_else(|| "no frame texture available".to_string())?
+            .clone();
+        let force_cpu = self
+            .0
+            .nv12
+            .as_ref()
+            .is_some_and(|converter| converter.force_cpu);
+        let fallback_reason = overlay.fallback_reason().or_else(|| {
+            if force_cpu {
+                Some(VideoOverlayFallback::ForcedCpu)
+            } else if surface.nv12_info().is_none() {
+                Some(VideoOverlayFallback::NonNv12Surface)
+            } else {
+                None
+            }
+        });
+        let result = if fallback_reason.is_none()
+            && let Some(nv12) = surface.nv12_info()
+        {
+            if let Some(at) = self.0.opened_at(surface) {
+                let texture = self.0.opened[at].texture.clone();
+                let mutex = self.0.opened[at].mutex.clone();
+                let cached_srvs = self.0.opened[at].nv12_srvs.clone();
+                let crop = Nv12Rect {
+                    left: nv12.crop[0],
+                    top: nv12.crop[1],
+                    width: nv12.crop[2],
+                    height: nv12.crop[3],
+                };
+                // safety: keyed mutex serializes decoder writes and presenter shader reads on key 0
+                let drawn = unsafe {
+                    mutex
+                        .AcquireSync(0, u32::MAX)
+                        .map_err(failed("a video frame stayed locked"))?;
+                    let res = self
+                        .0
+                        .nv12
+                        .get_or_insert_with(|| Box::new(Nv12Converter::default()))
+                        .composite_gpu_texture_overlay(
+                            &self.0.device,
+                            &self.0.context,
+                            &texture,
+                            cached_srvs.as_ref(),
+                            (nv12.coded, crop, nv12.color_space.into()),
+                            &frame,
+                            size,
+                            overlay,
+                            true,
+                        );
+                    mutex
+                        .ReleaseSync(0)
+                        .map_err(failed("a video frame could not be unlocked"))?;
+                    res
+                };
+                match drawn {
+                    Ok((backend, Some(srvs))) => {
+                        self.0.opened[at].nv12_srvs = Some(srvs);
+                        VideoOverlayResult {
+                            backend,
+                            zero_readback: true,
+                            fallback: None,
+                        }
+                    }
+                    Ok((backend, None)) => VideoOverlayResult {
+                        backend,
+                        zero_readback: true,
+                        fallback: None,
+                    },
+                    Err(_) => {
+                        self.composite_surface_overlay_cpu_fallback(
+                            surface,
+                            Some((crop.width, crop.height)),
+                            &frame,
+                            size,
+                            overlay,
+                        )?;
+                        VideoOverlayResult {
+                            backend: Nv12ConvertBackend::CpuFallback,
+                            zero_readback: false,
+                            fallback: Some(VideoOverlayFallback::ShaderUnavailable),
+                        }
+                    }
+                }
+            } else {
+                self.composite_surface_overlay_cpu_fallback(
+                    surface,
+                    Some((nv12.crop[2], nv12.crop[3])),
+                    &frame,
+                    size,
+                    overlay,
+                )?;
+                VideoOverlayResult {
+                    backend: Nv12ConvertBackend::CpuFallback,
+                    zero_readback: false,
+                    fallback: Some(VideoOverlayFallback::UnopenableSurface),
+                }
+            }
+        } else {
+            let src_size = surface.nv12_info().map(|info| (info.crop[2], info.crop[3]));
+            self.composite_surface_overlay_cpu_fallback(surface, src_size, &frame, size, overlay)?;
+            VideoOverlayResult {
+                backend: Nv12ConvertBackend::CpuFallback,
+                zero_readback: false,
+                fallback: fallback_reason,
+            }
+        };
+        self.0.present_frame_texture(&frame, size)?;
+        Ok(result)
+    }
+
+    fn composite_surface_overlay_cpu_fallback(
+        &mut self,
+        surface: &Arc<dyn VideoSurface>,
+        src_size: Option<(u32, u32)>,
+        frame: &ID3D11Texture2D,
+        surface_size: (u32, u32),
+        overlay: VideoOverlayRect,
+    ) -> Result<(), String> {
+        let bgra = surface.read()?;
+        let src_dim = src_size.unwrap_or_else(|| {
+            let w = (overlay.dst[2] - overlay.dst[0]).round().max(1.0) as u32;
+            let h = (overlay.dst[3] - overlay.dst[1]).round().max(1.0) as u32;
+            (w, h)
+        });
+        let expected_src = src_dim.0 as usize * src_dim.1 as usize * 4;
+        if bgra.len() < expected_src {
+            return Err("a video frame is short of its size".to_string());
+        }
+        composite_bgra_onto_texture_cpu(
+            &self.0.device,
+            &self.0.context,
+            frame,
+            surface_size,
+            &bgra,
+            src_dim,
+            overlay,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn composite_nv12_overlay(
+        &mut self,
+        y_plane: &[u8],
+        y_stride: usize,
+        uv_plane: &[u8],
+        uv_stride: usize,
+        coded: (u32, u32),
+        crop: Nv12Rect,
+        space: Nv12ColorSpace,
+        overlay: VideoOverlayRect,
+    ) -> Result<VideoOverlayResult, String> {
+        validate_nv12_planes(y_plane, y_stride, uv_plane, uv_stride, coded, crop)?;
+        let size = self.0.size;
+        self.0.ensure_surface_ready(size)?;
+        let frame = self
+            .0
+            .frame
+            .as_ref()
+            .ok_or_else(|| "no frame texture available".to_string())?
+            .clone();
+        let result = self
+            .0
+            .nv12
+            .get_or_insert_with(|| Box::new(Nv12Converter::default()))
+            .composite_nv12_planes_overlay(
+                &self.0.device,
+                &self.0.context,
+                y_plane,
+                y_stride,
+                uv_plane,
+                uv_stride,
+                coded,
+                crop,
+                space,
+                &frame,
+                size,
+                overlay,
+            )?;
+        self.0.present_frame_texture(&frame, size)?;
+        Ok(result)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn composite_p010_overlay(
+        &mut self,
+        y_plane: &[u16],
+        y_stride: usize,
+        uv_plane: &[u16],
+        uv_stride: usize,
+        coded: (u32, u32),
+        crop: Nv12Rect,
+        space: Nv12ColorSpace,
+        peak_nits: f32,
+        overlay: VideoOverlayRect,
+    ) -> Result<VideoOverlayResult, String> {
+        validate_p010_planes(y_plane, y_stride, uv_plane, uv_stride, coded, crop)?;
+        let size = self.0.size;
+        self.0.ensure_surface_ready(size)?;
+        let frame = self
+            .0
+            .frame
+            .as_ref()
+            .ok_or_else(|| "no frame texture available".to_string())?
+            .clone();
+        let result = self
+            .0
+            .nv12
+            .get_or_insert_with(|| Box::new(Nv12Converter::default()))
+            .composite_p010_planes_overlay(
+                &self.0.device,
+                &self.0.context,
+                y_plane,
+                y_stride,
+                uv_plane,
+                uv_stride,
+                coded,
+                crop,
+                space,
+                peak_nits,
+                &frame,
+                size,
+                overlay,
+            )?;
+        self.0.present_frame_texture(&frame, size)?;
+        Ok(result)
+    }
+
+    pub fn inline_overlay_presents(&self) -> u64 {
+        self.0.inline_overlay_presents
+    }
+
+    pub fn dcomp_plane_count(&self) -> usize {
+        self.0.planes.len()
     }
 
     fn upload_surface_cpu_fallback(
@@ -3644,7 +4916,7 @@ mod tests {
             );
         }
         let target = presenter.0.frame.as_ref().expect("frame").clone();
-        let srvs = presenter
+        let (backend, srvs) = presenter
             .0
             .nv12
             .get_or_insert_with(|| Box::new(Nv12Converter::default()))
@@ -3658,10 +4930,11 @@ mod tests {
                 (crop.width, crop.height),
                 true,
             )
-            .expect("zero-copy nv12 texture convert")
-            .expect("initial srvs created");
+            .expect("zero-copy nv12 texture convert");
+        assert_eq!(backend, Nv12ConvertBackend::GpuNv12);
+        let srvs = srvs.expect("initial srvs created");
         // second draw reuses both cached rtv and cached plane srvs
-        let reused = presenter
+        let (reused_backend, reused) = presenter
             .0
             .nv12
             .as_mut()
@@ -3677,6 +4950,7 @@ mod tests {
                 true,
             )
             .expect("cached zero-copy nv12 convert");
+        assert_eq!(reused_backend, Nv12ConvertBackend::GpuNv12);
         assert!(reused.is_none());
         let (rtv_hits, srv_hits) = presenter.nv12_cache_hits();
         assert!(
@@ -4086,6 +5360,553 @@ mod tests {
                 .max()
                 .unwrap_or(u8::MAX);
             assert!(diff <= 1, "8-bit nv12 hdr diff {diff} for {space:?}");
+        }
+    }
+
+    #[test]
+    fn headless_d3d11_warp_nv12_and_p010_overlay_composite_preserves_rounded_clip_opacity_and_fallback()
+     {
+        let surface = (64u32, 48u32);
+        let bg_rgba = [20u8, 40, 180, 255];
+        let bg_bgra = [180u8, 40, 20, 255];
+        let mut canvas = Vec::with_capacity(64 * 48 * 4);
+        for _ in 0..(64 * 48) {
+            canvas.extend_from_slice(&bg_rgba);
+        }
+
+        // build a colorful 32x24 nv12 frame
+        let coded = (32u32, 24u32);
+        let crop = Nv12Rect {
+            left: 0,
+            top: 0,
+            width: 32,
+            height: 24,
+        };
+        let mut y_plane = vec![0u8; 32 * 24];
+        let mut uv_plane = vec![128u8; 32 * 12];
+        for row in 0..24 {
+            for col in 0..32 {
+                y_plane[row * 32 + col] = (50 + col * 5 + row * 2).min(230) as u8;
+            }
+        }
+        for cy in 0..12 {
+            for cx in 0..16 {
+                uv_plane[cy * 32 + cx * 2] = 75;
+                uv_plane[cy * 32 + cx * 2 + 1] = 215;
+            }
+        }
+
+        let overlay = VideoOverlayRect::new([10.0, 6.0, 54.0, 42.0])
+            .with_radii([8.0, 4.0, 10.0, 6.0])
+            .with_opacity(0.75);
+
+        let mut presenter = HeadlessD3d11Presenter::new(surface.0, surface.1).expect("warp");
+        presenter
+            .present_damage(&canvas, surface, surface, Some(1), None, None)
+            .expect("canvas bg");
+        let gpu_res = presenter
+            .composite_nv12_overlay(
+                &y_plane,
+                32,
+                &uv_plane,
+                32,
+                coded,
+                crop,
+                Nv12ColorSpace::Bt709Limited,
+                overlay,
+            )
+            .expect("gpu nv12 overlay");
+        assert_ne!(gpu_res.backend, Nv12ConvertBackend::CpuFallback);
+        assert!(gpu_res.zero_readback);
+        assert_eq!(gpu_res.fallback, None);
+        let gpu_bgra = presenter.readback_frame_bgra().expect("gpu overlay rb");
+
+        // outside pixels and clipped top-left rounded corner stay pure canvas background
+        assert_eq!(&gpu_bgra[0..4], &bg_bgra);
+        let tl_corner = (6 * 64 + 10) * 4;
+        assert_eq!(&gpu_bgra[tl_corner..tl_corner + 4], &bg_bgra);
+        let center = (24 * 64 + 32) * 4;
+        assert_ne!(&gpu_bgra[center..center + 4], &bg_bgra);
+
+        // cpu fallback on identical canvas must match gpu rounded + opacity blend within 2 lsb
+        presenter
+            .present_damage(&canvas, surface, surface, Some(2), None, None)
+            .expect("canvas bg 2");
+        presenter.set_nv12_cpu_fallback(true);
+        let cpu_res = presenter
+            .composite_nv12_overlay(
+                &y_plane,
+                32,
+                &uv_plane,
+                32,
+                coded,
+                crop,
+                Nv12ColorSpace::Bt709Limited,
+                overlay,
+            )
+            .expect("cpu nv12 overlay");
+        assert_eq!(cpu_res.backend, Nv12ConvertBackend::CpuFallback);
+        assert!(!cpu_res.zero_readback);
+        assert_eq!(cpu_res.fallback, Some(VideoOverlayFallback::ForcedCpu));
+        let cpu_bgra = presenter.readback_frame_bgra().expect("cpu overlay rb");
+        let diff = gpu_bgra
+            .iter()
+            .zip(&cpu_bgra)
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap_or(u8::MAX);
+        assert!(diff <= 2, "nv12 overlay gpu vs cpu diff {diff}");
+
+        // verify under-canvas mode blends cleanly behind a hole-punched canvas with subtitle strip
+        let mut hole_canvas = canvas.clone();
+        for y in 8..40 {
+            for x in 12..52 {
+                let at = (y * 64 + x) * 4;
+                if (30..36).contains(&y) {
+                    // semi-transparent premultiplied subtitle bar
+                    hole_canvas[at..at + 4].copy_from_slice(&[120, 120, 120, 128]);
+                } else {
+                    hole_canvas[at..at + 4].copy_from_slice(&[0, 0, 0, 0]);
+                }
+            }
+        }
+        let under = VideoOverlayRect::new([12.0, 8.0, 52.0, 40.0])
+            .with_blend(VideoOverlayBlend::UnderCanvas);
+        presenter.set_nv12_cpu_fallback(false);
+        presenter
+            .present_damage(&hole_canvas, surface, surface, Some(3), None, None)
+            .expect("hole canvas gpu");
+        let under_gpu_res = presenter
+            .composite_nv12_overlay(
+                &y_plane,
+                32,
+                &uv_plane,
+                32,
+                coded,
+                crop,
+                Nv12ColorSpace::Bt709Limited,
+                under,
+            )
+            .expect("under gpu");
+        assert!(under_gpu_res.zero_readback);
+        let under_gpu = presenter.readback_frame_bgra().expect("under gpu rb");
+
+        presenter.set_nv12_cpu_fallback(true);
+        presenter
+            .present_damage(&hole_canvas, surface, surface, Some(4), None, None)
+            .expect("hole canvas cpu");
+        presenter
+            .composite_nv12_overlay(
+                &y_plane,
+                32,
+                &uv_plane,
+                32,
+                coded,
+                crop,
+                Nv12ColorSpace::Bt709Limited,
+                under,
+            )
+            .expect("under cpu");
+        let under_cpu = presenter.readback_frame_bgra().expect("under cpu rb");
+        let under_diff = under_gpu
+            .iter()
+            .zip(&under_cpu)
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap_or(u8::MAX);
+        assert!(under_diff <= 2, "under-canvas overlay diff {under_diff}");
+
+        // verify 10-bit p010 hdr10 pq overlay composite over sdr canvas matches cpu
+        let p010_y = vec![572u16 << 6; 32 * 24];
+        let p010_uv = vec![512u16 << 6; 32 * 12];
+        presenter.set_nv12_cpu_fallback(false);
+        presenter
+            .present_damage(&canvas, surface, surface, Some(5), None, None)
+            .expect("p010 canvas gpu");
+        let p010_gpu_res = presenter
+            .composite_p010_overlay(
+                &p010_y,
+                32,
+                &p010_uv,
+                32,
+                coded,
+                crop,
+                Nv12ColorSpace::Bt2020PqLimited,
+                1000.0,
+                overlay,
+            )
+            .expect("p010 gpu overlay");
+        assert_ne!(p010_gpu_res.backend, Nv12ConvertBackend::CpuFallback);
+        assert!(p010_gpu_res.zero_readback);
+        let p010_gpu = presenter.readback_frame_bgra().expect("p010 gpu rb");
+
+        // trigger automatic fallback flags and verify each reports its exact fallback reason
+        for (mut flagged, expected_reason) in [
+            (overlay, VideoOverlayFallback::CssFilter),
+            (overlay, VideoOverlayFallback::Occluded),
+            (overlay, VideoOverlayFallback::ScreenshotCapture),
+        ] {
+            match expected_reason {
+                VideoOverlayFallback::CssFilter => flagged.has_filter = true,
+                VideoOverlayFallback::Occluded => flagged.occluded = true,
+                VideoOverlayFallback::ScreenshotCapture => flagged.screenshot_capture = true,
+                _ => {}
+            }
+            presenter
+                .present_damage(&canvas, surface, surface, Some(6), None, None)
+                .expect("p010 canvas fallback");
+            let fb = presenter
+                .composite_p010_overlay(
+                    &p010_y,
+                    32,
+                    &p010_uv,
+                    32,
+                    coded,
+                    crop,
+                    Nv12ColorSpace::Bt2020PqLimited,
+                    1000.0,
+                    flagged,
+                )
+                .expect("p010 fallback");
+            assert_eq!(fb.backend, Nv12ConvertBackend::CpuFallback);
+            assert!(!fb.zero_readback);
+            assert_eq!(fb.fallback, Some(expected_reason));
+            let fb_bgra = presenter.readback_frame_bgra().expect("p010 fb rb");
+            let p010_diff = p010_gpu
+                .iter()
+                .zip(&fb_bgra)
+                .map(|(a, b)| a.abs_diff(*b))
+                .max()
+                .unwrap_or(u8::MAX);
+            assert!(
+                p010_diff <= 2,
+                "p010 overlay gpu vs {expected_reason:?} diff {p010_diff}"
+            );
+        }
+    }
+
+    #[test]
+    fn headless_d3d11_warp_shared_nv12_and_p010_zero_readback_inline_overlay_composite() {
+        use crate::video::{Nv12SurfaceInfo, VideoColorSpace};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX, D3D11_RESOURCE_MISC_SHARED_NTHANDLE,
+        };
+        use windows::Win32::Graphics::Dxgi::{
+            DXGI_SHARED_RESOURCE_READ, DXGI_SHARED_RESOURCE_WRITE, IDXGIResource1,
+        };
+        use windows::core::PCWSTR;
+
+        struct SharedCountingSurface {
+            _texture: ID3D11Texture2D,
+            handle: HANDLE,
+            info: Nv12SurfaceInfo,
+            cpu_bgra: Vec<u8>,
+            reads: Arc<AtomicUsize>,
+        }
+
+        // safety: d3d11 texture and shared nt handle are owned exclusively by this test surface
+        unsafe impl Send for SharedCountingSurface {}
+        unsafe impl Sync for SharedCountingSurface {}
+
+        impl Drop for SharedCountingSurface {
+            fn drop(&mut self) {
+                // safety: handle came from create_shared_handle and closes once on drop
+                let _ = unsafe { CloseHandle(self.handle) };
+            }
+        }
+
+        impl VideoSurface for SharedCountingSurface {
+            fn shared_handle(&self) -> isize {
+                self.handle.0 as isize
+            }
+
+            fn nv12_info(&self) -> Option<Nv12SurfaceInfo> {
+                Some(self.info)
+            }
+
+            fn read(&self) -> Result<Vec<u8>, String> {
+                self.reads.fetch_add(1, Ordering::SeqCst);
+                Ok(self.cpu_bgra.clone())
+            }
+        }
+
+        let make_shared = |device: &ID3D11Device,
+                           context: &ID3D11DeviceContext,
+                           coded: (u32, u32),
+                           format: DXGI_FORMAT,
+                           bytes: &[u8],
+                           pitch: u32,
+                           space: VideoColorSpace,
+                           cpu_bgra: Vec<u8>|
+         -> Option<(Arc<dyn VideoSurface>, Arc<AtomicUsize>)> {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: coded.0,
+                Height: coded.1,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: format,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                MiscFlags: (D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX.0
+                    | D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0) as u32,
+                ..Default::default()
+            };
+            let mut tex = None;
+            // safety: creates a shared keyed-mutex test texture on the warp device
+            unsafe {
+                device.CreateTexture2D(&desc, None, Some(&mut tex)).ok()?;
+                let tex = tex?;
+                let mutex: IDXGIKeyedMutex = tex.cast().ok()?;
+                mutex.AcquireSync(0, u32::MAX).ok()?;
+                context.UpdateSubresource(&tex, 0, None, bytes.as_ptr().cast(), pitch, 0);
+                mutex.ReleaseSync(0).ok()?;
+                let handle = tex
+                    .cast::<IDXGIResource1>()
+                    .ok()?
+                    .CreateSharedHandle(
+                        None,
+                        DXGI_SHARED_RESOURCE_READ.0 | DXGI_SHARED_RESOURCE_WRITE.0,
+                        PCWSTR::null(),
+                    )
+                    .ok()?;
+                let reads = Arc::new(AtomicUsize::new(0));
+                let surface: Arc<dyn VideoSurface> = Arc::new(SharedCountingSurface {
+                    _texture: tex,
+                    handle,
+                    info: Nv12SurfaceInfo {
+                        coded,
+                        crop: [0, 0, coded.0, coded.1],
+                        color_space: space,
+                    },
+                    cpu_bgra,
+                    reads: reads.clone(),
+                });
+                Some((surface, reads))
+            }
+        };
+
+        let surface_size = (64u32, 48u32);
+        let mut presenter =
+            HeadlessD3d11Presenter::new(surface_size.0, surface_size.1).expect("warp presenter");
+
+        // create shared nv12 texture on warp device
+        let coded = (16u32, 16u32);
+        let y8 = vec![180u8; 16 * 16];
+        let mut uv8 = vec![0u8; 16 * 8];
+        for px in uv8.as_chunks_mut::<2>().0 {
+            px[0] = 90;
+            px[1] = 220;
+        }
+        let mut packed_nv12 = y8.clone();
+        packed_nv12.extend_from_slice(&uv8);
+        let crop = Nv12Rect {
+            left: 0,
+            top: 0,
+            width: 16,
+            height: 16,
+        };
+        let expected_nv12 =
+            convert_nv12_to_bgra_cpu(&y8, 16, &uv8, 16, coded, crop, Nv12ColorSpace::Bt709Limited)
+                .expect("cpu nv12");
+        let (nv12_surface, nv12_reads) = make_shared(
+            &presenter.0.device,
+            &presenter.0.context,
+            coded,
+            DXGI_FORMAT_NV12,
+            &packed_nv12,
+            16,
+            VideoColorSpace::Bt709Limited,
+            expected_nv12.clone(),
+        )
+        .expect("warp supports shared keyed-mutex nv12");
+
+        // hole-punched blue canvas with a 32x24 transparent video box at [16, 12, 48, 36]
+        let mut hole_rgba = vec![0u8; 64 * 48 * 4];
+        for y in 0..48usize {
+            for x in 0..64usize {
+                let at = (y * 64 + x) * 4;
+                if (16..48).contains(&x) && (12..36).contains(&y) {
+                    hole_rgba[at..at + 4].copy_from_slice(&[0, 0, 0, 0]);
+                } else {
+                    hole_rgba[at..at + 4].copy_from_slice(&[15, 30, 190, 255]);
+                }
+            }
+        }
+        let plane = Plane {
+            node: crate::dom::Document::new().root(),
+            size: (16, 16),
+            bounds: [16, 12, 48, 36],
+            origin: (16.0, 12.0),
+            scale: (2.0, 1.5),
+        };
+        let empty_img = Arc::new(Image::new(16, 16));
+        let planes = vec![(plane, empty_img, Some(nv12_surface.clone()))];
+
+        // present two frames so both flip-model swapchain backbuffers receive the inline overlay
+        presenter
+            .0
+            .present_with_damage(
+                &hole_rgba,
+                surface_size,
+                surface_size,
+                Some(1),
+                None,
+                None,
+                &planes,
+            )
+            .expect("inline plane frame 1");
+        presenter
+            .0
+            .present_with_damage(
+                &hole_rgba,
+                surface_size,
+                surface_size,
+                Some(1),
+                None,
+                None,
+                &planes,
+            )
+            .expect("inline plane frame 2");
+        assert_eq!(
+            presenter.dcomp_plane_count(),
+            0,
+            "inline gpu overlay must not allocate extra directcomposition swapchains"
+        );
+        assert_eq!(presenter.inline_overlay_presents(), 2);
+        assert_eq!(
+            nv12_reads.load(Ordering::SeqCst),
+            0,
+            "inline gpu overlay must perform zero cpu surface reads"
+        );
+        let backbuf = presenter
+            .readback_backbuffer_bgra()
+            .expect("readback inline swapchain backbuffer");
+        // border stays blue canvas bgra [190, 30, 15, 255]
+        assert_eq!(&backbuf[0..4], &[190, 30, 15, 255]);
+        // center inside hole matches expected nv12 color within 2 lsb
+        let center_at = (24 * 64 + 32) * 4;
+        for c in 0..3 {
+            assert!(
+                backbuf[center_at + c].abs_diff(expected_nv12[c]) <= 2,
+                "channel {c}: got {}, expected {}",
+                backbuf[center_at + c],
+                expected_nv12[c]
+            );
+        }
+        assert_eq!(backbuf[center_at + 3], 255);
+
+        // removing planes scrubs stale video pixels off both flip-model backbuffers
+        let solid_rgba = [15u8, 30, 190, 255].repeat(64 * 48);
+        presenter
+            .0
+            .present_with_damage(
+                &solid_rgba,
+                surface_size,
+                surface_size,
+                Some(2),
+                None,
+                None,
+                &[],
+            )
+            .expect("clear planes 1");
+        presenter
+            .0
+            .present_with_damage(
+                &solid_rgba,
+                surface_size,
+                surface_size,
+                Some(3),
+                Some(2),
+                Some(&[[0, 0, 2, 2]]),
+                &[],
+            )
+            .expect("clear planes 2");
+        let clean_buf = presenter
+            .readback_backbuffer_bgra()
+            .expect("readback cleaned backbuffer");
+        assert_eq!(&clean_buf[center_at..center_at + 4], &[190, 30, 15, 255]);
+
+        // direct composite_video_surface_overlay zero-readback + automatic fallback verification
+        let overlay = VideoOverlayRect::new([8.0, 8.0, 40.0, 32.0])
+            .with_radii([6.0; 4])
+            .with_opacity(0.8);
+        presenter
+            .present_damage(&solid_rgba, surface_size, surface_size, Some(4), None, None)
+            .expect("solid canvas");
+        let direct = presenter
+            .composite_video_surface_overlay(&nv12_surface, overlay)
+            .expect("direct shared nv12 overlay");
+        assert_eq!(direct.backend, Nv12ConvertBackend::GpuNv12);
+        assert!(direct.zero_readback);
+        assert_eq!(direct.fallback, None);
+        assert_eq!(nv12_reads.load(Ordering::SeqCst), 0);
+        let direct_bgra = presenter.readback_frame_bgra().expect("direct rb");
+
+        let mut filtered = overlay;
+        filtered.has_filter = true;
+        presenter
+            .present_damage(&solid_rgba, surface_size, surface_size, Some(5), None, None)
+            .expect("solid canvas 2");
+        let fb = presenter
+            .composite_video_surface_overlay(&nv12_surface, filtered)
+            .expect("filtered fallback");
+        assert_eq!(fb.backend, Nv12ConvertBackend::CpuFallback);
+        assert!(!fb.zero_readback);
+        assert_eq!(fb.fallback, Some(VideoOverlayFallback::CssFilter));
+        assert_eq!(nv12_reads.load(Ordering::SeqCst), 1);
+        let fb_bgra = presenter.readback_frame_bgra().expect("fb rb");
+        let diff = direct_bgra
+            .iter()
+            .zip(&fb_bgra)
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap_or(u8::MAX);
+        assert!(diff <= 2, "shared nv12 overlay gpu vs fallback diff {diff}");
+
+        // verify shared 10-bit p010 surface composites directly on gpu with zero readback
+        let y10 = vec![572u16 << 6; 16 * 16];
+        let uv10 = vec![512u16 << 6; 16 * 8];
+        let mut packed_p010 = Vec::with_capacity((y10.len() + uv10.len()) * 2);
+        for &w in y10.iter().chain(&uv10) {
+            packed_p010.extend_from_slice(&w.to_le_bytes());
+        }
+        let expected_p010 = convert_p010_to_bgra_cpu(
+            &y10,
+            16,
+            &uv10,
+            16,
+            coded,
+            crop,
+            Nv12ColorSpace::Bt2020PqLimited,
+            1000.0,
+        )
+        .expect("cpu p010");
+        if let Some((p010_surface, p010_reads)) = make_shared(
+            &presenter.0.device,
+            &presenter.0.context,
+            coded,
+            DXGI_FORMAT_P010,
+            &packed_p010,
+            16 * 2,
+            VideoColorSpace::Bt2020PqLimited,
+            expected_p010,
+        ) {
+            presenter
+                .present_damage(&solid_rgba, surface_size, surface_size, Some(6), None, None)
+                .expect("solid canvas p010");
+            let p010_res = presenter
+                .composite_video_surface_overlay(&p010_surface, overlay)
+                .expect("shared p010 overlay");
+            assert_eq!(p010_res.backend, Nv12ConvertBackend::GpuP010);
+            assert!(p010_res.zero_readback);
+            assert_eq!(p010_res.fallback, None);
+            assert_eq!(p010_reads.load(Ordering::SeqCst), 0);
         }
     }
 }

@@ -6411,6 +6411,137 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn mf_dxgi_nv12_zero_readback_overlay_composite_and_fallbacks() {
+        use super::platform::{Reader, gpu};
+        use ceri_engine::{
+            HeadlessD3d11Presenter, Nv12ConvertBackend, Nv12SurfaceInfo, VideoOverlayBlend,
+            VideoOverlayFallback, VideoOverlayRect, VideoReader, VideoSurface,
+        };
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingSurface {
+            inner: Arc<dyn VideoSurface>,
+            reads: Arc<AtomicUsize>,
+        }
+
+        impl VideoSurface for CountingSurface {
+            fn shared_handle(&self) -> isize {
+                self.inner.shared_handle()
+            }
+
+            fn read(&self) -> Result<Vec<u8>, String> {
+                self.reads.fetch_add(1, Ordering::SeqCst);
+                self.inner.read()
+            }
+
+            fn hdr10(&self) -> bool {
+                self.inner.hdr10()
+            }
+
+            fn nv12_info(&self) -> Option<Nv12SurfaceInfo> {
+                self.inner.nv12_info()
+            }
+
+            fn show_hdr(&self, display: bool) {
+                self.inner.show_hdr(display);
+            }
+        }
+
+        let Some(gpu) = gpu() else {
+            return;
+        };
+        let source = MediaSource::File(reel());
+        let mut hardware = Reader::open_on(&source, Some(gpu)).expect("gpu open");
+        let info = hardware.info();
+        let frame = hardware
+            .read()
+            .expect("read frame 0")
+            .expect("frame 0 present");
+        let raw_surface = frame
+            .surface
+            .expect("mf hardware reader must emit a shared dxgi surface");
+        let reads = Arc::new(AtomicUsize::new(0));
+        let surface: Arc<dyn VideoSurface> = Arc::new(CountingSurface {
+            inner: raw_surface,
+            reads: reads.clone(),
+        });
+
+        let canvas_size = (info.width + 40, info.height + 40);
+        let bg_rgba = [24u8, 48, 160, 255];
+        let bg_bgra = [160u8, 48, 24, 255];
+        let canvas = bg_rgba.repeat((canvas_size.0 * canvas_size.1) as usize);
+        let overlay = VideoOverlayRect::new([
+            20.0,
+            20.0,
+            (info.width + 20) as f32,
+            (info.height + 20) as f32,
+        ])
+        .with_radii([12.0; 4])
+        .with_opacity(0.85)
+        .with_blend(VideoOverlayBlend::SourceOver);
+
+        let mut presenter =
+            HeadlessD3d11Presenter::new_hardware_or_warp(canvas_size.0, canvas_size.1)
+                .expect("headless d3d11 presenter");
+        presenter
+            .present_damage(&canvas, canvas_size, canvas_size, Some(1), None, None)
+            .expect("canvas background");
+        let gpu_res = presenter
+            .composite_video_surface_overlay(&surface, overlay)
+            .expect("gpu overlay composite");
+        assert_eq!(gpu_res.backend, Nv12ConvertBackend::GpuNv12);
+        assert!(gpu_res.zero_readback);
+        assert_eq!(gpu_res.fallback, None);
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            0,
+            "hardware d3d11 overlay composite must not read pixels back to cpu"
+        );
+        let gpu_bgra = presenter.readback_frame_bgra().expect("gpu overlay rb");
+        assert_eq!(&gpu_bgra[0..4], &bg_bgra);
+        // top-left pixel of the rounded destination rect stays untouched canvas background
+        let corner_at = (20 * canvas_size.0 as usize + 20) * 4;
+        assert_eq!(&gpu_bgra[corner_at..corner_at + 4], &bg_bgra);
+
+        // verify automatic cpu fallback on screenshot capture, css filter, and occlusion
+        for (mut flagged, reason, expected_reads) in [
+            (overlay, VideoOverlayFallback::ScreenshotCapture, 1usize),
+            (overlay, VideoOverlayFallback::CssFilter, 2usize),
+            (overlay, VideoOverlayFallback::Occluded, 3usize),
+        ] {
+            match reason {
+                VideoOverlayFallback::ScreenshotCapture => flagged.screenshot_capture = true,
+                VideoOverlayFallback::CssFilter => flagged.has_filter = true,
+                VideoOverlayFallback::Occluded => flagged.occluded = true,
+                _ => {}
+            }
+            presenter
+                .present_damage(&canvas, canvas_size, canvas_size, Some(2), None, None)
+                .expect("reset canvas");
+            let fb_res = presenter
+                .composite_video_surface_overlay(&surface, flagged)
+                .expect("fallback overlay composite");
+            assert_eq!(fb_res.backend, Nv12ConvertBackend::CpuFallback);
+            assert!(!fb_res.zero_readback);
+            assert_eq!(fb_res.fallback, Some(reason));
+            assert_eq!(reads.load(Ordering::SeqCst), expected_reads);
+            let fb_bgra = presenter.readback_frame_bgra().expect("fallback rb");
+            let max_diff = gpu_bgra
+                .iter()
+                .zip(&fb_bgra)
+                .map(|(a, b)| a.abs_diff(*b))
+                .max()
+                .unwrap_or(u8::MAX);
+            assert!(
+                max_diff <= 2,
+                "mf hardware overlay gpu vs {reason:?} fallback differed by {max_diff} (> 2 LSB)"
+            );
+        }
+    }
+
     #[test]
     fn non_fragmented_mp4_headers_stop_at_moov() {
         let mut bytes = Vec::new();

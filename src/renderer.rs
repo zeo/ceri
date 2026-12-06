@@ -39,6 +39,9 @@ const MAX_JSON_FRAME: usize = 4 * 1024 * 1024;
 const MAX_BINARY_FRAME: usize = 64 * 1024 * 1024;
 const MAX_DIMENSION: u32 = 16_384;
 const MAX_DELTA_RECTS: usize = 64;
+const MAX_TITLE_BYTES: usize = 64 * 1024;
+const MAX_COMMAND_HEADERS: usize = 128;
+const MAX_CALLBACKS_PER_REQUEST: usize = 1024;
 const MAX_QUEUED_PAGE_EVENTS: usize = 256;
 const MIN_STAGING_KEEP_BYTES: usize = 256 * 1024;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
@@ -125,6 +128,11 @@ fn write_frame(writer: &mut impl Write, tag: u8, payload: &[u8]) -> Result<(), I
 fn read_frame_into(reader: &mut impl Read, buf: &mut Vec<u8>) -> Result<u8, IpcError> {
     let mut header = [0u8; HEADER_LEN];
     reader.read_exact(&mut header).map_err(IpcError::from_io)?;
+    if header[1..4] != [0, 0, 0] {
+        return Err(IpcError::Protocol(
+            "non-zero reserved bytes in ipc frame header".into(),
+        ));
+    }
     let tag = header[0];
     let limit = frame_size_limit(tag)?;
     let len = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize;
@@ -421,6 +429,17 @@ fn decode_rgba_frame_into(
     let viewport_w = read_f32(&mut data)?;
     let viewport_h = read_f32(&mut data)?;
     let scale = read_f32(&mut data)?;
+    if !viewport_w.is_finite()
+        || !viewport_h.is_finite()
+        || viewport_w < 0.0
+        || viewport_h < 0.0
+        || !scale.is_finite()
+        || scale <= 0.0
+    {
+        return Err(IpcError::Protocol(
+            "rgba frame carries non-finite viewport or scale".into(),
+        ));
+    }
     let width = read_u32(&mut data)?;
     let height = read_u32(&mut data)?;
     if width > MAX_DIMENSION || height > MAX_DIMENSION {
@@ -433,6 +452,11 @@ fn decode_rgba_frame_into(
     let fullscreen = bg_flags[3] & 1 != 0;
     let has_title = bg_flags[3] & 2 != 0;
     let title_len = read_u32(&mut data)? as usize;
+    if title_len > MAX_TITLE_BYTES {
+        return Err(IpcError::Protocol(format!(
+            "frame title length {title_len} exceeds {MAX_TITLE_BYTES}"
+        )));
+    }
     let title_bytes = take_bytes(&mut data, title_len, "rgba frame")?;
     let title = if has_title {
         Some(
@@ -544,6 +568,17 @@ fn apply_rgba_delta_from_wire(
     let viewport_w = read_f32(&mut data)?;
     let viewport_h = read_f32(&mut data)?;
     let scale = read_f32(&mut data)?;
+    if !viewport_w.is_finite()
+        || !viewport_h.is_finite()
+        || viewport_w < 0.0
+        || viewport_h < 0.0
+        || !scale.is_finite()
+        || scale <= 0.0
+    {
+        return Err(IpcError::Protocol(
+            "delta frame carries non-finite viewport or scale".into(),
+        ));
+    }
     let width = read_u32(&mut data)?;
     let height = read_u32(&mut data)?;
     if width > MAX_DIMENSION || height > MAX_DIMENSION {
@@ -572,6 +607,11 @@ fn apply_rgba_delta_from_wire(
     let fullscreen = bg_flags[3] & 1 != 0;
     let has_title = bg_flags[3] & 2 != 0;
     let title_len = read_u32(&mut data)? as usize;
+    if title_len > MAX_TITLE_BYTES {
+        return Err(IpcError::Protocol(format!(
+            "delta title length {title_len} exceeds {MAX_TITLE_BYTES}"
+        )));
+    }
     let title_bytes = take_bytes(&mut data, title_len, "delta frame")?;
     let title = if has_title {
         Some(
@@ -681,9 +721,20 @@ fn decode_command_invoke(mut data: &[u8]) -> Result<(u64, CommandCall), IpcError
             .try_into()
             .unwrap(),
     ) as usize;
+    if meta_len > MAX_JSON_FRAME {
+        return Err(IpcError::Protocol(format!(
+            "command invoke meta length {meta_len} exceeds {MAX_JSON_FRAME}"
+        )));
+    }
     let meta_bytes = take_bytes(&mut data, meta_len, "command invoke")?;
     let meta: WireCommandMeta = serde_json::from_slice(meta_bytes)
         .map_err(|error| IpcError::Protocol(format!("invalid command invoke meta: {error}")))?;
+    if meta.headers.len() > MAX_COMMAND_HEADERS {
+        return Err(IpcError::Protocol(format!(
+            "command invoke header count {} exceeds {MAX_COMMAND_HEADERS}",
+            meta.headers.len()
+        )));
+    }
     let body_len = u32::from_le_bytes(
         take_bytes(&mut data, 4, "command invoke")?
             .try_into()
@@ -2902,10 +2953,17 @@ impl SandboxedRenderer {
             .as_mut()
             .ok_or_else(|| IpcError::Disconnected("no active renderer pipe".into()))?;
         write_json(writer, msg)?;
+        let mut callbacks = 0usize;
         loop {
             let tag = self.read_next_frame_into_buf()?;
             match tag {
                 FRAME_COMMAND => {
+                    callbacks += 1;
+                    if callbacks > MAX_CALLBACKS_PER_REQUEST {
+                        return Err(IpcError::Protocol(
+                            "worker exceeded per-request callback limit".into(),
+                        ));
+                    }
                     let payload = std::mem::take(&mut self.rx_buf);
                     let res = self.answer_command(&payload);
                     self.rx_buf = payload;
@@ -2917,14 +2975,32 @@ impl SandboxedRenderer {
                         .map_err(|error| IpcError::Protocol(error.to_string()))?;
                     match reply {
                         WorkerMessage::ResourceRequest { id, url } => {
+                            callbacks += 1;
+                            if callbacks > MAX_CALLBACKS_PER_REQUEST {
+                                return Err(IpcError::Protocol(
+                                    "worker exceeded per-request callback limit".into(),
+                                ));
+                            }
                             self.answer_resource(id, &url)?;
                             continue;
                         }
                         WorkerMessage::DialogRequest { id, kind } => {
+                            callbacks += 1;
+                            if callbacks > MAX_CALLBACKS_PER_REQUEST {
+                                return Err(IpcError::Protocol(
+                                    "worker exceeded per-request callback limit".into(),
+                                ));
+                            }
                             self.answer_dialog(id, kind)?;
                             continue;
                         }
                         WorkerMessage::PageEvent { name, payload, .. } => {
+                            callbacks += 1;
+                            if callbacks > MAX_CALLBACKS_PER_REQUEST {
+                                return Err(IpcError::Protocol(
+                                    "worker exceeded per-request callback limit".into(),
+                                ));
+                            }
                             self.record_page_event(name, payload);
                             continue;
                         }
@@ -2946,10 +3022,17 @@ impl SandboxedRenderer {
             .as_mut()
             .ok_or_else(|| IpcError::Disconnected("no active renderer pipe".into()))?;
         write_frame(writer, FRAME_RENDER_REQ, &request_id.to_le_bytes())?;
+        let mut callbacks = 0usize;
         loop {
             let tag = self.read_next_frame_into_buf()?;
             match tag {
                 FRAME_COMMAND => {
+                    callbacks += 1;
+                    if callbacks > MAX_CALLBACKS_PER_REQUEST {
+                        return Err(IpcError::Protocol(
+                            "worker exceeded per-request callback limit".into(),
+                        ));
+                    }
                     let payload = std::mem::take(&mut self.rx_buf);
                     let res = self.answer_command(&payload);
                     self.rx_buf = payload;
@@ -2993,12 +3076,30 @@ impl SandboxedRenderer {
                         .map_err(|error| IpcError::Protocol(error.to_string()))?;
                     match reply {
                         WorkerMessage::ResourceRequest { id, url } => {
+                            callbacks += 1;
+                            if callbacks > MAX_CALLBACKS_PER_REQUEST {
+                                return Err(IpcError::Protocol(
+                                    "worker exceeded per-request callback limit".into(),
+                                ));
+                            }
                             self.answer_resource(id, &url)?;
                         }
                         WorkerMessage::DialogRequest { id, kind } => {
+                            callbacks += 1;
+                            if callbacks > MAX_CALLBACKS_PER_REQUEST {
+                                return Err(IpcError::Protocol(
+                                    "worker exceeded per-request callback limit".into(),
+                                ));
+                            }
                             self.answer_dialog(id, kind)?;
                         }
                         WorkerMessage::PageEvent { name, payload, .. } => {
+                            callbacks += 1;
+                            if callbacks > MAX_CALLBACKS_PER_REQUEST {
+                                return Err(IpcError::Protocol(
+                                    "worker exceeded per-request callback limit".into(),
+                                ));
+                            }
                             self.record_page_event(name, payload);
                         }
                         WorkerMessage::NoFrame {
@@ -3071,7 +3172,12 @@ impl SandboxedRenderer {
 
     fn answer_resource(&mut self, id: u64, url: &str) -> Result<(), IpcError> {
         let reply = self.broker.resolve(url);
-        let encoded = encode_resource_reply(id, &reply);
+        let mut encoded = encode_resource_reply(id, &reply);
+        if encoded.len() > MAX_BINARY_FRAME {
+            // return a bounded error reply rather than tripping the ipc frame limit
+            let fallback = ResourceReply::Error("resource exceeds ipc frame limit".to_string());
+            encoded = encode_resource_reply(id, &fallback);
+        }
         let writer = self
             .writer
             .as_mut()
@@ -3533,6 +3639,12 @@ impl SandboxedRendererPool {
             if event.name == "window:broadcast"
                 && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&event.payload)
                 && let Some(forwarded_name) = parsed["event"].as_str()
+                && !forwarded_name.is_empty()
+                && forwarded_name.len() <= 256
+                && forwarded_name != "window:broadcast"
+                && !forwarded_name
+                    .bytes()
+                    .any(|byte| byte < 0x20 || byte == 0x7f)
             {
                 let forwarded_payload = parsed
                     .get("payload")
@@ -3575,12 +3687,25 @@ impl Drop for SandboxedRendererPool {
 }
 
 fn origin_of_url(url: &str) -> Option<String> {
-    let (scheme, rest) = url.split_once("://")?;
-    let host_port = rest.split(['/', '?', '#']).next()?;
-    if scheme.is_empty() || host_port.is_empty() {
+    if url
+        .bytes()
+        .any(|byte| byte <= 0x20 || byte == 0x7f || byte == b'\\')
+    {
         return None;
     }
-    Some(format!("{scheme}://{host_port}"))
+    let (scheme, rest) = url.split_once("://")?;
+    let scheme_lower = scheme.to_ascii_lowercase();
+    if !matches!(scheme_lower.as_str(), "https" | "http") {
+        return None;
+    }
+    let host_port = rest.split(['/', '?', '#']).next()?;
+    if host_port.is_empty() || host_port.contains('@') {
+        return None;
+    }
+    Some(format!(
+        "{scheme_lower}://{}",
+        host_port.to_ascii_lowercase()
+    ))
 }
 
 #[cfg(test)]
@@ -5014,6 +5139,92 @@ mod tests {
             if apply_rgba_delta_from_wire(&mut base, 101, &mutated).is_err() {
                 assert_eq!(base, seed_frame);
             }
+        }
+    }
+
+    #[test]
+    fn rejects_ipc_header_smuggling_non_finite_frames_and_bad_origins() {
+        // non-zero reserved header bytes must be rejected
+        let mut bad_header = [0u8; HEADER_LEN];
+        bad_header[0] = FRAME_JSON;
+        bad_header[1] = 1;
+        let mut rx = Vec::new();
+        assert!(read_frame_into(&mut Cursor::new(&bad_header), &mut rx).is_err());
+
+        // non-finite viewport or scale in rgba and delta frames must fail
+        let bad_frame = RenderedFrame {
+            sequence: 1,
+            revision: 1,
+            base_revision: None,
+            viewport: Size {
+                width: f32::NAN,
+                height: 10.0,
+            },
+            scale: 1.0,
+            width: 2,
+            height: 2,
+            background: [0, 0, 0],
+            fullscreen: false,
+            title: None,
+            rgba: vec![0; 16],
+            dirty_rects: vec![[0, 0, 2, 2]],
+            full_frame: true,
+        };
+        let encoded_nan = encode_rgba_frame(1, &bad_frame).expect("encode");
+        assert!(decode_rgba_frame(&encoded_nan).is_err());
+
+        let zero_scale = RenderedFrame {
+            viewport: Size {
+                width: 2.0,
+                height: 2.0,
+            },
+            scale: 0.0,
+            ..bad_frame.clone()
+        };
+        let encoded_zero = encode_rgba_frame(1, &zero_scale).expect("encode");
+        assert!(decode_rgba_frame(&encoded_zero).is_err());
+
+        // oversized title exceeds max_title_bytes
+        let huge_title = RenderedFrame {
+            viewport: Size {
+                width: 2.0,
+                height: 2.0,
+            },
+            scale: 1.0,
+            title: Some("x".repeat(MAX_TITLE_BYTES + 1)),
+            ..bad_frame
+        };
+        let encoded_title = encode_rgba_frame(1, &huge_title).expect("encode");
+        assert!(decode_rgba_frame(&encoded_title).is_err());
+
+        // oversized header list in command invoke must fail
+        let bad_cmd = CommandCall {
+            window: "main".to_string(),
+            origin: APP_ORIGIN.to_string(),
+            command: "test".to_string(),
+            payload: "{}".to_string(),
+            body: None,
+            headers: (0..=MAX_COMMAND_HEADERS)
+                .map(|i| (format!("X-{i}"), "1".to_string()))
+                .collect(),
+        };
+        let encoded_cmd = encode_command_invoke(1, &bad_cmd).expect("encode cmd");
+        assert!(decode_command_invoke(&encoded_cmd).is_err());
+
+        // origin_of_url rejects credentials, backslashes, control chars, and non-http schemes
+        assert_eq!(
+            origin_of_url("HTTPS://App.Ceri.Invalid/path"),
+            Some("https://app.ceri.invalid".to_string())
+        );
+        for bad_url in [
+            "https://user@app.ceri.invalid/",
+            "https://app.ceri.invalid\\@evil.test/",
+            "file:///etc/passwd",
+            "javascript://alert(1)",
+            "https://app.ceri.invalid/\r\n",
+            "https:///no-host",
+        ] {
+            assert_eq!(origin_of_url(bad_url), None, "{bad_url:?}");
         }
     }
 }

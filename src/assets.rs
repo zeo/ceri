@@ -323,19 +323,50 @@ fn validate_segment(segment: &str) -> Result<(), RejectReason> {
     Ok(())
 }
 
-fn is_windows_device_name(segment: &str) -> bool {
-    let stem = segment.split('.').next().unwrap_or(segment);
+pub(crate) fn is_windows_device_name(segment: &str) -> bool {
+    let stem = segment
+        .split('.')
+        .next()
+        .unwrap_or(segment)
+        .trim_end_matches(' ');
     let upper = stem.to_ascii_uppercase();
 
-    matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || matches!(
-            upper.strip_prefix("COM"),
-            Some("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9")
+    matches!(
+        upper.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$"
+    ) || matches!(
+        upper.strip_prefix("COM"),
+        Some(
+            "0" | "1"
+                | "2"
+                | "3"
+                | "4"
+                | "5"
+                | "6"
+                | "7"
+                | "8"
+                | "9"
+                | "\u{00b9}"
+                | "\u{00b2}"
+                | "\u{00b3}"
         )
-        || matches!(
-            upper.strip_prefix("LPT"),
-            Some("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9")
+    ) || matches!(
+        upper.strip_prefix("LPT"),
+        Some(
+            "0" | "1"
+                | "2"
+                | "3"
+                | "4"
+                | "5"
+                | "6"
+                | "7"
+                | "8"
+                | "9"
+                | "\u{00b9}"
+                | "\u{00b2}"
+                | "\u{00b3}"
         )
+    )
 }
 
 fn is_extensionless(path: &Path) -> bool {
@@ -868,5 +899,28 @@ mod tests {
                 .unwrap(),
             AssetRoute::Rejected(RejectReason::PathEscapesRoot)
         );
+    }
+
+    #[test]
+    fn rejects_windows_device_names_with_spaces_before_dot_and_extra_dos_devices() {
+        let tree = populated_tree("win-devices");
+        let origin = tree.origin();
+        for bad in [
+            "https://app.ceri.invalid/CON%20.txt",
+            "https://app.ceri.invalid/nul%20%20.html",
+            "https://app.ceri.invalid/COM1%20.js",
+            "https://app.ceri.invalid/CONIN$.txt",
+            "https://app.ceri.invalid/CONOUT$",
+            "https://app.ceri.invalid/CLOCK$.json",
+            "https://app.ceri.invalid/COM0.bin",
+            "https://app.ceri.invalid/LPT0.bin",
+            "https://app.ceri.invalid/COM%C2%B9.txt",
+        ] {
+            assert_eq!(
+                origin.route(bad, RequestTarget::Subresource).unwrap(),
+                AssetRoute::Rejected(RejectReason::UnsafeWindowsName),
+                "expected UnsafeWindowsName for {bad}"
+            );
+        }
     }
 }

@@ -252,15 +252,20 @@ fn split_type(signature: &str) -> Result<(&str, &str), String> {
         match bytes.get(end) {
             Some(b'a') => end += 1,
             Some(b'(' | b'{') => {
-                let mut depth = 0;
-                for (index, byte) in bytes.iter().enumerate().skip(end) {
+                let mut stack = Vec::new();
+                for (index, &byte) in bytes.iter().enumerate().skip(end) {
                     match byte {
-                        b'(' | b'{' => depth += 1,
-                        b')' | b'}' => depth -= 1,
+                        b'(' => stack.push(b')'),
+                        b'{' => stack.push(b'}'),
+                        b')' | b'}' => {
+                            if stack.pop() != Some(byte) {
+                                return Err(format!("the signature {signature:?} is unbalanced"));
+                            }
+                            if stack.is_empty() {
+                                return Ok(signature.split_at(index + 1));
+                            }
+                        }
                         _ => {}
-                    }
-                    if depth == 0 {
-                        return Ok(signature.split_at(index + 1));
                     }
                 }
                 return Err(format!("the signature {signature:?} is unbalanced"));
@@ -317,7 +322,8 @@ impl Reader<'_> {
     }
 
     fn text(&mut self, length: usize) -> Result<String, String> {
-        let bytes = self.take(length + 1)?;
+        let with_nul = length.checked_add(1).ok_or("string length overflow")?;
+        let bytes = self.take(with_nul)?;
         if bytes[length] != 0 {
             return Err("a string is not terminated".into());
         }
@@ -379,6 +385,9 @@ impl Reader<'_> {
                     if self.position == before {
                         return Err("an array element takes no space".into());
                     }
+                    if self.position > end {
+                        return Err("an array element ran past array end".into());
+                    }
                 }
                 Value::Array(element.to_string(), items)
             }
@@ -395,7 +404,11 @@ impl Reader<'_> {
             }
             Some(b'{') => {
                 self.align(8)?;
-                let (key, value) = split_type(&signature[1..signature.len() - 1])?;
+                let (key, rest) = split_type(&signature[1..signature.len() - 1])?;
+                let (value, trailing) = split_type(rest)?;
+                if !trailing.is_empty() {
+                    return Err(format!("dict entry {signature:?} has trailing types"));
+                }
                 Value::Entry(
                     Box::new(self.read(key, depth + 1)?),
                     Box::new(self.read(value, depth + 1)?),
@@ -600,8 +613,13 @@ fn read_message(stream: &mut impl Read) -> Result<Message, String> {
         }
     };
     let fields = number(12) as usize;
-    let header = (16 + fields).next_multiple_of(8);
-    let total = header + number(4) as usize;
+    let header = 16usize
+        .checked_add(fields)
+        .and_then(|value| value.checked_next_multiple_of(8))
+        .ok_or("the bus header length overflowed")?;
+    let total = header
+        .checked_add(number(4) as usize)
+        .ok_or("the bus message length overflowed")?;
     if total > MAX_MESSAGE {
         return Err("the bus sent a message larger than the protocol allows".into());
     }
@@ -930,6 +948,13 @@ mod tests {
         assert!(read_message(&mut &message[..20]).is_err());
         assert_eq!(split_type("a{sv}i"), Ok(("a{sv}", "i")));
         assert!(split_type("(ii").is_err());
+        assert!(split_type("({)}").is_err());
+        assert!(split_type("{i)").is_err());
+        // oversized message header length must fail without overflowing
+        let overflow_hdr = [
+            b'l', SIGNAL, 0, 1, 0xff, 0xff, 0xff, 0xff, 1, 0, 0, 0, 0xff, 0xff, 0xff, 0xff,
+        ];
+        assert!(read_message(&mut overflow_hdr.as_slice()).is_err());
         assert_eq!(unescape("/tmp/dbus%2dx"), b"/tmp/dbus-x");
     }
 }

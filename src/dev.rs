@@ -22,12 +22,28 @@ pub(crate) struct DevServer {
 impl DevServer {
     pub(crate) fn parse(url: &str) -> Result<Self, String> {
         let refuse = || format!("the dev URL {url} must be http on localhost, 127.0.0.1 or [::1]");
+        if url
+            .bytes()
+            .any(|byte| byte <= 0x20 || byte == 0x7f || matches!(byte, b'\\' | b'@' | b'?' | b'#'))
+        {
+            return Err(refuse());
+        }
         let authority = url
             .strip_prefix("http://")
             .ok_or_else(refuse)?
             .trim_end_matches('/');
+        if authority.contains('/') {
+            return Err(refuse());
+        }
         let (host, port) = match authority.rsplit_once(':') {
-            Some((host, port)) if !host.ends_with(':') => (host, port.parse::<u16>().ok()),
+            Some((host, port))
+                if !host.ends_with(':')
+                    && !port.is_empty()
+                    && port.bytes().all(|byte| byte.is_ascii_digit()) =>
+            {
+                (host, port.parse::<u16>().ok())
+            }
+            Some((host, _)) if !host.ends_with(':') => return Err(refuse()),
             _ => (authority, Some(80)),
         };
         match (host, port) {
@@ -131,15 +147,32 @@ fn parse_response(raw: &[u8]) -> io::Result<(u16, Option<String>, Vec<u8>)> {
         .ok_or_else(malformed)?;
     let mut content_type = None;
     let mut chunked = false;
-    let mut length = None;
+    let mut length: Option<usize> = None;
     for (name, value) in lines.filter_map(|line| line.split_once(':')) {
         let value = value.trim();
         match name.trim().to_ascii_lowercase().as_str() {
             "content-type" => content_type = Some(value.to_string()),
-            "transfer-encoding" => chunked = value.eq_ignore_ascii_case("chunked"),
-            "content-length" => length = value.parse::<usize>().ok(),
+            "transfer-encoding" => {
+                if !value.eq_ignore_ascii_case("chunked") {
+                    return Err(malformed());
+                }
+                chunked = true;
+            }
+            "content-length" => {
+                let parsed = value.parse::<usize>().map_err(|_| malformed())?;
+                if let Some(prev) = length
+                    && prev != parsed
+                {
+                    return Err(malformed());
+                }
+                length = Some(parsed);
+            }
             _ => {}
         }
+    }
+    // reject ambiguous framing carrying both transfer-encoding and content-length
+    if chunked && length.is_some() {
+        return Err(malformed());
     }
     let body = &raw[end + 4..];
     let body = match (chunked, length) {
@@ -160,8 +193,16 @@ fn dechunk(mut body: &[u8]) -> Option<Vec<u8>> {
         if size == 0 {
             return Some(out);
         }
+        let next_len = out.len().checked_add(size)?;
+        if next_len as u64 > MAX_RESPONSE_BYTES {
+            return None;
+        }
         out.extend_from_slice(body.get(..size)?);
-        body = body.get(size + 2..)?;
+        let after = size.checked_add(2)?;
+        if body.get(size..after) != Some(b"\r\n") {
+            return None;
+        }
+        body = body.get(after..)?;
     }
 }
 
@@ -262,6 +303,41 @@ mod tests {
             )),
             "{}",
             requests[0]
+        );
+    }
+
+    #[test]
+    fn rejects_smuggled_dev_urls_and_ambiguous_http_framing() {
+        for bad in [
+            "http://localhost@evil.test:1420",
+            "http://localhost:1420/subpath",
+            "http://localhost:1420?x=1",
+            "http://localhost:1420#frag",
+            "http://localhost:+1420",
+            "http://localhost\r\nX: 1",
+        ] {
+            assert!(DevServer::parse(bad).is_err(), "{bad:?}");
+        }
+        // conflicting transfer-encoding and content-length must fail
+        assert!(
+            parse_response(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 4\r\n\r\n4\r\nbody\r\n0\r\n\r\n"
+            )
+            .is_err()
+        );
+        // duplicate conflicting content-length headers must fail
+        assert!(
+            parse_response(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 4\r\n\r\nabcd"
+            )
+            .is_err()
+        );
+        // chunk without trailing crlf must fail
+        assert!(
+            parse_response(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nabcdXX0\r\n\r\n"
+            )
+            .is_err()
         );
     }
 }

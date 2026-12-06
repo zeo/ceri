@@ -677,6 +677,7 @@ pub fn renderer_seccomp_filter() -> Result<SeccompFilter, SandboxError> {
             58,  // vfork
             59,  // execve
             101, // ptrace
+            135, // personality
             155, // pivot_root
             161, // chroot
             165, // mount
@@ -687,6 +688,9 @@ pub fn renderer_seccomp_filter() -> Result<SeccompFilter, SandboxError> {
             175, // init_module
             176, // delete_module
             246, // kexec_load
+            248, // add_key
+            249, // request_key
+            250, // keyctl
             272, // unshare
             288, // accept4
             298, // perf_event_open
@@ -702,12 +706,17 @@ pub fn renderer_seccomp_filter() -> Result<SeccompFilter, SandboxError> {
             425, // io_uring_setup
             426, // io_uring_enter
             427, // io_uring_register
+            428, // open_tree
+            429, // move_mount
+            430, // fsopen
+            432, // fsmount
         ],
         SeccompArch::Aarch64 => &[
             39,  // umount2
             40,  // mount
             41,  // pivot_root
             51,  // chroot
+            92,  // personality
             97,  // unshare
             104, // kexec_load
             105, // init_module
@@ -719,6 +728,9 @@ pub fn renderer_seccomp_filter() -> Result<SeccompFilter, SandboxError> {
             201, // listen
             202, // accept
             203, // connect
+            217, // add_key
+            218, // request_key
+            219, // keyctl
             221, // execve
             224, // swapon
             225, // swapoff
@@ -736,6 +748,10 @@ pub fn renderer_seccomp_filter() -> Result<SeccompFilter, SandboxError> {
             425, // io_uring_setup
             426, // io_uring_enter
             427, // io_uring_register
+            428, // open_tree
+            429, // move_mount
+            430, // fsopen
+            432, // fsmount
         ],
     };
     let mut filter = SeccompFilter::new(arch, SeccompAction::Allow);
@@ -2826,6 +2842,28 @@ mod tests {
         }
         let error = filter.compile().expect_err("oversized filter must error");
         assert_eq!(error.operation(), "seccomp_compile");
+    }
+
+    #[test]
+    fn renderer_seccomp_filter_denies_modern_mount_keyring_and_personality() {
+        let Some(arch) = SeccompArch::current() else {
+            return;
+        };
+        let filter = renderer_seccomp_filter().expect("renderer filter");
+        let program = filter.compile().expect("compiled renderer filter");
+        let audit = arch.audit_arch();
+        let eperm = SeccompAction::Errno(1).raw();
+        let check_denied: &[u32] = match arch {
+            SeccompArch::X86_64 => &[135, 248, 249, 250, 428, 429, 430, 432],
+            SeccompArch::Aarch64 => &[92, 217, 218, 219, 428, 429, 430, 432],
+        };
+        for &nr in check_denied {
+            assert_eq!(
+                eval_bpf(&program, audit, nr),
+                eperm,
+                "syscall {nr} must return eperm"
+            );
+        }
     }
 
     #[cfg(target_os = "windows")]

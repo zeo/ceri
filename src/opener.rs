@@ -8,6 +8,10 @@ pub(crate) use platform::file_uri;
 
 // any URL the system has a handler for, mailto: and custom schemes included
 pub fn open_url(url: &str) -> Result<(), String> {
+    if url.is_empty() || url.starts_with('-') || url.bytes().any(|byte| byte < 0x20 || byte == 0x7f)
+    {
+        return Err("refused to open a malformed URL".to_string());
+    }
     platform::open(url.as_ref())
 }
 
@@ -34,12 +38,29 @@ fn existing(path: &Path) -> Result<PathBuf, String> {
 // what a page may open without the app's say: web, mail and phone links, as tauri's
 // opener:allow-default-urls allows
 pub(crate) fn page_may_open(url: &str) -> bool {
+    if url.is_empty() || url.bytes().any(|byte| byte < 0x20 || byte == 0x7f) {
+        return false;
+    }
     let Some((scheme, rest)) = url.split_once(':') else {
         return false;
     };
     match scheme.to_ascii_lowercase().as_str() {
-        "http" | "https" => rest.len() > 2 && rest.starts_with("//"),
-        "mailto" | "tel" => true,
+        "http" | "https" => {
+            let Some(after) = rest.strip_prefix("//") else {
+                return false;
+            };
+            let authority = after.split(['/', '?', '#']).next().unwrap_or_default();
+            !authority.is_empty()
+                && !authority.contains(['\\', ' '])
+                && authority
+                    .rsplit_once('@')
+                    .map_or(authority, |(_, host)| host)
+                    .chars()
+                    .next()
+                    .is_some()
+        }
+        "mailto" => !rest.is_empty(),
+        "tel" => !rest.is_empty() && !rest.bytes().any(|byte| byte.is_ascii_whitespace()),
         _ => false,
     }
 }
@@ -211,12 +232,25 @@ mod tests {
             "C:\\Windows\\notepad.exe",
             "ms-settings:privacy",
             "https:",
+            "https://",
+            "https:///C:/Windows/calc.exe",
+            "https://\\\\evil\\share",
+            "https://example.com\r\n--flag",
+            "https://example.com\0",
+            "mailto:",
+            "mailto:me@example.com\n--evil",
+            "tel:",
+            "tel:+1 555 --evil",
             "javascript:alert(1)",
             " https://example.com",
             "",
         ] {
             assert!(!page_may_open(url), "{url}");
         }
+        assert!(open_url("").is_err());
+        assert!(open_url("-flag").is_err());
+        assert!(open_url("https://example.com\n").is_err());
+        assert!(open_url("https://example.com\0").is_err());
     }
 
     #[cfg(not(target_os = "windows"))]

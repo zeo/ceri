@@ -144,6 +144,13 @@ impl Request {
             .find(|(key, _)| key.eq_ignore_ascii_case(name))
             .map(|(_, value)| value.as_str())
     }
+
+    fn headers<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> {
+        self.headers
+            .iter()
+            .filter(move |(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
 }
 
 fn read_request(reader: &mut impl BufRead) -> io::Result<Request> {
@@ -179,41 +186,89 @@ fn read_request(reader: &mut impl BufRead) -> io::Result<Request> {
     })
 }
 
+fn valid_port(digits: &str) -> bool {
+    !digits.is_empty()
+        && digits.len() <= 5
+        && digits.bytes().all(|byte| byte.is_ascii_digit())
+        && digits.parse::<u16>().is_ok_and(|port| port > 0)
+}
+
 // a page elsewhere could reach a loopback port by rebinding its own name to 127.0.0.1, so only
 // loopback names are served, as chromium does
 fn loopback_host(host: &str) -> bool {
-    let name = match host.strip_prefix('[') {
-        Some(rest) => rest.split(']').next().unwrap_or_default(),
-        None => host.rsplit_once(':').map_or(host, |(name, _)| name),
+    if host.is_empty()
+        || host.bytes().any(|byte| {
+            byte <= 0x20 || byte == 0x7f || matches!(byte, b'/' | b'\\' | b'?' | b'#' | b'@')
+        })
+    {
+        return false;
+    }
+    if let Some(rest) = host.strip_prefix('[') {
+        let Some((addr, tail)) = rest.split_once(']') else {
+            return false;
+        };
+        if addr != "::1" {
+            return false;
+        }
+        return tail.is_empty() || tail.strip_prefix(':').is_some_and(valid_port);
+    }
+    let (name, port) = match host.split_once(':') {
+        Some((name, port)) => (name, Some(port)),
+        None => (host, None),
     };
-    matches!(name, "localhost" | "127.0.0.1" | "::1")
+    if let Some(port) = port
+        && !valid_port(port)
+    {
+        return false;
+    }
+    name.eq_ignore_ascii_case("localhost") || name == "127.0.0.1"
+}
+
+fn valid_ws_key(key: &str) -> bool {
+    !key.is_empty() && key.len() <= 128 && key.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
 }
 
 fn serve_connection(stream: TcpStream) -> io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
     let request = read_request(&mut reader)?;
     let mut stream = stream;
-    let host = request.header("Host").unwrap_or_default().to_string();
-    if !loopback_host(&host) {
-        return respond(
-            &mut stream,
-            "403 Forbidden",
-            "text/plain",
-            "Host header is not allowed",
-        );
-    }
+    let hosts: Vec<&str> = request.headers("Host").collect();
+    let host = match hosts.as_slice() {
+        [single] if loopback_host(single) => (*single).to_string(),
+        _ => {
+            return respond(
+                &mut stream,
+                "403 Forbidden",
+                "text/plain",
+                "Host header is not allowed",
+            );
+        }
+    };
     let path = request.path.split('?').next().unwrap_or_default();
     let page = path.strip_prefix("/devtools/page/");
     if page.is_some() || path == browser_path() {
-        let upgrade = request
-            .header("Upgrade")
-            .is_some_and(|value| value.eq_ignore_ascii_case("websocket"));
-        let key = request.header("Sec-WebSocket-Key").map(str::to_string);
+        let connection_upgrade = request.headers("Connection").any(|value| {
+            value
+                .split(',')
+                .any(|token| token.trim().eq_ignore_ascii_case("upgrade"))
+        });
+        let upgrade = request.method == "GET"
+            && connection_upgrade
+            && request
+                .header("Upgrade")
+                .is_some_and(|value| value.eq_ignore_ascii_case("websocket"));
+        let key = request
+            .header("Sec-WebSocket-Key")
+            .filter(|value| valid_ws_key(value))
+            .map(str::to_string);
         // pages could open a websocket to loopback too, so only the devtools frontend and clients
-        // that send no origin get a session, as chromium's --remote-allow-origins default does
-        let origin_allowed = request
-            .header("Origin")
-            .is_none_or(|origin| origin == "devtools://devtools");
+        // that send no origin get a session; duplicate origin headers are always rejected
+        let origins: Vec<&str> = request.headers("Origin").collect();
+        let origin_allowed = match origins.as_slice() {
+            [] => true,
+            [single] => *single == "devtools://devtools",
+            _ => false,
+        };
         // the browser target is always there, and has no engine thread of its own
         let commands = match page {
             Some(id) => lock(&TARGETS)
@@ -712,10 +767,14 @@ fn read_messages(
     mut deliver: impl FnMut(String) -> bool,
 ) -> io::Result<()> {
     let mut message = Vec::new();
+    let mut in_fragment = false;
     loop {
         let mut head = [0; 2];
         reader.read_exact(&mut head)?;
-        let (fin, opcode) = (head[0] & 0x80 != 0, head[0] & 0x0f);
+        let (fin, rsv, opcode) = (head[0] & 0x80 != 0, head[0] & 0x70, head[0] & 0x0f);
+        if rsv != 0 {
+            return close(writer, 1002);
+        }
         let length = match head[1] & 0x7f {
             126 => {
                 let mut bytes = [0; 2];
@@ -725,12 +784,24 @@ fn read_messages(
             127 => {
                 let mut bytes = [0; 8];
                 reader.read_exact(&mut bytes)?;
-                u64::from_be_bytes(bytes)
+                let len = u64::from_be_bytes(bytes);
+                if len >> 63 != 0 {
+                    return close(writer, 1002);
+                }
+                len
             }
             length => u64::from(length),
         };
         // clients mask every frame
         if head[1] & 0x80 == 0 {
+            return close(writer, 1002);
+        }
+        // control frames must carry fin and at most 125 payload bytes per rfc 6455
+        if opcode >= 0x8 {
+            if !fin || length > 125 || !matches!(opcode, 0x8..=0xA) {
+                return close(writer, 1002);
+            }
+        } else if !matches!(opcode, 0x0..=0x2) || (opcode == 0x0) != in_fragment {
             return close(writer, 1002);
         }
         if length > (MAX_MESSAGE - message.len()) as u64 {
@@ -747,17 +818,21 @@ fn read_messages(
             0x0..=0x2 => {
                 message.extend_from_slice(&payload);
                 if fin {
+                    in_fragment = false;
                     let Ok(text) = String::from_utf8(std::mem::take(&mut message)) else {
                         return close(writer, 1007);
                     };
                     if !deliver(text) {
                         return close(writer, 1001);
                     }
+                } else {
+                    in_fragment = true;
                 }
             }
             0x8 => return close(writer, 1000),
             0x9 => write_frame(&mut lock(writer), 0xA, &payload)?,
-            _ => {}
+            0xA => {}
+            _ => return close(writer, 1002),
         }
     }
 }
@@ -1533,5 +1608,92 @@ mod tests {
 
         let _ = browser_sock.write_all(&[0x88, 0x80, 0, 0, 0, 0]);
         worker_b.shutdown();
+    }
+
+    #[test]
+    fn rejects_dns_rebinding_duplicate_headers_and_malformed_ws_frames() {
+        let _guard = lock(&TEST_LOCK);
+        let address = server_address();
+
+        // loopback host checks reject suffix injection, zero ports, and trailing paths
+        for ok in [
+            "localhost",
+            "LOCALHOST:9222",
+            "127.0.0.1",
+            "127.0.0.1:9222",
+            "[::1]",
+            "[::1]:9222",
+        ] {
+            assert!(loopback_host(ok), "expected loopback host {ok:?}");
+        }
+        for bad in [
+            "",
+            "evil.com",
+            "localhost.evil.com",
+            "localhost:0",
+            "localhost:9222/evil",
+            "localhost:9222@evil.com",
+            "localhost:+9222",
+            "localhost:99999",
+            "127.0.0.1:9222:1",
+            "[::1]evil.com",
+            "[::1]:0",
+            "[::1]:9222/evil",
+            "[::ffff:127.0.0.1]",
+            "localhost\r\nX-Inject: 1",
+        ] {
+            assert!(!loopback_host(bad), "expected rejection for host {bad:?}");
+        }
+
+        // duplicate host headers and spoofed host suffixes return 403
+        for req in [
+            "GET /json/version HTTP/1.1\r\nHost: localhost\r\nHost: evil.com\r\n\r\n",
+            "GET /json/version HTTP/1.1\r\nHost: localhost:9222/evil\r\n\r\n",
+            "GET /json/version HTTP/1.1\r\nHost: [::1]evil.com\r\n\r\n",
+        ] {
+            let (_, reply) = exchange(address, req);
+            assert!(reply.starts_with("HTTP/1.1 403"), "{req:?} -> {reply}");
+        }
+
+        // duplicate origin smuggling on websocket upgrade returns 403
+        let smuggled_origin = format!(
+            "GET {} HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nOrigin: devtools://devtools\r\nOrigin: https://evil.example\r\n\r\n",
+            browser_path()
+        );
+        let (_, reply) = exchange(address, &smuggled_origin);
+        assert!(reply.starts_with("HTTP/1.1 403"), "{reply}");
+
+        // non-get upgrade or missing connection upgrade returns 400
+        let post_ws = format!(
+            "POST {} HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+            browser_path()
+        );
+        assert!(exchange(address, &post_ws).1.starts_with("HTTP/1.1 400"));
+
+        let no_conn = format!(
+            "GET {} HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+            browser_path()
+        );
+        assert!(exchange(address, &no_conn).1.starts_with("HTTP/1.1 400"));
+
+        // malformed rfc 6455 control frames and unexpected continuations close with 1002
+        for bad_frame in [
+            // rsv1 bit set on masked text frame
+            vec![0xc1, 0x80, 1, 2, 3, 4],
+            // fragmented ping control frame (fin = 0)
+            vec![0x09, 0x80, 1, 2, 3, 4],
+            // oversized ping control frame (payload length 126)
+            vec![0x89, 0xfe, 0, 126, 1, 2, 3, 4],
+            // unexpected continuation frame without an open fragmented message
+            vec![0x80, 0x80, 1, 2, 3, 4],
+        ] {
+            let (mut sock, head) = exchange(address, &upgrade(browser_path(), ""));
+            assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+            let _ = sock.write_all(&bad_frame);
+            let mut close_head = [0u8; 4];
+            sock.read_exact(&mut close_head).expect("close frame");
+            assert_eq!(close_head[0], 0x88);
+            assert_eq!(u16::from_be_bytes([close_head[2], close_head[3]]), 1002);
+        }
     }
 }

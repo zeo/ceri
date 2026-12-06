@@ -548,6 +548,7 @@ fn check_identifier(identifier: &str) -> Result<(), String> {
         && identifier.len() <= 128
         && !identifier.starts_with('.')
         && !identifier.ends_with('.')
+        && !crate::assets::is_windows_device_name(identifier)
         && identifier
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
@@ -1123,6 +1124,13 @@ fn allowed_origins(arguments: &[std::ffi::OsString]) -> Result<Vec<String>, Stri
         let origin = ceri_engine::external_url(&value)
             .map_err(|error| format!("--{ALLOW_ORIGIN_SWITCH} {value} is not usable: {error}"))?;
         let origin = origin.trim_end_matches('/').to_string();
+        // require a bare origin without path, query, fragment, credentials, or backslashes
+        let authority = origin.strip_prefix("https://").unwrap_or_default();
+        if authority.is_empty() || authority.contains(['/', '?', '#', '@', '\\']) {
+            return Err(format!(
+                "--{ALLOW_ORIGIN_SWITCH} {value} must name an https origin without path or query"
+            ));
+        }
         if !origins.contains(&origin) {
             origins.push(origin);
         }
@@ -1243,14 +1251,23 @@ impl ResourceProvider for PackagedAssets {
     }
 
     fn connect_socket(&self, url: &str) -> Option<SocketConnector> {
+        if url
+            .bytes()
+            .any(|byte| byte <= 0x20 || byte == 0x7f || byte == b'\\')
+        {
+            return None;
+        }
         let rest = url
             .strip_prefix("wss://")
             .or_else(|| url.strip_prefix("ws://"))?;
-        let host = rest.split(['/', '?']).next()?;
+        let host = rest.split(['/', '?', '#']).next()?;
+        if host.contains('@') {
+            return None;
+        }
         let app = APP_ORIGIN.strip_prefix("https://")?;
         self.dev
             .as_ref()
-            .filter(|_| host == app)
+            .filter(|_| host.eq_ignore_ascii_case(app))
             .map(DevServer::socket)
     }
 }
@@ -1416,6 +1433,17 @@ mod tests {
         assert!(
             allowed_origins(&[OsString::from("--ceri-allow-origin=http://insecure.test")]).is_err()
         );
+        for bad in [
+            "--ceri-allow-origin=https://api.example.test/subpath",
+            "--ceri-allow-origin=https://api.example.test?x=1",
+            "--ceri-allow-origin=https://user@api.example.test",
+            "--ceri-allow-origin=https://api.example.test\\@evil.test",
+        ] {
+            assert!(
+                allowed_origins(&[OsString::from(bad)]).is_err(),
+                "expected rejection for {bad}"
+            );
+        }
     }
 
     #[test]
@@ -1432,6 +1460,10 @@ mod tests {
             "a:b",
             "notes.",
             "caf\u{e9}",
+            "CON",
+            "nul",
+            "COM1.app",
+            "LPT9",
         ] {
             assert!(check_identifier(identifier).is_err(), "{identifier}");
         }
