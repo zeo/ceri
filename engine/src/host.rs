@@ -243,12 +243,16 @@ impl PrintOptions {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PrintPage {
     pub width: u32,
     pub height: u32,
     // premultiplied rgba pixels top-to-bottom
     pub rgba: Vec<u8>,
+    // resolved page sheet size in postscript points when css @page overrides document options
+    pub paper_size_pt: Option<(f32, f32)>,
+    // resolved pdf margins [top, right, bottom, left] in points; zero when rendered inside rgba
+    pub margins_pt: Option<[f32; 4]>,
 }
 
 #[derive(Clone, Debug)]
@@ -260,6 +264,192 @@ pub struct PrintDocument {
 
 pub trait PrintProvider {
     fn render_pdf(&self, document: &PrintDocument) -> Result<Vec<u8>, String>;
+}
+
+fn stylesheet_has_at_page(stylesheet: &crate::css::Stylesheet, sheet_texts: &[String]) -> bool {
+    let probes = [
+        Size {
+            width: 111.0,
+            height: 222.0,
+        },
+        Size {
+            width: 222.0,
+            height: 111.0,
+        },
+    ];
+    for probe in probes {
+        let state = crate::css::StyleState {
+            viewport_width: probe.width,
+            viewport_height: probe.height,
+            ..crate::css::StyleState::default()
+        };
+        for page_index in 0..3 {
+            let resolved = stylesheet.resolve_page_box(page_index, None, false, probe, &state);
+            if (resolved.size.width - probe.width).abs() > 0.05
+                || (resolved.size.height - probe.height).abs() > 0.05
+                || resolved.margin.iter().any(|m| *m > 0.0)
+                || resolved.background != crate::css::Color::WHITE
+            {
+                return true;
+            }
+        }
+    }
+    sheet_texts.iter().any(|text| css_contains_at_page(text))
+}
+
+// scans css outside comments and strings for @page at-rules including zero-margin or named ones
+fn css_contains_at_page(css: &str) -> bool {
+    let bytes = css.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+            }
+            b'"' | b'\'' => {
+                let quote = bytes[i];
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(bytes.len());
+                        continue;
+                    }
+                    if bytes[i] == quote {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'@' => {
+                if bytes
+                    .get(i + 1..i + 5)
+                    .is_some_and(|word| word.eq_ignore_ascii_case(b"page"))
+                {
+                    let next = bytes.get(i + 5).copied();
+                    if next.is_none()
+                        || next.is_some_and(|b| {
+                            b.is_ascii_whitespace() || b == b'{' || b == b':' || b == b'/'
+                        })
+                    {
+                        return true;
+                    }
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    false
+}
+
+fn content_bottom_in(layout: &crate::layout::LayoutBox, ancestor_y: f32) -> f32 {
+    let offset_y = if layout.position == crate::css::Position::Fixed {
+        layout.visual_offset.1
+    } else {
+        ancestor_y + layout.visual_offset.1
+    };
+    let mut bottom = layout.rect.bottom() + offset_y;
+    for run in &layout.text {
+        bottom = bottom.max(run.y + run.font_size * 1.25 + offset_y);
+    }
+    if !layout.overflow.clips() {
+        for child in &layout.children {
+            bottom = bottom.max(content_bottom_in(child, offset_y));
+        }
+    }
+    bottom
+}
+
+fn page_area_content_bottom(area_box: &crate::layout::LayoutBox) -> f32 {
+    let mut bottom = area_box.rect.y;
+    for run in &area_box.text {
+        bottom = bottom.max(run.y + run.font_size * 1.25);
+    }
+    for child in &area_box.children {
+        bottom = bottom.max(content_bottom_in(child, 0.0));
+    }
+    bottom
+}
+
+// slices a single monolithic page that overflows ::page-area vertically across continuation pages
+fn expand_monolithic_page(
+    page0: crate::layout::LayoutDocument,
+    stylesheet: &crate::css::Stylesheet,
+    default_page: Size,
+    has_at_page: bool,
+    max_pages: usize,
+) -> Vec<crate::layout::LayoutDocument> {
+    let Some(area0) = page0
+        .root
+        .children
+        .first()
+        .filter(|b| b.tag == "::page-area")
+    else {
+        return vec![page0];
+    };
+    let orig_ml = area0.rect.x;
+    let orig_mt = area0.rect.y;
+    let area_h0 = area0.rect.height;
+    if area_h0 < 1.0 || max_pages <= 1 {
+        return vec![page0];
+    }
+    let content_h = page_area_content_bottom(area0) - orig_mt;
+    if content_h <= area_h0 + 1.0 {
+        return vec![page0];
+    }
+
+    let base = page0.clone();
+    let mut pages = vec![page0];
+    let mut consumed = area_h0;
+    let mut page_idx = 1usize;
+    let probe_state = crate::css::StyleState {
+        viewport_width: default_page.width,
+        viewport_height: default_page.height,
+        ..crate::css::StyleState::default()
+    };
+    while consumed + 1.0 < content_h && pages.len() < max_pages {
+        let mut next = base.clone();
+        let (dx, dy, area_h) = if has_at_page {
+            let pb = stylesheet.resolve_page_box(page_idx, None, false, default_page, &probe_state);
+            let [mt, mr, mb, ml] = pb.margin;
+            let area_w = (pb.size.width - ml - mr).max(0.0);
+            let area_h = (pb.size.height - mt - mb).max(1.0);
+            next.viewport = pb.size;
+            next.root.rect.width = pb.size.width;
+            next.root.rect.height = pb.size.height;
+            next.root.background = pb.background;
+            next.root.scroll_content = pb.size;
+            let area_box = Rc::make_mut(&mut next.root.children[0]);
+            area_box.rect = crate::layout::Rect {
+                x: ml,
+                y: mt,
+                width: area_w,
+                height: area_h,
+            };
+            (ml - orig_ml, mt - orig_mt - consumed, area_h)
+        } else {
+            (0.0, -consumed, area_h0)
+        };
+        let area_box = Rc::make_mut(&mut next.root.children[0]);
+        for run in &mut area_box.text {
+            run.x += dx;
+            run.y += dy;
+        }
+        for child in &mut area_box.children {
+            let child_box = Rc::make_mut(child);
+            child_box.visual_offset.0 += dx;
+            child_box.visual_offset.1 += dy;
+        }
+        pages.push(next);
+        consumed += area_h;
+        page_idx += 1;
+    }
+    pages
 }
 
 // layout and paint go one call deeper for each level of the tree, and a debug build's calls
@@ -1615,109 +1805,94 @@ impl EngineHost {
         Ok(Some(frame))
     }
 
-    // paginates the loaded document into print-sized rgba pages without altering host viewport state
+    // paginates the loaded document under @media print and @page without altering host viewport state
     pub fn render_print_pages(&mut self, options: PrintOptions) -> Result<PrintDocument, String> {
         options.validate()?;
         self.pump_workers().map_err(|error| error.to_string())?;
         let orig_viewport = self.viewport;
         let orig_scale = self.scale;
-        let page_css = options.viewport_css();
         let render_scale = options.render_scale();
         let result = (|| -> Result<PrintDocument, String> {
-            self.browser.set_viewport(page_css, render_scale);
-            let layout = self
+            let crate::navigation::PrintInputs {
+                document,
+                stylesheet,
+                fonts,
+                sheet_texts,
+            } = self
                 .browser
-                .layout(page_css)
+                .print_inputs()
                 .map_err(|error| error.to_string())?;
-            let content_height = layout.root.scroll_content.height.max(page_css.height);
-            let page_count =
-                ((content_height / page_css.height).ceil() as usize).clamp(1, options.max_pages);
-            let page_px_h = (page_css.height * render_scale).round().max(1.0) as u32;
-            let bg = if options.print_background {
-                let rgb = self.browser.canvas_color();
-                [rgb[0], rgb[1], rgb[2], 255]
-            } else {
-                [255, 255, 255, 255]
+            let _print = crate::css::use_print_media(true);
+            let _fonts = crate::font::use_fonts(fonts, render_scale);
+            let has_at_page = stylesheet_has_at_page(&stylesheet, &sheet_texts);
+            let paper_pt = options.effective_page_size_pt();
+            let pt_to_css = 96.0 / 72.0;
+            let paper_css = Size {
+                width: (paper_pt.0 * pt_to_css / options.scale).max(1.0),
+                height: (paper_pt.1 * pt_to_css / options.scale).max(1.0),
             };
-
-            // render the full vertical strip in one pass when within bounded pixel height so
-            // multi-page output carries no viewport scrollbars or scroll event side effects
-            let strip_pages = (MAX_PRINT_STRIP_PIXELS / page_px_h).max(1) as usize;
-            let mut pages = Vec::with_capacity(page_count);
-            if page_count <= strip_pages {
-                let strip_css = Size {
-                    width: page_css.width,
-                    height: (page_count as f32 * page_css.height).max(content_height),
+            let default_page = if has_at_page {
+                paper_css
+            } else {
+                options.viewport_css()
+            };
+            let mut paginated = {
+                let doc = document.borrow();
+                crate::layout::LayoutDocument::paginate(&doc, &stylesheet, default_page)
+            };
+            if paginated.len() == 1 {
+                paginated = expand_monolithic_page(
+                    paginated.pop().expect("single paginated page"),
+                    &stylesheet,
+                    default_page,
+                    has_at_page,
+                    options.max_pages,
+                );
+            } else if paginated.len() > options.max_pages {
+                paginated.truncate(options.max_pages);
+            }
+            let css_to_pt = 72.0 / 96.0;
+            let mut pages = Vec::with_capacity(paginated.len());
+            for mut layout_page in paginated {
+                if !options.print_background {
+                    layout_page.root.background = crate::css::Color::WHITE;
+                }
+                let (paper_size_pt, margins_pt) = if has_at_page {
+                    let page_pt = if (layout_page.viewport.width - paper_css.width).abs() < 0.5
+                        && (layout_page.viewport.height - paper_css.height).abs() < 0.5
+                    {
+                        paper_pt
+                    } else if (layout_page.viewport.width - paper_css.height).abs() < 0.5
+                        && (layout_page.viewport.height - paper_css.width).abs() < 0.5
+                    {
+                        (paper_pt.1, paper_pt.0)
+                    } else {
+                        (
+                            (layout_page.viewport.width * css_to_pt).clamp(1.0, 14_400.0),
+                            (layout_page.viewport.height * css_to_pt).clamp(1.0, 14_400.0),
+                        )
+                    };
+                    (Some(page_pt), Some([0.0; 4]))
+                } else {
+                    (None, None)
                 };
+                let max_dim = layout_page
+                    .viewport
+                    .width
+                    .max(layout_page.viewport.height)
+                    .max(1.0);
+                let page_scale = render_scale.min(MAX_PRINT_STRIP_PIXELS as f32 / max_dim);
                 let canvas = self
                     .browser
-                    .paint_scaled(strip_css, render_scale)
+                    .paint_print_page(layout_page, page_scale, crate::css::Color::WHITE)
                     .map_err(|error| error.to_string())?;
-                let canvas_w = canvas.width();
-                let canvas_h = canvas.height();
-                let row_bytes = canvas_w as usize * 4;
-                let src = canvas.rgba_pixels();
-                for page_index in 0..page_count {
-                    let y0 = (page_index as u32).saturating_mul(page_px_h);
-                    let mut rgba = Vec::with_capacity(row_bytes * page_px_h as usize);
-                    let avail_rows = canvas_h.saturating_sub(y0).min(page_px_h) as usize;
-                    if avail_rows > 0 {
-                        let start = y0 as usize * row_bytes;
-                        let end = start + avail_rows * row_bytes;
-                        rgba.extend_from_slice(&src[start..end]);
-                    }
-                    let pad_pixels = (page_px_h as usize - avail_rows) * canvas_w as usize;
-                    for _ in 0..pad_pixels {
-                        rgba.extend_from_slice(&bg);
-                    }
-                    pages.push(PrintPage {
-                        width: canvas_w,
-                        height: page_px_h,
-                        rgba,
-                    });
-                }
-            } else {
-                let orig_scroll = self.browser.document_scroll();
-                let mut current_y = orig_scroll.1;
-                for page_index in 0..page_count {
-                    let target_y = page_index as f32 * page_css.height;
-                    let delta_y = target_y - current_y;
-                    if delta_y.abs() > 0.5 {
-                        let _ = self.browser.scroll_at(page_css, 1.0, 1.0, 0.0, delta_y);
-                        current_y = self.browser.document_scroll().1;
-                    }
-                    let canvas = self
-                        .browser
-                        .paint_scaled(page_css, render_scale)
-                        .map_err(|error| error.to_string())?;
-                    let canvas_w = canvas.width();
-                    let canvas_h = canvas.height();
-                    let row_bytes = canvas_w as usize * 4;
-                    let skip_rows = (((target_y - current_y).max(0.0) * render_scale).round()
-                        as u32)
-                        .min(canvas_h);
-                    let avail_rows = canvas_h.saturating_sub(skip_rows).min(page_px_h) as usize;
-                    let src = canvas.rgba_pixels();
-                    let mut rgba = Vec::with_capacity(row_bytes * page_px_h as usize);
-                    if avail_rows > 0 {
-                        let start = skip_rows as usize * row_bytes;
-                        let end = start + avail_rows * row_bytes;
-                        rgba.extend_from_slice(&src[start..end]);
-                    }
-                    let pad_pixels = (page_px_h as usize - avail_rows) * canvas_w as usize;
-                    for _ in 0..pad_pixels {
-                        rgba.extend_from_slice(&bg);
-                    }
-                    pages.push(PrintPage {
-                        width: canvas_w,
-                        height: page_px_h,
-                        rgba,
-                    });
-                }
-                let restore_y = orig_scroll.1 - current_y;
-                if restore_y.abs() > 0.5 {
-                    let _ = self.browser.scroll_at(page_css, 1.0, 1.0, 0.0, restore_y);
-                }
+                pages.push(PrintPage {
+                    width: canvas.width(),
+                    height: canvas.height(),
+                    rgba: canvas.rgba_pixels().to_vec(),
+                    paper_size_pt,
+                    margins_pt,
+                });
             }
             Ok(PrintDocument {
                 title: self.browser.title(),
@@ -5271,5 +5446,64 @@ mod tests {
         let text = String::from_utf8(encoded).expect("utf8");
         assert!(text.contains("Print Host"));
         assert!(text.starts_with(&format!("pages={}", doc.pages.len())));
+    }
+
+    #[test]
+    fn render_print_pages_wires_at_page_first_media_print_and_break_before() {
+        assert!(!css_contains_at_page(
+            r#"/* @page { margin: 10px; } */ .a::after { content: "@page"; } @page-custom {}"#
+        ));
+        assert!(css_contains_at_page("@page { margin: 0; }"));
+        assert!(css_contains_at_page(
+            "@media print { @PAGE :first { margin-top: 20px; } }"
+        ));
+
+        let html = r#"<!doctype html><html><head><title>Paged Host</title><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            @page { size: 200px 160px; margin: 10px; background: #ffffff; }
+            @page :first { margin-top: 40px; }
+            .screen-only { height: 120px; background: #e02020; }
+            .p1 { display: none; }
+            @media print {
+                .screen-only { display: none; }
+                .p1 { display: block; height: 80px; background: #10a040; }
+                .p2 { break-before: page; height: 80px; background: #2040e0; }
+            }
+        </style></head><body>
+            <div class="screen-only"></div>
+            <div class="p1"></div>
+            <div class="p2"></div>
+        </body></html>"#;
+        let viewport = Size {
+            width: 200.0,
+            height: 160.0,
+        };
+        let mut host = EngineHost::new(Browser::new(bundle(html)), viewport);
+        host.navigate("https://app.ceri.invalid/").expect("nav");
+
+        let doc = host
+            .render_print_pages(PrintOptions {
+                dpi: 96.0,
+                ..PrintOptions::a4()
+            })
+            .expect("render paged print");
+        assert_eq!(doc.pages.len(), 2);
+        assert_eq!(doc.pages[0].width, 200);
+        assert_eq!(doc.pages[0].height, 160);
+        assert_eq!(doc.pages[0].paper_size_pt, Some((150.0, 120.0)));
+        assert_eq!(doc.pages[0].margins_pt, Some([0.0; 4]));
+
+        let px = |page: &PrintPage, x: u32, y: u32| -> [u8; 3] {
+            let at = (y as usize * page.width as usize + x as usize) * 4;
+            [page.rgba[at], page.rgba[at + 1], page.rgba[at + 2]]
+        };
+        // page 0 :first has 40px top margin; green content starts below y=40
+        assert_eq!(px(&doc.pages[0], 50, 20), [255, 255, 255]);
+        assert!(px(&doc.pages[0], 50, 60)[1] >= 150);
+        // page 1 forced break has 10px top margin; blue content starts below y=10
+        assert_eq!(px(&doc.pages[1], 50, 5), [255, 255, 255]);
+        assert!(px(&doc.pages[1], 50, 30)[2] >= 210);
+        // print media guard dropped cleanly
+        assert!(!crate::css::is_print_media());
     }
 }

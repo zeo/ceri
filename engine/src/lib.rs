@@ -406,8 +406,12 @@ pub use script::{
 };
 pub use sound::{AudioChunk, AudioInfo, AudioReader};
 pub use video::{
-    CodecCapabilities, MediaBytes, MediaCodec, MediaDecoder, MediaInfo, MediaSource,
-    Nv12SurfaceInfo, VideoColorSpace, VideoFrame, VideoReader, VideoSurface, can_play_mime,
+    CodecCapabilities, CodecCapabilityDetail, CodecCapabilityMatrix, DecodedVideoFrame,
+    DecoderQueueMetrics, DecoderQueueState, EncodedChunkKind, EncodedVideoChunk,
+    HardwareAcceleration, MediaBytes, MediaCodec, MediaDecoder, MediaInfo, MediaSource,
+    Nv12SurfaceInfo, VideoColorSpace, VideoDecoderConfig, VideoDecoderQueue, VideoDecoderSupport,
+    VideoFrame, VideoPacketDecoder, VideoReader, VideoSurface, can_play_mime,
+    check_video_decoder_support,
 };
 #[cfg(feature = "windowed")]
 pub use window::{

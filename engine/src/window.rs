@@ -7,7 +7,7 @@ use crate::host::{
 use crate::layout::Size;
 use crate::navigation::{APP_ORIGIN, Browser, UserPreferences};
 use softbuffer::{Context, Surface};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -24,6 +24,126 @@ use winit::window::{
 
 type WindowSurface = Surface<OwnedDisplayHandle, Rc<Window>>;
 
+const MAX_SOFTWARE_BUFFER_AGE: usize = 3;
+
+#[derive(Clone, Debug)]
+struct PresentedFrameRecord {
+    id: u64,
+    boxes: Vec<[u32; 4]>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct SoftwareSurfaceState {
+    surface_size: Option<(u32, u32)>,
+    history_size: Option<(u32, u32)>,
+    // newest presented frame at the back so double/triple buffered surfaces reuse dirty spans
+    history: VecDeque<PresentedFrameRecord>,
+}
+
+impl SoftwareSurfaceState {
+    fn is_same_frame(&self, id: u64, size: (u32, u32)) -> bool {
+        self.history_size == Some(size) && self.history.back().is_some_and(|last| last.id == id)
+    }
+
+    fn invalidate_history(&mut self) {
+        self.history.clear();
+        self.history_size = None;
+    }
+
+    fn invalidate_all(&mut self) {
+        self.surface_size = None;
+        self.invalidate_history();
+    }
+
+    // advances the latest revision id without swapping buffers when clipped damage is empty
+    fn skip_offscreen_revision(
+        &mut self,
+        revision: crate::paint::Revision,
+        size: (u32, u32),
+    ) -> bool {
+        if self.history_size != Some(size) {
+            return false;
+        }
+        let Some((base, boxes)) = revision.changed else {
+            return false;
+        };
+        if clip_box(boxes.bounds(), size).is_some() {
+            return false;
+        }
+        if let Some(last) = self.history.back_mut()
+            && last.id == base
+        {
+            last.id = revision.id;
+            return true;
+        }
+        false
+    }
+
+    // computes (buffer copy spans, compositor damage rects) for single, double, or triple buffering
+    fn plan(
+        &self,
+        revision: crate::paint::Revision,
+        age: u8,
+        size: (u32, u32),
+    ) -> (Vec<[u32; 4]>, Vec<[u32; 4]>) {
+        let full = || {
+            clip_box([0, 0, size.0, size.1], size)
+                .into_iter()
+                .collect::<Vec<_>>()
+        };
+        let present_boxes = match revision.changed {
+            Some((base, boxes))
+                if self.history_size == Some(size)
+                    && self.history.back().is_some_and(|last| last.id == base) =>
+            {
+                let raw: Vec<[u32; 4]> = if clip_box(boxes.bounds(), size).is_none() {
+                    Vec::new()
+                } else {
+                    boxes
+                        .iter()
+                        .filter_map(|rect| clip_box(rect, size))
+                        .collect()
+                };
+                coalesce_damage_boxes(&raw, size)
+            }
+            _ => {
+                let whole = full();
+                return (whole.clone(), whole);
+            }
+        };
+        let age = age as usize;
+        if age == 0 || age > MAX_SOFTWARE_BUFFER_AGE || self.history.len() < age {
+            return (full(), present_boxes);
+        }
+        if age == 1 {
+            return (present_boxes.clone(), present_boxes);
+        }
+        let mut combined = Vec::with_capacity(present_boxes.len() + age * 2);
+        combined.extend_from_slice(&present_boxes);
+        // backbuffer holds the frame from `age` presents ago; replay the intervening deltas into it
+        let start = self.history.len() - (age - 1);
+        for record in self.history.iter().skip(start) {
+            combined.extend_from_slice(&record.boxes);
+        }
+        let copy_boxes = coalesce_damage_boxes(&combined, size);
+        (copy_boxes, present_boxes)
+    }
+
+    fn record(&mut self, id: u64, size: (u32, u32), present_boxes: Vec<[u32; 4]>) {
+        if self.history_size != Some(size) {
+            self.history.clear();
+            self.history_size = Some(size);
+        }
+        self.history.push_back(PresentedFrameRecord {
+            id,
+            boxes: present_boxes,
+        });
+        while self.history.len() > MAX_SOFTWARE_BUFFER_AGE {
+            self.history.pop_front();
+        }
+    }
+}
+
 // where a window's frames go: a software surface, a layered bitmap for undecorated transparent
 // windows on windows, or a DirectComposition swapchain for decorated transparency or video
 enum Output {
@@ -31,7 +151,7 @@ enum Output {
     Composition(crate::presenter::Presenter),
     #[cfg(target_os = "windows")]
     Layered(LayeredSurface),
-    Software(WindowSurface, Option<(u64, (u32, u32))>, Option<Frame>),
+    Software(WindowSurface, SoftwareSurfaceState, Option<Frame>),
 }
 
 impl Output {
@@ -67,7 +187,7 @@ impl Output {
             }
         }
         Surface::new(context.get()?, window.clone())
-            .map(|surface| Self::Software(surface, None, None))
+            .map(|surface| Self::Software(surface, SoftwareSurfaceState::default(), None))
             .map_err(|error| format!("window surface creation failed: {error}"))
     }
 
@@ -128,29 +248,43 @@ impl Output {
             }
             #[cfg(target_os = "windows")]
             Self::Layered(layered) => layered.present(frame, width, height),
-            Self::Software(surface, shown, last) => {
+            Self::Software(surface, state, last) => {
                 let revision = frame.canvas.revision();
                 let size = (width.get(), height.get());
                 let has_planes = !frame.planes.is_empty();
-                if !has_planes && *shown == Some((revision.id, size)) {
+                if !has_planes
+                    && (state.is_same_frame(revision.id, size)
+                        || state.skip_offscreen_revision(revision, size))
+                {
+                    *last = Some(frame.clone());
                     return Ok(());
                 }
-                surface
-                    .resize(width, height)
-                    .map_err(|error| format!("window surface resize failed: {error}"))?;
-                let mut buffer = surface
-                    .buffer_mut()
-                    .map_err(|error| format!("window surface buffer failed: {error}"))?;
-                let boxes = if has_planes {
-                    vec![[0, 0, size.0, size.1]]
-                } else {
-                    damage_boxes(revision, *shown, buffer.age() == 1, size)
+                if state.surface_size != Some(size) {
+                    if let Err(error) = surface.resize(width, height) {
+                        state.invalidate_all();
+                        return Err(format!("window surface resize failed: {error}"));
+                    }
+                    state.surface_size = Some(size);
+                    state.invalidate_history();
+                }
+                let mut buffer = match surface.buffer_mut() {
+                    Ok(buffer) => buffer,
+                    Err(error) => {
+                        state.invalidate_all();
+                        return Err(format!("window surface buffer failed: {error}"));
+                    }
                 };
-                *shown = None;
-                let mut rects = Vec::with_capacity(boxes.len());
-                for changed in boxes {
-                    present_frame(frame, size, changed, &mut buffer);
-                    let [left, top, right, bottom] = changed;
+                let (copy_boxes, present_boxes) = if has_planes {
+                    let whole = vec![[0, 0, size.0, size.1]];
+                    (whole.clone(), whole)
+                } else {
+                    state.plan(revision, buffer.age(), size)
+                };
+                for changed in &copy_boxes {
+                    present_frame(frame, size, *changed, &mut buffer);
+                }
+                let mut rects = Vec::with_capacity(present_boxes.len());
+                for &[left, top, right, bottom] in &present_boxes {
                     if let (Some(columns), Some(rows)) =
                         (NonZeroU32::new(right - left), NonZeroU32::new(bottom - top))
                     {
@@ -166,11 +300,18 @@ impl Output {
                     composite_planes_software(frame, size, &mut buffer);
                 }
                 if !rects.is_empty() {
-                    buffer
-                        .present_with_damage(&rects)
-                        .map_err(|error| format!("window surface present failed: {error}"))?;
+                    if let Err(error) = buffer.present_with_damage(&rects) {
+                        state.invalidate_all();
+                        return Err(format!("window surface present failed: {error}"));
+                    }
+                    if has_planes {
+                        state.invalidate_history();
+                    } else {
+                        state.record(revision.id, size, present_boxes);
+                    }
+                } else if !has_planes {
+                    state.record(revision.id, size, Vec::new());
                 }
-                *shown = (!has_planes).then_some((revision.id, size));
                 *last = Some(frame.clone());
                 Ok(())
             }
@@ -232,23 +373,29 @@ impl Output {
             }
             #[cfg(target_os = "windows")]
             Self::Layered(layered) => layered.present_stale(frame, width, height),
-            Self::Software(surface, shown, _) => {
-                *shown = None;
-                surface
-                    .resize(width, height)
-                    .map_err(|error| format!("window surface resize failed: {error}"))?;
-                let mut buffer = surface
-                    .buffer_mut()
-                    .map_err(|error| format!("window surface buffer failed: {error}"))?;
-                present_stale_software_scaled(
-                    frame,
-                    (width.get(), height.get()),
-                    dpi_ratio,
-                    &mut buffer,
-                );
-                buffer
-                    .present()
-                    .map_err(|error| format!("window surface present failed: {error}"))
+            Self::Software(surface, state, _) => {
+                let size = (width.get(), height.get());
+                state.invalidate_history();
+                if state.surface_size != Some(size) {
+                    if let Err(error) = surface.resize(width, height) {
+                        state.invalidate_all();
+                        return Err(format!("window surface resize failed: {error}"));
+                    }
+                    state.surface_size = Some(size);
+                }
+                let mut buffer = match surface.buffer_mut() {
+                    Ok(buffer) => buffer,
+                    Err(error) => {
+                        state.invalidate_all();
+                        return Err(format!("window surface buffer failed: {error}"));
+                    }
+                };
+                present_stale_software_scaled(frame, size, dpi_ratio, &mut buffer);
+                if let Err(error) = buffer.present() {
+                    state.invalidate_all();
+                    return Err(format!("window surface present failed: {error}"));
+                }
+                Ok(())
             }
         }
     }
@@ -287,18 +434,29 @@ impl Output {
             ),
             #[cfg(target_os = "windows")]
             Self::Layered(_) => Ok(()),
-            Self::Software(surface, shown, _) => {
-                *shown = None;
-                surface
-                    .resize(width, height)
-                    .map_err(|error| format!("window surface resize failed: {error}"))?;
-                let mut buffer = surface
-                    .buffer_mut()
-                    .map_err(|error| format!("window surface buffer failed: {error}"))?;
+            Self::Software(surface, state, _) => {
+                let size = (width.get(), height.get());
+                state.invalidate_history();
+                if state.surface_size != Some(size) {
+                    if let Err(error) = surface.resize(width, height) {
+                        state.invalidate_all();
+                        return Err(format!("window surface resize failed: {error}"));
+                    }
+                    state.surface_size = Some(size);
+                }
+                let mut buffer = match surface.buffer_mut() {
+                    Ok(buffer) => buffer,
+                    Err(error) => {
+                        state.invalidate_all();
+                        return Err(format!("window surface buffer failed: {error}"));
+                    }
+                };
                 buffer.fill(u32::from(rgb[0]) << 16 | u32::from(rgb[1]) << 8 | u32::from(rgb[2]));
-                buffer
-                    .present()
-                    .map_err(|error| format!("window surface present failed: {error}"))
+                if let Err(error) = buffer.present() {
+                    state.invalidate_all();
+                    return Err(format!("window surface present failed: {error}"));
+                }
+                Ok(())
             }
         }
     }
@@ -2997,28 +3155,298 @@ fn trim_idle_platform() {
 #[cfg(not(target_os = "windows"))]
 fn trim_idle_platform() {}
 
+#[inline]
+fn clip_box([left, top, right, bottom]: [u32; 4], size: (u32, u32)) -> Option<[u32; 4]> {
+    let left = left.min(size.0);
+    let top = top.min(size.1);
+    let right = right.min(size.0);
+    let bottom = bottom.min(size.1);
+    (left < right && top < bottom).then_some([left, top, right, bottom])
+}
+
+// merges overlapping or edge-touching dirty boxes without bloating disjoint regions
+fn coalesce_damage_boxes(boxes: &[[u32; 4]], size: (u32, u32)) -> Vec<[u32; 4]> {
+    let mut merged: Vec<[u32; 4]> = boxes
+        .iter()
+        .copied()
+        .filter_map(|rect| clip_box(rect, size))
+        .collect();
+    if merged.len() <= 1 {
+        return merged;
+    }
+    let area = |[l, t, r, b]: [u32; 4]| u64::from(r - l) * u64::from(b - t);
+    let mut changed = true;
+    while changed && merged.len() > 1 {
+        changed = false;
+        'outer: for i in 0..merged.len() {
+            for j in (i + 1)..merged.len() {
+                let a = merged[i];
+                let b = merged[j];
+                let touching = a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3];
+                if !touching {
+                    continue;
+                }
+                let union = [
+                    a[0].min(b[0]),
+                    a[1].min(b[1]),
+                    a[2].max(b[2]),
+                    a[3].max(b[3]),
+                ];
+                if area(union) <= area(a) + area(b) {
+                    merged[i] = union;
+                    merged.swap_remove(j);
+                    changed = true;
+                    break 'outer;
+                }
+            }
+        }
+    }
+    // collapse dense multi-rect damage to one contiguous full-surface span
+    let total_area = u64::from(size.0) * u64::from(size.1);
+    if merged.len() > 1 && total_area > 0 {
+        let dirty_area: u64 = merged.iter().copied().map(area).sum();
+        if dirty_area.saturating_mul(4) >= total_area.saturating_mul(3) {
+            return vec![[0, 0, size.0, size.1]];
+        }
+    }
+    merged.sort_unstable_by_key(|rect| (rect[1], rect[0]));
+    merged
+}
+
+#[inline]
+fn rgba_to_xrgb_scalar(src: &[u8], dst: &mut [u32]) {
+    #[cfg(target_endian = "little")]
+    {
+        for (pixel, rgba) in dst.iter_mut().zip(src.as_chunks::<4>().0.iter()) {
+            let px = u32::from_le_bytes(*rgba);
+            *pixel = ((px & 0x0000_00ff) << 16) | (px & 0x0000_ff00) | ((px >> 16) & 0x0000_00ff);
+        }
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        for (pixel, rgba) in dst.iter_mut().zip(src.as_chunks::<4>().0.iter()) {
+            *pixel = u32::from(rgba[0]) << 16 | u32::from(rgba[1]) << 8 | u32::from(rgba[2]);
+        }
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+#[target_feature(enable = "avx2")]
+unsafe fn rgba_to_xrgb_avx2(src: &[u8], dst: &mut [u32]) {
+    use std::arch::x86_64::*;
+    let mask = _mm256_setr_epi8(
+        2, 1, 0, -1, 6, 5, 4, -1, 10, 9, 8, -1, 14, 13, 12, -1, 2, 1, 0, -1, 6, 5, 4, -1, 10, 9, 8,
+        -1, 14, 13, 12, -1,
+    );
+    let chunks = dst.len() / 8;
+    let mut sp = src.as_ptr();
+    let mut dp = dst.as_mut_ptr();
+    for _ in 0..chunks {
+        // safety: chunks * 8 <= dst.len() and src.len() >= dst.len() * 4
+        unsafe {
+            let v = _mm256_loadu_si256(sp.cast::<__m256i>());
+            let s = _mm256_shuffle_epi8(v, mask);
+            _mm256_storeu_si256(dp.cast::<__m256i>(), s);
+            sp = sp.add(32);
+            dp = dp.add(8);
+        }
+    }
+    let done = chunks * 8;
+    if done < dst.len() {
+        rgba_to_xrgb_scalar(&src[done * 4..], &mut dst[done..]);
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+#[target_feature(enable = "ssse3")]
+unsafe fn rgba_to_xrgb_ssse3(src: &[u8], dst: &mut [u32]) {
+    use std::arch::x86_64::*;
+    let mask = _mm_setr_epi8(2, 1, 0, -1, 6, 5, 4, -1, 10, 9, 8, -1, 14, 13, 12, -1);
+    let chunks = dst.len() / 4;
+    let mut sp = src.as_ptr();
+    let mut dp = dst.as_mut_ptr();
+    for _ in 0..chunks {
+        // safety: chunks * 4 <= dst.len() and src.len() >= dst.len() * 4
+        unsafe {
+            let v = _mm_loadu_si128(sp.cast::<__m128i>());
+            let s = _mm_shuffle_epi8(v, mask);
+            _mm_storeu_si128(dp.cast::<__m128i>(), s);
+            sp = sp.add(16);
+            dp = dp.add(4);
+        }
+    }
+    let done = chunks * 4;
+    if done < dst.len() {
+        rgba_to_xrgb_scalar(&src[done * 4..], &mut dst[done..]);
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+unsafe fn rgba_to_xrgb_neon(src: &[u8], dst: &mut [u32]) {
+    use std::arch::aarch64::*;
+    let idx: [u8; 16] = [2, 1, 0, 255, 6, 5, 4, 255, 10, 9, 8, 255, 14, 13, 12, 255];
+    // safety: neon is mandatory on aarch64 and pointers stay within verified slice bounds
+    unsafe {
+        let mask = vld1q_u8(idx.as_ptr());
+        let chunks = dst.len() / 4;
+        let mut sp = src.as_ptr();
+        let mut dp = dst.as_mut_ptr().cast::<u8>();
+        for _ in 0..chunks {
+            let v = vld1q_u8(sp);
+            let s = vqtbl1q_u8(v, mask);
+            vst1q_u8(dp, s);
+            sp = sp.add(16);
+            dp = dp.add(16);
+        }
+    }
+    let done = (dst.len() / 4) * 4;
+    if done < dst.len() {
+        rgba_to_xrgb_scalar(&src[done * 4..], &mut dst[done..]);
+    }
+}
+
+// converts packed rgba bytes into little-endian 0x00rrggbb softbuffer pixels
+fn rgba_to_xrgb_span(src: &[u8], dst: &mut [u32]) {
+    let count = dst.len().min(src.len() / 4);
+    let src = &src[..count * 4];
+    let dst = &mut dst[..count];
+    #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+    {
+        if count >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+            // safety: cpu feature checked above and slice lengths match count
+            unsafe { rgba_to_xrgb_avx2(src, dst) };
+            return;
+        }
+        if count >= 4 && std::arch::is_x86_feature_detected!("ssse3") {
+            // safety: cpu feature checked above and slice lengths match count
+            unsafe { rgba_to_xrgb_ssse3(src, dst) };
+            return;
+        }
+    }
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    {
+        if count >= 4 {
+            // safety: neon is guaranteed on aarch64 and slice lengths match count
+            unsafe { rgba_to_xrgb_neon(src, dst) };
+            return;
+        }
+    }
+    rgba_to_xrgb_scalar(src, dst);
+}
+
+#[cfg(any(target_os = "windows", test))]
+#[inline]
+fn rgba_to_bgra_scalar(src: &[u8], dst: &mut [u8]) {
+    for (to, from) in dst
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(src.as_chunks::<4>().0)
+    {
+        *to = [from[2], from[1], from[0], from[3]];
+    }
+}
+
+#[cfg(all(
+    any(target_os = "windows", test),
+    target_arch = "x86_64",
+    target_endian = "little"
+))]
+#[target_feature(enable = "avx2")]
+unsafe fn rgba_to_bgra_avx2(src: &[u8], dst: &mut [u8]) {
+    use std::arch::x86_64::*;
+    let mask = _mm256_setr_epi8(
+        2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15, 2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11,
+        14, 13, 12, 15,
+    );
+    let chunks = dst.len() / 32;
+    let mut sp = src.as_ptr();
+    let mut dp = dst.as_mut_ptr();
+    for _ in 0..chunks {
+        // safety: chunks * 32 <= dst.len() == src.len()
+        unsafe {
+            let v = _mm256_loadu_si256(sp.cast::<__m256i>());
+            let s = _mm256_shuffle_epi8(v, mask);
+            _mm256_storeu_si256(dp.cast::<__m256i>(), s);
+            sp = sp.add(32);
+            dp = dp.add(32);
+        }
+    }
+    let done = chunks * 32;
+    if done < dst.len() {
+        rgba_to_bgra_scalar(&src[done..], &mut dst[done..]);
+    }
+}
+
+#[cfg(all(
+    any(target_os = "windows", test),
+    target_arch = "x86_64",
+    target_endian = "little"
+))]
+#[target_feature(enable = "ssse3")]
+unsafe fn rgba_to_bgra_ssse3(src: &[u8], dst: &mut [u8]) {
+    use std::arch::x86_64::*;
+    let mask = _mm_setr_epi8(2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15);
+    let chunks = dst.len() / 16;
+    let mut sp = src.as_ptr();
+    let mut dp = dst.as_mut_ptr();
+    for _ in 0..chunks {
+        // safety: chunks * 16 <= dst.len() == src.len()
+        unsafe {
+            let v = _mm_loadu_si128(sp.cast::<__m128i>());
+            let s = _mm_shuffle_epi8(v, mask);
+            _mm_storeu_si128(dp.cast::<__m128i>(), s);
+            sp = sp.add(16);
+            dp = dp.add(16);
+        }
+    }
+    let done = chunks * 16;
+    if done < dst.len() {
+        rgba_to_bgra_scalar(&src[done..], &mut dst[done..]);
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn rgba_to_bgra_span(src: &[u8], dst: &mut [u8]) {
+    let bytes = (src.len().min(dst.len()) / 4) * 4;
+    let src = &src[..bytes];
+    let dst = &mut dst[..bytes];
+    #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+    {
+        if bytes >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+            // safety: cpu feature checked above and slice lengths match bytes
+            unsafe { rgba_to_bgra_avx2(src, dst) };
+            return;
+        }
+        if bytes >= 16 && std::arch::is_x86_feature_detected!("ssse3") {
+            // safety: cpu feature checked above and slice lengths match bytes
+            unsafe { rgba_to_bgra_ssse3(src, dst) };
+            return;
+        }
+    }
+    rgba_to_bgra_scalar(src, dst);
+}
+
 // clips each repainted box to the surface, or returns the full surface when reuse is not valid
+#[cfg(any(target_os = "windows", test))]
 fn damage_boxes(
     revision: crate::paint::Revision,
     shown: Option<(u64, (u32, u32))>,
     can_reuse: bool,
     size: (u32, u32),
 ) -> Vec<[u32; 4]> {
-    let clip = |[left, top, right, bottom]: [u32; 4]| {
-        let left = left.min(size.0);
-        let top = top.min(size.1);
-        let right = right.min(size.0);
-        let bottom = bottom.min(size.1);
-        (left < right && top < bottom).then_some([left, top, right, bottom])
-    };
     match revision.changed {
         Some((base, boxes)) if can_reuse && shown == Some((base, size)) => {
-            if clip(boxes.bounds()).is_none() {
+            if clip_box(boxes.bounds(), size).is_none() {
                 return Vec::new();
             }
-            boxes.iter().filter_map(clip).collect()
+            let clipped: Vec<[u32; 4]> = boxes
+                .iter()
+                .filter_map(|rect| clip_box(rect, size))
+                .collect();
+            coalesce_damage_boxes(&clipped, size)
         }
-        _ => clip([0, 0, size.0, size.1]).into_iter().collect(),
+        _ => clip_box([0, 0, size.0, size.1], size).into_iter().collect(),
     }
 }
 
@@ -3032,18 +3460,27 @@ fn present_frame(
     let pixels = frame.canvas.rgba_pixels();
     let stride = frame.canvas.bytes_per_row();
     let width = width as usize;
-    let limit = (frame.canvas.width() as usize).min(width);
+    let canvas_width = frame.canvas.width() as usize;
+    let limit = canvas_width.min(width);
     let left = (left as usize).min(limit);
     let right = (right as usize).min(limit);
-    if left >= right {
+    let top = top as usize;
+    let bottom = bottom.min(frame.canvas.height()) as usize;
+    if left >= right || top >= bottom {
         return;
     }
-    for row in top as usize..bottom.min(frame.canvas.height()) as usize {
+    // single flat simd pass when copying full-width contiguous rows
+    if left == 0 && right == width && width == canvas_width && stride == width * 4 {
+        rgba_to_xrgb_span(
+            &pixels[top * stride..bottom * stride],
+            &mut buffer[top * width..bottom * width],
+        );
+        return;
+    }
+    for row in top..bottom {
         let source = &pixels[row * stride + left * 4..row * stride + right * 4];
         let target = &mut buffer[row * width + left..row * width + right];
-        for (pixel, rgba) in target.iter_mut().zip(source.as_chunks::<4>().0.iter()) {
-            *pixel = u32::from(rgba[0]) << 16 | u32::from(rgba[1]) << 8 | u32::from(rgba[2]);
-        }
+        rgba_to_xrgb_span(source, target);
     }
 }
 
@@ -3072,13 +3509,15 @@ fn present_stale_software_scaled(
             ((canvas_columns as f32 * ratio).round().max(1.0) as usize).min(columns);
         let scaled_rows = ((canvas_rows as f32 * ratio).round().max(1.0) as usize).min(rows);
         let inv = 1.0 / ratio;
+        let x_offsets: Vec<usize> = (0..scaled_columns)
+            .map(|col| (((col as f32 + 0.5) * inv).floor() as usize).min(canvas_columns - 1) * 4)
+            .collect();
         for row in 0..scaled_rows {
             let src_y = (((row as f32 + 0.5) * inv).floor() as usize).min(canvas_rows - 1);
             let source = &pixels[src_y * stride..src_y * stride + canvas_columns * 4];
             let target = &mut buffer[row * columns..(row + 1) * columns];
-            for (col, pixel) in target[..scaled_columns].iter_mut().enumerate() {
-                let src_x = (((col as f32 + 0.5) * inv).floor() as usize).min(canvas_columns - 1);
-                let rgba = &source[src_x * 4..src_x * 4 + 4];
+            for (pixel, &src_off) in target[..scaled_columns].iter_mut().zip(&x_offsets) {
+                let rgba = &source[src_off..src_off + 4];
                 *pixel = u32::from(rgba[0]) << 16 | u32::from(rgba[1]) << 8 | u32::from(rgba[2]);
             }
             target[scaled_columns..].fill(fill);
@@ -3090,16 +3529,18 @@ fn present_stale_software_scaled(
     }
     let shared_columns = columns.min(canvas_columns);
     let shared_rows = rows.min(canvas_rows);
-    for row in 0..shared_rows {
-        let source = &pixels[row * stride..row * stride + shared_columns * 4];
-        let target = &mut buffer[row * columns..(row + 1) * columns];
-        for (pixel, rgba) in target[..shared_columns]
-            .iter_mut()
-            .zip(source.as_chunks::<4>().0)
-        {
-            *pixel = u32::from(rgba[0]) << 16 | u32::from(rgba[1]) << 8 | u32::from(rgba[2]);
+    if shared_columns == columns && columns == canvas_columns && stride == columns * 4 {
+        rgba_to_xrgb_span(
+            &pixels[..shared_rows * stride],
+            &mut buffer[..shared_rows * columns],
+        );
+    } else {
+        for row in 0..shared_rows {
+            let source = &pixels[row * stride..row * stride + shared_columns * 4];
+            let target = &mut buffer[row * columns..(row + 1) * columns];
+            rgba_to_xrgb_span(source, &mut target[..shared_columns]);
+            target[shared_columns..].fill(fill);
         }
-        target[shared_columns..].fill(fill);
     }
     if shared_rows < rows {
         buffer[shared_rows * columns..rows * columns].fill(fill);
@@ -3131,20 +3572,25 @@ fn pack_layered_frame(
     let dst_bottom = (bottom as usize).min(height).max(dst_top);
     let src_end = dst_right.min(canvas_width);
     let clear_start = dst_left.max(src_end);
+    if dst_left == 0
+        && dst_right == width
+        && width <= canvas_width
+        && stride == width * 4
+        && dst_bottom <= canvas_height
+    {
+        rgba_to_bgra_span(
+            &pixels[dst_top * stride..dst_bottom * stride],
+            &mut dst[dst_top * width * 4..dst_bottom * width * 4],
+        );
+        return;
+    }
     for row in dst_top..dst_bottom {
         let dst_row = &mut dst[row * width * 4..(row + 1) * width * 4];
         if row < canvas_height {
             if dst_left < src_end {
                 let source = &pixels[row * stride + dst_left * 4..row * stride + src_end * 4];
                 let target = &mut dst_row[dst_left * 4..src_end * 4];
-                for (to, from) in target
-                    .as_chunks_mut::<4>()
-                    .0
-                    .iter_mut()
-                    .zip(source.as_chunks::<4>().0)
-                {
-                    *to = [from[2], from[1], from[0], from[3]];
-                }
+                rgba_to_bgra_span(source, target);
             }
             if clear_start < dst_right {
                 dst_row[clear_start * 4..dst_right * 4].fill(0);
@@ -3929,5 +4375,118 @@ mod geometry_tests {
         assert_eq!(buf_1x[6], green);
         assert_eq!(buf_1x[10], bg);
         assert_eq!(buf_1x[5 * 12], bg);
+    }
+
+    #[test]
+    fn simd_dirty_span_packers_match_scalar_across_all_lengths() {
+        for count in 0..=67usize {
+            let mut src = Vec::with_capacity(count * 4);
+            for i in 0..count {
+                src.push(((i * 37 + 11) & 0xff) as u8);
+                src.push(((i * 73 + 29) & 0xff) as u8);
+                src.push(((i * 113 + 53) & 0xff) as u8);
+                src.push(((i * 19 + 7) & 0xff) as u8);
+            }
+            let mut fast_xrgb = vec![0xdead_beefu32; count];
+            let mut ref_xrgb = vec![0xdead_beefu32; count];
+            super::rgba_to_xrgb_span(&src, &mut fast_xrgb);
+            super::rgba_to_xrgb_scalar(&src, &mut ref_xrgb);
+            assert_eq!(fast_xrgb, ref_xrgb, "xrgb mismatch at count={count}");
+
+            let mut fast_bgra = vec![0x55u8; count * 4];
+            let mut ref_bgra = vec![0x55u8; count * 4];
+            super::rgba_to_bgra_span(&src, &mut fast_bgra);
+            super::rgba_to_bgra_scalar(&src, &mut ref_bgra);
+            assert_eq!(fast_bgra, ref_bgra, "bgra mismatch at count={count}");
+        }
+    }
+
+    #[test]
+    fn software_damage_history_tracks_double_and_triple_buffer_ages_and_coalesces() {
+        // touching and overlapping rects coalesce while distant boxes stay disjoint
+        let merged = super::coalesce_damage_boxes(
+            &[[0, 0, 50, 20], [50, 0, 100, 20], [10, 5, 40, 15]],
+            (400, 300),
+        );
+        assert_eq!(merged, vec![[0, 0, 100, 20]]);
+
+        let disjoint =
+            super::coalesce_damage_boxes(&[[0, 0, 20, 20], [350, 250, 380, 280]], (400, 300));
+        assert_eq!(disjoint, vec![[0, 0, 20, 20], [350, 250, 380, 280]]);
+
+        // dense >= 75% surface damage collapses into one contiguous full-surface pass
+        let dense =
+            super::coalesce_damage_boxes(&[[0, 0, 400, 140], [0, 150, 400, 290]], (400, 300));
+        assert_eq!(dense, vec![[0, 0, 400, 300]]);
+
+        // simulate double-buffered (age == 2) and triple-buffered (age == 3) incremental frames
+        let mut resources = crate::navigation::ResourceBundle::default();
+        resources
+            .insert(
+                "/index.html",
+                "text/html; charset=utf-8",
+                br#"<style>
+                    body { margin: 0; background: #fff; }
+                    #a { position: absolute; left: 0; top: 0; width: 10px; height: 10px; background: #102030; }
+                    #b { position: absolute; left: 100px; top: 0; width: 10px; height: 10px; background: #102030; }
+                    #c { position: absolute; left: 180px; top: 180px; width: 10px; height: 10px; background: #102030; }
+                    .hot { background: #ff0000 !important; }
+                </style><div id="a"></div><div id="b"></div><div id="c"></div>"#
+                    .to_vec(),
+            )
+            .expect("html");
+        let viewport = crate::layout::Size {
+            width: 200.0,
+            height: 200.0,
+        };
+        let mut browser = crate::navigation::Browser::new(resources);
+        browser.navigate("https://app.ceri.invalid/").expect("nav");
+        let size = (200u32, 200u32);
+
+        let (c0, _) = browser.paint_planes(viewport, 1.0, false).expect("f0");
+        let mut state = super::SoftwareSurfaceState::default();
+        let (copy0, pres0) = state.plan(c0.revision(), 0, size);
+        assert_eq!(copy0, vec![[0, 0, 200, 200]]);
+        assert_eq!(pres0, vec![[0, 0, 200, 200]]);
+        state.record(c0.revision().id, size, pres0);
+
+        let mutate = |browser: &crate::navigation::Browser, id: &str| {
+            let doc = browser.document().expect("doc");
+            let mut doc = doc.borrow_mut();
+            let el = doc.find_element_by_id(id).expect("el");
+            doc.set_attribute(el, "class", "hot".to_string());
+        };
+
+        // frame 1 mutates #a on a fresh double-buffer slot (age == 0): full buffer copy to
+        // initialize slot b, but minimal compositor damage & history record for #a
+        mutate(&browser, "a");
+        let (c1, _) = browser.paint_planes(viewport, 1.0, false).expect("f1");
+        let (copy1, pres1) = state.plan(c1.revision(), 0, size);
+        assert_eq!(copy1, vec![[0, 0, 200, 200]]);
+        assert_eq!(pres1.len(), 1);
+        assert!(pres1[0][2] < 50 && pres1[0][3] < 50, "{pres1:?}");
+        state.record(c1.revision().id, size, pres1.clone());
+
+        // frame 2 mutates #b; with age == 2 (double-buffered), buffer holds frame 0,
+        // so copy_boxes covers both #a (frame 1) and #b (frame 2), while present_boxes covers only #b
+        mutate(&browser, "b");
+        let (c2, _) = browser.paint_planes(viewport, 1.0, false).expect("f2");
+        let (copy2, pres2) = state.plan(c2.revision(), 2, size);
+        assert_eq!(pres2.len(), 1, "present only covers #b: {pres2:?}");
+        assert!(pres2[0][0] >= 90 && pres2[0][2] <= 120, "{pres2:?}");
+        assert_eq!(copy2.len(), 2, "age=2 copy covers #a and #b: {copy2:?}");
+        state.record(c2.revision().id, size, pres2.clone());
+
+        // frame 3 mutates #c; with age == 3 (triple-buffered), copy covers #a, #b, #c, present covers only #c
+        mutate(&browser, "c");
+        let (c3, _) = browser.paint_planes(viewport, 1.0, false).expect("f3");
+        let (copy3, pres3) = state.plan(c3.revision(), 3, size);
+        assert_eq!(pres3.len(), 1, "present only covers #c: {pres3:?}");
+        assert!(pres3[0][0] >= 170 && pres3[0][1] >= 170, "{pres3:?}");
+        assert_eq!(copy3.len(), 3, "age=3 copy covers #a, #b, #c: {copy3:?}");
+
+        // age above max tracked buffer age falls back to full copy safely
+        let (copy_old, _) = state.plan(c3.revision(), 4, size);
+        assert_eq!(copy_old, vec![[0, 0, 200, 200]]);
     }
 }

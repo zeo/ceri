@@ -1493,4 +1493,93 @@ mod tests {
             Err("invalid-payload".to_string())
         );
     }
+
+    #[test]
+    fn print_pdf_capture_honors_at_page_first_media_print_and_break_before() {
+        use super::{
+            APP_ORIGIN, Autostart, Bridge, Capabilities, Commands, FileScope, GlobalShortcuts,
+            WindowConfig, print_pdf_capture,
+        };
+        use std::fs;
+        use std::sync::{Mutex, OnceLock};
+
+        let dir = std::env::temp_dir().join(format!("ceri-print-capture-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("temp asset dir");
+        fs::write(
+            dir.join("index.html"),
+            r#"<!doctype html><html><head><title>CLI Paged</title><style>
+                * { margin: 0; padding: 0; box-sizing: border-box; }
+                @page { size: 320px 240px; margin: 16px; background: #ffffff; }
+                @page :first { margin-top: 48px; }
+                .only-screen { height: 150px; background: #dd2222; }
+                .lead { display: none; }
+                @media print {
+                    .only-screen { display: none; }
+                    .lead { display: block; height: 90px; background: #18a048; }
+                    .next { break-before: page; height: 90px; background: #2244dd; }
+                }
+            </style></head><body>
+                <div class="only-screen"></div>
+                <div class="lead"></div>
+                <div class="next"></div>
+            </body></html>"#,
+        )
+        .expect("write index.html");
+        let pdf_path = dir.join("out.pdf");
+        let storage = dir.join("storage");
+        let assets = Arc::new(AssetOrigin::new(&dir).expect("asset origin"));
+        let config = WindowConfig {
+            start_url: format!("{APP_ORIGIN}/index.html"),
+            ..WindowConfig::default()
+        };
+        let bridge = Bridge {
+            commands: Arc::new(Commands::default()),
+            capabilities: Capabilities::default(),
+            name: "CeriTest".to_string(),
+            version: Some("0.0.0".to_string()),
+            files: FileScope::default(),
+            notifier: Arc::new(OnceLock::new()),
+            taskbar: Arc::new(OnceLock::new()),
+            autostart: Autostart::new("CeriTest", "CeriTest"),
+            shortcuts: GlobalShortcuts::default(),
+            opened_urls: Arc::new(Mutex::new(Vec::new())),
+            embedded: None,
+            icon: None,
+            content_security_policy: None,
+            dev: None,
+            devtools: false,
+        };
+        print_pdf_capture(
+            &config,
+            ceri_engine::PrintOptions {
+                dpi: 96.0,
+                ..ceri_engine::PrintOptions::a4()
+            },
+            pdf_path.clone(),
+            assets,
+            storage,
+            Vec::new(),
+            bridge,
+        )
+        .expect("print_pdf_capture should succeed");
+        let bytes = fs::read(&pdf_path).expect("read output pdf");
+        let _ = fs::remove_dir_all(&dir);
+        let summary = crate::print::validate_pdf_structure(&bytes).expect("valid cli pdf");
+        assert_eq!(summary.page_count, 2);
+        // 320x240 css px -> 240x180 pt
+        assert!((summary.media_boxes[0][2] - 240.0).abs() < 0.05);
+        assert!((summary.media_boxes[0][3] - 180.0).abs() < 0.05);
+        assert_eq!(summary.image_sizes, vec![(320, 240), (320, 240)]);
+        let px = |page: usize, x: u32, y: u32| -> [u8; 3] {
+            let (w, _) = summary.image_sizes[page];
+            let at = (y as usize * w as usize + x as usize) * 3;
+            let buf = &summary.decompressed_images[page];
+            [buf[at], buf[at + 1], buf[at + 2]]
+        };
+        assert_eq!(px(0, 80, 24), [255, 255, 255]);
+        assert!(px(0, 80, 72)[1] >= 140);
+        assert_eq!(px(1, 80, 8), [255, 255, 255]);
+        assert!(px(1, 80, 40)[2] >= 200);
+    }
 }

@@ -2,8 +2,10 @@
 // linux; the engine runs each reader on a media element's own decode or sound thread
 
 use ceri_engine::{
-    AudioChunk, AudioInfo, AudioReader, CodecCapabilities, MediaDecoder, MediaInfo, MediaSource,
-    VideoFrame, VideoReader,
+    AudioChunk, AudioInfo, AudioReader, CodecCapabilities, CodecCapabilityDetail,
+    CodecCapabilityMatrix, DecodedVideoFrame, EncodedChunkKind, EncodedVideoChunk, MediaCodec,
+    MediaDecoder, MediaInfo, MediaSource, VideoDecoderConfig, VideoFrame, VideoPacketDecoder,
+    VideoReader,
 };
 
 #[derive(Default)]
@@ -23,11 +25,128 @@ impl MediaDecoder for DesktopVideo {
     }
 
     fn codec_capabilities(&self) -> CodecCapabilities {
-        platform::codec_capabilities()
+        self.codec_capability_matrix().summary()
+    }
+
+    fn codec_capability_matrix(&self) -> CodecCapabilityMatrix {
+        platform::codec_capability_matrix()
+    }
+
+    fn open_video_decoder(
+        &self,
+        config: &VideoDecoderConfig,
+    ) -> Result<Box<dyn VideoPacketDecoder>, String> {
+        platform::open_video_decoder(config)
     }
 
     fn can_play(&self, mime_type: &str) -> &'static str {
         ceri_engine::can_play_mime(mime_type, platform::TYPES, self.codec_capabilities())
+    }
+}
+
+// converts iso/iec 14496-15 avcc extradata and length-prefixed samples into annex-b start-code streams
+mod annexb {
+    const START_CODE: [u8; 4] = [0, 0, 0, 1];
+
+    pub(super) struct AvccConfig {
+        pub(super) nal_len_size: usize,
+        pub(super) param_sets: Vec<u8>,
+    }
+
+    pub(super) fn parse_avcc(desc: &[u8]) -> Result<AvccConfig, String> {
+        if desc.len() < 7 || desc[0] != 1 {
+            return Err("invalid avcC decoder description".to_string());
+        }
+        let nal_len_size = ((desc[4] & 0x03) + 1) as usize;
+        let num_sps = (desc[5] & 0x1f) as usize;
+        let mut cursor = 6usize;
+        let mut param_sets = Vec::with_capacity(desc.len() + 16);
+        for _ in 0..num_sps {
+            let len_bytes = desc
+                .get(cursor..cursor + 2)
+                .ok_or_else(|| "truncated avcC sps length".to_string())?;
+            let len = u16::from_be_bytes([len_bytes[0], len_bytes[1]]) as usize;
+            cursor += 2;
+            let sps = desc
+                .get(cursor..cursor + len)
+                .ok_or_else(|| "truncated avcC sps payload".to_string())?;
+            cursor += len;
+            if len > 0 {
+                param_sets.extend_from_slice(&START_CODE);
+                param_sets.extend_from_slice(sps);
+            }
+        }
+        let num_pps = *desc
+            .get(cursor)
+            .ok_or_else(|| "truncated avcC pps count".to_string())? as usize;
+        cursor += 1;
+        for _ in 0..num_pps {
+            let len_bytes = desc
+                .get(cursor..cursor + 2)
+                .ok_or_else(|| "truncated avcC pps length".to_string())?;
+            let len = u16::from_be_bytes([len_bytes[0], len_bytes[1]]) as usize;
+            cursor += 2;
+            let pps = desc
+                .get(cursor..cursor + len)
+                .ok_or_else(|| "truncated avcC pps payload".to_string())?;
+            cursor += len;
+            if len > 0 {
+                param_sets.extend_from_slice(&START_CODE);
+                param_sets.extend_from_slice(pps);
+            }
+        }
+        Ok(AvccConfig {
+            nal_len_size,
+            param_sets,
+        })
+    }
+
+    pub(super) fn has_start_code(data: &[u8]) -> bool {
+        data.starts_with(&[0, 0, 1]) || data.starts_with(&START_CODE)
+    }
+
+    pub(super) fn to_annexb(
+        data: &[u8],
+        avcc: Option<&AvccConfig>,
+        keyframe: bool,
+    ) -> Result<Vec<u8>, String> {
+        let Some(avcc) = avcc else {
+            return Ok(data.to_vec());
+        };
+        if has_start_code(data) {
+            if keyframe && !avcc.param_sets.is_empty() {
+                let mut out = Vec::with_capacity(avcc.param_sets.len() + data.len());
+                out.extend_from_slice(&avcc.param_sets);
+                out.extend_from_slice(data);
+                return Ok(out);
+            }
+            return Ok(data.to_vec());
+        }
+        let mut out =
+            Vec::with_capacity(data.len() + if keyframe { avcc.param_sets.len() } else { 0 } + 16);
+        if keyframe && !avcc.param_sets.is_empty() {
+            out.extend_from_slice(&avcc.param_sets);
+        }
+        let mut cursor = 0usize;
+        while cursor < data.len() {
+            let header = data
+                .get(cursor..cursor + avcc.nal_len_size)
+                .ok_or_else(|| "truncated avcC nal length prefix".to_string())?;
+            let mut nal_len = 0usize;
+            for &byte in header {
+                nal_len = (nal_len << 8) | byte as usize;
+            }
+            cursor += avcc.nal_len_size;
+            let nal = data
+                .get(cursor..cursor + nal_len)
+                .ok_or_else(|| "truncated avcC nal payload".to_string())?;
+            cursor += nal_len;
+            if nal_len > 0 {
+                out.extend_from_slice(&START_CODE);
+                out.extend_from_slice(nal);
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -663,13 +782,15 @@ mod hdr {
 
 #[cfg(target_os = "windows")]
 mod platform {
+    use super::annexb::{self, AvccConfig};
     use super::hdr::sdr_curve;
     use super::mp4::{edit_shift, fragmented_end, headers};
     use super::nv12::ycbcr_rows;
     pub(super) use super::nv12::{Area, CpuUnpack, natural_size, unpack_nv12};
     use super::{
-        AudioChunk, AudioInfo, AudioReader, CodecCapabilities, MediaInfo, MediaSource, VideoFrame,
-        VideoReader,
+        AudioChunk, AudioInfo, AudioReader, CodecCapabilityDetail, CodecCapabilityMatrix,
+        DecodedVideoFrame, EncodedChunkKind, EncodedVideoChunk, MediaCodec, MediaInfo, MediaSource,
+        VideoDecoderConfig, VideoFrame, VideoPacketDecoder, VideoReader,
     };
     use ceri_engine::{MediaBytes, Nv12SurfaceInfo, VideoColorSpace, VideoSurface};
     use std::ffi::c_void;
@@ -728,23 +849,27 @@ mod platform {
     use windows::Win32::Media::MediaFoundation::{
         IMF2DBuffer, IMFActivate, IMFAttributes, IMFByteStream, IMFDXGIBuffer,
         IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaType, IMFSample, IMFSourceReader,
-        MF_BYTESTREAM_CONTENT_TYPE, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_NUM_CHANNELS,
-        MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE,
-        MF_MT_MAX_LUMINANCE_LEVEL, MF_MT_MAX_MASTERING_LUMINANCE, MF_MT_MINIMUM_DISPLAY_APERTURE,
-        MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION,
-        MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX, MF_PD_DURATION,
-        MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SOURCE_READER_ALL_STREAMS,
+        IMFTransform, MF_BYTESTREAM_CONTENT_TYPE, MF_E_NOTACCEPTING,
+        MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_AUDIO_BITS_PER_SAMPLE,
+        MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_DEFAULT_STRIDE,
+        MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_MAX_LUMINANCE_LEVEL,
+        MF_MT_MAX_MASTERING_LUMINANCE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_PIXEL_ASPECT_RATIO,
+        MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX,
+        MF_PD_DURATION, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SOURCE_READER_ALL_STREAMS,
         MF_SOURCE_READER_D3D_MANAGER, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
         MF_SOURCE_READER_FIRST_AUDIO_STREAM, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
         MF_SOURCE_READER_MEDIASOURCE, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
         MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR, MF_VERSION, MFAudioFormat_AAC,
         MFAudioFormat_Float, MFAudioFormat_Opus, MFMediaType_Audio, MFMediaType_Video,
-        MFNominalRange_0_255, MFSTARTUP_LITE, MFT_CATEGORY_AUDIO_DECODER,
-        MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE,
-        MFT_ENUM_FLAG_LOCALMFT, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
-        MFT_REGISTER_TYPE_INFO, MFVideoArea, MFVideoFormat_AV1, MFVideoFormat_H264,
-        MFVideoFormat_NV12, MFVideoFormat_P010, MFVideoFormat_RGB32, MFVideoFormat_VP90,
-        MFVideoTransFunc_2084, MFVideoTransFunc_HLG, MFVideoTransferFunction,
+        MFNominalRange_0_255, MFSTARTUP_LITE, MFSampleExtension_CleanPoint,
+        MFT_CATEGORY_AUDIO_DECODER, MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_ASYNCMFT,
+        MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_LOCALMFT, MFT_ENUM_FLAG_SORTANDFILTER,
+        MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_COMMAND_FLUSH,
+        MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+        MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
+        MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFVideoArea, MFVideoFormat_AV1,
+        MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoFormat_P010, MFVideoFormat_RGB32,
+        MFVideoFormat_VP90, MFVideoTransFunc_2084, MFVideoTransFunc_HLG, MFVideoTransferFunction,
         MFVideoTransferMatrix, MFVideoTransferMatrix_BT601, MFVideoTransferMatrix_BT709,
         MFVideoTransferMatrix_BT2020_10, MFVideoTransferMatrix_BT2020_12,
     };
@@ -793,6 +918,8 @@ mod platform {
     type MfCreateMediaTypeFn = unsafe extern "system" fn(*mut *mut c_void) -> HRESULT;
     type MfCreateDxgiManagerFn = unsafe extern "system" fn(*mut u32, *mut *mut c_void) -> HRESULT;
     type MfCreateByteStreamFn = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT;
+    type MfCreateSampleFn = unsafe extern "system" fn(*mut *mut c_void) -> HRESULT;
+    type MfCreateMemoryBufferFn = unsafe extern "system" fn(u32, *mut *mut c_void) -> HRESULT;
     type MftEnumExFn = unsafe extern "system" fn(
         GUID,
         u32,
@@ -812,6 +939,8 @@ mod platform {
         create_media_type: MfCreateMediaTypeFn,
         create_dxgi_manager: MfCreateDxgiManagerFn,
         create_byte_stream: MfCreateByteStreamFn,
+        create_sample: Option<MfCreateSampleFn>,
+        create_memory_buffer: Option<MfCreateMemoryBufferFn>,
         enum_mfts: Option<MftEnumExFn>,
     }
 
@@ -876,6 +1005,10 @@ mod platform {
                             || "MFCreateMFByteStreamOnStream was not found".to_string(),
                         )?,
                     ),
+                    create_sample: GetProcAddress(module, s!("MFCreateSample"))
+                        .map(|proc| std::mem::transmute::<FarProc, MfCreateSampleFn>(proc)),
+                    create_memory_buffer: GetProcAddress(module, s!("MFCreateMemoryBuffer"))
+                        .map(|proc| std::mem::transmute::<FarProc, MfCreateMemoryBufferFn>(proc)),
                     enum_mfts: GetProcAddress(module, s!("MFTEnumEx"))
                         .map(|proc| std::mem::transmute::<FarProc, MftEnumExFn>(proc)),
                 })
@@ -920,24 +1053,24 @@ mod platform {
         "audio/webm",
     ];
 
-    pub(super) fn codec_capabilities() -> CodecCapabilities {
-        static CAPS: OnceLock<CodecCapabilities> = OnceLock::new();
-        *CAPS.get_or_init(|| {
+    pub(super) fn codec_capability_matrix() -> CodecCapabilityMatrix {
+        static MATRIX: OnceLock<CodecCapabilityMatrix> = OnceLock::new();
+        *MATRIX.get_or_init(|| {
             let Ok(_apartment) = apartment() else {
-                return CodecCapabilities::default();
+                return CodecCapabilityMatrix::default();
             };
             let Ok(mf) = mfplat() else {
-                return CodecCapabilities::default();
+                return CodecCapabilityMatrix::default();
             };
             let Some(enum_mfts) = mf.enum_mfts else {
-                return CodecCapabilities::default();
+                return CodecCapabilityMatrix::default();
             };
-            let flags = (MFT_ENUM_FLAG_SYNCMFT.0
+            let sw_flags = (MFT_ENUM_FLAG_SYNCMFT.0
                 | MFT_ENUM_FLAG_ASYNCMFT.0
-                | MFT_ENUM_FLAG_HARDWARE.0
                 | MFT_ENUM_FLAG_LOCALMFT.0
                 | MFT_ENUM_FLAG_SORTANDFILTER.0) as u32;
-            let has_decoder = |category: GUID, major: GUID, subtype: GUID| -> bool {
+            let hw_flags = (MFT_ENUM_FLAG_HARDWARE.0 | MFT_ENUM_FLAG_SORTANDFILTER.0) as u32;
+            let has_decoder = |category: GUID, major: GUID, subtype: GUID, flags: u32| -> bool {
                 let input = MFT_REGISTER_TYPE_INFO {
                     guidMajorType: major,
                     guidSubtype: subtype,
@@ -969,34 +1102,500 @@ mod platform {
                 }
                 hr.is_ok() && count > 0
             };
-            CodecCapabilities {
-                h264: has_decoder(
+            let detail = |category: GUID, major: GUID, subtype: GUID| CodecCapabilityDetail {
+                software: has_decoder(category, major, subtype, sw_flags),
+                hardware: has_decoder(category, major, subtype, hw_flags),
+            };
+            CodecCapabilityMatrix {
+                h264: detail(
                     MFT_CATEGORY_VIDEO_DECODER,
                     MFMediaType_Video,
                     MFVideoFormat_H264,
                 ),
-                vp9: has_decoder(
+                vp9: detail(
                     MFT_CATEGORY_VIDEO_DECODER,
                     MFMediaType_Video,
                     MFVideoFormat_VP90,
                 ),
-                av1: has_decoder(
+                av1: detail(
                     MFT_CATEGORY_VIDEO_DECODER,
                     MFMediaType_Video,
                     MFVideoFormat_AV1,
                 ),
-                opus: has_decoder(
+                opus: detail(
                     MFT_CATEGORY_AUDIO_DECODER,
                     MFMediaType_Audio,
                     MFAudioFormat_Opus,
                 ),
-                aac: has_decoder(
+                aac: detail(
                     MFT_CATEGORY_AUDIO_DECODER,
                     MFMediaType_Audio,
                     MFAudioFormat_AAC,
                 ),
             }
         })
+    }
+
+    pub(super) struct MfPacketDecoder {
+        transform: IMFTransform,
+        mf: &'static MfPlat,
+        avcc: Option<AvccConfig>,
+        coded: (u32, u32),
+        stride: i32,
+        picture: Area,
+        cpu_unpack: Option<CpuUnpack>,
+        provides_samples: bool,
+        min_output_bytes: u32,
+        // declared last so the com transform drops before co-uninitialize
+        _apartment: Apartment,
+    }
+
+    // safety: video decoder queue creates, calls, and drops mf packet decoder on one worker thread
+    unsafe impl Send for MfPacketDecoder {}
+
+    pub(super) fn open_video_decoder(
+        config: &VideoDecoderConfig,
+    ) -> Result<Box<dyn VideoPacketDecoder>, String> {
+        let codec = MediaCodec::from_rfc6381(&config.codec)
+            .filter(|codec| codec.is_video())
+            .ok_or_else(|| format!("unsupported video codec: {}", config.codec))?;
+        let subtype = match codec {
+            MediaCodec::H264 => MFVideoFormat_H264,
+            MediaCodec::Vp9 => MFVideoFormat_VP90,
+            MediaCodec::Av1 => MFVideoFormat_AV1,
+            MediaCodec::Opus | MediaCodec::Aac => unreachable!(),
+        };
+        let avcc = if codec == MediaCodec::H264 {
+            match config.description.as_deref() {
+                Some(desc) if !desc.is_empty() && !annexb::has_start_code(desc) => {
+                    Some(annexb::parse_avcc(desc)?)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let _apartment = apartment()?;
+        let mf = mfplat()?;
+        let enum_mfts = mf
+            .enum_mfts
+            .ok_or_else(|| "MFTEnumEx was not found".to_string())?;
+        if mf.create_sample.is_none() || mf.create_memory_buffer.is_none() {
+            return Err("MFCreateSample or MFCreateMemoryBuffer was not found".to_string());
+        }
+        let input_info = MFT_REGISTER_TYPE_INFO {
+            guidMajorType: MFMediaType_Video,
+            guidSubtype: subtype,
+        };
+        let flags = (MFT_ENUM_FLAG_SYNCMFT.0
+            | MFT_ENUM_FLAG_LOCALMFT.0
+            | MFT_ENUM_FLAG_SORTANDFILTER.0) as u32;
+        let mut activates: *mut *mut c_void = std::ptr::null_mut();
+        let mut count = 0u32;
+        // safety: input_info and out pointers are valid locals; all returned activates are released below
+        let hr = unsafe {
+            enum_mfts(
+                MFT_CATEGORY_VIDEO_DECODER,
+                flags,
+                &input_info,
+                std::ptr::null(),
+                &mut activates,
+                &mut count,
+            )
+        };
+        let mut transform: Option<IMFTransform> = None;
+        if !activates.is_null() {
+            // safety: mftenumex allocated count imfactivate pointers via cotaskmemalloc
+            unsafe {
+                for idx in 0..count as usize {
+                    let raw = *activates.add(idx);
+                    if !raw.is_null() {
+                        let activate = IMFActivate::from_raw(raw);
+                        if transform.is_none()
+                            && let Ok(found) = activate.ActivateObject::<IMFTransform>()
+                        {
+                            transform = Some(found);
+                        }
+                    }
+                }
+                CoTaskMemFree(Some(activates.cast()));
+            }
+        }
+        hr.ok().map_err(text)?;
+        let transform =
+            transform.ok_or_else(|| format!("no media foundation decoder mft for {codec:?}"))?;
+
+        // safety: transform is newly activated on the current mta thread
+        unsafe {
+            let mut raw_input: *mut c_void = std::ptr::null_mut();
+            (mf.create_media_type)(&mut raw_input).ok().map_err(text)?;
+            let input_type = (!raw_input.is_null())
+                .then(|| IMFMediaType::from_raw(raw_input))
+                .ok_or("media foundation gave no input media type")?;
+            input_type
+                .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+                .map_err(text)?;
+            input_type.SetGUID(&MF_MT_SUBTYPE, &subtype).map_err(text)?;
+            if let (Some(w), Some(h)) = (config.coded_width, config.coded_height) {
+                let packed = (u64::from(w) << 32) | u64::from(h);
+                let _ = input_type.SetUINT64(&MF_MT_FRAME_SIZE, packed);
+            }
+            transform.SetInputType(0, &input_type, 0).map_err(text)?;
+        }
+
+        let mut decoder = MfPacketDecoder {
+            transform,
+            mf,
+            avcc,
+            coded: (0, 0),
+            stride: 0,
+            picture: Area {
+                left: 0,
+                top: 0,
+                width: 0,
+                height: 0,
+            },
+            cpu_unpack: None,
+            provides_samples: false,
+            min_output_bytes: 0,
+            _apartment,
+        };
+        decoder.select_output_type()?;
+        // safety: notifies the mft that streaming is starting on this thread
+        unsafe {
+            let _ = decoder
+                .transform
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+            let _ = decoder
+                .transform
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+        }
+        Ok(Box::new(decoder))
+    }
+
+    impl MfPacketDecoder {
+        fn select_output_type(&mut self) -> Result<(), String> {
+            // safety: queries available output media types on stream 0 of the active mft
+            unsafe {
+                let mut rgb_candidate = None;
+                let mut nv12_candidate = None;
+                for index in 0..64u32 {
+                    let Ok(candidate) = self.transform.GetOutputAvailableType(0, index) else {
+                        break;
+                    };
+                    let Ok(subtype) = candidate.GetGUID(&MF_MT_SUBTYPE) else {
+                        continue;
+                    };
+                    if subtype == MFVideoFormat_NV12 && nv12_candidate.is_none() {
+                        nv12_candidate = Some(candidate);
+                        break;
+                    }
+                    if subtype == MFVideoFormat_RGB32 && rgb_candidate.is_none() {
+                        rgb_candidate = Some(candidate);
+                    }
+                }
+                let chosen = nv12_candidate
+                    .or(rgb_candidate)
+                    .ok_or("media foundation decoder exposed neither nv12 nor rgb32 output")?;
+                self.transform.SetOutputType(0, &chosen, 0).map_err(text)?;
+                let current = self.transform.GetOutputCurrentType(0).unwrap_or(chosen);
+                self.update_output_format(&current)?;
+                let stream_info = self.transform.GetOutputStreamInfo(0).map_err(text)?;
+                let provides = (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0
+                    | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0)
+                    as u32;
+                self.provides_samples = (stream_info.dwFlags & provides) != 0;
+                self.min_output_bytes = stream_info.cbSize;
+            }
+            Ok(())
+        }
+
+        fn update_output_format(&mut self, current: &IMFMediaType) -> Result<(), String> {
+            // safety: reads standard video attributes from the active output media type
+            unsafe {
+                (self.picture, self.coded) = picture(current)?;
+                let subtype = current.GetGUID(&MF_MT_SUBTYPE).ok();
+                let is_nv12 = subtype == Some(MFVideoFormat_NV12);
+                let default_stride = if is_nv12 {
+                    self.coded.0 as i32
+                } else {
+                    self.coded.0 as i32 * 4
+                };
+                self.stride = current
+                    .GetUINT32(&MF_MT_DEFAULT_STRIDE)
+                    .map_or(default_stride, |stride| stride as i32);
+                if is_nv12 {
+                    let space = color_space(current, None, self.picture.height);
+                    self.cpu_unpack =
+                        unpacking_rows(space, self.picture, self.coded).map(CpuUnpack::from_rows);
+                } else {
+                    self.cpu_unpack = None;
+                }
+            }
+            Ok(())
+        }
+
+        fn make_sample(&self, capacity: u32) -> Result<(IMFSample, IMFMediaBuffer), String> {
+            let create_sample = self
+                .mf
+                .create_sample
+                .ok_or_else(|| "MFCreateSample unavailable".to_string())?;
+            let create_buffer = self
+                .mf
+                .create_memory_buffer
+                .ok_or_else(|| "MFCreateMemoryBuffer unavailable".to_string())?;
+            // safety: creates a fresh com sample and contiguous memory buffer via mfplat
+            unsafe {
+                let mut raw_sample: *mut c_void = std::ptr::null_mut();
+                create_sample(&mut raw_sample).ok().map_err(text)?;
+                let sample = (!raw_sample.is_null())
+                    .then(|| IMFSample::from_raw(raw_sample))
+                    .ok_or("MFCreateSample returned null")?;
+                let mut raw_buffer: *mut c_void = std::ptr::null_mut();
+                create_buffer(capacity, &mut raw_buffer)
+                    .ok()
+                    .map_err(text)?;
+                let buffer = (!raw_buffer.is_null())
+                    .then(|| IMFMediaBuffer::from_raw(raw_buffer))
+                    .ok_or("MFCreateMemoryBuffer returned null")?;
+                sample.AddBuffer(&buffer).map_err(text)?;
+                Ok((sample, buffer))
+            }
+        }
+
+        fn copy_sample_bgra(&self, buffer: &IMFMediaBuffer) -> Result<Vec<u8>, String> {
+            if let Some(matrix) = self.cpu_unpack {
+                let coded_h = self.coded.1 as usize;
+                let uv_rows = coded_h / 2;
+                // safety: locks the output buffer only while copying into owned bgra pixels
+                unsafe {
+                    if let Ok(planar) = buffer.cast::<IMF2DBuffer>() {
+                        let mut first = std::ptr::null_mut();
+                        let mut pitch = 0;
+                        planar.Lock2D(&mut first, &mut pitch).map_err(text)?;
+                        let unpacked = if pitch > 0 && pitch as usize >= self.coded.0 as usize {
+                            let pitch = pitch as usize;
+                            let y_len = pitch * coded_h;
+                            let uv_len = pitch * uv_rows;
+                            let y_plane = std::slice::from_raw_parts(first, y_len);
+                            let uv_plane = std::slice::from_raw_parts(first.add(y_len), uv_len);
+                            unpack_nv12(y_plane, uv_plane, pitch, self.coded, self.picture, matrix)
+                        } else {
+                            Err("mft gave a frame narrower than its picture".to_string())
+                        };
+                        planar.Unlock2D().map_err(text)?;
+                        return unpacked;
+                    }
+                    let mut start = std::ptr::null_mut();
+                    let mut length = 0;
+                    buffer
+                        .Lock(&mut start, None, Some(&mut length))
+                        .map_err(text)?;
+                    let pitch = self.stride.unsigned_abs() as usize;
+                    let y_len = pitch * coded_h;
+                    let uv_len = pitch * uv_rows;
+                    let unpacked = if self.stride > 0
+                        && pitch >= self.coded.0 as usize
+                        && length as usize >= y_len + uv_len
+                    {
+                        let bytes = std::slice::from_raw_parts(start, length as usize);
+                        unpack_nv12(
+                            &bytes[..y_len],
+                            &bytes[y_len..y_len + uv_len],
+                            pitch,
+                            self.coded,
+                            self.picture,
+                            matrix,
+                        )
+                    } else {
+                        Err("mft gave a frame narrower than its picture".to_string())
+                    };
+                    buffer.Unlock().map_err(text)?;
+                    return unpacked;
+                }
+            }
+            let Area {
+                left,
+                top,
+                width,
+                height,
+            } = self.picture;
+            let row = width as usize * 4;
+            let (skip, rows) = (left as usize * 4, height as usize);
+            let coded = (self.coded.0 as usize * 4, self.coded.1 as usize);
+            let mut bgra = Vec::with_capacity(row * rows);
+            // safety: locks buffer for read and copies bounded rows within pitch and buffer length
+            unsafe {
+                let mut start = std::ptr::null_mut();
+                let mut length = 0;
+                buffer
+                    .Lock(&mut start, None, Some(&mut length))
+                    .map_err(text)?;
+                let pitch = self.stride.unsigned_abs() as usize;
+                if pitch >= coded.0 && length as usize >= pitch * coded.1 {
+                    let bytes = std::slice::from_raw_parts(start, length as usize);
+                    for y in top as usize..top as usize + rows {
+                        let line = if self.stride < 0 { coded.1 - 1 - y } else { y };
+                        bgra.extend_from_slice(&bytes[line * pitch + skip..][..row]);
+                    }
+                }
+                buffer.Unlock().map_err(text)?;
+            }
+            if bgra.is_empty() {
+                return Err("mft gave an empty rgb32 frame".to_string());
+            }
+            for pixel in bgra.as_chunks_mut::<4>().0 {
+                pixel[3] = 255;
+            }
+            Ok(bgra)
+        }
+
+        fn drain_output(
+            &mut self,
+            fallback_ts: i64,
+            fallback_duration: Option<u64>,
+            out: &mut Vec<DecodedVideoFrame>,
+        ) -> Result<(), String> {
+            const MAX_DRAIN_ITERS: usize = 256;
+            for _ in 0..MAX_DRAIN_ITERS {
+                let allocated = if self.provides_samples {
+                    None
+                } else {
+                    let est = self.coded.0.saturating_mul(self.coded.1).saturating_mul(4);
+                    let cap = self.min_output_bytes.max(est).max(4096);
+                    Some(self.make_sample(cap)?.0)
+                };
+                let mut output_buf = [MFT_OUTPUT_DATA_BUFFER {
+                    dwStreamID: 0,
+                    pSample: ManuallyDrop::new(allocated),
+                    dwStatus: 0,
+                    pEvents: ManuallyDrop::new(None),
+                }];
+                let mut status = 0u32;
+                // safety: output_buf points to a live stack array and both manuallydrop fields are taken below
+                let result = unsafe {
+                    self.transform
+                        .ProcessOutput(0, &mut output_buf, &mut status)
+                };
+                let [buf] = output_buf;
+                let sample = ManuallyDrop::into_inner(buf.pSample);
+                let _events = ManuallyDrop::into_inner(buf.pEvents);
+                match result {
+                    Ok(()) => {
+                        if let Some(sample) = sample {
+                            // safety: sample is owned locally and converted to a contiguous buffer for copy
+                            let (ts_us, dur_us, contiguous) = unsafe {
+                                let ts = sample
+                                    .GetSampleTime()
+                                    .map(|ticks| ticks / 10)
+                                    .unwrap_or(fallback_ts);
+                                let dur = sample
+                                    .GetSampleDuration()
+                                    .ok()
+                                    .filter(|ticks| *ticks > 0)
+                                    .map(|ticks| (ticks / 10) as u64)
+                                    .or(fallback_duration);
+                                let contiguous =
+                                    sample.ConvertToContiguousBuffer().map_err(text)?;
+                                (ts, dur, contiguous)
+                            };
+                            if self.picture.width > 0 && self.picture.height > 0 {
+                                let bgra = self.copy_sample_bgra(&contiguous)?;
+                                out.push(DecodedVideoFrame {
+                                    timestamp_us: ts_us,
+                                    duration_us: dur_us,
+                                    frame: VideoFrame {
+                                        time: ts_us as f64 / 1_000_000.0,
+                                        width: self.picture.width,
+                                        height: self.picture.height,
+                                        bgra,
+                                        surface: None,
+                                    },
+                                });
+                            }
+                        }
+                    }
+                    Err(err) if err.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                        self.select_output_type()?;
+                    }
+                    Err(err) if err.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
+                        break;
+                    }
+                    Err(err) => return Err(text(err)),
+                }
+            }
+            Ok(())
+        }
+    }
+
+    impl VideoPacketDecoder for MfPacketDecoder {
+        fn decode(&mut self, chunk: &EncodedVideoChunk) -> Result<Vec<DecodedVideoFrame>, String> {
+            let payload = annexb::to_annexb(
+                &chunk.data,
+                self.avcc.as_ref(),
+                chunk.kind == EncodedChunkKind::Key,
+            )?;
+            let len = u32::try_from(payload.len())
+                .map_err(|_| "encoded video chunk exceeds u32 byte length".to_string())?;
+            let (sample, buffer) = self.make_sample(len)?;
+            // safety: locks fresh mf memory buffer, copies exact payload bytes, sets timestamps
+            unsafe {
+                let mut ptr = std::ptr::null_mut();
+                buffer.Lock(&mut ptr, None, None).map_err(text)?;
+                std::ptr::copy_nonoverlapping(payload.as_ptr(), ptr, payload.len());
+                buffer.Unlock().map_err(text)?;
+                buffer.SetCurrentLength(len).map_err(text)?;
+                let _ = sample.SetSampleTime(chunk.timestamp_us.saturating_mul(10));
+                if let Some(dur) = chunk.duration_us {
+                    let _ = sample.SetSampleDuration((dur.min(i64::MAX as u64 / 10) as i64) * 10);
+                }
+                if chunk.kind == EncodedChunkKind::Key {
+                    let _ = sample.SetUINT32(&MFSampleExtension_CleanPoint, 1);
+                }
+            }
+            let mut frames = Vec::new();
+            // safety: submits encoded sample; if output queue is full, drains and retries once
+            let first = unsafe { self.transform.ProcessInput(0, &sample, 0) };
+            match first {
+                Ok(()) => {}
+                Err(err) if err.code() == MF_E_NOTACCEPTING => {
+                    self.drain_output(chunk.timestamp_us, chunk.duration_us, &mut frames)?;
+                    unsafe {
+                        self.transform.ProcessInput(0, &sample, 0).map_err(text)?;
+                    }
+                }
+                Err(err) => return Err(text(err)),
+            }
+            self.drain_output(chunk.timestamp_us, chunk.duration_us, &mut frames)?;
+            Ok(frames)
+        }
+
+        fn flush(&mut self) -> Result<Vec<DecodedVideoFrame>, String> {
+            let mut frames = Vec::new();
+            // safety: drains buffered frames then flushes state for subsequent keyframes
+            unsafe {
+                let _ = self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
+            }
+            self.drain_output(0, None, &mut frames)?;
+            unsafe {
+                let _ = self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+                let _ = self
+                    .transform
+                    .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+            }
+            Ok(frames)
+        }
+
+        fn reset(&mut self) -> Result<(), String> {
+            // safety: flushes decoder buffers on the owning worker thread
+            unsafe {
+                let _ = self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+                let _ = self
+                    .transform
+                    .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+            }
+            Ok(())
+        }
     }
 
     const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
@@ -3270,9 +3869,11 @@ mod mp4 {
 
 #[cfg(not(target_os = "windows"))]
 mod platform {
+    use super::annexb;
     use super::{
-        AudioChunk, AudioInfo, AudioReader, CodecCapabilities, MediaInfo, MediaSource, VideoFrame,
-        VideoReader,
+        AudioChunk, AudioInfo, AudioReader, CodecCapabilityDetail, CodecCapabilityMatrix,
+        DecodedVideoFrame, EncodedChunkKind, EncodedVideoChunk, MediaCodec, MediaInfo, MediaSource,
+        VideoDecoderConfig, VideoFrame, VideoPacketDecoder, VideoReader,
     };
     use ceri_engine::MediaBytes;
     use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
@@ -3281,14 +3882,28 @@ mod platform {
 
     pub(super) fn warm_gpu() {}
 
-    pub(super) fn codec_capabilities() -> CodecCapabilities {
+    pub(super) fn codec_capability_matrix() -> CodecCapabilityMatrix {
         #[cfg(target_pointer_width = "64")]
         {
-            ffmpeg::codec_capabilities()
+            ffmpeg::codec_capability_matrix()
         }
         #[cfg(not(target_pointer_width = "64"))]
         {
-            CodecCapabilities::default()
+            CodecCapabilityMatrix::default()
+        }
+    }
+
+    pub(super) fn open_video_decoder(
+        config: &VideoDecoderConfig,
+    ) -> Result<Box<dyn VideoPacketDecoder>, String> {
+        #[cfg(target_pointer_width = "64")]
+        {
+            ffmpeg::open_video_decoder(config)
+        }
+        #[cfg(not(target_pointer_width = "64"))]
+        {
+            let _ = config;
+            Err("packet video decoding requires 64-bit ffmpeg".to_string())
         }
     }
 
@@ -3913,9 +4528,12 @@ mod platform {
             unpack_p010le_hdr, unpack_yuv420p10le_hdr,
         };
         use super::super::nv12::{Area, CpuUnpack, natural_size, unpack_nv12, ycbcr_rows};
+        use super::annexb::{self, AvccConfig};
         use super::{
-            AudioChunk, AudioInfo, AudioReader, MediaInfo, MediaSource, VideoFrame, VideoReader,
-            dlopen, dlsym,
+            AudioChunk, AudioInfo, AudioReader, CodecCapabilityDetail, CodecCapabilityMatrix,
+            DecodedVideoFrame, EncodedChunkKind, EncodedVideoChunk, MediaCodec, MediaInfo,
+            MediaSource, VideoDecoderConfig, VideoFrame, VideoPacketDecoder, VideoReader, dlopen,
+            dlsym,
         };
         use ceri_engine::MediaBytes;
         use std::ffi::{CString, c_char, c_int, c_uint, c_void};
@@ -4252,6 +4870,7 @@ mod platform {
             avcodec_receive_frame: unsafe extern "C" fn(*mut c_void, *mut AvFrame) -> c_int,
             avcodec_free_context: unsafe extern "C" fn(*mut *mut c_void),
             av_packet_alloc: unsafe extern "C" fn() -> *mut AvPacket,
+            av_new_packet: Option<unsafe extern "C" fn(*mut AvPacket, c_int) -> c_int>,
             av_packet_unref: unsafe extern "C" fn(*mut AvPacket),
             av_packet_free: unsafe extern "C" fn(*mut *mut AvPacket),
 
@@ -4502,6 +5121,7 @@ mod platform {
                         avcodec_receive_frame: load_sym(avcodec, c"avcodec_receive_frame")?,
                         avcodec_free_context: load_sym(avcodec, c"avcodec_free_context")?,
                         av_packet_alloc: load_sym(avcodec, c"av_packet_alloc")?,
+                        av_new_packet: load_sym(avcodec, c"av_new_packet"),
                         av_packet_unref: load_sym(avcodec, c"av_packet_unref")?,
                         av_packet_free: load_sym(avcodec, c"av_packet_free")?,
 
@@ -4670,26 +5290,422 @@ mod platform {
             false
         }
 
-        pub(super) fn codec_capabilities() -> super::CodecCapabilities {
-            static CAPS: OnceLock<super::CodecCapabilities> = OnceLock::new();
-            *CAPS.get_or_init(|| {
+        pub(super) fn codec_capability_matrix() -> CodecCapabilityMatrix {
+            static MATRIX: OnceLock<CodecCapabilityMatrix> = OnceLock::new();
+            *MATRIX.get_or_init(|| {
                 let Ok(ff) = api() else {
-                    return super::CodecCapabilities::default();
+                    return CodecCapabilityMatrix::default();
                 };
-                let has_any = |names: &[&std::ffi::CStr]| -> bool {
-                    names.iter().any(|name| {
+                let vaapi_ready = vaapi_available();
+                let find_first = |names: &[&std::ffi::CStr]| -> *const c_void {
+                    for name in names {
                         // safety: name is static nul-terminated and avcodec_find_decoder_by_name returns static ptr
-                        unsafe { !(ff.avcodec_find_decoder_by_name)(name.as_ptr()).is_null() }
-                    })
+                        let ptr = unsafe { (ff.avcodec_find_decoder_by_name)(name.as_ptr()) };
+                        if !ptr.is_null() {
+                            return ptr;
+                        }
+                    }
+                    std::ptr::null()
                 };
-                super::CodecCapabilities {
-                    h264: has_any(&[c"h264", c"h264_vaapi", c"libopenh264"]),
-                    vp9: has_any(&[c"vp9", c"libvpx-vp9"]),
-                    av1: has_any(&[c"av1", c"libdav1d", c"libaom-av1"]),
-                    opus: has_any(&[c"opus", c"libopus"]),
-                    aac: has_any(&[c"aac", c"aac_fixed", c"libfdk_aac"]),
+                let video_detail = |sw_names: &[&std::ffi::CStr], hw_names: &[&std::ffi::CStr]| {
+                    let sw_ptr = find_first(sw_names);
+                    let hw_vaapi = vaapi_ready
+                        && ((!sw_ptr.is_null() && unsafe { codec_supports_vaapi(ff, sw_ptr) })
+                            || !find_first(hw_names).is_null());
+                    CodecCapabilityDetail {
+                        software: !sw_ptr.is_null(),
+                        hardware: hw_vaapi,
+                    }
+                };
+                let audio_detail = |names: &[&std::ffi::CStr]| CodecCapabilityDetail {
+                    software: !find_first(names).is_null(),
+                    hardware: false,
+                };
+                CodecCapabilityMatrix {
+                    h264: video_detail(&[c"h264", c"libopenh264"], &[c"h264_vaapi"]),
+                    vp9: video_detail(&[c"vp9", c"libvpx-vp9"], &[c"vp9_vaapi"]),
+                    av1: video_detail(&[c"av1", c"libdav1d", c"libaom-av1"], &[c"av1_vaapi"]),
+                    opus: audio_detail(&[c"opus", c"libopus"]),
+                    aac: audio_detail(&[c"aac", c"aac_fixed", c"libfdk_aac"]),
                 }
             })
+        }
+
+        pub(super) struct PacketDecoder {
+            ff: &'static Ffmpeg,
+            codec_ctx: *mut c_void,
+            packet: *mut AvPacket,
+            frame: *mut AvFrame,
+            sws: *mut c_void,
+            sws_key: Option<(c_int, c_int, c_int, c_int, c_int)>,
+            avcc: Option<AvccConfig>,
+        }
+
+        // safety: packet decoder owns private ffmpeg contexts and runs exclusively on one decode worker
+        unsafe impl Send for PacketDecoder {}
+
+        impl Drop for PacketDecoder {
+            fn drop(&mut self) {
+                // safety: every pointer was allocated by self.ff and is freed at most once on drop
+                unsafe {
+                    if !self.sws.is_null() {
+                        (self.ff.sws_free_context)(self.sws);
+                    }
+                    if !self.frame.is_null() {
+                        (self.ff.av_frame_free)(&mut self.frame);
+                    }
+                    if !self.packet.is_null() {
+                        (self.ff.av_packet_free)(&mut self.packet);
+                    }
+                    if !self.codec_ctx.is_null() {
+                        (self.ff.avcodec_free_context)(&mut self.codec_ctx);
+                    }
+                }
+            }
+        }
+
+        pub(super) fn open_video_decoder(
+            config: &VideoDecoderConfig,
+        ) -> Result<Box<dyn VideoPacketDecoder>, String> {
+            let codec = MediaCodec::from_rfc6381(&config.codec)
+                .filter(|codec| codec.is_video())
+                .ok_or_else(|| format!("unsupported video codec: {}", config.codec))?;
+            let ff = api()?;
+            if ff.av_new_packet.is_none() {
+                return Err("libavcodec av_new_packet symbol is unavailable".to_string());
+            }
+            let names: &[&std::ffi::CStr] = match codec {
+                MediaCodec::H264 => &[c"h264", c"libopenh264"],
+                MediaCodec::Vp9 => &[c"vp9", c"libvpx-vp9"],
+                MediaCodec::Av1 => &[c"av1", c"libdav1d", c"libaom-av1"],
+                MediaCodec::Opus | MediaCodec::Aac => unreachable!(),
+            };
+            let decoder = names
+                .iter()
+                .find_map(|name| {
+                    // safety: static c string passed to avcodec_find_decoder_by_name
+                    let ptr = unsafe { (ff.avcodec_find_decoder_by_name)(name.as_ptr()) };
+                    (!ptr.is_null()).then_some(ptr)
+                })
+                .ok_or_else(|| format!("ffmpeg has no decoder for {codec:?}"))?;
+            let avcc = if codec == MediaCodec::H264 {
+                match config.description.as_deref() {
+                    Some(desc) if !desc.is_empty() && !annexb::has_start_code(desc) => {
+                        Some(annexb::parse_avcc(desc)?)
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            // safety: allocates and opens a private libavcodec context, packet, and frame
+            unsafe {
+                let codec_ctx = (ff.avcodec_alloc_context3)(decoder);
+                if codec_ctx.is_null() {
+                    return Err("avcodec_alloc_context3 failed".to_string());
+                }
+                let opened = (ff.avcodec_open2)(codec_ctx, decoder, std::ptr::null_mut());
+                if opened < 0 {
+                    let mut ctx = codec_ctx;
+                    (ff.avcodec_free_context)(&mut ctx);
+                    return Err(format!("avcodec_open2 failed ({opened})"));
+                }
+                let packet = (ff.av_packet_alloc)();
+                let frame = (ff.av_frame_alloc)();
+                if packet.is_null() || frame.is_null() {
+                    let mut pkt = packet;
+                    let mut frm = frame;
+                    let mut ctx = codec_ctx;
+                    if !pkt.is_null() {
+                        (ff.av_packet_free)(&mut pkt);
+                    }
+                    if !frm.is_null() {
+                        (ff.av_frame_free)(&mut frm);
+                    }
+                    (ff.avcodec_free_context)(&mut ctx);
+                    return Err("failed to allocate ffmpeg packet or frame".to_string());
+                }
+                Ok(Box::new(PacketDecoder {
+                    ff,
+                    codec_ctx,
+                    packet,
+                    frame,
+                    sws: std::ptr::null_mut(),
+                    sws_key: None,
+                    avcc,
+                }))
+            }
+        }
+
+        impl PacketDecoder {
+            fn drain_frames(
+                &mut self,
+                fallback_ts: i64,
+                fallback_duration: Option<u64>,
+                out: &mut Vec<DecodedVideoFrame>,
+            ) -> Result<(), String> {
+                const MAX_DRAIN: usize = 256;
+                let ff = self.ff;
+                for _ in 0..MAX_DRAIN {
+                    // safety: self.codec_ctx and self.frame are valid live libavcodec/libavutil objects
+                    let recv = unsafe { (ff.avcodec_receive_frame)(self.codec_ctx, self.frame) };
+                    if recv == AVERROR_EAGAIN || recv == AVERROR_EOF {
+                        break;
+                    }
+                    if recv < 0 {
+                        return Err(format!("avcodec_receive_frame failed ({recv})"));
+                    }
+                    let converted = self.convert_current_frame(fallback_ts, fallback_duration);
+                    // safety: unref releases frame buffers before next receive or error exit
+                    unsafe {
+                        (ff.av_frame_unref)(self.frame);
+                    }
+                    out.push(converted?);
+                }
+                Ok(())
+            }
+
+            fn convert_current_frame(
+                &mut self,
+                fallback_ts: i64,
+                fallback_duration: Option<u64>,
+            ) -> Result<DecodedVideoFrame, String> {
+                let ff = self.ff;
+                // safety: self.frame holds a freshly decoded frame from avcodec_receive_frame
+                unsafe {
+                    let frame = self.frame;
+                    let src_w = (*frame).width;
+                    let src_h = (*frame).height;
+                    let src_fmt = (*frame).format;
+                    if src_w <= 0 || src_h <= 0 || src_fmt < 0 {
+                        return Err(
+                            "ffmpeg packet decoder produced invalid frame dimensions".to_string()
+                        );
+                    }
+                    let (w, h) = (src_w as u32, src_h as u32);
+                    if w > MAX_VIDEO_SIDE || h > MAX_VIDEO_SIDE {
+                        return Err(format!("decoded frame {w}x{h} exceeds host bounds"));
+                    }
+                    let pixels = (w as usize)
+                        .checked_mul(h as usize)
+                        .ok_or_else(|| "decoded frame dimensions overflowed".to_string())?;
+                    if pixels > MAX_VIDEO_PIXELS {
+                        return Err(format!(
+                            "decoded frame pixel count {pixels} exceeds host bounds"
+                        ));
+                    }
+                    let ts_us = if (*frame).pts != AV_NOPTS_VALUE {
+                        (*frame).pts
+                    } else if (*frame).best_effort_timestamp != AV_NOPTS_VALUE {
+                        (*frame).best_effort_timestamp
+                    } else {
+                        fallback_ts
+                    };
+
+                    if ff.pix_fmt_nv12 >= 0
+                        && src_fmt == ff.pix_fmt_nv12
+                        && (w & 1 == 0)
+                        && (h & 1 == 0)
+                        && !(*frame).data[0].is_null()
+                        && !(*frame).data[1].is_null()
+                        && (*frame).linesize[0] > 0
+                        && (*frame).linesize[0] == (*frame).linesize[1]
+                    {
+                        let pitch = (*frame).linesize[0] as usize;
+                        let y_plane =
+                            std::slice::from_raw_parts((*frame).data[0], pitch * h as usize);
+                        let uv_plane =
+                            std::slice::from_raw_parts((*frame).data[1], pitch * (h as usize / 2));
+                        let (kr, kb) = match (*frame).colorspace {
+                            AV_COL_SPC_BT470BG | AV_COL_SPC_SMPTE170M => (0.299, 0.114),
+                            AV_COL_SPC_BT709 => (0.2126, 0.0722),
+                            AV_COL_SPC_BT2020_NCL | AV_COL_SPC_BT2020_CL => (0.2627, 0.0593),
+                            _ if h >= 720 => (0.2126, 0.0722),
+                            _ => (0.299, 0.114),
+                        };
+                        let studio = (*frame).color_range != AV_COL_RANGE_JPEG;
+                        let picture = Area {
+                            left: 0,
+                            top: 0,
+                            width: w,
+                            height: h,
+                        };
+                        let rows = ycbcr_rows(kr, kb, studio, picture, (w, h));
+                        if let Ok(bgra) = unpack_nv12(
+                            y_plane,
+                            uv_plane,
+                            pitch,
+                            (w, h),
+                            picture,
+                            CpuUnpack::from_rows(rows),
+                        ) {
+                            return Ok(DecodedVideoFrame {
+                                timestamp_us: ts_us,
+                                duration_us: fallback_duration,
+                                frame: VideoFrame {
+                                    time: ts_us as f64 / 1_000_000.0,
+                                    width: w,
+                                    height: h,
+                                    bgra,
+                                    surface: None,
+                                },
+                            });
+                        }
+                    }
+
+                    let sws_cs = match (*frame).colorspace {
+                        AV_COL_SPC_BT709 => SWS_CS_ITU709,
+                        AV_COL_SPC_FCC => SWS_CS_FCC,
+                        AV_COL_SPC_BT470BG | AV_COL_SPC_SMPTE170M => SWS_CS_ITU601,
+                        AV_COL_SPC_SMPTE240M => SWS_CS_SMPTE240M,
+                        AV_COL_SPC_BT2020_NCL | AV_COL_SPC_BT2020_CL => SWS_CS_BT2020,
+                        _ if h >= 720 => SWS_CS_ITU709,
+                        _ => SWS_CS_ITU601,
+                    };
+                    let src_range = c_int::from((*frame).color_range == AV_COL_RANGE_JPEG);
+                    let key = (src_w, src_h, src_fmt, sws_cs, src_range);
+                    if self.sws.is_null() || self.sws_key != Some(key) {
+                        if !self.sws.is_null() {
+                            (ff.sws_free_context)(self.sws);
+                            self.sws = std::ptr::null_mut();
+                        }
+                        self.sws = (ff.sws_get_context)(
+                            src_w,
+                            src_h,
+                            src_fmt,
+                            src_w,
+                            src_h,
+                            ff.pix_fmt_bgra,
+                            SWS_BILINEAR,
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                            std::ptr::null(),
+                        );
+                        if self.sws.is_null() {
+                            return Err("libswscale could not create packet scaler".to_string());
+                        }
+                        let inv_table = (ff.sws_get_coefficients)(sws_cs);
+                        let dst_table = (ff.sws_get_coefficients)(SWS_CS_ITU709);
+                        if !inv_table.is_null() && !dst_table.is_null() {
+                            let _ = (ff.sws_set_colorspace_details)(
+                                self.sws,
+                                inv_table,
+                                src_range,
+                                dst_table,
+                                1,
+                                0,
+                                1 << 16,
+                                1 << 16,
+                            );
+                        }
+                        self.sws_key = Some(key);
+                    }
+                    let row_bytes = w as usize * 4;
+                    let byte_len = row_bytes
+                        .checked_mul(h as usize)
+                        .ok_or_else(|| "bgra buffer size overflowed".to_string())?;
+                    let mut bgra = vec![0u8; byte_len];
+                    let src_ptrs: [*const u8; 8] = (*frame).data.map(|p| p.cast_const());
+                    let dst_ptrs: [*mut u8; 4] = [
+                        bgra.as_mut_ptr(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    ];
+                    let dst_linesizes: [c_int; 4] = [row_bytes as c_int, 0, 0, 0];
+                    let scaled = (ff.sws_scale)(
+                        self.sws,
+                        src_ptrs.as_ptr(),
+                        (*frame).linesize.as_ptr(),
+                        0,
+                        src_h,
+                        dst_ptrs.as_ptr(),
+                        dst_linesizes.as_ptr(),
+                    );
+                    if scaled <= 0 {
+                        return Err("sws_scale produced no rows".to_string());
+                    }
+                    Ok(DecodedVideoFrame {
+                        timestamp_us: ts_us,
+                        duration_us: fallback_duration,
+                        frame: VideoFrame {
+                            time: ts_us as f64 / 1_000_000.0,
+                            width: w,
+                            height: h,
+                            bgra,
+                            surface: None,
+                        },
+                    })
+                }
+            }
+        }
+
+        impl VideoPacketDecoder for PacketDecoder {
+            fn decode(
+                &mut self,
+                chunk: &EncodedVideoChunk,
+            ) -> Result<Vec<DecodedVideoFrame>, String> {
+                let payload = annexb::to_annexb(
+                    &chunk.data,
+                    self.avcc.as_ref(),
+                    chunk.kind == EncodedChunkKind::Key,
+                )?;
+                let len = c_int::try_from(payload.len())
+                    .map_err(|_| "encoded chunk length exceeds c_int".to_string())?;
+                let new_packet = self
+                    .ff
+                    .av_new_packet
+                    .ok_or_else(|| "av_new_packet unavailable".to_string())?;
+                // safety: allocates refcounted padded packet buffer, copies bytes, sends, then unrefs
+                let send = unsafe {
+                    (self.ff.av_packet_unref)(self.packet);
+                    let alloc_rc = new_packet(self.packet, len);
+                    if alloc_rc < 0 {
+                        return Err(format!("av_new_packet failed ({alloc_rc})"));
+                    }
+                    std::ptr::copy_nonoverlapping(
+                        payload.as_ptr(),
+                        (*self.packet).data,
+                        payload.len(),
+                    );
+                    (*self.packet).pts = chunk.timestamp_us;
+                    (*self.packet).dts = chunk.timestamp_us;
+                    (*self.packet).duration = chunk.duration_us.unwrap_or(0) as i64;
+                    (*self.packet).flags = c_int::from(chunk.kind == EncodedChunkKind::Key);
+                    let rc = (self.ff.avcodec_send_packet)(self.codec_ctx, self.packet);
+                    (self.ff.av_packet_unref)(self.packet);
+                    rc
+                };
+                if send < 0 && send != AVERROR_EAGAIN {
+                    return Err(format!("avcodec_send_packet failed ({send})"));
+                }
+                let mut frames = Vec::new();
+                self.drain_frames(chunk.timestamp_us, chunk.duration_us, &mut frames)?;
+                Ok(frames)
+            }
+
+            fn flush(&mut self) -> Result<Vec<DecodedVideoFrame>, String> {
+                // safety: null packet signals drain to libavcodec; flush resets decoder for next keyframe
+                let send =
+                    unsafe { (self.ff.avcodec_send_packet)(self.codec_ctx, std::ptr::null()) };
+                if send < 0 && send != AVERROR_EOF {
+                    return Err(format!("avcodec_send_packet flush failed ({send})"));
+                }
+                let mut frames = Vec::new();
+                self.drain_frames(0, None, &mut frames)?;
+                unsafe {
+                    (self.ff.avcodec_flush_buffers)(self.codec_ctx);
+                }
+                Ok(frames)
+            }
+
+            fn reset(&mut self) -> Result<(), String> {
+                // safety: clears libavcodec internal picture buffers on the owning worker thread
+                unsafe {
+                    (self.ff.avcodec_flush_buffers)(self.codec_ctx);
+                }
+                Ok(())
+            }
         }
 
         #[cfg(test)]
@@ -6403,6 +7419,153 @@ mod tests {
         assert_eq!(DesktopVideo.can_play("VIDEO/WEBM"), "maybe");
         assert_eq!(DesktopVideo.can_play("audio/mpeg"), "maybe");
         assert_eq!(DesktopVideo.can_play("video/x-unknown"), "");
+    }
+
+    #[test]
+    fn webcodecs_queue_probes_capabilities_and_decodes_real_h264_chunks() {
+        use ceri_engine::{
+            DecoderQueueState, EncodedChunkKind, EncodedVideoChunk, HardwareAcceleration,
+            MediaCodec, VideoDecoderConfig, VideoDecoderQueue,
+        };
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        fn boxes(mut data: &[u8]) -> Vec<(&[u8], &[u8])> {
+            let mut out = Vec::new();
+            while data.len() >= 8 {
+                let raw_size = u32::from_be_bytes(data[..4].try_into().unwrap()) as usize;
+                let (size, header) = if raw_size == 1 && data.len() >= 16 {
+                    (
+                        u64::from_be_bytes(data[8..16].try_into().unwrap()) as usize,
+                        16,
+                    )
+                } else if raw_size == 0 {
+                    (data.len(), 8)
+                } else {
+                    (raw_size, 8)
+                };
+                if size < header || size > data.len() {
+                    break;
+                }
+                out.push((&data[4..8], &data[header..size]));
+                data = &data[size..];
+            }
+            out
+        }
+
+        fn find_box<'a>(data: &'a [u8], tag: &[u8; 4]) -> Option<&'a [u8]> {
+            boxes(data)
+                .into_iter()
+                .find(|(k, _)| *k == tag)
+                .map(|(_, b)| b)
+        }
+
+        let reel_mp4: PathBuf = [env!("CARGO_MANIFEST_DIR"), "tests", "fixtures", "reel.mp4"]
+            .iter()
+            .collect();
+        let mp4 = std::fs::read(reel_mp4).expect("read reel.mp4");
+        let moov = find_box(&mp4, b"moov").expect("moov");
+        let vide_trak = boxes(moov)
+            .into_iter()
+            .filter(|(k, _)| *k == b"trak")
+            .find_map(|(_, trak)| {
+                let mdia = find_box(trak, b"mdia")?;
+                let hdlr = find_box(mdia, b"hdlr")?;
+                (hdlr.get(8..12) == Some(b"vide")).then_some(mdia)
+            })
+            .expect("video track");
+        let stbl = find_box(find_box(vide_trak, b"minf").expect("minf"), b"stbl").expect("stbl");
+        let stsd = find_box(stbl, b"stsd").expect("stsd");
+        // fullbox header (4) + entry count (4), then avc1 box with 78-byte visual sample entry header
+        let avc1 = find_box(&stsd[8..], b"avc1").expect("avc1 sample entry");
+        let avcc = find_box(&avc1[78..], b"avcC").expect("avcC record");
+        let stsz = find_box(stbl, b"stsz").expect("stsz");
+        let fixed_size = u32::from_be_bytes(stsz[4..8].try_into().unwrap()) as usize;
+        let sample_count = u32::from_be_bytes(stsz[8..12].try_into().unwrap()) as usize;
+        assert!(sample_count >= 3);
+        let sample_size = |i: usize| -> usize {
+            if fixed_size != 0 {
+                fixed_size
+            } else {
+                let at = 12 + i * 4;
+                u32::from_be_bytes(stsz[at..at + 4].try_into().unwrap()) as usize
+            }
+        };
+        let chunk0_offset = if let Some(stco) = find_box(stbl, b"stco") {
+            u32::from_be_bytes(stco[8..12].try_into().unwrap()) as usize
+        } else {
+            let co64 = find_box(stbl, b"co64").expect("stco or co64");
+            u64::from_be_bytes(co64[8..16].try_into().unwrap()) as usize
+        };
+
+        let mut samples = Vec::new();
+        let mut off = chunk0_offset;
+        for idx in 0..sample_count.min(4) {
+            let len = sample_size(idx);
+            samples.push(mp4[off..off + len].to_vec());
+            off += len;
+        }
+
+        let decoder: Arc<dyn MediaDecoder> = Arc::new(DesktopVideo);
+        let matrix = decoder.codec_capability_matrix();
+        assert!(matrix.h264.available(), "host must expose h264 decoder");
+        let queue = VideoDecoderQueue::new(decoder, None);
+        let config = VideoDecoderConfig {
+            codec: "avc1.42E01E".to_string(),
+            coded_width: None,
+            coded_height: None,
+            description: Some(avcc.to_vec().into()),
+            hardware_acceleration: HardwareAcceleration::PreferSoftware,
+            optimize_for_latency: true,
+        };
+        let support = queue.is_config_supported(&config);
+        assert!(support.supported);
+        assert_eq!(support.codec, Some(MediaCodec::H264));
+        assert!(
+            !queue
+                .is_config_supported(&VideoDecoderConfig::new("mp4a.40.2"))
+                .supported
+        );
+
+        queue.configure(config.clone()).expect("configure h264");
+        assert_eq!(queue.state(), DecoderQueueState::Configured);
+        for (idx, sample) in samples.iter().enumerate() {
+            queue
+                .decode(EncodedVideoChunk {
+                    kind: if idx == 0 {
+                        EncodedChunkKind::Key
+                    } else {
+                        EncodedChunkKind::Delta
+                    },
+                    timestamp_us: idx as i64 * 33_333,
+                    duration_us: Some(33_333),
+                    data: sample.clone().into(),
+                })
+                .expect("decode chunk");
+        }
+        let flush_token = queue.flush().expect("flush");
+        queue
+            .wait_flush(flush_token, Duration::from_secs(5))
+            .expect("flush real h264 frames");
+        let frames = queue.drain_frames();
+        assert!(
+            !frames.is_empty(),
+            "real h264 decode must emit decoded video frames"
+        );
+        for decoded in &frames {
+            assert!(decoded.frame.width > 0 && decoded.frame.height > 0);
+            assert_eq!(
+                decoded.frame.bgra.len(),
+                decoded.frame.width as usize * decoded.frame.height as usize * 4
+            );
+        }
+
+        // reset and reconfigure cleanly
+        queue.reset().expect("reset");
+        assert_eq!(queue.state(), DecoderQueueState::Unconfigured);
+        queue.configure(config).expect("reconfigure");
+        queue.close();
+        assert_eq!(queue.state(), DecoderQueueState::Closed);
     }
 
     #[test]

@@ -31,9 +31,12 @@ mod tray;
 mod video;
 
 pub use ceri_engine::{
-    APP_ORIGIN, Capabilities, CommandCall, CommandError, Grant, Monitor, NativeHandle,
-    PrintDocument, PrintOptions, PrintPage, PrintProvider, WindowAction, WindowConfig,
-    WindowControl, WindowState, png_from_rgba,
+    APP_ORIGIN, Capabilities, CodecCapabilities, CodecCapabilityDetail, CodecCapabilityMatrix,
+    CommandCall, CommandError, DecodedVideoFrame, DecoderQueueMetrics, DecoderQueueState,
+    EncodedChunkKind, EncodedVideoChunk, Grant, HardwareAcceleration, MediaCodec, Monitor,
+    NativeHandle, PrintDocument, PrintOptions, PrintPage, PrintProvider, VideoDecoderConfig,
+    VideoDecoderQueue, VideoDecoderSupport, WindowAction, WindowConfig, WindowControl, WindowState,
+    png_from_rgba,
 };
 pub use custom::{App, AppHandle, run};
 pub use dialog::{FileDialog, FileFilter, MessageButtons, MessageDialog, MessageLevel};

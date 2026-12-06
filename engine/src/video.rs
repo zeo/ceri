@@ -49,6 +49,23 @@ impl From<Vec<u8>> for MediaBytes {
     }
 }
 
+impl std::fmt::Debug for MediaBytes {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_tuple("MediaBytes")
+            .field(&self.len())
+            .finish()
+    }
+}
+
+impl PartialEq for MediaBytes {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+
+impl Eq for MediaBytes {}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MediaInfo {
     // seconds, NaN when the stream does not say
@@ -200,6 +217,227 @@ impl MediaCodec {
             None
         }
     }
+
+    pub const fn is_video(self) -> bool {
+        matches!(self, Self::H264 | Self::Vp9 | Self::Av1)
+    }
+
+    pub const fn is_audio(self) -> bool {
+        matches!(self, Self::Opus | Self::Aac)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HardwareAcceleration {
+    #[default]
+    NoPreference,
+    PreferHardware,
+    PreferSoftware,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CodecCapabilityDetail {
+    pub software: bool,
+    pub hardware: bool,
+}
+
+impl CodecCapabilityDetail {
+    pub const fn available(self) -> bool {
+        self.software || self.hardware
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CodecCapabilityMatrix {
+    pub h264: CodecCapabilityDetail,
+    pub vp9: CodecCapabilityDetail,
+    pub av1: CodecCapabilityDetail,
+    pub opus: CodecCapabilityDetail,
+    pub aac: CodecCapabilityDetail,
+}
+
+impl CodecCapabilityMatrix {
+    pub const fn detail(self, codec: MediaCodec) -> CodecCapabilityDetail {
+        match codec {
+            MediaCodec::H264 => self.h264,
+            MediaCodec::Vp9 => self.vp9,
+            MediaCodec::Av1 => self.av1,
+            MediaCodec::Opus => self.opus,
+            MediaCodec::Aac => self.aac,
+        }
+    }
+
+    pub const fn summary(self) -> CodecCapabilities {
+        CodecCapabilities {
+            h264: self.h264.available(),
+            vp9: self.vp9.available(),
+            av1: self.av1.available(),
+            opus: self.opus.available(),
+            aac: self.aac.available(),
+        }
+    }
+
+    pub const fn from_software(caps: CodecCapabilities) -> Self {
+        Self {
+            h264: CodecCapabilityDetail {
+                software: caps.h264,
+                hardware: false,
+            },
+            vp9: CodecCapabilityDetail {
+                software: caps.vp9,
+                hardware: false,
+            },
+            av1: CodecCapabilityDetail {
+                software: caps.av1,
+                hardware: false,
+            },
+            opus: CodecCapabilityDetail {
+                software: caps.opus,
+                hardware: false,
+            },
+            aac: CodecCapabilityDetail {
+                software: caps.aac,
+                hardware: false,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EncodedChunkKind {
+    Key,
+    Delta,
+}
+
+#[derive(Clone)]
+pub struct EncodedVideoChunk {
+    pub kind: EncodedChunkKind,
+    // presentation timestamp in microseconds per webcodecs
+    pub timestamp_us: i64,
+    pub duration_us: Option<u64>,
+    pub data: MediaBytes,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VideoDecoderConfig {
+    pub codec: String,
+    pub coded_width: Option<u32>,
+    pub coded_height: Option<u32>,
+    pub description: Option<MediaBytes>,
+    pub hardware_acceleration: HardwareAcceleration,
+    pub optimize_for_latency: bool,
+}
+
+impl VideoDecoderConfig {
+    pub fn new(codec: impl Into<String>) -> Self {
+        Self {
+            codec: codec.into(),
+            coded_width: None,
+            coded_height: None,
+            description: None,
+            hardware_acceleration: HardwareAcceleration::NoPreference,
+            optimize_for_latency: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VideoDecoderSupport {
+    pub supported: bool,
+    pub codec: Option<MediaCodec>,
+    pub hardware_accelerated: bool,
+    pub config: VideoDecoderConfig,
+}
+
+const MAX_WEBCODECS_DIM: u32 = 16_384;
+const MAX_WEBCODECS_PIXELS: u64 = 64 * 1024 * 1024;
+const MAX_WEBCODECS_CHUNK_BYTES: usize = 32 * 1024 * 1024;
+const MAX_WEBCODECS_DESCRIPTION_BYTES: usize = 1024 * 1024;
+const MAX_WEBCODECS_QUEUE_DEPTH: usize = 64;
+
+// evaluates a webcodecs video decoder config against probed sw/hw codec capabilities
+pub fn check_video_decoder_support(
+    config: &VideoDecoderConfig,
+    matrix: CodecCapabilityMatrix,
+) -> VideoDecoderSupport {
+    let trimmed = config.codec.trim().to_string();
+    let normalized = VideoDecoderConfig {
+        codec: trimmed.clone(),
+        coded_width: config.coded_width,
+        coded_height: config.coded_height,
+        description: config.description.clone(),
+        hardware_acceleration: config.hardware_acceleration,
+        optimize_for_latency: config.optimize_for_latency,
+    };
+    let dims_ok = normalized
+        .coded_width
+        .is_none_or(|w| (1..=MAX_WEBCODECS_DIM).contains(&w))
+        && normalized
+            .coded_height
+            .is_none_or(|h| (1..=MAX_WEBCODECS_DIM).contains(&h))
+        && match (normalized.coded_width, normalized.coded_height) {
+            (Some(w), Some(h)) => u64::from(w) * u64::from(h) <= MAX_WEBCODECS_PIXELS,
+            _ => true,
+        };
+    let desc_ok = normalized
+        .description
+        .as_ref()
+        .is_none_or(|d| d.len() <= MAX_WEBCODECS_DESCRIPTION_BYTES);
+    let codec = MediaCodec::from_rfc6381(&trimmed).filter(|codec| codec.is_video());
+    let Some(codec) = codec.filter(|_| dims_ok && desc_ok) else {
+        return VideoDecoderSupport {
+            supported: false,
+            codec: None,
+            hardware_accelerated: false,
+            config: normalized,
+        };
+    };
+    let detail = matrix.detail(codec);
+    let supported = detail.available();
+    let hardware_accelerated = if !supported {
+        false
+    } else {
+        match normalized.hardware_acceleration {
+            HardwareAcceleration::PreferSoftware => !detail.software && detail.hardware,
+            HardwareAcceleration::PreferHardware | HardwareAcceleration::NoPreference => {
+                detail.hardware
+            }
+        }
+    };
+    VideoDecoderSupport {
+        supported,
+        codec: Some(codec),
+        hardware_accelerated,
+        config: normalized,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecoderQueueState {
+    Unconfigured,
+    Configured,
+    Closed,
+}
+
+pub struct DecodedVideoFrame {
+    pub timestamp_us: i64,
+    pub duration_us: Option<u64>,
+    pub frame: VideoFrame,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DecoderQueueMetrics {
+    pub decode_queue_size: usize,
+    pub output_queue_size: usize,
+    pub decoded_frames: u64,
+    pub dropped_on_reset: u64,
+    pub hardware_accelerated: bool,
+}
+
+pub trait VideoPacketDecoder: Send {
+    fn decode(&mut self, chunk: &EncodedVideoChunk) -> Result<Vec<DecodedVideoFrame>, String>;
+    fn flush(&mut self) -> Result<Vec<DecodedVideoFrame>, String>;
+    fn reset(&mut self) -> Result<(), String>;
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -299,10 +537,466 @@ pub trait MediaDecoder: Send + Sync {
         CodecCapabilities::default()
     }
 
+    // probed software and hardware decoder matrix for webcodecs capability queries
+    fn codec_capability_matrix(&self) -> CodecCapabilityMatrix {
+        CodecCapabilityMatrix::from_software(self.codec_capabilities())
+    }
+
+    // evaluates a webcodecs video decoder config without mutating any active decoder
+    fn is_video_config_supported(&self, config: &VideoDecoderConfig) -> VideoDecoderSupport {
+        check_video_decoder_support(config, self.codec_capability_matrix())
+    }
+
+    // opens a packet-level video decoder for webcodecs-style chunk submission
+    fn open_video_decoder(
+        &self,
+        _config: &VideoDecoderConfig,
+    ) -> Result<Box<dyn VideoPacketDecoder>, String> {
+        Err("packet video decoding is not supported by this decoder".to_string())
+    }
+
     // "probably", "maybe" or "", as canPlayType answers for a MIME type
     fn can_play(&self, _mime_type: &str) -> &'static str {
         ""
     }
+}
+
+enum DecoderCommand {
+    Configure {
+        epoch: u64,
+        config: VideoDecoderConfig,
+    },
+    Decode {
+        epoch: u64,
+        chunk: EncodedVideoChunk,
+    },
+    Flush {
+        epoch: u64,
+        token: u64,
+    },
+    Reset,
+}
+
+struct QueueInner {
+    state: DecoderQueueState,
+    epoch: u64,
+    requires_keyframe: bool,
+    hardware_accelerated: bool,
+    commands: VecDeque<DecoderCommand>,
+    pending_decodes: usize,
+    outputs: VecDeque<DecodedVideoFrame>,
+    next_flush_token: u64,
+    completed_flush: u64,
+    decoded_frames: u64,
+    dropped_on_reset: u64,
+    error: Option<String>,
+    closed: bool,
+}
+
+impl Default for QueueInner {
+    fn default() -> Self {
+        Self {
+            state: DecoderQueueState::Unconfigured,
+            epoch: 0,
+            requires_keyframe: true,
+            hardware_accelerated: false,
+            commands: VecDeque::new(),
+            pending_decodes: 0,
+            outputs: VecDeque::new(),
+            next_flush_token: 1,
+            completed_flush: 0,
+            decoded_frames: 0,
+            dropped_on_reset: 0,
+            error: None,
+            closed: false,
+        }
+    }
+}
+
+struct QueueShared {
+    inner: Mutex<QueueInner>,
+    changed: Condvar,
+}
+
+impl QueueShared {
+    fn lock(&self) -> MutexGuard<'_, QueueInner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+// webcodecs-ready asynchronous host frame-decoder queue with w3c codec state machine
+pub struct VideoDecoderQueue {
+    decoder: Arc<dyn MediaDecoder>,
+    shared: Arc<QueueShared>,
+    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl VideoDecoderQueue {
+    pub fn new(decoder: Arc<dyn MediaDecoder>, waker: Option<Waker>) -> Self {
+        let shared = Arc::new(QueueShared {
+            inner: Mutex::default(),
+            changed: Condvar::new(),
+        });
+        let worker_decoder = decoder.clone();
+        let worker_shared = shared.clone();
+        let handle = match std::thread::Builder::new()
+            .name("ceri-webcodecs".into())
+            .spawn(move || run_video_decoder_worker(&*worker_decoder, &worker_shared, &waker))
+        {
+            Ok(handle) => Some(handle),
+            Err(error) => {
+                let mut inner = shared.lock();
+                inner.state = DecoderQueueState::Closed;
+                inner.closed = true;
+                inner.error = Some(error.to_string());
+                None
+            }
+        };
+        Self {
+            decoder,
+            shared,
+            worker: Mutex::new(handle),
+        }
+    }
+
+    pub fn is_config_supported(&self, config: &VideoDecoderConfig) -> VideoDecoderSupport {
+        self.decoder.is_video_config_supported(config)
+    }
+
+    pub fn state(&self) -> DecoderQueueState {
+        self.shared.lock().state
+    }
+
+    pub fn decode_queue_size(&self) -> usize {
+        self.shared.lock().pending_decodes
+    }
+
+    pub fn metrics(&self) -> DecoderQueueMetrics {
+        let inner = self.shared.lock();
+        DecoderQueueMetrics {
+            decode_queue_size: inner.pending_decodes,
+            output_queue_size: inner.outputs.len(),
+            decoded_frames: inner.decoded_frames,
+            dropped_on_reset: inner.dropped_on_reset,
+            hardware_accelerated: inner.hardware_accelerated,
+        }
+    }
+
+    pub fn configure(&self, config: VideoDecoderConfig) -> Result<(), String> {
+        let support = self.decoder.is_video_config_supported(&config);
+        let mut inner = self.shared.lock();
+        if inner.state == DecoderQueueState::Closed {
+            return Err("video decoder is closed".to_string());
+        }
+        if !support.supported {
+            return Err(format!(
+                "unsupported video decoder config: {}",
+                config.codec
+            ));
+        }
+        inner.state = DecoderQueueState::Configured;
+        inner.requires_keyframe = true;
+        inner.hardware_accelerated = support.hardware_accelerated;
+        let epoch = inner.epoch;
+        inner.commands.push_back(DecoderCommand::Configure {
+            epoch,
+            config: support.config,
+        });
+        self.shared.changed.notify_all();
+        Ok(())
+    }
+
+    pub fn decode(&self, chunk: EncodedVideoChunk) -> Result<(), String> {
+        if chunk.data.is_empty() {
+            return Err("encoded video chunk data must not be empty".to_string());
+        }
+        if chunk.data.len() > MAX_WEBCODECS_CHUNK_BYTES {
+            return Err(format!(
+                "encoded video chunk size {} exceeds {} byte limit",
+                chunk.data.len(),
+                MAX_WEBCODECS_CHUNK_BYTES
+            ));
+        }
+        let mut inner = self.shared.lock();
+        if inner.state != DecoderQueueState::Configured {
+            return Err("video decoder must be configured before decode".to_string());
+        }
+        if inner.requires_keyframe {
+            if chunk.kind != EncodedChunkKind::Key {
+                return Err(
+                    "first encoded chunk after configure, reset, or flush must be a keyframe"
+                        .to_string(),
+                );
+            }
+            inner.requires_keyframe = false;
+        }
+        if inner.pending_decodes >= MAX_WEBCODECS_QUEUE_DEPTH {
+            return Err("video decoder queue is full".to_string());
+        }
+        let epoch = inner.epoch;
+        inner.pending_decodes += 1;
+        inner
+            .commands
+            .push_back(DecoderCommand::Decode { epoch, chunk });
+        self.shared.changed.notify_all();
+        Ok(())
+    }
+
+    pub fn flush(&self) -> Result<u64, String> {
+        let mut inner = self.shared.lock();
+        if inner.state != DecoderQueueState::Configured {
+            return Err("video decoder must be configured before flush".to_string());
+        }
+        let token = inner.next_flush_token;
+        inner.next_flush_token = inner.next_flush_token.saturating_add(1);
+        inner.requires_keyframe = true;
+        let epoch = inner.epoch;
+        inner
+            .commands
+            .push_back(DecoderCommand::Flush { epoch, token });
+        self.shared.changed.notify_all();
+        Ok(token)
+    }
+
+    pub fn wait_flush(&self, token: u64, timeout: std::time::Duration) -> Result<(), String> {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut inner = self.shared.lock();
+        let start_epoch = inner.epoch;
+        loop {
+            if let Some(error) = &inner.error {
+                return Err(error.clone());
+            }
+            if inner.completed_flush >= token {
+                return Ok(());
+            }
+            if inner.state == DecoderQueueState::Closed {
+                return Err("video decoder closed during flush".to_string());
+            }
+            if inner.epoch != start_epoch {
+                return Err("video decoder was reset during flush".to_string());
+            }
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return Err("video decoder flush timed out".to_string());
+            };
+            let (guard, timed_out) = self
+                .shared
+                .changed
+                .wait_timeout(inner, remaining)
+                .unwrap_or_else(PoisonError::into_inner);
+            inner = guard;
+            if timed_out.timed_out() && inner.completed_flush < token {
+                if let Some(error) = &inner.error {
+                    return Err(error.clone());
+                }
+                return Err("video decoder flush timed out".to_string());
+            }
+        }
+    }
+
+    pub fn reset(&self) -> Result<(), String> {
+        let mut inner = self.shared.lock();
+        if inner.state == DecoderQueueState::Closed {
+            return Err("video decoder is closed".to_string());
+        }
+        inner.epoch = inner.epoch.wrapping_add(1);
+        inner.state = DecoderQueueState::Unconfigured;
+        inner.requires_keyframe = true;
+        inner.dropped_on_reset = inner
+            .dropped_on_reset
+            .saturating_add((inner.pending_decodes + inner.outputs.len()) as u64);
+        inner.pending_decodes = 0;
+        inner.outputs.clear();
+        inner.commands.clear();
+        inner.commands.push_back(DecoderCommand::Reset);
+        self.shared.changed.notify_all();
+        Ok(())
+    }
+
+    pub fn close(&self) {
+        let mut inner = self.shared.lock();
+        inner.epoch = inner.epoch.wrapping_add(1);
+        inner.state = DecoderQueueState::Closed;
+        inner.closed = true;
+        inner.pending_decodes = 0;
+        inner.outputs.clear();
+        inner.commands.clear();
+        self.shared.changed.notify_all();
+    }
+
+    pub fn take_frame(&self) -> Option<DecodedVideoFrame> {
+        self.shared.lock().outputs.pop_front()
+    }
+
+    pub fn drain_frames(&self) -> Vec<DecodedVideoFrame> {
+        self.shared.lock().outputs.drain(..).collect()
+    }
+
+    pub fn take_error(&self) -> Option<String> {
+        self.shared.lock().error.take()
+    }
+}
+
+impl Drop for VideoDecoderQueue {
+    fn drop(&mut self) {
+        self.close();
+        if let Some(handle) = self
+            .worker
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            && handle.thread().id() != std::thread::current().id()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn run_video_decoder_worker(
+    decoder: &dyn MediaDecoder,
+    shared: &QueueShared,
+    waker: &Option<Waker>,
+) {
+    let wake = || {
+        if let Some(waker) = waker {
+            waker();
+        }
+    };
+    let mut active: Option<Box<dyn VideoPacketDecoder>> = None;
+    loop {
+        let command = {
+            let mut inner = shared.lock();
+            while !inner.closed && inner.commands.is_empty() {
+                inner = shared
+                    .changed
+                    .wait(inner)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+            if inner.closed {
+                return;
+            }
+            inner.commands.pop_front()
+        };
+        let Some(command) = command else {
+            continue;
+        };
+        match command {
+            DecoderCommand::Configure { epoch, config } => {
+                if shared.lock().epoch != epoch {
+                    continue;
+                }
+                let opened = decoder.open_video_decoder(&config);
+                let mut inner = shared.lock();
+                if inner.closed {
+                    return;
+                }
+                if inner.epoch != epoch {
+                    continue;
+                }
+                match opened {
+                    Ok(packet_decoder) => active = Some(packet_decoder),
+                    Err(error) => {
+                        fail_decoder_queue(&mut inner, error);
+                        shared.changed.notify_all();
+                        drop(inner);
+                        wake();
+                        return;
+                    }
+                }
+            }
+            DecoderCommand::Decode { epoch, chunk } => {
+                if shared.lock().epoch != epoch {
+                    continue;
+                }
+                let decoded = match active.as_mut() {
+                    Some(packet_decoder) => packet_decoder.decode(&chunk),
+                    None => Err("video decoder is not configured".to_string()),
+                };
+                let mut inner = shared.lock();
+                if inner.closed {
+                    return;
+                }
+                if inner.epoch != epoch {
+                    if let Ok(frames) = decoded {
+                        inner.dropped_on_reset =
+                            inner.dropped_on_reset.saturating_add(frames.len() as u64);
+                    }
+                    continue;
+                }
+                inner.pending_decodes = inner.pending_decodes.saturating_sub(1);
+                match decoded {
+                    Ok(frames) => {
+                        let produced = frames.len() as u64;
+                        inner.decoded_frames = inner.decoded_frames.saturating_add(produced);
+                        inner.outputs.extend(frames);
+                        shared.changed.notify_all();
+                        drop(inner);
+                        if produced > 0 {
+                            wake();
+                        }
+                    }
+                    Err(error) => {
+                        fail_decoder_queue(&mut inner, error);
+                        shared.changed.notify_all();
+                        drop(inner);
+                        wake();
+                        return;
+                    }
+                }
+            }
+            DecoderCommand::Flush { epoch, token } => {
+                if shared.lock().epoch != epoch {
+                    continue;
+                }
+                let flushed = match active.as_mut() {
+                    Some(packet_decoder) => packet_decoder.flush(),
+                    None => Ok(Vec::new()),
+                };
+                let mut inner = shared.lock();
+                if inner.closed {
+                    return;
+                }
+                if inner.epoch != epoch {
+                    if let Ok(frames) = flushed {
+                        inner.dropped_on_reset =
+                            inner.dropped_on_reset.saturating_add(frames.len() as u64);
+                    }
+                    continue;
+                }
+                match flushed {
+                    Ok(frames) => {
+                        inner.decoded_frames =
+                            inner.decoded_frames.saturating_add(frames.len() as u64);
+                        inner.outputs.extend(frames);
+                        inner.completed_flush = inner.completed_flush.max(token);
+                        shared.changed.notify_all();
+                        drop(inner);
+                        wake();
+                    }
+                    Err(error) => {
+                        fail_decoder_queue(&mut inner, error);
+                        shared.changed.notify_all();
+                        drop(inner);
+                        wake();
+                        return;
+                    }
+                }
+            }
+            DecoderCommand::Reset => {
+                if let Some(packet_decoder) = active.as_mut() {
+                    let _ = packet_decoder.reset();
+                }
+                active = None;
+            }
+        }
+    }
+}
+
+fn fail_decoder_queue(inner: &mut QueueInner, error: String) {
+    inner.error = Some(error);
+    inner.state = DecoderQueueState::Closed;
+    inner.closed = true;
+    inner.pending_decodes = 0;
+    inner.commands.clear();
 }
 
 pub trait VideoReader: Send {
@@ -954,5 +1648,232 @@ mod tests {
         assert_eq!(frames.len(), 2);
         assert!((frames[0].time - 0.3).abs() < 1e-6, "{}", frames[0].time);
         assert!((frames[1].time - 0.4).abs() < 1e-6, "{}", frames[1].time);
+    }
+
+    #[test]
+    fn webcodecs_video_decoder_queue_lifecycle_flush_reset_and_capabilities() {
+        struct DelayedPacketDecoder {
+            buffered: Option<DecodedVideoFrame>,
+            fail_on_ts: Option<i64>,
+        }
+
+        impl VideoPacketDecoder for DelayedPacketDecoder {
+            fn decode(
+                &mut self,
+                chunk: &EncodedVideoChunk,
+            ) -> Result<Vec<DecodedVideoFrame>, String> {
+                if self.fail_on_ts == Some(chunk.timestamp_us) {
+                    return Err("corrupt bitstream".to_string());
+                }
+                let next = DecodedVideoFrame {
+                    timestamp_us: chunk.timestamp_us,
+                    duration_us: chunk.duration_us,
+                    frame: VideoFrame {
+                        time: chunk.timestamp_us as f64 / 1_000_000.0,
+                        width: 2,
+                        height: 2,
+                        bgra: vec![chunk.data[0]; 16],
+                        surface: None,
+                    },
+                };
+                // one-frame reorder delay to exercise flush() draining
+                let out = self.buffered.replace(next).into_iter().collect();
+                Ok(out)
+            }
+
+            fn flush(&mut self) -> Result<Vec<DecodedVideoFrame>, String> {
+                Ok(self.buffered.take().into_iter().collect())
+            }
+
+            fn reset(&mut self) -> Result<(), String> {
+                self.buffered = None;
+                Ok(())
+            }
+        }
+
+        struct MockWebCodecsDecoder {
+            matrix: CodecCapabilityMatrix,
+            fail_on_ts: Option<i64>,
+        }
+
+        impl MediaDecoder for MockWebCodecsDecoder {
+            fn open(&self, _source: &MediaSource) -> Result<Box<dyn VideoReader>, String> {
+                Err("unused".to_string())
+            }
+
+            fn codec_capabilities(&self) -> CodecCapabilities {
+                self.matrix.summary()
+            }
+
+            fn codec_capability_matrix(&self) -> CodecCapabilityMatrix {
+                self.matrix
+            }
+
+            fn open_video_decoder(
+                &self,
+                _config: &VideoDecoderConfig,
+            ) -> Result<Box<dyn VideoPacketDecoder>, String> {
+                Ok(Box::new(DelayedPacketDecoder {
+                    buffered: None,
+                    fail_on_ts: self.fail_on_ts,
+                }))
+            }
+        }
+
+        let matrix = CodecCapabilityMatrix {
+            h264: CodecCapabilityDetail {
+                software: true,
+                hardware: true,
+            },
+            vp9: CodecCapabilityDetail {
+                software: true,
+                hardware: false,
+            },
+            av1: CodecCapabilityDetail {
+                software: false,
+                hardware: false,
+            },
+            opus: CodecCapabilityDetail {
+                software: true,
+                hardware: false,
+            },
+            aac: CodecCapabilityDetail {
+                software: true,
+                hardware: false,
+            },
+        };
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = wakes.clone();
+        let queue = VideoDecoderQueue::new(
+            Arc::new(MockWebCodecsDecoder {
+                matrix,
+                fail_on_ts: None,
+            }),
+            Some(Arc::new(move || {
+                wakes_cb.fetch_add(1, Ordering::Relaxed);
+            })),
+        );
+
+        assert_eq!(queue.state(), DecoderQueueState::Unconfigured);
+        // capability queries are stateless and validate codecs, dimensions, and acceleration hints
+        let h264_hw = queue.is_config_supported(&VideoDecoderConfig {
+            hardware_acceleration: HardwareAcceleration::PreferHardware,
+            ..VideoDecoderConfig::new("avc1.42E01E")
+        });
+        assert!(h264_hw.supported && h264_hw.hardware_accelerated);
+        assert_eq!(h264_hw.codec, Some(MediaCodec::H264));
+
+        let h264_sw = queue.is_config_supported(&VideoDecoderConfig {
+            hardware_acceleration: HardwareAcceleration::PreferSoftware,
+            ..VideoDecoderConfig::new("avc1.42E01E")
+        });
+        assert!(h264_sw.supported && !h264_sw.hardware_accelerated);
+
+        let vp9_hw = queue.is_config_supported(&VideoDecoderConfig {
+            hardware_acceleration: HardwareAcceleration::PreferHardware,
+            ..VideoDecoderConfig::new("vp09.00.10.08")
+        });
+        assert!(vp9_hw.supported && !vp9_hw.hardware_accelerated);
+
+        // audio codecs, unavailable codecs, and zero/oversized dimensions are unsupported
+        assert!(
+            !queue
+                .is_config_supported(&VideoDecoderConfig::new("opus"))
+                .supported
+        );
+        assert!(
+            !queue
+                .is_config_supported(&VideoDecoderConfig::new("av01.0.04M.08"))
+                .supported
+        );
+        assert!(
+            !queue
+                .is_config_supported(&VideoDecoderConfig {
+                    coded_width: Some(0),
+                    ..VideoDecoderConfig::new("avc1.42E01E")
+                })
+                .supported
+        );
+
+        let chunk = |kind, ts, byte| EncodedVideoChunk {
+            kind,
+            timestamp_us: ts,
+            duration_us: Some(33_333),
+            data: vec![byte].into(),
+        };
+        // decoding or flushing before configure fails
+        assert!(queue.decode(chunk(EncodedChunkKind::Key, 0, 1)).is_err());
+        assert!(queue.flush().is_err());
+
+        queue
+            .configure(VideoDecoderConfig::new("avc1.42E01E"))
+            .expect("configure h264");
+        assert_eq!(queue.state(), DecoderQueueState::Configured);
+        // first chunk after configure must be a keyframe
+        assert!(queue.decode(chunk(EncodedChunkKind::Delta, 0, 1)).is_err());
+
+        queue
+            .decode(chunk(EncodedChunkKind::Key, 1000, 11))
+            .expect("keyframe 0");
+        queue
+            .decode(chunk(EncodedChunkKind::Delta, 2000, 22))
+            .expect("delta 1");
+        let token = queue.flush().expect("flush");
+        queue
+            .wait_flush(token, std::time::Duration::from_secs(2))
+            .expect("flush completes");
+        assert_eq!(queue.decode_queue_size(), 0);
+        let frames = queue.drain_frames();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].timestamp_us, 1000);
+        assert_eq!(frames[0].frame.bgra[0], 11);
+        assert_eq!(frames[1].timestamp_us, 2000);
+        assert_eq!(frames[1].frame.bgra[0], 22);
+        assert!(wakes.load(Ordering::Relaxed) >= 2);
+        assert_eq!(queue.metrics().decoded_frames, 2);
+
+        // after flush, keyframe is required again
+        assert!(
+            queue
+                .decode(chunk(EncodedChunkKind::Delta, 3000, 33))
+                .is_err()
+        );
+
+        // reset discards pending output and transitions back to unconfigured
+        queue
+            .decode(chunk(EncodedChunkKind::Key, 3000, 33))
+            .expect("keyframe 2");
+        queue.reset().expect("reset");
+        assert_eq!(queue.state(), DecoderQueueState::Unconfigured);
+        assert!(queue.drain_frames().is_empty());
+
+        // decoder errors transition to closed and surface through take_error
+        let failing = VideoDecoderQueue::new(
+            Arc::new(MockWebCodecsDecoder {
+                matrix,
+                fail_on_ts: Some(5000),
+            }),
+            None,
+        );
+        failing
+            .configure(VideoDecoderConfig::new("avc1.42E01E"))
+            .expect("configure failing");
+        failing
+            .decode(chunk(EncodedChunkKind::Key, 5000, 1))
+            .expect("enqueue bad chunk");
+        let fail_token = failing.flush().expect("flush bad");
+        assert!(
+            failing
+                .wait_flush(fail_token, std::time::Duration::from_secs(2))
+                .is_err()
+        );
+        assert_eq!(failing.state(), DecoderQueueState::Closed);
+        assert!(failing.take_error().is_some_and(|e| e.contains("corrupt")));
+        assert!(
+            failing
+                .configure(VideoDecoderConfig::new("avc1.42E01E"))
+                .is_err()
+        );
+        assert!(failing.reset().is_err());
     }
 }

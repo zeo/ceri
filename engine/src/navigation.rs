@@ -1017,6 +1017,13 @@ enum HistoryCommit {
     Traverse { index: usize, state: String },
 }
 
+pub(crate) struct PrintInputs {
+    pub(crate) document: Rc<RefCell<Document>>,
+    pub(crate) stylesheet: Rc<Stylesheet>,
+    pub(crate) fonts: Rc<FontSet>,
+    pub(crate) sheet_texts: Vec<String>,
+}
+
 pub struct Browser {
     resources: ResourceBundle,
     resource_provider: Option<Rc<dyn ResourceProvider>>,
@@ -3756,6 +3763,51 @@ impl Browser {
 
     pub fn describe(&self, viewport: Size) -> Result<String, NavigationError> {
         Ok(self.layout(viewport)?.describe())
+    }
+
+    // active document, stylesheet, fonts, and raw sheet texts for paged print rendering
+    pub(crate) fn print_inputs(&self) -> Result<PrintInputs, NavigationError> {
+        let page = self.page.as_ref().ok_or(NavigationError::NoPage)?;
+        let stylesheet = self.stylesheet(page);
+        let sheet_texts = page
+            .layout_inputs
+            .borrow()
+            .sheets
+            .iter()
+            .map(|(_, text)| text.clone())
+            .collect();
+        Ok(PrintInputs {
+            document: page.document.clone(),
+            stylesheet,
+            fonts: self.fonts.clone(),
+            sheet_texts,
+        })
+    }
+
+    // paints one paginated layout page with this browser's fonts, images, and dynamic layers
+    pub(crate) fn paint_print_page(
+        &self,
+        layout: LayoutDocument,
+        render_scale: f32,
+        base: crate::css::Color,
+    ) -> Result<Canvas, NavigationError> {
+        let page = self.page.as_ref().ok_or(NavigationError::NoPage)?;
+        let document = page.document.borrow();
+        let mut rc = Rc::new(layout);
+        if let Some(base_url) = self.current_url.as_ref() {
+            self.attach_image_layers(page, base_url, &document, &mut rc);
+        }
+        let mut canvases = page.runtime.canvas_layers();
+        canvases.extend(page.runtime.video_layers());
+        canvases.extend(animated_layers(page, &rc));
+        let _fonts = crate::font::use_fonts(self.fonts.clone(), render_scale);
+        Ok(crate::paint::paint_frame(
+            &rc,
+            &canvases,
+            render_scale,
+            false,
+            base,
+        ))
     }
 
     fn attach_image_layers(

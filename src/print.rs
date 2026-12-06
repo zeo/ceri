@@ -27,9 +27,7 @@ pub fn encode_pdf(document: &PrintDocument) -> Result<Vec<u8>, String> {
     if document.pages.is_empty() {
         return Err("cannot encode a pdf with zero pages".to_string());
     }
-    let (paper_w, paper_h) = document.options.effective_page_size_pt();
-    let [margin_top, _margin_right, _margin_bottom, margin_left] = document.options.margins_pt;
-    let (printable_w, printable_h) = document.options.printable_size_pt();
+    let (default_paper_w, default_paper_h) = document.options.effective_page_size_pt();
     let page_count = document.pages.len();
 
     // object ids: 1 catalog, 2 pages, 3 info; then 4+3*i image, 5+3*i content, 6+3*i page
@@ -70,6 +68,31 @@ pub fn encode_pdf(document: &PrintDocument) -> Result<Vec<u8>, String> {
     out.extend_from_slice(b" >>\nendobj\n");
 
     for (index, page) in document.pages.iter().enumerate() {
+        let (paper_w, paper_h) = page
+            .paper_size_pt
+            .unwrap_or((default_paper_w, default_paper_h));
+        if !paper_w.is_finite()
+            || !paper_h.is_finite()
+            || paper_w < 1.0
+            || paper_h < 1.0
+            || paper_w > 14_400.0
+            || paper_h > 14_400.0
+        {
+            return Err(format!(
+                "invalid pdf page {index} dimensions {paper_w}x{paper_h} pt"
+            ));
+        }
+        let margins = page.margins_pt.unwrap_or(document.options.margins_pt);
+        let [margin_top, margin_right, margin_bottom, margin_left] = margins;
+        if margins.iter().any(|m| !m.is_finite() || *m < 0.0)
+            || margin_left + margin_right >= paper_w - 0.5
+            || margin_top + margin_bottom >= paper_h - 0.5
+        {
+            return Err(format!("invalid pdf page {index} margins {margins:?}"));
+        }
+        let printable_w = (paper_w - margin_left - margin_right).max(1.0);
+        let printable_h = (paper_h - margin_top - margin_bottom).max(1.0);
+
         let img_obj = 4 + index * 3;
         let content_obj = 5 + index * 3;
         let page_obj = 6 + index * 3;
@@ -203,6 +226,7 @@ pub(crate) struct PdfSummary {
     pub(crate) page_count: usize,
     pub(crate) object_count: usize,
     pub(crate) media_box: [f32; 4],
+    pub(crate) media_boxes: Vec<[f32; 4]>,
     pub(crate) image_sizes: Vec<(u32, u32)>,
     pub(crate) decompressed_images: Vec<Vec<u8>>,
     pub(crate) decompressed_contents: Vec<String>,
@@ -329,6 +353,7 @@ pub(crate) fn validate_pdf_structure(bytes: &[u8]) -> Result<PdfSummary, String>
     let mut image_sizes = Vec::with_capacity(page_count);
     let mut decompressed_images = Vec::with_capacity(page_count);
     let mut decompressed_contents = Vec::with_capacity(page_count);
+    let mut media_boxes = Vec::with_capacity(page_count);
     let mut media_box = [0.0f32; 4];
 
     for i in 0..page_count {
@@ -399,24 +424,27 @@ pub(crate) fn validate_pdf_structure(bytes: &[u8]) -> Result<PdfSummary, String>
         if !page_str.contains("/MediaBox [") || !page_str.contains("/CropBox [") {
             return Err(format!("page {i} missing MediaBox/CropBox"));
         }
-        if i == 0 {
-            let mb_at = page_str.find("/MediaBox [").unwrap() + "/MediaBox [".len();
-            let mb_end = page_str[mb_at..].find(']').ok_or("unclosed MediaBox")?;
-            let nums: Vec<f32> = page_str[mb_at..mb_at + mb_end]
-                .split_whitespace()
-                .map(|s| s.parse::<f32>().map_err(|_| "bad MediaBox float"))
-                .collect::<Result<_, _>>()?;
-            if nums.len() != 4 {
-                return Err("MediaBox must have 4 floats".to_string());
-            }
-            media_box = [nums[0], nums[1], nums[2], nums[3]];
+        let mb_at = page_str.find("/MediaBox [").unwrap() + "/MediaBox [".len();
+        let mb_end = page_str[mb_at..].find(']').ok_or("unclosed MediaBox")?;
+        let nums: Vec<f32> = page_str[mb_at..mb_at + mb_end]
+            .split_whitespace()
+            .map(|s| s.parse::<f32>().map_err(|_| "bad MediaBox float"))
+            .collect::<Result<_, _>>()?;
+        if nums.len() != 4 {
+            return Err("MediaBox must have 4 floats".to_string());
         }
+        let current_box = [nums[0], nums[1], nums[2], nums[3]];
+        if i == 0 {
+            media_box = current_box;
+        }
+        media_boxes.push(current_box);
     }
 
     Ok(PdfSummary {
         page_count,
         object_count: count - 1,
         media_box,
+        media_boxes,
         image_sizes,
         decompressed_images,
         decompressed_contents,
@@ -555,6 +583,8 @@ mod tests {
                 width: 4,
                 height: 4,
                 rgba: vec![0; 12],
+                paper_size_pt: None,
+                margins_pt: None,
             }],
         };
         assert!(encode_pdf(&bad_len).is_err());
@@ -567,6 +597,8 @@ mod tests {
                 width: 2,
                 height: 2,
                 rgba: [100, 150, 200, 255].repeat(4),
+                paper_size_pt: None,
+                margins_pt: None,
             }],
         };
         let tmp = std::env::temp_dir().join(format!("ceri-print-test-{}.pdf", std::process::id()));
@@ -577,5 +609,114 @@ mod tests {
         let summary = validate_pdf_structure(&on_disk).expect("valid on-disk pdf");
         assert_eq!(summary.page_count, 1);
         assert!(String::from_utf8_lossy(&on_disk).contains("/Title <FEFF"));
+    }
+
+    #[test]
+    fn at_page_first_media_print_forced_breaks_and_named_pages_render_to_pdf() {
+        let mut resources = ResourceBundle::default();
+        resources
+            .insert(
+                "/print.css",
+                "text/css; charset=utf-8",
+                br#"
+                * { margin: 0; padding: 0; box-sizing: border-box; }
+                @page { size: 400px 300px; margin: 20px; background: #ffffff; }
+                @page :first { margin-top: 60px; }
+                @page wide { size: 600px 300px; margin: 10px; background: #ffffff; }
+                .screen-only { height: 220px; background: #e02020; }
+                .print-only { display: none; }
+                @media print {
+                    .screen-only { display: none; }
+                    .print-only { display: block; height: 120px; background: #10a040; }
+                    .chapter { break-before: page; height: 120px; background: #2040e0; }
+                    .spread { page: wide; height: 120px; background: #9020b0; }
+                }
+                "#
+                .to_vec(),
+            )
+            .expect("insert css");
+        resources
+            .insert(
+                "/index.html",
+                "text/html; charset=utf-8",
+                br#"<!doctype html><html><head><title>Paged Spec</title>
+                <link rel="stylesheet" href="/print.css"></head><body>
+                <div class="screen-only"></div>
+                <div class="print-only"></div>
+                <div class="chapter"></div>
+                <div class="spread"></div>
+                </body></html>"#
+                    .to_vec(),
+            )
+            .expect("insert html");
+
+        let mut host = EngineHost::new(
+            Browser::new(resources),
+            Size {
+                width: 400.0,
+                height: 300.0,
+            },
+        );
+        host.navigate("https://app.ceri.invalid/")
+            .expect("navigate");
+
+        let opts = PrintOptions {
+            dpi: 96.0,
+            ..PrintOptions::a4()
+        };
+        let pdf = host
+            .print_pdf(opts, &PdfPrintProvider)
+            .expect("render paged css pdf");
+        let summary = validate_pdf_structure(&pdf).expect("valid paged pdf");
+        assert_eq!(summary.page_count, 3);
+        // 400x300 css px -> 300x225 pt; named wide 600x300 css px -> 450x225 pt
+        assert!((summary.media_boxes[0][2] - 300.0).abs() < 0.05);
+        assert!((summary.media_boxes[0][3] - 225.0).abs() < 0.05);
+        assert!((summary.media_boxes[1][2] - 300.0).abs() < 0.05);
+        assert!((summary.media_boxes[1][3] - 225.0).abs() < 0.05);
+        assert!((summary.media_boxes[2][2] - 450.0).abs() < 0.05);
+        assert!((summary.media_boxes[2][3] - 225.0).abs() < 0.05);
+        assert_eq!(
+            summary.image_sizes,
+            vec![(400, 300), (400, 300), (600, 300)]
+        );
+
+        let px = |page: usize, x: u32, y: u32| -> [u8; 3] {
+            let (w, _) = summary.image_sizes[page];
+            let at = (y as usize * w as usize + x as usize) * 3;
+            let buf = &summary.decompressed_images[page];
+            [buf[at], buf[at + 1], buf[at + 2]]
+        };
+        // page 0 matches :first (margin-top 60px) and shows green .print-only while hiding red .screen-only
+        assert_eq!(px(0, 100, 40), [255, 255, 255]);
+        assert_eq!(px(0, 10, 100), [255, 255, 255]);
+        let p0 = px(0, 100, 100);
+        assert!(p0[1] >= 150 && p0[0] <= 30, "page 0 green: {p0:?}");
+
+        // page 1 forced by break-before: page has base 20px top margin and blue .chapter
+        assert_eq!(px(1, 100, 10), [255, 255, 255]);
+        let p1 = px(1, 100, 50);
+        assert!(p1[2] >= 210 && p1[0] <= 40, "page 1 blue: {p1:?}");
+
+        // page 2 uses named @page wide (10px margin) and purple .spread
+        assert_eq!(px(2, 100, 5), [255, 255, 255]);
+        let p2 = px(2, 100, 50);
+        assert!(
+            p2[0] >= 130 && p2[2] >= 160 && p2[1] <= 40,
+            "page 2 purple: {p2:?}"
+        );
+
+        // screen media state is restored after printing: screen frame renders red .screen-only
+        let frame = host
+            .render()
+            .expect("screen frame")
+            .expect("initial screen frame");
+        let screen_px =
+            &frame.canvas.rgba_pixels()[(50 * frame.canvas.width() as usize + 50) * 4..];
+        assert!(
+            screen_px[0] >= 210 && screen_px[1] <= 40,
+            "screen restored red: {:?}",
+            &screen_px[..4]
+        );
     }
 }
