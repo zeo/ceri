@@ -261,41 +261,316 @@ pub(crate) fn apply(
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum EdgeMode {
+    #[default]
+    None,
+    Duplicate,
+    Wrap,
+}
+
 pub(crate) fn apply_color_matrix(pixels: &mut [u8], matrix: &[f32; 20]) {
     apply_matrices(pixels, &[matrix]);
 }
 
-pub(crate) fn apply_drop_shadow(
+pub(crate) fn apply_drop_shadow_xy(
     pixels: &mut [u8],
     size: (usize, usize),
     shift: (isize, isize),
-    sigma: f32,
+    sigma_x: f32,
+    sigma_y: f32,
     color: Color,
 ) {
-    drop_shadow(pixels, size, shift, sigma, color, false);
+    drop_shadow_xy(pixels, size, shift, sigma_x, sigma_y, color, false);
 }
 
-pub(crate) fn blur_xy(
+pub(crate) fn blur_xy_edge(
     pixels: &mut [u8],
     (width, height): (usize, usize),
     sigma_x: f32,
     sigma_y: f32,
+    edge: EdgeMode,
 ) {
-    if let Some(mut pass) = ThreeBox::new(sigma_x.clamp(0.0, MAX_SIGMA)) {
-        for row in 0..height {
-            pass.pass(pixels, (row * width, 1), width);
+    let sx = sigma_x.clamp(0.0, MAX_SIGMA);
+    let sy = sigma_y.clamp(0.0, MAX_SIGMA);
+    if edge == EdgeMode::None || width == 0 || height == 0 {
+        if let Some(mut pass) = ThreeBox::new(sx) {
+            for row in 0..height {
+                pass.pass(pixels, (row * width, 1), width);
+            }
+        }
+        if let Some(mut pass) = ThreeBox::new(sy) {
+            for column in 0..width {
+                pass.pass(pixels, (column, width), height);
+            }
+        }
+        return;
+    }
+    let pad_x = if ThreeBox::new(sx).is_some() {
+        (3.0 * sx).ceil() as usize
+    } else {
+        0
+    };
+    let pad_y = if ThreeBox::new(sy).is_some() {
+        (3.0 * sy).ceil() as usize
+    } else {
+        0
+    };
+    if pad_x == 0 && pad_y == 0 {
+        return;
+    }
+    let pw = width + pad_x * 2;
+    let ph = height + pad_y * 2;
+    let mut padded = vec![0_u8; pw * ph * 4];
+    let sample_idx = |i: isize, len: usize| -> usize {
+        match edge {
+            EdgeMode::Duplicate => i.clamp(0, len as isize - 1) as usize,
+            EdgeMode::Wrap => i.rem_euclid(len as isize) as usize,
+            EdgeMode::None => unreachable!(),
+        }
+    };
+    for y in 0..ph {
+        let sy_idx = sample_idx(y as isize - pad_y as isize, height) * width;
+        for x in 0..pw {
+            let sx_idx = sample_idx(x as isize - pad_x as isize, width);
+            let src = (sy_idx + sx_idx) * 4;
+            let dst = (y * pw + x) * 4;
+            padded[dst..dst + 4].copy_from_slice(&pixels[src..src + 4]);
         }
     }
-    if let Some(mut pass) = ThreeBox::new(sigma_y.clamp(0.0, MAX_SIGMA)) {
-        for column in 0..width {
-            pass.pass(pixels, (column, width), height);
+    if let Some(mut pass) = ThreeBox::new(sx) {
+        for row in 0..ph {
+            pass.pass(&mut padded, (row * pw, 1), pw);
+        }
+    }
+    if let Some(mut pass) = ThreeBox::new(sy) {
+        for column in 0..pw {
+            pass.pass(&mut padded, (column, pw), ph);
+        }
+    }
+    for row in 0..height {
+        let src = ((row + pad_y) * pw + pad_x) * 4;
+        let dst = row * width * 4;
+        pixels[dst..dst + width * 4].copy_from_slice(&padded[src..src + width * 4]);
+    }
+}
+
+#[inline]
+pub(crate) fn srgb_to_linear(c: f32) -> f32 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+#[inline]
+pub(crate) fn linear_to_srgb(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.0031308 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+pub(crate) fn premul_srgb_to_linear_f32(pixels: &[u8]) -> Vec<[f32; 4]> {
+    let mut out = Vec::with_capacity(pixels.len() / 4);
+    for p in pixels.as_chunks::<4>().0 {
+        let a = f32::from(p[3]) * (1.0 / 255.0);
+        if p[3] == 0 {
+            out.push([0.0; 4]);
+            continue;
+        }
+        let inv = 1.0 / f32::from(p[3]);
+        out.push([
+            srgb_to_linear((f32::from(p[0]) * inv).clamp(0.0, 1.0)) * a,
+            srgb_to_linear((f32::from(p[1]) * inv).clamp(0.0, 1.0)) * a,
+            srgb_to_linear((f32::from(p[2]) * inv).clamp(0.0, 1.0)) * a,
+            a,
+        ]);
+    }
+    out
+}
+
+pub(crate) fn premul_linear_f32_to_srgb(linear: &[[f32; 4]]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(linear.len() * 4);
+    for p in linear {
+        let a = p[3].clamp(0.0, 1.0);
+        if a <= 1e-6 {
+            out.extend_from_slice(&[0, 0, 0, 0]);
+            continue;
+        }
+        let inv = 1.0 / a;
+        let to_u8 = |ch: f32| -> u8 {
+            let s = linear_to_srgb((ch * inv).clamp(0.0, 1.0)) * a;
+            (s.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+        };
+        out.push(to_u8(p[0]));
+        out.push(to_u8(p[1]));
+        out.push(to_u8(p[2]));
+        out.push((a * 255.0 + 0.5) as u8);
+    }
+    out
+}
+
+pub(crate) fn apply_color_matrix_linear(pixels: &mut [[f32; 4]], matrix: &[f32; 20]) {
+    let skip_zero = matrix[19] == 0.0;
+    for color in pixels.iter_mut() {
+        if skip_zero && color[3] <= 0.0 {
+            continue;
+        }
+        let inv = if color[3] > 1e-6 { 1.0 / color[3] } else { 0.0 };
+        let src = [color[0] * inv, color[1] * inv, color[2] * inv, color[3]];
+        let mut out = [0.0_f32; 4];
+        for (row, ch) in out.iter_mut().enumerate() {
+            let w = &matrix[row * 5..row * 5 + 5];
+            *ch = (w[0] * src[0] + w[1] * src[1] + w[2] * src[2] + w[3] * src[3] + w[4])
+                .clamp(0.0, 1.0);
+        }
+        *color = [out[0] * out[3], out[1] * out[3], out[2] * out[3], out[3]];
+    }
+}
+
+fn box_blur_1d_f32(
+    pixels: &mut [[f32; 4]],
+    start: usize,
+    stride: usize,
+    len: usize,
+    radius: usize,
+    edge: EdgeMode,
+    buf: &mut Vec<[f32; 4]>,
+) {
+    if radius == 0 || len == 0 {
+        return;
+    }
+    buf.clear();
+    buf.extend((0..len).map(|i| pixels[start + i * stride]));
+    let sample = |buf: &[[f32; 4]], idx: isize| -> [f32; 4] {
+        if idx >= 0 && (idx as usize) < len {
+            buf[idx as usize]
+        } else {
+            match edge {
+                EdgeMode::None => [0.0; 4],
+                EdgeMode::Duplicate => buf[idx.clamp(0, len as isize - 1) as usize],
+                EdgeMode::Wrap => buf[idx.rem_euclid(len as isize) as usize],
+            }
+        }
+    };
+    let win = (radius * 2 + 1) as f32;
+    let inv = 1.0 / win;
+    let mut sum = [0.0_f32; 4];
+    for k in -(radius as isize)..=(radius as isize) {
+        let s = sample(buf, k);
+        for c in 0..4 {
+            sum[c] += s[c];
+        }
+    }
+    for i in 0..len {
+        let dst = &mut pixels[start + i * stride];
+        for c in 0..4 {
+            dst[c] = sum[c] * inv;
+        }
+        let old = sample(buf, i as isize - radius as isize);
+        let next = sample(buf, i as isize + radius as isize + 1);
+        for c in 0..4 {
+            sum[c] += next[c] - old[c];
+        }
+    }
+}
+
+pub(crate) fn blur_xy_linear(
+    pixels: &mut [[f32; 4]],
+    (width, height): (usize, usize),
+    sigma_x: f32,
+    sigma_y: f32,
+    edge: EdgeMode,
+) {
+    if width == 0 || height == 0 {
+        return;
+    }
+    let sx = sigma_x.clamp(0.0, MAX_SIGMA);
+    let sy = sigma_y.clamp(0.0, MAX_SIGMA);
+    let radius_for = |sigma: f32| -> usize {
+        let w = (sigma * 3.0 * (2.0 * std::f32::consts::PI).sqrt() / 4.0 + 0.5).floor();
+        if w <= 1.0 {
+            0
+        } else {
+            ((w as usize).saturating_sub(1)) / 2
+        }
+    };
+    let rx = radius_for(sx);
+    let ry = radius_for(sy);
+    let mut buf = Vec::new();
+    if rx > 0 {
+        for _ in 0..3 {
+            for row in 0..height {
+                box_blur_1d_f32(pixels, row * width, 1, width, rx, edge, &mut buf);
+            }
+        }
+    }
+    if ry > 0 {
+        for _ in 0..3 {
+            for col in 0..width {
+                box_blur_1d_f32(pixels, col, width, height, ry, edge, &mut buf);
+            }
+        }
+    }
+}
+
+pub(crate) fn apply_drop_shadow_linear(
+    pixels: &mut [[f32; 4]],
+    (width, height): (usize, usize),
+    shift: (isize, isize),
+    sigma_x: f32,
+    sigma_y: f32,
+    color: Color,
+) {
+    let mut shadow = pixels.to_vec();
+    blur_xy_linear(
+        &mut shadow,
+        (width, height),
+        sigma_x,
+        sigma_y,
+        EdgeMode::None,
+    );
+    let alpha = f32::from(color.alpha) * (1.0 / 255.0);
+    let tint = [
+        srgb_to_linear(f32::from(color.red) * (1.0 / 255.0)) * alpha,
+        srgb_to_linear(f32::from(color.green) * (1.0 / 255.0)) * alpha,
+        srgb_to_linear(f32::from(color.blue) * (1.0 / 255.0)) * alpha,
+        alpha,
+    ];
+    for row in 0..height {
+        let src_row = row as isize - shift.1;
+        if !(0..height as isize).contains(&src_row) {
+            continue;
+        }
+        for col in 0..width {
+            let src_col = col as isize - shift.0;
+            if !(0..width as isize).contains(&src_col) {
+                continue;
+            }
+            let target = &mut pixels[row * width + col];
+            if target[3] >= 1.0 - 1e-6 {
+                continue;
+            }
+            let cov = shadow[src_row as usize * width + src_col as usize][3];
+            if cov <= 0.0 {
+                continue;
+            }
+            let inv = 1.0 - target[3];
+            for c in 0..4 {
+                target[c] = (target[c] + tint[c] * cov * inv).clamp(0.0, 1.0);
+            }
         }
     }
 }
 
 fn apply_matrices(pixels: &mut [u8], matrices: &[&[f32; 20]]) {
+    let skip_zero = matrices.iter().all(|matrix| matrix[19] == 0.0);
     for pixel in pixels.as_chunks_mut::<4>().0 {
-        if pixel[3] == 0 {
+        if skip_zero && pixel[3] == 0 {
             continue;
         }
         let mut color = [0.0_f32; 4];
@@ -377,14 +652,36 @@ fn mirror(index: isize, length: usize) -> usize {
 // drawn under the input
 fn drop_shadow(
     pixels: &mut [u8],
-    (width, height): (usize, usize),
+    size: (usize, usize),
     shift: (isize, isize),
     sigma: f32,
     color: Color,
     mirrored: bool,
 ) {
+    drop_shadow_xy(pixels, size, shift, sigma, sigma, color, mirrored);
+}
+
+fn drop_shadow_xy(
+    pixels: &mut [u8],
+    (width, height): (usize, usize),
+    shift: (isize, isize),
+    sigma_x: f32,
+    sigma_y: f32,
+    color: Color,
+    mirrored: bool,
+) {
     let mut shadow = pixels.to_vec();
-    blur(&mut shadow, (width, height), sigma, mirrored);
+    if mirrored || (sigma_x - sigma_y).abs() < 1e-6 {
+        blur(&mut shadow, (width, height), sigma_x, mirrored);
+    } else {
+        blur_xy_edge(
+            &mut shadow,
+            (width, height),
+            sigma_x,
+            sigma_y,
+            EdgeMode::None,
+        );
+    }
     let alpha = f32::from(color.alpha) / 255.0;
     let tint = [color.red, color.green, color.blue]
         .map(|channel| f32::from(channel) / 255.0 * alpha)

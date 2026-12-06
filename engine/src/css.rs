@@ -1646,6 +1646,7 @@ fn default_tag_kind(name: &str) -> u8 {
         "td" | "th" | "tr" | "tbody" | "thead" | "tfoot" => 1,
         "body" => 2,
         "table" => 3,
+        "foreignObject" => 4,
         _ => 0,
     }
 }
@@ -2416,14 +2417,21 @@ impl Default for InheritedText {
     }
 }
 
-// inherited text settings shared behind Rc so style and layout caches compare by pointer first
+#[derive(Debug)]
+struct InternedText {
+    hash: u64,
+    text: InheritedText,
+}
+
+// inherited text settings shared behind Rc so style and layout caches compare by pointer and hash first
 #[derive(Clone, Debug)]
-pub(crate) struct SharedText(Rc<InheritedText>);
+pub(crate) struct SharedText(Rc<InternedText>);
 
 impl PartialEq for SharedText {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        Rc::ptr_eq(&self.0, &other.0) || *self.0 == *other.0
+        Rc::ptr_eq(&self.0, &other.0)
+            || (self.0.hash == other.0.hash && self.0.text == other.0.text)
     }
 }
 
@@ -2432,14 +2440,20 @@ impl std::ops::Deref for SharedText {
 
     #[inline]
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.0.text
     }
 }
 
 impl Default for SharedText {
     fn default() -> Self {
         thread_local! {
-            static DEFAULT_TEXT: Rc<InheritedText> = Rc::new(InheritedText::default());
+            static DEFAULT_TEXT: Rc<InternedText> = {
+                let text = InheritedText::default();
+                Rc::new(InternedText {
+                    hash: text.fast_hash(),
+                    text,
+                })
+            };
         }
         Self(DEFAULT_TEXT.with(Rc::clone))
     }
@@ -2587,8 +2601,8 @@ impl InheritedText {
 
 impl SharedText {
     pub(crate) fn of(text: &InheritedText) -> Self {
-        const BUCKETS: usize = 256;
-        type Slot = (u64, Option<Rc<InheritedText>>);
+        const BUCKETS: usize = 1024;
+        type Slot = (u64, Option<Rc<InternedText>>);
         thread_local! {
             // 2-way set-associative interning table avoids linear scans over InheritedText::eq
             static TEXTS: RefCell<Box<[Slot]>> = RefCell::new(
@@ -2604,18 +2618,18 @@ impl SharedText {
             let mut texts = texts.borrow_mut();
             if texts[base].0 == hash
                 && let Some(ref known) = texts[base].1
-                && **known == *text
+                && known.text == *text
             {
                 return Self(Rc::clone(known));
             }
             if texts[base + 1].0 == hash
                 && let Some(ref known) = texts[base + 1].1
-                && **known == *text
+                && known.text == *text
             {
                 texts.swap(base, base + 1);
                 return Self(Rc::clone(texts[base].1.as_ref().expect("just matched")));
             }
-            let shared = Rc::new(*text);
+            let shared = Rc::new(InternedText { hash, text: *text });
             texts[base + 1] = texts[base].clone();
             texts[base] = (hash, Some(Rc::clone(&shared)));
             Self(shared)
@@ -2623,7 +2637,7 @@ impl SharedText {
     }
 
     pub(crate) fn child(&self, style: &Style) -> Self {
-        if self.0.matches_style(style) {
+        if self.0.text.matches_style(style) {
             self.clone()
         } else {
             Self::of(&inherited_text(style))
@@ -3878,6 +3892,561 @@ fn mutate_counter_ops(style: &mut Style, edit: impl FnOnce(&mut CounterOpsData))
     style.counter_ops = intern_counter_ops(data);
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum TimelineAxis {
+    #[default]
+    Block,
+    Inline,
+    X,
+    Y,
+}
+
+impl TimelineAxis {
+    fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "block" => Some(Self::Block),
+            "inline" => Some(Self::Inline),
+            "x" => Some(Self::X),
+            "y" => Some(Self::Y),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_horizontal(self, writing_mode: WritingMode) -> bool {
+        match self {
+            Self::X => true,
+            Self::Y => false,
+            Self::Inline => !writing_mode.is_vertical(),
+            Self::Block => writing_mode.is_vertical(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum ScrollSource {
+    #[default]
+    Nearest,
+    Root,
+    SelfElement,
+}
+
+impl ScrollSource {
+    fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "nearest" => Some(Self::Nearest),
+            "root" => Some(Self::Root),
+            "self" => Some(Self::SelfElement),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) enum ViewInset {
+    #[default]
+    Auto,
+    Length(Length),
+}
+
+impl Eq for ViewInset {}
+
+impl std::hash::Hash for ViewInset {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        match self {
+            Self::Auto => 0u8.hash(state),
+            Self::Length(len) => {
+                1u8.hash(state);
+                len.hash_key().hash(state);
+            }
+        }
+    }
+}
+
+impl ViewInset {
+    fn parse_one(token: &str) -> Option<Self> {
+        let lower = token.trim().to_ascii_lowercase();
+        if lower == "auto" {
+            return Some(Self::Auto);
+        }
+        parse_length(&lower).map(Self::Length)
+    }
+
+    fn parse_pair(value: &str) -> Option<[Self; 2]> {
+        let words = split_words(value.trim());
+        match words.as_slice() {
+            [one] => {
+                let v = Self::parse_one(one)?;
+                Some([v, v])
+            }
+            [start, end] => Some([Self::parse_one(start)?, Self::parse_one(end)?]),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn resolve(self, reference: f32, font_size: f32) -> f32 {
+        match self {
+            Self::Auto => 0.0,
+            Self::Length(len) => len.resolve(reference, font_size).unwrap_or(0.0),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum AnimationTimeline {
+    Auto,
+    None,
+    Named(String),
+    Scroll {
+        source: ScrollSource,
+        axis: TimelineAxis,
+    },
+    View {
+        axis: TimelineAxis,
+        inset: [ViewInset; 2],
+    },
+}
+
+fn parse_dashed_ident(token: &str) -> Option<String> {
+    let trimmed = token.trim();
+    is_valid_custom_property_name(trimmed).then(|| trimmed.to_string())
+}
+
+fn parse_animation_timeline(value: &str) -> Option<AnimationTimeline> {
+    let first = first_top_level_item(value);
+    let trimmed = first.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower == "auto" {
+        return Some(AnimationTimeline::Auto);
+    }
+    if lower == "none" {
+        return Some(AnimationTimeline::None);
+    }
+    if let Some(name) = parse_dashed_ident(trimmed) {
+        return Some(AnimationTimeline::Named(name));
+    }
+    if let Some(inner) = trimmed
+        .strip_prefix("scroll(")
+        .or_else(|| trimmed.strip_prefix("SCROLL("))
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        let mut source = None;
+        let mut axis = None;
+        for word in split_words(inner) {
+            if let Some(s) = ScrollSource::parse(word) {
+                if source.is_some() {
+                    return None;
+                }
+                source = Some(s);
+            } else {
+                let a = TimelineAxis::parse(word)?;
+                if axis.is_some() {
+                    return None;
+                }
+                axis = Some(a);
+            }
+        }
+        return Some(AnimationTimeline::Scroll {
+            source: source.unwrap_or_default(),
+            axis: axis.unwrap_or_default(),
+        });
+    }
+    if let Some(inner) = trimmed
+        .strip_prefix("view(")
+        .or_else(|| trimmed.strip_prefix("VIEW("))
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        let mut axis = None;
+        let mut insets: Vec<ViewInset> = Vec::new();
+        for word in split_words(inner) {
+            if let Some(a) = TimelineAxis::parse(word) {
+                if axis.is_some() {
+                    return None;
+                }
+                axis = Some(a);
+            } else {
+                let ins = ViewInset::parse_one(word)?;
+                if insets.len() >= 2 {
+                    return None;
+                }
+                insets.push(ins);
+            }
+        }
+        let inset = match insets.as_slice() {
+            [] => [ViewInset::Auto, ViewInset::Auto],
+            [a] => [*a, *a],
+            [a, b] => [*a, *b],
+            _ => return None,
+        };
+        return Some(AnimationTimeline::View {
+            axis: axis.unwrap_or_default(),
+            inset,
+        });
+    }
+    None
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum TimelineRangeName {
+    #[default]
+    Normal,
+    Cover,
+    Contain,
+    Entry,
+    Exit,
+    EntryCrossing,
+    ExitCrossing,
+}
+
+impl TimelineRangeName {
+    fn parse(token: &str) -> Option<Self> {
+        match token.trim().to_ascii_lowercase().as_str() {
+            "normal" => Some(Self::Normal),
+            "cover" => Some(Self::Cover),
+            "contain" => Some(Self::Contain),
+            "entry" => Some(Self::Entry),
+            "exit" => Some(Self::Exit),
+            "entry-crossing" => Some(Self::EntryCrossing),
+            "exit-crossing" => Some(Self::ExitCrossing),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct AnimationRangePoint {
+    pub(crate) name: TimelineRangeName,
+    pub(crate) offset: Option<Length>,
+}
+
+impl Eq for AnimationRangePoint {}
+
+impl std::hash::Hash for AnimationRangePoint {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.name.hash(state);
+        self.offset.map(Length::hash_key).hash(state);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct AnimationRange {
+    pub(crate) start: AnimationRangePoint,
+    pub(crate) end: AnimationRangePoint,
+}
+
+fn parse_range_point(value: &str) -> Option<AnimationRangePoint> {
+    let words = split_words(first_top_level_item(value));
+    match words.as_slice() {
+        [one] => {
+            if let Some(name) = TimelineRangeName::parse(one) {
+                Some(AnimationRangePoint { name, offset: None })
+            } else {
+                Some(AnimationRangePoint {
+                    name: TimelineRangeName::Normal,
+                    offset: Some(parse_length(one)?),
+                })
+            }
+        }
+        [first, second] => {
+            let name = TimelineRangeName::parse(first)?;
+            if name == TimelineRangeName::Normal {
+                return None;
+            }
+            Some(AnimationRangePoint {
+                name,
+                offset: Some(parse_length(second)?),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn parse_animation_range(value: &str) -> Option<AnimationRange> {
+    let words = split_words(first_top_level_item(value));
+    if words.is_empty() {
+        return None;
+    }
+    let mut idx = 0;
+    let start = if let Some(name) = TimelineRangeName::parse(words[idx]) {
+        idx += 1;
+        let offset = if name != TimelineRangeName::Normal
+            && idx < words.len()
+            && TimelineRangeName::parse(words[idx]).is_none()
+        {
+            let len = parse_length(words[idx])?;
+            idx += 1;
+            Some(len)
+        } else {
+            None
+        };
+        AnimationRangePoint { name, offset }
+    } else {
+        let len = parse_length(words[idx])?;
+        idx += 1;
+        AnimationRangePoint {
+            name: TimelineRangeName::Normal,
+            offset: Some(len),
+        }
+    };
+    if idx == words.len() {
+        // single named range shorthand sets end to the same range at 100%
+        let end = if start.name != TimelineRangeName::Normal {
+            AnimationRangePoint {
+                name: start.name,
+                offset: None,
+            }
+        } else {
+            AnimationRangePoint::default()
+        };
+        return Some(AnimationRange { start, end });
+    }
+    let end = if let Some(name) = TimelineRangeName::parse(words[idx]) {
+        idx += 1;
+        let offset = if name != TimelineRangeName::Normal && idx < words.len() {
+            let len = parse_length(words[idx])?;
+            idx += 1;
+            Some(len)
+        } else {
+            None
+        };
+        AnimationRangePoint { name, offset }
+    } else {
+        let len = parse_length(words[idx])?;
+        idx += 1;
+        AnimationRangePoint {
+            name: TimelineRangeName::Normal,
+            offset: Some(len),
+        }
+    };
+    (idx == words.len()).then_some(AnimationRange { start, end })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum TimelineScope {
+    All,
+    Named(Vec<String>),
+}
+
+fn parse_timeline_scope(value: &str) -> Option<Option<TimelineScope>> {
+    let trimmed = value.trim();
+    if trimmed.eq_ignore_ascii_case("none") {
+        return Some(None);
+    }
+    if trimmed.eq_ignore_ascii_case("all") {
+        return Some(Some(TimelineScope::All));
+    }
+    let mut names = Vec::new();
+    for part in split_top_level(trimmed) {
+        names.push(parse_dashed_ident(part)?);
+    }
+    (!names.is_empty()).then_some(Some(TimelineScope::Named(names)))
+}
+
+fn parse_named_timeline_shorthand(value: &str) -> Option<(Option<String>, TimelineAxis)> {
+    let first = first_top_level_item(value);
+    let words = split_words(first);
+    let mut name: Option<Option<String>> = None;
+    let mut axis = None;
+    for word in words {
+        if word.eq_ignore_ascii_case("none") {
+            if name.is_some() {
+                return None;
+            }
+            name = Some(None);
+        } else if let Some(a) = TimelineAxis::parse(word) {
+            if axis.is_some() {
+                return None;
+            }
+            axis = Some(a);
+        } else {
+            let ident = parse_dashed_ident(word)?;
+            if name.is_some() {
+                return None;
+            }
+            name = Some(Some(ident));
+        }
+    }
+    let name = name?;
+    Some((name, axis.unwrap_or_default()))
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct ScrollTimelineData {
+    pub(crate) scroll_timeline_name: Option<String>,
+    pub(crate) scroll_timeline_axis: TimelineAxis,
+    pub(crate) view_timeline_name: Option<String>,
+    pub(crate) view_timeline_axis: TimelineAxis,
+    pub(crate) view_timeline_inset: [ViewInset; 2],
+    pub(crate) timeline_scope: Option<TimelineScope>,
+    pub(crate) animation_timeline: Option<AnimationTimeline>,
+    pub(crate) animation_range: Option<AnimationRange>,
+}
+
+impl ScrollTimelineData {
+    fn is_empty(&self) -> bool {
+        self.scroll_timeline_name.is_none()
+            && self.scroll_timeline_axis == TimelineAxis::Block
+            && self.view_timeline_name.is_none()
+            && self.view_timeline_axis == TimelineAxis::Block
+            && self.view_timeline_inset == [ViewInset::Auto, ViewInset::Auto]
+            && self.timeline_scope.is_none()
+            && self.animation_timeline.is_none()
+            && self.animation_range.is_none()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ScrollTimelineStyle(std::num::NonZeroU32);
+
+#[derive(Default)]
+struct ScrollTimelineTable {
+    entries: Vec<Rc<ScrollTimelineData>>,
+    index: HashMap<ScrollTimelineData, u32>,
+}
+
+thread_local! {
+    static SCROLL_TIMELINES: RefCell<ScrollTimelineTable> =
+        RefCell::new(ScrollTimelineTable::default());
+    // active scroll-driven animation progress per node during a layout pass; capacity reused
+    static SCROLL_TIMELINE_PROGRESS: RefCell<Vec<(NodeId, f32)>> = const { RefCell::new(Vec::new()) };
+    static HAS_SCROLL_TIMELINE_PROGRESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+impl ScrollTimelineStyle {
+    pub(crate) fn data(self) -> Rc<ScrollTimelineData> {
+        SCROLL_TIMELINES.with(|table| {
+            table
+                .borrow()
+                .entries
+                .get((self.0.get() - 1) as usize)
+                .cloned()
+                .unwrap_or_else(|| Rc::new(ScrollTimelineData::default()))
+        })
+    }
+}
+
+fn intern_scroll_timeline(data: ScrollTimelineData) -> Option<ScrollTimelineStyle> {
+    if data.is_empty() {
+        return None;
+    }
+    SCROLL_TIMELINES.with(|table| {
+        let mut table = table.borrow_mut();
+        if let Some(&id) = table.index.get(&data) {
+            return std::num::NonZeroU32::new(id + 1).map(ScrollTimelineStyle);
+        }
+        let id = table.entries.len() as u32;
+        table.entries.push(Rc::new(data.clone()));
+        table.index.insert(data, id);
+        std::num::NonZeroU32::new(id + 1).map(ScrollTimelineStyle)
+    })
+}
+
+fn mutate_scroll_timeline(style: &mut Style, edit: impl FnOnce(&mut ScrollTimelineData)) {
+    let mut data = style
+        .scroll_timeline
+        .map(|h| (*h.data()).clone())
+        .unwrap_or_default();
+    edit(&mut data);
+    style.scroll_timeline = intern_scroll_timeline(data);
+}
+
+pub(crate) struct ScrollTimelineGuard;
+
+impl ScrollTimelineGuard {
+    pub(crate) fn install(entries: &[(NodeId, f32)]) -> Self {
+        SCROLL_TIMELINE_PROGRESS.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            slot.clear();
+            slot.extend_from_slice(entries);
+            slot.sort_unstable_by_key(|&(id, _)| id);
+        });
+        HAS_SCROLL_TIMELINE_PROGRESS.with(|flag| flag.set(!entries.is_empty()));
+        Self
+    }
+}
+
+impl Drop for ScrollTimelineGuard {
+    fn drop(&mut self) {
+        HAS_SCROLL_TIMELINE_PROGRESS.with(|flag| flag.set(false));
+        SCROLL_TIMELINE_PROGRESS.with(|slot| slot.borrow_mut().clear());
+    }
+}
+
+#[inline]
+pub(crate) fn has_active_scroll_timelines() -> bool {
+    HAS_SCROLL_TIMELINE_PROGRESS.with(std::cell::Cell::get)
+}
+
+#[inline]
+pub(crate) fn scroll_timeline_progress_for(node: NodeId) -> Option<f32> {
+    if !has_active_scroll_timelines() {
+        return None;
+    }
+    SCROLL_TIMELINE_PROGRESS.with(|slot| {
+        let slot = slot.borrow();
+        slot.binary_search_by_key(&node, |&(id, _)| id)
+            .ok()
+            .map(|idx| slot[idx].1)
+    })
+}
+
+fn eval_scroll_animation_progress(animation: &Animation, raw: f32) -> Option<f32> {
+    if !raw.is_finite() {
+        return None;
+    }
+    let iterations = animation.iterations.unwrap_or(1.0);
+    if iterations <= 0.0 {
+        return None;
+    }
+    let (iter_idx, frac) = if raw < 0.0 {
+        if !animation.fill_backwards {
+            return None;
+        }
+        (0u64, 0.0f32)
+    } else if raw > 1.0 {
+        if !animation.fill_forwards {
+            return None;
+        }
+        let last_iter = if iterations.fract() == 0.0 {
+            (iterations as u64).saturating_sub(1)
+        } else {
+            iterations.floor() as u64
+        };
+        let end_frac = if iterations.fract() == 0.0 {
+            1.0
+        } else {
+            iterations.fract()
+        };
+        (last_iter, end_frac)
+    } else if raw >= 1.0 {
+        let last_iter = if iterations.fract() == 0.0 {
+            (iterations as u64).saturating_sub(1)
+        } else {
+            iterations.floor() as u64
+        };
+        let end_frac = if iterations.fract() == 0.0 {
+            1.0
+        } else {
+            iterations.fract()
+        };
+        (last_iter, end_frac)
+    } else {
+        let scaled = raw * iterations;
+        (scaled.floor() as u64, scaled.fract())
+    };
+    let mut directed = if animation.alternate && !iter_idx.is_multiple_of(2) {
+        1.0 - frac
+    } else {
+        frac
+    };
+    if animation.reverse {
+        directed = 1.0 - directed;
+    }
+    Some(animation.timing.apply(directed))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum PageSize {
     Auto,
@@ -4630,6 +5199,7 @@ pub(crate) struct Style {
     pub(crate) anchor: Option<AnchorStyle>,
     pub(crate) multicol: Option<MultiColStyle>,
     pub(crate) counter_ops: Option<CounterOpsStyle>,
+    pub(crate) scroll_timeline: Option<ScrollTimelineStyle>,
 }
 
 impl Style {
@@ -4738,14 +5308,19 @@ impl Style {
         parent_weight: FontWeight,
         parent_text: InheritedText,
     ) -> Self {
+        let default_overflow = if name == "foreignObject" {
+            Overflow::Hidden
+        } else {
+            Overflow::Visible
+        };
         let mut style = Self {
             display: default_display(name),
             position: Position::Static,
             z_index: None,
             inset: Edges::auto(),
-            overflow: Overflow::Visible,
-            overflow_x: Overflow::Visible,
-            overflow_y: Overflow::Visible,
+            overflow: default_overflow,
+            overflow_x: default_overflow,
+            overflow_y: default_overflow,
             visibility: parent_text.visibility,
             content_visibility: ContentVisibility::Visible,
             contain_intrinsic: None,
@@ -4869,6 +5444,7 @@ impl Style {
             anchor: None,
             multicol: None,
             counter_ops: None,
+            scroll_timeline: None,
         };
         match name {
             // the canvas behind a page is white unless the page says otherwise
@@ -4921,6 +5497,9 @@ pub struct Stylesheet {
     has_generated_content: bool,
     has_css_counters: bool,
     has_subgrid: bool,
+    has_registered_properties: bool,
+    has_scroll_timelines: bool,
+    registered_properties: BTreeMap<String, PropertyRegistration>,
     // a number no differently parsed sheet has
     identity: u64,
     // the compounds that carry :hover, or none where one sits inside another pseudo-class
@@ -5663,6 +6242,544 @@ impl RuleIndex {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SyntaxComponent {
+    Length,
+    Number,
+    Percentage,
+    Color,
+    Angle,
+    Integer,
+    LengthPercentage,
+    Time,
+    TransformFunction,
+    CustomIdent,
+    Ident(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyntaxMultiplier {
+    Space,
+    Comma,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PropertySyntax {
+    Universal,
+    Component(SyntaxComponent),
+    Alternation(Vec<SyntaxComponent>),
+    List(SyntaxComponent, SyntaxMultiplier),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PropertyRegistration {
+    pub name: String,
+    pub syntax: PropertySyntax,
+    pub inherits: bool,
+    pub initial_value: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PropertyRegistrationError {
+    InvalidName,
+    InvalidSyntax,
+    MissingInitialValue,
+    InvalidInitialValue,
+    AlreadyRegistered,
+}
+
+impl std::fmt::Display for PropertyRegistrationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidName => f.write_str("invalid custom property name"),
+            Self::InvalidSyntax => f.write_str("invalid @property syntax"),
+            Self::MissingInitialValue => f.write_str("missing initial-value"),
+            Self::InvalidInitialValue => f.write_str("invalid initial-value"),
+            Self::AlreadyRegistered => f.write_str("custom property already registered"),
+        }
+    }
+}
+
+fn is_valid_custom_property_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("--") else {
+        return false;
+    };
+    !rest.is_empty()
+        && !rest.chars().any(|c| {
+            c.is_ascii_whitespace() || matches!(c, ':' | ';' | '{' | '}' | '(' | ')' | ',')
+        })
+}
+
+fn parse_syntax_component(token: &str) -> Option<SyntaxComponent> {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(inner) = trimmed.strip_prefix('<').and_then(|s| s.strip_suffix('>')) {
+        return match inner.to_ascii_lowercase().as_str() {
+            "length" => Some(SyntaxComponent::Length),
+            "number" => Some(SyntaxComponent::Number),
+            "percentage" => Some(SyntaxComponent::Percentage),
+            "color" => Some(SyntaxComponent::Color),
+            "angle" => Some(SyntaxComponent::Angle),
+            "integer" => Some(SyntaxComponent::Integer),
+            "length-percentage" => Some(SyntaxComponent::LengthPercentage),
+            "time" => Some(SyntaxComponent::Time),
+            "transform-function" => Some(SyntaxComponent::TransformFunction),
+            "custom-ident" => Some(SyntaxComponent::CustomIdent),
+            _ => None,
+        };
+    }
+    // bare custom identifier literal in syntax definition
+    if !trimmed.starts_with("--")
+        && !trimmed.chars().any(|c| {
+            c.is_ascii_whitespace() || matches!(c, '<' | '>' | '|' | '+' | '#' | '*' | '(' | ')')
+        })
+        && !CSS_WIDE_KEYWORDS.contains(&trimmed.to_ascii_lowercase().as_str())
+    {
+        return Some(SyntaxComponent::Ident(trimmed.to_string()));
+    }
+    None
+}
+
+pub fn parse_property_syntax(raw: &str) -> Option<PropertySyntax> {
+    let trimmed = raw.trim();
+    if trimmed == "*" {
+        return Some(PropertySyntax::Universal);
+    }
+    if trimmed.contains('|') {
+        let mut parts = Vec::new();
+        for piece in trimmed.split('|') {
+            let comp = parse_syntax_component(piece)?;
+            parts.push(comp);
+        }
+        return (!parts.is_empty()).then_some(PropertySyntax::Alternation(parts));
+    }
+    if let Some(base) = trimmed.strip_suffix('+') {
+        let comp = parse_syntax_component(base)?;
+        return Some(PropertySyntax::List(comp, SyntaxMultiplier::Space));
+    }
+    if let Some(base) = trimmed.strip_suffix('#') {
+        let comp = parse_syntax_component(base)?;
+        return Some(PropertySyntax::List(comp, SyntaxMultiplier::Comma));
+    }
+    parse_syntax_component(trimmed).map(PropertySyntax::Component)
+}
+
+fn eval_simple_calc(expr: &str) -> Option<f32> {
+    let inner = expr
+        .trim()
+        .strip_prefix("calc(")
+        .or_else(|| expr.trim().strip_prefix("CALC("))?
+        .strip_suffix(')')?
+        .trim();
+    eval_calc_expr(inner)
+}
+
+fn eval_calc_expr(expr: &str) -> Option<f32> {
+    let s = expr.trim();
+    if s.is_empty() {
+        return None;
+    }
+    // scan for top-level + or - (rightmost for left-associativity)
+    let bytes = s.as_bytes();
+    let mut depth = 0usize;
+    let mut split_add = None;
+    let mut i = bytes.len();
+    while i > 0 {
+        i -= 1;
+        match bytes[i] {
+            b')' => depth += 1,
+            b'(' => depth = depth.saturating_sub(1),
+            b'+' | b'-'
+                if depth == 0
+                    && i > 0
+                    && bytes[i - 1].is_ascii_whitespace()
+                    && bytes.get(i + 1).is_some_and(u8::is_ascii_whitespace) =>
+            {
+                split_add = Some((i, bytes[i]));
+                break;
+            }
+            _ => {}
+        }
+    }
+    if let Some((pos, op)) = split_add {
+        let l = eval_calc_expr(&s[..pos])?;
+        let r = eval_calc_expr(&s[pos + 1..])?;
+        let out = if op == b'+' { l + r } else { l - r };
+        return out.is_finite().then_some(out);
+    }
+    let mut split_mul = None;
+    depth = 0;
+    i = bytes.len();
+    while i > 0 {
+        i -= 1;
+        match bytes[i] {
+            b')' => depth += 1,
+            b'(' => depth = depth.saturating_sub(1),
+            b'*' | b'/' if depth == 0 => {
+                split_mul = Some((i, bytes[i]));
+                break;
+            }
+            _ => {}
+        }
+    }
+    if let Some((pos, op)) = split_mul {
+        let l = eval_calc_expr(&s[..pos])?;
+        let r = eval_calc_expr(&s[pos + 1..])?;
+        let out = if op == b'*' {
+            l * r
+        } else if r.abs() > f32::EPSILON {
+            l / r
+        } else {
+            return None;
+        };
+        return out.is_finite().then_some(out);
+    }
+    if s.starts_with('(') && s.ends_with(')') {
+        return eval_calc_expr(&s[1..s.len() - 1]);
+    }
+    s.parse::<f32>().ok().filter(|v| v.is_finite())
+}
+
+pub(crate) fn parse_registered_number(value: &str) -> Option<f32> {
+    let trimmed = value.trim();
+    if let Ok(v) = trimmed.parse::<f32>()
+        && v.is_finite()
+    {
+        return Some(v);
+    }
+    eval_simple_calc(trimmed)
+}
+
+pub(crate) fn parse_registered_percentage(value: &str) -> Option<f32> {
+    let trimmed = value.trim();
+    if let Some(num) = trimmed.strip_suffix('%') {
+        let v = num.trim().parse::<f32>().ok()?;
+        return v.is_finite().then_some(v);
+    }
+    if let Some(inner) = trimmed
+        .strip_prefix("calc(")
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        let stripped = inner.replace('%', "");
+        if inner.contains('%') {
+            return eval_calc_expr(&stripped);
+        }
+    }
+    None
+}
+
+pub(crate) fn parse_registered_angle_deg(value: &str) -> Option<f32> {
+    let trimmed = value.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(v) = lower.strip_suffix("deg") {
+        let n = v.trim().parse::<f32>().ok()?;
+        return n.is_finite().then_some(n);
+    }
+    if let Some(v) = lower.strip_suffix("grad") {
+        let n = v.trim().parse::<f32>().ok()?;
+        return n.is_finite().then_some(n * 0.9);
+    }
+    if let Some(v) = lower.strip_suffix("rad") {
+        let n = v.trim().parse::<f32>().ok()?;
+        return n.is_finite().then_some(n.to_degrees());
+    }
+    if let Some(v) = lower.strip_suffix("turn") {
+        let n = v.trim().parse::<f32>().ok()?;
+        return n.is_finite().then_some(n * 360.0);
+    }
+    if lower == "0" || lower == "+0" || lower == "-0" {
+        return Some(0.0);
+    }
+    if let Some(inner) = lower
+        .strip_prefix("calc(")
+        .and_then(|s| s.strip_suffix(')'))
+        && inner.contains("deg")
+    {
+        let stripped = inner.replace("deg", "");
+        return eval_calc_expr(&stripped);
+    }
+    None
+}
+
+pub(crate) fn parse_registered_time_ms(value: &str) -> Option<f32> {
+    let lower = value.trim().to_ascii_lowercase();
+    if let Some(ms) = lower.strip_suffix("ms") {
+        let n = ms.trim().parse::<f32>().ok()?;
+        return n.is_finite().then_some(n);
+    }
+    if let Some(s) = lower.strip_suffix('s') {
+        let n = s.trim().parse::<f32>().ok()?;
+        return n.is_finite().then_some(n * 1000.0);
+    }
+    None
+}
+
+fn format_clean_number(v: f32) -> String {
+    let v = if v == 0.0 { 0.0 } else { v };
+    format!("{v}")
+}
+
+fn validate_syntax_component(
+    comp: &SyntaxComponent,
+    value: &str,
+    require_independent: bool,
+    font_size: f32,
+) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match comp {
+        SyntaxComponent::Number => {
+            let v = parse_registered_number(trimmed)?;
+            Some(format_clean_number(v))
+        }
+        SyntaxComponent::Integer => {
+            if let Ok(v) = trimmed.parse::<i64>() {
+                return Some(format!("{v}"));
+            }
+            if trimmed.to_ascii_lowercase().starts_with("calc(") {
+                let v = eval_simple_calc(trimmed)?;
+                return Some(format!("{}", v.round() as i64));
+            }
+            None
+        }
+        SyntaxComponent::Percentage => {
+            let v = parse_registered_percentage(trimmed)?;
+            Some(format!("{}%", format_clean_number(v)))
+        }
+        SyntaxComponent::Angle => {
+            let deg = parse_registered_angle_deg(trimmed)?;
+            Some(format!("{}deg", format_clean_number(deg)))
+        }
+        SyntaxComponent::Length => {
+            let len = parse_length(trimmed)?;
+            if len.has_percent() {
+                return None;
+            }
+            if require_independent {
+                let terms = len.as_terms()?;
+                if terms.em != 0.0
+                    || terms.rem != 0.0
+                    || terms.viewport_width != 0.0
+                    || terms.viewport_height != 0.0
+                    || terms.zero_width != 0.0
+                {
+                    return None;
+                }
+                return Some(format!("{}px", format_clean_number(terms.px)));
+            }
+            let px = len.resolve(0.0, font_size)?;
+            Some(format!("{}px", format_clean_number(px)))
+        }
+        SyntaxComponent::LengthPercentage => {
+            let len = parse_length(trimmed)?;
+            if require_independent {
+                let terms = len.as_terms()?;
+                if terms.em != 0.0
+                    || terms.rem != 0.0
+                    || terms.viewport_width != 0.0
+                    || terms.viewport_height != 0.0
+                    || terms.zero_width != 0.0
+                {
+                    return None;
+                }
+                let px = terms.px;
+                let pct = terms.percent;
+                if pct.abs() < 1e-6 {
+                    return Some(format!("{}px", format_clean_number(px)));
+                }
+                if px.abs() < 1e-6 {
+                    return Some(format!("{}%", format_clean_number(pct)));
+                }
+                return Some(if pct < 0.0 {
+                    format!(
+                        "calc({}px - {}%)",
+                        format_clean_number(px),
+                        format_clean_number(-pct)
+                    )
+                } else {
+                    format!(
+                        "calc({}px + {}%)",
+                        format_clean_number(px),
+                        format_clean_number(pct)
+                    )
+                });
+            }
+            if let Some(terms) = len.as_terms() {
+                let px = Length::from_terms(LengthTerms {
+                    percent: 0.0,
+                    ..terms
+                })
+                .resolve(0.0, font_size)
+                .unwrap_or(terms.px);
+                let pct = terms.percent;
+                if pct.abs() < 1e-6 {
+                    return Some(format!("{}px", format_clean_number(px)));
+                }
+                if px.abs() < 1e-6 {
+                    return Some(format!("{}%", format_clean_number(pct)));
+                }
+                return Some(if pct < 0.0 {
+                    format!(
+                        "calc({}px - {}%)",
+                        format_clean_number(px),
+                        format_clean_number(-pct)
+                    )
+                } else {
+                    format!(
+                        "calc({}px + {}%)",
+                        format_clean_number(px),
+                        format_clean_number(pct)
+                    )
+                });
+            }
+            Some(trimmed.to_string())
+        }
+        SyntaxComponent::Color => {
+            if trimmed.eq_ignore_ascii_case("currentcolor") {
+                return Some("currentcolor".to_string());
+            }
+            let color = Color::parse(trimmed)?;
+            Some(format!(
+                "#{:02x}{:02x}{:02x}{:02x}",
+                color.red, color.green, color.blue, color.alpha
+            ))
+        }
+        SyntaxComponent::Time => {
+            let ms = parse_registered_time_ms(trimmed)?;
+            Some(format!("{}ms", format_clean_number(ms)))
+        }
+        SyntaxComponent::TransformFunction => {
+            crate::transform::parse_transform_list(trimmed)?;
+            Some(trimmed.to_string())
+        }
+        SyntaxComponent::CustomIdent => {
+            if !trimmed.chars().any(char::is_whitespace)
+                && !CSS_WIDE_KEYWORDS.contains(&trimmed.to_ascii_lowercase().as_str())
+            {
+                Some(trimmed.to_string())
+            } else {
+                None
+            }
+        }
+        SyntaxComponent::Ident(expected) => (trimmed == expected).then(|| trimmed.to_string()),
+    }
+}
+
+fn validate_registered_value(
+    syntax: &PropertySyntax,
+    value: &str,
+    require_independent: bool,
+    font_size: f32,
+) -> Option<String> {
+    let trimmed = value.trim();
+    if require_independent
+        && !matches!(syntax, PropertySyntax::Universal)
+        && (trimmed.is_empty()
+            || find_var_function(trimmed).is_some()
+            || css_wide_keyword(trimmed).is_some())
+    {
+        return None;
+    }
+    match syntax {
+        PropertySyntax::Universal => Some(value.to_string()),
+        PropertySyntax::Component(comp) => {
+            validate_syntax_component(comp, trimmed, require_independent, font_size)
+        }
+        PropertySyntax::Alternation(comps) => comps.iter().find_map(|comp| {
+            validate_syntax_component(comp, trimmed, require_independent, font_size)
+        }),
+        PropertySyntax::List(comp, mult) => {
+            let (parts, sep) = match mult {
+                SyntaxMultiplier::Space => (split_words(trimmed), " "),
+                SyntaxMultiplier::Comma => (split_top_level(trimmed), ", "),
+            };
+            if parts.is_empty() {
+                return None;
+            }
+            parts
+                .into_iter()
+                .map(|part| validate_syntax_component(comp, part, require_independent, font_size))
+                .collect::<Option<Vec<_>>>()
+                .map(|vals| vals.join(sep))
+        }
+    }
+}
+
+pub fn parse_property_registration(
+    name: &str,
+    syntax_raw: &str,
+    inherits: bool,
+    initial_value: Option<&str>,
+) -> Result<PropertyRegistration, PropertyRegistrationError> {
+    let name = name.trim();
+    if !is_valid_custom_property_name(name) {
+        return Err(PropertyRegistrationError::InvalidName);
+    }
+    let syntax =
+        parse_property_syntax(syntax_raw).ok_or(PropertyRegistrationError::InvalidSyntax)?;
+    let validated_initial = match initial_value {
+        Some(raw) => Some(
+            validate_registered_value(&syntax, raw, true, 16.0)
+                .ok_or(PropertyRegistrationError::InvalidInitialValue)?,
+        ),
+        None => {
+            if matches!(syntax, PropertySyntax::Universal) {
+                None
+            } else {
+                return Err(PropertyRegistrationError::MissingInitialValue);
+            }
+        }
+    };
+    Ok(PropertyRegistration {
+        name: name.to_string(),
+        syntax,
+        inherits,
+        initial_value: validated_initial,
+    })
+}
+
+fn parse_property_rule(prelude: &str, body: &str) -> Option<PropertyRegistration> {
+    let name = prelude.trim();
+    if !is_valid_custom_property_name(name) {
+        return None;
+    }
+    let declarations = parse_declarations(body, Some(&mut Vec::new())).ok()?;
+    let mut syntax: Option<&str> = None;
+    let mut inherits: Option<bool> = None;
+    let mut initial_value: Option<&str> = None;
+    for decl in &declarations {
+        if decl.important {
+            continue;
+        }
+        match decl.property.as_str() {
+            "syntax" => {
+                let raw = decl.value.trim();
+                let unquoted = (raw.len() >= 2
+                    && ((raw.starts_with('"') && raw.ends_with('"'))
+                        || (raw.starts_with('\'') && raw.ends_with('\''))))
+                .then(|| &raw[1..raw.len() - 1]);
+                syntax = unquoted;
+            }
+            "inherits" => {
+                inherits = match decl.value.trim().to_ascii_lowercase().as_str() {
+                    "true" => Some(true),
+                    "false" => Some(false),
+                    _ => None,
+                };
+            }
+            "initial-value" => {
+                initial_value = Some(decl.value.as_str());
+            }
+            _ => {}
+        }
+    }
+    parse_property_registration(name, syntax?, inherits?, initial_value).ok()
+}
+
 #[derive(Clone, Debug)]
 struct Keyframes {
     name: String,
@@ -5806,83 +6923,174 @@ pub(crate) fn parse_timing(value: &str) -> Option<Timing> {
     })
 }
 
-// the properties a transition can drive in this engine; All and shorthands expand to longhands
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum AnimatableProperty {
-    All,
-    Background,
-    Border,
-    BorderTop,
-    BorderRight,
-    BorderBottom,
-    BorderLeft,
-    BorderColor,
-    BorderRadius,
-    BorderWidth,
-    Margin,
-    Padding,
-    Inset,
-    Gap,
-    Flex,
-    Outline,
-    Color,
-    BackgroundColor,
-    BackgroundImage,
-    BackgroundPosition,
-    BackgroundSize,
-    BorderTopColor,
-    BorderRightColor,
-    BorderBottomColor,
-    BorderLeftColor,
-    BorderTopWidth,
-    BorderRightWidth,
-    BorderBottomWidth,
-    BorderLeftWidth,
-    BorderTopLeftRadius,
-    BorderTopRightRadius,
-    BorderBottomRightRadius,
-    BorderBottomLeftRadius,
-    OutlineColor,
-    OutlineWidth,
-    OutlineOffset,
-    BoxShadow,
-    TextShadow,
-    Opacity,
-    Width,
-    Height,
-    MinWidth,
-    MaxWidth,
-    MinHeight,
-    MaxHeight,
-    MarginTop,
-    MarginRight,
-    MarginBottom,
-    MarginLeft,
-    PaddingTop,
-    PaddingRight,
-    PaddingBottom,
-    PaddingLeft,
-    Top,
-    Right,
-    Bottom,
-    Left,
-    RowGap,
-    ColumnGap,
-    FlexGrow,
-    FlexShrink,
-    FlexBasis,
-    ZIndex,
-    LetterSpacing,
-    FontSize,
-    LineHeight,
-    Transform,
-    TransformOrigin,
-    Translate,
-    Rotate,
-    Scale,
-    Perspective,
-    ClipPath,
+// the properties a transition can drive in this engine; packed u16 keeps BTreeMap keys small and branchless
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct AnimatableProperty(u16);
+
+#[allow(non_upper_case_globals)]
+impl AnimatableProperty {
+    pub(crate) const All: Self = Self(0);
+    pub(crate) const Background: Self = Self(1);
+    pub(crate) const Border: Self = Self(2);
+    pub(crate) const BorderTop: Self = Self(3);
+    pub(crate) const BorderRight: Self = Self(4);
+    pub(crate) const BorderBottom: Self = Self(5);
+    pub(crate) const BorderLeft: Self = Self(6);
+    pub(crate) const BorderColor: Self = Self(7);
+    pub(crate) const BorderRadius: Self = Self(8);
+    pub(crate) const BorderWidth: Self = Self(9);
+    pub(crate) const Margin: Self = Self(10);
+    pub(crate) const Padding: Self = Self(11);
+    pub(crate) const Inset: Self = Self(12);
+    pub(crate) const Gap: Self = Self(13);
+    pub(crate) const Flex: Self = Self(14);
+    pub(crate) const Outline: Self = Self(15);
+    pub(crate) const Color: Self = Self(16);
+    pub(crate) const BackgroundColor: Self = Self(17);
+    pub(crate) const BackgroundImage: Self = Self(18);
+    pub(crate) const BackgroundPosition: Self = Self(19);
+    pub(crate) const BackgroundSize: Self = Self(20);
+    pub(crate) const BorderTopColor: Self = Self(21);
+    pub(crate) const BorderRightColor: Self = Self(22);
+    pub(crate) const BorderBottomColor: Self = Self(23);
+    pub(crate) const BorderLeftColor: Self = Self(24);
+    pub(crate) const BorderTopWidth: Self = Self(25);
+    pub(crate) const BorderRightWidth: Self = Self(26);
+    pub(crate) const BorderBottomWidth: Self = Self(27);
+    pub(crate) const BorderLeftWidth: Self = Self(28);
+    pub(crate) const BorderTopLeftRadius: Self = Self(29);
+    pub(crate) const BorderTopRightRadius: Self = Self(30);
+    pub(crate) const BorderBottomRightRadius: Self = Self(31);
+    pub(crate) const BorderBottomLeftRadius: Self = Self(32);
+    pub(crate) const OutlineColor: Self = Self(33);
+    pub(crate) const OutlineWidth: Self = Self(34);
+    pub(crate) const OutlineOffset: Self = Self(35);
+    pub(crate) const BoxShadow: Self = Self(36);
+    pub(crate) const TextShadow: Self = Self(37);
+    pub(crate) const Opacity: Self = Self(38);
+    pub(crate) const Width: Self = Self(39);
+    pub(crate) const Height: Self = Self(40);
+    pub(crate) const MinWidth: Self = Self(41);
+    pub(crate) const MaxWidth: Self = Self(42);
+    pub(crate) const MinHeight: Self = Self(43);
+    pub(crate) const MaxHeight: Self = Self(44);
+    pub(crate) const MarginTop: Self = Self(45);
+    pub(crate) const MarginRight: Self = Self(46);
+    pub(crate) const MarginBottom: Self = Self(47);
+    pub(crate) const MarginLeft: Self = Self(48);
+    pub(crate) const PaddingTop: Self = Self(49);
+    pub(crate) const PaddingRight: Self = Self(50);
+    pub(crate) const PaddingBottom: Self = Self(51);
+    pub(crate) const PaddingLeft: Self = Self(52);
+    pub(crate) const Top: Self = Self(53);
+    pub(crate) const Right: Self = Self(54);
+    pub(crate) const Bottom: Self = Self(55);
+    pub(crate) const Left: Self = Self(56);
+    pub(crate) const RowGap: Self = Self(57);
+    pub(crate) const ColumnGap: Self = Self(58);
+    pub(crate) const FlexGrow: Self = Self(59);
+    pub(crate) const FlexShrink: Self = Self(60);
+    pub(crate) const FlexBasis: Self = Self(61);
+    pub(crate) const ZIndex: Self = Self(62);
+    pub(crate) const LetterSpacing: Self = Self(63);
+    pub(crate) const FontSize: Self = Self(64);
+    pub(crate) const LineHeight: Self = Self(65);
+    pub(crate) const Transform: Self = Self(66);
+    pub(crate) const TransformOrigin: Self = Self(67);
+    pub(crate) const Translate: Self = Self(68);
+    pub(crate) const Rotate: Self = Self(69);
+    pub(crate) const Scale: Self = Self(70);
+    pub(crate) const Perspective: Self = Self(71);
+    pub(crate) const ClipPath: Self = Self(72);
+
+    const CUSTOM_BASE: u16 = 256;
+    const FIRST: Self = Self(0);
+    const LAST: Self = Self(u16::MAX);
+    const CUSTOM_FIRST: Self = Self(Self::CUSTOM_BASE);
+    const CUSTOM_LAST: Self = Self(u16::MAX);
+
+    #[inline]
+    pub(crate) const fn is_custom(self) -> bool {
+        self.0 >= Self::CUSTOM_BASE
+    }
 }
+
+const ANIMATABLE_NAMES: [&str; 73] = [
+    "all",
+    "background",
+    "border",
+    "border-top",
+    "border-right",
+    "border-bottom",
+    "border-left",
+    "border-color",
+    "border-radius",
+    "border-width",
+    "margin",
+    "padding",
+    "inset",
+    "gap",
+    "flex",
+    "outline",
+    "color",
+    "background-color",
+    "background-image",
+    "background-position",
+    "background-size",
+    "border-top-color",
+    "border-right-color",
+    "border-bottom-color",
+    "border-left-color",
+    "border-top-width",
+    "border-right-width",
+    "border-bottom-width",
+    "border-left-width",
+    "border-top-left-radius",
+    "border-top-right-radius",
+    "border-bottom-right-radius",
+    "border-bottom-left-radius",
+    "outline-color",
+    "outline-width",
+    "outline-offset",
+    "box-shadow",
+    "text-shadow",
+    "opacity",
+    "width",
+    "height",
+    "min-width",
+    "max-width",
+    "min-height",
+    "max-height",
+    "margin-top",
+    "margin-right",
+    "margin-bottom",
+    "margin-left",
+    "padding-top",
+    "padding-right",
+    "padding-bottom",
+    "padding-left",
+    "top",
+    "right",
+    "bottom",
+    "left",
+    "row-gap",
+    "column-gap",
+    "flex-grow",
+    "flex-shrink",
+    "flex-basis",
+    "z-index",
+    "letter-spacing",
+    "font-size",
+    "line-height",
+    "transform",
+    "transform-origin",
+    "translate",
+    "rotate",
+    "scale",
+    "perspective",
+    "clip-path",
+];
 
 const ANIMATABLE_SHORTHANDS: [(AnimatableProperty, &str); 16] = [
     (AnimatableProperty::Background, "background"),
@@ -5988,24 +7196,60 @@ const CONCRETE_ANIMATABLE: [AnimatableProperty; 57] = {
     out
 };
 
-impl AnimatableProperty {
-    const FIRST: Self = Self::All;
-    const LAST: Self = Self::ClipPath;
+fn custom_animatable_table() -> &'static std::sync::Mutex<Vec<&'static str>> {
+    static TABLE: std::sync::OnceLock<std::sync::Mutex<Vec<&'static str>>> =
+        std::sync::OnceLock::new();
+    TABLE.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
 
+fn intern_custom_animatable(name: &str) -> Option<AnimatableProperty> {
+    if !is_valid_custom_property_name(name) {
+        return None;
+    }
+    let mut guard = custom_animatable_table().lock().ok()?;
+    if let Some(index) = guard.iter().position(|&existing| existing == name) {
+        return Some(AnimatableProperty(
+            AnimatableProperty::CUSTOM_BASE + index as u16,
+        ));
+    }
+    const MAX_INTERNED_CUSTOM_PROPS: usize = 4096;
+    if guard.len() >= MAX_INTERNED_CUSTOM_PROPS {
+        return None;
+    }
+    let leaked: &'static str = Box::leak(name.to_string().into_boxed_str());
+    let id = guard.len() as u16;
+    guard.push(leaked);
+    Some(AnimatableProperty(AnimatableProperty::CUSTOM_BASE + id))
+}
+
+fn custom_animatable_name(id: u16) -> &'static str {
+    custom_animatable_table()
+        .lock()
+        .ok()
+        .and_then(|guard| guard.get(id as usize).copied())
+        .unwrap_or("--")
+}
+
+impl AnimatableProperty {
+    pub(crate) fn custom(name: &str) -> Option<Self> {
+        intern_custom_animatable(name)
+    }
+
+    #[inline]
     pub(crate) fn name(self) -> &'static str {
-        if let Some((_, name)) = ANIMATABLE_LONGHANDS
-            .iter()
-            .find(|(property, _)| *property == self)
-        {
-            return name;
+        if self.is_custom() {
+            return custom_animatable_name(self.0 - Self::CUSTOM_BASE);
         }
-        ANIMATABLE_SHORTHANDS
-            .iter()
-            .find(|(property, _)| *property == self)
-            .map_or("all", |(_, name)| name)
+        ANIMATABLE_NAMES
+            .get(self.0 as usize)
+            .copied()
+            .unwrap_or("all")
     }
 
     fn parse(name: &str) -> Option<Self> {
+        if name.starts_with("--") {
+            return intern_custom_animatable(name);
+        }
         match name {
             "all" => return Some(Self::All),
             "grid-row-gap" => return Some(Self::RowGap),
@@ -6220,6 +7464,14 @@ impl ScriptAnimation {
 
     // the values it sets at a page time, and how soon they change again while it runs
     fn sample(&self, clock: u64) -> (Vec<(String, String)>, Option<u64>) {
+        self.sample_with(clock, |_| None)
+    }
+
+    fn sample_with<'a>(
+        &self,
+        clock: u64,
+        syntax_of: impl Fn(&str) -> Option<&'a PropertySyntax>,
+    ) -> (Vec<(String, String)>, Option<u64>) {
         let local = self.local_time(clock);
         let wake = match self.clock {
             ScriptClock::Held(_) => None,
@@ -6267,8 +7519,17 @@ impl ScriptAnimation {
                     let (from, to) = (at[0], at[1]);
                     let span = (to.0 - from.0).max(f32::EPSILON);
                     let local = (progress - from.0) / span;
-                    crate::interpolate::interpolate_value(property, from.1, to.1, local)
-                        .unwrap_or_else(|| if local < 0.5 { from.1 } else { to.1 }.to_string())
+                    if property.starts_with("--") {
+                        crate::interpolate::interpolate_custom_property(
+                            syntax_of(property),
+                            from.1,
+                            to.1,
+                            local,
+                        )
+                    } else {
+                        crate::interpolate::interpolate_value(property, from.1, to.1, local)
+                            .unwrap_or_else(|| if local < 0.5 { from.1 } else { to.1 }.to_string())
+                    }
                 };
                 Some((property.to_string(), value))
             })
@@ -6293,6 +7554,9 @@ pub(crate) struct Animation {
     pub(crate) timing: Timing,
     pub(crate) iterations: Option<f32>,
     pub(crate) alternate: bool,
+    pub(crate) reverse: bool,
+    pub(crate) fill_backwards: bool,
+    pub(crate) fill_forwards: bool,
 }
 
 impl Stylesheet {
@@ -6337,6 +7601,7 @@ impl Stylesheet {
             position_tries,
             page_rules,
             counter_styles,
+            registered_properties,
         } = parse_stylesheet(&source, None)?;
         unshift_rules(&mut rules, &shifts);
         let index = RuleIndex::build(&rules);
@@ -6404,6 +7669,8 @@ impl Stylesheet {
         });
         let has_css_counters = rules_use_css_counters(&rules);
         let has_subgrid = rules_use_subgrid(&rules);
+        let has_registered_properties = !registered_properties.is_empty();
+        let has_scroll_timelines = rules_use_scroll_timelines(&rules);
         let styled_pseudo = styled_pseudo_elements(&rules);
         Ok(Self {
             identity: next_identity(),
@@ -6434,6 +7701,9 @@ impl Stylesheet {
             has_generated_content,
             has_css_counters,
             has_subgrid,
+            has_registered_properties,
+            has_scroll_timelines,
+            registered_properties,
             shadow_sheets: RefCell::default(),
             styled_pseudo_elements: styled_pseudo,
             font_faces,
@@ -6456,6 +7726,7 @@ impl Stylesheet {
             position_tries,
             page_rules,
             counter_styles,
+            registered_properties,
         } = parse_stylesheet(&source, Some(&mut dropped)).unwrap_or_default();
         unshift_rules(&mut rules, &shifts);
         let index = RuleIndex::build(&rules);
@@ -6523,6 +7794,8 @@ impl Stylesheet {
         });
         let has_css_counters = rules_use_css_counters(&rules);
         let has_subgrid = rules_use_subgrid(&rules);
+        let has_registered_properties = !registered_properties.is_empty();
+        let has_scroll_timelines = rules_use_scroll_timelines(&rules);
         let styled_pseudo = styled_pseudo_elements(&rules);
         (
             Self {
@@ -6554,6 +7827,9 @@ impl Stylesheet {
                 has_generated_content,
                 has_css_counters,
                 has_subgrid,
+                has_registered_properties,
+                has_scroll_timelines,
+                registered_properties,
                 shadow_sheets: RefCell::default(),
                 styled_pseudo_elements: styled_pseudo,
                 font_faces,
@@ -6564,6 +7840,83 @@ impl Stylesheet {
             },
             dropped,
         )
+    }
+
+    pub fn register_property(
+        &mut self,
+        name: &str,
+        syntax: &str,
+        inherits: bool,
+        initial_value: Option<&str>,
+    ) -> Result<(), PropertyRegistrationError> {
+        let registration = parse_property_registration(name, syntax, inherits, initial_value)?;
+        if self.registered_properties.contains_key(&registration.name) {
+            return Err(PropertyRegistrationError::AlreadyRegistered);
+        }
+        self.registered_properties
+            .insert(registration.name.clone(), registration);
+        self.has_registered_properties = true;
+        self.identity = next_identity();
+        Ok(())
+    }
+
+    pub fn registered_property<'a>(
+        &'a self,
+        document: &'a Document,
+        name: &str,
+    ) -> Option<&'a PropertyRegistration> {
+        // js registerProperty takes precedence over stylesheet @property rules
+        document
+            .registered_properties()
+            .iter()
+            .find(|reg| reg.name == name)
+            .or_else(|| self.registered_properties.get(name))
+    }
+
+    #[inline]
+    pub(crate) fn has_scroll_timelines(&self) -> bool {
+        self.has_scroll_timelines
+    }
+
+    pub(crate) fn scroll_animation_paint_only(
+        &self,
+        document: &Document,
+        node: NodeId,
+        state: &StyleState,
+    ) -> bool {
+        let cascaded = self.cascaded_values(document, node, None, state);
+        if !cascaded.contains_key("animation") && !cascaded.contains_key("animation-name") {
+            return true;
+        }
+        let custom_props = inherited_custom_properties(state, document, node);
+        let identity = CascadeIdentity(cascaded, WritingMode::HorizontalTb, false, false);
+        let Some(animation) = identity.animation(custom_props) else {
+            return true;
+        };
+        let Some(frames) = self.keyframes.iter().find(|f| f.name == animation.name) else {
+            return true;
+        };
+        frames.stops.iter().all(|stop| {
+            stop.declarations.iter().all(|decl| {
+                matches!(
+                    decl.property.as_str(),
+                    "opacity"
+                        | "background"
+                        | "background-color"
+                        | "border-color"
+                        | "border-top-color"
+                        | "border-right-color"
+                        | "border-bottom-color"
+                        | "border-left-color"
+                        | "outline-color"
+                        | "box-shadow"
+                        | "transform"
+                        | "translate"
+                        | "rotate"
+                        | "scale"
+                )
+            })
+        })
     }
 
     pub(crate) fn has_css_counters(&self) -> bool {
@@ -7101,12 +8454,85 @@ impl Stylesheet {
         true
     }
 
+    // the animated values of an element at a normalized eased progress, blended between keyframes
+    #[allow(clippy::too_many_arguments)]
+    fn animated_values_at_progress(
+        &self,
+        document: &Document,
+        animation_name: &str,
+        progress: f32,
+        base: &BTreeMap<String, String>,
+        custom_properties: &BTreeMap<String, String>,
+        writing_mode: WritingMode,
+        rtl: bool,
+    ) -> Vec<(String, String)> {
+        let Some(keyframes) = self
+            .keyframes
+            .iter()
+            .find(|frames| frames.name == animation_name)
+        else {
+            return Vec::new();
+        };
+        if keyframes.stops.is_empty() {
+            return Vec::new();
+        }
+        let keyframes =
+            with_synthesized_endpoints(keyframes, base, custom_properties, writing_mode, rtl);
+        let keyframes = &keyframes;
+        if keyframes.stops.len() < 2 {
+            return Vec::new();
+        }
+        let progress = progress.clamp(0.0, 1.0);
+        let mut values = Vec::new();
+        for pair in keyframes.stops.windows(2) {
+            let (start, end) = (&pair[0], &pair[1]);
+            if progress > end.progress && end.progress < 1.0 {
+                continue;
+            }
+            let span = (end.progress - start.progress).max(f32::EPSILON);
+            let local = ((progress - start.progress) / span).clamp(0.0, 1.0);
+            for declaration in &start.declarations {
+                let target = end
+                    .declarations
+                    .iter()
+                    .find(|other| other.property == declaration.property);
+                let value = match target {
+                    Some(target) if declaration.property.starts_with("--") => {
+                        let syntax = self
+                            .registered_property(document, &declaration.property)
+                            .map(|reg| &reg.syntax);
+                        crate::interpolate::interpolate_custom_property(
+                            syntax,
+                            &declaration.value,
+                            &target.value,
+                            local,
+                        )
+                    }
+                    Some(target) => crate::interpolate::interpolate_value(
+                        &declaration.property,
+                        &declaration.value,
+                        &target.value,
+                        local,
+                    )
+                    .unwrap_or_else(|| declaration.value.clone()),
+                    None => declaration.value.clone(),
+                };
+                values.push((declaration.property.clone(), value));
+            }
+            break;
+        }
+        values
+    }
+
     // the animated values of an element at the current clock, blended between keyframes
+    #[allow(clippy::too_many_arguments)]
     fn animated_values_for(
         &self,
+        document: &Document,
         animation: &Animation,
         now: u64,
         base: &BTreeMap<String, String>,
+        custom_properties: &BTreeMap<String, String>,
         writing_mode: WritingMode,
         rtl: bool,
     ) -> Vec<(String, String)> {
@@ -7120,7 +8546,8 @@ impl Stylesheet {
         if animation.duration == 0 || keyframes.stops.is_empty() {
             return Vec::new();
         }
-        let keyframes = with_synthesized_endpoints(keyframes, base, writing_mode, rtl);
+        let keyframes =
+            with_synthesized_endpoints(keyframes, base, custom_properties, writing_mode, rtl);
         let keyframes = &keyframes;
         if keyframes.stops.len() < 2 {
             return Vec::new();
@@ -7165,6 +8592,17 @@ impl Stylesheet {
                     .iter()
                     .find(|other| other.property == declaration.property);
                 let value = match target {
+                    Some(target) if declaration.property.starts_with("--") => {
+                        let syntax = self
+                            .registered_property(document, &declaration.property)
+                            .map(|reg| &reg.syntax);
+                        crate::interpolate::interpolate_custom_property(
+                            syntax,
+                            &declaration.value,
+                            &target.value,
+                            local,
+                        )
+                    }
                     Some(target) => crate::interpolate::interpolate_value(
                         &declaration.property,
                         &declaration.value,
@@ -7185,7 +8623,10 @@ impl Stylesheet {
     // size it reads, so the last two are kept by the sheet, the document version and the state
     // they read; layout and transition sampling read different states
     pub(crate) fn populate_custom_properties(&self, document: &Document, state: &mut StyleState) {
-        let versioned = self.custom_props_follow_versions() && !document.has_shadow_roots();
+        let versioned = self.custom_props_follow_versions()
+            && !document.has_shadow_roots()
+            && !self.has_registered_properties
+            && !document.has_registered_properties();
         let document_key = if !versioned {
             (document.version(), 0)
         } else {
@@ -7436,7 +8877,12 @@ impl Stylesheet {
         state: &StyleState,
     ) -> Option<String> {
         document.element(node)?;
-        let versioned = self.custom_props_follow_versions() && !document.has_shadow_roots();
+        if let Some(animated) = self.animated_custom_property_value(document, node, name, state) {
+            return Some(animated);
+        }
+        let has_regs = self.has_registered_properties || document.has_registered_properties();
+        let versioned =
+            self.custom_props_follow_versions() && !document.has_shadow_roots() && !has_regs;
         let document_key = if !versioned {
             (document.version(), 0)
         } else {
@@ -7474,7 +8920,16 @@ impl Stylesheet {
                 }
                 current = document.parent(id);
             }
-            return None;
+            return self
+                .registered_property(document, name)
+                .and_then(|reg| reg.initial_value.clone());
+        }
+        if has_regs {
+            let mut probe_state = state.clone();
+            self.populate_custom_properties(document, &mut probe_state);
+            let map = inherited_custom_properties(&probe_state, document, node)?;
+            let raw = map.get(name)?;
+            return resolve_custom_value(raw, map).map(std::borrow::Cow::into_owned);
         }
         let mut chain = std::iter::once(node)
             .chain(document.ancestors(node))
@@ -7520,6 +8975,230 @@ impl Stylesheet {
         resolve_custom_value(raw, &map).map(std::borrow::Cow::into_owned)
     }
 
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn own_animated_custom_properties(
+        &self,
+        document: &Document,
+        node: NodeId,
+        state: &StyleState,
+    ) -> Option<BTreeMap<String, String>> {
+        if state.reduced_motion {
+            return None;
+        }
+        let mut out: Option<BTreeMap<String, String>> = None;
+        let empty = BTreeMap::new();
+        let custom_props = inherited_custom_properties(state, document, node).unwrap_or(&empty);
+        if !state.transitions.is_empty() {
+            let range =
+                (node, AnimatableProperty::CUSTOM_FIRST)..=(node, AnimatableProperty::CUSTOM_LAST);
+            for ((_, property), active) in state.transitions.range(range) {
+                let name = property.name();
+                let elapsed = state.clock.saturating_sub(active.started);
+                let val = if elapsed < active.delay {
+                    active.from.clone()
+                } else {
+                    let progress = if active.duration == 0 {
+                        1.0
+                    } else {
+                        ((elapsed - active.delay) as f32 / active.duration as f32).min(1.0)
+                    };
+                    if progress >= 1.0 {
+                        continue;
+                    }
+                    let syntax = self
+                        .registered_property(document, name)
+                        .map(|reg| &reg.syntax);
+                    crate::interpolate::interpolate_custom_property(
+                        syntax,
+                        &active.from,
+                        &active.to,
+                        active.timing.apply(progress),
+                    )
+                };
+                out.get_or_insert_with(BTreeMap::new)
+                    .insert(name.to_string(), val);
+            }
+        }
+        if self.has_animations || has_active_scroll_timelines() {
+            let cascaded = self.cascaded_values(document, node, None, state);
+            if cascaded.contains_key("animation") || cascaded.contains_key("animation-name") {
+                let non_auto_timeline = cascaded.get("animation-timeline").is_some_and(|tl| {
+                    let reset_by_shorthand = cascaded
+                        .get("animation")
+                        .is_some_and(|sh| (sh.0, sh.1) > (tl.0, tl.1));
+                    !reset_by_shorthand
+                        && parse_animation_timeline(&tl.2)
+                            .is_some_and(|parsed| !matches!(parsed, AnimationTimeline::Auto))
+                });
+                let identity = CascadeIdentity(cascaded, WritingMode::HorizontalTb, false, false);
+                if let Some(animation) = identity.animation(Some(custom_props)) {
+                    let base = BTreeMap::new();
+                    if let Some(raw_progress) = scroll_timeline_progress_for(node) {
+                        if let Some(eased) =
+                            eval_scroll_animation_progress(&animation, raw_progress)
+                        {
+                            for (prop, val) in self.animated_values_at_progress(
+                                document,
+                                &animation.name,
+                                eased,
+                                &base,
+                                custom_props,
+                                WritingMode::HorizontalTb,
+                                false,
+                            ) {
+                                if prop.starts_with("--") {
+                                    out.get_or_insert_with(BTreeMap::new).insert(prop, val);
+                                }
+                            }
+                        }
+                    } else if !non_auto_timeline && animation.duration > 0 {
+                        let started = state.animation_starts.get(&node).copied().unwrap_or(0);
+                        let now = state.clock.saturating_sub(started);
+                        for (prop, val) in self.animated_values_for(
+                            document,
+                            &animation,
+                            now,
+                            &base,
+                            custom_props,
+                            WritingMode::HorizontalTb,
+                            false,
+                        ) {
+                            if prop.starts_with("--") {
+                                out.get_or_insert_with(BTreeMap::new).insert(prop, val);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(animations) = state.script_animations.get(&node) {
+            for animation in animations {
+                let (vals, _) = animation.sample_with(state.clock, |p| {
+                    self.registered_property(document, p).map(|reg| &reg.syntax)
+                });
+                for (prop, val) in vals {
+                    if prop.starts_with("--") {
+                        out.get_or_insert_with(BTreeMap::new).insert(prop, val);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn animated_custom_property_value(
+        &self,
+        document: &Document,
+        node: NodeId,
+        name: &str,
+        state: &StyleState,
+    ) -> Option<String> {
+        if state.reduced_motion
+            || (state.transitions.is_empty()
+                && !self.has_animations
+                && state.script_animations.is_empty())
+        {
+            return None;
+        }
+        if let Some(own) = self.own_animated_custom_properties(document, node, state)
+            && let Some(val) = own.get(name)
+        {
+            return Some(val.clone());
+        }
+        // check ancestors only if property inherits (unregistered or registered with inherits: true)
+        let inherits = self
+            .registered_property(document, name)
+            .is_none_or(|reg| reg.inherits);
+        if !inherits {
+            return None;
+        }
+        for ancestor in document.ancestors(node) {
+            if document.element(ancestor).is_none() {
+                continue;
+            }
+            if let Some(anc) = self.own_animated_custom_properties(document, ancestor, state)
+                && let Some(val) = anc.get(name)
+            {
+                return Some(val.clone());
+            }
+        }
+        None
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn collect_inherited_animated_custom_properties(
+        &self,
+        document: &Document,
+        node: NodeId,
+        state: &StyleState,
+        into: &mut Option<BTreeMap<String, String>>,
+    ) {
+        for ancestor in document.ancestors(node) {
+            if document.element(ancestor).is_none() {
+                continue;
+            }
+            let Some(anc_map) = self.own_animated_custom_properties(document, ancestor, state)
+            else {
+                continue;
+            };
+            for (prop, val) in anc_map {
+                let inherits = self
+                    .registered_property(document, &prop)
+                    .is_none_or(|reg| reg.inherits);
+                if inherits {
+                    into.get_or_insert_with(BTreeMap::new)
+                        .entry(prop)
+                        .or_insert(val);
+                }
+            }
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn reapply_var_declarations_with_overrides(
+        &self,
+        style: &mut Style,
+        cascaded: &Cascade,
+        base_custom: &BTreeMap<String, String>,
+        overrides: &BTreeMap<String, String>,
+        extra_animated: &[(String, String)],
+    ) {
+        let mut merged = base_custom.clone();
+        for (k, v) in overrides {
+            merged.insert(k.clone(), v.clone());
+        }
+        let mut entries: Vec<(u8, Specificity, usize, &str, &str)> = Vec::new();
+        for (property, (rank, order, value)) in cascaded.iter() {
+            let prop = property.as_str();
+            if prop.starts_with("--") || find_var_function(value).is_none() {
+                continue;
+            }
+            let priority = match prop {
+                "writing-mode" | "direction" | "text-orientation" => 0,
+                "color" => 1,
+                _ => 2,
+            };
+            entries.push((priority, *rank, *order, prop, value.as_str()));
+        }
+        if entries.len() > 1 {
+            entries.sort_unstable_by_key(|&(p, r, o, _, _)| (p, r, o));
+        }
+        for (_, _, _, property, raw) in entries {
+            if let Some(resolved) = resolve_custom_value(raw, &merged) {
+                apply_declaration(style, property, &resolved);
+            }
+        }
+        for (property, raw) in extra_animated {
+            if !property.starts_with("--")
+                && find_var_function(raw).is_some()
+                && let Some(resolved) = resolve_custom_value(raw, &merged)
+            {
+                apply_declaration(style, property, &resolved);
+            }
+        }
+    }
+
     pub(crate) fn resolved_custom_properties(
         &self,
         document: &Document,
@@ -7536,6 +9215,21 @@ impl Stylesheet {
             .collect()
     }
 
+    fn effective_registrations<'a>(
+        &'a self,
+        document: &'a Document,
+    ) -> BTreeMap<&'a str, &'a PropertyRegistration> {
+        let mut regs: BTreeMap<&'a str, &'a PropertyRegistration> = self
+            .registered_properties
+            .iter()
+            .map(|(k, v)| (k.as_str(), v))
+            .collect();
+        for reg in document.registered_properties() {
+            regs.insert(reg.name.as_str(), reg);
+        }
+        regs
+    }
+
     fn populate_custom_properties_afresh(&self, document: &Document, state: &mut StyleState) {
         let _profile = crate::profile::scope("style: custom properties");
         state.custom_properties = Shared::default();
@@ -7543,22 +9237,229 @@ impl Stylesheet {
             .element_children(document.root())
             .collect::<Vec<_>>();
         state.root = root_element_from(document, &top);
-        let inherited = BTreeMap::new();
         let mut custom = HashMap::default();
         // only cascades are asked for here, and they read none of what this pass writes
         let _styles = memoize_styles();
         let shadows = document.has_shadow_roots();
-        for node in top {
-            self.populate_element_custom_properties(
-                document,
-                node,
-                &inherited,
-                state,
-                shadows,
-                &mut custom,
-            );
+        if self.has_registered_properties || document.has_registered_properties() {
+            let regs = self.effective_registrations(document);
+            let mut initial_map = BTreeMap::new();
+            for (&name, &reg) in &regs {
+                if let Some(init) = &reg.initial_value {
+                    initial_map.insert(name.to_string(), init.clone());
+                }
+            }
+            for node in top {
+                self.populate_element_custom_properties_registered(
+                    document,
+                    node,
+                    &initial_map,
+                    &regs,
+                    16.0,
+                    true,
+                    state,
+                    shadows,
+                    &mut custom,
+                );
+            }
+        } else {
+            let inherited = BTreeMap::new();
+            for node in top {
+                self.populate_element_custom_properties(
+                    document,
+                    node,
+                    &inherited,
+                    state,
+                    shadows,
+                    &mut custom,
+                );
+            }
         }
         state.custom_properties = Shared::from_value(custom);
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    #[allow(clippy::too_many_arguments)]
+    fn populate_element_custom_properties_registered(
+        &self,
+        document: &Document,
+        node: NodeId,
+        inherited: &BTreeMap<String, String>,
+        regs: &BTreeMap<&str, &PropertyRegistration>,
+        parent_font_size: f32,
+        is_top: bool,
+        state: &StyleState,
+        shadows: bool,
+        custom: &mut HashMap<NodeId, BTreeMap<String, String>>,
+    ) {
+        let mut own: Option<BTreeMap<String, String>> = None;
+        // reset non-inherited registered properties to their initial value unless parent already matches
+        for (&name, &reg) in regs {
+            if reg.inherits {
+                continue;
+            }
+            let parent_val = inherited.get(name).map(String::as_str);
+            let init_val = reg.initial_value.as_deref();
+            if parent_val != init_val {
+                let properties = own.get_or_insert_with(|| inherited.clone());
+                match init_val {
+                    Some(v) => {
+                        properties.insert(name.to_string(), v.to_string());
+                    }
+                    None => {
+                        properties.remove(name);
+                    }
+                }
+            }
+        }
+        if is_top && !inherited.is_empty() && own.is_none() {
+            own = Some(inherited.clone());
+        }
+        let mut font_size = parent_font_size;
+        let check = shadows
+            || document.element(node).is_some_and(|element| {
+                self.may_declare_custom_property(document, node, element, state)
+            });
+        let cascaded = if check {
+            Some(self.cascaded_values(document, node, None, state))
+        } else {
+            None
+        };
+        if let Some(cascaded) = &cascaded {
+            if let Some((_, _, fs_raw)) = cascaded.get("font-size")
+                && let Some(resolved_fs) =
+                    resolve_custom_value(fs_raw, own.as_ref().unwrap_or(inherited))
+                && let Some(len) = parse_length(&resolved_fs)
+                && let Some(px) = len.resolve(parent_font_size, parent_font_size)
+                && px > 0.0
+            {
+                font_size = px;
+            }
+            let mut declared_custom: Vec<(&str, &str)> = Vec::new();
+            for (property, (_, _, value)) in cascaded.iter() {
+                if property.starts_with("--") {
+                    declared_custom.push((property.as_str(), value.as_str()));
+                }
+            }
+            if !declared_custom.is_empty() {
+                let properties = own.get_or_insert_with(|| inherited.clone());
+                let fallback_for = |prop: &str| -> Option<String> {
+                    if let Some(&reg) = regs.get(prop) {
+                        if reg.inherits {
+                            inherited
+                                .get(prop)
+                                .cloned()
+                                .or_else(|| reg.initial_value.clone())
+                        } else {
+                            reg.initial_value.clone()
+                        }
+                    } else {
+                        inherited.get(prop).cloned()
+                    }
+                };
+                // stage raw declarations so sibling var(--other) references resolve on the same element
+                let mut staged = properties.clone();
+                for &(prop, raw) in &declared_custom {
+                    match raw.trim().to_ascii_lowercase().as_str() {
+                        "initial" => {
+                            if let Some(init) =
+                                regs.get(prop).and_then(|r| r.initial_value.as_ref())
+                            {
+                                staged.insert(prop.to_string(), init.clone());
+                            } else {
+                                staged.remove(prop);
+                            }
+                        }
+                        "inherit" => {
+                            if let Some(v) = inherited.get(prop) {
+                                staged.insert(prop.to_string(), v.clone());
+                            } else {
+                                staged.remove(prop);
+                            }
+                        }
+                        "unset" => match fallback_for(prop) {
+                            Some(v) => {
+                                staged.insert(prop.to_string(), v);
+                            }
+                            None => {
+                                staged.remove(prop);
+                            }
+                        },
+                        _ => {
+                            staged.insert(prop.to_string(), raw.to_string());
+                        }
+                    }
+                }
+                for &(prop, raw) in &declared_custom {
+                    let lower = raw.trim().to_ascii_lowercase();
+                    match lower.as_str() {
+                        "initial" => {
+                            if let Some(init) =
+                                regs.get(prop).and_then(|r| r.initial_value.as_ref())
+                            {
+                                properties.insert(prop.to_string(), init.clone());
+                            } else {
+                                properties.remove(prop);
+                            }
+                        }
+                        "inherit" => {
+                            if let Some(v) = inherited.get(prop) {
+                                properties.insert(prop.to_string(), v.clone());
+                            } else {
+                                properties.remove(prop);
+                            }
+                        }
+                        "unset" => match fallback_for(prop) {
+                            Some(v) => {
+                                properties.insert(prop.to_string(), v);
+                            }
+                            None => {
+                                properties.remove(prop);
+                            }
+                        },
+                        _ => {
+                            if let Some(&reg) = regs.get(prop) {
+                                let substituted = resolve_custom_value(raw, &staged);
+                                let validated = substituted.as_deref().and_then(|sub| {
+                                    validate_registered_value(&reg.syntax, sub, false, font_size)
+                                });
+                                match validated {
+                                    Some(canon) => {
+                                        properties.insert(prop.to_string(), canon);
+                                    }
+                                    None => match fallback_for(prop) {
+                                        Some(v) => {
+                                            properties.insert(prop.to_string(), v);
+                                        }
+                                        None => {
+                                            properties.remove(prop);
+                                        }
+                                    },
+                                }
+                            } else {
+                                properties.insert(prop.to_string(), raw.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let properties = own.as_ref().unwrap_or(inherited);
+        for child in document.element_children(node) {
+            self.populate_element_custom_properties_registered(
+                document, child, properties, regs, font_size, false, state, shadows, custom,
+            );
+        }
+        if shadows && let Some(shadow) = document.shadow_root(node) {
+            for child in document.element_children(shadow) {
+                self.populate_element_custom_properties_registered(
+                    document, child, properties, regs, font_size, false, state, shadows, custom,
+                );
+            }
+        }
+        if let Some(own) = own {
+            custom.insert(node, own);
+        }
     }
 
     fn populate_element_custom_properties(
@@ -7857,10 +9758,19 @@ impl Stylesheet {
         );
         let custom_properties =
             inherited_custom_properties(context.state, context.document, context.node);
+        let has_reg_motion = (self.has_registered_properties
+            || context.document.has_registered_properties())
+            && !context.state.reduced_motion
+            && (!context.state.transitions.is_empty()
+                || self.has_animations
+                || !context.state.script_animations.is_empty()
+                || has_active_scroll_timelines());
         let eligible = self.follows_versions()
             && !context.document.has_shadow_roots()
             && context.state.forced_colors.is_none()
             && name != "svg"
+            && !has_reg_motion
+            && !has_active_scroll_timelines()
             && own.is_none_or(|node| {
                 let sized_media = matches!(name, "img" | "canvas" | "video")
                     && context.state.image_sizes.contains_key(&node);
@@ -8169,6 +10079,12 @@ impl Stylesheet {
             if let Some(builder) = animation_builder.as_mut()
                 && builder.apply(property, &value)
             {
+                if property == "animation" && style.scroll_timeline.is_some() {
+                    mutate_scroll_timeline(&mut style, |data| {
+                        data.animation_timeline = None;
+                        data.animation_range = None;
+                    });
+                }
                 continue;
             }
             apply_declaration(&mut style, property, &value);
@@ -8180,6 +10096,23 @@ impl Stylesheet {
                 }
             }
         }
+        let mut custom_overrides: Option<BTreeMap<String, String>> = None;
+        let mut animated_var_decls: Vec<(String, String)> = Vec::new();
+        // inherited animated custom properties from ancestors
+        if !state.reduced_motion
+            && (self.has_registered_properties || document.has_registered_properties())
+            && (!state.transitions.is_empty()
+                || self.has_animations
+                || !state.script_animations.is_empty()
+                || has_active_scroll_timelines())
+        {
+            self.collect_inherited_animated_custom_properties(
+                document,
+                node,
+                state,
+                &mut custom_overrides,
+            );
+        }
         // a running transition replaces the declared value while it is in flight
         if let Some(node) = own
             && !state.transitions.is_empty()
@@ -8190,7 +10123,13 @@ impl Stylesheet {
                 note_motion(own, std::iter::once(property.name()));
                 let elapsed = state.clock.saturating_sub(active.started);
                 if elapsed < active.delay {
-                    apply_declaration(&mut style, property.name(), &active.from);
+                    if property.is_custom() {
+                        custom_overrides
+                            .get_or_insert_with(BTreeMap::new)
+                            .insert(property.name().to_string(), active.from.clone());
+                    } else {
+                        apply_declaration(&mut style, property.name(), &active.from);
+                    }
                     continue;
                 }
                 let progress = if active.duration == 0 {
@@ -8201,7 +10140,20 @@ impl Stylesheet {
                 if progress >= 1.0 {
                     continue;
                 }
-                if let Some(value) = crate::interpolate::interpolate_value(
+                if property.is_custom() {
+                    let syntax = self
+                        .registered_property(document, property.name())
+                        .map(|reg| &reg.syntax);
+                    let value = crate::interpolate::interpolate_custom_property(
+                        syntax,
+                        &active.from,
+                        &active.to,
+                        active.timing.apply(progress),
+                    );
+                    custom_overrides
+                        .get_or_insert_with(BTreeMap::new)
+                        .insert(property.name().to_string(), value);
+                } else if let Some(value) = crate::interpolate::interpolate_value(
                     property.name(),
                     &active.from,
                     &active.to,
@@ -8213,56 +10165,126 @@ impl Stylesheet {
         }
         // animated values win over the normal cascade, as the animation origin requires
         let animation = animation_builder.and_then(AnimationBuilder::finish);
-        if let Some(animation) = animation.filter(|a| !state.reduced_motion && a.duration > 0) {
-            *shareable = false;
-            let started = own
-                .and_then(|node| state.animation_starts.get(&node).copied())
-                .unwrap_or(0);
-            let now = state.clock.saturating_sub(started);
-            let keyframes = self
-                .keyframes
-                .iter()
-                .find(|frames| frames.name == animation.name);
-            // a finished animation holds its values whatever the time, so the style stops
-            // reading the clock and a layout of it can stand from one frame to the next
-            if let Some(delay) = animation.next_change(now) {
-                note_motion(
-                    own,
-                    keyframes
-                        .into_iter()
-                        .flat_map(|frames| &frames.stops)
-                        .flat_map(|stop| &stop.declarations)
-                        .map(|declaration| declaration.property.as_str()),
-                );
-                note_animation_wake(delay);
-            }
-            for (property, value) in self.animated_values_for(
-                &animation,
-                now,
-                &base_values,
-                style.writing_mode,
-                style.rtl,
-            ) {
-                let Some(value) = resolve_custom_value(&value, custom_properties) else {
-                    continue;
-                };
-                apply_declaration(&mut style, &property, &value);
+        if let Some(animation) = animation.filter(|_| !state.reduced_motion) {
+            let non_auto_timeline = style
+                .scroll_timeline
+                .as_ref()
+                .and_then(|h| h.data().animation_timeline.clone())
+                .is_some_and(|tl| !matches!(tl, AnimationTimeline::Auto));
+            if non_auto_timeline {
+                *shareable = false;
+                report_moment();
+                if let Some(raw_progress) = own.and_then(scroll_timeline_progress_for)
+                    && let Some(eased) = eval_scroll_animation_progress(&animation, raw_progress)
+                {
+                    for (property, value) in self.animated_values_at_progress(
+                        document,
+                        &animation.name,
+                        eased,
+                        &base_values,
+                        custom_properties,
+                        style.writing_mode,
+                        style.rtl,
+                    ) {
+                        if property.starts_with("--") {
+                            custom_overrides
+                                .get_or_insert_with(BTreeMap::new)
+                                .insert(property, value);
+                            continue;
+                        }
+                        if find_var_function(&value).is_some() {
+                            animated_var_decls.push((property.clone(), value.clone()));
+                        }
+                        let Some(value) = resolve_custom_value(&value, custom_properties) else {
+                            continue;
+                        };
+                        apply_declaration(&mut style, &property, &value);
+                    }
+                }
+            } else if animation.duration > 0 {
+                *shareable = false;
+                let started = own
+                    .and_then(|node| state.animation_starts.get(&node).copied())
+                    .unwrap_or(0);
+                let now = state.clock.saturating_sub(started);
+                let keyframes = self
+                    .keyframes
+                    .iter()
+                    .find(|frames| frames.name == animation.name);
+                // a finished animation holds its values whatever the time, so the style stops
+                // reading the clock and a layout of it can stand from one frame to the next
+                if let Some(delay) = animation.next_change(now) {
+                    note_motion(
+                        own,
+                        keyframes
+                            .into_iter()
+                            .flat_map(|frames| &frames.stops)
+                            .flat_map(|stop| &stop.declarations)
+                            .map(|declaration| declaration.property.as_str()),
+                    );
+                    note_animation_wake(delay);
+                }
+                for (property, value) in self.animated_values_for(
+                    document,
+                    &animation,
+                    now,
+                    &base_values,
+                    custom_properties,
+                    style.writing_mode,
+                    style.rtl,
+                ) {
+                    if property.starts_with("--") {
+                        custom_overrides
+                            .get_or_insert_with(BTreeMap::new)
+                            .insert(property, value);
+                        continue;
+                    }
+                    if find_var_function(&value).is_some() {
+                        animated_var_decls.push((property.clone(), value.clone()));
+                    }
+                    let Some(value) = resolve_custom_value(&value, custom_properties) else {
+                        continue;
+                    };
+                    apply_declaration(&mut style, &property, &value);
+                }
             }
         }
         // script animations come above css ones, the latest made on top
         if let Some(animations) = own.and_then(|node| state.script_animations.get(&node)) {
             for animation in animations {
-                let (values, wake) = animation.sample(state.clock);
+                let (values, wake) = animation.sample_with(state.clock, |p| {
+                    self.registered_property(document, p).map(|reg| &reg.syntax)
+                });
                 if let Some(wake) = wake {
                     note_motion(own, values.iter().map(|(property, _)| property.as_str()));
                     note_animation_wake(wake);
                 }
                 for (property, value) in values {
+                    if property.starts_with("--") {
+                        custom_overrides
+                            .get_or_insert_with(BTreeMap::new)
+                            .insert(property, value);
+                        continue;
+                    }
+                    if find_var_function(&value).is_some() {
+                        animated_var_decls.push((property.clone(), value.clone()));
+                    }
                     if let Some(value) = resolve_custom_value(&value, custom_properties) {
                         apply_declaration(&mut style, &property, &value);
                     }
                 }
             }
+        }
+        if let Some(overrides) = custom_overrides {
+            *shareable = false;
+            report_moment();
+            self.reapply_var_declarations_with_overrides(
+                &mut style,
+                cascaded,
+                custom_properties,
+                &overrides,
+                &animated_var_decls,
+            );
         }
         // an image with no declared size takes its natural size; with one side
         // declared, the other follows the natural ratio
@@ -8872,7 +10894,7 @@ impl Stylesheet {
                 return;
             }
             let proximity = if rule.scopes == 0 {
-                if !selector.matches_checked(document, node, pseudo, state) {
+                if !selector.matches_checked_element(element, document, node, pseudo, state) {
                     return;
                 }
                 0
@@ -8943,7 +10965,7 @@ impl Stylesheet {
                 return;
             }
             let proximity = if rule.scopes == 0 {
-                if !selector.matches_checked(document, node, pseudo, state) {
+                if !selector.matches_checked_element(element, document, node, pseudo, state) {
                     return;
                 }
                 0
@@ -10513,6 +12535,21 @@ impl Selector {
         pseudo: Option<PseudoElement>,
         state: &StyleState,
     ) -> bool {
+        let Some(element) = document.element(node) else {
+            return false;
+        };
+        self.matches_checked_element(element, document, node, pseudo, state)
+    }
+
+    #[inline]
+    fn matches_checked_element(
+        &self,
+        element: &Element,
+        document: &Document,
+        node: NodeId,
+        pseudo: Option<PseudoElement>,
+        state: &StyleState,
+    ) -> bool {
         let Some(last) = self.parts.last() else {
             return false;
         };
@@ -10520,7 +12557,7 @@ impl Selector {
             && last.compound.pseudo_element == pseudo
             && (!last.compound.part_hover
                 || pseudo.is_some_and(|part| state.hovered_part == Some((node, part))))
-            && self.matches_part(self.parts.len() - 1, document, node, state)
+            && self.matches_part_element(self.parts.len() - 1, element, document, node, state)
     }
 
     fn matches_slotted(
@@ -10594,6 +12631,17 @@ impl Selector {
         let Some(element) = document.element(node) else {
             return false;
         };
+        self.matches_part_element(index, element, document, node, state)
+    }
+
+    fn matches_part_element(
+        &self,
+        index: usize,
+        element: &Element,
+        document: &Document,
+        node: NodeId,
+        state: &StyleState,
+    ) -> bool {
         if !self.parts[index]
             .compound
             .matches(element, document, node, state)
@@ -10603,7 +12651,6 @@ impl Selector {
         if index == 0 {
             return true;
         }
-        let previous = |candidate: NodeId| self.matches_part(index - 1, document, candidate, state);
         // from inside a shadow tree the host is reachable only through :host
         let host = || {
             if !document.has_shadow_roots() {
@@ -10615,22 +12662,29 @@ impl Selector {
                 .filter(|_| self.parts[index - 1].compound.names_host())
         };
         match self.parts[index].combinator {
-            Some(Combinator::Child) => document
-                .parent_element(node)
-                .or_else(host)
-                .is_some_and(previous),
-            Some(Combinator::Descendant) => document
-                .ancestors(node)
-                .filter(|&ancestor| document.is_element(ancestor))
-                .chain(host())
-                .any(previous),
-            Some(Combinator::NextSibling) => {
-                document.element_sibling(node, false).is_some_and(previous)
+            Some(Combinator::Child) => {
+                let candidate = document.parent_element(node).or_else(host);
+                candidate.is_some_and(|c| self.matches_part(index - 1, document, c, state))
             }
+            Some(Combinator::Descendant) => {
+                let mut cur = node;
+                while let Some(ancestor) = document.parent(cur) {
+                    if let Some(el) = document.element(ancestor)
+                        && self.matches_part_element(index - 1, el, document, ancestor, state)
+                    {
+                        return true;
+                    }
+                    cur = ancestor;
+                }
+                host().is_some_and(|c| self.matches_part(index - 1, document, c, state))
+            }
+            Some(Combinator::NextSibling) => document
+                .element_sibling(node, false)
+                .is_some_and(|c| self.matches_part(index - 1, document, c, state)),
             Some(Combinator::SubsequentSibling) => {
                 let mut sibling = document.element_sibling(node, false);
                 while let Some(candidate) = sibling {
-                    if previous(candidate) {
+                    if self.matches_part(index - 1, document, candidate, state) {
                         return true;
                     }
                     sibling = document.element_sibling(candidate, false);
@@ -11676,6 +13730,7 @@ fn normalize_keyframe_declarations(
 fn with_synthesized_endpoints(
     keyframes: &Keyframes,
     base: &BTreeMap<String, String>,
+    custom_properties: &BTreeMap<String, String>,
     writing_mode: WritingMode,
     rtl: bool,
 ) -> Keyframes {
@@ -11701,6 +13756,16 @@ fn with_synthesized_endpoints(
         declarations: animated
             .iter()
             .filter_map(|property| {
+                if property.starts_with("--") {
+                    return custom_properties
+                        .get(property)
+                        .cloned()
+                        .map(|value| Declaration {
+                            property: property.clone(),
+                            value,
+                            important: false,
+                        });
+                }
                 base.get(property)
                     .cloned()
                     .or_else(|| initial_animatable_value(property).map(str::to_string))
@@ -11836,6 +13901,14 @@ fn parse_transition_shorthand_items(
         let mut durations = Vec::new();
         let mut timing = Timing::EASE;
         for token in split_words(entry) {
+            if token.starts_with("--") {
+                if let Some(custom) = AnimatableProperty::custom(token) {
+                    properties = Some([Some(custom), None]);
+                } else if properties.is_none() {
+                    properties = Some([None, None]);
+                }
+                continue;
+            }
             let lowered = token.to_ascii_lowercase();
             if let Some(duration) = parse_duration(&lowered) {
                 durations.push(duration);
@@ -11887,8 +13960,24 @@ fn parse_transitions(value: &str) -> [Option<Transition>; MAX_TRANSITIONS] {
     transitions
 }
 
+fn rules_use_scroll_timelines(rules: &[Rule]) -> bool {
+    rules.iter().any(|rule| {
+        rule.declarations.iter().any(|decl| {
+            matches!(
+                decl.property.as_str(),
+                "animation-timeline"
+                    | "scroll-timeline"
+                    | "scroll-timeline-name"
+                    | "view-timeline"
+                    | "view-timeline-name"
+                    | "timeline-scope"
+            )
+        })
+    })
+}
+
 fn parse_animation(value: &str) -> Option<Animation> {
-    let value = value.trim();
+    let value = first_top_level_item(value).trim();
     if value.eq_ignore_ascii_case("none") {
         return None;
     }
@@ -11897,6 +13986,9 @@ fn parse_animation(value: &str) -> Option<Animation> {
     let mut timing = Timing::EASE;
     let mut iterations = Some(1.0);
     let mut alternate = false;
+    let mut reverse = false;
+    let mut fill_backwards = false;
+    let mut fill_forwards = false;
     for token in split_words(value) {
         let lowered = token.to_ascii_lowercase();
         if let Some(duration) = parse_duration(&lowered) {
@@ -11909,9 +14001,35 @@ fn parse_animation(value: &str) -> Option<Animation> {
         }
         match lowered.as_str() {
             "infinite" => iterations = None,
-            "alternate" | "alternate-reverse" => alternate = true,
-            "normal" | "reverse" | "forwards" | "backwards" | "both" | "none" | "running"
-            | "paused" => {}
+            "alternate" => {
+                alternate = true;
+                reverse = false;
+            }
+            "alternate-reverse" => {
+                alternate = true;
+                reverse = true;
+            }
+            "reverse" => {
+                alternate = false;
+                reverse = true;
+            }
+            "normal" => {
+                alternate = false;
+                reverse = false;
+            }
+            "forwards" => {
+                fill_forwards = true;
+                fill_backwards = false;
+            }
+            "backwards" => {
+                fill_backwards = true;
+                fill_forwards = false;
+            }
+            "both" => {
+                fill_backwards = true;
+                fill_forwards = true;
+            }
+            "none" | "running" | "paused" | "auto" => {}
             other => {
                 if let Ok(count) = other.parse::<f32>() {
                     iterations = Some(count.max(0.0));
@@ -11928,6 +14046,9 @@ fn parse_animation(value: &str) -> Option<Animation> {
         timing,
         iterations,
         alternate,
+        reverse,
+        fill_backwards,
+        fill_forwards,
     })
 }
 
@@ -12197,7 +14318,16 @@ enum RuleCondition {
 }
 
 impl Rule {
+    #[inline]
     fn applies(&self, document: &Document, node: NodeId, state: &StyleState) -> bool {
+        if self.conditions.is_empty() {
+            return true;
+        }
+        self.applies_conditions(document, node, state)
+    }
+
+    #[cold]
+    fn applies_conditions(&self, document: &Document, node: NodeId, state: &StyleState) -> bool {
         self.conditions.iter().all(|condition| match condition {
             RuleCondition::Media(media) => media.matches(state),
             RuleCondition::TypedMedia { screen, print } => {
@@ -12328,6 +14458,7 @@ struct RuleSink<'a> {
     position_tries: Vec<PositionTryRule>,
     page_rules: Vec<PageRule>,
     counter_styles: Vec<CounterStyleRule>,
+    registered_properties: BTreeMap<String, PropertyRegistration>,
     dropped: Option<&'a mut Vec<String>>,
     // where the text being parsed starts, so a slice of it gives its place
     base: usize,
@@ -12515,6 +14646,7 @@ impl RuleSink<'_> {
             position_tries: self.position_tries,
             page_rules: self.page_rules,
             counter_styles: self.counter_styles,
+            registered_properties: self.registered_properties,
         }
     }
 }
@@ -12538,6 +14670,7 @@ struct ParsedSheet {
     position_tries: Vec<PositionTryRule>,
     page_rules: Vec<PageRule>,
     counter_styles: Vec<CounterStyleRule>,
+    registered_properties: BTreeMap<String, PropertyRegistration>,
 }
 
 fn parse_stylesheet(
@@ -12555,6 +14688,7 @@ fn parse_stylesheet(
         position_tries: Vec::new(),
         page_rules: Vec::new(),
         counter_styles: Vec::new(),
+        registered_properties: BTreeMap::new(),
         dropped,
         base: source.as_ptr() as usize,
     };
@@ -12718,6 +14852,13 @@ fn parse_at_rule(
             match parse_counter_style_rule(prelude, body) {
                 Some(rule) => sink.counter_styles.push(rule),
                 None => sink.drop_or_fail(format!("unsupported @counter-style rule: {header}"))?,
+            }
+            return Ok(());
+        }
+        "property" => {
+            // invalid @property descriptors are silently ignored per css properties and values
+            if let Some(reg) = parse_property_rule(prelude, body) {
+                sink.registered_properties.insert(reg.name.clone(), reg);
             }
             return Ok(());
         }
@@ -15172,6 +17313,77 @@ fn reset_property(style: &mut Style, from: &Style, property: &str) {
                 .map(|h| h.data().increment.clone())
                 .unwrap_or_default();
         }),
+        "scroll-timeline" => mutate_scroll_timeline(style, |data| {
+            let src = from.scroll_timeline.map(ScrollTimelineStyle::data);
+            data.scroll_timeline_name = src.as_ref().and_then(|d| d.scroll_timeline_name.clone());
+            data.scroll_timeline_axis = src
+                .as_ref()
+                .map_or(TimelineAxis::Block, |d| d.scroll_timeline_axis);
+        }),
+        "scroll-timeline-name" => mutate_scroll_timeline(style, |data| {
+            data.scroll_timeline_name = from
+                .scroll_timeline
+                .and_then(|h| h.data().scroll_timeline_name.clone());
+        }),
+        "scroll-timeline-axis" => mutate_scroll_timeline(style, |data| {
+            data.scroll_timeline_axis = from
+                .scroll_timeline
+                .map_or(TimelineAxis::Block, |h| h.data().scroll_timeline_axis);
+        }),
+        "view-timeline" => mutate_scroll_timeline(style, |data| {
+            let src = from.scroll_timeline.map(ScrollTimelineStyle::data);
+            data.view_timeline_name = src.as_ref().and_then(|d| d.view_timeline_name.clone());
+            data.view_timeline_axis = src
+                .as_ref()
+                .map_or(TimelineAxis::Block, |d| d.view_timeline_axis);
+        }),
+        "view-timeline-name" => mutate_scroll_timeline(style, |data| {
+            data.view_timeline_name = from
+                .scroll_timeline
+                .and_then(|h| h.data().view_timeline_name.clone());
+        }),
+        "view-timeline-axis" => mutate_scroll_timeline(style, |data| {
+            data.view_timeline_axis = from
+                .scroll_timeline
+                .map_or(TimelineAxis::Block, |h| h.data().view_timeline_axis);
+        }),
+        "view-timeline-inset" => mutate_scroll_timeline(style, |data| {
+            data.view_timeline_inset = from
+                .scroll_timeline
+                .map_or([ViewInset::Auto, ViewInset::Auto], |h| {
+                    h.data().view_timeline_inset
+                });
+        }),
+        "timeline-scope" => mutate_scroll_timeline(style, |data| {
+            data.timeline_scope = from
+                .scroll_timeline
+                .and_then(|h| h.data().timeline_scope.clone());
+        }),
+        "animation-timeline" => mutate_scroll_timeline(style, |data| {
+            data.animation_timeline = from
+                .scroll_timeline
+                .and_then(|h| h.data().animation_timeline.clone());
+        }),
+        "animation-range" | "animation-range-start" | "animation-range-end" => {
+            mutate_scroll_timeline(style, |data| {
+                let src = from.scroll_timeline.and_then(|h| h.data().animation_range);
+                match property {
+                    "animation-range" => data.animation_range = src,
+                    "animation-range-start" => {
+                        let mut range = data.animation_range.unwrap_or_default();
+                        range.start = src.map_or_default(|r| r.start);
+                        data.animation_range =
+                            (range != AnimationRange::default()).then_some(range);
+                    }
+                    _ => {
+                        let mut range = data.animation_range.unwrap_or_default();
+                        range.end = src.map_or_default(|r| r.end);
+                        data.animation_range =
+                            (range != AnimationRange::default()).then_some(range);
+                    }
+                }
+            });
+        }
         "flex-direction" => style.flex_direction = from.flex_direction,
         "flex-wrap" => style.flex_wrap = from.flex_wrap,
         "justify-content" => style.justify_content = from.justify_content,
@@ -15537,6 +17749,21 @@ const SUPPORTED_PROPERTIES: &[&str] = &[
     "position-try-fallbacks",
     "position-try-order",
     "position-visibility",
+    "scroll-timeline",
+    "scroll-timeline-name",
+    "scroll-timeline-axis",
+    "view-timeline",
+    "view-timeline-name",
+    "view-timeline-axis",
+    "view-timeline-inset",
+    "timeline-scope",
+    "animation-timeline",
+    "animation-range",
+    "animation-range-start",
+    "animation-range-end",
+    "color-interpolation-filters",
+    "flood-color",
+    "flood-opacity",
     "right",
     "rotate",
     "row-gap",
@@ -16138,6 +18365,61 @@ pub(crate) fn supports_declaration(property: &str, value: &str) -> bool {
                 || lower.contains("var(")
                 || parse_counter_ops(value, 1).is_some()
         }
+        "scroll-timeline" | "view-timeline" => {
+            let lower = value.trim().to_ascii_lowercase();
+            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
+                || lower.contains("var(")
+                || parse_named_timeline_shorthand(value).is_some()
+        }
+        "scroll-timeline-name" | "view-timeline-name" => {
+            let lower = value.trim().to_ascii_lowercase();
+            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
+                || lower.contains("var(")
+                || lower == "none"
+                || parse_dashed_ident(first_top_level_item(value)).is_some()
+        }
+        "scroll-timeline-axis" | "view-timeline-axis" => {
+            let lower = value.trim().to_ascii_lowercase();
+            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
+                || lower.contains("var(")
+                || TimelineAxis::parse(first_top_level_item(value)).is_some()
+        }
+        "view-timeline-inset" => {
+            let lower = value.trim().to_ascii_lowercase();
+            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
+                || lower.contains("var(")
+                || ViewInset::parse_pair(first_top_level_item(value)).is_some()
+        }
+        "timeline-scope" => {
+            let lower = value.trim().to_ascii_lowercase();
+            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
+                || lower.contains("var(")
+                || parse_timeline_scope(value).is_some()
+        }
+        "animation-timeline" => {
+            let lower = value.trim().to_ascii_lowercase();
+            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
+                || lower.contains("var(")
+                || parse_animation_timeline(value).is_some()
+        }
+        "animation-range" => {
+            let lower = value.trim().to_ascii_lowercase();
+            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
+                || lower.contains("var(")
+                || parse_animation_range(value).is_some()
+        }
+        "animation-range-start" | "animation-range-end" => {
+            let lower = value.trim().to_ascii_lowercase();
+            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
+                || lower.contains("var(")
+                || parse_range_point(value).is_some()
+        }
+        "color-interpolation-filters" => {
+            let lower = value.trim().to_ascii_lowercase();
+            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
+                || lower.contains("var(")
+                || matches!(lower.as_str(), "auto" | "srgb" | "linearrgb")
+        }
         _ => true,
     }
 }
@@ -16575,6 +18857,86 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
         "position-visibility" => {
             if let Some(vis) = PositionVisibility::parse(value) {
                 mutate_anchor_style(style, |data| data.visibility = vis);
+            }
+        }
+        "scroll-timeline" => {
+            if let Some((name, axis)) = parse_named_timeline_shorthand(value) {
+                mutate_scroll_timeline(style, |data| {
+                    data.scroll_timeline_name = name;
+                    data.scroll_timeline_axis = axis;
+                });
+            }
+        }
+        "scroll-timeline-name" => {
+            let first = first_top_level_item(value);
+            if first.eq_ignore_ascii_case("none") {
+                mutate_scroll_timeline(style, |data| data.scroll_timeline_name = None);
+            } else if let Some(name) = parse_dashed_ident(first) {
+                mutate_scroll_timeline(style, |data| data.scroll_timeline_name = Some(name));
+            }
+        }
+        "scroll-timeline-axis" => {
+            if let Some(axis) = TimelineAxis::parse(first_top_level_item(value)) {
+                mutate_scroll_timeline(style, |data| data.scroll_timeline_axis = axis);
+            }
+        }
+        "view-timeline" => {
+            if let Some((name, axis)) = parse_named_timeline_shorthand(value) {
+                mutate_scroll_timeline(style, |data| {
+                    data.view_timeline_name = name;
+                    data.view_timeline_axis = axis;
+                });
+            }
+        }
+        "view-timeline-name" => {
+            let first = first_top_level_item(value);
+            if first.eq_ignore_ascii_case("none") {
+                mutate_scroll_timeline(style, |data| data.view_timeline_name = None);
+            } else if let Some(name) = parse_dashed_ident(first) {
+                mutate_scroll_timeline(style, |data| data.view_timeline_name = Some(name));
+            }
+        }
+        "view-timeline-axis" => {
+            if let Some(axis) = TimelineAxis::parse(first_top_level_item(value)) {
+                mutate_scroll_timeline(style, |data| data.view_timeline_axis = axis);
+            }
+        }
+        "view-timeline-inset" => {
+            if let Some(inset) = ViewInset::parse_pair(first_top_level_item(value)) {
+                mutate_scroll_timeline(style, |data| data.view_timeline_inset = inset);
+            }
+        }
+        "timeline-scope" => {
+            if let Some(scope) = parse_timeline_scope(value) {
+                mutate_scroll_timeline(style, |data| data.timeline_scope = scope);
+            }
+        }
+        "animation-timeline" => {
+            if let Some(tl) = parse_animation_timeline(value) {
+                mutate_scroll_timeline(style, |data| data.animation_timeline = Some(tl));
+            }
+        }
+        "animation-range" => {
+            if let Some(range) = parse_animation_range(value) {
+                mutate_scroll_timeline(style, |data| data.animation_range = Some(range));
+            }
+        }
+        "animation-range-start" => {
+            if let Some(point) = parse_range_point(value) {
+                mutate_scroll_timeline(style, |data| {
+                    let mut range = data.animation_range.unwrap_or_default();
+                    range.start = point;
+                    data.animation_range = Some(range);
+                });
+            }
+        }
+        "animation-range-end" => {
+            if let Some(point) = parse_range_point(value) {
+                mutate_scroll_timeline(style, |data| {
+                    let mut range = data.animation_range.unwrap_or_default();
+                    range.end = point;
+                    data.animation_range = Some(range);
+                });
             }
         }
         "inset" => {
@@ -19357,7 +21719,11 @@ fn parse_transition_property_list(
     split_top_level(trimmed)
         .into_iter()
         .map(|part| {
-            let lowered = part.trim().to_ascii_lowercase();
+            let trimmed_part = part.trim();
+            if trimmed_part.starts_with("--") {
+                return [AnimatableProperty::custom(trimmed_part), None];
+            }
+            let lowered = trimmed_part.to_ascii_lowercase();
             if lowered == "none" {
                 [None, None]
             } else {
@@ -19420,12 +21786,18 @@ impl CascadeIdentity {
     pub(crate) fn value<'a>(
         &'a self,
         property: &str,
-        custom_properties: Option<&BTreeMap<String, String>>,
+        custom_properties: Option<&'a BTreeMap<String, String>>,
     ) -> Option<Cow<'a, str>> {
         let cutoff = self.all_cutoff();
         let mut best: Option<(&str, Specificity, usize, Cow<'a, str>)> = self
             .raw_entry(property, cutoff, custom_properties)
             .map(|(rank, order, value)| (property, rank, order, value));
+        if property.starts_with("--") {
+            return best.map(|(_, _, _, value)| value).or_else(|| {
+                let raw = custom_properties?.get(property)?;
+                resolve_custom_value(raw, custom_properties?)
+            });
+        }
         for &shorthand in covering_shorthands(property) {
             if let Some((rank, order, value)) = self.raw_entry(shorthand, cutoff, custom_properties)
                 && best
@@ -19583,6 +21955,7 @@ impl CascadeIdentity {
             "animation-timing-function",
             "animation-iteration-count",
             "animation-direction",
+            "animation-fill-mode",
         ]
         .into_iter()
         .filter_map(|property| {
@@ -19610,6 +21983,9 @@ struct AnimationBuilder {
     timing: Option<Timing>,
     iterations: Option<Option<f32>>,
     alternate: Option<bool>,
+    reverse: Option<bool>,
+    fill_backwards: Option<bool>,
+    fill_forwards: Option<bool>,
 }
 
 fn first_top_level_item(value: &str) -> &str {
@@ -19636,6 +22012,9 @@ impl AnimationBuilder {
                 self.timing = None;
                 self.iterations = None;
                 self.alternate = None;
+                self.reverse = None;
+                self.fill_backwards = None;
+                self.fill_forwards = None;
                 true
             }
             "animation-name" => {
@@ -19652,6 +22031,9 @@ impl AnimationBuilder {
                         timing: Timing::EASE,
                         iterations: Some(1.0),
                         alternate: false,
+                        reverse: false,
+                        fill_backwards: false,
+                        fill_forwards: false,
                     });
                 }
                 true
@@ -19708,10 +22090,52 @@ impl AnimationBuilder {
             "animation-direction" => {
                 if wide {
                     self.alternate = Some(false);
+                    self.reverse = Some(false);
                 } else {
                     match first_top_level_item(value).to_ascii_lowercase().as_str() {
-                        "alternate" | "alternate-reverse" => self.alternate = Some(true),
-                        "normal" | "reverse" => self.alternate = Some(false),
+                        "alternate" => {
+                            self.alternate = Some(true);
+                            self.reverse = Some(false);
+                        }
+                        "alternate-reverse" => {
+                            self.alternate = Some(true);
+                            self.reverse = Some(true);
+                        }
+                        "reverse" => {
+                            self.alternate = Some(false);
+                            self.reverse = Some(true);
+                        }
+                        "normal" => {
+                            self.alternate = Some(false);
+                            self.reverse = Some(false);
+                        }
+                        _ => {}
+                    }
+                }
+                true
+            }
+            "animation-fill-mode" => {
+                if wide {
+                    self.fill_backwards = Some(false);
+                    self.fill_forwards = Some(false);
+                } else {
+                    match first_top_level_item(value).to_ascii_lowercase().as_str() {
+                        "none" => {
+                            self.fill_backwards = Some(false);
+                            self.fill_forwards = Some(false);
+                        }
+                        "forwards" => {
+                            self.fill_backwards = Some(false);
+                            self.fill_forwards = Some(true);
+                        }
+                        "backwards" => {
+                            self.fill_backwards = Some(true);
+                            self.fill_forwards = Some(false);
+                        }
+                        "both" => {
+                            self.fill_backwards = Some(true);
+                            self.fill_forwards = Some(true);
+                        }
                         _ => {}
                     }
                 }
@@ -19737,6 +22161,15 @@ impl AnimationBuilder {
         }
         if let Some(alternate) = self.alternate {
             animation.alternate = alternate;
+        }
+        if let Some(reverse) = self.reverse {
+            animation.reverse = reverse;
+        }
+        if let Some(fill_backwards) = self.fill_backwards {
+            animation.fill_backwards = fill_backwards;
+        }
+        if let Some(fill_forwards) = self.fill_forwards {
+            animation.fill_forwards = fill_forwards;
         }
         Some(animation)
     }
@@ -19807,12 +22240,14 @@ fn resolve_custom_value_inner(
 
 fn find_var_function(value: &str) -> Option<usize> {
     let bytes = value.as_bytes();
-    let mut index = 3;
-    while index < bytes.len() {
-        if bytes[index] == b'(' && bytes[index - 3..index].eq_ignore_ascii_case(b"var") {
-            return Some(index - 3);
+    let mut pos = 3;
+    while pos < bytes.len() {
+        let rel = bytes[pos..].iter().position(|&b| b == b'(')?;
+        let open = pos + rel;
+        if bytes[open - 3..open].eq_ignore_ascii_case(b"var") {
+            return Some(open - 3);
         }
-        index += 1;
+        pos = open + 1;
     }
     None
 }
@@ -20043,18 +22478,35 @@ pub(crate) fn split_words(value: &str) -> Vec<&str> {
     let mut words = Vec::new();
     let mut depth = 0_usize;
     let mut start = None;
-    for (index, character) in value.char_indices() {
-        match character {
-            '(' => depth += 1,
-            ')' => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-        if character.is_whitespace() && depth == 0 {
-            if let Some(begin) = start.take() {
-                words.push(&value[begin..index]);
+    if value.is_ascii() {
+        for (index, &byte) in value.as_bytes().iter().enumerate() {
+            match byte {
+                b'(' => depth += 1,
+                b')' => depth = depth.saturating_sub(1),
+                _ => {}
             }
-        } else if start.is_none() {
-            start = Some(index);
+            if byte.is_ascii_whitespace() && depth == 0 {
+                if let Some(begin) = start.take() {
+                    words.push(&value[begin..index]);
+                }
+            } else if start.is_none() {
+                start = Some(index);
+            }
+        }
+    } else {
+        for (index, character) in value.char_indices() {
+            match character {
+                '(' => depth += 1,
+                ')' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            if character.is_whitespace() && depth == 0 {
+                if let Some(begin) = start.take() {
+                    words.push(&value[begin..index]);
+                }
+            } else if start.is_none() {
+                start = Some(index);
+            }
         }
     }
     if let Some(begin) = start {
@@ -20929,6 +23381,9 @@ mod tests {
             timing,
             iterations,
             alternate: false,
+            reverse: false,
+            fill_backwards: false,
+            fill_forwards: false,
         };
         let stepped = animation(Timing::Steps(2, StepPosition::End), None);
         assert_eq!(stepped.next_change(50), Some(150), "waits out the delay");

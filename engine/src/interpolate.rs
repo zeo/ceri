@@ -513,12 +513,27 @@ fn interpolate_border_radius(from: &str, to: &str, progress: f32) -> Option<Stri
     }
 }
 
+fn angle_to_deg(value: f32, unit: &str) -> Option<f32> {
+    match unit.to_ascii_lowercase().as_str() {
+        "deg" => Some(value),
+        "rad" => Some(value.to_degrees()),
+        "grad" => Some(value * 0.9),
+        "turn" => Some(value * 360.0),
+        "" if value == 0.0 => Some(0.0),
+        _ => None,
+    }
+}
+
+fn clean_zero(v: f32) -> f32 {
+    if v == 0.0 { 0.0 } else { v }
+}
+
 fn blend_numbers(
     (left, left_unit): (f32, &str),
     (right, right_unit): (f32, &str),
     progress: f32,
 ) -> Option<String> {
-    let mix = |left: f32, right: f32| left + (right - left) * progress;
+    let mix = |left: f32, right: f32| clean_zero(left + (right - left) * progress);
     if left_unit.eq_ignore_ascii_case(right_unit) {
         return Some(format!("{}{left_unit}", mix(left, right)));
     }
@@ -528,6 +543,12 @@ fn blend_numbers(
     }
     if right == 0.0 && right_unit.is_empty() {
         return Some(format!("{}{left_unit}", mix(left, 0.0)));
+    }
+    if let (Some(a), Some(b)) = (
+        angle_to_deg(left, left_unit),
+        angle_to_deg(right, right_unit),
+    ) {
+        return Some(format!("{}deg", mix(a, b)));
     }
     let is_length = |unit: &str| LENGTH_UNITS.contains(&unit.to_ascii_lowercase().as_str());
     if is_length(left_unit) && is_length(right_unit) {
@@ -916,6 +937,142 @@ fn parse_pos_word(word: &str, horizontal: bool) -> Option<(f32, &str)> {
             [Token::Number(n, u)] => Some((*n, *u)),
             _ => None,
         },
+    }
+}
+
+fn parse_length_pct_terms(value: &str) -> Option<(f32, f32)> {
+    let len = crate::css::parse_length(value.trim())?;
+    let terms = len.as_terms()?;
+    if terms.em != 0.0
+        || terms.rem != 0.0
+        || terms.viewport_width != 0.0
+        || terms.viewport_height != 0.0
+        || terms.zero_width != 0.0
+    {
+        return None;
+    }
+    Some((terms.px, terms.percent))
+}
+
+fn format_length_pct_terms(px: f32, pct: f32) -> String {
+    let px = clean_zero(px);
+    let pct = clean_zero(pct);
+    if pct.abs() < 1e-6 {
+        format!("{px}px")
+    } else if px.abs() < 1e-6 {
+        format!("{pct}%")
+    } else if pct < 0.0 {
+        format!("calc({px}px - {}%)", -pct)
+    } else {
+        format!("calc({px}px + {pct}%)")
+    }
+}
+
+fn interpolate_syntax_component(
+    component: &crate::css::SyntaxComponent,
+    from: &str,
+    to: &str,
+    progress: f32,
+) -> Option<String> {
+    use crate::css::SyntaxComponent;
+    let (from, to) = (from.trim(), to.trim());
+    match component {
+        SyntaxComponent::Number => {
+            let a = crate::css::parse_registered_number(from)?;
+            let b = crate::css::parse_registered_number(to)?;
+            Some(format!("{}", clean_zero(a + (b - a) * progress)))
+        }
+        SyntaxComponent::Integer => {
+            let a = crate::css::parse_registered_number(from)?;
+            let b = crate::css::parse_registered_number(to)?;
+            let rounded = (a + (b - a) * progress).round() as i64;
+            Some(format!("{rounded}"))
+        }
+        SyntaxComponent::Percentage => {
+            let a = crate::css::parse_registered_percentage(from)?;
+            let b = crate::css::parse_registered_percentage(to)?;
+            Some(format!("{}%", clean_zero(a + (b - a) * progress)))
+        }
+        SyntaxComponent::Angle => {
+            let a = crate::css::parse_registered_angle_deg(from)?;
+            let b = crate::css::parse_registered_angle_deg(to)?;
+            Some(format!("{}deg", clean_zero(a + (b - a) * progress)))
+        }
+        SyntaxComponent::Length => {
+            if let (Some((ax, ap)), Some((bx, bp))) =
+                (parse_length_pct_terms(from), parse_length_pct_terms(to))
+                && ap == 0.0
+                && bp == 0.0
+            {
+                return Some(format!("{}px", clean_zero(ax + (bx - ax) * progress)));
+            }
+            interpolate_tokens(from, to, progress)
+        }
+        SyntaxComponent::LengthPercentage => {
+            if let (Some((ax, ap)), Some((bx, bp))) =
+                (parse_length_pct_terms(from), parse_length_pct_terms(to))
+            {
+                return Some(format_length_pct_terms(
+                    ax + (bx - ax) * progress,
+                    ap + (bp - ap) * progress,
+                ));
+            }
+            interpolate_tokens(from, to, progress)
+        }
+        SyntaxComponent::Color => {
+            let start = Color::parse(from)?;
+            let end = Color::parse(to)?;
+            Some(color_text(premul_mix(start, end, progress)))
+        }
+        SyntaxComponent::TransformFunction => interpolate_transform(from, to, progress),
+        SyntaxComponent::Time => {
+            let a = crate::css::parse_registered_time_ms(from)?;
+            let b = crate::css::parse_registered_time_ms(to)?;
+            Some(format!("{}ms", clean_zero(a + (b - a) * progress)))
+        }
+        SyntaxComponent::CustomIdent | SyntaxComponent::Ident(_) => None,
+    }
+}
+
+pub(crate) fn interpolate_custom_property(
+    syntax: Option<&crate::css::PropertySyntax>,
+    from: &str,
+    to: &str,
+    progress: f32,
+) -> String {
+    let (from, to) = (from.trim(), to.trim());
+    if from == to {
+        return from.to_string();
+    }
+    let discrete = || if progress < 0.5 { from } else { to }.to_string();
+    let Some(syntax) = syntax else {
+        return discrete();
+    };
+    match syntax {
+        crate::css::PropertySyntax::Universal => discrete(),
+        crate::css::PropertySyntax::Component(comp) => {
+            interpolate_syntax_component(comp, from, to, progress).unwrap_or_else(discrete)
+        }
+        crate::css::PropertySyntax::Alternation(comps) => comps
+            .iter()
+            .find_map(|comp| interpolate_syntax_component(comp, from, to, progress))
+            .unwrap_or_else(discrete),
+        crate::css::PropertySyntax::List(comp, mult) => {
+            let (left, right, sep) = match mult {
+                crate::css::SyntaxMultiplier::Space => (split_words(from), split_words(to), " "),
+                crate::css::SyntaxMultiplier::Comma => {
+                    (split_top_level(from), split_top_level(to), ", ")
+                }
+            };
+            if left.len() != right.len() || left.is_empty() {
+                return discrete();
+            }
+            left.into_iter()
+                .zip(right)
+                .map(|(a, b)| interpolate_syntax_component(comp, a, b, progress))
+                .collect::<Option<Vec<_>>>()
+                .map_or_else(discrete, |parts| parts.join(sep))
+        }
     }
 }
 

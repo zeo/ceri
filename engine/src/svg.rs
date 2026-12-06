@@ -42,6 +42,9 @@ pub(crate) const PROPERTIES: &[&str] = &[
     "marker-end",
     "text-anchor",
     "dominant-baseline",
+    "color-interpolation-filters",
+    "flood-color",
+    "flood-opacity",
 ];
 
 // attributes of svg elements that act as author style below every author rule
@@ -67,6 +70,9 @@ pub(crate) fn presentation_attribute_name(name: &str) -> Option<&'static str> {
         "filter" => Some("filter"),
         "stop-color" => Some("stop-color"),
         "stop-opacity" => Some("stop-opacity"),
+        "flood-color" => Some("flood-color"),
+        "flood-opacity" => Some("flood-opacity"),
+        "color-interpolation-filters" => Some("color-interpolation-filters"),
         "marker" => Some("marker"),
         "marker-start" => Some("marker-start"),
         "marker-mid" => Some("marker-mid"),
@@ -112,6 +118,10 @@ struct SvgExtras {
     text_anchor: u8,
     // 0=auto/alphabetic, 1=middle, 2=central, 3=hanging, 4=text-top, 5=text-bottom
     dominant_baseline: u8,
+    // 0=auto, 1=srgb, 2=linearrgb
+    color_interpolation_filters: u8,
+    flood_color: Paint,
+    flood_opacity: f32,
 }
 
 impl Default for SvgExtras {
@@ -132,6 +142,9 @@ impl Default for SvgExtras {
             marker_end: 0,
             text_anchor: 0,
             dominant_baseline: 0,
+            color_interpolation_filters: 0,
+            flood_color: Paint::Color(Color::BLACK),
+            flood_opacity: 1.0,
         }
     }
 }
@@ -155,6 +168,9 @@ struct ExtrasKey {
     marker_end: u32,
     text_anchor: u8,
     dominant_baseline: u8,
+    color_interpolation_filters: u8,
+    flood_color: (u8, u32),
+    flood_opacity: u32,
 }
 
 fn color_bytes(color: Color) -> [u8; 4] {
@@ -187,6 +203,9 @@ fn extras_key(extras: SvgExtras) -> ExtrasKey {
         marker_end: extras.marker_end,
         text_anchor: extras.text_anchor,
         dominant_baseline: extras.dominant_baseline,
+        color_interpolation_filters: extras.color_interpolation_filters,
+        flood_color: paint_key(extras.flood_color),
+        flood_opacity: extras.flood_opacity.to_bits(),
     }
 }
 
@@ -481,6 +500,8 @@ fn inherited_extras(handle: u32) -> u32 {
     next.filter_url = 0;
     next.stop_color = Paint::Color(Color::BLACK);
     next.stop_opacity = 1.0;
+    next.flood_color = Paint::Color(Color::BLACK);
+    next.flood_opacity = 1.0;
     intern_extras(next)
 }
 
@@ -647,7 +668,23 @@ pub(crate) fn apply_property(
                 presentation.update_extras(|extras| extras.stop_color = paint);
             }
         }
-        "fill-opacity" | "stroke-opacity" | "stop-opacity" => {
+        "flood-color" => {
+            if let Some(paint) = parse_paint(value, current) {
+                presentation.update_extras(|extras| extras.flood_color = paint);
+            }
+        }
+        "color-interpolation-filters" => {
+            let mode = match keyword.as_str() {
+                "auto" => Some(0),
+                "srgb" => Some(1),
+                "linearrgb" => Some(2),
+                _ => None,
+            };
+            if let Some(mode) = mode {
+                presentation.update_extras(|extras| extras.color_interpolation_filters = mode);
+            }
+        }
+        "fill-opacity" | "stroke-opacity" | "stop-opacity" | "flood-opacity" => {
             let opacity = match value.strip_suffix('%') {
                 Some(percent) => parse_number(percent).map(|percent| percent / 100.0),
                 None => parse_number(value),
@@ -656,6 +693,9 @@ pub(crate) fn apply_property(
                 match property {
                     "fill-opacity" => presentation.fill_opacity = opacity,
                     "stroke-opacity" => presentation.stroke_opacity = opacity,
+                    "flood-opacity" => {
+                        presentation.update_extras(|extras| extras.flood_opacity = opacity)
+                    }
                     _ => presentation.update_extras(|extras| extras.stop_opacity = opacity),
                 }
             }
@@ -719,9 +759,22 @@ pub(crate) fn reset_property(presentation: &mut Presentation, from: &Presentatio
         "fill-opacity" => presentation.fill_opacity = from.fill_opacity,
         "stroke-opacity" => presentation.stroke_opacity = from.stroke_opacity,
         "vector-effect" => presentation.non_scaling_stroke = from.non_scaling_stroke,
-        "stroke-miterlimit" | "stroke-dasharray" | "stroke-dashoffset" | "clip-rule"
-        | "mask-type" | "stop-color" | "stop-opacity" | "marker" | "marker-start"
-        | "marker-mid" | "marker-end" | "text-anchor" | "dominant-baseline"
+        "stroke-miterlimit"
+        | "stroke-dasharray"
+        | "stroke-dashoffset"
+        | "clip-rule"
+        | "mask-type"
+        | "stop-color"
+        | "stop-opacity"
+        | "flood-color"
+        | "flood-opacity"
+        | "color-interpolation-filters"
+        | "marker"
+        | "marker-start"
+        | "marker-mid"
+        | "marker-end"
+        | "text-anchor"
+        | "dominant-baseline"
             if presentation.extras != 0 || from.extras != 0 =>
         {
             let source = from.extras();
@@ -733,6 +786,11 @@ pub(crate) fn reset_property(presentation: &mut Presentation, from: &Presentatio
                 "mask-type" => extras.mask_type_alpha = source.mask_type_alpha,
                 "stop-color" => extras.stop_color = source.stop_color,
                 "stop-opacity" => extras.stop_opacity = source.stop_opacity,
+                "flood-color" => extras.flood_color = source.flood_color,
+                "flood-opacity" => extras.flood_opacity = source.flood_opacity,
+                "color-interpolation-filters" => {
+                    extras.color_interpolation_filters = source.color_interpolation_filters;
+                }
                 "marker" => {
                     extras.marker_start = source.marker_start;
                     extras.marker_mid = source.marker_mid;
@@ -1812,6 +1870,40 @@ enum BlendMode {
     Screen,
     Darken,
     Lighten,
+    Overlay,
+    ColorDodge,
+    ColorBurn,
+    HardLight,
+    SoftLight,
+    Difference,
+    Exclusion,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ColorInterpolation {
+    #[default]
+    Auto,
+    SRgb,
+    LinearRgb,
+}
+
+impl ColorInterpolation {
+    fn from_code(code: u8) -> Self {
+        match code {
+            1 => Self::SRgb,
+            2 => Self::LinearRgb,
+            _ => Self::Auto,
+        }
+    }
+
+    fn parse_attr(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "srgb" => Some(Self::SRgb),
+            "linearrgb" => Some(Self::LinearRgb),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1819,11 +1911,13 @@ enum FilterOp {
     GaussianBlur {
         sigma_x: f32,
         sigma_y: f32,
+        edge_mode: crate::filter::EdgeMode,
     },
     DropShadow {
         dx: f32,
         dy: f32,
-        sigma: f32,
+        sigma_x: f32,
+        sigma_y: f32,
         color: Color,
     },
     Offset {
@@ -1850,7 +1944,19 @@ enum FilterOp {
 struct FilterPrimitive {
     input: Option<String>,
     result: Option<String>,
+    color_interpolation: ColorInterpolation,
+    subregion: Option<(Extent, Affine)>,
     op: FilterOp,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ForeignObjectItem {
+    pub(crate) node: NodeId,
+    pub(crate) width: f32,
+    pub(crate) height: f32,
+    pub(crate) transform: Affine,
+    pub(crate) clip: bool,
+    pub(crate) layout: Rc<crate::layout::LayoutBox>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1877,6 +1983,8 @@ enum Item {
         user_to_scene: Affine,
         children: Vec<Item>,
     },
+    // embedded html/css subtree laid out inside an svg <foreignObject>
+    ForeignObject(ForeignObjectItem),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1892,6 +2000,8 @@ pub(crate) struct Scene {
     // each shape's outline in its own user space, with that space's matrix; a use owns what
     // it copies
     outlines: Vec<(NodeId, Rc<[Segment]>, Affine)>,
+    // embedded foreignObject layout subtrees for dom box geometry queries
+    foreign_objects: Vec<ForeignObjectItem>,
 }
 
 pub(crate) fn invert(matrix: Affine) -> Option<Affine> {
@@ -1921,6 +2031,10 @@ impl Scene {
             .fold(None, |all, (_, path, matrix)| {
                 union(all, extent(path, multiply(into, *matrix)))
             })
+    }
+
+    pub(crate) fn foreign_objects(&self) -> &[ForeignObjectItem] {
+        &self.foreign_objects
     }
 }
 
@@ -2026,6 +2140,8 @@ fn extent_with_local(path: &[Segment], local: Option<Extent>, matrix: Affine) ->
 
 pub(crate) type StyleOf<'a> = &'a dyn Fn(NodeId, &Style, f32) -> (Style, f32);
 pub(crate) type StyleOfRc<'a> = &'a dyn Fn(NodeId, &Style, &SharedText, f32) -> (Rc<Style>, f32);
+pub(crate) type ForeignLayout<'a> =
+    &'a dyn Fn(NodeId, f32, f32, &Style, &SharedText, f32) -> Option<Rc<crate::layout::LayoutBox>>;
 
 #[derive(Clone, Copy)]
 struct Frame {
@@ -2038,6 +2154,7 @@ struct Frame {
 struct Walk<'a> {
     document: &'a Document,
     style_of: StyleOfRc<'a>,
+    foreign_layout: Option<ForeignLayout<'a>>,
     budget: usize,
     // use targets being expanded, so a reference back into itself stops
     using: Vec<NodeId>,
@@ -2048,6 +2165,7 @@ struct Walk<'a> {
     extents: Vec<(NodeId, Extent)>,
     frames: Vec<(NodeId, Affine)>,
     outlines: Vec<(NodeId, Rc<[Segment]>, Affine)>,
+    foreign_objects: Vec<ForeignObjectItem>,
     // the use element whose copy is being drawn, which owns the copied outlines
     use_owner: Option<NodeId>,
 }
@@ -2065,32 +2183,36 @@ pub(crate) fn build(
         let (style, size) = style_of(node, parent, font_size);
         (Rc::new(style), size)
     };
-    build_with_shared(
+    build_with_foreign(
         document,
         root,
         (root_style.0, &root_text, root_style.1),
         viewport,
         &adapter,
+        None,
     )
 }
 
-pub(crate) fn build_with_shared(
+pub(crate) fn build_with_foreign(
     document: &Document,
     root: NodeId,
     root_style: (&Style, &SharedText, f32),
     viewport: (f32, f32, f32, f32),
     style_of: StyleOfRc<'_>,
+    foreign_layout: Option<ForeignLayout<'_>>,
 ) -> Scene {
     let mut items = Vec::new();
     let mut extents = Vec::new();
     let mut frames = Vec::new();
     let mut outlines = Vec::new();
+    let mut foreign_objects = Vec::new();
     if let Some(element) = document.element(root)
         && let Some(view) = viewport_transform(element, (viewport.2, viewport.3))
     {
         let mut walk = Walk {
             document,
             style_of,
+            foreign_layout,
             budget: MAX_SCENE_ELEMENTS,
             using: Vec::new(),
             patterns: Vec::new(),
@@ -2098,6 +2220,7 @@ pub(crate) fn build_with_shared(
             extents: Vec::new(),
             frames: Vec::new(),
             outlines: Vec::new(),
+            foreign_objects: Vec::new(),
             use_owner: None,
         };
         let frame = Frame {
@@ -2110,6 +2233,7 @@ pub(crate) fn build_with_shared(
         extents = walk.extents;
         frames = walk.frames;
         outlines = walk.outlines;
+        foreign_objects = walk.foreign_objects;
     }
     Scene {
         viewport,
@@ -2117,6 +2241,7 @@ pub(crate) fn build_with_shared(
         extents,
         frames,
         outlines,
+        foreign_objects,
     }
 }
 
@@ -2250,6 +2375,69 @@ fn render(
             frame,
             target,
         ),
+        tag if tag.eq_ignore_ascii_case("foreignobject") => {
+            let x = length_attribute(element, "x", frame.size.0, font_size).unwrap_or(0.0);
+            let y = length_attribute(element, "y", frame.size.1, font_size).unwrap_or(0.0);
+            let width = style
+                .width
+                .resolve(frame.size.0, font_size)
+                .or_else(|| length_attribute(element, "width", frame.size.0, font_size))
+                .unwrap_or(0.0);
+            let height = style
+                .height
+                .resolve(frame.size.1, font_size)
+                .or_else(|| length_attribute(element, "height", frame.size.1, font_size))
+                .unwrap_or(0.0);
+            if width > 0.0
+                && height > 0.0
+                && let Some(layout_fn) = walk.foreign_layout
+            {
+                let fo_local: Extent = [x, y, x + width, y + height];
+                local_bbox = Some(fo_local);
+                let child_text = parent.1.child(&style);
+                if let Some(layout) = layout_fn(node, width, height, &style, &child_text, font_size)
+                {
+                    let fo_transform = multiply(frame.transform, translation(x, y));
+                    let item = ForeignObjectItem {
+                        node,
+                        width,
+                        height,
+                        transform: fo_transform,
+                        clip: style.overflow != crate::css::Overflow::Visible,
+                        layout,
+                    };
+                    if style.visibility == Visibility::Visible
+                        || has_visible_descendant(&item.layout)
+                    {
+                        target.push(Item::ForeignObject(item.clone()));
+                    }
+                    if walk.using.is_empty() {
+                        walk.foreign_objects.push(item);
+                    }
+                    let corners = [
+                        map(frame.transform, (x, y)),
+                        map(frame.transform, (x + width, y)),
+                        map(frame.transform, (x, y + height)),
+                        map(frame.transform, (x + width, y + height)),
+                    ];
+                    let min_x = corners.iter().map(|p| p.0).fold(f32::INFINITY, f32::min);
+                    let min_y = corners.iter().map(|p| p.1).fold(f32::INFINITY, f32::min);
+                    let max_x = corners
+                        .iter()
+                        .map(|p| p.0)
+                        .fold(f32::NEG_INFINITY, f32::max);
+                    let max_y = corners
+                        .iter()
+                        .map(|p| p.1)
+                        .fold(f32::NEG_INFINITY, f32::max);
+                    Some([min_x, min_y, max_x, max_y])
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
         tag => shape_path(element, frame.size, font_size).and_then(|(path, local)| {
             let shape_bbox = if has_effects
                 || matches!(style.svg.fill, Paint::Server(_))
@@ -3976,6 +4164,13 @@ fn build_mask(
 }
 
 fn parse_filter_color(element: &Element, style: &Style) -> Color {
+    let extras = style.svg.extras();
+    let style_flood = match extras.flood_color {
+        Paint::Color(c) => Some(c),
+        Paint::CurrentColor => Some(style.color),
+        Paint::None => Some(Color::transparent()),
+        Paint::Server(_) => None,
+    };
     let base = svg_attr(element, "flood-color")
         .and_then(|v| {
             let trimmed = v.trim();
@@ -3985,6 +4180,7 @@ fn parse_filter_color(element: &Element, style: &Style) -> Color {
                 crate::colors::parse(&trimmed.to_ascii_lowercase(), style.color)
             }
         })
+        .or(style_flood)
         .unwrap_or(Color::BLACK);
     let opacity = svg_attr(element, "flood-opacity")
         .and_then(|v| {
@@ -3994,7 +4190,7 @@ fn parse_filter_color(element: &Element, style: &Style) -> Color {
                 None => parse_number(trimmed),
             }
         })
-        .unwrap_or(1.0)
+        .unwrap_or(extras.flood_opacity)
         .clamp(0.0, 1.0);
     base.scale_alpha(opacity)
 }
@@ -4052,6 +4248,78 @@ fn svg_hue_rotate_matrix(degrees: f32) -> [f32; 20] {
 
 type BuiltFilter = (Vec<FilterPrimitive>, Option<(Extent, Affine)>);
 
+fn parse_primitive_subregion(
+    element: &Element,
+    primitive_bbox: bool,
+    frame: Frame,
+    local_bbox: Option<Extent>,
+    font_size: f32,
+) -> Option<(Extent, Affine)> {
+    if svg_attr(element, "x").is_none()
+        && svg_attr(element, "y").is_none()
+        && svg_attr(element, "width").is_none()
+        && svg_attr(element, "height").is_none()
+    {
+        return None;
+    }
+    if primitive_bbox {
+        let bbox = local_bbox?;
+        let bw = (bbox[2] - bbox[0]).max(0.0);
+        let bh = (bbox[3] - bbox[1]).max(0.0);
+        let x = svg_attr(element, "x")
+            .and_then(|v| parse_unit_coord(v, true, 1.0, font_size))
+            .unwrap_or(0.0);
+        let y = svg_attr(element, "y")
+            .and_then(|v| parse_unit_coord(v, true, 1.0, font_size))
+            .unwrap_or(0.0);
+        let w = svg_attr(element, "width")
+            .and_then(|v| parse_unit_coord(v, true, 1.0, font_size))
+            .unwrap_or(1.0)
+            .max(0.0);
+        let h = svg_attr(element, "height")
+            .and_then(|v| parse_unit_coord(v, true, 1.0, font_size))
+            .unwrap_or(1.0)
+            .max(0.0);
+        Some((
+            [
+                bbox[0] + x * bw,
+                bbox[1] + y * bh,
+                bbox[0] + (x + w) * bw,
+                bbox[1] + (y + h) * bh,
+            ],
+            frame.transform,
+        ))
+    } else {
+        let x = svg_attr(element, "x")
+            .and_then(|v| parse_unit_coord(v, false, frame.size.0, font_size))
+            .unwrap_or(f32::NEG_INFINITY);
+        let y = svg_attr(element, "y")
+            .and_then(|v| parse_unit_coord(v, false, frame.size.1, font_size))
+            .unwrap_or(f32::NEG_INFINITY);
+        let x1 = svg_attr(element, "width")
+            .and_then(|v| parse_unit_coord(v, false, frame.size.0, font_size))
+            .map(|w| {
+                if x.is_finite() {
+                    x + w.max(0.0)
+                } else {
+                    f32::INFINITY
+                }
+            })
+            .unwrap_or(f32::INFINITY);
+        let y1 = svg_attr(element, "height")
+            .and_then(|v| parse_unit_coord(v, false, frame.size.1, font_size))
+            .map(|h| {
+                if y.is_finite() {
+                    y + h.max(0.0)
+                } else {
+                    f32::INFINITY
+                }
+            })
+            .unwrap_or(f32::INFINITY);
+        Some(([x, y, x1, y1], frame.transform))
+    }
+}
+
 fn build_filter(
     walk: &mut Walk<'_>,
     handle: u32,
@@ -4071,6 +4339,14 @@ fn build_filter(
         .filter(|el| el.namespace == Namespace::Svg && el.name.eq_ignore_ascii_case("filter"))?;
     let (filter_style, filter_font) =
         (walk.style_of)(filter_node, parent_style.0, parent_style.1, parent_style.2);
+    let filter_text = parent_style.1.child(&filter_style);
+    let filter_cif = svg_attr(filter_el, "color-interpolation-filters")
+        .and_then(ColorInterpolation::parse_attr)
+        .unwrap_or_else(|| {
+            ColorInterpolation::from_code(filter_style.svg.extras().color_interpolation_filters)
+        });
+    let primitive_bbox = svg_attr(filter_el, "primitiveUnits")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("objectboundingbox"));
     let region = parse_box_region(filter_el, "filterUnits", frame, local_bbox, filter_font);
     let mut primitives = Vec::new();
     for child in walk.document.element_children(filter_node) {
@@ -4081,6 +4357,19 @@ fn build_filter(
         else {
             continue;
         };
+        let (prim_style, prim_font) =
+            (walk.style_of)(child, &filter_style, &filter_text, filter_font);
+        let prim_cif = svg_attr(el, "color-interpolation-filters")
+            .and_then(ColorInterpolation::parse_attr)
+            .unwrap_or_else(|| {
+                let code = prim_style.svg.extras().color_interpolation_filters;
+                if code != 0 {
+                    ColorInterpolation::from_code(code)
+                } else {
+                    filter_cif
+                }
+            });
+        let subregion = parse_primitive_subregion(el, primitive_bbox, frame, local_bbox, prim_font);
         let input = svg_attr(el, "in").map(|s| s.trim().to_string());
         let result = svg_attr(el, "result").map(|s| s.trim().to_string());
         let tag = el.name.to_ascii_lowercase();
@@ -4094,24 +4383,37 @@ fn build_filter(
                     &[sx, sy, ..] => (sx.max(0.0), sy.max(0.0)),
                     [] => (0.0, 0.0),
                 };
+                let edge_mode = match svg_attr(el, "edgeMode")
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .as_deref()
+                {
+                    Some("duplicate") => crate::filter::EdgeMode::Duplicate,
+                    Some("wrap") => crate::filter::EdgeMode::Wrap,
+                    _ => crate::filter::EdgeMode::None,
+                };
                 FilterOp::GaussianBlur {
                     sigma_x: sx,
                     sigma_y: sy,
+                    edge_mode,
                 }
             }
             "fedropshadow" => {
                 let dx = svg_attr(el, "dx").and_then(parse_number).unwrap_or(2.0);
                 let dy = svg_attr(el, "dy").and_then(parse_number).unwrap_or(2.0);
-                let sigma = svg_attr(el, "stdDeviation")
+                let nums = svg_attr(el, "stdDeviation")
                     .and_then(parse_numbers)
-                    .and_then(|v| v.first().copied())
-                    .unwrap_or(2.0)
-                    .max(0.0);
-                let color = parse_filter_color(el, &filter_style);
+                    .unwrap_or_default();
+                let (sigma_x, sigma_y) = match nums.as_slice() {
+                    &[s] => (s.max(0.0), s.max(0.0)),
+                    &[sx, sy, ..] => (sx.max(0.0), sy.max(0.0)),
+                    [] => (2.0, 2.0),
+                };
+                let color = parse_filter_color(el, &prim_style);
                 FilterOp::DropShadow {
                     dx,
                     dy,
-                    sigma,
+                    sigma_x,
+                    sigma_y,
                     color,
                 }
             }
@@ -4120,7 +4422,7 @@ fn build_filter(
                 dy: svg_attr(el, "dy").and_then(parse_number).unwrap_or(0.0),
             },
             "feflood" => FilterOp::Flood {
-                color: parse_filter_color(el, &filter_style),
+                color: parse_filter_color(el, &prim_style),
             },
             "fecolormatrix" => {
                 let kind = svg_attr(el, "type")
@@ -4175,6 +4477,13 @@ fn build_filter(
                     Some("screen") => BlendMode::Screen,
                     Some("darken") => BlendMode::Darken,
                     Some("lighten") => BlendMode::Lighten,
+                    Some("overlay") => BlendMode::Overlay,
+                    Some("color-dodge") => BlendMode::ColorDodge,
+                    Some("color-burn") => BlendMode::ColorBurn,
+                    Some("hard-light") => BlendMode::HardLight,
+                    Some("soft-light") => BlendMode::SoftLight,
+                    Some("difference") => BlendMode::Difference,
+                    Some("exclusion") => BlendMode::Exclusion,
                     _ => BlendMode::Normal,
                 };
                 FilterOp::Blend { in2, mode }
@@ -4194,7 +4503,13 @@ fn build_filter(
             }
             _ => continue,
         };
-        primitives.push(FilterPrimitive { input, result, op });
+        primitives.push(FilterPrimitive {
+            input,
+            result,
+            color_interpolation: prim_cif,
+            subregion,
+            op,
+        });
     }
     (!primitives.is_empty()).then_some((primitives, region))
 }
@@ -4303,17 +4618,194 @@ fn paint_items(items: &[Item], image: &mut Image, transform: Affine, fade: f32, 
                 let mut layer = Image::new(image.width, image.height);
                 paint_items(children, &mut layer, transform, 1.0, layers + 1);
                 let full = multiply(transform, *user_to_scene);
-                let scale = full[0].hypot(full[1]).max(full[2].hypot(full[3])).max(1e-3);
+                let scale_x = full[0].hypot(full[1]).max(1e-3);
+                let scale_y = full[2].hypot(full[3]).max(1e-3);
                 let filtered = run_svg_filter(
                     primitives,
                     &layer,
-                    scale,
+                    (scale_x, scale_y),
+                    transform,
                     region.and_then(|(ext, xform)| {
                         invert(multiply(transform, xform)).map(|inv| (ext, inv))
                     }),
                 );
                 blend_premul_onto_image(&filtered, image, fade);
             }
+            Item::ForeignObject(fo) => {
+                paint_foreign_object(fo, image, transform, fade);
+            }
+        }
+    }
+}
+
+fn has_visible_descendant(layout: &crate::layout::LayoutBox) -> bool {
+    layout.visible
+        || layout
+            .children
+            .iter()
+            .any(|child| has_visible_descendant(child))
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn paint_foreign_object(fo: &ForeignObjectItem, image: &mut Image, transform: Affine, fade: f32) {
+    if image.width == 0 || image.height == 0 || fo.width <= 0.0 || fo.height <= 0.0 || fade <= 0.0 {
+        return;
+    }
+    let full = multiply(transform, fo.transform);
+    let (origin, render_w, render_h) = if fo.clip {
+        ((0.0_f32, 0.0_f32), fo.width, fo.height)
+    } else {
+        let mut min_x = 0.0_f32;
+        let mut min_y = 0.0_f32;
+        let mut max_x = fo.width;
+        let mut max_y = fo.height;
+        fn expand_bounds(
+            b: &crate::layout::LayoutBox,
+            min_x: &mut f32,
+            min_y: &mut f32,
+            max_x: &mut f32,
+            max_y: &mut f32,
+        ) {
+            *min_x = min_x.min(b.rect.x);
+            *min_y = min_y.min(b.rect.y);
+            *max_x = max_x.max(b.rect.x + b.rect.width);
+            *max_y = max_y.max(b.rect.y + b.rect.height);
+            for child in &b.children {
+                expand_bounds(child, min_x, min_y, max_x, max_y);
+            }
+        }
+        expand_bounds(&fo.layout, &mut min_x, &mut min_y, &mut max_x, &mut max_y);
+        let pad_limit = 512.0;
+        min_x = min_x.clamp(-pad_limit, 0.0).floor();
+        min_y = min_y.clamp(-pad_limit, 0.0).floor();
+        max_x = max_x.clamp(fo.width, fo.width + pad_limit).ceil();
+        max_y = max_y.clamp(fo.height, fo.height + pad_limit).ceil();
+        (
+            (min_x, min_y),
+            (max_x - min_x).max(1.0),
+            (max_y - min_y).max(1.0),
+        )
+    };
+
+    let sx = full[0].hypot(full[1]);
+    let sy = full[2].hypot(full[3]);
+    let is_unit_translate = (full[0] - 1.0).abs() < 1e-4
+        && full[1].abs() < 1e-4
+        && full[2].abs() < 1e-4
+        && (full[3] - 1.0).abs() < 1e-4;
+    if is_unit_translate {
+        let rendered =
+            crate::paint::paint_subtree_image(&fo.layout, origin, render_w, render_h, 1.0);
+        let off_x = (full[4] + origin.0).round() as i32;
+        let off_y = (full[5] + origin.1).round() as i32;
+        let rw = rendered.width as usize;
+        for ry in 0..rendered.height as usize {
+            let dy = off_y + ry as i32;
+            if dy < 0 || dy >= image.height as i32 {
+                continue;
+            }
+            for rx in 0..rw {
+                let dx = off_x + rx as i32;
+                if dx < 0 || dx >= image.width as i32 {
+                    continue;
+                }
+                let color = rendered.pixels[ry * rw + rx];
+                if color.alpha > 0 {
+                    image.blend_pixel(dx, dy, color.scale_alpha(fade));
+                }
+            }
+        }
+        return;
+    }
+
+    let Some(inv) = invert(full) else {
+        return;
+    };
+    let render_scale = sx.max(sy).clamp(1.0, 4.0);
+    let rendered =
+        crate::paint::paint_subtree_image(&fo.layout, origin, render_w, render_h, render_scale);
+    if rendered.width == 0 || rendered.height == 0 {
+        return;
+    }
+    let corners = [
+        map(full, (origin.0, origin.1)),
+        map(full, (origin.0 + render_w, origin.1)),
+        map(full, (origin.0, origin.1 + render_h)),
+        map(full, (origin.0 + render_w, origin.1 + render_h)),
+    ];
+    let x0 = (corners
+        .iter()
+        .map(|p| p.0)
+        .fold(f32::INFINITY, f32::min)
+        .floor() as i32)
+        .max(0);
+    let y0 = (corners
+        .iter()
+        .map(|p| p.1)
+        .fold(f32::INFINITY, f32::min)
+        .floor() as i32)
+        .max(0);
+    let x1 = (corners
+        .iter()
+        .map(|p| p.0)
+        .fold(f32::NEG_INFINITY, f32::max)
+        .ceil() as i32)
+        .min(image.width as i32);
+    let y1 = (corners
+        .iter()
+        .map(|p| p.1)
+        .fold(f32::NEG_INFINITY, f32::max)
+        .ceil() as i32)
+        .min(image.height as i32);
+    let rw = rendered.width as usize;
+    let rh = rendered.height as usize;
+    let sample_premul = |ix: usize, iy: usize| -> [f32; 4] {
+        let c = rendered.pixels[iy * rw + ix];
+        let a = f32::from(c.alpha) * (1.0 / 255.0);
+        [
+            f32::from(c.red) * (1.0 / 255.0) * a,
+            f32::from(c.green) * (1.0 / 255.0) * a,
+            f32::from(c.blue) * (1.0 / 255.0) * a,
+            a,
+        ]
+    };
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let local = map(inv, (x as f32 + 0.5, y as f32 + 0.5));
+            let lx = local.0 - origin.0;
+            let ly = local.1 - origin.1;
+            if lx < 0.0 || ly < 0.0 || lx >= render_w || ly >= render_h {
+                continue;
+            }
+            let fx = (lx * render_scale - 0.5).clamp(0.0, (rw - 1) as f32);
+            let fy = (ly * render_scale - 0.5).clamp(0.0, (rh - 1) as f32);
+            let ix0 = fx.floor() as usize;
+            let iy0 = fy.floor() as usize;
+            let ix1 = (ix0 + 1).min(rw - 1);
+            let iy1 = (iy0 + 1).min(rh - 1);
+            let tx = fx - ix0 as f32;
+            let ty = fy - iy0 as f32;
+            let p00 = sample_premul(ix0, iy0);
+            let p10 = sample_premul(ix1, iy0);
+            let p01 = sample_premul(ix0, iy1);
+            let p11 = sample_premul(ix1, iy1);
+            let mut out = [0.0_f32; 4];
+            for c in 0..4 {
+                let top = p00[c] + (p10[c] - p00[c]) * tx;
+                let bot = p01[c] + (p11[c] - p01[c]) * tx;
+                out[c] = top + (bot - top) * ty;
+            }
+            if out[3] <= 1e-5 {
+                continue;
+            }
+            let inv_a = 1.0 / out[3];
+            let straight = Color {
+                red: (out[0] * inv_a * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
+                green: (out[1] * inv_a * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
+                blue: (out[2] * inv_a * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
+                alpha: (out[3] * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
+            };
+            image.blend_pixel(x, y, straight.scale_alpha(fade));
         }
     }
 }
@@ -4408,10 +4900,160 @@ fn source_alpha_of(source_graphic: &[u8]) -> Vec<u8> {
     out
 }
 
+fn blend_channel_separable(mode: BlendMode, cs: f32, cb: f32) -> f32 {
+    match mode {
+        BlendMode::Normal => cs,
+        BlendMode::Multiply => cs * cb,
+        BlendMode::Screen => cs + cb - cs * cb,
+        BlendMode::Darken => cs.min(cb),
+        BlendMode::Lighten => cs.max(cb),
+        BlendMode::Overlay => {
+            if cb <= 0.5 {
+                2.0 * cb * cs
+            } else {
+                1.0 - 2.0 * (1.0 - cb) * (1.0 - cs)
+            }
+        }
+        BlendMode::HardLight => {
+            if cs <= 0.5 {
+                2.0 * cb * cs
+            } else {
+                1.0 - 2.0 * (1.0 - cb) * (1.0 - cs)
+            }
+        }
+        BlendMode::ColorDodge => {
+            if cb <= 0.0 {
+                0.0
+            } else if cs >= 1.0 {
+                1.0
+            } else {
+                (cb / (1.0 - cs)).min(1.0)
+            }
+        }
+        BlendMode::ColorBurn => {
+            if cb >= 1.0 {
+                1.0
+            } else if cs <= 0.0 {
+                0.0
+            } else {
+                1.0 - ((1.0 - cb) / cs).min(1.0)
+            }
+        }
+        BlendMode::SoftLight => {
+            if cs <= 0.5 {
+                cb - (1.0 - 2.0 * cs) * cb * (1.0 - cb)
+            } else {
+                let d = if cb <= 0.25 {
+                    ((16.0 * cb - 12.0) * cb + 4.0) * cb
+                } else {
+                    cb.sqrt()
+                };
+                cb + (2.0 * cs - 1.0) * (d - cb)
+            }
+        }
+        BlendMode::Difference => (cb - cs).abs(),
+        BlendMode::Exclusion => cb + cs - 2.0 * cb * cs,
+    }
+}
+
+fn blend_premul_pixel(mode: BlendMode, p1: [f32; 4], p2: [f32; 4]) -> [f32; 4] {
+    let a1 = p1[3].clamp(0.0, 1.0);
+    let a2 = p2[3].clamp(0.0, 1.0);
+    let out_a = (a1 + a2 - a1 * a2).clamp(0.0, 1.0);
+    let mut out = [0.0_f32; 4];
+    for c in 0..3 {
+        let c1 = p1[c].clamp(0.0, 1.0);
+        let c2 = p2[c].clamp(0.0, 1.0);
+        let v = match mode {
+            BlendMode::Normal => c1 + c2 * (1.0 - a1),
+            BlendMode::Multiply => (1.0 - a1) * c2 + (1.0 - a2) * c1 + c1 * c2,
+            BlendMode::Screen => c1 + c2 - c1 * c2,
+            BlendMode::Darken => (c1 + (1.0 - a1) * c2).min(c2 + (1.0 - a2) * c1),
+            BlendMode::Lighten => (c1 + (1.0 - a1) * c2).max(c2 + (1.0 - a2) * c1),
+            _ => {
+                let cs = if a1 > 1e-6 {
+                    (c1 / a1).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let cb = if a2 > 1e-6 {
+                    (c2 / a2).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let b = blend_channel_separable(mode, cs, cb);
+                (1.0 - a1) * c2 + (1.0 - a2) * c1 + a1 * a2 * b
+            }
+        };
+        out[c] = v.clamp(0.0, 1.0);
+    }
+    out[3] = out_a;
+    out
+}
+
+fn clip_buffer_to_region(buf: &mut [u8], width: usize, height: usize, region: (Extent, Affine)) {
+    let (ext, inv) = region;
+    for y in 0..height {
+        for x in 0..width {
+            let p = map(inv, (x as f32 + 0.5, y as f32 + 0.5));
+            if p.0 < ext[0] || p.0 > ext[2] || p.1 < ext[1] || p.1 > ext[3] {
+                let i = (y * width + x) * 4;
+                buf[i..i + 4].fill(0);
+            }
+        }
+    }
+}
+
+fn region_pixel_bounds(
+    region: Option<(Extent, Affine)>,
+    width: usize,
+    height: usize,
+) -> (usize, usize, usize, usize) {
+    let Some((ext, inv)) = region else {
+        return (0, 0, width, height);
+    };
+    let Some(fwd) = invert(inv) else {
+        return (0, 0, width, height);
+    };
+    let corners = [
+        map(fwd, (ext[0], ext[1])),
+        map(fwd, (ext[2], ext[1])),
+        map(fwd, (ext[0], ext[3])),
+        map(fwd, (ext[2], ext[3])),
+    ];
+    let x0 = (corners
+        .iter()
+        .map(|p| p.0)
+        .fold(f32::INFINITY, f32::min)
+        .floor() as isize)
+        .clamp(0, width as isize) as usize;
+    let y0 = (corners
+        .iter()
+        .map(|p| p.1)
+        .fold(f32::INFINITY, f32::min)
+        .floor() as isize)
+        .clamp(0, height as isize) as usize;
+    let x1 = (corners
+        .iter()
+        .map(|p| p.0)
+        .fold(f32::NEG_INFINITY, f32::max)
+        .ceil() as isize)
+        .clamp(x0 as isize, width as isize) as usize;
+    let y1 = (corners
+        .iter()
+        .map(|p| p.1)
+        .fold(f32::NEG_INFINITY, f32::max)
+        .ceil() as isize)
+        .clamp(y0 as isize, height as isize) as usize;
+    (x0, y0, x1, y1)
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
 fn run_svg_filter(
     primitives: &[FilterPrimitive],
     source: &Image,
-    scale: f32,
+    (scale_x, scale_y): (f32, f32),
+    scene_transform: Affine,
     region_inv: Option<(Extent, Affine)>,
 ) -> Vec<u8> {
     let width = source.width as usize;
@@ -4430,33 +5072,95 @@ fn run_svg_filter(
             }
         };
     for primitive in primitives {
+        let use_linear = primitive.color_interpolation == ColorInterpolation::LinearRgb;
+        let prim_region_inv = primitive.subregion.and_then(|(ext, xform)| {
+            invert(multiply(scene_transform, xform)).map(|inv| (ext, inv))
+        });
         let mut out = match &primitive.op {
-            FilterOp::GaussianBlur { sigma_x, sigma_y } => {
+            FilterOp::GaussianBlur {
+                sigma_x,
+                sigma_y,
+                edge_mode,
+            } => {
                 let mut buf = resolve_input(primitive.input.as_deref(), &last, &named);
-                crate::filter::blur_xy(&mut buf, (width, height), sigma_x * scale, sigma_y * scale);
+                let sx = sigma_x * scale_x;
+                let sy = sigma_y * scale_y;
+                if *edge_mode != crate::filter::EdgeMode::None {
+                    let (x0, y0, x1, y1) =
+                        region_pixel_bounds(prim_region_inv.or(region_inv), width, height);
+                    let rw = x1 - x0;
+                    let rh = y1 - y0;
+                    if rw > 0 && rh > 0 {
+                        let mut sub = vec![0_u8; rw * rh * 4];
+                        for y in 0..rh {
+                            let src_start = ((y0 + y) * width + x0) * 4;
+                            let dst_start = y * rw * 4;
+                            sub[dst_start..dst_start + rw * 4]
+                                .copy_from_slice(&buf[src_start..src_start + rw * 4]);
+                        }
+                        if use_linear {
+                            let mut lin = crate::filter::premul_srgb_to_linear_f32(&sub);
+                            crate::filter::blur_xy_linear(&mut lin, (rw, rh), sx, sy, *edge_mode);
+                            sub = crate::filter::premul_linear_f32_to_srgb(&lin);
+                        } else {
+                            crate::filter::blur_xy_edge(&mut sub, (rw, rh), sx, sy, *edge_mode);
+                        }
+                        buf.fill(0);
+                        for y in 0..rh {
+                            let dst_start = ((y0 + y) * width + x0) * 4;
+                            let src_start = y * rw * 4;
+                            buf[dst_start..dst_start + rw * 4]
+                                .copy_from_slice(&sub[src_start..src_start + rw * 4]);
+                        }
+                    }
+                } else if use_linear {
+                    let mut lin = crate::filter::premul_srgb_to_linear_f32(&buf);
+                    crate::filter::blur_xy_linear(&mut lin, (width, height), sx, sy, *edge_mode);
+                    buf = crate::filter::premul_linear_f32_to_srgb(&lin);
+                } else {
+                    crate::filter::blur_xy_edge(&mut buf, (width, height), sx, sy, *edge_mode);
+                }
                 buf
             }
             FilterOp::DropShadow {
                 dx,
                 dy,
-                sigma,
+                sigma_x,
+                sigma_y,
                 color,
             } => {
                 let mut buf = resolve_input(primitive.input.as_deref(), &last, &named);
-                let shift = ((dx * scale).round() as isize, (dy * scale).round() as isize);
-                crate::filter::apply_drop_shadow(
-                    &mut buf,
-                    (width, height),
-                    shift,
-                    sigma * scale,
-                    *color,
+                let shift = (
+                    (dx * scale_x).round() as isize,
+                    (dy * scale_y).round() as isize,
                 );
+                if use_linear {
+                    let mut lin = crate::filter::premul_srgb_to_linear_f32(&buf);
+                    crate::filter::apply_drop_shadow_linear(
+                        &mut lin,
+                        (width, height),
+                        shift,
+                        sigma_x * scale_x,
+                        sigma_y * scale_y,
+                        *color,
+                    );
+                    buf = crate::filter::premul_linear_f32_to_srgb(&lin);
+                } else {
+                    crate::filter::apply_drop_shadow_xy(
+                        &mut buf,
+                        (width, height),
+                        shift,
+                        sigma_x * scale_x,
+                        sigma_y * scale_y,
+                        *color,
+                    );
+                }
                 buf
             }
             FilterOp::Offset { dx, dy } => {
                 let src = resolve_input(primitive.input.as_deref(), &last, &named);
-                let shift_x = (dx * scale).round() as isize;
-                let shift_y = (dy * scale).round() as isize;
+                let shift_x = (dx * scale_x).round() as isize;
+                let shift_y = (dy * scale_y).round() as isize;
                 let mut buf = vec![0_u8; total_bytes];
                 for y in 0..height {
                     let sy = y as isize - shift_y;
@@ -4491,104 +5195,158 @@ fn run_svg_filter(
             }
             FilterOp::ColorMatrix(matrix) => {
                 let mut buf = resolve_input(primitive.input.as_deref(), &last, &named);
-                crate::filter::apply_color_matrix(&mut buf, matrix);
+                if use_linear {
+                    let mut lin = crate::filter::premul_srgb_to_linear_f32(&buf);
+                    crate::filter::apply_color_matrix_linear(&mut lin, matrix);
+                    buf = crate::filter::premul_linear_f32_to_srgb(&lin);
+                } else {
+                    crate::filter::apply_color_matrix(&mut buf, matrix);
+                }
                 buf
             }
             FilterOp::Composite { in2, op, k } => {
                 let in1 = resolve_input(primitive.input.as_deref(), &last, &named);
                 let in2 = resolve_input(in2.as_deref(), &last, &named);
-                let mut buf = vec![0_u8; total_bytes];
-                for ((dst, p1), p2) in buf
-                    .as_chunks_mut::<4>()
-                    .0
-                    .iter_mut()
-                    .zip(in1.as_chunks::<4>().0)
-                    .zip(in2.as_chunks::<4>().0)
-                {
-                    let a1 = f32::from(p1[3]) / 255.0;
-                    let a2 = f32::from(p2[3]) / 255.0;
-                    for c in 0..4 {
-                        let c1 = f32::from(p1[c]) / 255.0;
-                        let c2 = f32::from(p2[c]) / 255.0;
-                        let v = match op {
-                            CompositeOp::Over => c1 + c2 * (1.0 - a1),
-                            CompositeOp::In => c1 * a2,
-                            CompositeOp::Out => c1 * (1.0 - a2),
-                            CompositeOp::Atop => c1 * a2 + c2 * (1.0 - a1),
-                            CompositeOp::Xor => c1 * (1.0 - a2) + c2 * (1.0 - a1),
-                            CompositeOp::Arithmetic => {
-                                k[0] * c1 * c2 + k[1] * c1 + k[2] * c2 + k[3]
+                if use_linear {
+                    let l1 = crate::filter::premul_srgb_to_linear_f32(&in1);
+                    let l2 = crate::filter::premul_srgb_to_linear_f32(&in2);
+                    let mut out_lin = vec![[0.0_f32; 4]; l1.len()];
+                    for ((dst, p1), p2) in out_lin.iter_mut().zip(&l1).zip(&l2) {
+                        let a1 = p1[3];
+                        let a2 = p2[3];
+                        for c in 0..4 {
+                            let c1 = p1[c];
+                            let c2 = p2[c];
+                            dst[c] = match op {
+                                CompositeOp::Over => c1 + c2 * (1.0 - a1),
+                                CompositeOp::In => c1 * a2,
+                                CompositeOp::Out => c1 * (1.0 - a2),
+                                CompositeOp::Atop => c1 * a2 + c2 * (1.0 - a1),
+                                CompositeOp::Xor => c1 * (1.0 - a2) + c2 * (1.0 - a1),
+                                CompositeOp::Arithmetic => {
+                                    k[0] * c1 * c2 + k[1] * c1 + k[2] * c2 + k[3]
+                                }
                             }
-                        };
-                        dst[c] = (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                            .clamp(0.0, 1.0);
+                        }
                     }
+                    crate::filter::premul_linear_f32_to_srgb(&out_lin)
+                } else {
+                    let mut buf = vec![0_u8; total_bytes];
+                    for ((dst, p1), p2) in buf
+                        .as_chunks_mut::<4>()
+                        .0
+                        .iter_mut()
+                        .zip(in1.as_chunks::<4>().0)
+                        .zip(in2.as_chunks::<4>().0)
+                    {
+                        let a1 = f32::from(p1[3]) / 255.0;
+                        let a2 = f32::from(p2[3]) / 255.0;
+                        for c in 0..4 {
+                            let c1 = f32::from(p1[c]) / 255.0;
+                            let c2 = f32::from(p2[c]) / 255.0;
+                            let v = match op {
+                                CompositeOp::Over => c1 + c2 * (1.0 - a1),
+                                CompositeOp::In => c1 * a2,
+                                CompositeOp::Out => c1 * (1.0 - a2),
+                                CompositeOp::Atop => c1 * a2 + c2 * (1.0 - a1),
+                                CompositeOp::Xor => c1 * (1.0 - a2) + c2 * (1.0 - a1),
+                                CompositeOp::Arithmetic => {
+                                    k[0] * c1 * c2 + k[1] * c1 + k[2] * c2 + k[3]
+                                }
+                            };
+                            dst[c] = (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                        }
+                    }
+                    buf
                 }
-                buf
             }
             FilterOp::Blend { in2, mode } => {
                 let in1 = resolve_input(primitive.input.as_deref(), &last, &named);
                 let in2 = resolve_input(in2.as_deref(), &last, &named);
-                let mut buf = vec![0_u8; total_bytes];
-                for ((dst, p1), p2) in buf
-                    .as_chunks_mut::<4>()
-                    .0
-                    .iter_mut()
-                    .zip(in1.as_chunks::<4>().0)
-                    .zip(in2.as_chunks::<4>().0)
-                {
-                    let a1 = f32::from(p1[3]) / 255.0;
-                    let a2 = f32::from(p2[3]) / 255.0;
-                    let out_a = (a1 + a2 - a1 * a2).clamp(0.0, 1.0);
-                    for c in 0..3 {
-                        let c1 = f32::from(p1[c]) / 255.0;
-                        let c2 = f32::from(p2[c]) / 255.0;
-                        let v = match mode {
-                            BlendMode::Normal => c1 + c2 * (1.0 - a1),
-                            BlendMode::Multiply => (1.0 - a1) * c2 + (1.0 - a2) * c1 + c1 * c2,
-                            BlendMode::Screen => c1 + c2 - c1 * c2,
-                            BlendMode::Darken => (c1 + (1.0 - a1) * c2).min(c2 + (1.0 - a2) * c1),
-                            BlendMode::Lighten => (c1 + (1.0 - a1) * c2).max(c2 + (1.0 - a2) * c1),
-                        };
-                        dst[c] = (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                if use_linear {
+                    let l1 = crate::filter::premul_srgb_to_linear_f32(&in1);
+                    let l2 = crate::filter::premul_srgb_to_linear_f32(&in2);
+                    let mut out_lin = vec![[0.0_f32; 4]; l1.len()];
+                    for ((dst, &p1), &p2) in out_lin.iter_mut().zip(&l1).zip(&l2) {
+                        *dst = blend_premul_pixel(*mode, p1, p2);
                     }
-                    dst[3] = (out_a * 255.0 + 0.5) as u8;
-                }
-                buf
-            }
-            FilterOp::Merge(nodes) => {
-                let mut buf = vec![0_u8; total_bytes];
-                for node_in in nodes {
-                    let src = resolve_input(node_in.as_deref(), &last, &named);
-                    for (dst, p) in buf
+                    crate::filter::premul_linear_f32_to_srgb(&out_lin)
+                } else {
+                    let mut buf = vec![0_u8; total_bytes];
+                    for ((dst, p1), p2) in buf
                         .as_chunks_mut::<4>()
                         .0
                         .iter_mut()
-                        .zip(src.as_chunks::<4>().0)
+                        .zip(in1.as_chunks::<4>().0)
+                        .zip(in2.as_chunks::<4>().0)
                     {
-                        let sa = u32::from(p[3]);
-                        if sa == 0 {
-                            continue;
-                        }
-                        let inv = 255 - sa;
+                        let f1 = [
+                            f32::from(p1[0]) / 255.0,
+                            f32::from(p1[1]) / 255.0,
+                            f32::from(p1[2]) / 255.0,
+                            f32::from(p1[3]) / 255.0,
+                        ];
+                        let f2 = [
+                            f32::from(p2[0]) / 255.0,
+                            f32::from(p2[1]) / 255.0,
+                            f32::from(p2[2]) / 255.0,
+                            f32::from(p2[3]) / 255.0,
+                        ];
+                        let res = blend_premul_pixel(*mode, f1, f2);
                         for c in 0..4 {
-                            dst[c] = (u32::from(p[c]) + (u32::from(dst[c]) * inv + 127) / 255)
-                                .min(255) as u8;
+                            dst[c] = (res[c] * 255.0 + 0.5) as u8;
                         }
                     }
+                    buf
                 }
-                buf
+            }
+            FilterOp::Merge(nodes) => {
+                if use_linear {
+                    let mut acc = vec![[0.0_f32; 4]; width * height];
+                    for node_in in nodes {
+                        let src = resolve_input(node_in.as_deref(), &last, &named);
+                        let lin = crate::filter::premul_srgb_to_linear_f32(&src);
+                        for (dst, p) in acc.iter_mut().zip(&lin) {
+                            let inv = 1.0 - p[3];
+                            for c in 0..4 {
+                                dst[c] = (p[c] + dst[c] * inv).clamp(0.0, 1.0);
+                            }
+                        }
+                    }
+                    crate::filter::premul_linear_f32_to_srgb(&acc)
+                } else {
+                    let mut buf = vec![0_u8; total_bytes];
+                    for node_in in nodes {
+                        let src = resolve_input(node_in.as_deref(), &last, &named);
+                        for (dst, p) in buf
+                            .as_chunks_mut::<4>()
+                            .0
+                            .iter_mut()
+                            .zip(src.as_chunks::<4>().0)
+                        {
+                            let sa = u32::from(p[3]);
+                            if sa == 0 {
+                                continue;
+                            }
+                            let inv = 255 - sa;
+                            for c in 0..4 {
+                                dst[c] = (u32::from(p[c]) + (u32::from(dst[c]) * inv + 127) / 255)
+                                    .min(255) as u8;
+                            }
+                        }
+                    }
+                    buf
+                }
             }
         };
-        if let Some((ext, inv)) = region_inv {
-            for y in 0..height {
-                for x in 0..width {
-                    let p = map(inv, (x as f32 + 0.5, y as f32 + 0.5));
-                    if p.0 < ext[0] || p.0 > ext[2] || p.1 < ext[1] || p.1 > ext[3] {
-                        let i = (y * width + x) * 4;
-                        out[i..i + 4].fill(0);
-                    }
-                }
-            }
+        if let Some(sub) = primitive.subregion
+            && let Some(inv) = invert(multiply(scene_transform, sub.1))
+        {
+            clip_buffer_to_region(&mut out, width, height, (sub.0, inv));
+        }
+        if let Some(region) = region_inv {
+            clip_buffer_to_region(&mut out, width, height, region);
         }
         if let Some(name) = &primitive.result {
             named.insert(name.clone(), out.clone());

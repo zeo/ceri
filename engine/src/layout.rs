@@ -239,6 +239,8 @@ pub struct LayoutDocument {
     pub(crate) prose_selections: Vec<ProseSpan>,
     // fonts active when this layout was built, so hit-testing sees loaded @font-face faces
     pub(crate) fonts: Option<LayoutFonts>,
+    // true when scroll-driven animations depend on scroll container offsets
+    pub(crate) has_scroll_timeline: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1832,12 +1834,25 @@ pub fn layout_with_state(
             root_font,
         );
     }
+    let has_scroll_timeline =
+        stylesheet.has_scroll_timelines() || document.has_inline_scroll_timeline();
+    if has_scroll_timeline && !style_state.reduced_motion {
+        resolve_scroll_driven_animations(
+            &mut root,
+            document,
+            stylesheet,
+            effective_viewport,
+            style_state,
+            root_font,
+        );
+    }
     LayoutDocument {
         viewport,
         root,
         images: Vec::new(),
         prose_selections: Vec::new(),
         fonts: Some(LayoutFonts(crate::font::active_fonts())),
+        has_scroll_timeline,
     }
 }
 
@@ -1979,7 +1994,7 @@ fn style_of_box(
     root_font: f32,
     node: NodeId,
     generated: Option<PseudoElement>,
-) -> Option<(Style, ParentStyle)> {
+) -> Option<(Rc<Style>, ParentStyle)> {
     match generated {
         Some(pseudo) => {
             let parent =
@@ -1989,7 +2004,7 @@ fn style_of_box(
                 node,
                 generated: Some((pseudo, "")),
             };
-            let style = stylesheet.style_for(subject.style_context(&parent, style_state));
+            let style = stylesheet.style_for_rc(subject.style_context(&parent, style_state));
             Some((style, parent))
         }
         None => {
@@ -2001,7 +2016,7 @@ fn style_of_box(
                 root_font,
             );
             let subject = Subject::new(document, node);
-            let style = stylesheet.style_for(subject.style_context(&parent, style_state));
+            let style = stylesheet.style_for_rc(subject.style_context(&parent, style_state));
             Some((style, parent))
         }
     }
@@ -2682,13 +2697,15 @@ fn align_from_self(
     }
 }
 
+#[cfg_attr(debug_assertions, inline(never))]
 fn layout_anchor_candidate(
     ctx: &mut AnchorPassContext<'_>,
     target: &AnchoredTarget,
     parent_style: &ParentStyle,
-    mut cand_style: Style,
+    base_style: &Style,
     cand_data: &crate::css::AnchorStyleData,
-) -> Option<(LayoutBox, bool, Option<usize>)> {
+) -> Option<(Box<LayoutBox>, bool, Option<usize>)> {
+    let mut cand_style = Box::new(*base_style);
     let font_size = cand_style
         .font_size
         .resolve(parent_style.font_size, parent_style.font_size)
@@ -2770,7 +2787,8 @@ fn layout_anchor_candidate(
         // lay out against explicit layout_cb so fixed candidates align in visual coords directly
         cand_style.position = Position::Absolute;
     }
-    let mut laid_out = layout_element_fresh(ElementLayoutInput {
+    let pre_style_rc = Rc::new(*cand_style);
+    let mut laid_out = Box::new(layout_element_fresh(ElementLayoutInput {
         node: subject,
         containing_x: 0.0,
         containing_y: 0.0,
@@ -2788,8 +2806,8 @@ fn layout_anchor_candidate(
             style_state: ctx.style_state,
             track_viewport: false,
         },
-        pre_style: Some((Rc::new(cand_style), true)),
-    })?;
+        pre_style: Some((Rc::clone(&pre_style_rc), true)),
+    })?);
     laid_out.position = saved_position;
     flush_child_shifts(&mut laid_out, (0.0, 0.0));
 
@@ -2885,14 +2903,14 @@ fn hide_layout_subtree(layout: &mut LayoutBox) {
     }
 }
 
-fn replace_at_path(root: &mut LayoutBox, path: &[usize], replacement: LayoutBox) {
+fn replace_at_path(root: &mut LayoutBox, path: &[usize], replacement: Box<LayoutBox>) {
     let Some((&first, rest)) = path.split_first() else {
-        *root = replacement;
+        *root = *replacement;
         return;
     };
     if let Some(slot) = root.children.get_mut(first) {
         if rest.is_empty() {
-            *slot = Rc::new(replacement);
+            *slot = Rc::from(replacement);
         } else {
             replace_at_path(Rc::make_mut(slot), rest, replacement);
         }
@@ -2960,32 +2978,17 @@ fn resolve_anchor_positioning(
 }
 
 #[cfg_attr(debug_assertions, inline(never))]
-fn resolve_single_anchor_target(
-    root: &mut LayoutBox,
-    ctx: &mut AnchorPassContext<'_>,
-    target: AnchoredTarget,
-) {
-    let Some((base_style, parent_style)) = style_of_box(
-        ctx.document,
-        ctx.stylesheet,
-        ctx.style_state,
-        ctx.root_font,
-        target.node,
-        target.generated,
-    ) else {
-        return;
-    };
-    let Some(base_handle) = base_style.anchor else {
-        return;
-    };
-    let base_data = (*base_handle.data()).clone();
-
+fn collect_anchor_candidates(
+    stylesheet: &Stylesheet,
+    target: &AnchoredTarget,
+    base_style: &Style,
+    base_data: &crate::css::AnchorStyleData,
+) -> Vec<(Box<Style>, crate::css::AnchorStyleData)> {
     let mut candidates: Vec<(Box<Style>, crate::css::AnchorStyleData)> =
         Vec::with_capacity(1 + base_data.try_fallbacks.len());
-    candidates.push((Box::new(base_style), base_data.clone()));
-
+    candidates.push((Box::new(*base_style), base_data.clone()));
     for fallback in &base_data.try_fallbacks {
-        let mut cand_style = Box::new(base_style);
+        let mut cand_style = Box::new(*base_style);
         let mut cand_data = base_data.clone();
         let valid = match fallback {
             crate::css::PositionTryFallback::Area(area) => {
@@ -2997,10 +3000,7 @@ fn resolve_single_anchor_target(
             crate::css::PositionTryFallback::Option { name, tactics } => {
                 let applied = match name {
                     Some(rule_name) => {
-                        if ctx
-                            .stylesheet
-                            .apply_position_try(&mut cand_style, rule_name)
-                        {
+                        if stylesheet.apply_position_try(&mut cand_style, rule_name) {
                             cand_data = cand_style
                                 .anchor
                                 .map(|h| (*h.data()).clone())
@@ -3031,8 +3031,18 @@ fn resolve_single_anchor_target(
             candidates.push((cand_style, cand_data));
         }
     }
+    candidates
+}
 
-    let order = base_data.try_order;
+#[cfg_attr(debug_assertions, inline(never))]
+fn order_anchor_candidates(
+    ctx: &mut AnchorPassContext<'_>,
+    target: &AnchoredTarget,
+    base_style: &Style,
+    parent_style: &ParentStyle,
+    order: crate::css::PositionTryOrder,
+    candidates: &[(Box<Style>, crate::css::AnchorStyleData)],
+) -> Vec<usize> {
     let mut ordered_indices: Vec<usize> = (0..candidates.len()).collect();
     if order != crate::css::PositionTryOrder::Normal && candidates.len() > 1 {
         let font_size = base_style
@@ -3043,7 +3053,7 @@ fn resolve_single_anchor_target(
         let scores: Vec<f32> = candidates
             .iter()
             .map(|(style, data)| {
-                let (imcb, _, _, _) = evaluate_candidate_imcb(ctx, &target, style, data, font_size);
+                let (imcb, _, _, _) = evaluate_candidate_imcb(ctx, target, style, data, font_size);
                 match order {
                     crate::css::PositionTryOrder::Normal => 0.0,
                     crate::css::PositionTryOrder::MostWidth => imcb.width,
@@ -3072,13 +3082,45 @@ fn resolve_single_anchor_target(
                 .then_with(|| a.cmp(&b))
         });
     }
+    ordered_indices
+}
 
-    let mut base_result: Option<(LayoutBox, bool, Option<usize>)> = None;
-    let mut chosen: Option<(LayoutBox, bool, Option<usize>)> = None;
+#[cfg_attr(debug_assertions, inline(never))]
+fn resolve_single_anchor_target(
+    root: &mut LayoutBox,
+    ctx: &mut AnchorPassContext<'_>,
+    target: AnchoredTarget,
+) {
+    let Some((base_style, parent_style)) = style_of_box(
+        ctx.document,
+        ctx.stylesheet,
+        ctx.style_state,
+        ctx.root_font,
+        target.node,
+        target.generated,
+    ) else {
+        return;
+    };
+    let Some(base_handle) = base_style.anchor else {
+        return;
+    };
+    let base_data = (*base_handle.data()).clone();
+    let candidates = collect_anchor_candidates(ctx.stylesheet, &target, &base_style, &base_data);
+    let ordered_indices = order_anchor_candidates(
+        ctx,
+        &target,
+        &base_style,
+        &parent_style,
+        base_data.try_order,
+        &candidates,
+    );
+
+    let mut base_result: Option<(Box<LayoutBox>, bool, Option<usize>)> = None;
+    let mut chosen: Option<(Box<LayoutBox>, bool, Option<usize>)> = None;
     for idx in ordered_indices {
         let (cand_style, cand_data) = &candidates[idx];
         if let Some(res) =
-            layout_anchor_candidate(ctx, &target, &parent_style, **cand_style, cand_data)
+            layout_anchor_candidate(ctx, &target, &parent_style, cand_style, cand_data)
         {
             if res.1 {
                 chosen = Some(res);
@@ -3092,7 +3134,7 @@ fn resolve_single_anchor_target(
     let Some((mut final_box, fits, anchor_idx)) = chosen.or_else(|| {
         base_result.or_else(|| {
             let (s, d) = &candidates[0];
-            layout_anchor_candidate(ctx, &target, &parent_style, **s, d)
+            layout_anchor_candidate(ctx, &target, &parent_style, s, d)
         })
     }) else {
         return;
@@ -3137,6 +3179,626 @@ fn resolve_single_anchor_target(
         final_box.creates_stacking_context = true;
     }
     replace_at_path(root, &target.path, final_box);
+}
+
+#[derive(Clone, Copy)]
+struct ScrollerRecord {
+    scrollport: Rect,
+    scroll_content: Size,
+    scroll_offset: (f32, f32),
+    writing_mode: crate::css::WritingMode,
+}
+
+struct NamedScrollRecord {
+    data: Rc<crate::css::ScrollTimelineData>,
+    node: NodeId,
+    scroller_idx: usize,
+}
+
+struct NamedViewRecord {
+    data: Rc<crate::css::ScrollTimelineData>,
+    node: NodeId,
+    scroller_idx: usize,
+    subject_rect: Rect,
+    font_size: f32,
+}
+
+struct ScrollAnimTarget {
+    node: NodeId,
+    path_start: usize,
+    path_len: usize,
+    nearest_scroller: usize,
+    self_scroller: Option<usize>,
+    rect: Rect,
+    font_size: f32,
+    data: Rc<crate::css::ScrollTimelineData>,
+}
+
+#[derive(Default)]
+struct ScrollTimelineScratch {
+    scrollers: Vec<ScrollerRecord>,
+    named_scroll: Vec<NamedScrollRecord>,
+    named_view: Vec<NamedViewRecord>,
+    scopes: Vec<(NodeId, Rc<crate::css::ScrollTimelineData>)>,
+    targets: Vec<ScrollAnimTarget>,
+    progress: Vec<(NodeId, f32)>,
+    path: Vec<usize>,
+    path_arena: Vec<usize>,
+    paint_targets: Vec<(NodeId, usize, usize, Rc<Style>, ParentStyle)>,
+}
+
+impl ScrollTimelineScratch {
+    fn clear(&mut self) {
+        self.scrollers.clear();
+        self.named_scroll.clear();
+        self.named_view.clear();
+        self.scopes.clear();
+        self.targets.clear();
+        self.progress.clear();
+        self.path.clear();
+        self.path_arena.clear();
+        self.paint_targets.clear();
+    }
+}
+
+thread_local! {
+    static SCROLL_TIMELINE_SCRATCH: std::cell::RefCell<ScrollTimelineScratch> =
+        std::cell::RefCell::new(ScrollTimelineScratch::default());
+}
+
+fn is_scroll_container_box(layout: &LayoutBox) -> bool {
+    layout.is_document()
+        || matches!(layout.overflow, Overflow::Auto | Overflow::Hidden)
+        || matches!(layout.overflow_axes[0], Overflow::Auto | Overflow::Hidden)
+        || matches!(layout.overflow_axes[1], Overflow::Auto | Overflow::Hidden)
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+#[allow(clippy::too_many_arguments)]
+fn collect_scroll_timelines(
+    layout: &LayoutBox,
+    document: &Document,
+    stylesheet: &Stylesheet,
+    style_state: &StyleState,
+    root_font: f32,
+    nearest_scroller: usize,
+    scratch: &mut ScrollTimelineScratch,
+) {
+    let mut self_scroller = None;
+    let mut active_scroller = nearest_scroller;
+    let mut box_wm = crate::css::WritingMode::HorizontalTb;
+
+    let style_opt = if !layout.is_document() && !layout.tag.starts_with("::") {
+        style_of_box(
+            document,
+            stylesheet,
+            style_state,
+            root_font,
+            layout.node,
+            None,
+        )
+        .map(|(s, _)| s)
+    } else {
+        None
+    };
+    if let Some(style) = &style_opt {
+        box_wm = style.writing_mode;
+    }
+
+    if is_scroll_container_box(layout) {
+        let scrollport = scrollbar_metrics(layout).scrollport;
+        let idx = scratch.scrollers.len();
+        scratch.scrollers.push(ScrollerRecord {
+            scrollport,
+            scroll_content: layout.scroll_content,
+            scroll_offset: layout.scroll_offset,
+            writing_mode: box_wm,
+        });
+        self_scroller = Some(idx);
+        active_scroller = idx;
+    }
+    let effective_self_scroller = self_scroller
+        .or_else(|| (layout.tag == "html" && !scratch.scrollers.is_empty()).then_some(0));
+
+    if let Some(style) = &style_opt
+        && let Some(handle) = style.scroll_timeline
+    {
+        let data = handle.data();
+        if data.scroll_timeline_name.is_some()
+            && let Some(sc_idx) = effective_self_scroller
+        {
+            scratch.named_scroll.push(NamedScrollRecord {
+                data: Rc::clone(&data),
+                node: layout.node,
+                scroller_idx: sc_idx,
+            });
+        }
+        if data.view_timeline_name.is_some() {
+            scratch.named_view.push(NamedViewRecord {
+                data: Rc::clone(&data),
+                node: layout.node,
+                scroller_idx: nearest_scroller,
+                subject_rect: layout.rect,
+                font_size: layout.font_size,
+            });
+        }
+        if data.timeline_scope.is_some() {
+            scratch.scopes.push((layout.node, Rc::clone(&data)));
+        }
+        if data
+            .animation_timeline
+            .as_ref()
+            .is_some_and(|tl| !matches!(tl, crate::css::AnimationTimeline::Auto))
+        {
+            let path_start = scratch.path_arena.len();
+            scratch.path_arena.extend_from_slice(&scratch.path);
+            let path_len = scratch.path.len();
+            scratch.targets.push(ScrollAnimTarget {
+                node: layout.node,
+                path_start,
+                path_len,
+                nearest_scroller,
+                self_scroller: effective_self_scroller,
+                rect: layout.rect,
+                font_size: layout.font_size,
+                data,
+            });
+        }
+    }
+
+    for (index, child) in layout.children.iter().enumerate() {
+        scratch.path.push(index);
+        collect_scroll_timelines(
+            child,
+            document,
+            stylesheet,
+            style_state,
+            root_font,
+            active_scroller,
+            scratch,
+        );
+        scratch.path.pop();
+    }
+}
+
+fn eval_scroll_progress(
+    scroller: ScrollerRecord,
+    axis: crate::css::TimelineAxis,
+    range: crate::css::AnimationRange,
+    font_size: f32,
+) -> f32 {
+    let horiz = axis.is_horizontal(scroller.writing_mode);
+    let (sp_size, sc_size, scroll_pos) = if horiz {
+        (
+            scroller.scrollport.width,
+            scroller.scroll_content.width,
+            scroller.scroll_offset.0,
+        )
+    } else {
+        (
+            scroller.scrollport.height,
+            scroller.scroll_content.height,
+            scroller.scroll_offset.1,
+        )
+    };
+    let max_scroll = (sc_size - sp_size).max(0.0);
+    if max_scroll <= 0.0 {
+        return f32::NAN;
+    }
+    let start_px = range
+        .start
+        .offset
+        .map_or(0.0, |len| len.resolve(max_scroll, font_size).unwrap_or(0.0));
+    let end_px = range.end.offset.map_or(max_scroll, |len| {
+        len.resolve(max_scroll, font_size).unwrap_or(max_scroll)
+    });
+    let span = end_px - start_px;
+    if span.abs() < 1e-6 {
+        if scroll_pos < start_px { -1.0 } else { 1.0 }
+    } else {
+        (scroll_pos - start_px) / span
+    }
+}
+
+fn eval_view_progress(
+    scroller: ScrollerRecord,
+    subject_rect: Rect,
+    axis: crate::css::TimelineAxis,
+    inset: [crate::css::ViewInset; 2],
+    range: crate::css::AnimationRange,
+    font_size: f32,
+) -> f32 {
+    use crate::css::TimelineRangeName;
+    let horiz = axis.is_horizontal(scroller.writing_mode);
+    let (sp_origin, sp_size, scroll_pos, subj_vis_start, subj_size) = if horiz {
+        (
+            scroller.scrollport.x,
+            scroller.scrollport.width,
+            scroller.scroll_offset.0,
+            subject_rect.x,
+            subject_rect.width,
+        )
+    } else {
+        (
+            scroller.scrollport.y,
+            scroller.scrollport.height,
+            scroller.scroll_offset.1,
+            subject_rect.y,
+            subject_rect.height,
+        )
+    };
+    // recover subject position in scroller content coordinates before scroll translation
+    let s = subj_vis_start - sp_origin + scroll_pos;
+    let h = subj_size;
+    let start_inset = inset[0].resolve(sp_size, font_size);
+    let end_inset = inset[1].resolve(sp_size, font_size);
+    let eff_start = end_inset;
+    let eff_end = sp_size - start_inset;
+
+    let range_bounds = |name: TimelineRangeName| -> (f32, f32) {
+        match name {
+            TimelineRangeName::Normal | TimelineRangeName::Cover => {
+                (s - eff_end, s + h - eff_start)
+            }
+            TimelineRangeName::Entry => (s - eff_end, (s + h - eff_end).min(s - eff_start)),
+            TimelineRangeName::Exit => ((s - eff_start).max(s + h - eff_end), s + h - eff_start),
+            TimelineRangeName::Contain => {
+                let a = s + h - eff_end;
+                let b = s - eff_start;
+                (a.min(b), a.max(b))
+            }
+            TimelineRangeName::EntryCrossing => (s - eff_end, s + h - eff_end),
+            TimelineRangeName::ExitCrossing => (s - eff_start, s + h - eff_start),
+        }
+    };
+    let resolve_point = |point: crate::css::AnimationRangePoint, default_frac: f32| -> f32 {
+        let (r0, r1) = range_bounds(point.name);
+        let r_span = r1 - r0;
+        let offset_px = point.offset.map_or(default_frac * r_span, |len| {
+            len.resolve(r_span, font_size)
+                .unwrap_or(default_frac * r_span)
+        });
+        r0 + offset_px
+    };
+    let start_px = resolve_point(range.start, 0.0);
+    let end_px = resolve_point(range.end, 1.0);
+    let span = end_px - start_px;
+    if span.abs() < 1e-6 {
+        if scroll_pos < start_px { -1.0 } else { 1.0 }
+    } else {
+        (scroll_pos - start_px) / span
+    }
+}
+
+enum NamedTimelineMatch {
+    Scroll(usize, crate::css::TimelineAxis),
+    View(
+        usize,
+        Rect,
+        crate::css::TimelineAxis,
+        [crate::css::ViewInset; 2],
+        f32,
+    ),
+}
+
+fn lookup_named_on_node(
+    node: NodeId,
+    name: &str,
+    named_scroll: &[NamedScrollRecord],
+    named_view: &[NamedViewRecord],
+) -> Option<NamedTimelineMatch> {
+    if let Some(rec) = named_scroll
+        .iter()
+        .rev()
+        .find(|r| r.node == node && r.data.scroll_timeline_name.as_deref() == Some(name))
+    {
+        return Some(NamedTimelineMatch::Scroll(
+            rec.scroller_idx,
+            rec.data.scroll_timeline_axis,
+        ));
+    }
+    if let Some(rec) = named_view
+        .iter()
+        .rev()
+        .find(|r| r.node == node && r.data.view_timeline_name.as_deref() == Some(name))
+    {
+        return Some(NamedTimelineMatch::View(
+            rec.scroller_idx,
+            rec.subject_rect,
+            rec.data.view_timeline_axis,
+            rec.data.view_timeline_inset,
+            rec.font_size,
+        ));
+    }
+    None
+}
+
+fn find_named_timeline(
+    document: &Document,
+    target_node: NodeId,
+    name: &str,
+    scratch: &ScrollTimelineScratch,
+) -> Option<NamedTimelineMatch> {
+    for cur in std::iter::once(target_node).chain(document.ancestors(target_node)) {
+        if let Some(found) =
+            lookup_named_on_node(cur, name, &scratch.named_scroll, &scratch.named_view)
+        {
+            return Some(found);
+        }
+        // check preceding siblings in tree order per css scroll-driven animations §3.4
+        if let Some(parent) = document.parent(cur) {
+            let siblings = document.children(parent);
+            if let Some(pos) = siblings.iter().position(|&c| c == cur) {
+                for &sib in siblings[..pos].iter().rev() {
+                    if let Some(found) =
+                        lookup_named_on_node(sib, name, &scratch.named_scroll, &scratch.named_view)
+                    {
+                        return Some(found);
+                    }
+                }
+            }
+        }
+        // check timeline-scope declared on this ancestor
+        if scratch.scopes.iter().any(|(scope_node, data)| {
+            *scope_node == cur
+                && match data.timeline_scope.as_ref() {
+                    Some(crate::css::TimelineScope::All) => true,
+                    Some(crate::css::TimelineScope::Named(names)) => {
+                        names.iter().any(|n| n == name)
+                    }
+                    None => false,
+                }
+        }) {
+            if let Some(rec) = scratch.named_scroll.iter().find(|r| {
+                r.data.scroll_timeline_name.as_deref() == Some(name)
+                    && document.is_inclusive_ancestor(cur, r.node)
+            }) {
+                return Some(NamedTimelineMatch::Scroll(
+                    rec.scroller_idx,
+                    rec.data.scroll_timeline_axis,
+                ));
+            }
+            if let Some(rec) = scratch.named_view.iter().find(|r| {
+                r.data.view_timeline_name.as_deref() == Some(name)
+                    && document.is_inclusive_ancestor(cur, r.node)
+            }) {
+                return Some(NamedTimelineMatch::View(
+                    rec.scroller_idx,
+                    rec.subject_rect,
+                    rec.data.view_timeline_axis,
+                    rec.data.view_timeline_inset,
+                    rec.font_size,
+                ));
+            }
+        }
+    }
+    None
+}
+
+fn box_mut_at_path<'a>(root: &'a mut LayoutBox, path: &[usize]) -> Option<&'a mut LayoutBox> {
+    let mut cur = root;
+    for &idx in path {
+        let slot = cur.children.get_mut(idx)?;
+        cur = Rc::make_mut(slot);
+    }
+    Some(cur)
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn patch_scroll_target_box(
+    layout: &mut LayoutBox,
+    base_style: &Style,
+    next_style: &Style,
+    parent_opacity: f32,
+) {
+    let font_size = layout.font_size;
+    let width = layout.rect.width;
+    let height = layout.rect.height;
+    let widths = layout.border.widths;
+    let old_dx = base_style
+        .translate
+        .0
+        .resolve(width, font_size)
+        .unwrap_or(0.0);
+    let old_dy = base_style
+        .translate
+        .1
+        .resolve(height, font_size)
+        .unwrap_or(0.0);
+    layout.visual_offset.0 -= old_dx;
+    layout.visual_offset.1 -= old_dy;
+    layout.opacity = next_style.opacity * parent_opacity;
+    layout.background = next_style.background;
+    layout.backgrounds = next_style.layers();
+    layout.border = BoxBorder {
+        widths,
+        ..BoxBorder::of(next_style)
+    };
+    layout.outline = box_outline(next_style);
+    layout.shadows = resolve_shadows(next_style.shadows, width, font_size);
+    layout.creates_stacking_context = creates_stacking_context(next_style) || layout.opacity < 1.0;
+    layout.preserve_3d = preserves_3d(next_style, layout.opacity);
+    layout.transform = None;
+    apply_transform(layout, next_style, font_size);
+}
+
+#[cold]
+#[inline(never)]
+fn resolve_scroll_driven_animations(
+    root: &mut LayoutBox,
+    document: &Document,
+    stylesheet: &Stylesheet,
+    effective_viewport: Size,
+    style_state: &StyleState,
+    root_font: f32,
+) {
+    // borrow reusable thread-local scratch so repeated scroll frames allocate no heap garbage
+    let mut needs_full_relayout = false;
+    let mut _guard: Option<crate::css::ScrollTimelineGuard> = None;
+
+    SCROLL_TIMELINE_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        scratch.clear();
+        collect_scroll_timelines(
+            root,
+            document,
+            stylesheet,
+            style_state,
+            root_font,
+            0,
+            &mut scratch,
+        );
+        if scratch.targets.is_empty() || scratch.scrollers.is_empty() {
+            return;
+        }
+        for idx in 0..scratch.targets.len() {
+            let target = &scratch.targets[idx];
+            let target_node = target.node;
+            let range = target.data.animation_range.unwrap_or_default();
+            let progress = match target.data.animation_timeline.as_ref() {
+                None
+                | Some(crate::css::AnimationTimeline::None)
+                | Some(crate::css::AnimationTimeline::Auto) => f32::NAN,
+                Some(crate::css::AnimationTimeline::Scroll { source, axis }) => {
+                    let sc_idx = match source {
+                        crate::css::ScrollSource::Root => Some(0),
+                        crate::css::ScrollSource::SelfElement => target.self_scroller,
+                        crate::css::ScrollSource::Nearest => Some(target.nearest_scroller),
+                    };
+                    match sc_idx.and_then(|i| scratch.scrollers.get(i).copied()) {
+                        Some(sc) => eval_scroll_progress(sc, *axis, range, target.font_size),
+                        None => f32::NAN,
+                    }
+                }
+                Some(crate::css::AnimationTimeline::View { axis, inset }) => {
+                    match scratch.scrollers.get(target.nearest_scroller).copied() {
+                        Some(sc) => eval_view_progress(
+                            sc,
+                            target.rect,
+                            *axis,
+                            *inset,
+                            range,
+                            target.font_size,
+                        ),
+                        None => f32::NAN,
+                    }
+                }
+                Some(crate::css::AnimationTimeline::Named(name)) => {
+                    match find_named_timeline(document, target_node, name, &scratch) {
+                        Some(NamedTimelineMatch::Scroll(sc_idx, axis)) => scratch
+                            .scrollers
+                            .get(sc_idx)
+                            .copied()
+                            .map_or(f32::NAN, |sc| {
+                                eval_scroll_progress(sc, axis, range, target.font_size)
+                            }),
+                        Some(NamedTimelineMatch::View(
+                            sc_idx,
+                            subj_rect,
+                            axis,
+                            inset,
+                            subj_font,
+                        )) => scratch
+                            .scrollers
+                            .get(sc_idx)
+                            .copied()
+                            .map_or(f32::NAN, |sc| {
+                                eval_view_progress(sc, subj_rect, axis, inset, range, subj_font)
+                            }),
+                        None => f32::NAN,
+                    }
+                }
+            };
+            scratch.progress.push((target_node, progress));
+        }
+        let mut all_paint_only = true;
+        for target in &scratch.targets {
+            if !stylesheet.scroll_animation_paint_only(document, target.node, style_state) {
+                all_paint_only = false;
+                break;
+            }
+        }
+        _guard = Some(crate::css::ScrollTimelineGuard::install(&scratch.progress));
+        if all_paint_only {
+            for idx in 0..scratch.targets.len() {
+                let (node, path_start, path_len) = {
+                    let target = &scratch.targets[idx];
+                    (target.node, target.path_start, target.path_len)
+                };
+                if let Some((base_style, parent_style)) =
+                    style_of_box(document, stylesheet, style_state, root_font, node, None)
+                {
+                    scratch.paint_targets.push((
+                        node,
+                        path_start,
+                        path_len,
+                        base_style,
+                        parent_style,
+                    ));
+                } else {
+                    all_paint_only = false;
+                    break;
+                }
+            }
+        }
+        if all_paint_only && !scratch.paint_targets.is_empty() {
+            let _fresh_styles = crate::css::memoize_styles();
+            let path_arena = &scratch.path_arena;
+            for &(node, path_start, path_len, ref base_style, ref parent_style) in
+                &scratch.paint_targets
+            {
+                let next_style = stylesheet.style_for_rc(
+                    Subject::new(document, node).style_context(parent_style, style_state),
+                );
+                let path = &path_arena[path_start..path_start + path_len];
+                if let Some(target_box) = box_mut_at_path(root, path) {
+                    patch_scroll_target_box(
+                        target_box,
+                        base_style,
+                        &next_style,
+                        parent_style.opacity,
+                    );
+                }
+            }
+        } else {
+            needs_full_relayout = true;
+        }
+    });
+
+    if !needs_full_relayout {
+        return;
+    }
+
+    // layout-affecting or custom-property scroll animation: re-run children with progress active
+    let _fresh_styles = crate::css::memoize_styles();
+    let _answers = keep_answers(document, stylesheet, style_state);
+    root.children = layout_document_children(
+        document,
+        stylesheet,
+        effective_viewport,
+        style_state,
+        root.scroll_offset,
+    );
+    let flags = child_flags(&root.children);
+    root.has_sticky = flags.has_sticky;
+    root.has_stacking_descendant = flags.has_stacking_descendant;
+    root.has_backdrop_filter = flags.has_backdrop_filter;
+    root.has_blend_descendant = flags.has_blend_descendant;
+    root.has_blend_subtree = flags.has_blend_subtree;
+    root.has_auto_visibility = flags.has_auto_visibility;
+    root.has_anchor_data = flags.has_anchor_data;
+    flush_child_shifts(root, (0.0, 0.0));
+    finalize_scroll(root, ResolvedEdges::default(), style_state);
+    if root.has_anchor_data {
+        resolve_anchor_positioning(
+            root,
+            document,
+            stylesheet,
+            effective_viewport,
+            style_state,
+            root_font,
+        );
+    }
 }
 
 fn layout_document_children(
@@ -4876,13 +5538,14 @@ fn collect_node_boxes(
         });
     }
     if let Some(scene) = &layout.svg {
+        let svg_origin = (layout.rect.x + offset.0, layout.rect.y + offset.1);
         for (node, [left, top, right, bottom]) in &scene.extents {
             if *node != target {
                 continue;
             }
             let rect = Rect {
-                x: layout.rect.x + offset.0 + left,
-                y: layout.rect.y + offset.1 + top,
+                x: svg_origin.0 + left,
+                y: svg_origin.1 + top,
                 width: right - left,
                 height: bottom - top,
             };
@@ -4897,6 +5560,35 @@ fn collect_node_boxes(
                     height: rect.height,
                 },
             });
+        }
+        for fo in scene.foreign_objects() {
+            let (fo_offset, fo_transform) =
+                foreign_object_geometry_space(svg_origin, fo.transform, transform);
+            for run in &fo.layout.text {
+                if run.node != Some(target) {
+                    continue;
+                }
+                let rect = Rect {
+                    x: run.x + fo_offset.0,
+                    y: run.y + fo_offset.1,
+                    width: run.width,
+                    height: run.font_size * 1.25,
+                };
+                found.push(BoxGeometry {
+                    rect,
+                    client: transformed_client_rect(rect, fo_transform),
+                    border: ResolvedEdges::default(),
+                    position: Position::Static,
+                    scrollport: rect,
+                    scroll_size: Size {
+                        width: rect.width,
+                        height: rect.height,
+                    },
+                });
+            }
+            for child in &fo.layout.children {
+                collect_node_boxes(child, fo_offset, fo_transform, target, found);
+            }
         }
     }
     for run in &layout.text {
@@ -4975,24 +5667,56 @@ fn index_boxes(
         });
     }
     // what an svg draws has no boxes of its own, so its elements are measured by their shapes
-    for (node, [left, top, right, bottom]) in layout.svg.iter().flat_map(|scene| &scene.extents) {
-        let rect = Rect {
-            x: layout.rect.x + offset.0 + left,
-            y: layout.rect.y + offset.1 + top,
-            width: right - left,
-            height: bottom - top,
-        };
-        index.entry(*node).or_default().push(BoxGeometry {
-            rect,
-            client: client(rect),
-            border: ResolvedEdges::default(),
-            position: Position::Static,
-            scrollport: rect,
-            scroll_size: Size {
-                width: rect.width,
-                height: rect.height,
-            },
-        });
+    if let Some(scene) = &layout.svg {
+        let svg_origin = (layout.rect.x + offset.0, layout.rect.y + offset.1);
+        for (node, [left, top, right, bottom]) in &scene.extents {
+            let rect = Rect {
+                x: svg_origin.0 + left,
+                y: svg_origin.1 + top,
+                width: right - left,
+                height: bottom - top,
+            };
+            index.entry(*node).or_default().push(BoxGeometry {
+                rect,
+                client: client(rect),
+                border: ResolvedEdges::default(),
+                position: Position::Static,
+                scrollport: rect,
+                scroll_size: Size {
+                    width: rect.width,
+                    height: rect.height,
+                },
+            });
+        }
+        for fo in scene.foreign_objects() {
+            let (fo_offset, fo_transform) =
+                foreign_object_geometry_space(svg_origin, fo.transform, transform);
+            for run in &fo.layout.text {
+                let Some(node) = run.node else {
+                    continue;
+                };
+                let rect = Rect {
+                    x: run.x + fo_offset.0,
+                    y: run.y + fo_offset.1,
+                    width: run.width,
+                    height: run.font_size * 1.25,
+                };
+                index.entry(node).or_default().push(BoxGeometry {
+                    rect,
+                    client: transformed_client_rect(rect, fo_transform),
+                    border: ResolvedEdges::default(),
+                    position: Position::Static,
+                    scrollport: rect,
+                    scroll_size: Size {
+                        width: rect.width,
+                        height: rect.height,
+                    },
+                });
+            }
+            for child in &fo.layout.children {
+                index_boxes(child, fo_offset, fo_transform, index);
+            }
+        }
     }
     // text nodes are measured by the runs they produced
     for run in &layout.text {
@@ -6985,94 +7709,22 @@ fn layout_element_with_gutter(
         height: 0.0,
     };
     if skip_contents {
-        let intrinsic_height =
-            resolve_contain_intrinsic(style, 1, node.document, node.own(), font_size)
-                .unwrap_or(0.0);
-        let content_height = explicit_height
-            .unwrap_or_else(|| intrinsic_height.min(max_height).max(min_height))
-            .max(0.0);
-        let rect = Rect {
-            height: content_height + vertical_inner,
-            ..rect
-        };
-        let (overflow, overflow_axes) = effective_overflow(style);
-        let filters = crate::filter::Filters::of(style, font_size);
-        let has_backdrop_filter = !filters.backdrop.is_empty();
-        let mut layout = LayoutBox {
-            node: node.node,
-            tag: name.to_string(),
+        return layout_skipped_element_box(
+            node,
+            name,
+            style,
             rect,
-            background: style.background,
-            backgrounds: style.layers(),
-            masks: style.mask_layers(),
-            background_clip_text: style.background_clip_text,
-            object_fit: style.object_fit,
-            object_position: style.object_position.map(Box::new),
-            top_layer: false,
-            transform: None,
-            backface_hidden: style.backface_hidden,
-            preserve_3d: false,
-            clip_path: None,
-            radii: resolve_corner_radii(style.border_radius, rect.width, rect.height, font_size),
-            opacity: style.opacity * parent.opacity,
-            mix_blend_mode: style.mix_blend_mode,
-            shadows: resolve_shadows(style.shadows, content_width, font_size),
-            filters,
-            border: BoxBorder::of(style),
-            outline: box_outline(style),
-            text: Vec::new(),
-            control: None,
-            selection: None,
-            selection_color: None,
-            control_selection: None,
-            control_focused: false,
-            control_text_origin: None,
-            control_value: None,
-            children: Vec::new(),
-            position: style.position,
-            visual_offset: (0.0, 0.0),
-            z_index: positioned_z_index(style),
-            creates_stacking_context: true,
-            sticky_inset: (style.position == Position::Sticky).then(|| Box::new(style.inset)),
-            font_size,
-            overflow,
-            overflow_axes,
-            visible: style.visibility == Visibility::Visible,
-            pointer_events: style.pointer_events,
-            selectable: style.selectable,
-            cursor: style.cursor,
-            floated: false,
-            inline: false,
-            scroll_content: Size::default(),
-            scroll_offset: (0.0, 0.0),
-            svg: None,
-            stable_gutter: style.scrollbar_gutter,
-            flow_meta: BoxFlowMeta::None,
-            scrollbar: scrollbar_for(
-                stylesheet,
-                (node.document, node.node),
-                style,
+            (explicit_height, min_height, max_height, vertical_inner),
+            (
+                content_width,
                 font_size,
-                style_state,
+                parent.opacity,
+                has_auto_visibility,
             ),
-            margin,
-            child_shift: (0.0, 0.0),
-            has_child_shift: false,
-            has_sticky: style.position == Position::Sticky,
-            has_stacking_descendant: false,
-            has_backdrop_filter,
-            has_blend_descendant: false,
-            has_blend_subtree: style.mix_blend_mode != crate::css::BlendMode::Normal,
-            has_auto_visibility,
-            has_anchor_data: style.anchor.is_some(),
-        };
-        if mode != LayoutMode::Flow {
-            position_layout_box(&mut layout, style, mode, position_block, font_size);
-        }
-        apply_relative_offset(&mut layout, style, containing_block, font_size);
-        apply_transform(&mut layout, style, font_size);
-        finalize_scroll(&mut layout, padding, style_state);
-        return Some(layout);
+            (margin, padding),
+            (mode, position_block, containing_block),
+            (stylesheet, style_state),
+        );
     }
     let local_containing_block = ContainingBlock {
         x: rect.x,
@@ -7140,145 +7792,34 @@ fn layout_element_with_gutter(
         }
         Some(layout)
     };
-    if matches!(style.display, Display::Flex | Display::InlineFlex) {
-        return finish_rendered(layout_flex_element(FlexLayoutInput {
-            content_height: explicit_height,
-            height_bounds: (min_height, max_height),
-            explicit_width,
-            width_bounds: (min_width, max_width),
-            parent_opacity: parent.opacity,
-            parent_text: parent.text.clone(),
+    if matches!(
+        style.display,
+        Display::Flex
+            | Display::InlineFlex
+            | Display::Table
+            | Display::InlineTable
+            | Display::Grid
+            | Display::InlineGrid
+    ) || style.writing_mode.is_vertical()
+        || style.is_multicol()
+    {
+        return finish_rendered(layout_special_display_element(
             node,
             style,
             stylesheet,
             style_state,
-            margin,
-            padding,
-            border,
-            rect,
-            content_x,
-            content_y,
-            content_width,
-            font_size,
-            viewport,
-            containing_block: descendant_block,
-            inherited_containing_block: containing_block,
-            mode,
-            track_viewport,
-        }));
-    }
-    if matches!(style.display, Display::Table | Display::InlineTable) {
-        return finish_rendered(layout_table_element(GridLayoutInput {
-            content_height: explicit_height,
-            height_bounds: (min_height, max_height),
-            explicit_width,
-            width_bounds: (min_width, max_width),
-            parent_opacity: parent.opacity,
-            parent_text: parent.text.clone(),
-            node,
-            style,
-            stylesheet,
-            style_state,
-            margin,
-            padding,
-            border,
-            rect,
-            content_x,
-            content_y,
-            content_width,
-            font_size,
-            viewport,
-            containing_block: descendant_block,
-            inherited_containing_block: containing_block,
-            mode,
-            track_viewport,
-        }));
-    }
-    if matches!(style.display, Display::Grid | Display::InlineGrid) {
-        return finish_rendered(layout_grid_element(GridLayoutInput {
-            content_height: explicit_height,
-            height_bounds: (min_height, max_height),
-            explicit_width,
-            width_bounds: (min_width, max_width),
-            parent_opacity: parent.opacity,
-            parent_text: parent.text.clone(),
-            node,
-            style,
-            stylesheet,
-            style_state,
-            margin,
-            padding,
-            border,
-            rect,
-            content_x,
-            content_y,
-            content_width,
-            font_size,
-            viewport,
-            containing_block: descendant_block,
-            inherited_containing_block: containing_block,
-            mode,
-            track_viewport,
-        }));
-    }
-    if style.writing_mode.is_vertical() {
-        return finish_rendered(layout_vertical_block_element(
-            GridLayoutInput {
-                content_height: explicit_height,
-                height_bounds: (min_height, max_height),
-                explicit_width,
-                width_bounds: (min_width, max_width),
-                parent_opacity: parent.opacity,
-                parent_text: parent.text.clone(),
-                node,
-                style,
-                stylesheet,
-                style_state,
-                margin,
-                padding,
-                border,
-                rect,
-                content_x,
-                content_y,
-                content_width,
-                font_size,
+            (explicit_height, min_height, max_height, containing_height),
+            (explicit_width, min_width, max_width),
+            (parent.opacity, &parent.text),
+            (margin, padding, border),
+            (rect, content_x, content_y, content_width, font_size),
+            (
                 viewport,
-                containing_block: descendant_block,
-                inherited_containing_block: containing_block,
+                descendant_block,
+                containing_block,
                 mode,
                 track_viewport,
-            },
-            containing_height,
-        ));
-    }
-    if style.is_multicol() {
-        return finish_rendered(layout_multicol_element(
-            GridLayoutInput {
-                content_height: explicit_height,
-                height_bounds: (min_height, max_height),
-                explicit_width,
-                width_bounds: (min_width, max_width),
-                parent_opacity: parent.opacity,
-                parent_text: parent.text.clone(),
-                node,
-                style,
-                stylesheet,
-                style_state,
-                margin,
-                padding,
-                border,
-                rect,
-                content_x,
-                content_y,
-                content_width,
-                font_size,
-                viewport,
-                containing_block: descendant_block,
-                inherited_containing_block: containing_block,
-                mode,
-                track_viewport,
-            },
-            containing_height,
+            ),
         ));
     }
     let line_height = used_line_height(style, font_size);
@@ -7322,23 +7863,20 @@ fn layout_element_with_gutter(
     line.fit_to_floats(content_x, content_width);
     let mut text = Vec::new();
     let child_text = parent.text.child(style);
-    // ::marker, ::placeholder and ::selection style parts of this box; they are cascaded only
-    // when some rule names them
-    let part_style = |pseudo: PseudoElement| {
-        stylesheet.style_for(StyleContext {
-            document: node.document,
-            node: node.node,
-            pseudo: Some(pseudo),
-            parent_font_size: font_size,
-            parent_color: style.color,
-            parent_weight: style.font_weight,
-            parent_text: child_text.clone(),
-            state: style_state,
-        })
-    };
+    // ::marker and ::placeholder style parts of this box; they are cascaded only when some rule names them
     let pseudo_style = |pseudo: PseudoElement| {
-        (stylesheet.styles_pseudo(pseudo) || node.document.has_shadow_roots())
-            .then(|| part_style(pseudo))
+        (stylesheet.styles_pseudo(pseudo) || node.document.has_shadow_roots()).then(|| {
+            stylesheet.style_for_rc(StyleContext {
+                document: node.document,
+                node: node.node,
+                pseudo: Some(pseudo),
+                parent_font_size: font_size,
+                parent_color: style.color,
+                parent_weight: style.font_weight,
+                parent_text: child_text.clone(),
+                state: style_state,
+            })
+        })
     };
     let control_value = text_control_value(node, style_state);
     let control_placeholder = control_value
@@ -7365,7 +7903,6 @@ fn layout_element_with_gutter(
         .as_ref()
         .or(control_display_value.as_ref())
     {
-        let value_lines = control_text_lines(name, node.element(), value, content_width, font_size);
         let color = if control_placeholder.is_some() {
             pseudo_style(PseudoElement::Placeholder)
                 .map_or(Color::opaque(117, 117, 117), |placeholder| {
@@ -7374,116 +7911,16 @@ fn layout_element_with_gutter(
         } else {
             style.color
         };
-        let control_font = font_style(style, font_size);
-        let value_u16: Vec<u16> = value.encode_utf16().collect();
-        let mut u16_cursor = 0usize;
-        let dir_auto = element_dir_auto(node);
-        for (line_index, value_line) in value_lines.iter().enumerate() {
-            let line_start_u16 = u16_cursor;
-            let line_u16_len = value_line.encode_utf16().count();
-            u16_cursor = (u16_cursor + line_u16_len).min(value_u16.len());
-            if value_u16.get(u16_cursor) == Some(&(b'\n' as u16)) {
-                u16_cursor += 1;
-            }
-            let run_y = content_y
-                + line_index as f32 * line_height
-                + half_leading(line_height, style.font_family, font_size);
-            let base_rtl = style.rtl || (dir_auto && first_strong_direction(value_line) == Some(1));
-            let has_bidi = base_rtl || crate::dom::text_has_bidi_trigger(value_line);
-            if !has_bidi || value_line.is_empty() {
-                let width = measure_text(
-                    value_line,
-                    style.font_family,
-                    font_size,
-                    control_font,
-                    letter_spacing,
-                );
-                let run_x = if base_rtl {
-                    content_x + (content_width - width).max(0.0)
-                } else {
-                    content_x
-                };
-                text.push(TextRun {
-                    text: value_line.clone(),
-                    x: run_x,
-                    y: run_y,
-                    width,
-                    font_size,
-                    letter_spacing,
-                    font_stack: style.font_family,
-                    color,
-                    font: control_font,
-                    node: None,
-                    node_offset: line_start_u16,
-                    source_len: line_u16_len,
-                    rtl: base_rtl,
-                    writing_mode: crate::css::WritingMode::HorizontalTb,
-                    text_orientation: crate::css::TextOrientation::Mixed,
-                    decoration: Default::default(),
-                });
-            } else {
-                // split control line into uax 9 bidi runs in visual order while preserving value offsets
-                let (_, levels) = resolve_levels(value_line, Some(u8::from(base_rtl)));
-                let chars: Vec<(usize, char)> = value_line.char_indices().collect();
-                let mut logical_runs: Vec<(String, usize, usize, u8, f32)> = Vec::new();
-                let mut idx = 0;
-                let mut sub_u16 = 0;
-                while idx < chars.len() {
-                    let level = levels[idx];
-                    let start_byte = chars[idx].0;
-                    let start_u16 = sub_u16;
-                    while idx < chars.len() && levels[idx] == level {
-                        sub_u16 += chars[idx].1.len_utf16();
-                        idx += 1;
-                    }
-                    let end_byte = chars.get(idx).map_or(value_line.len(), |&(b, _)| b);
-                    let sub_text = value_line[start_byte..end_byte].to_string();
-                    let w = measure_text(
-                        &sub_text,
-                        style.font_family,
-                        font_size,
-                        control_font,
-                        letter_spacing,
-                    );
-                    logical_runs.push((sub_text, start_u16, sub_u16 - start_u16, level, w));
-                }
-                let run_levels: Vec<u8> = logical_runs.iter().map(|r| r.3).collect();
-                let order = visual_order(&run_levels);
-                let total_w: f32 = logical_runs.iter().map(|r| r.4).sum();
-                let free = (content_width - total_w).max(0.0);
-                let align_x = match (style.text_align, base_rtl) {
-                    (TextAlign::Left, _) | (TextAlign::Start, false) | (TextAlign::End, true) => {
-                        0.0
-                    }
-                    (TextAlign::Center, _) => free * 0.5,
-                    _ => free,
-                };
-                let mut cursor_x = content_x + align_x;
-                for run_idx in order {
-                    let (sub_text, start_u16, len_u16, level, w) = &logical_runs[run_idx];
-                    text.push(TextRun {
-                        text: sub_text.clone(),
-                        x: cursor_x,
-                        y: run_y,
-                        width: *w,
-                        font_size,
-                        letter_spacing,
-                        font_stack: style.font_family,
-                        color,
-                        font: control_font,
-                        node: None,
-                        node_offset: line_start_u16 + *start_u16,
-                        source_len: *len_u16,
-                        rtl: *level % 2 == 1,
-                        writing_mode: crate::css::WritingMode::HorizontalTb,
-                        text_orientation: crate::css::TextOrientation::Mixed,
-                        decoration: Default::default(),
-                    });
-                    cursor_x += *w;
-                }
-            }
-        }
-        line.y = content_y + value_lines.len() as f32 * line_height;
+        line.y = layout_control_text_lines(
+            node,
+            name,
+            style,
+            value,
+            color,
+            (content_x, content_y, content_width),
+            (font_size, line_height, letter_spacing),
+            &mut text,
+        );
     }
     let mut children: Vec<Rc<LayoutBox>> = Vec::new();
     let mut positioned = Vec::new();
@@ -7537,7 +7974,7 @@ fn layout_element_with_gutter(
     } else {
         1
     };
-    let mut marker_style = std::borrow::Cow::Borrowed(style);
+    let mut marker_style_owned: Option<Box<Style>> = None;
     let mut marker_font_size = font_size;
     let mut marker_render: Option<MarkerRender> = None;
     if style.display == Display::ListItem {
@@ -7560,7 +7997,7 @@ fn layout_element_with_gutter(
             ContentResult::Normal
         };
         if let Some(marker) = marker_pseudo {
-            let m = marker_style.to_mut();
+            let mut m = Box::new(*style);
             m.color = marker.color;
             m.text_fill = marker.text_fill;
             m.font_size = marker.font_size;
@@ -7582,6 +8019,7 @@ fn layout_element_with_gutter(
                 .resolve(font_size, font_size)
                 .unwrap_or(font_size)
                 .max(0.0);
+            marker_style_owned = Some(m);
         }
         marker_render = match explicit_content {
             ContentResult::None => None,
@@ -7593,17 +8031,18 @@ fn layout_element_with_gutter(
             ),
         };
     }
+    let marker_style: &Style = marker_style_owned.as_deref().unwrap_or(style);
     if style.display == Display::ListItem && style.list_inside {
         match &marker_render {
             Some(MarkerRender::Text(label)) => {
-                let marker_text = SharedText::of(&inherited_text(&marker_style));
+                let marker_text = SharedText::of(&inherited_text(marker_style));
                 append_inline_text(
                     label,
                     InlineContext {
                         font_size: marker_font_size,
-                        line_height: used_line_height(&marker_style, marker_font_size)
+                        line_height: used_line_height(marker_style, marker_font_size)
                             .max(line_height),
-                        color: text_color(&marker_style),
+                        color: text_color(marker_style),
                         weight: marker_style.font_weight,
                         text: *marker_text,
                         ..inline_context
@@ -7625,7 +8064,7 @@ fn layout_element_with_gutter(
                     height: size,
                 };
                 let mut bullet =
-                    bullet_marker(&marker_style, *kind, node.node, rect, marker_font_size);
+                    bullet_marker(marker_style, *kind, node.node, rect, marker_font_size);
                 // the bullet sits on the line like a word, with a space after it
                 bullet.margin.top = rect.y;
                 bullet.margin.right = marker_font_size * 0.5;
@@ -8024,13 +8463,454 @@ fn layout_element_with_gutter(
         height: border_box_height,
         ..rect
     };
-    let selection_style = pseudo_style(PseudoElement::Selection);
+    let layout = finish_block_layout_box(BlockBoxFinish {
+        node,
+        name,
+        style,
+        stylesheet,
+        style_state,
+        rect,
+        content_x,
+        content_y,
+        content_width,
+        content_height,
+        border,
+        padding,
+        margin,
+        font_size,
+        line_height,
+        parent_opacity: parent.opacity,
+        child_text,
+        child_parent,
+        text,
+        children,
+        positioned,
+        marker_render,
+        marker_style,
+        marker_font_size,
+        control_text_origin,
+        control_value,
+        self_collapsing,
+        bottom_collapse_neg: bottom_collapse.neg,
+        has_auto_visibility,
+        mode,
+        position_block,
+        containing_block,
+        viewport,
+        track_viewport,
+    });
+    finish_rendered(layout)
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+#[allow(clippy::too_many_arguments)]
+fn layout_control_text_lines(
+    node: Subject<'_>,
+    name: &str,
+    style: &Style,
+    value: &str,
+    color: Color,
+    (content_x, content_y, content_width): (f32, f32, f32),
+    (font_size, line_height, letter_spacing): (f32, f32, f32),
+    text: &mut Vec<TextRun>,
+) -> f32 {
+    let value_lines = control_text_lines(name, node.element(), value, content_width, font_size);
+    let control_font = font_style(style, font_size);
+    let value_u16: Vec<u16> = value.encode_utf16().collect();
+    let mut u16_cursor = 0usize;
+    let dir_auto = element_dir_auto(node);
+    for (line_index, value_line) in value_lines.iter().enumerate() {
+        let line_start_u16 = u16_cursor;
+        let line_u16_len = value_line.encode_utf16().count();
+        u16_cursor = (u16_cursor + line_u16_len).min(value_u16.len());
+        if value_u16.get(u16_cursor) == Some(&(b'\n' as u16)) {
+            u16_cursor += 1;
+        }
+        let run_y = content_y
+            + line_index as f32 * line_height
+            + half_leading(line_height, style.font_family, font_size);
+        let base_rtl = style.rtl || (dir_auto && first_strong_direction(value_line) == Some(1));
+        let has_bidi = base_rtl || crate::dom::text_has_bidi_trigger(value_line);
+        if !has_bidi || value_line.is_empty() {
+            let width = measure_text(
+                value_line,
+                style.font_family,
+                font_size,
+                control_font,
+                letter_spacing,
+            );
+            let run_x = if base_rtl {
+                content_x + (content_width - width).max(0.0)
+            } else {
+                content_x
+            };
+            text.push(TextRun {
+                text: value_line.clone(),
+                x: run_x,
+                y: run_y,
+                width,
+                font_size,
+                letter_spacing,
+                font_stack: style.font_family,
+                color,
+                font: control_font,
+                node: None,
+                node_offset: line_start_u16,
+                source_len: line_u16_len,
+                rtl: base_rtl,
+                writing_mode: crate::css::WritingMode::HorizontalTb,
+                text_orientation: crate::css::TextOrientation::Mixed,
+                decoration: Default::default(),
+            });
+        } else {
+            // split control line into uax 9 bidi runs in visual order while preserving value offsets
+            let (_, levels) = resolve_levels(value_line, Some(u8::from(base_rtl)));
+            let chars: Vec<(usize, char)> = value_line.char_indices().collect();
+            let mut logical_runs: Vec<(String, usize, usize, u8, f32)> = Vec::new();
+            let mut idx = 0;
+            let mut sub_u16 = 0;
+            while idx < chars.len() {
+                let level = levels[idx];
+                let start_byte = chars[idx].0;
+                let start_u16 = sub_u16;
+                while idx < chars.len() && levels[idx] == level {
+                    sub_u16 += chars[idx].1.len_utf16();
+                    idx += 1;
+                }
+                let end_byte = chars.get(idx).map_or(value_line.len(), |&(b, _)| b);
+                let sub_text = value_line[start_byte..end_byte].to_string();
+                let w = measure_text(
+                    &sub_text,
+                    style.font_family,
+                    font_size,
+                    control_font,
+                    letter_spacing,
+                );
+                logical_runs.push((sub_text, start_u16, sub_u16 - start_u16, level, w));
+            }
+            let run_levels: Vec<u8> = logical_runs.iter().map(|r| r.3).collect();
+            let order = visual_order(&run_levels);
+            let total_w: f32 = logical_runs.iter().map(|r| r.4).sum();
+            let free = (content_width - total_w).max(0.0);
+            let align_x = match (style.text_align, base_rtl) {
+                (TextAlign::Left, _) | (TextAlign::Start, false) | (TextAlign::End, true) => 0.0,
+                (TextAlign::Center, _) => free * 0.5,
+                _ => free,
+            };
+            let mut cursor_x = content_x + align_x;
+            for run_idx in order {
+                let (sub_text, start_u16, len_u16, level, w) = &logical_runs[run_idx];
+                text.push(TextRun {
+                    text: sub_text.clone(),
+                    x: cursor_x,
+                    y: run_y,
+                    width: *w,
+                    font_size,
+                    letter_spacing,
+                    font_stack: style.font_family,
+                    color,
+                    font: control_font,
+                    node: None,
+                    node_offset: line_start_u16 + *start_u16,
+                    source_len: *len_u16,
+                    rtl: *level % 2 == 1,
+                    writing_mode: crate::css::WritingMode::HorizontalTb,
+                    text_orientation: crate::css::TextOrientation::Mixed,
+                    decoration: Default::default(),
+                });
+                cursor_x += *w;
+            }
+        }
+    }
+    content_y + value_lines.len() as f32 * line_height
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+#[allow(clippy::too_many_arguments)]
+fn layout_skipped_element_box(
+    node: Subject<'_>,
+    name: &str,
+    style: &Style,
+    rect: Rect,
+    (explicit_height, min_height, max_height, vertical_inner): (Option<f32>, f32, f32, f32),
+    (content_width, font_size, parent_opacity, has_auto_visibility): (f32, f32, f32, bool),
+    (margin, padding): (ResolvedEdges, ResolvedEdges),
+    (mode, position_block, containing_block): (LayoutMode, ContainingBlock, ContainingBlock),
+    (stylesheet, style_state): (&Stylesheet, &StyleState),
+) -> Option<LayoutBox> {
+    let intrinsic_height =
+        resolve_contain_intrinsic(style, 1, node.document, node.own(), font_size).unwrap_or(0.0);
+    let content_height = explicit_height
+        .unwrap_or_else(|| intrinsic_height.min(max_height).max(min_height))
+        .max(0.0);
+    let rect = Rect {
+        height: content_height + vertical_inner,
+        ..rect
+    };
+    let (overflow, overflow_axes) = effective_overflow(style);
+    let filters = crate::filter::Filters::of(style, font_size);
+    let has_backdrop_filter = !filters.backdrop.is_empty();
+    let mut layout = LayoutBox {
+        node: node.node,
+        tag: name.to_string(),
+        rect,
+        background: style.background,
+        backgrounds: style.layers(),
+        masks: style.mask_layers(),
+        background_clip_text: style.background_clip_text,
+        object_fit: style.object_fit,
+        object_position: style.object_position.map(Box::new),
+        top_layer: false,
+        transform: None,
+        backface_hidden: style.backface_hidden,
+        preserve_3d: false,
+        clip_path: None,
+        radii: resolve_corner_radii(style.border_radius, rect.width, rect.height, font_size),
+        opacity: style.opacity * parent_opacity,
+        mix_blend_mode: style.mix_blend_mode,
+        shadows: resolve_shadows(style.shadows, content_width, font_size),
+        filters,
+        border: BoxBorder::of(style),
+        outline: box_outline(style),
+        text: Vec::new(),
+        control: None,
+        selection: None,
+        selection_color: None,
+        control_selection: None,
+        control_focused: false,
+        control_text_origin: None,
+        control_value: None,
+        children: Vec::new(),
+        position: style.position,
+        visual_offset: (0.0, 0.0),
+        z_index: positioned_z_index(style),
+        creates_stacking_context: true,
+        sticky_inset: (style.position == Position::Sticky).then(|| Box::new(style.inset)),
+        font_size,
+        overflow,
+        overflow_axes,
+        visible: style.visibility == Visibility::Visible,
+        pointer_events: style.pointer_events,
+        selectable: style.selectable,
+        cursor: style.cursor,
+        floated: false,
+        inline: false,
+        scroll_content: Size::default(),
+        scroll_offset: (0.0, 0.0),
+        svg: None,
+        stable_gutter: style.scrollbar_gutter,
+        flow_meta: BoxFlowMeta::None,
+        scrollbar: scrollbar_for(
+            stylesheet,
+            (node.document, node.node),
+            style,
+            font_size,
+            style_state,
+        ),
+        margin,
+        child_shift: (0.0, 0.0),
+        has_child_shift: false,
+        has_sticky: style.position == Position::Sticky,
+        has_stacking_descendant: false,
+        has_backdrop_filter,
+        has_blend_descendant: false,
+        has_blend_subtree: style.mix_blend_mode != crate::css::BlendMode::Normal,
+        has_auto_visibility,
+        has_anchor_data: style.anchor.is_some(),
+    };
+    if mode != LayoutMode::Flow {
+        position_layout_box(&mut layout, style, mode, position_block, font_size);
+    }
+    apply_relative_offset(&mut layout, style, containing_block, font_size);
+    apply_transform(&mut layout, style, font_size);
+    finalize_scroll(&mut layout, padding, style_state);
+    Some(layout)
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+#[allow(clippy::too_many_arguments)]
+fn layout_special_display_element(
+    node: Subject<'_>,
+    style: &Style,
+    stylesheet: &Stylesheet,
+    style_state: &StyleState,
+    (explicit_height, min_height, max_height, containing_height): (
+        Option<f32>,
+        f32,
+        f32,
+        Option<f32>,
+    ),
+    (explicit_width, min_width, max_width): (Option<f32>, f32, f32),
+    (parent_opacity, parent_text): (f32, &SharedText),
+    (margin, padding, border): (ResolvedEdges, ResolvedEdges, ResolvedEdges),
+    (rect, content_x, content_y, content_width, font_size): (Rect, f32, f32, f32, f32),
+    (viewport, descendant_block, containing_block, mode, track_viewport): (
+        Size,
+        ContainingBlock,
+        ContainingBlock,
+        LayoutMode,
+        bool,
+    ),
+) -> LayoutBox {
+    if matches!(style.display, Display::Flex | Display::InlineFlex) {
+        return layout_flex_element(FlexLayoutInput {
+            content_height: explicit_height,
+            height_bounds: (min_height, max_height),
+            explicit_width,
+            width_bounds: (min_width, max_width),
+            parent_opacity,
+            parent_text: parent_text.clone(),
+            node,
+            style,
+            stylesheet,
+            style_state,
+            margin,
+            padding,
+            border,
+            rect,
+            content_x,
+            content_y,
+            content_width,
+            font_size,
+            viewport,
+            containing_block: descendant_block,
+            inherited_containing_block: containing_block,
+            mode,
+            track_viewport,
+        });
+    }
+    let grid_input = GridLayoutInput {
+        content_height: explicit_height,
+        height_bounds: (min_height, max_height),
+        explicit_width,
+        width_bounds: (min_width, max_width),
+        parent_opacity,
+        parent_text: parent_text.clone(),
+        node,
+        style,
+        stylesheet,
+        style_state,
+        margin,
+        padding,
+        border,
+        rect,
+        content_x,
+        content_y,
+        content_width,
+        font_size,
+        viewport,
+        containing_block: descendant_block,
+        inherited_containing_block: containing_block,
+        mode,
+        track_viewport,
+    };
+    if matches!(style.display, Display::Table | Display::InlineTable) {
+        layout_table_element(grid_input)
+    } else if matches!(style.display, Display::Grid | Display::InlineGrid) {
+        layout_grid_element(grid_input)
+    } else if style.writing_mode.is_vertical() {
+        layout_vertical_block_element(grid_input, containing_height)
+    } else {
+        layout_multicol_element(grid_input, containing_height)
+    }
+}
+
+struct BlockBoxFinish<'a> {
+    node: Subject<'a>,
+    name: &'a str,
+    style: &'a Style,
+    stylesheet: &'a Stylesheet,
+    style_state: &'a StyleState,
+    rect: Rect,
+    content_x: f32,
+    content_y: f32,
+    content_width: f32,
+    content_height: f32,
+    border: ResolvedEdges,
+    padding: ResolvedEdges,
+    margin: ResolvedEdges,
+    font_size: f32,
+    line_height: f32,
+    parent_opacity: f32,
+    child_text: SharedText,
+    child_parent: ParentStyle,
+    text: Vec<TextRun>,
+    children: Vec<Rc<LayoutBox>>,
+    positioned: Vec<Subject<'a>>,
+    marker_render: Option<MarkerRender>,
+    marker_style: &'a Style,
+    marker_font_size: f32,
+    control_text_origin: Option<(f32, f32)>,
+    control_value: Option<String>,
+    self_collapsing: bool,
+    bottom_collapse_neg: f32,
+    has_auto_visibility: bool,
+    mode: LayoutMode,
+    position_block: ContainingBlock,
+    containing_block: ContainingBlock,
+    viewport: Size,
+    track_viewport: bool,
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn finish_block_layout_box(input: BlockBoxFinish<'_>) -> LayoutBox {
+    let BlockBoxFinish {
+        node,
+        name,
+        style,
+        stylesheet,
+        style_state,
+        rect,
+        content_x,
+        content_y,
+        content_width,
+        content_height,
+        border,
+        padding,
+        margin,
+        font_size,
+        line_height,
+        parent_opacity,
+        child_text,
+        child_parent,
+        text,
+        mut children,
+        positioned,
+        marker_render,
+        marker_style,
+        marker_font_size,
+        control_text_origin,
+        control_value,
+        self_collapsing,
+        bottom_collapse_neg,
+        has_auto_visibility,
+        mode,
+        position_block,
+        containing_block,
+        viewport,
+        track_viewport,
+    } = input;
+    let part_style = |pseudo: PseudoElement| {
+        stylesheet.style_for(StyleContext {
+            document: node.document,
+            node: node.node,
+            pseudo: Some(pseudo),
+            parent_font_size: font_size,
+            parent_color: style.color,
+            parent_weight: style.font_weight,
+            parent_text: child_text.clone(),
+            state: style_state,
+        })
+    };
+    let selection_style = (stylesheet.styles_pseudo(PseudoElement::Selection)
+        || node.document.has_shadow_roots())
+    .then(|| part_style(PseudoElement::Selection));
     if style.display == Display::ListItem
         && !style.list_inside
         && let Some(render) = marker_render
     {
         children.push(Rc::new(outside_marker(
-            &marker_style,
+            marker_style,
             render,
             node.node,
             (content_x, content_y, content_width),
@@ -8039,7 +8919,7 @@ fn layout_element_with_gutter(
         )));
     }
     let svg = node.svg_root().map(|_| {
-        let viewport = (
+        let svg_viewport = (
             border.left + padding.left,
             border.top + padding.top,
             content_width,
@@ -8049,7 +8929,7 @@ fn layout_element_with_gutter(
             node.document,
             node.node,
             (style, &child_text, font_size),
-            viewport,
+            svg_viewport,
             stylesheet,
             style_state,
         )
@@ -8108,10 +8988,10 @@ fn layout_element_with_gutter(
         top_layer: false,
         transform: None,
         backface_hidden: style.backface_hidden,
-        preserve_3d: preserves_3d(style, style.opacity * parent.opacity),
+        preserve_3d: preserves_3d(style, style.opacity * parent_opacity),
         clip_path: None,
         radii: resolve_corner_radii(style.border_radius, rect.width, rect.height, font_size),
-        opacity: style.opacity * parent.opacity,
+        opacity: style.opacity * parent_opacity,
         mix_blend_mode: style.mix_blend_mode,
         shadows: resolve_shadows(style.shadows, content_width, font_size),
         filters,
@@ -8120,9 +9000,11 @@ fn layout_element_with_gutter(
         text,
         control,
         selection: selection_style
+            .as_ref()
             .map(|selection| selection.background)
             .filter(|background| background.alpha > 0),
         selection_color: selection_style
+            .as_ref()
             .map(|selection| selection.color)
             .filter(|color| *color != style.color),
         control_selection: node
@@ -8137,7 +9019,7 @@ fn layout_element_with_gutter(
         visual_offset: (0.0, 0.0),
         z_index: positioned_z_index(style),
         creates_stacking_context: creates_stacking_context(style)
-            || style.opacity * parent.opacity < 1.0,
+            || style.opacity * parent_opacity < 1.0,
         sticky_inset: (style.position == Position::Sticky).then(|| Box::new(style.inset)),
         font_size,
         overflow: style.overflow,
@@ -8153,9 +9035,9 @@ fn layout_element_with_gutter(
         svg,
         stable_gutter: style.scrollbar_gutter,
         flow_meta: if self_collapsing {
-            BoxFlowMeta::SelfCollapsing(bottom_collapse.neg)
-        } else if bottom_collapse.neg < 0.0 {
-            BoxFlowMeta::BottomMarginNeg(bottom_collapse.neg)
+            BoxFlowMeta::SelfCollapsing(bottom_collapse_neg)
+        } else if bottom_collapse_neg < 0.0 {
+            BoxFlowMeta::BottomMarginNeg(bottom_collapse_neg)
         } else {
             BoxFlowMeta::None
         },
@@ -8224,7 +9106,7 @@ fn layout_element_with_gutter(
     );
     apply_perspective(&mut layout, style, font_size);
     finalize_scroll(&mut layout, padding, style_state);
-    finish_rendered(layout)
+    layout
 }
 
 // a flex or grid item: an element child, generated pseudo-element, or a run of text
@@ -13233,6 +14115,7 @@ fn paginate_document(
             images: full.images.clone(),
             prose_selections: Vec::new(),
             fonts: full.fonts.clone(),
+            has_scroll_timeline: false,
         }
     };
 
@@ -20340,7 +21223,7 @@ pub(crate) fn rescroll(
     document: &LayoutDocument,
     offsets: &std::collections::BTreeMap<NodeId, (f32, f32)>,
 ) -> Option<LayoutDocument> {
-    if document.root.has_anchor_data {
+    if document.root.has_anchor_data || document.has_scroll_timeline {
         return None;
     }
     fn scroll_offset_changes(
@@ -24393,6 +25276,140 @@ struct SvgSceneCache {
     entries: HashMap<SvgSceneKey, CachedSvgScene>,
 }
 
+fn foreign_object_geometry_space(
+    svg_origin: (f32, f32),
+    affine: [f32; 6],
+    outer: Option<crate::transform::Matrix>,
+) -> ((f32, f32), Option<crate::transform::Matrix>) {
+    let [a, b, c, d, e, f] = affine;
+    let unit = (a - 1.0).abs() < 1e-4 && b.abs() < 1e-4 && c.abs() < 1e-4 && (d - 1.0).abs() < 1e-4;
+    if unit {
+        return ((svg_origin.0 + e, svg_origin.1 + f), outer);
+    }
+    let matrix = crate::transform::Matrix([
+        a,
+        b,
+        0.0,
+        0.0,
+        c,
+        d,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        0.0,
+        svg_origin.0 + e,
+        svg_origin.1 + f,
+        0.0,
+        1.0,
+    ]);
+    let combined = match outer {
+        Some(outer) => outer.multiply(&matrix),
+        None => matrix,
+    };
+    ((0.0, 0.0), Some(combined))
+}
+
+const MAX_FOREIGN_OBJECT_DEPTH: u8 = 4;
+
+thread_local! {
+    static FOREIGN_OBJECT_DEPTH: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+struct ForeignObjectDepthGuard;
+
+impl Drop for ForeignObjectDepthGuard {
+    fn drop(&mut self) {
+        FOREIGN_OBJECT_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+#[allow(clippy::too_many_arguments)]
+fn layout_foreign_object_subtree(
+    document: &Document,
+    fo_node: NodeId,
+    width: f32,
+    height: f32,
+    fo_style: &Style,
+    fo_child_text: &SharedText,
+    fo_font_size: f32,
+    stylesheet: &Stylesheet,
+    style_state: &StyleState,
+) -> Option<Rc<LayoutBox>> {
+    let current_depth = FOREIGN_OBJECT_DEPTH.with(std::cell::Cell::get);
+    if current_depth >= MAX_FOREIGN_OBJECT_DEPTH {
+        return None;
+    }
+    FOREIGN_OBJECT_DEPTH.with(|depth| depth.set(current_depth + 1));
+    let _guard = ForeignObjectDepthGuard;
+
+    let mut container_style = *fo_style;
+    container_style.display = match fo_style.display {
+        Display::Block
+        | Display::Flex
+        | Display::InlineFlex
+        | Display::Grid
+        | Display::InlineGrid
+        | Display::FlowRoot => fo_style.display,
+        _ => Display::Block,
+    };
+    container_style.position = Position::Static;
+    container_style.margin = crate::css::Edges::zero();
+    container_style.width = Length::Px(width);
+    container_style.height = Length::Px(height);
+    container_style.min_width = Length::Auto;
+    container_style.max_width = Length::Auto;
+    container_style.min_height = Length::Auto;
+    container_style.max_height = Length::Auto;
+    container_style.box_sizing = crate::css::BoxSizing::BorderBox;
+    container_style.font_size = Length::Px(fo_font_size);
+    container_style.opacity = 1.0;
+    container_style.transform = None;
+    container_style.translate_property = None;
+    container_style.rotate_property = None;
+    container_style.scale_property = None;
+    container_style.clip_path = None;
+
+    let parent = ParentStyle {
+        font_size: fo_font_size,
+        opacity: 1.0,
+        color: fo_style.color,
+        weight: fo_style.font_weight,
+        text: fo_child_text.clone(),
+    };
+    let context = LayoutContext {
+        viewport: Size { width, height },
+        containing_block: ContainingBlock {
+            x: 0.0,
+            y: 0.0,
+            width,
+            height,
+        },
+        mode: LayoutMode::Flow,
+        stylesheet,
+        style_state,
+        track_viewport: false,
+    };
+    let input = ElementLayoutInput {
+        node: Subject::new(document, fo_node),
+        containing_x: 0.0,
+        containing_y: 0.0,
+        containing_width: width,
+        containing_height: Some(height),
+        size_override: (None, None),
+        floats: None,
+        list_ordinal: 1,
+        parent,
+        context,
+        pre_style: None,
+    };
+    let mut laid_out = layout_element_fresh_with_style(input, &container_style)?;
+    flush_child_shifts(&mut laid_out, (0.0, 0.0));
+    Some(Rc::new(laid_out))
+}
+
 fn build_svg_scene_cached(
     document: &Document,
     node: NodeId,
@@ -24411,9 +25428,28 @@ fn build_svg_scene_cached(
             style_state,
         )
     };
+    let foreign_layout =
+        |fo_node, width, height, fo_style: &Style, fo_text: &SharedText, fo_font_size| {
+            layout_foreign_object_subtree(
+                document,
+                fo_node,
+                width,
+                height,
+                fo_style,
+                fo_text,
+                fo_font_size,
+                stylesheet,
+                style_state,
+            )
+        };
     if !Stylesheet::in_style_pass() {
-        return Rc::new(crate::svg::build_with_shared(
-            document, node, root_style, viewport, &style_of,
+        return Rc::new(crate::svg::build_with_foreign(
+            document,
+            node,
+            root_style,
+            viewport,
+            &style_of,
+            Some(&foreign_layout),
         ));
     }
     const MAX_SVG_CACHE: usize = 512;
@@ -24462,8 +25498,13 @@ fn build_svg_scene_cached(
     }
     let moment_before = crate::css::moment_reports();
     let reads_before = crate::svg::reference_reads();
-    let scene = Rc::new(crate::svg::build_with_shared(
-        document, node, root_style, viewport, &style_of,
+    let scene = Rc::new(crate::svg::build_with_foreign(
+        document,
+        node,
+        root_style,
+        viewport,
+        &style_of,
+        Some(&foreign_layout),
     ));
     let had_ref_reads = crate::svg::reference_reads() != reads_before;
     if crate::css::moment_reports() == moment_before {

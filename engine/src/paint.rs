@@ -1008,6 +1008,48 @@ impl Canvas {
                                     let steps_per = table.steps_per_offset;
                                     let corner_x = ramp.corner.0;
                                     let base_x = active.start;
+                                    if at_or_after_last.alpha == 0
+                                        && first <= 0.0
+                                        && last >= 0.0
+                                        && !table.premul.is_empty()
+                                    {
+                                        let premul = &table.premul;
+                                        for (i, pixel) in active_pixels.iter_mut().enumerate() {
+                                            let px = base_x + i as u32;
+                                            let x = px as f32 + 0.5 - corner_x;
+                                            let dx = (x - center.0) / radii.0;
+                                            let d2 = dx * dx + dy2;
+                                            if d2 >= last_sq_hi {
+                                                continue;
+                                            }
+                                            let dist = d2.sqrt();
+                                            if dist >= last {
+                                                continue;
+                                            }
+                                            let step = ((dist - first) * steps_per) as usize;
+                                            if step < len {
+                                                let (src_premul, inv) = premul[step];
+                                                if inv == 0 {
+                                                    *pixel = rgba[step];
+                                                } else if inv < 255 {
+                                                    blend_rgba_premul(
+                                                        pixel,
+                                                        src_premul,
+                                                        u64::from(inv),
+                                                    );
+                                                }
+                                            } else {
+                                                let color = ramp.sample(dist);
+                                                if color.alpha == 255 {
+                                                    *pixel =
+                                                        [color.red, color.green, color.blue, 255];
+                                                } else if color.alpha != 0 {
+                                                    blend_rgba(pixel, color);
+                                                }
+                                            }
+                                        }
+                                        continue;
+                                    }
                                     for (i, pixel) in active_pixels.iter_mut().enumerate() {
                                         let px = base_x + i as u32;
                                         let x = px as f32 + 0.5 - corner_x;
@@ -1128,11 +1170,14 @@ impl Canvas {
                                         [unmasked.start as usize..unmasked.end as usize];
                                     let steps_per = table.steps_per_offset;
                                     let len = table.rgba.len();
-                                    if table.valid.is_empty()
-                                        && unit_scale
-                                        && step0 < len
-                                        && step1 < len
-                                    {
+                                    if unit_scale && step0 < len && step1 < len {
+                                        let lo_step = step0.min(step1);
+                                        let hi_step = step0.max(step1);
+                                        let row_all_valid = table.invalid_steps.is_empty()
+                                            || table.invalid_steps.iter().all(|&bad| {
+                                                let b = bad as usize;
+                                                b < lo_step || b > hi_step
+                                            });
                                         let rgba = &table.rgba;
                                         let last_idx = len - 1;
                                         let corner_x = ramp.corner.0;
@@ -1140,38 +1185,65 @@ impl Canvas {
                                         let axis_x = axis.0;
                                         let base_x = unmasked.start;
                                         if table.all_opaque {
-                                            for (i, pixel) in unmasked_pixels.iter_mut().enumerate()
-                                            {
-                                                let px = base_x + i as u32;
-                                                let x = px as f32 + 0.5 - corner_x;
-                                                let offset = (x - start_x) * axis_x + y_term;
-                                                let step = ((offset - first) * steps_per) as usize;
-                                                *pixel = rgba[step.min(last_idx)];
+                                            if row_all_valid {
+                                                for (i, pixel) in
+                                                    unmasked_pixels.iter_mut().enumerate()
+                                                {
+                                                    let px = base_x + i as u32;
+                                                    let x = px as f32 + 0.5 - corner_x;
+                                                    let offset = (x - start_x) * axis_x + y_term;
+                                                    let step =
+                                                        ((offset - first) * steps_per) as usize;
+                                                    *pixel = rgba[step.min(last_idx)];
+                                                }
+                                            } else {
+                                                // all valid buckets in an all_opaque table have alpha == 255 while invalid ones hold 0
+                                                for (i, pixel) in
+                                                    unmasked_pixels.iter_mut().enumerate()
+                                                {
+                                                    let px = base_x + i as u32;
+                                                    let x = px as f32 + 0.5 - corner_x;
+                                                    let offset = (x - start_x) * axis_x + y_term;
+                                                    let step =
+                                                        ((offset - first) * steps_per) as usize;
+                                                    let c = rgba[step.min(last_idx)];
+                                                    if c[3] != 0 {
+                                                        *pixel = c;
+                                                    } else {
+                                                        let sc = ramp.sample(offset);
+                                                        if sc.alpha == 255 {
+                                                            *pixel =
+                                                                [sc.red, sc.green, sc.blue, 255];
+                                                        } else if sc.alpha != 0 {
+                                                            blend_rgba(pixel, sc);
+                                                        }
+                                                    }
+                                                }
                                             }
-                                        } else {
+                                            continue;
+                                        }
+                                        if row_all_valid && !table.premul.is_empty() {
+                                            let premul = &table.premul;
                                             for (i, pixel) in unmasked_pixels.iter_mut().enumerate()
                                             {
                                                 let px = base_x + i as u32;
                                                 let x = px as f32 + 0.5 - corner_x;
                                                 let offset = (x - start_x) * axis_x + y_term;
                                                 let step = ((offset - first) * steps_per) as usize;
-                                                let c = rgba[step.min(last_idx)];
-                                                if c[3] == 255 {
-                                                    *pixel = c;
-                                                } else if c[3] != 0 {
-                                                    blend_rgba(
+                                                let idx = step.min(last_idx);
+                                                let (src_premul, inv) = premul[idx];
+                                                if inv == 0 {
+                                                    *pixel = rgba[idx];
+                                                } else if inv < 255 {
+                                                    blend_rgba_premul(
                                                         pixel,
-                                                        Color {
-                                                            red: c[0],
-                                                            green: c[1],
-                                                            blue: c[2],
-                                                            alpha: c[3],
-                                                        },
+                                                        src_premul,
+                                                        u64::from(inv),
                                                     );
                                                 }
                                             }
+                                            continue;
                                         }
-                                        continue;
                                     }
                                     let base_x = unmasked.start;
                                     for (i, pixel) in unmasked_pixels.iter_mut().enumerate() {
@@ -3248,21 +3320,31 @@ thread_local! {
 }
 
 #[inline(always)]
+fn pack_swar_premul(red: u8, green: u8, blue: u8, alpha: u8) -> u64 {
+    let a = u64::from(alpha);
+    let src = u64::from(red) | (u64::from(blue) << 16) | (u64::from(green) << 32) | (255_u64 << 48);
+    src * a
+}
+
+#[inline(always)]
+fn blend_rgba_premul(pixel: &mut [u8; 4], src_premul: u64, inverse: u64) {
+    let d32 = u64::from(u32::from_le_bytes(*pixel));
+    let dst = (d32 & 0x00FF_00FF) | ((d32 & 0xFF00_FF00) << 24);
+    let s = src_premul + dst * inverse;
+    let t = s + 0x0001_0001_0001_0001 + ((s >> 8) & 0x00FF_00FF_00FF_00FF);
+    let out = ((t >> 8) & 0x00FF_00FF) | ((t >> 32) & 0xFF00_FF00);
+    *pixel = (out as u32).to_le_bytes();
+}
+
+#[inline(always)]
 fn blend_rgba(pixel: &mut [u8; 4], color: Color) {
     if color.alpha == 255 {
         *pixel = [color.red, color.green, color.blue, 255];
         return;
     }
-    let alpha = u16::from(color.alpha);
-    let inverse = 255 - alpha;
-    let r = u16::from(color.red) * alpha + u16::from(pixel[0]) * inverse;
-    let g = u16::from(color.green) * alpha + u16::from(pixel[1]) * inverse;
-    let b = u16::from(color.blue) * alpha + u16::from(pixel[2]) * inverse;
-    let a = alpha * 255 + u16::from(pixel[3]) * inverse;
-    pixel[0] = ((r + 1 + (r >> 8)) >> 8) as u8;
-    pixel[1] = ((g + 1 + (g >> 8)) >> 8) as u8;
-    pixel[2] = ((b + 1 + (b >> 8)) >> 8) as u8;
-    pixel[3] = ((a + 1 + (a >> 8)) >> 8) as u8;
+    let inverse = 255 - u64::from(color.alpha);
+    let src_premul = pack_swar_premul(color.red, color.green, color.blue, color.alpha);
+    blend_rgba_premul(pixel, src_premul, inverse);
 }
 
 enum BlendLut {
@@ -3456,22 +3538,34 @@ impl DownColumns {
                                     let span =
                                         &mut row_pixels.as_chunks_mut::<4>().0[first_x..=last_x];
                                     let (chunks, rem) = span.as_chunks_mut::<3>();
-                                    let (blocks, tail) = chunks.as_chunks_mut::<4>();
+                                    let (blocks, tail) = chunks.as_chunks_mut::<8>();
                                     for block in blocks {
                                         let p0 = u32::from_ne_bytes(block[0][0]);
                                         let p1 = u32::from_ne_bytes(block[1][0]);
                                         let p2 = u32::from_ne_bytes(block[2][0]);
                                         let p3 = u32::from_ne_bytes(block[3][0]);
+                                        let p4 = u32::from_ne_bytes(block[4][0]);
+                                        let p5 = u32::from_ne_bytes(block[5][0]);
+                                        let p6 = u32::from_ne_bytes(block[6][0]);
+                                        let p7 = u32::from_ne_bytes(block[7][0]);
                                         if ((p0 ^ last_in)
                                             | (p1 ^ last_in)
                                             | (p2 ^ last_in)
-                                            | (p3 ^ last_in))
+                                            | (p3 ^ last_in)
+                                            | (p4 ^ last_in)
+                                            | (p5 ^ last_in)
+                                            | (p6 ^ last_in)
+                                            | (p7 ^ last_in))
                                             == 0
                                         {
                                             block[0][0] = last_out;
                                             block[1][0] = last_out;
                                             block[2][0] = last_out;
                                             block[3][0] = last_out;
+                                            block[4][0] = last_out;
+                                            block[5][0] = last_out;
+                                            block[6][0] = last_out;
+                                            block[7][0] = last_out;
                                         } else {
                                             for chunk in block {
                                                 let pixel = &mut chunk[0];
@@ -3555,22 +3649,34 @@ impl DownColumns {
                                     let span =
                                         &mut row_pixels.as_chunks_mut::<4>().0[first_x..=last_x];
                                     let (chunks, rem) = span.as_chunks_mut::<3>();
-                                    let (blocks, tail) = chunks.as_chunks_mut::<4>();
+                                    let (blocks, tail) = chunks.as_chunks_mut::<8>();
                                     for block in blocks {
                                         let p0 = u32::from_ne_bytes(block[0][0]);
                                         let p1 = u32::from_ne_bytes(block[1][0]);
                                         let p2 = u32::from_ne_bytes(block[2][0]);
                                         let p3 = u32::from_ne_bytes(block[3][0]);
+                                        let p4 = u32::from_ne_bytes(block[4][0]);
+                                        let p5 = u32::from_ne_bytes(block[5][0]);
+                                        let p6 = u32::from_ne_bytes(block[6][0]);
+                                        let p7 = u32::from_ne_bytes(block[7][0]);
                                         if ((p0 ^ last_in)
                                             | (p1 ^ last_in)
                                             | (p2 ^ last_in)
-                                            | (p3 ^ last_in))
+                                            | (p3 ^ last_in)
+                                            | (p4 ^ last_in)
+                                            | (p5 ^ last_in)
+                                            | (p6 ^ last_in)
+                                            | (p7 ^ last_in))
                                             == 0
                                         {
                                             block[0][0] = last_out;
                                             block[1][0] = last_out;
                                             block[2][0] = last_out;
                                             block[3][0] = last_out;
+                                            block[4][0] = last_out;
+                                            block[5][0] = last_out;
+                                            block[6][0] = last_out;
+                                            block[7][0] = last_out;
                                         } else {
                                             for chunk in block {
                                                 let pixel = &mut chunk[0];
@@ -4569,6 +4675,8 @@ struct RampTable {
     steps_per_offset: f32,
     rgba: Box<[[u8; 4]]>,
     valid: Box<[u8]>,
+    invalid_steps: Box<[u32]>,
+    premul: Box<[(u64, u16)]>,
     all_opaque: bool,
 }
 
@@ -4588,6 +4696,7 @@ impl RampTable {
         let n = count as usize;
         let mut rgba = Vec::with_capacity(n);
         let mut valid_flags = Vec::new();
+        let mut invalid_steps = Vec::new();
         let mut all_opaque = true;
         for step in 0..n {
             let (low, high) = (
@@ -4600,6 +4709,7 @@ impl RampTable {
                     valid_flags.resize(n, 1_u8);
                 }
                 valid_flags[step] = 0;
+                invalid_steps.push(step as u32);
                 rgba.push([0, 0, 0, 0]);
             } else {
                 let c = ramp.sample(first + (step as f32 + 0.5) / steps_per_offset);
@@ -4607,10 +4717,24 @@ impl RampTable {
                 rgba.push([c.red, c.green, c.blue, c.alpha]);
             }
         }
+        let premul = if all_opaque {
+            Vec::new()
+        } else {
+            rgba.iter()
+                .map(|c| {
+                    (
+                        pack_swar_premul(c[0], c[1], c[2], c[3]),
+                        255_u16 - u16::from(c[3]),
+                    )
+                })
+                .collect()
+        };
         Some(Self {
             steps_per_offset,
             rgba: rgba.into_boxed_slice(),
             valid: valid_flags.into_boxed_slice(),
+            invalid_steps: invalid_steps.into_boxed_slice(),
+            premul: premul.into_boxed_slice(),
             all_opaque,
         })
     }
@@ -5812,6 +5936,50 @@ pub(crate) fn paint_frame(
     }
     paint_document(&mut canvas, document, images, None);
     canvas
+}
+
+// paints a standalone html layout subtree (such as an svg foreignObject) onto a transparent
+// straight-alpha image at the requested scale
+pub(crate) fn paint_subtree_image(
+    layout_box: &LayoutBox,
+    origin: (f32, f32),
+    width: f32,
+    height: f32,
+    scale: f32,
+) -> Image {
+    let mut canvas = Canvas::scaled(
+        width.max(1.0),
+        height.max(1.0),
+        scale.max(1e-3),
+        Color::transparent(),
+    );
+    canvas.shift = origin;
+    paint_box(&mut canvas, layout_box, &[], &[], None, (0.0, 0.0));
+    let w = canvas.width();
+    let h = canvas.height();
+    let pixels = canvas
+        .rgba_pixels()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&[r, g, b, a]| {
+            if a == 0 {
+                Color::transparent()
+            } else if a == 255 {
+                Color::opaque(r, g, b)
+            } else {
+                let alpha = u32::from(a);
+                let straight = |c: u8| ((u32::from(c) * 255 + alpha / 2) / alpha).min(255) as u8;
+                Color::rgba(straight(r), straight(g), straight(b), a)
+            }
+        })
+        .collect();
+    Image {
+        width: w,
+        height: h,
+        pixels,
+        levels: Default::default(),
+    }
 }
 
 pub(crate) const BASE: Color = Color::WHITE;
@@ -13030,6 +13198,7 @@ mod tests {
                 continued: false,
             }],
             fonts: None,
+            has_scroll_timeline: false,
         };
 
         let canvas = paint(&document);
@@ -13740,6 +13909,7 @@ mod tests {
             images: Vec::new(),
             prose_selections: Vec::new(),
             fonts: None,
+            has_scroll_timeline: false,
         };
         let canvas = paint(&document);
         assert!(canvas.non_background_pixels() > 0);
@@ -13917,6 +14087,7 @@ mod tests {
             images: Vec::new(),
             prose_selections: Vec::new(),
             fonts: None,
+            has_scroll_timeline: false,
         };
         let canvas = paint(&document);
         let selection_index = ((20 * canvas.width() + 9) * 4) as usize;

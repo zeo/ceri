@@ -270,6 +270,37 @@ impl Attributes {
         replaced
     }
 
+    // like insert, but borrows name to avoid allocating when updating an existing attribute
+    pub(crate) fn insert_str(&mut self, name: &str, value: String) -> Option<String> {
+        let is_class = name == "class";
+        let is_id = !is_class && name == "id";
+        let existing = if is_class {
+            self.class_index.map(|i| i.get() as usize - 1)
+        } else if is_id {
+            self.id_index.map(|i| i.get() as usize - 1)
+        } else {
+            self.entries.iter().position(|(key, _)| key == name)
+        };
+        let (index, replaced) = match existing {
+            Some(index) => (
+                index,
+                Some(std::mem::replace(&mut self.entries[index].1, value)),
+            ),
+            None => {
+                self.attr_bloom |= attr_bloom_mask(name);
+                let index = self.entries.len();
+                self.entries.push((name.to_string(), value));
+                (index, None)
+            }
+        };
+        if is_class {
+            self.rebuild_class_cache(index);
+        } else if is_id {
+            self.id_index = std::num::NonZeroU32::new((index + 1) as u32);
+        }
+        replaced
+    }
+
     // keeps a value already set, as a repeated attribute in markup is dropped
     pub fn insert_missing(&mut self, name: String, value: String) {
         if !self.contains_key(&name) {
@@ -520,6 +551,11 @@ fn style_mentions_bidi(value: &str) -> bool {
         || contains_ascii_case_insensitive(value, b"unicode-bidi")
 }
 
+fn style_mentions_scroll_timeline(value: &str) -> bool {
+    contains_ascii_case_insensitive(value, b"timeline")
+        || contains_ascii_case_insensitive(value, b"animation-range")
+}
+
 #[inline]
 pub(crate) fn text_has_bidi_trigger(text: &str) -> bool {
     if text.is_ascii() {
@@ -598,6 +634,10 @@ pub struct Document {
     has_inline_content_visibility: bool,
     // true once the document holds rtl/bidi text, dir attributes, bdo/bdi, or inline bidi css
     has_bidi_content: bool,
+    // true once any element carries an inline scroll/view timeline declaration
+    has_inline_scroll_timeline: bool,
+    // custom properties registered via register_property (CSS.registerProperty)
+    registered_properties: Vec<crate::css::PropertyRegistration>,
 }
 
 // a face a FontFace object loaded and document.fonts holds
@@ -748,6 +788,8 @@ impl Document {
             script_fonts_stamp: 0,
             has_inline_content_visibility: false,
             has_bidi_content: false,
+            has_inline_scroll_timeline: false,
+            registered_properties: Vec::new(),
         };
         document.root = document.allocate(NodeKind::Document);
         document.orphans.clear();
@@ -885,6 +927,14 @@ impl Document {
                 .is_some_and(style_mentions_content_visibility)
         {
             self.has_inline_content_visibility = true;
+        }
+        if !self.has_inline_scroll_timeline
+            && let NodeKind::Element(element) = &kind
+            && element
+                .attr("style")
+                .is_some_and(style_mentions_scroll_timeline)
+        {
+            self.has_inline_scroll_timeline = true;
         }
         if !self.has_bidi_content {
             match &kind {
@@ -1119,6 +1169,44 @@ impl Document {
     #[inline]
     pub(crate) fn has_bidi_content(&self) -> bool {
         self.has_bidi_content
+    }
+
+    #[inline]
+    pub(crate) fn has_inline_scroll_timeline(&self) -> bool {
+        self.has_inline_scroll_timeline
+    }
+
+    pub fn register_property(
+        &mut self,
+        name: &str,
+        syntax: &str,
+        inherits: bool,
+        initial_value: Option<&str>,
+    ) -> Result<(), crate::css::PropertyRegistrationError> {
+        let registration =
+            crate::css::parse_property_registration(name, syntax, inherits, initial_value)?;
+        if self
+            .registered_properties
+            .iter()
+            .any(|existing| existing.name == registration.name)
+        {
+            return Err(crate::css::PropertyRegistrationError::AlreadyRegistered);
+        }
+        self.registered_properties.push(registration);
+        self.version += 1;
+        self.selector_version = next_stamp();
+        self.rules_version += 1;
+        self.custom_style_version = next_stamp();
+        Ok(())
+    }
+
+    pub fn registered_properties(&self) -> &[crate::css::PropertyRegistration] {
+        &self.registered_properties
+    }
+
+    #[inline]
+    pub(crate) fn has_registered_properties(&self) -> bool {
+        !self.registered_properties.is_empty()
     }
 
     fn note_selector_change(&mut self, id: NodeId, changed: Box<[String]>) {
@@ -1412,6 +1500,9 @@ impl Document {
             let mentions_cv = attribute == "style"
                 && !self.has_inline_content_visibility
                 && new_value.is_some_and(style_mentions_content_visibility);
+            let mentions_timeline = attribute == "style"
+                && !self.has_inline_scroll_timeline
+                && new_value.is_some_and(style_mentions_scroll_timeline);
             let mentions_bidi = !self.has_bidi_content
                 && ((attribute == "dir" && new_value.is_some())
                     || (attribute == "style" && new_value.is_some_and(style_mentions_bidi)));
@@ -1426,6 +1517,9 @@ impl Document {
                 self.inline_style_version = next_stamp();
                 if mentions_cv {
                     self.has_inline_content_visibility = true;
+                }
+                if mentions_timeline {
+                    self.has_inline_scroll_timeline = true;
                 }
             }
             if custom_style {
@@ -2229,10 +2323,28 @@ impl Document {
 
     // visits a node, everything below it and template contents, pruning any branch visit returns false on
     pub(crate) fn walk_subtree(&self, root: NodeId, mut visit: impl FnMut(NodeId) -> bool) {
-        let mut pending = Vec::with_capacity(8);
-        pending.push(root);
         let has_templates = !self.template_contents.is_empty();
         let has_shadows = !self.shadow_roots.is_empty();
+        let Some(root_data) = self.data(root) else {
+            return;
+        };
+        let is_leaf = root_data.children.is_empty()
+            && !(has_templates && self.template_contents.contains_key(&root))
+            && !(has_shadows && self.shadow_roots.contains_key(&root));
+        if is_leaf {
+            visit(root);
+            return;
+        }
+        thread_local! {
+            static WALK_STACK: std::cell::RefCell<Vec<NodeId>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let mut pending = WALK_STACK.with(|cell| {
+            cell.try_borrow_mut()
+                .map(|mut stack| std::mem::take(&mut *stack))
+                .unwrap_or_default()
+        });
+        pending.clear();
+        pending.push(root);
         while let Some(current) = pending.pop() {
             let Some(data) = self.data(current) else {
                 continue;
@@ -2256,11 +2368,30 @@ impl Document {
                 pending.push(shadow);
             }
         }
+        if pending.capacity() <= 4096 {
+            pending.clear();
+            WALK_STACK.with(|cell| {
+                if let Ok(mut stack) = cell.try_borrow_mut()
+                    && stack.capacity() < pending.capacity()
+                {
+                    *stack = pending;
+                }
+            });
+        }
     }
 
     // a node, everything below it and the contents of templates among them
     pub fn subtree(&self, root: NodeId) -> Vec<NodeId> {
-        let mut nodes = Vec::with_capacity(8);
+        let Some(root_data) = self.data(root) else {
+            return Vec::new();
+        };
+        if root_data.children.is_empty()
+            && self.template_contents.is_empty()
+            && self.shadow_roots.is_empty()
+        {
+            return vec![root];
+        }
+        let mut nodes = Vec::with_capacity(root_data.children.len() + 1);
         self.walk_subtree(root, |node| {
             nodes.push(node);
             true
@@ -2269,11 +2400,77 @@ impl Document {
     }
 
     pub fn set_attribute(&mut self, id: NodeId, name: &str, value: String) -> bool {
-        let Some(name) = self.attribute_name(id, name) else {
+        let Some(element) = self.element(id) else {
             return false;
         };
-        self.edit_element(id, &name.clone(), |element| {
-            element.attrs.insert(name, value);
+        let key: std::borrow::Cow<'_, str> = if element.namespace == Namespace::Html
+            && name.bytes().any(|b| b.is_ascii_uppercase())
+        {
+            std::borrow::Cow::Owned(name.to_ascii_lowercase())
+        } else {
+            std::borrow::Cow::Borrowed(name)
+        };
+        let key_ref: &str = &key;
+        if self.mutations.is_none() && self.element_changes.is_none() {
+            let unblocked = key_ref == "style" && self.blocked_styles.remove(&id);
+            let NodeKind::Element(element) = &mut self.slots[id.index()]
+                .node
+                .as_mut()
+                .expect("verified element")
+                .kind
+            else {
+                return false;
+            };
+            if unblocked {
+                element.attrs.remove("style");
+            }
+            if !unblocked && element.attr(key_ref) == Some(value.as_str()) {
+                return true;
+            }
+            let old = element.attrs.insert_str(key_ref, value);
+            let attr_name = key_ref;
+            let new_value = element.attr(attr_name);
+            let custom_style = attr_name == "style"
+                && (unblocked
+                    || old.as_deref().is_some_and(|v| v.contains("--"))
+                    || new_value.is_some_and(|v| v.contains("--")));
+            let mentions_cv = attr_name == "style"
+                && !self.has_inline_content_visibility
+                && new_value.is_some_and(style_mentions_content_visibility);
+            let mentions_timeline = attr_name == "style"
+                && !self.has_inline_scroll_timeline
+                && new_value.is_some_and(style_mentions_scroll_timeline);
+            let mentions_bidi = !self.has_bidi_content
+                && ((attr_name == "dir" && new_value.is_some())
+                    || (attr_name == "style" && new_value.is_some_and(style_mentions_bidi)));
+            let changed = (attr_name != "style")
+                .then(|| attribute_change(attr_name, old.as_deref(), new_value));
+            self.version += 1;
+            self.mark_written(id);
+            if mentions_bidi {
+                self.has_bidi_content = true;
+            }
+            if attr_name == "style" {
+                self.inline_style_version = next_stamp();
+                if mentions_cv {
+                    self.has_inline_content_visibility = true;
+                }
+                if mentions_timeline {
+                    self.has_inline_scroll_timeline = true;
+                }
+            }
+            if custom_style {
+                self.custom_style_version = next_stamp();
+            }
+            if let Some(changed) = changed {
+                self.selector_version = next_stamp();
+                self.note_selector_change(id, changed);
+            }
+            return true;
+        }
+        let owned_name = key.into_owned();
+        self.edit_element(id, &owned_name.clone(), |element| {
+            element.attrs.insert(owned_name, value);
         })
         .is_some()
     }
@@ -3423,19 +3620,43 @@ impl TreeBuilder {
         }
     }
 
+    fn in_svg_context(&self, document: &Document) -> bool {
+        for &(open, _) in self.stack.iter().rev() {
+            let Some(element) = document.element(open) else {
+                continue;
+            };
+            if element.namespace == Namespace::Html {
+                return false;
+            }
+            if element.namespace == Namespace::Svg {
+                // foreignObject, desc, and title are html integration points per html5
+                if matches!(element.name.as_str(), "foreignObject" | "desc" | "title") {
+                    return false;
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    fn inside_html_integration_point(&self, document: &Document) -> bool {
+        self.stack.iter().any(|&(open, _)| {
+            document.element(open).is_some_and(|element| {
+                element.namespace == Namespace::Svg
+                    && matches!(element.name.as_str(), "foreignObject" | "desc" | "title")
+            })
+        })
+    }
+
     fn insert(
         &mut self,
         document: &mut Document,
         target: NodeId,
-        name: String,
+        mut name: String,
         attrs: Attributes,
         self_closing: bool,
     ) -> NodeId {
-        let in_svg = self.stack.iter().any(|&(open, _)| {
-            document
-                .element(open)
-                .is_some_and(|element| element.namespace == Namespace::Svg)
-        });
+        let in_svg = self.in_svg_context(document);
         let namespace = if name == "svg" || in_svg {
             Namespace::Svg
         } else if name == "math" {
@@ -3443,6 +3664,9 @@ impl TreeBuilder {
         } else {
             Namespace::Html
         };
+        if namespace == Namespace::Svg && name.eq_ignore_ascii_case("foreignobject") {
+            name = "foreignObject".to_string();
+        }
         let void = is_void_element(&name);
         let template = name == "template";
         let script = name == "script";
@@ -3516,10 +3740,14 @@ impl TreeBuilder {
     fn merge_attributes(document: &mut Document, id: NodeId, attrs: Attributes) {
         let mut mentions_cv = false;
         let mut mentions_bidi = false;
+        let mut mentions_timeline = false;
         if let Some(NodeKind::Element(element)) = document.data_mut(id).map(|data| &mut data.kind) {
             for (name, value) in attrs {
                 if !mentions_cv && name == "style" && style_mentions_content_visibility(&value) {
                     mentions_cv = true;
+                }
+                if !mentions_timeline && name == "style" && style_mentions_scroll_timeline(&value) {
+                    mentions_timeline = true;
                 }
                 if !mentions_bidi
                     && (name == "dir" || (name == "style" && style_mentions_bidi(&value)))
@@ -3531,6 +3759,9 @@ impl TreeBuilder {
         }
         if mentions_cv {
             document.has_inline_content_visibility = true;
+        }
+        if mentions_timeline {
+            document.has_inline_scroll_timeline = true;
         }
         if mentions_bidi {
             document.has_bidi_content = true;
@@ -3603,12 +3834,14 @@ impl TreeBuilder {
         attrs: Attributes,
         self_closing: bool,
     ) {
-        let foreign = self.stack.iter().any(|&(open, _)| {
-            document
-                .element(open)
-                .is_some_and(|element| element.namespace != Namespace::Html)
-        });
-        if self.whole_document && !foreign {
+        let foreign = self.in_svg_context(document)
+            || self.stack.last().is_some_and(|&(open, _)| {
+                document
+                    .element(open)
+                    .is_some_and(|element| element.namespace == Namespace::MathMl)
+            });
+        let in_integration = self.inside_html_integration_point(document);
+        if self.whole_document && !foreign && !in_integration {
             match name.as_str() {
                 "html" => {
                     match self.html {
@@ -3744,10 +3977,11 @@ impl TreeBuilder {
     }
 
     fn end(&mut self, document: &mut Document, name: &str) {
-        if self.whole_document && matches!(name, "html" | "body") {
+        let in_integration = self.inside_html_integration_point(document);
+        if self.whole_document && !in_integration && matches!(name, "html" | "body") {
             return;
         }
-        if self.whole_document && name == "head" {
+        if self.whole_document && !in_integration && name == "head" {
             self.leave_head(document);
             return;
         }
@@ -3755,12 +3989,17 @@ impl TreeBuilder {
             // a closing p with no paragraph open stands for an empty one
             self.implied(document, "p");
         }
-        let found = if is_heading(name) {
+        let target_name = if name.eq_ignore_ascii_case("foreignobject") {
+            "foreignObject"
+        } else {
+            name
+        };
+        let found = if is_heading(target_name) {
             self.in_scope(document, &["h1", "h2", "h3", "h4", "h5", "h6"], &[])
         } else {
             self.stack
                 .iter()
-                .rposition(|&(open, _)| Self::name(document, open) == name)
+                .rposition(|&(open, _)| Self::name(document, open) == target_name)
         };
         if let Some(index) = found {
             self.stack.truncate(index);

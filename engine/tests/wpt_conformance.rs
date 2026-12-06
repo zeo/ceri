@@ -7847,3 +7847,1391 @@ mod bidi_and_indic_caret_selection {
         );
     }
 }
+
+mod at_property_and_custom_animations {
+    use super::*;
+
+    #[test]
+    fn at_property_syntax_types_initial_values_and_inheritance() {
+        let html = r#"<!doctype html><html><head><style>
+            @property --len-noinh { syntax: "<length>"; inherits: false; initial-value: 40px; }
+            @property --len-inh { syntax: "<length>"; inherits: true; initial-value: 20px; }
+            @property --num-p { syntax: "<number>"; inherits: false; initial-value: 0.5; }
+            @property --pct-p { syntax: "<percentage>"; inherits: false; initial-value: 25%; }
+            @property --col-p { syntax: "<color>"; inherits: false; initial-value: #00aa00; }
+            @property --ang-p { syntax: "<angle>"; inherits: false; initial-value: 90deg; }
+            @property --int-p { syntax: "<integer>"; inherits: false; initial-value: 3; }
+            @property --lp-p { syntax: "<length-percentage>"; inherits: false; initial-value: 50%; }
+            @property --star-p { syntax: "*"; inherits: false; initial-value: 60px; }
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            #parent {
+                font-size: 20px;
+                --len-noinh: 120px;
+                --len-inh: 3em;
+                --col-p: #ff0000;
+            }
+            #child {
+                font-size: 10px;
+                width: var(--len-noinh);
+                height: var(--len-inh);
+                background: var(--col-p);
+            }
+            #types {
+                width: 200px;
+                height: 20px;
+            }
+            #t-pct { width: var(--pct-p); height: 10px; }
+            #t-lp { width: var(--lp-p); height: 10px; }
+            #t-int { width: calc(var(--int-p) * 20px); height: 10px; }
+            #t-star { width: var(--star-p); height: 10px; }
+            #t-num { opacity: var(--num-p); width: 20px; height: 20px; background: #0000ff; }
+            #t-ang {
+                width: 40px; height: 20px;
+                background: linear-gradient(var(--ang-p), #ff0000 0%, #ff0000 49%, #0000ff 51%, #0000ff 100%);
+            }
+        </style></head><body>
+            <div id="parent"><div id="child"></div></div>
+            <div id="types">
+                <div id="t-pct"></div>
+                <div id="t-lp"></div>
+                <div id="t-int"></div>
+                <div id="t-star"></div>
+                <div id="t-num"></div>
+                <div id="t-ang"></div>
+            </div>
+            <div id="out"></div>
+            <script>
+                const r = id => {
+                    const b = document.getElementById(id).getBoundingClientRect();
+                    return Math.round(b.width) + "x" + Math.round(b.height);
+                };
+                document.getElementById("out").textContent = [
+                    r("child"), r("t-pct"), r("t-lp"), r("t-int"), r("t-star")
+                ].join("|");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+        // inherits:false resets to 40px, inherits:true passes parent's computed 3em (60px) not child's 30px
+        assert_eq!(text_of(&mut host, "out"), "40x60|50x10|100x10|60x10|60x10");
+        // child gets non-inherited green initial-value, not parent's red
+        assert_eq!(&pixel_at(&canvas, 10, 10)[..3], &[0, 170, 0]);
+        // 90deg linear-gradient is left-to-right: red on left, blue on right
+        let ang_y = 60 + 10 + 10 + 10 + 10 + 20 + 10;
+        assert_eq!(&pixel_at(&canvas, 5, ang_y)[..3], &[255, 0, 0]);
+        assert_eq!(&pixel_at(&canvas, 35, ang_y)[..3], &[0, 0, 255]);
+    }
+
+    #[test]
+    fn at_property_validation_rejects_invalid_and_non_independent_initial_values() {
+        let html = r#"<!doctype html><html><head><style>
+            @property --no-init { syntax: "<length>"; inherits: false; }
+            @property --dep-em { syntax: "<length>"; inherits: false; initial-value: 2em; }
+            @property --dep-var { syntax: "<length>"; inherits: false; initial-value: var(--ok); }
+            @property --bad-syntax { syntax: "<not-a-type>"; inherits: false; initial-value: 10px; }
+            @property --bad-inh { syntax: "<length>"; inherits: maybe; initial-value: 10px; }
+            @property not-custom { syntax: "<length>"; inherits: false; initial-value: 10px; }
+            @property --star-noinit { syntax: "*"; inherits: false; }
+            * { margin: 0; padding: 0; }
+            #parent {
+                --no-init: 75px;
+                --dep-em: 85px;
+                --dep-var: 95px;
+                --bad-syntax: 105px;
+                --bad-inh: 115px;
+                --star-noinit: 125px;
+            }
+            #a { width: var(--no-init, 10px); height: 10px; }
+            #b { width: var(--dep-em, 10px); height: 10px; }
+            #c { width: var(--dep-var, 10px); height: 10px; }
+            #d { width: var(--bad-syntax, 10px); height: 10px; }
+            #e { width: var(--bad-inh, 10px); height: 10px; }
+            #f { width: var(--star-noinit, 33px); height: 10px; }
+        </style></head><body>
+            <div id="parent">
+                <div id="a"></div>
+                <div id="b"></div>
+                <div id="c"></div>
+                <div id="d"></div>
+                <div id="e"></div>
+                <div id="f"></div>
+            </div>
+            <div id="out"></div>
+            <script>
+                const w = id => Math.round(document.getElementById(id).getBoundingClientRect().width);
+                document.getElementById("out").textContent =
+                    ["a", "b", "c", "d", "e", "f"].map(w).join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // invalid @property rules stay unregistered and inherit from #parent; valid * without initial-value uses var() fallback
+        assert_eq!(text_of(&mut host, "out"), "75,85,95,105,115,33");
+    }
+
+    #[test]
+    fn at_property_iacvt_fallback_for_inherited_and_non_inherited() {
+        let html = r#"<!doctype html><html><head><style>
+            @property --w-inh { syntax: "<length>"; inherits: true; initial-value: 30px; }
+            @property --w-noinh { syntax: "<length>"; inherits: false; initial-value: 45px; }
+            @property --col-noinh { syntax: "<color>"; inherits: false; initial-value: #00aa00; }
+            @property --n-int { syntax: "<integer>"; inherits: false; initial-value: 4; }
+            * { margin: 0; padding: 0; }
+            #parent {
+                --w-inh: 110px;
+                --w-noinh: 140px;
+            }
+            #c1 {
+                --w-inh: not-a-length;
+                --w-noinh: red;
+                --col-noinh: 99px;
+                --n-int: 1.5;
+                width: var(--w-inh, 999px);
+                height: var(--w-noinh, 999px);
+                background: var(--col-noinh, #ff0000);
+            }
+            #c2 {
+                --n-int: 2.5;
+                width: calc(var(--n-int) * 10px);
+                height: 10px;
+            }
+        </style></head><body>
+            <div id="parent">
+                <div id="c1"></div>
+                <div id="c2"></div>
+            </div>
+            <div id="out"></div>
+            <script>
+                const b1 = document.getElementById("c1").getBoundingClientRect();
+                const b2 = document.getElementById("c2").getBoundingClientRect();
+                document.getElementById("out").textContent = [
+                    Math.round(b1.width), Math.round(b1.height), Math.round(b2.width)
+                ].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+        // iacvt falls back to inherited 110px for inherits:true and initial-value 45px / 40px for inherits:false
+        assert_eq!(text_of(&mut host, "out"), "110,45,40");
+        // invalid color 99px falls back to registered green initial-value, not var() red fallback
+        assert_eq!(&pixel_at(&canvas, 20, 20)[..3], &[0, 170, 0]);
+    }
+
+    #[test]
+    fn at_property_alternation_and_list_multipliers() {
+        let html = r#"<!doctype html><html><head><style>
+            @property --choice { syntax: "<length> | <percentage>"; inherits: false; initial-value: 20px; }
+            @property --kw { syntax: "auto | <length>"; inherits: false; initial-value: auto; }
+            @property --pad-list { syntax: "<length>+"; inherits: false; initial-value: 10px; }
+            @property --cols { syntax: "<color>#"; inherits: false; initial-value: #ff0000, #0000ff; }
+            * { margin: 0; padding: 0; }
+            #wrap { width: 200px; }
+            #a { --choice: 40%; width: var(--choice); height: 10px; }
+            #b { --choice: 55px; width: var(--choice); height: 10px; }
+            #c { --choice: blue; width: var(--choice); height: 10px; }
+            #d { --kw: 70px; width: var(--kw); height: 10px; }
+            #e { --kw: bogus; width: var(--kw); height: 10px; }
+            #f { --pad-list: 5px 15px; padding: var(--pad-list); width: 20px; height: 10px; }
+            #g { --pad-list: 5px red; padding: var(--pad-list); width: 20px; height: 10px; }
+            #h {
+                --cols: #00aa00, #0000ff;
+                width: 40px; height: 20px;
+                background: linear-gradient(90deg, var(--cols));
+            }
+        </style></head><body>
+            <div id="wrap">
+                <div id="a"></div>
+                <div id="b"></div>
+                <div id="c"></div>
+                <div id="d"></div>
+                <div id="e"></div>
+                <div id="f"></div>
+                <div id="g"></div>
+                <div id="h"></div>
+            </div>
+            <div id="out"></div>
+            <script>
+                const w = id => Math.round(document.getElementById(id).getBoundingClientRect().width);
+                document.getElementById("out").textContent =
+                    ["a", "b", "c", "d", "e", "f", "g"].map(w).join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+        // f has 20 + 2*15 = 50px border-box width; g rejects invalid list token and falls back to 20 + 2*10 = 40px
+        assert_eq!(text_of(&mut host, "out"), "80,55,20,70,200,50,40");
+        // #h starts at y = 5*10 + 20 + 30 = 100
+        let h_left = pixel_at(&canvas, 2, 110);
+        let h_right = pixel_at(&canvas, 38, 110);
+        assert!(
+            h_left[1] > 140 && h_left[0] < 30,
+            "left stop green: {h_left:?}"
+        );
+        assert!(
+            h_right[2] > 200 && h_right[1] < 30,
+            "right stop blue: {h_right:?}"
+        );
+    }
+
+    #[test]
+    fn register_property_api_duplicates_and_override_precedence() {
+        let html = r#"<!doctype html><html><head><style>
+            @property --shared { syntax: "<length>"; inherits: false; initial-value: 30px; }
+            * { margin: 0; padding: 0; }
+            #a { width: var(--js-w); height: 10px; }
+            #b { width: var(--shared); height: 10px; }
+        </style></head><body>
+            <div id="a"></div>
+            <div id="b"></div>
+            <button id="snap">s</button>
+            <div id="out"></div>
+            <script>
+                document.getElementById("snap").addEventListener("click", () => {
+                    const w = id => Math.round(document.getElementById(id).getBoundingClientRect().width);
+                    document.getElementById("out").textContent = w("a") + "," + w("b");
+                });
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        {
+            let doc = host.browser().document().expect("document");
+            let mut doc = doc.borrow_mut();
+            assert!(
+                doc.register_property("no-dashes", "<length>", false, Some("10px"))
+                    .is_err()
+            );
+            assert!(
+                doc.register_property("--bad-syn", "<bogus>", false, Some("10px"))
+                    .is_err()
+            );
+            assert!(
+                doc.register_property("--no-init", "<length>", false, None)
+                    .is_err()
+            );
+            assert!(
+                doc.register_property("--dep-init", "<length>", false, Some("2em"))
+                    .is_err()
+            );
+            assert!(
+                doc.register_property("--js-w", "<length>", false, Some("85px"))
+                    .is_ok()
+            );
+            assert!(
+                doc.register_property("--js-w", "<length>", false, Some("99px"))
+                    .is_err()
+            );
+            // programmatic registration overrides @property for the same name
+            assert!(
+                doc.register_property("--shared", "<length>", false, Some("135px"))
+                    .is_ok()
+            );
+        }
+        let _ = render_frame(&mut host);
+        snap(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "85,135");
+
+        let mut sheet = Stylesheet::parse("").expect("sheet");
+        assert!(
+            sheet
+                .register_property("--s", "<number>", true, Some("2"))
+                .is_ok()
+        );
+        assert!(
+            sheet
+                .register_property("--s", "<number>", true, Some("3"))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn at_property_keyframes_smooth_length_color_number_angle_integer() {
+        let html = r#"<!doctype html><html><head><style>
+            @property --w { syntax: "<length>"; inherits: false; initial-value: 40px; }
+            @property --bg { syntax: "<color>"; inherits: false; initial-value: #ff0000; }
+            @property --n { syntax: "<number>"; inherits: false; initial-value: 1; }
+            @property --int { syntax: "<integer>"; inherits: false; initial-value: 2; }
+            @property --ang { syntax: "<angle>"; inherits: false; initial-value: 0deg; }
+            @keyframes anim {
+                from { --w: 40px; --bg: #ff0000; --n: 2; --int: 2; --ang: 0deg; }
+                to { --w: 160px; --bg: #0000ff; --n: 6; --int: 8; --ang: 180deg; }
+            }
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            #box {
+                width: var(--w);
+                height: calc(var(--int) * 10px);
+                background: var(--bg);
+                animation: anim 1000ms linear forwards;
+            }
+            #num-box {
+                width: calc(var(--n) * 20px);
+                height: 20px;
+                background: #00aa00;
+                animation: anim 1000ms linear forwards;
+            }
+            #ang-box {
+                width: 60px;
+                height: 60px;
+                background: linear-gradient(var(--ang), #ff0000 0%, #ff0000 45%, #0000ff 55%, #0000ff 100%);
+                animation: anim 1000ms linear forwards;
+            }
+        </style></head><body>
+            <div id="box"></div>
+            <div id="num-box"></div>
+            <div id="ang-box"></div>
+            <button id="snap">s</button>
+            <div id="out"></div>
+            <script>
+                document.getElementById("snap").addEventListener("click", () => {
+                    const b = document.getElementById("box").getBoundingClientRect();
+                    const n = document.getElementById("num-box").getBoundingClientRect();
+                    document.getElementById("out").textContent =
+                        [b.width, b.height, n.width].map(Math.round).join(",");
+                });
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        host.input(InputEvent::AdvanceTime(500)).unwrap();
+        let canvas = render_frame(&mut host);
+        snap(&mut host);
+        // at t=500ms: --w=100px, --int=5 (50px), --n=4 (80px), --bg=(128,0,128), --ang=90deg (left red, right blue)
+        assert_eq!(text_of(&mut host, "out"), "100,50,80");
+        let px = pixel_at(&canvas, 20, 20);
+        assert!(
+            (px[0] as i32 - 128).abs() <= 4 && px[1] <= 4 && (px[2] as i32 - 128).abs() <= 4,
+            "interpolated purple: {px:?}"
+        );
+        let ang_left = pixel_at(&canvas, 10, 100);
+        let ang_right = pixel_at(&canvas, 50, 100);
+        assert!(
+            ang_left[0] > 220 && ang_left[2] < 30,
+            "90deg left red: {ang_left:?}"
+        );
+        assert!(
+            ang_right[2] > 220 && ang_right[0] < 30,
+            "90deg right blue: {ang_right:?}"
+        );
+    }
+
+    #[test]
+    fn at_property_unregistered_and_universal_flip_discretely() {
+        let html = r#"<!doctype html><html><head><style>
+            @property --reg { syntax: "<length>"; inherits: false; initial-value: 40px; }
+            @property --star { syntax: "*"; inherits: false; initial-value: 40px; }
+            @keyframes grow {
+                from { --reg: 40px; --star: 40px; --unreg: 40px; }
+                to { --reg: 140px; --star: 140px; --unreg: 140px; }
+            }
+            * { margin: 0; padding: 0; }
+            .bar { height: 10px; animation: grow 1000ms linear forwards; }
+            #reg { width: var(--reg); }
+            #star { width: var(--star); }
+            #unreg { width: var(--unreg); }
+        </style></head><body>
+            <div id="reg" class="bar"></div>
+            <div id="star" class="bar"></div>
+            <div id="unreg" class="bar"></div>
+            <button id="snap">s</button>
+            <div id="out"></div>
+            <script>
+                document.getElementById("snap").addEventListener("click", () => {
+                    const w = id => Math.round(document.getElementById(id).getBoundingClientRect().width);
+                    document.getElementById("out").textContent = [w("reg"), w("star"), w("unreg")].join(",");
+                });
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        host.input(InputEvent::AdvanceTime(250)).unwrap();
+        let _ = render_frame(&mut host);
+        snap(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "65,40,40");
+
+        host.input(InputEvent::AdvanceTime(500)).unwrap();
+        let _ = render_frame(&mut host);
+        snap(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "115,140,140");
+    }
+
+    #[test]
+    fn at_property_transition_on_custom_property() {
+        let html = r#"<!doctype html><html><head><style>
+            @property --box-w { syntax: "<length>"; inherits: false; initial-value: 40px; }
+            @property --box-bg { syntax: "<color>"; inherits: false; initial-value: #ff0000; }
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            #box {
+                --box-w: 40px;
+                --box-bg: #ff0000;
+                width: var(--box-w);
+                height: 40px;
+                background: var(--box-bg);
+                transition: --box-w 1000ms linear, --box-bg 1000ms linear;
+            }
+            #box.wide {
+                --box-w: 140px;
+                --box-bg: #0000ff;
+            }
+        </style></head><body>
+            <div id="box"></div>
+            <button id="snap">s</button>
+            <div id="out"></div>
+            <script>
+                document.getElementById("snap").addEventListener("click", () => {
+                    document.getElementById("out").textContent =
+                        String(Math.round(document.getElementById("box").getBoundingClientRect().width));
+                });
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        set_attr(&mut host, "box", "class", "wide");
+        host.input(InputEvent::AdvanceTime(1)).unwrap();
+        let _ = render_frame(&mut host);
+        host.input(InputEvent::AdvanceTime(500)).unwrap();
+        let canvas = render_frame(&mut host);
+        snap(&mut host);
+        let w = parse_f32_text(&mut host, "out");
+        assert!((w - 90.0).abs() <= 2.0, "midpoint width: {w}");
+        let px = pixel_at(&canvas, 20, 20);
+        assert!(
+            (px[0] as i32 - 128).abs() <= 5 && px[1] <= 4 && (px[2] as i32 - 128).abs() <= 5,
+            "midpoint color: {px:?}"
+        );
+    }
+
+    #[test]
+    fn at_property_inherited_animated_custom_property_propagates_to_child() {
+        let html = r#"<!doctype html><html><head><style>
+            @property --theme-w { syntax: "<length>"; inherits: true; initial-value: 20px; }
+            @keyframes grow-theme {
+                from { --theme-w: 20px; }
+                to { --theme-w: 180px; }
+            }
+            * { margin: 0; padding: 0; }
+            #parent { animation: grow-theme 1000ms linear forwards; }
+            #child { width: var(--theme-w); height: 20px; }
+        </style></head><body>
+            <div id="parent"><div id="child"></div></div>
+            <button id="snap">s</button>
+            <div id="out"></div>
+            <script>
+                document.getElementById("snap").addEventListener("click", () => {
+                    document.getElementById("out").textContent =
+                        String(Math.round(document.getElementById("child").getBoundingClientRect().width));
+                });
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        host.input(InputEvent::AdvanceTime(500)).unwrap();
+        let _ = render_frame(&mut host);
+        snap(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "100");
+    }
+}
+
+mod scroll_driven_animations {
+    use super::*;
+
+    #[test]
+    fn scroll_function_root_nearest_and_self_timelines() {
+        let html = r#"<!doctype html><html><head><style>
+            @keyframes grow { from { width: 20px; } to { width: 220px; } }
+            @keyframes fade { from { background-color: #ff0000; } to { background-color: #0000ff; } }
+            * { margin: 0; padding: 0; }
+            body { height: 700px; background: #ffffff; }
+            #root-bar {
+                position: fixed; left: 0; top: 0; height: 20px;
+                background: #00aa00;
+                animation: grow linear both;
+                animation-timeline: scroll(root);
+            }
+            #scroller {
+                position: fixed; left: 0; top: 40px; width: 250px; height: 100px;
+                overflow-y: auto;
+                animation: fade linear both;
+                animation-timeline: scroll(self);
+            }
+            #near-bar {
+                height: 20px;
+                background: #000000;
+                animation: grow linear both;
+                animation-timeline: scroll(nearest);
+            }
+            #spacer { height: 280px; }
+        </style></head><body>
+            <div id="root-bar"></div>
+            <div id="scroller">
+                <div id="near-bar"></div>
+                <div id="spacer"></div>
+            </div>
+            <div id="out"></div>
+            <script>
+                const w = id => Math.round(document.getElementById(id).getBoundingClientRect().width);
+                const sc = document.getElementById("scroller");
+                const r0 = w("root-bar") + "," + w("near-bar");
+                window.scrollTo(0, 200);
+                sc.scrollTop = 100;
+                const r1 = w("root-bar") + "," + w("near-bar");
+                window.scrollTo(0, 400);
+                sc.scrollTop = 200;
+                const r2 = w("root-bar") + "," + w("near-bar");
+                sc.scrollTop = 100;
+                document.getElementById("out").textContent = r0 + "|" + r1 + "|" + r2;
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+        // root max scroll = 700-300 = 400; scroller max scroll = 300-100 = 200
+        assert_eq!(text_of(&mut host, "out"), "20,20|120,120|220,220");
+        // scroller left at scrollTop=100 (50%): scroll(self) blends red->blue to purple
+        let px = pixel_at(&canvas, 10, 80);
+        assert!(
+            (px[0] as i32 - 128).abs() <= 4 && px[1] <= 4 && (px[2] as i32 - 128).abs() <= 4,
+            "scroll(self) midpoint purple: {px:?}"
+        );
+    }
+
+    #[test]
+    fn scroll_function_inline_and_x_axis_horizontal_scrolling() {
+        let html = r#"<!doctype html><html><head><style>
+            @keyframes grow { from { width: 10px; } to { width: 110px; } }
+            * { margin: 0; padding: 0; }
+            #hscroll { width: 100px; height: 60px; overflow-x: auto; overflow-y: hidden; }
+            #track { width: 300px; height: 40px; }
+            #a { height: 15px; animation: grow linear both; animation-timeline: scroll(inline); }
+            #b { height: 15px; animation: grow linear both; animation-timeline: scroll(x); }
+        </style></head><body>
+            <div id="hscroll">
+                <div id="track">
+                    <div id="a"></div>
+                    <div id="b"></div>
+                </div>
+            </div>
+            <div id="out"></div>
+            <script>
+                const sc = document.getElementById("hscroll");
+                const snap = () =>
+                    Math.round(document.getElementById("a").getBoundingClientRect().width) + "," +
+                    Math.round(document.getElementById("b").getBoundingClientRect().width);
+                const s0 = snap();
+                sc.scrollLeft = 100;
+                const s1 = snap();
+                sc.scrollLeft = 200;
+                const s2 = snap();
+                document.getElementById("out").textContent = s0 + "|" + s1 + "|" + s2;
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "10,10|60,60|110,110");
+    }
+
+    #[test]
+    fn named_scroll_timeline_ancestor_and_root_element() {
+        let html = r#"<!doctype html><html><head><style>
+            @keyframes grow { from { width: 20px; } to { width: 120px; } }
+            * { margin: 0; padding: 0; }
+            :root { scroll-timeline: --page block; }
+            body { height: 700px; }
+            #page-bar {
+                position: fixed; left: 0; top: 0; height: 15px;
+                animation: grow linear both;
+                animation-timeline: --page;
+            }
+            #box {
+                width: 200px; height: 100px; overflow-y: auto;
+                scroll-timeline-name: --box-tl;
+                scroll-timeline-axis: y;
+            }
+            #box-bar {
+                height: 20px;
+                animation: grow linear both;
+                animation-timeline: --box-tl;
+            }
+            #inner { height: 280px; }
+        </style></head><body>
+            <div id="page-bar"></div>
+            <div id="box">
+                <div id="box-bar"></div>
+                <div id="inner"></div>
+            </div>
+            <div id="out"></div>
+            <script>
+                const w = id => Math.round(document.getElementById(id).getBoundingClientRect().width);
+                window.scrollTo(0, 200);
+                document.getElementById("box").scrollTop = 50;
+                document.getElementById("out").textContent = w("page-bar") + "," + w("box-bar");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // page 200/400 = 50% -> 70px; box 50/200 = 25% -> 45px
+        assert_eq!(text_of(&mut host, "out"), "70,45");
+    }
+
+    #[test]
+    fn named_scroll_timeline_preceding_sibling_and_timeline_scope() {
+        let html = r#"<!doctype html><html><head><style>
+            @keyframes grow { from { width: 20px; } to { width: 220px; } }
+            * { margin: 0; padding: 0; }
+            #scope { timeline-scope: --scoped; }
+            #sib-sc {
+                width: 150px; height: 100px; overflow-y: auto;
+                scroll-timeline: --sib block;
+            }
+            #sib-inner { height: 300px; }
+            #sib-target {
+                height: 15px;
+                animation: grow linear both;
+                animation-timeline: --sib;
+            }
+            #scoped-wrap #scoped-sc {
+                width: 150px; height: 100px; overflow-y: auto;
+                scroll-timeline: --scoped block;
+            }
+            #scoped-inner { height: 300px; }
+            #scoped-target {
+                height: 15px;
+                animation: grow linear both;
+                animation-timeline: --scoped;
+            }
+        </style></head><body>
+            <div id="sib-sc"><div id="sib-inner"></div></div>
+            <div id="sib-target"></div>
+            <div id="scope">
+                <div id="scoped-target"></div>
+                <div id="scoped-wrap">
+                    <div id="scoped-sc"><div id="scoped-inner"></div></div>
+                </div>
+            </div>
+            <div id="out"></div>
+            <script>
+                document.getElementById("sib-sc").scrollTop = 100;
+                document.getElementById("scoped-sc").scrollTop = 150;
+                const w = id => Math.round(document.getElementById(id).getBoundingClientRect().width);
+                document.getElementById("out").textContent = w("sib-target") + "," + w("scoped-target");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // sib 100/200 = 50% -> 120px; scoped 150/200 = 75% -> 170px
+        assert_eq!(text_of(&mut host, "out"), "120,170");
+    }
+
+    #[test]
+    fn view_timeline_cover_contain_entry_exit_ranges() {
+        // scrollport H=200, subject h=100 at s=300 inside 1000px content
+        // cover [100..400], contain [200..300], entry [100..200], exit [300..400]
+        let html = r#"<!doctype html><html><head><style>
+            @keyframes grow { from { width: 100px; } to { width: 200px; } }
+            * { margin: 0; padding: 0; }
+            #sc { width: 300px; height: 200px; overflow-y: auto; }
+            #top { height: 300px; }
+            #subject { height: 100px; view-timeline: --v block; }
+            #bot { height: 600px; }
+            .bar { height: 10px; animation: grow linear both; animation-timeline: --v; }
+            #r-cover { animation-range: cover; }
+            #r-contain { animation-range: contain; }
+            #r-entry { animation-range: entry; }
+            #r-exit { animation-range: exit; }
+        </style></head><body>
+            <div id="sc">
+                <div id="top"></div>
+                <div id="subject">
+                    <div id="r-cover" class="bar"></div>
+                    <div id="r-contain" class="bar"></div>
+                    <div id="r-entry" class="bar"></div>
+                    <div id="r-exit" class="bar"></div>
+                </div>
+                <div id="bot"></div>
+            </div>
+            <div id="out"></div>
+            <script>
+                const sc = document.getElementById("sc");
+                const snap = () => ["r-cover", "r-contain", "r-entry", "r-exit"]
+                    .map(id => Math.round(document.getElementById(id).getBoundingClientRect().width))
+                    .join(",");
+                sc.scrollTop = 150;
+                const a = snap();
+                sc.scrollTop = 250;
+                const b = snap();
+                sc.scrollTop = 350;
+                const c = snap();
+                document.getElementById("out").textContent = a + "|" + b + "|" + c;
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // scrollTop=150: cover 1/6 (117), contain 0% (100), entry 50% (150), exit 0% (100)
+        // scrollTop=250: cover 50% (150), contain 50% (150), entry 100% (200), exit 0% (100)
+        // scrollTop=350: cover 5/6 (183), contain 100% (200), entry 100% (200), exit 50% (150)
+        assert_eq!(
+            text_of(&mut host, "out"),
+            "117,100,150,100|150,150,200,100|183,200,200,150"
+        );
+    }
+
+    #[test]
+    fn view_timeline_entry_crossing_exit_crossing_and_tall_subject() {
+        // scrollport H=200, tall subject h=300 at s=400 inside 1200px content
+        // entry [200..400], entry-crossing [200..500], contain [400..500]
+        // exit [500..700], exit-crossing [400..700]
+        let html = r#"<!doctype html><html><head><style>
+            @keyframes grow { from { width: 100px; } to { width: 200px; } }
+            * { margin: 0; padding: 0; }
+            #sc { width: 300px; height: 200px; overflow-y: auto; }
+            #top { height: 400px; }
+            #subject { height: 300px; view-timeline: --tall block; }
+            #bot { height: 500px; }
+            .bar { height: 10px; animation: grow linear both; animation-timeline: --tall; }
+            #r-entry { animation-range: entry; }
+            #r-ec { animation-range: entry-crossing; }
+            #r-contain { animation-range: contain; }
+            #r-exit { animation-range: exit; }
+            #r-xc { animation-range: exit-crossing; }
+        </style></head><body>
+            <div id="sc">
+                <div id="top"></div>
+                <div id="subject">
+                    <div id="r-entry" class="bar"></div>
+                    <div id="r-ec" class="bar"></div>
+                    <div id="r-contain" class="bar"></div>
+                    <div id="r-exit" class="bar"></div>
+                    <div id="r-xc" class="bar"></div>
+                </div>
+                <div id="bot"></div>
+            </div>
+            <div id="out"></div>
+            <script>
+                const sc = document.getElementById("sc");
+                const snap = () => ["r-entry", "r-ec", "r-contain", "r-exit", "r-xc"]
+                    .map(id => Math.round(document.getElementById(id).getBoundingClientRect().width))
+                    .join(",");
+                sc.scrollTop = 350;
+                const a = snap();
+                sc.scrollTop = 450;
+                const b = snap();
+                sc.scrollTop = 550;
+                const c = snap();
+                document.getElementById("out").textContent = a + "|" + b + "|" + c;
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // 350: entry 75% (175), ec 50% (150), contain 0% (100), exit 0% (100), xc 0% (100)
+        // 450: entry 100% (200), ec 83% (183), contain 50% (150), exit 0% (100), xc 17% (117)
+        // 550: entry 100% (200), ec 100% (200), contain 100% (200), exit 25% (125), xc 50% (150)
+        assert_eq!(
+            text_of(&mut host, "out"),
+            "175,150,100,100,100|200,183,150,100,117|200,200,200,125,150"
+        );
+    }
+
+    #[test]
+    fn view_timeline_inset_and_named_view_timeline() {
+        // scrollport H=200, subject h=60 at s=300; inset 40px 20px =>
+        // entry edge at y=160 (scrollTop=140), exit edge at y=20 (scrollTop=340), cover span=200px
+        let html = r#"<!doctype html><html><head><style>
+            @keyframes grow { from { width: 100px; } to { width: 200px; } }
+            * { margin: 0; padding: 0; }
+            #sc { width: 300px; height: 200px; overflow-y: auto; }
+            #top { height: 300px; }
+            #named {
+                height: 60px;
+                view-timeline: --ins block;
+                view-timeline-inset: 40px 20px;
+                animation: grow linear both;
+                animation-timeline: --ins;
+            }
+            #anon {
+                height: 60px;
+                animation: grow linear both;
+                animation-timeline: view(block 40px 20px);
+            }
+            #bot { height: 500px; }
+        </style></head><body>
+            <div id="sc">
+                <div id="top"></div>
+                <div id="named"></div>
+                <div id="anon"></div>
+                <div id="bot"></div>
+            </div>
+            <div id="out"></div>
+            <script>
+                const sc = document.getElementById("sc");
+                const w = id => Math.round(document.getElementById(id).getBoundingClientRect().width);
+                sc.scrollTop = 240;
+                const a = w("named") + "," + w("anon");
+                sc.scrollTop = 340;
+                const b = w("named") + "," + w("anon");
+                document.getElementById("out").textContent = a + "|" + b;
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // named cover=[140..340]: 240->150px, 340->200px; anon s=360 cover=[200..400]: 240->120px, 340->170px
+        assert_eq!(text_of(&mut host, "out"), "150,120|200,170");
+    }
+
+    #[test]
+    fn scroll_animation_range_offsets_fill_modes_and_shorthand_reset() {
+        let html = r#"<!doctype html><html><head><style>
+            @keyframes grow { from { width: 100px; } to { width: 200px; } }
+            * { margin: 0; padding: 0; }
+            #sc { width: 300px; height: 100px; overflow-y: auto; }
+            .bar { width: 50px; height: 15px; }
+            #none-fill {
+                animation: grow linear none;
+                animation-timeline: scroll(nearest);
+                animation-range: 20% 80%;
+            }
+            #back-fill {
+                animation: grow linear backwards;
+                animation-timeline: scroll(nearest);
+                animation-range-start: 20%;
+                animation-range-end: 80%;
+            }
+            #fwd-fill {
+                animation: grow linear forwards;
+                animation-timeline: scroll(nearest);
+                animation-range: 20% 80%;
+            }
+            #tl-none {
+                animation: grow 1s linear both;
+                animation-timeline: none;
+            }
+            #tl-reset {
+                animation-timeline: scroll(nearest);
+                animation: grow 1000ms linear both;
+            }
+            #pad { height: 225px; }
+        </style></head><body>
+            <div id="sc">
+                <div id="none-fill" class="bar"></div>
+                <div id="back-fill" class="bar"></div>
+                <div id="fwd-fill" class="bar"></div>
+                <div id="tl-none" class="bar"></div>
+                <div id="tl-reset" class="bar"></div>
+                <div id="pad"></div>
+            </div>
+            <div id="out"></div>
+            <script>
+                const sc = document.getElementById("sc");
+                const snap = () => ["none-fill", "back-fill", "fwd-fill", "tl-none", "tl-reset"]
+                    .map(id => Math.round(document.getElementById(id).getBoundingClientRect().width))
+                    .join(",");
+                // max scroll = 300 - 100 = 200 -> 10% = 20, 50% = 100, 90% = 180
+                sc.scrollTop = 20;
+                const a = snap();
+                sc.scrollTop = 100;
+                const b = snap();
+                sc.scrollTop = 180;
+                const c = snap();
+                document.getElementById("out").textContent = a + "|" + b + "|" + c;
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // before range (10%): none=50, back=100, fwd=50; mid (50%): all 150; after range (90%): none=50, back=50, fwd=200
+        // tl-none stays at base 50; tl-reset was reset by animation shorthand to document timeline at t=0 (100)
+        assert_eq!(
+            text_of(&mut host, "out"),
+            "50,100,50,50,100|150,150,150,50,100|50,50,200,50,100"
+        );
+    }
+
+    #[test]
+    fn scroll_timeline_with_at_property_and_css_supports() {
+        let html = r#"<!doctype html><html><head><style>
+            @property --prog { syntax: "<length>"; inherits: false; initial-value: 20px; }
+            @keyframes grow-prop { from { --prog: 20px; } to { --prog: 220px; } }
+            * { margin: 0; padding: 0; }
+            #sc { width: 250px; height: 100px; overflow-y: auto; }
+            #bar {
+                width: var(--prog);
+                height: 20px;
+                animation: grow-prop linear both;
+                animation-timeline: scroll(nearest);
+            }
+            #pad { height: 280px; }
+            .s { width: 10px; height: 5px; }
+            @supports (animation-timeline: scroll()) and (animation-timeline: view(block 10%)) {
+                #s1 { width: 55px; }
+            }
+            @supports (scroll-timeline-name: --x) and (view-timeline-inset: 10px 20px) and (timeline-scope: --x) {
+                #s2 { width: 66px; }
+            }
+            @supports (animation-range: entry 0% exit 100%) {
+                #s3 { width: 77px; }
+            }
+            @supports (animation-timeline: scroll(invalid-source)) {
+                #s4 { width: 88px; }
+            }
+        </style></head><body>
+            <div id="sc">
+                <div id="bar"></div>
+                <div id="pad"></div>
+            </div>
+            <div id="s1" class="s"></div>
+            <div id="s2" class="s"></div>
+            <div id="s3" class="s"></div>
+            <div id="s4" class="s"></div>
+            <div id="out"></div>
+            <script>
+                document.getElementById("sc").scrollTop = 100;
+                const w = id => Math.round(document.getElementById(id).getBoundingClientRect().width);
+                document.getElementById("out").textContent =
+                    ["bar", "s1", "s2", "s3", "s4"].map(w).join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "120,55,66,77,10");
+    }
+}
+
+mod svg_foreign_object {
+    use super::*;
+
+    #[test]
+    fn svg_foreign_object_html_css_block_flex_and_text() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            body { background: #ffffff; }
+            svg { display: block; }
+            .row { display: flex; width: 100%; height: 100%; }
+            .left { flex: 1; background: #ff0000; }
+            .right { flex: 1; background: #0000ff; border: 10px solid #00aa00; }
+        </style></head><body>
+            <svg width="240" height="140" viewBox="0 0 240 140">
+                <foreignObject x="20" y="20" width="160" height="80">
+                    <div xmlns="http://www.w3.org/1999/xhtml" class="row">
+                        <div id="left" class="left"></div>
+                        <div id="right" class="right"></div>
+                    </div>
+                </foreignObject>
+            </svg>
+            <div id="out"></div>
+            <script>
+                const r = id => {
+                    const b = document.getElementById(id).getBoundingClientRect();
+                    return [b.left, b.top, b.width, b.height].map(Math.round).join(",");
+                };
+                document.getElementById("out").textContent = r("left") + "|" + r("right");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+        // flex:1 distributes remaining 140px after right's 20px border => left 70px, right 90px
+        assert_eq!(text_of(&mut host, "out"), "20,20,70,80|90,20,90,80");
+        assert_eq!(&pixel_at(&canvas, 10, 50)[..3], &[255, 255, 255]);
+        assert_eq!(&pixel_at(&canvas, 55, 60)[..3], &[255, 0, 0]);
+        // right border green at (95,60), inner blue at (135,60)
+        assert_eq!(&pixel_at(&canvas, 95, 60)[..3], &[0, 170, 0]);
+        assert_eq!(&pixel_at(&canvas, 135, 60)[..3], &[0, 0, 255]);
+    }
+
+    #[test]
+    fn svg_foreign_object_viewbox_and_group_transforms() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            svg { display: block; }
+        </style></head><body>
+            <svg width="200" height="200" viewBox="0 0 100 100">
+                <foreignObject x="10" y="10" width="20" height="20">
+                    <div style="width: 20px; height: 20px; background: #ff0000;"></div>
+                </foreignObject>
+                <g transform="translate(80, 20) rotate(90)">
+                    <foreignObject x="0" y="0" width="40" height="20">
+                        <div style="width: 40px; height: 20px; background: #0000ff;"></div>
+                    </foreignObject>
+                </g>
+            </svg>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+        // viewBox 2x scale maps (10..30, 10..30) to (20..60, 20..60)
+        assert_eq!(&pixel_at(&canvas, 40, 40)[..3], &[255, 0, 0]);
+        assert_eq!(&pixel_at(&canvas, 70, 40)[..3], &[255, 255, 255]);
+        // rotate(90) around (80,20) maps (0..40, 0..20) to user (60..80, 20..60) -> screen (120..160, 40..120)
+        assert_eq!(&pixel_at(&canvas, 140, 80)[..3], &[0, 0, 255]);
+        assert_eq!(&pixel_at(&canvas, 180, 80)[..3], &[255, 255, 255]);
+    }
+
+    #[test]
+    fn svg_foreign_object_painters_order_between_svg_shapes() {
+        let html = r##"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            svg { display: block; }
+        </style></head><body>
+            <svg width="200" height="120" viewBox="0 0 200 120">
+                <rect x="10" y="10" width="120" height="100" fill="#ff0000"/>
+                <foreignObject x="40" y="20" width="100" height="80">
+                    <div style="width: 100px; height: 80px; background: #0000ff;"></div>
+                </foreignObject>
+                <rect x="90" y="30" width="80" height="60" fill="#00aa00"/>
+            </svg>
+        </body></html>"##;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+        // red behind foreignObject, blue in middle, green on top
+        assert_eq!(&pixel_at(&canvas, 25, 50)[..3], &[255, 0, 0]);
+        assert_eq!(&pixel_at(&canvas, 65, 50)[..3], &[0, 0, 255]);
+        assert_eq!(&pixel_at(&canvas, 115, 50)[..3], &[0, 170, 0]);
+    }
+
+    #[test]
+    fn svg_foreign_object_overflow_clip_visible_and_zero_dimensions() {
+        let html = r##"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            svg { display: block; }
+        </style></head><body>
+            <svg width="300" height="120" viewBox="0 0 300 120">
+                <foreignObject x="10" y="10" width="40" height="40">
+                    <div style="width: 90px; height: 40px; background: #ff0000;"></div>
+                </foreignObject>
+                <foreignObject x="120" y="10" width="40" height="40" style="overflow: visible;">
+                    <div style="width: 90px; height: 40px; background: #0000ff;"></div>
+                </foreignObject>
+                <foreignObject x="10" y="70" width="0" height="40" style="overflow: visible;">
+                    <div style="width: 60px; height: 40px; background: #00aa00;"></div>
+                </foreignObject>
+            </svg>
+        </body></html>"##;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+        // default overflow:hidden clips red at x=50
+        assert_eq!(&pixel_at(&canvas, 30, 30)[..3], &[255, 0, 0]);
+        assert_eq!(&pixel_at(&canvas, 70, 30)[..3], &[255, 255, 255]);
+        // overflow:visible paints blue past x=160 to x=210
+        assert_eq!(&pixel_at(&canvas, 140, 30)[..3], &[0, 0, 255]);
+        assert_eq!(&pixel_at(&canvas, 185, 30)[..3], &[0, 0, 255]);
+        // width=0 suppresses foreignObject completely
+        assert_eq!(&pixel_at(&canvas, 30, 90)[..3], &[255, 255, 255]);
+    }
+
+    #[test]
+    fn svg_foreign_object_with_clip_path_opacity_and_filter() {
+        let html = r##"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            svg { display: block; }
+        </style></head><body>
+            <svg width="320" height="120" viewBox="0 0 320 120">
+                <defs>
+                    <clipPath id="half">
+                        <rect x="10" y="10" width="40" height="80"/>
+                    </clipPath>
+                    <filter id="gray">
+                        <feColorMatrix type="saturate" values="0"/>
+                    </filter>
+                </defs>
+                <foreignObject x="10" y="10" width="80" height="80" clip-path="url(#half)">
+                    <div style="width: 80px; height: 80px; background: #ff0000;"></div>
+                </foreignObject>
+                <g opacity="0.5">
+                    <foreignObject x="110" y="10" width="80" height="80">
+                        <div style="width: 80px; height: 80px; background: #ff0000;"></div>
+                    </foreignObject>
+                </g>
+                <foreignObject x="210" y="10" width="80" height="80" filter="url(#gray)">
+                    <div style="width: 80px; height: 80px; background: #ff0000;"></div>
+                </foreignObject>
+            </svg>
+        </body></html>"##;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+        // clipped left half red, right half white
+        assert_eq!(&pixel_at(&canvas, 30, 50)[..3], &[255, 0, 0]);
+        assert_eq!(&pixel_at(&canvas, 70, 50)[..3], &[255, 255, 255]);
+        // 50% red over white => ~(255, 128, 128)
+        let semi = pixel_at(&canvas, 150, 50);
+        assert!(
+            semi[0] > 245 && (semi[1] as i32 - 128).abs() <= 4 && (semi[2] as i32 - 128).abs() <= 4,
+            "semi: {semi:?}"
+        );
+        // desaturated red => neutral gray with r == g == b
+        let gray = pixel_at(&canvas, 250, 50);
+        assert!(
+            (gray[0] as i32 - gray[1] as i32).abs() <= 2
+                && (gray[1] as i32 - gray[2] as i32).abs() <= 2
+                && gray[0] > 30
+                && gray[0] < 100,
+            "gray: {gray:?}"
+        );
+    }
+}
+
+mod svg_filter_and_compositing_polish {
+    use super::*;
+
+    #[test]
+    fn svg_filter_color_interpolation_srgb_vs_linear_rgb() {
+        let html = r##"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            svg { display: block; }
+        </style></head><body>
+            <svg width="300" height="100" viewBox="0 0 300 100">
+                <defs>
+                    <filter id="f-srgb" color-interpolation-filters="sRGB">
+                        <feColorMatrix type="saturate" values="0"/>
+                    </filter>
+                    <filter id="f-lin" color-interpolation-filters="linearRGB">
+                        <feColorMatrix type="saturate" values="0"/>
+                    </filter>
+                    <filter id="f-override" color-interpolation-filters="sRGB">
+                        <feColorMatrix type="saturate" values="0" style="color-interpolation-filters: linearRGB;"/>
+                    </filter>
+                </defs>
+                <rect x="10" y="10" width="60" height="60" fill="#ff0000" filter="url(#f-srgb)"/>
+                <rect x="100" y="10" width="60" height="60" fill="#ff0000" filter="url(#f-lin)"/>
+                <rect x="190" y="10" width="60" height="60" fill="#ff0000" filter="url(#f-override)"/>
+            </svg>
+        </body></html>"##;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+        let srgb = pixel_at(&canvas, 40, 40);
+        let lin = pixel_at(&canvas, 130, 40);
+        let ovr = pixel_at(&canvas, 220, 40);
+        // sRGB luminance of #ff0000 is 0.2126*255 ~= 54; linearRGB encodes 0.2126^(1/2.4) ~= 127
+        assert!(
+            (srgb[0] as i32 - 54).abs() <= 4 && srgb[0] == srgb[1],
+            "srgb: {srgb:?}"
+        );
+        assert!(
+            (lin[0] as i32 - 127).abs() <= 6 && lin[0] == lin[1],
+            "lin: {lin:?}"
+        );
+        assert!(
+            (ovr[0] as i32 - 127).abs() <= 6 && ovr[0] == ovr[1],
+            "override: {ovr:?}"
+        );
+    }
+
+    #[test]
+    fn svg_filter_color_matrix_alpha_bias_hue_rotate_and_luminance_to_alpha() {
+        let html = r##"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            svg { display: block; }
+        </style></head><body>
+            <svg width="320" height="100" viewBox="0 0 320 100">
+                <defs>
+                    <filter id="bias" x="0" y="0" width="100%" height="100%">
+                        <feColorMatrix type="matrix" values="0 0 0 0 0  0 0 0 0 0  0 0 0 0 1  0 0 0 0 1"/>
+                    </filter>
+                    <filter id="hue">
+                        <feColorMatrix type="hueRotate" values="120"/>
+                    </filter>
+                    <filter id="lum">
+                        <feColorMatrix type="luminanceToAlpha"/>
+                    </filter>
+                </defs>
+                <g filter="url(#bias)">
+                    <rect x="10" y="10" width="60" height="60" fill="none"/>
+                </g>
+                <rect x="100" y="10" width="60" height="60" fill="#ff0000" filter="url(#hue)"/>
+                <rect x="190" y="10" width="60" height="60" fill="#ffffff" filter="url(#lum)"/>
+            </svg>
+        </body></html>"##;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+        // non-zero alpha bias turns transparent pixels solid blue
+        let bias = pixel_at(&canvas, 40, 40);
+        assert!(
+            bias[2] > 240 && bias[0] < 10 && bias[1] < 10,
+            "alpha bias: {bias:?}"
+        );
+        // hueRotate(120) rotates red to luminance-matched green (~113)
+        let hue = pixel_at(&canvas, 130, 40);
+        assert!(
+            hue[0] < 10 && (i32::from(hue[1]) - 113).abs() <= 4 && hue[2] < 10,
+            "hueRotate 120: {hue:?}"
+        );
+        // luminanceToAlpha on white produces alpha=1 black (0,0,0)
+        let lum = pixel_at(&canvas, 220, 40);
+        assert!(
+            lum[0] < 10 && lum[1] < 10 && lum[2] < 10,
+            "luminanceToAlpha: {lum:?}"
+        );
+    }
+
+    #[test]
+    fn svg_filter_gaussian_blur_edge_mode_and_anisotropic_std_deviation() {
+        let html = r##"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            svg { display: block; }
+        </style></head><body>
+            <svg width="360" height="120" viewBox="0 0 360 120">
+                <defs>
+                    <filter id="enone" x="0%" y="0%" width="100%" height="100%">
+                        <feGaussianBlur stdDeviation="8" edgeMode="none"/>
+                    </filter>
+                    <filter id="edup" x="0%" y="0%" width="100%" height="100%">
+                        <feGaussianBlur stdDeviation="8" edgeMode="duplicate"/>
+                    </filter>
+                    <filter id="ewrap" x="0%" y="0%" width="100%" height="100%">
+                        <feGaussianBlur stdDeviation="8 0" edgeMode="wrap"/>
+                    </filter>
+                    <filter id="aniso" x="-50%" y="-50%" width="200%" height="200%">
+                        <feGaussianBlur stdDeviation="10 0"/>
+                    </filter>
+                </defs>
+                <rect x="10" y="10" width="60" height="60" fill="#ff0000" filter="url(#enone)"/>
+                <rect x="100" y="10" width="60" height="60" fill="#ff0000" filter="url(#edup)"/>
+                <g filter="url(#ewrap)">
+                    <rect x="10" y="80" width="30" height="30" fill="#ff0000"/>
+                    <rect x="40" y="80" width="30" height="30" fill="#0000ff"/>
+                </g>
+                <rect x="220" y="30" width="40" height="40" fill="#0000ff" filter="url(#aniso)"/>
+            </svg>
+        </body></html>"##;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+        // edgeMode=none fades the left edge against transparent (pinkish over white), duplicate keeps solid red
+        let edge_none = pixel_at(&canvas, 11, 40);
+        let edge_dup = pixel_at(&canvas, 101, 40);
+        assert!(
+            edge_none[1] > 60,
+            "edgeMode=none bleeds transparent at edge: {edge_none:?}"
+        );
+        assert!(
+            edge_dup[0] > 245 && edge_dup[1] < 10,
+            "edgeMode=duplicate stays solid red: {edge_dup:?}"
+        );
+        // edgeMode=wrap wraps right-edge blue into left-edge red (purple blend at x=11)
+        let edge_wrap = pixel_at(&canvas, 11, 95);
+        assert!(
+            edge_wrap[0] > 90 && edge_wrap[2] > 70,
+            "edgeMode=wrap blends opposite edge: {edge_wrap:?}"
+        );
+        // anisotropic stdDeviation="10 0" blurs horizontally outside rect (x=214) but stays crisp vertically (y=28)
+        let horiz_bleed = pixel_at(&canvas, 214, 50);
+        let vert_crisp = pixel_at(&canvas, 240, 28);
+        assert!(
+            horiz_bleed[0] < 230 && horiz_bleed[2] > 200,
+            "horizontal blur spills: {horiz_bleed:?}"
+        );
+        assert_eq!(
+            &vert_crisp[..3],
+            &[255, 255, 255],
+            "vertical stays crisp: {vert_crisp:?}"
+        );
+    }
+
+    #[test]
+    fn svg_filter_drop_shadow_two_axis_std_deviation_and_css_flood() {
+        let html = r##"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            svg { display: block; }
+            #ds-css { flood-color: #00aa00; flood-opacity: 0.5; }
+        </style></head><body>
+            <svg width="240" height="140" viewBox="0 0 240 140">
+                <defs>
+                    <filter id="ds" x="-50%" y="-50%" width="250%" height="250%">
+                        <feDropShadow id="ds-css" dx="20" dy="20" stdDeviation="6 0"/>
+                    </filter>
+                </defs>
+                <rect x="20" y="20" width="40" height="40" fill="#ff0000" filter="url(#ds)"/>
+            </svg>
+        </body></html>"##;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+        // original red rect sits on top of shadow
+        assert_eq!(&pixel_at(&canvas, 35, 35)[..3], &[255, 0, 0]);
+        // shadow at (40..80, 40..80) tinted 50% green over white => ~(128, 212, 128)
+        let sh = pixel_at(&canvas, 65, 65);
+        assert!(
+            i32::from(sh[1]) > i32::from(sh[0]) + 60 && sh[0] > 90 && sh[0] < 165,
+            "css flood shadow: {sh:?}"
+        );
+        // stdDeviation="6 0" blurs shadow horizontally past x=80 but stays crisp below y=80
+        let sh_horiz = pixel_at(&canvas, 84, 65);
+        let sh_below = pixel_at(&canvas, 65, 82);
+        assert!(
+            i32::from(sh_horiz[1]) > i32::from(sh_horiz[0]) + 5,
+            "shadow blurred horizontally: {sh_horiz:?}"
+        );
+        assert_eq!(
+            &sh_below[..3],
+            &[255, 255, 255],
+            "shadow crisp vertically: {sh_below:?}"
+        );
+    }
+
+    #[test]
+    fn svg_filter_fe_blend_extended_modes_and_primitive_subregions() {
+        let html = r##"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            svg { display: block; }
+        </style></head><body>
+            <svg width="320" height="120" viewBox="0 0 320 120">
+                <defs>
+                    <filter id="diff" x="0%" y="0%" width="100%" height="100%">
+                        <feFlood flood-color="#ff00ff" result="f"/>
+                        <feBlend in="SourceGraphic" in2="f" mode="difference"/>
+                    </filter>
+                    <filter id="sub" x="0%" y="0%" width="100%" height="100%">
+                        <feFlood x="0%" y="0%" width="50%" height="100%" flood-color="#0000ff" result="half"/>
+                        <feMerge>
+                            <feMergeNode in="SourceGraphic"/>
+                            <feMergeNode in="half"/>
+                        </feMerge>
+                    </filter>
+                </defs>
+                <rect x="10" y="10" width="80" height="80" fill="#ff0000" filter="url(#diff)"/>
+                <rect x="120" y="10" width="80" height="80" fill="#ff0000" filter="url(#sub)"/>
+            </svg>
+        </body></html>"##;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+        // difference(#ff0000, #ff00ff) == |1-1, 0-0, 0-1| == #0000ff
+        let diff = pixel_at(&canvas, 50, 50);
+        assert!(
+            diff[2] > 240 && diff[0] < 10 && diff[1] < 10,
+            "feBlend difference: {diff:?}"
+        );
+        // feFlood subregion covers left 50% (120..160) in blue, leaving right 50% (160..200) red
+        assert_eq!(&pixel_at(&canvas, 140, 50)[..3], &[0, 0, 255]);
+        assert_eq!(&pixel_at(&canvas, 180, 50)[..3], &[255, 0, 0]);
+    }
+}
