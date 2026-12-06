@@ -2,10 +2,10 @@
 // linux; the engine runs each reader on a media element's own decode or sound thread
 
 use ceri_engine::{
-    AudioChunk, AudioInfo, AudioReader, CodecCapabilities, CodecCapabilityDetail,
-    CodecCapabilityMatrix, DecodedVideoFrame, EncodedChunkKind, EncodedVideoChunk, MediaCodec,
-    MediaDecoder, MediaInfo, MediaSource, VideoDecoderConfig, VideoFrame, VideoPacketDecoder,
-    VideoReader,
+    AudioChunk, AudioDecoderConfig, AudioInfo, AudioPacketDecoder, AudioReader, CodecCapabilities,
+    CodecCapabilityDetail, CodecCapabilityMatrix, DecodedAudioData, DecodedVideoFrame,
+    EncodedAudioChunk, EncodedChunkKind, EncodedVideoChunk, MediaCodec, MediaDecoder, MediaInfo,
+    MediaSource, VideoDecoderConfig, VideoFrame, VideoPacketDecoder, VideoReader,
 };
 
 #[derive(Default)]
@@ -37,6 +37,13 @@ impl MediaDecoder for DesktopVideo {
         config: &VideoDecoderConfig,
     ) -> Result<Box<dyn VideoPacketDecoder>, String> {
         platform::open_video_decoder(config)
+    }
+
+    fn open_audio_decoder(
+        &self,
+        config: &AudioDecoderConfig,
+    ) -> Result<Box<dyn AudioPacketDecoder>, String> {
+        platform::open_audio_decoder(config)
     }
 
     fn can_play(&self, mime_type: &str) -> &'static str {
@@ -147,6 +154,107 @@ mod annexb {
             }
         }
         Ok(out)
+    }
+}
+
+// synthesizes aac audio specific config / mf heaacwaveinfo user data and rfc 7845 opus head headers
+mod audio_config {
+    const AAC_RATES: [u32; 13] = [
+        96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025,
+        8_000, 7_350,
+    ];
+
+    pub(super) fn aac_specific_config(
+        sample_rate: u32,
+        channels: u32,
+        description: Option<&[u8]>,
+    ) -> Result<Vec<u8>, String> {
+        if let Some(desc) = description
+            && !desc.is_empty()
+        {
+            return Ok(desc.to_vec());
+        }
+        let ch_cfg: u8 = match channels {
+            1..=6 => channels as u8,
+            8 => 7,
+            _ => {
+                return Err(format!(
+                    "unsupported channel count {channels} for synthesized aac config"
+                ));
+            }
+        };
+        let obj_type: u8 = 2; // aac-lc
+        if let Some(idx) = AAC_RATES.iter().position(|&rate| rate == sample_rate) {
+            let idx = idx as u8;
+            Ok(vec![
+                (obj_type << 3) | (idx >> 1),
+                ((idx & 1) << 7) | (ch_cfg << 3),
+            ])
+        } else {
+            // escape index 15 followed by 24-bit explicit sample rate and 4-bit channel config
+            let mut bits: u64 = 0;
+            bits = (bits << 5) | u64::from(obj_type);
+            bits = (bits << 4) | 15;
+            bits = (bits << 24) | u64::from(sample_rate & 0x00ff_ffff);
+            bits = (bits << 4) | u64::from(ch_cfg);
+            bits <<= 3;
+            let bytes = bits.to_be_bytes();
+            Ok(bytes[3..8].to_vec())
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(super) fn build_aac_mf_user_data(
+        sample_rate: u32,
+        channels: u32,
+        description: Option<&[u8]>,
+    ) -> Result<Vec<u8>, String> {
+        let asc = aac_specific_config(sample_rate, channels, description)?;
+        // 12-byte heaacwaveinfo tail: payload=0 (raw), profile=0xfe (unspecified), struct=0, reserved=0
+        let mut out = Vec::with_capacity(12 + asc.len());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0x00feu16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&asc);
+        Ok(out)
+    }
+
+    pub(super) fn build_opus_head(
+        sample_rate: u32,
+        channels: u32,
+        description: Option<&[u8]>,
+    ) -> Result<Vec<u8>, String> {
+        if let Some(desc) = description
+            && desc.len() >= 19
+            && desc.starts_with(b"OpusHead")
+        {
+            return Ok(desc.to_vec());
+        }
+        let ch = u8::try_from(channels)
+            .ok()
+            .filter(|&c| (1..=8).contains(&c))
+            .ok_or_else(|| format!("unsupported opus channel count {channels}"))?;
+        let mut out = Vec::with_capacity(19);
+        out.extend_from_slice(b"OpusHead");
+        out.push(1);
+        out.push(ch);
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&sample_rate.to_le_bytes());
+        out.extend_from_slice(&0i16.to_le_bytes());
+        out.push(0);
+        Ok(out)
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(super) fn pcm16_le_to_f32(bytes: &[u8]) -> Vec<f32> {
+        bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| f32::from(i16::from_le_bytes(pair)) / 32768.0)
+            .collect()
     }
 }
 
@@ -783,13 +891,15 @@ mod hdr {
 #[cfg(target_os = "windows")]
 mod platform {
     use super::annexb::{self, AvccConfig};
+    use super::audio_config;
     use super::hdr::sdr_curve;
     use super::mp4::{edit_shift, fragmented_end, headers};
     use super::nv12::ycbcr_rows;
     pub(super) use super::nv12::{Area, CpuUnpack, natural_size, unpack_nv12};
     use super::{
-        AudioChunk, AudioInfo, AudioReader, CodecCapabilityDetail, CodecCapabilityMatrix,
-        DecodedVideoFrame, EncodedChunkKind, EncodedVideoChunk, MediaCodec, MediaInfo, MediaSource,
+        AudioChunk, AudioDecoderConfig, AudioInfo, AudioPacketDecoder, AudioReader,
+        CodecCapabilityDetail, CodecCapabilityMatrix, DecodedAudioData, DecodedVideoFrame,
+        EncodedAudioChunk, EncodedChunkKind, EncodedVideoChunk, MediaCodec, MediaInfo, MediaSource,
         VideoDecoderConfig, VideoFrame, VideoPacketDecoder, VideoReader,
     };
     use ceri_engine::{MediaBytes, Nv12SurfaceInfo, VideoColorSpace, VideoSurface};
@@ -850,17 +960,19 @@ mod platform {
         IMF2DBuffer, IMFActivate, IMFAttributes, IMFByteStream, IMFDXGIBuffer,
         IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaType, IMFSample, IMFSourceReader,
         IMFTransform, MF_BYTESTREAM_CONTENT_TYPE, MF_E_NOTACCEPTING,
-        MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_AUDIO_BITS_PER_SAMPLE,
-        MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_DEFAULT_STRIDE,
-        MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_MAX_LUMINANCE_LEVEL,
+        MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
+        MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, MF_MT_AAC_PAYLOAD_TYPE,
+        MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
+        MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_MAX_LUMINANCE_LEVEL,
         MF_MT_MAX_MASTERING_LUMINANCE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_PIXEL_ASPECT_RATIO,
-        MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX,
-        MF_PD_DURATION, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SOURCE_READER_ALL_STREAMS,
-        MF_SOURCE_READER_D3D_MANAGER, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
-        MF_SOURCE_READER_FIRST_AUDIO_STREAM, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
-        MF_SOURCE_READER_MEDIASOURCE, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
-        MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR, MF_VERSION, MFAudioFormat_AAC,
-        MFAudioFormat_Float, MFAudioFormat_Opus, MFMediaType_Audio, MFMediaType_Video,
+        MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_USER_DATA, MF_MT_VIDEO_NOMINAL_RANGE,
+        MF_MT_YUV_MATRIX, MF_PD_DURATION, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
+        MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_D3D_MANAGER,
+        MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_AUDIO_STREAM,
+        MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READER_MEDIASOURCE,
+        MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM,
+        MF_SOURCE_READERF_ERROR, MF_VERSION, MFAudioFormat_AAC, MFAudioFormat_Float,
+        MFAudioFormat_Opus, MFAudioFormat_PCM, MFMediaType_Audio, MFMediaType_Video,
         MFNominalRange_0_255, MFSTARTUP_LITE, MFSampleExtension_CleanPoint,
         MFT_CATEGORY_AUDIO_DECODER, MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_ASYNCMFT,
         MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_LOCALMFT, MFT_ENUM_FLAG_SORTANDFILTER,
@@ -1587,6 +1699,396 @@ mod platform {
         }
 
         fn reset(&mut self) -> Result<(), String> {
+            // safety: flushes decoder buffers on the owning worker thread
+            unsafe {
+                let _ = self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+                let _ = self
+                    .transform
+                    .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+            }
+            Ok(())
+        }
+    }
+
+    pub(super) struct MfAudioPacketDecoder {
+        transform: IMFTransform,
+        mf: &'static MfPlat,
+        sample_rate: u32,
+        channels: u32,
+        output_float: bool,
+        provides_samples: bool,
+        min_output_bytes: u32,
+        next_timestamp_us: i64,
+        // declared last so the com transform drops before co-uninitialize
+        _apartment: Apartment,
+    }
+
+    // safety: audio decoder queue creates, calls, and drops mf audio decoder on one worker thread
+    unsafe impl Send for MfAudioPacketDecoder {}
+
+    pub(super) fn open_audio_decoder(
+        config: &AudioDecoderConfig,
+    ) -> Result<Box<dyn AudioPacketDecoder>, String> {
+        let codec = MediaCodec::from_rfc6381(&config.codec)
+            .filter(|codec| codec.is_audio())
+            .ok_or_else(|| format!("unsupported audio codec: {}", config.codec))?;
+        let subtype = match codec {
+            MediaCodec::Aac => MFAudioFormat_AAC,
+            MediaCodec::Opus => MFAudioFormat_Opus,
+            MediaCodec::H264 | MediaCodec::Vp9 | MediaCodec::Av1 => unreachable!(),
+        };
+        let _apartment = apartment()?;
+        let mf = mfplat()?;
+        let enum_mfts = mf
+            .enum_mfts
+            .ok_or_else(|| "MFTEnumEx was not found".to_string())?;
+        if mf.create_sample.is_none() || mf.create_memory_buffer.is_none() {
+            return Err("MFCreateSample or MFCreateMemoryBuffer was not found".to_string());
+        }
+        let input_info = MFT_REGISTER_TYPE_INFO {
+            guidMajorType: MFMediaType_Audio,
+            guidSubtype: subtype,
+        };
+        let flags = (MFT_ENUM_FLAG_SYNCMFT.0
+            | MFT_ENUM_FLAG_LOCALMFT.0
+            | MFT_ENUM_FLAG_SORTANDFILTER.0) as u32;
+        let mut activates: *mut *mut c_void = std::ptr::null_mut();
+        let mut count = 0u32;
+        // safety: input_info and out pointers are valid locals; all returned activates are released below
+        let hr = unsafe {
+            enum_mfts(
+                MFT_CATEGORY_AUDIO_DECODER,
+                flags,
+                &input_info,
+                std::ptr::null(),
+                &mut activates,
+                &mut count,
+            )
+        };
+        let mut transform: Option<IMFTransform> = None;
+        if !activates.is_null() {
+            // safety: mftenumex allocated count imfactivate pointers via cotaskmemalloc
+            unsafe {
+                for idx in 0..count as usize {
+                    let raw = *activates.add(idx);
+                    if !raw.is_null() {
+                        let activate = IMFActivate::from_raw(raw);
+                        if transform.is_none()
+                            && let Ok(found) = activate.ActivateObject::<IMFTransform>()
+                        {
+                            transform = Some(found);
+                        }
+                    }
+                }
+                CoTaskMemFree(Some(activates.cast()));
+            }
+        }
+        hr.ok().map_err(text)?;
+        let transform = transform
+            .ok_or_else(|| format!("no media foundation audio decoder mft for {codec:?}"))?;
+
+        let user_data = match codec {
+            MediaCodec::Aac => audio_config::build_aac_mf_user_data(
+                config.sample_rate,
+                config.number_of_channels,
+                config.description.as_deref(),
+            )?,
+            MediaCodec::Opus => audio_config::build_opus_head(
+                config.sample_rate,
+                config.number_of_channels,
+                config.description.as_deref(),
+            )?,
+            MediaCodec::H264 | MediaCodec::Vp9 | MediaCodec::Av1 => unreachable!(),
+        };
+
+        // safety: configures newly activated audio decoder mft on the current mta thread
+        unsafe {
+            let mut raw_input: *mut c_void = std::ptr::null_mut();
+            (mf.create_media_type)(&mut raw_input).ok().map_err(text)?;
+            let input_type = (!raw_input.is_null())
+                .then(|| IMFMediaType::from_raw(raw_input))
+                .ok_or("media foundation gave no audio input media type")?;
+            input_type
+                .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)
+                .map_err(text)?;
+            input_type.SetGUID(&MF_MT_SUBTYPE, &subtype).map_err(text)?;
+            input_type
+                .SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, config.sample_rate)
+                .map_err(text)?;
+            input_type
+                .SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, config.number_of_channels)
+                .map_err(text)?;
+            if codec == MediaCodec::Aac {
+                input_type
+                    .SetUINT32(&MF_MT_AAC_PAYLOAD_TYPE, 0)
+                    .map_err(text)?;
+                let _ = input_type.SetUINT32(&MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, 0xFE);
+            } else {
+                let _ = input_type.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+            }
+            input_type
+                .SetBlob(&MF_MT_USER_DATA, &user_data)
+                .map_err(text)?;
+            transform.SetInputType(0, &input_type, 0).map_err(text)?;
+        }
+
+        let mut decoder = MfAudioPacketDecoder {
+            transform,
+            mf,
+            sample_rate: config.sample_rate,
+            channels: config.number_of_channels,
+            output_float: true,
+            provides_samples: false,
+            min_output_bytes: 0,
+            next_timestamp_us: 0,
+            _apartment,
+        };
+        decoder.select_output_type()?;
+        // safety: notifies the audio mft that streaming is starting on this thread
+        unsafe {
+            let _ = decoder
+                .transform
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+            let _ = decoder
+                .transform
+                .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+        }
+        Ok(Box::new(decoder))
+    }
+
+    impl MfAudioPacketDecoder {
+        fn select_output_type(&mut self) -> Result<(), String> {
+            // safety: queries available uncompressed audio output media types on stream 0
+            unsafe {
+                let mut float_candidate = None;
+                let mut pcm16_candidate = None;
+                for index in 0..64u32 {
+                    let Ok(candidate) = self.transform.GetOutputAvailableType(0, index) else {
+                        break;
+                    };
+                    let Ok(subtype) = candidate.GetGUID(&MF_MT_SUBTYPE) else {
+                        continue;
+                    };
+                    let bits = candidate
+                        .GetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE)
+                        .unwrap_or(0);
+                    if subtype == MFAudioFormat_Float
+                        && (bits == 0 || bits == 32)
+                        && float_candidate.is_none()
+                    {
+                        float_candidate = Some(candidate);
+                        break;
+                    }
+                    if subtype == MFAudioFormat_PCM && bits == 16 && pcm16_candidate.is_none() {
+                        pcm16_candidate = Some(candidate);
+                    }
+                }
+                let chosen = float_candidate
+                    .or(pcm16_candidate)
+                    .ok_or("media foundation audio decoder exposed neither f32 nor pcm16 output")?;
+                self.transform.SetOutputType(0, &chosen, 0).map_err(text)?;
+                let current = self.transform.GetOutputCurrentType(0).unwrap_or(chosen);
+                let subtype = current.GetGUID(&MF_MT_SUBTYPE).ok();
+                self.output_float = subtype == Some(MFAudioFormat_Float);
+                if let Ok(rate) = current.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND)
+                    && rate > 0
+                {
+                    self.sample_rate = rate;
+                }
+                if let Ok(channels) = current.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS)
+                    && channels > 0
+                {
+                    self.channels = channels;
+                }
+                let stream_info = self.transform.GetOutputStreamInfo(0).map_err(text)?;
+                let provides = (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0
+                    | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0)
+                    as u32;
+                self.provides_samples = (stream_info.dwFlags & provides) != 0;
+                self.min_output_bytes = stream_info.cbSize;
+            }
+            Ok(())
+        }
+
+        fn make_sample(&self, capacity: u32) -> Result<(IMFSample, IMFMediaBuffer), String> {
+            let create_sample = self
+                .mf
+                .create_sample
+                .ok_or_else(|| "MFCreateSample unavailable".to_string())?;
+            let create_buffer = self
+                .mf
+                .create_memory_buffer
+                .ok_or_else(|| "MFCreateMemoryBuffer unavailable".to_string())?;
+            // safety: creates a fresh com sample and contiguous memory buffer via mfplat
+            unsafe {
+                let mut raw_sample: *mut c_void = std::ptr::null_mut();
+                create_sample(&mut raw_sample).ok().map_err(text)?;
+                let sample = (!raw_sample.is_null())
+                    .then(|| IMFSample::from_raw(raw_sample))
+                    .ok_or("MFCreateSample returned null")?;
+                let mut raw_buffer: *mut c_void = std::ptr::null_mut();
+                create_buffer(capacity, &mut raw_buffer)
+                    .ok()
+                    .map_err(text)?;
+                let buffer = (!raw_buffer.is_null())
+                    .then(|| IMFMediaBuffer::from_raw(raw_buffer))
+                    .ok_or("MFCreateMemoryBuffer returned null")?;
+                sample.AddBuffer(&buffer).map_err(text)?;
+                Ok((sample, buffer))
+            }
+        }
+
+        fn drain_output(
+            &mut self,
+            fallback_ts: Option<i64>,
+            out: &mut Vec<DecodedAudioData>,
+        ) -> Result<(), String> {
+            const MAX_DRAIN_ITERS: usize = 256;
+            for _ in 0..MAX_DRAIN_ITERS {
+                let allocated = if self.provides_samples {
+                    None
+                } else {
+                    let cap = self
+                        .min_output_bytes
+                        .max(self.channels.saturating_mul(8192).saturating_mul(4))
+                        .max(16_384);
+                    Some(self.make_sample(cap)?.0)
+                };
+                let mut output_buf = [MFT_OUTPUT_DATA_BUFFER {
+                    dwStreamID: 0,
+                    pSample: ManuallyDrop::new(allocated),
+                    dwStatus: 0,
+                    pEvents: ManuallyDrop::new(None),
+                }];
+                let mut status = 0u32;
+                // safety: output_buf points to a live stack array and both manuallydrop fields are taken below
+                let result = unsafe {
+                    self.transform
+                        .ProcessOutput(0, &mut output_buf, &mut status)
+                };
+                let [buf] = output_buf;
+                let sample = ManuallyDrop::into_inner(buf.pSample);
+                let _events = ManuallyDrop::into_inner(buf.pEvents);
+                match result {
+                    Ok(()) => {
+                        if let Some(sample) = sample {
+                            // safety: sample is owned locally and locked briefly to copy pcm samples
+                            let (ts_us, samples) = unsafe {
+                                let ts = sample
+                                    .GetSampleTime()
+                                    .ok()
+                                    .map(|ticks| ticks / 10)
+                                    .or(fallback_ts)
+                                    .unwrap_or(self.next_timestamp_us);
+                                let contiguous =
+                                    sample.ConvertToContiguousBuffer().map_err(text)?;
+                                let mut ptr = std::ptr::null_mut();
+                                let mut len = 0u32;
+                                contiguous
+                                    .Lock(&mut ptr, None, Some(&mut len))
+                                    .map_err(text)?;
+                                let decoded = if !ptr.is_null() && len > 0 {
+                                    let bytes = std::slice::from_raw_parts(ptr, len as usize);
+                                    if self.output_float {
+                                        bytes
+                                            .as_chunks::<4>()
+                                            .0
+                                            .iter()
+                                            .map(|&word| f32::from_le_bytes(word))
+                                            .collect::<Vec<f32>>()
+                                    } else {
+                                        audio_config::pcm16_le_to_f32(bytes)
+                                    }
+                                } else {
+                                    Vec::new()
+                                };
+                                contiguous.Unlock().map_err(text)?;
+                                (ts, decoded)
+                            };
+                            if !samples.is_empty() {
+                                let data = DecodedAudioData::from_interleaved(
+                                    ts_us,
+                                    self.sample_rate,
+                                    self.channels,
+                                    samples,
+                                );
+                                self.next_timestamp_us =
+                                    ts_us.saturating_add(data.duration_us as i64);
+                                out.push(data);
+                            }
+                        }
+                    }
+                    Err(err) if err.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                        self.select_output_type()?;
+                    }
+                    Err(err) if err.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
+                        break;
+                    }
+                    Err(err) => return Err(text(err)),
+                }
+            }
+            Ok(())
+        }
+    }
+
+    impl AudioPacketDecoder for MfAudioPacketDecoder {
+        fn decode(&mut self, chunk: &EncodedAudioChunk) -> Result<Vec<DecodedAudioData>, String> {
+            if chunk.data.is_empty() {
+                return Err("encoded audio chunk data must not be empty".to_string());
+            }
+            let len = u32::try_from(chunk.data.len())
+                .map_err(|_| "encoded audio chunk exceeds u32 byte length".to_string())?;
+            let (sample, buffer) = self.make_sample(len)?;
+            // safety: locks fresh mf memory buffer, copies exact payload bytes, sets timestamps
+            unsafe {
+                let mut ptr = std::ptr::null_mut();
+                buffer.Lock(&mut ptr, None, None).map_err(text)?;
+                std::ptr::copy_nonoverlapping(chunk.data.as_ptr(), ptr, chunk.data.len());
+                buffer.Unlock().map_err(text)?;
+                buffer.SetCurrentLength(len).map_err(text)?;
+                let _ = sample.SetSampleTime(chunk.timestamp_us.saturating_mul(10));
+                if let Some(dur) = chunk.duration_us {
+                    let _ = sample.SetSampleDuration((dur.min(i64::MAX as u64 / 10) as i64) * 10);
+                }
+                if chunk.kind == EncodedChunkKind::Key {
+                    let _ = sample.SetUINT32(&MFSampleExtension_CleanPoint, 1);
+                }
+            }
+            let mut frames = Vec::new();
+            // safety: submits encoded audio sample; if output queue is full, drains and retries once
+            let first = unsafe { self.transform.ProcessInput(0, &sample, 0) };
+            match first {
+                Ok(()) => {}
+                Err(err) if err.code() == MF_E_NOTACCEPTING => {
+                    self.drain_output(Some(chunk.timestamp_us), &mut frames)?;
+                    unsafe {
+                        self.transform.ProcessInput(0, &sample, 0).map_err(text)?;
+                    }
+                }
+                Err(err) => return Err(text(err)),
+            }
+            self.drain_output(Some(chunk.timestamp_us), &mut frames)?;
+            Ok(frames)
+        }
+
+        fn flush(&mut self) -> Result<Vec<DecodedAudioData>, String> {
+            let mut frames = Vec::new();
+            // safety: drains buffered audio frames then resets transform for subsequent stream
+            unsafe {
+                let _ = self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
+            }
+            self.drain_output(None, &mut frames)?;
+            unsafe {
+                let _ = self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+                let _ = self
+                    .transform
+                    .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+            }
+            Ok(frames)
+        }
+
+        fn reset(&mut self) -> Result<(), String> {
+            self.next_timestamp_us = 0;
             // safety: flushes decoder buffers on the owning worker thread
             unsafe {
                 let _ = self.transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
@@ -3870,9 +4372,11 @@ mod mp4 {
 #[cfg(not(target_os = "windows"))]
 mod platform {
     use super::annexb;
+    use super::audio_config;
     use super::{
-        AudioChunk, AudioInfo, AudioReader, CodecCapabilityDetail, CodecCapabilityMatrix,
-        DecodedVideoFrame, EncodedChunkKind, EncodedVideoChunk, MediaCodec, MediaInfo, MediaSource,
+        AudioChunk, AudioDecoderConfig, AudioInfo, AudioPacketDecoder, AudioReader,
+        CodecCapabilityDetail, CodecCapabilityMatrix, DecodedAudioData, DecodedVideoFrame,
+        EncodedAudioChunk, EncodedChunkKind, EncodedVideoChunk, MediaCodec, MediaInfo, MediaSource,
         VideoDecoderConfig, VideoFrame, VideoPacketDecoder, VideoReader,
     };
     use ceri_engine::MediaBytes;
@@ -3904,6 +4408,20 @@ mod platform {
         {
             let _ = config;
             Err("packet video decoding requires 64-bit ffmpeg".to_string())
+        }
+    }
+
+    pub(super) fn open_audio_decoder(
+        config: &AudioDecoderConfig,
+    ) -> Result<Box<dyn AudioPacketDecoder>, String> {
+        #[cfg(target_pointer_width = "64")]
+        {
+            ffmpeg::open_audio_decoder(config)
+        }
+        #[cfg(not(target_pointer_width = "64"))]
+        {
+            let _ = config;
+            Err("packet audio decoding requires 64-bit ffmpeg".to_string())
         }
     }
 
@@ -4529,9 +5047,11 @@ mod platform {
         };
         use super::super::nv12::{Area, CpuUnpack, natural_size, unpack_nv12, ycbcr_rows};
         use super::annexb::{self, AvccConfig};
+        use super::audio_config;
         use super::{
-            AudioChunk, AudioInfo, AudioReader, CodecCapabilityDetail, CodecCapabilityMatrix,
-            DecodedVideoFrame, EncodedChunkKind, EncodedVideoChunk, MediaCodec, MediaInfo,
+            AudioChunk, AudioDecoderConfig, AudioInfo, AudioPacketDecoder, AudioReader,
+            CodecCapabilityDetail, CodecCapabilityMatrix, DecodedAudioData, DecodedVideoFrame,
+            EncodedAudioChunk, EncodedChunkKind, EncodedVideoChunk, MediaCodec, MediaInfo,
             MediaSource, VideoDecoderConfig, VideoFrame, VideoPacketDecoder, VideoReader, dlopen,
             dlsym,
         };
@@ -4703,6 +5223,42 @@ mod platform {
             pub(in crate::video) codec_id: c_int,
         }
 
+        // public layout of codec parameters in libavcodec 61 (allocated/freed via avcodec_parameters_*)
+        #[repr(C)]
+        pub(in crate::video) struct AvCodecParameters {
+            codec_type: c_int,
+            codec_id: c_int,
+            codec_tag: u32,
+            extradata: *mut u8,
+            extradata_size: c_int,
+            coded_side_data: *mut c_void,
+            nb_coded_side_data: c_int,
+            format: c_int,
+            bit_rate: i64,
+            bits_per_coded_sample: c_int,
+            bits_per_raw_sample: c_int,
+            profile: c_int,
+            level: c_int,
+            width: c_int,
+            height: c_int,
+            sample_aspect_ratio: AvRational,
+            framerate: AvRational,
+            field_order: c_int,
+            color_range: c_int,
+            color_primaries: c_int,
+            color_trc: c_int,
+            color_space: c_int,
+            chroma_location: c_int,
+            video_delay: c_int,
+            ch_layout: AvChannelLayout,
+            sample_rate: c_int,
+            block_align: c_int,
+            frame_size: c_int,
+            initial_padding: c_int,
+            trailing_padding: c_int,
+            seek_preroll: c_int,
+        }
+
         // public layout of AVDictionaryEntry in libavutil 59
         #[repr(C)]
         pub(in crate::video) struct AvDictionaryEntry {
@@ -4861,6 +5417,8 @@ mod platform {
             avcodec_find_decoder_by_name: unsafe extern "C" fn(*const c_char) -> *const c_void,
             avcodec_get_name: unsafe extern "C" fn(c_int) -> *const c_char,
             avcodec_alloc_context3: unsafe extern "C" fn(*const c_void) -> *mut c_void,
+            avcodec_parameters_alloc: Option<unsafe extern "C" fn() -> *mut AvCodecParameters>,
+            avcodec_parameters_free: Option<unsafe extern "C" fn(*mut *mut AvCodecParameters)>,
             avcodec_parameters_to_context:
                 unsafe extern "C" fn(*mut c_void, *const c_void) -> c_int,
             avcodec_open2:
@@ -5111,6 +5669,8 @@ mod platform {
                         )?,
                         avcodec_get_name: load_sym(avcodec, c"avcodec_get_name")?,
                         avcodec_alloc_context3: load_sym(avcodec, c"avcodec_alloc_context3")?,
+                        avcodec_parameters_alloc: load_sym(avcodec, c"avcodec_parameters_alloc"),
+                        avcodec_parameters_free: load_sym(avcodec, c"avcodec_parameters_free"),
                         avcodec_parameters_to_context: load_sym(
                             avcodec,
                             c"avcodec_parameters_to_context",
@@ -5701,6 +6261,413 @@ mod platform {
 
             fn reset(&mut self) -> Result<(), String> {
                 // safety: clears libavcodec internal picture buffers on the owning worker thread
+                unsafe {
+                    (self.ff.avcodec_flush_buffers)(self.codec_ctx);
+                }
+                Ok(())
+            }
+        }
+
+        pub(super) struct AudioPacketDecoderImpl {
+            ff: &'static Ffmpeg,
+            codec_ctx: *mut c_void,
+            packet: *mut AvPacket,
+            frame: *mut AvFrame,
+            swr: *mut c_void,
+            swr_key: Option<(c_int, c_int, c_int)>,
+            sample_rate: u32,
+            channels: u32,
+            next_timestamp_us: i64,
+        }
+
+        // safety: audio packet decoder owns private ffmpeg contexts on one decode worker thread
+        unsafe impl Send for AudioPacketDecoderImpl {}
+
+        impl Drop for AudioPacketDecoderImpl {
+            fn drop(&mut self) {
+                // safety: every pointer was allocated by self.ff and is freed once on drop
+                unsafe {
+                    if !self.swr.is_null() {
+                        (self.ff.swr_free)(&mut self.swr);
+                    }
+                    if !self.frame.is_null() {
+                        (self.ff.av_frame_free)(&mut self.frame);
+                    }
+                    if !self.packet.is_null() {
+                        (self.ff.av_packet_free)(&mut self.packet);
+                    }
+                    if !self.codec_ctx.is_null() {
+                        (self.ff.avcodec_free_context)(&mut self.codec_ctx);
+                    }
+                }
+            }
+        }
+
+        pub(super) fn open_audio_decoder(
+            config: &AudioDecoderConfig,
+        ) -> Result<Box<dyn AudioPacketDecoder>, String> {
+            const AV_INPUT_BUFFER_PADDING_SIZE: usize = 64;
+            if config.sample_rate == 0
+                || config.number_of_channels == 0
+                || config.number_of_channels as c_int > MAX_AUDIO_CHANNELS
+            {
+                return Err(format!(
+                    "invalid audio decoder format {} Hz / {} ch",
+                    config.sample_rate, config.number_of_channels
+                ));
+            }
+            let codec = MediaCodec::from_rfc6381(&config.codec)
+                .filter(|codec| codec.is_audio())
+                .ok_or_else(|| format!("unsupported audio codec: {}", config.codec))?;
+            let ff = api()?;
+            let _ = ff
+                .av_new_packet
+                .ok_or_else(|| "libavcodec av_new_packet symbol is unavailable".to_string())?;
+            let par_alloc = ff.avcodec_parameters_alloc.ok_or_else(|| {
+                "libavcodec avcodec_parameters_alloc symbol is unavailable".to_string()
+            })?;
+            let par_free = ff.avcodec_parameters_free.ok_or_else(|| {
+                "libavcodec avcodec_parameters_free symbol is unavailable".to_string()
+            })?;
+            let names: &[&std::ffi::CStr] = match codec {
+                MediaCodec::Opus => &[c"opus", c"libopus"],
+                MediaCodec::Aac => &[c"aac", c"aac_fixed", c"libfdk_aac"],
+                MediaCodec::H264 | MediaCodec::Vp9 | MediaCodec::Av1 => unreachable!(),
+            };
+            let decoder = names
+                .iter()
+                .find_map(|name| {
+                    // safety: static c string passed to avcodec_find_decoder_by_name
+                    let ptr = unsafe { (ff.avcodec_find_decoder_by_name)(name.as_ptr()) };
+                    (!ptr.is_null()).then_some(ptr)
+                })
+                .ok_or_else(|| format!("ffmpeg has no audio decoder for {codec:?}"))?;
+            let extradata = match codec {
+                MediaCodec::Aac => audio_config::aac_specific_config(
+                    config.sample_rate,
+                    config.number_of_channels,
+                    config.description.as_deref(),
+                )?,
+                MediaCodec::Opus => audio_config::build_opus_head(
+                    config.sample_rate,
+                    config.number_of_channels,
+                    config.description.as_deref(),
+                )?,
+                MediaCodec::H264 | MediaCodec::Vp9 | MediaCodec::Av1 => unreachable!(),
+            };
+            // safety: allocates and opens a private libavcodec audio context, packet, and frame
+            unsafe {
+                let codec_ctx = (ff.avcodec_alloc_context3)(decoder);
+                if codec_ctx.is_null() {
+                    return Err("avcodec_alloc_context3 failed".to_string());
+                }
+                let mut par = par_alloc();
+                if par.is_null() {
+                    let mut ctx = codec_ctx;
+                    (ff.avcodec_free_context)(&mut ctx);
+                    return Err("avcodec_parameters_alloc failed".to_string());
+                }
+                (*par).codec_type = AVMEDIA_TYPE_AUDIO;
+                (*par).sample_rate = config.sample_rate as c_int;
+                (ff.av_channel_layout_default)(
+                    &mut (*par).ch_layout,
+                    config.number_of_channels as c_int,
+                );
+                if !extradata.is_empty() {
+                    let padded = extradata.len() + AV_INPUT_BUFFER_PADDING_SIZE;
+                    let buf = (ff.av_malloc)(padded).cast::<u8>();
+                    if buf.is_null() {
+                        par_free(&mut par);
+                        let mut ctx = codec_ctx;
+                        (ff.avcodec_free_context)(&mut ctx);
+                        return Err("av_malloc failed for audio extradata".to_string());
+                    }
+                    std::ptr::copy_nonoverlapping(extradata.as_ptr(), buf, extradata.len());
+                    std::ptr::write_bytes(
+                        buf.add(extradata.len()),
+                        0,
+                        AV_INPUT_BUFFER_PADDING_SIZE,
+                    );
+                    (*par).extradata = buf;
+                    (*par).extradata_size = extradata.len() as c_int;
+                }
+                let copied = (ff.avcodec_parameters_to_context)(codec_ctx, par.cast());
+                par_free(&mut par);
+                if copied < 0 {
+                    let mut ctx = codec_ctx;
+                    (ff.avcodec_free_context)(&mut ctx);
+                    return Err(format!("avcodec_parameters_to_context failed ({copied})"));
+                }
+                let opened = (ff.avcodec_open2)(codec_ctx, decoder, std::ptr::null_mut());
+                if opened < 0 {
+                    let mut ctx = codec_ctx;
+                    (ff.avcodec_free_context)(&mut ctx);
+                    return Err(format!("avcodec_open2 failed for audio ({opened})"));
+                }
+                let packet = (ff.av_packet_alloc)();
+                let frame = (ff.av_frame_alloc)();
+                if packet.is_null() || frame.is_null() {
+                    let mut pkt = packet;
+                    let mut frm = frame;
+                    let mut ctx = codec_ctx;
+                    if !pkt.is_null() {
+                        (ff.av_packet_free)(&mut pkt);
+                    }
+                    if !frm.is_null() {
+                        (ff.av_frame_free)(&mut frm);
+                    }
+                    (ff.avcodec_free_context)(&mut ctx);
+                    return Err("failed to allocate ffmpeg audio packet or frame".to_string());
+                }
+                Ok(Box::new(AudioPacketDecoderImpl {
+                    ff,
+                    codec_ctx,
+                    packet,
+                    frame,
+                    swr: std::ptr::null_mut(),
+                    swr_key: None,
+                    sample_rate: config.sample_rate,
+                    channels: config.number_of_channels,
+                    next_timestamp_us: 0,
+                }))
+            }
+        }
+
+        impl AudioPacketDecoderImpl {
+            fn reset_resampler(&mut self) {
+                if !self.swr.is_null() {
+                    // safety: self.swr was allocated by swr_alloc_set_opts2 and freed once
+                    unsafe { (self.ff.swr_free)(&mut self.swr) };
+                }
+                self.swr_key = None;
+            }
+
+            fn drain_frames(
+                &mut self,
+                fallback_ts: Option<i64>,
+                out: &mut Vec<DecodedAudioData>,
+            ) -> Result<(), String> {
+                const MAX_DRAIN: usize = 256;
+                let ff = self.ff;
+                for _ in 0..MAX_DRAIN {
+                    // safety: codec_ctx and frame are live owned libavcodec/libavutil objects
+                    let recv = unsafe { (ff.avcodec_receive_frame)(self.codec_ctx, self.frame) };
+                    if recv == AVERROR_EAGAIN || recv == AVERROR_EOF {
+                        break;
+                    }
+                    if recv < 0 {
+                        return Err(format!("avcodec_receive_frame failed for audio ({recv})"));
+                    }
+                    let converted = self.convert_current_frame(fallback_ts);
+                    // safety: releases decoded audio buffers before next receive or error return
+                    unsafe {
+                        (ff.av_frame_unref)(self.frame);
+                    }
+                    if let Some(data) = converted? {
+                        out.push(data);
+                    }
+                }
+                Ok(())
+            }
+
+            fn convert_current_frame(
+                &mut self,
+                fallback_ts: Option<i64>,
+            ) -> Result<Option<DecodedAudioData>, String> {
+                let ff = self.ff;
+                // safety: self.frame holds a freshly decoded audio frame from avcodec_receive_frame
+                unsafe {
+                    let frame = self.frame;
+                    let nb_samples = (*frame).nb_samples;
+                    if nb_samples <= 0 {
+                        return Ok(None);
+                    }
+                    let rate = if (*frame).sample_rate > 0 {
+                        (*frame).sample_rate
+                    } else {
+                        self.sample_rate as c_int
+                    };
+                    let channels = if (*frame).ch_layout.nb_channels > 0 {
+                        (*frame).ch_layout.nb_channels
+                    } else {
+                        self.channels as c_int
+                    };
+                    if rate <= 0 || channels <= 0 || channels > MAX_AUDIO_CHANNELS {
+                        return Err(
+                            "ffmpeg audio packet decoder returned invalid format".to_string()
+                        );
+                    }
+                    if (nb_samples as usize)
+                        .checked_mul(channels as usize)
+                        .is_none_or(|total| total > MAX_AUDIO_FRAME_SAMPLES)
+                    {
+                        return Err("ffmpeg decoded audio frame exceeds host bounds".to_string());
+                    }
+                    let ts_us = if (*frame).pts != AV_NOPTS_VALUE {
+                        (*frame).pts
+                    } else if (*frame).best_effort_timestamp != AV_NOPTS_VALUE {
+                        (*frame).best_effort_timestamp
+                    } else {
+                        fallback_ts.unwrap_or(self.next_timestamp_us)
+                    };
+                    let fmt = (*frame).format;
+                    let samples = if fmt == ff.sample_fmt_flt {
+                        if (*frame).data[0].is_null() {
+                            return Err("ffmpeg gave an empty audio buffer".to_string());
+                        }
+                        let count = nb_samples as usize * channels as usize;
+                        let bytes = std::slice::from_raw_parts((*frame).data[0], count * 4);
+                        bytes
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|&word| f32::from_le_bytes(word))
+                            .collect::<Vec<f32>>()
+                    } else {
+                        let key = (fmt, rate, channels);
+                        if self.swr.is_null() || self.swr_key != Some(key) {
+                            self.reset_resampler();
+                            let mut layout = (*frame).ch_layout;
+                            let mut owned_default = false;
+                            if layout.order == 0 {
+                                layout = AvChannelLayout::default();
+                                (ff.av_channel_layout_default)(&mut layout, channels);
+                                owned_default = true;
+                            }
+                            let set = (ff.swr_alloc_set_opts2)(
+                                &mut self.swr,
+                                &layout,
+                                ff.sample_fmt_flt,
+                                rate,
+                                &layout,
+                                fmt,
+                                rate,
+                                0,
+                                std::ptr::null_mut(),
+                            );
+                            if owned_default {
+                                (ff.av_channel_layout_uninit)(&mut layout);
+                            }
+                            if set < 0 || self.swr.is_null() {
+                                self.reset_resampler();
+                                return Err(format!(
+                                    "libswresample could not configure packet resampler ({set})"
+                                ));
+                            }
+                            let init = (ff.swr_init)(self.swr);
+                            if init < 0 {
+                                self.reset_resampler();
+                                return Err(format!(
+                                    "libswresample could not initialize packet resampler ({init})"
+                                ));
+                            }
+                            self.swr_key = Some(key);
+                        }
+                        let max_out = (ff.swr_get_out_samples)(self.swr, nb_samples);
+                        if max_out < 0 {
+                            return Err(format!(
+                                "libswresample packet sample estimate failed ({max_out})"
+                            ));
+                        }
+                        let capacity = (max_out as usize).max(nb_samples as usize);
+                        let total_floats = capacity
+                            .checked_mul(channels as usize)
+                            .filter(|&total| total <= MAX_AUDIO_FRAME_SAMPLES)
+                            .ok_or_else(|| {
+                                "libswresample packet output exceeds host bounds".to_string()
+                            })?;
+                        let mut out = vec![0.0f32; total_floats];
+                        let mut out_ptr = out.as_mut_ptr().cast::<u8>();
+                        let converted = (ff.swr_convert)(
+                            self.swr,
+                            &mut out_ptr,
+                            capacity as c_int,
+                            (*frame).extended_data.cast(),
+                            nb_samples,
+                        );
+                        if converted < 0 {
+                            return Err(format!(
+                                "libswresample packet convert failed ({converted})"
+                            ));
+                        }
+                        out.truncate(converted as usize * channels as usize);
+                        out
+                    };
+                    if samples.is_empty() {
+                        return Ok(None);
+                    }
+                    let data = DecodedAudioData::from_interleaved(
+                        ts_us,
+                        rate as u32,
+                        channels as u32,
+                        samples,
+                    );
+                    self.next_timestamp_us = ts_us.saturating_add(data.duration_us as i64);
+                    Ok(Some(data))
+                }
+            }
+        }
+
+        impl AudioPacketDecoder for AudioPacketDecoderImpl {
+            fn decode(
+                &mut self,
+                chunk: &EncodedAudioChunk,
+            ) -> Result<Vec<DecodedAudioData>, String> {
+                if chunk.data.is_empty() {
+                    return Err("encoded audio chunk data must not be empty".to_string());
+                }
+                let len = c_int::try_from(chunk.data.len())
+                    .map_err(|_| "encoded audio chunk length exceeds c_int".to_string())?;
+                let new_packet = self
+                    .ff
+                    .av_new_packet
+                    .ok_or_else(|| "av_new_packet unavailable".to_string())?;
+                // safety: allocates refcounted padded packet buffer, copies bytes, sends, then unrefs
+                let send = unsafe {
+                    (self.ff.av_packet_unref)(self.packet);
+                    let alloc_rc = new_packet(self.packet, len);
+                    if alloc_rc < 0 {
+                        return Err(format!("av_new_packet failed ({alloc_rc})"));
+                    }
+                    std::ptr::copy_nonoverlapping(
+                        chunk.data.as_ptr(),
+                        (*self.packet).data,
+                        chunk.data.len(),
+                    );
+                    (*self.packet).pts = chunk.timestamp_us;
+                    (*self.packet).dts = chunk.timestamp_us;
+                    (*self.packet).duration = chunk.duration_us.unwrap_or(0) as i64;
+                    (*self.packet).flags = c_int::from(chunk.kind == EncodedChunkKind::Key);
+                    let rc = (self.ff.avcodec_send_packet)(self.codec_ctx, self.packet);
+                    (self.ff.av_packet_unref)(self.packet);
+                    rc
+                };
+                if send < 0 && send != AVERROR_EAGAIN {
+                    return Err(format!("avcodec_send_packet failed for audio ({send})"));
+                }
+                let mut frames = Vec::new();
+                self.drain_frames(Some(chunk.timestamp_us), &mut frames)?;
+                Ok(frames)
+            }
+
+            fn flush(&mut self) -> Result<Vec<DecodedAudioData>, String> {
+                // safety: null packet drains remaining audio samples then resets buffers
+                let send =
+                    unsafe { (self.ff.avcodec_send_packet)(self.codec_ctx, std::ptr::null()) };
+                if send < 0 && send != AVERROR_EOF {
+                    return Err(format!("avcodec_send_packet audio flush failed ({send})"));
+                }
+                let mut frames = Vec::new();
+                self.drain_frames(None, &mut frames)?;
+                unsafe {
+                    (self.ff.avcodec_flush_buffers)(self.codec_ctx);
+                }
+                Ok(frames)
+            }
+
+            fn reset(&mut self) -> Result<(), String> {
+                self.next_timestamp_us = 0;
+                // safety: clears libavcodec internal audio buffers on the owning worker thread
                 unsafe {
                     (self.ff.avcodec_flush_buffers)(self.codec_ctx);
                 }
@@ -7566,6 +8533,419 @@ mod tests {
         queue.configure(config).expect("reconfigure");
         queue.close();
         assert_eq!(queue.state(), DecoderQueueState::Closed);
+    }
+
+    #[test]
+    fn webcodecs_audio_queue_decodes_real_aac_chunks_from_voiced_mp4() {
+        use ceri_engine::{
+            AudioDecoderConfig, AudioDecoderQueue, DecoderQueueState, EncodedAudioChunk,
+            EncodedChunkKind, MediaCodec,
+        };
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        fn boxes(mut data: &[u8]) -> Vec<(&[u8], &[u8])> {
+            let mut out = Vec::new();
+            while data.len() >= 8 {
+                let raw_size = u32::from_be_bytes(data[..4].try_into().unwrap()) as usize;
+                let (size, header) = if raw_size == 1 && data.len() >= 16 {
+                    (
+                        u64::from_be_bytes(data[8..16].try_into().unwrap()) as usize,
+                        16,
+                    )
+                } else if raw_size == 0 {
+                    (data.len(), 8)
+                } else {
+                    (raw_size, 8)
+                };
+                if size < header || size > data.len() {
+                    break;
+                }
+                out.push((&data[4..8], &data[header..size]));
+                data = &data[size..];
+            }
+            out
+        }
+
+        fn find_box<'a>(data: &'a [u8], tag: &[u8; 4]) -> Option<&'a [u8]> {
+            boxes(data)
+                .into_iter()
+                .find(|(k, _)| *k == tag)
+                .map(|(_, b)| b)
+        }
+
+        fn read_esds_asc(esds: &[u8]) -> Option<Vec<u8>> {
+            // walk iso 14496-1 descriptors inside fullbox esds (tag 0x03 -> 0x04 -> 0x05)
+            fn read_len(buf: &[u8], pos: &mut usize) -> Option<usize> {
+                let mut len = 0usize;
+                for _ in 0..4 {
+                    let byte = *buf.get(*pos)?;
+                    *pos += 1;
+                    len = (len << 7) | usize::from(byte & 0x7f);
+                    if byte & 0x80 == 0 {
+                        return Some(len);
+                    }
+                }
+                Some(len)
+            }
+            let mut pos = 4;
+            while pos < esds.len() {
+                let tag = esds[pos];
+                pos += 1;
+                let len = read_len(esds, &mut pos)?;
+                let end = (pos + len).min(esds.len());
+                match tag {
+                    0x03 => {
+                        let flags = *esds.get(pos + 2)?;
+                        pos += 3;
+                        if flags & 0x80 != 0 {
+                            pos += 2;
+                        }
+                        if flags & 0x40 != 0 {
+                            let url_len = usize::from(*esds.get(pos)?);
+                            pos += 1 + url_len;
+                        }
+                        if flags & 0x20 != 0 {
+                            pos += 2;
+                        }
+                    }
+                    0x04 => {
+                        pos += 13;
+                    }
+                    0x05 => {
+                        return Some(esds[pos..end].to_vec());
+                    }
+                    _ => {
+                        pos = end;
+                    }
+                }
+            }
+            None
+        }
+
+        let mp4_path: PathBuf = [
+            env!("CARGO_MANIFEST_DIR"),
+            "tests",
+            "fixtures",
+            "voiced.mp4",
+        ]
+        .iter()
+        .collect();
+        let mp4 = std::fs::read(mp4_path).expect("read voiced.mp4");
+        let moov = find_box(&mp4, b"moov").expect("moov");
+        let soun_mdia = boxes(moov)
+            .into_iter()
+            .filter(|(k, _)| *k == b"trak")
+            .find_map(|(_, trak)| {
+                let mdia = find_box(trak, b"mdia")?;
+                let hdlr = find_box(mdia, b"hdlr")?;
+                (hdlr.get(8..12) == Some(b"soun")).then_some(mdia)
+            })
+            .expect("audio track");
+        let stbl = find_box(find_box(soun_mdia, b"minf").expect("minf"), b"stbl").expect("stbl");
+        let stsd = find_box(stbl, b"stsd").expect("stsd");
+        let mp4a = find_box(&stsd[8..], b"mp4a").expect("mp4a sample entry");
+        let channels = u16::from_be_bytes(mp4a[16..18].try_into().unwrap()) as u32;
+        let sample_rate = u32::from_be_bytes(mp4a[24..28].try_into().unwrap()) >> 16;
+        let esds = find_box(&mp4a[28..], b"esds").expect("esds");
+        let asc = read_esds_asc(esds).expect("aac AudioSpecificConfig");
+
+        let stsz = find_box(stbl, b"stsz").expect("stsz");
+        let fixed_size = u32::from_be_bytes(stsz[4..8].try_into().unwrap()) as usize;
+        let sample_count = u32::from_be_bytes(stsz[8..12].try_into().unwrap()) as usize;
+        let sample_size = |i: usize| -> usize {
+            if fixed_size != 0 {
+                fixed_size
+            } else {
+                let at = 12 + i * 4;
+                u32::from_be_bytes(stsz[at..at + 4].try_into().unwrap()) as usize
+            }
+        };
+        let stco = find_box(stbl, b"stco").expect("stco");
+        let chunk_count = u32::from_be_bytes(stco[4..8].try_into().unwrap()) as usize;
+        let chunk_offsets: Vec<usize> = (0..chunk_count)
+            .map(|i| u32::from_be_bytes(stco[8 + i * 4..12 + i * 4].try_into().unwrap()) as usize)
+            .collect();
+        let stsc = find_box(stbl, b"stsc").expect("stsc");
+        let stsc_count = u32::from_be_bytes(stsc[4..8].try_into().unwrap()) as usize;
+        let stsc_entries: Vec<(usize, usize)> = (0..stsc_count)
+            .map(|i| {
+                let first =
+                    u32::from_be_bytes(stsc[8 + i * 12..12 + i * 12].try_into().unwrap()) as usize;
+                let per_chunk =
+                    u32::from_be_bytes(stsc[12 + i * 12..16 + i * 12].try_into().unwrap()) as usize;
+                (first, per_chunk)
+            })
+            .collect();
+
+        let mut packets = Vec::with_capacity(sample_count);
+        let mut sample_idx = 0usize;
+        for (chunk_idx, &chunk_off) in chunk_offsets.iter().enumerate() {
+            let chunk_num = chunk_idx + 1;
+            let per_chunk = stsc_entries
+                .iter()
+                .rev()
+                .find(|&&(first, _)| chunk_num >= first)
+                .map(|&(_, count)| count)
+                .unwrap_or(1);
+            let mut off = chunk_off;
+            for _ in 0..per_chunk {
+                if sample_idx >= sample_count {
+                    break;
+                }
+                let len = sample_size(sample_idx);
+                packets.push(mp4[off..off + len].to_vec());
+                off += len;
+                sample_idx += 1;
+            }
+        }
+        assert_eq!(packets.len(), sample_count);
+
+        let decoder: Arc<dyn MediaDecoder> = Arc::new(DesktopVideo);
+        let queue = AudioDecoderQueue::new(decoder, None);
+        let config = AudioDecoderConfig {
+            codec: "mp4a.40.2".to_string(),
+            sample_rate,
+            number_of_channels: channels,
+            description: Some(asc.into()),
+        };
+        let support = queue.is_config_supported(&config);
+        assert!(support.supported, "host must expose aac audio decoder");
+        assert_eq!(support.codec, Some(MediaCodec::Aac));
+
+        queue.configure(config.clone()).expect("configure aac");
+        assert_eq!(queue.state(), DecoderQueueState::Configured);
+        let frame_dur_us = (1024u64 * 1_000_000) / u64::from(sample_rate);
+        for (idx, packet) in packets.iter().enumerate() {
+            queue
+                .decode(EncodedAudioChunk {
+                    kind: EncodedChunkKind::Key,
+                    timestamp_us: (idx as i64) * frame_dur_us as i64,
+                    duration_us: Some(frame_dur_us),
+                    data: packet.clone().into(),
+                })
+                .expect("decode aac chunk");
+        }
+        let token = queue.flush().expect("flush aac");
+        queue
+            .wait_flush(token, Duration::from_secs(5))
+            .expect("flush real aac samples");
+        let blocks = queue.drain_data();
+        assert!(!blocks.is_empty(), "aac decode must emit audio data");
+
+        let mut timed_samples = Vec::new();
+        let mut cursor = 0usize;
+        for block in &blocks {
+            assert_eq!(block.sample_rate, 48_000);
+            assert_eq!(block.number_of_channels, 1);
+            assert_eq!(block.samples.len(), block.number_of_frames as usize);
+            for &s in &block.samples {
+                timed_samples.push((cursor as f64 / 48_000.0, s));
+                cursor += 1;
+            }
+        }
+        assert!(
+            cursor >= 40_000,
+            "expected ~1s of decoded aac audio, got {cursor} samples"
+        );
+        assert!(
+            loudness(&timed_samples, 0.05, 0.42) < 0.03,
+            "first half of voiced.mp4 must stay silent"
+        );
+        let tone = loudness(&timed_samples, 0.58, 0.92);
+        assert!(
+            (tone - 0.354).abs() < 0.08,
+            "expected ~0.354 rms 440 hz tone, got {tone}"
+        );
+
+        queue.reset().expect("reset aac");
+        assert_eq!(queue.state(), DecoderQueueState::Unconfigured);
+        queue.configure(config).expect("reconfigure aac");
+        queue.close();
+        assert_eq!(queue.state(), DecoderQueueState::Closed);
+    }
+
+    #[test]
+    fn webcodecs_audio_queue_decodes_real_opus_chunks_from_voiced_webm() {
+        use ceri_engine::{
+            AudioDecoderConfig, AudioDecoderQueue, DecoderQueueState, EncodedAudioChunk,
+            EncodedChunkKind, MediaCodec,
+        };
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        fn read_vint(buf: &[u8], pos: usize, mask: bool) -> Option<(u64, usize)> {
+            let first = *buf.get(pos)?;
+            if first == 0 {
+                return None;
+            }
+            let width = first.leading_zeros() as usize + 1;
+            if width > 8 || pos + width > buf.len() {
+                return None;
+            }
+            let mut val = if mask {
+                u64::from(first & ((1u8 << (8 - width)) - 1))
+            } else {
+                u64::from(first)
+            };
+            for &b in &buf[pos + 1..pos + width] {
+                val = (val << 8) | u64::from(b);
+            }
+            Some((val, pos + width))
+        }
+
+        fn walk_ebml(buf: &[u8], start: usize, end: usize) -> Vec<(u64, usize, usize)> {
+            let mut out = Vec::new();
+            let mut pos = start;
+            while pos < end {
+                let Some((eid, next)) = read_vint(buf, pos, false) else {
+                    break;
+                };
+                let Some((sz, payload)) = read_vint(buf, next, true) else {
+                    break;
+                };
+                let elem_end = payload.saturating_add(sz as usize).min(end);
+                out.push((eid, payload, elem_end));
+                pos = elem_end;
+            }
+            out
+        }
+
+        let webm_path: PathBuf = [
+            env!("CARGO_MANIFEST_DIR"),
+            "tests",
+            "fixtures",
+            "voiced.webm",
+        ]
+        .iter()
+        .collect();
+        let webm = std::fs::read(webm_path).expect("read voiced.webm");
+        let seg = walk_ebml(&webm, 0, webm.len())
+            .into_iter()
+            .find(|&(eid, _, _)| eid == 0x1853_8067)
+            .expect("webm segment");
+        let mut audio_track = None;
+        let mut opus_head = None;
+        let mut packets: Vec<(i64, Vec<u8>)> = Vec::new();
+        for (eid, s, e) in walk_ebml(&webm, seg.1, seg.2) {
+            if eid == 0x1654_AE6B {
+                for (teid, ts, te) in walk_ebml(&webm, s, e) {
+                    if teid == 0xAE {
+                        let (mut tnum, mut ttype, mut priv_data) = (None, None, None);
+                        for (feid, fs, fe) in walk_ebml(&webm, ts, te) {
+                            match feid {
+                                0xD7 => {
+                                    let mut v = 0u64;
+                                    for &b in &webm[fs..fe] {
+                                        v = (v << 8) | u64::from(b);
+                                    }
+                                    tnum = Some(v);
+                                }
+                                0x83 => {
+                                    let mut v = 0u64;
+                                    for &b in &webm[fs..fe] {
+                                        v = (v << 8) | u64::from(b);
+                                    }
+                                    ttype = Some(v);
+                                }
+                                0x63A2 => priv_data = Some(webm[fs..fe].to_vec()),
+                                _ => {}
+                            }
+                        }
+                        if ttype == Some(2) {
+                            audio_track = tnum;
+                            opus_head = priv_data;
+                        }
+                    }
+                }
+            } else if eid == 0x1F43_B675 {
+                let mut cluster_ms = 0i64;
+                for (ceid, cs, ce) in walk_ebml(&webm, s, e) {
+                    if ceid == 0xE7 {
+                        let mut v = 0u64;
+                        for &b in &webm[cs..ce] {
+                            v = (v << 8) | u64::from(b);
+                        }
+                        cluster_ms = v as i64;
+                    } else if ceid == 0xA3
+                        && let Some((tnum, p)) = read_vint(&webm, cs, true)
+                        && Some(tnum) == audio_track
+                        && p + 3 <= ce
+                    {
+                        let rel_ms = i16::from_be_bytes([webm[p], webm[p + 1]]) as i64;
+                        let ts_us = (cluster_ms + rel_ms) * 1_000;
+                        packets.push((ts_us, webm[p + 3..ce].to_vec()));
+                    }
+                }
+            }
+        }
+        let opus_head = opus_head.expect("OpusHead CodecPrivate");
+        assert!(opus_head.starts_with(b"OpusHead"));
+        assert!(packets.len() >= 40, "expected ~50 opus packets");
+
+        let decoder: Arc<dyn MediaDecoder> = Arc::new(DesktopVideo);
+        let queue = AudioDecoderQueue::new(decoder, None);
+        let config = AudioDecoderConfig {
+            codec: "opus".to_string(),
+            sample_rate: 48_000,
+            number_of_channels: 1,
+            description: Some(opus_head.into()),
+        };
+        let support = queue.is_config_supported(&config);
+        assert_eq!(support.codec, Some(MediaCodec::Opus));
+        if cfg!(not(target_os = "windows")) {
+            assert!(
+                support.supported,
+                "linux ffmpeg host must expose opus decoder"
+            );
+        }
+        if !support.supported {
+            assert!(queue.configure(config).is_err());
+            return;
+        }
+
+        queue.configure(config).expect("configure opus");
+        assert_eq!(queue.state(), DecoderQueueState::Configured);
+        for (ts_us, packet) in &packets {
+            queue
+                .decode(EncodedAudioChunk {
+                    kind: EncodedChunkKind::Key,
+                    timestamp_us: *ts_us,
+                    duration_us: Some(20_000),
+                    data: packet.clone().into(),
+                })
+                .expect("decode opus chunk");
+        }
+        let token = queue.flush().expect("flush opus");
+        queue
+            .wait_flush(token, Duration::from_secs(5))
+            .expect("flush real opus samples");
+        let blocks = queue.drain_data();
+        assert!(!blocks.is_empty(), "opus decode must emit audio data");
+
+        let mut timed_samples = Vec::new();
+        let mut cursor = 0usize;
+        for block in &blocks {
+            assert_eq!(block.sample_rate, 48_000);
+            assert_eq!(block.number_of_channels, 1);
+            for &s in &block.samples {
+                timed_samples.push((cursor as f64 / 48_000.0, s));
+                cursor += 1;
+            }
+        }
+        assert!(
+            cursor >= 40_000,
+            "expected ~1s of decoded opus audio, got {cursor} samples"
+        );
+        assert!(
+            loudness(&timed_samples, 0.05, 0.42) < 0.03,
+            "first half of voiced.webm must stay silent"
+        );
+        let tone = loudness(&timed_samples, 0.58, 0.92);
+        assert!(
+            (tone - 0.354).abs() < 0.08,
+            "expected ~0.354 rms 440 hz tone, got {tone}"
+        );
     }
 
     #[test]

@@ -9,7 +9,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use crate::bridge::Waker;
 use crate::css::Color;
 use crate::image::Image;
-use crate::sound::AudioReader;
+use crate::sound::{AudioChunk, AudioReader};
 
 #[derive(Clone)]
 pub enum MediaSource {
@@ -354,6 +354,194 @@ const MAX_WEBCODECS_PIXELS: u64 = 64 * 1024 * 1024;
 const MAX_WEBCODECS_CHUNK_BYTES: usize = 32 * 1024 * 1024;
 const MAX_WEBCODECS_DESCRIPTION_BYTES: usize = 1024 * 1024;
 const MAX_WEBCODECS_QUEUE_DEPTH: usize = 64;
+const MIN_WEBCODECS_AUDIO_RATE: u32 = 3_000;
+const MAX_WEBCODECS_AUDIO_RATE: u32 = 768_000;
+const MAX_WEBCODECS_AUDIO_CHANNELS: u32 = 16;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AudioSampleFormat {
+    #[default]
+    F32,
+    F32Planar,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AudioDecoderConfig {
+    pub codec: String,
+    pub sample_rate: u32,
+    pub number_of_channels: u32,
+    pub description: Option<MediaBytes>,
+}
+
+impl AudioDecoderConfig {
+    pub fn new(codec: impl Into<String>, sample_rate: u32, number_of_channels: u32) -> Self {
+        Self {
+            codec: codec.into(),
+            sample_rate,
+            number_of_channels,
+            description: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AudioDecoderSupport {
+    pub supported: bool,
+    pub codec: Option<MediaCodec>,
+    pub config: AudioDecoderConfig,
+}
+
+#[derive(Clone)]
+pub struct EncodedAudioChunk {
+    pub kind: EncodedChunkKind,
+    // presentation timestamp in microseconds per webcodecs
+    pub timestamp_us: i64,
+    pub duration_us: Option<u64>,
+    pub data: MediaBytes,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DecodedAudioData {
+    pub timestamp_us: i64,
+    pub duration_us: u64,
+    pub sample_rate: u32,
+    pub number_of_channels: u32,
+    pub number_of_frames: u32,
+    pub format: AudioSampleFormat,
+    // interleaved f32 pcm samples when format is f32, or channel-major when planar
+    pub samples: Vec<f32>,
+}
+
+impl DecodedAudioData {
+    pub fn from_interleaved(
+        timestamp_us: i64,
+        sample_rate: u32,
+        number_of_channels: u32,
+        samples: Vec<f32>,
+    ) -> Self {
+        let channels = number_of_channels.max(1);
+        let frames = (samples.len() / channels as usize) as u32;
+        let duration_us = if sample_rate > 0 {
+            (u64::from(frames) * 1_000_000) / u64::from(sample_rate)
+        } else {
+            0
+        };
+        Self {
+            timestamp_us,
+            duration_us,
+            sample_rate,
+            number_of_channels: channels,
+            number_of_frames: frames,
+            format: AudioSampleFormat::F32,
+            samples,
+        }
+    }
+
+    pub fn allocation_size(&self) -> usize {
+        self.samples
+            .len()
+            .saturating_mul(std::mem::size_of::<f32>())
+    }
+
+    // copies one deinterleaved channel into dst per webcodecs audio data copy rules
+    pub fn copy_to_channel(&self, channel: usize, dst: &mut [f32]) -> Result<usize, String> {
+        let channels = self.number_of_channels as usize;
+        let frames = self.number_of_frames as usize;
+        if channel >= channels {
+            return Err(format!(
+                "audio channel index {channel} out of bounds for {channels} channels"
+            ));
+        }
+        if dst.len() < frames {
+            return Err(format!(
+                "audio copy destination length {} is smaller than {frames} frames",
+                dst.len()
+            ));
+        }
+        match self.format {
+            AudioSampleFormat::F32 => {
+                for (frame_idx, slot) in dst.iter_mut().take(frames).enumerate() {
+                    let src_idx = frame_idx * channels + channel;
+                    *slot = self.samples.get(src_idx).copied().unwrap_or(0.0);
+                }
+            }
+            AudioSampleFormat::F32Planar => {
+                let start = channel * frames;
+                let end = (start + frames).min(self.samples.len());
+                let count = end.saturating_sub(start);
+                dst[..count].copy_from_slice(&self.samples[start..end]);
+                if count < frames {
+                    dst[count..frames].fill(0.0);
+                }
+            }
+        }
+        Ok(frames)
+    }
+
+    pub fn to_audio_chunk(&self) -> AudioChunk {
+        let channels = self.number_of_channels.max(1) as usize;
+        let frames = self.number_of_frames as usize;
+        let samples = match self.format {
+            AudioSampleFormat::F32 => self.samples.clone(),
+            AudioSampleFormat::F32Planar => {
+                let mut interleaved = vec![0.0f32; frames * channels];
+                for ch in 0..channels {
+                    let base = ch * frames;
+                    for frame in 0..frames {
+                        interleaved[frame * channels + ch] =
+                            self.samples.get(base + frame).copied().unwrap_or(0.0);
+                    }
+                }
+                interleaved
+            }
+        };
+        AudioChunk {
+            time: self.timestamp_us as f64 / 1_000_000.0,
+            samples,
+        }
+    }
+}
+
+pub trait AudioPacketDecoder: Send {
+    fn decode(&mut self, chunk: &EncodedAudioChunk) -> Result<Vec<DecodedAudioData>, String>;
+    fn flush(&mut self) -> Result<Vec<DecodedAudioData>, String>;
+    fn reset(&mut self) -> Result<(), String>;
+}
+
+// evaluates a webcodecs audio decoder config against probed codec capabilities
+pub fn check_audio_decoder_support(
+    config: &AudioDecoderConfig,
+    matrix: CodecCapabilityMatrix,
+) -> AudioDecoderSupport {
+    let trimmed = config.codec.trim().to_string();
+    let normalized = AudioDecoderConfig {
+        codec: trimmed.clone(),
+        sample_rate: config.sample_rate,
+        number_of_channels: config.number_of_channels,
+        description: config.description.clone(),
+    };
+    let rate_ok =
+        (MIN_WEBCODECS_AUDIO_RATE..=MAX_WEBCODECS_AUDIO_RATE).contains(&normalized.sample_rate);
+    let channels_ok = (1..=MAX_WEBCODECS_AUDIO_CHANNELS).contains(&normalized.number_of_channels);
+    let desc_ok = normalized
+        .description
+        .as_ref()
+        .is_none_or(|d| d.len() <= MAX_WEBCODECS_DESCRIPTION_BYTES);
+    let codec = MediaCodec::from_rfc6381(&trimmed).filter(|codec| codec.is_audio());
+    let Some(codec) = codec.filter(|_| rate_ok && channels_ok && desc_ok) else {
+        return AudioDecoderSupport {
+            supported: false,
+            codec: None,
+            config: normalized,
+        };
+    };
+    let supported = matrix.detail(codec).available();
+    AudioDecoderSupport {
+        supported,
+        codec: Some(codec),
+        config: normalized,
+    }
+}
 
 // evaluates a webcodecs video decoder config against probed sw/hw codec capabilities
 pub fn check_video_decoder_support(
@@ -553,6 +741,19 @@ pub trait MediaDecoder: Send + Sync {
         _config: &VideoDecoderConfig,
     ) -> Result<Box<dyn VideoPacketDecoder>, String> {
         Err("packet video decoding is not supported by this decoder".to_string())
+    }
+
+    // evaluates a webcodecs audio decoder config without mutating any active decoder
+    fn is_audio_config_supported(&self, config: &AudioDecoderConfig) -> AudioDecoderSupport {
+        check_audio_decoder_support(config, self.codec_capability_matrix())
+    }
+
+    // opens a packet-level audio decoder for webcodecs-style chunk submission
+    fn open_audio_decoder(
+        &self,
+        _config: &AudioDecoderConfig,
+    ) -> Result<Box<dyn AudioPacketDecoder>, String> {
+        Err("packet audio decoding is not supported by this decoder".to_string())
     }
 
     // "probably", "maybe" or "", as canPlayType answers for a MIME type
@@ -992,6 +1193,441 @@ fn run_video_decoder_worker(
 }
 
 fn fail_decoder_queue(inner: &mut QueueInner, error: String) {
+    inner.error = Some(error);
+    inner.state = DecoderQueueState::Closed;
+    inner.closed = true;
+    inner.pending_decodes = 0;
+    inner.commands.clear();
+}
+
+enum AudioDecoderCommand {
+    Configure {
+        epoch: u64,
+        config: AudioDecoderConfig,
+    },
+    Decode {
+        epoch: u64,
+        chunk: EncodedAudioChunk,
+    },
+    Flush {
+        epoch: u64,
+        token: u64,
+    },
+    Reset,
+}
+
+struct AudioQueueInner {
+    state: DecoderQueueState,
+    epoch: u64,
+    requires_keyframe: bool,
+    commands: VecDeque<AudioDecoderCommand>,
+    pending_decodes: usize,
+    outputs: VecDeque<DecodedAudioData>,
+    next_flush_token: u64,
+    completed_flush: u64,
+    decoded_frames: u64,
+    dropped_on_reset: u64,
+    error: Option<String>,
+    closed: bool,
+}
+
+impl Default for AudioQueueInner {
+    fn default() -> Self {
+        Self {
+            state: DecoderQueueState::Unconfigured,
+            epoch: 0,
+            requires_keyframe: true,
+            commands: VecDeque::new(),
+            pending_decodes: 0,
+            outputs: VecDeque::new(),
+            next_flush_token: 1,
+            completed_flush: 0,
+            decoded_frames: 0,
+            dropped_on_reset: 0,
+            error: None,
+            closed: false,
+        }
+    }
+}
+
+struct AudioQueueShared {
+    inner: Mutex<AudioQueueInner>,
+    changed: Condvar,
+}
+
+impl AudioQueueShared {
+    fn lock(&self) -> MutexGuard<'_, AudioQueueInner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+// webcodecs-ready asynchronous host audio-decoder queue with w3c codec state machine
+pub struct AudioDecoderQueue {
+    decoder: Arc<dyn MediaDecoder>,
+    shared: Arc<AudioQueueShared>,
+    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl AudioDecoderQueue {
+    pub fn new(decoder: Arc<dyn MediaDecoder>, waker: Option<Waker>) -> Self {
+        let shared = Arc::new(AudioQueueShared {
+            inner: Mutex::default(),
+            changed: Condvar::new(),
+        });
+        let worker_decoder = decoder.clone();
+        let worker_shared = shared.clone();
+        let handle = match std::thread::Builder::new()
+            .name("ceri-webcodecs-audio".into())
+            .spawn(move || run_audio_decoder_worker(&*worker_decoder, &worker_shared, &waker))
+        {
+            Ok(handle) => Some(handle),
+            Err(error) => {
+                let mut inner = shared.lock();
+                inner.state = DecoderQueueState::Closed;
+                inner.closed = true;
+                inner.error = Some(error.to_string());
+                None
+            }
+        };
+        Self {
+            decoder,
+            shared,
+            worker: Mutex::new(handle),
+        }
+    }
+
+    pub fn is_config_supported(&self, config: &AudioDecoderConfig) -> AudioDecoderSupport {
+        self.decoder.is_audio_config_supported(config)
+    }
+
+    pub fn state(&self) -> DecoderQueueState {
+        self.shared.lock().state
+    }
+
+    pub fn decode_queue_size(&self) -> usize {
+        self.shared.lock().pending_decodes
+    }
+
+    pub fn metrics(&self) -> DecoderQueueMetrics {
+        let inner = self.shared.lock();
+        DecoderQueueMetrics {
+            decode_queue_size: inner.pending_decodes,
+            output_queue_size: inner.outputs.len(),
+            decoded_frames: inner.decoded_frames,
+            dropped_on_reset: inner.dropped_on_reset,
+            hardware_accelerated: false,
+        }
+    }
+
+    pub fn configure(&self, config: AudioDecoderConfig) -> Result<(), String> {
+        let support = self.decoder.is_audio_config_supported(&config);
+        let mut inner = self.shared.lock();
+        if inner.state == DecoderQueueState::Closed {
+            return Err("audio decoder is closed".to_string());
+        }
+        if !support.supported {
+            return Err(format!(
+                "unsupported audio decoder config: {}",
+                config.codec
+            ));
+        }
+        inner.state = DecoderQueueState::Configured;
+        inner.requires_keyframe = true;
+        let epoch = inner.epoch;
+        inner.commands.push_back(AudioDecoderCommand::Configure {
+            epoch,
+            config: support.config,
+        });
+        self.shared.changed.notify_all();
+        Ok(())
+    }
+
+    pub fn decode(&self, chunk: EncodedAudioChunk) -> Result<(), String> {
+        if chunk.data.is_empty() {
+            return Err("encoded audio chunk data must not be empty".to_string());
+        }
+        if chunk.data.len() > MAX_WEBCODECS_CHUNK_BYTES {
+            return Err(format!(
+                "encoded audio chunk size {} exceeds {} byte limit",
+                chunk.data.len(),
+                MAX_WEBCODECS_CHUNK_BYTES
+            ));
+        }
+        let mut inner = self.shared.lock();
+        if inner.state != DecoderQueueState::Configured {
+            return Err("audio decoder must be configured before decode".to_string());
+        }
+        if inner.requires_keyframe {
+            if chunk.kind != EncodedChunkKind::Key {
+                return Err(
+                    "first encoded audio chunk after configure, reset, or flush must be a keyframe"
+                        .to_string(),
+                );
+            }
+            inner.requires_keyframe = false;
+        }
+        if inner.pending_decodes >= MAX_WEBCODECS_QUEUE_DEPTH {
+            return Err("audio decoder queue is full".to_string());
+        }
+        let epoch = inner.epoch;
+        inner.pending_decodes += 1;
+        inner
+            .commands
+            .push_back(AudioDecoderCommand::Decode { epoch, chunk });
+        self.shared.changed.notify_all();
+        Ok(())
+    }
+
+    pub fn flush(&self) -> Result<u64, String> {
+        let mut inner = self.shared.lock();
+        if inner.state != DecoderQueueState::Configured {
+            return Err("audio decoder must be configured before flush".to_string());
+        }
+        let token = inner.next_flush_token;
+        inner.next_flush_token = inner.next_flush_token.saturating_add(1);
+        inner.requires_keyframe = true;
+        let epoch = inner.epoch;
+        inner
+            .commands
+            .push_back(AudioDecoderCommand::Flush { epoch, token });
+        self.shared.changed.notify_all();
+        Ok(token)
+    }
+
+    pub fn wait_flush(&self, token: u64, timeout: std::time::Duration) -> Result<(), String> {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut inner = self.shared.lock();
+        let start_epoch = inner.epoch;
+        loop {
+            if let Some(error) = &inner.error {
+                return Err(error.clone());
+            }
+            if inner.completed_flush >= token {
+                return Ok(());
+            }
+            if inner.state == DecoderQueueState::Closed {
+                return Err("audio decoder closed during flush".to_string());
+            }
+            if inner.epoch != start_epoch {
+                return Err("audio decoder was reset during flush".to_string());
+            }
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return Err("audio decoder flush timed out".to_string());
+            };
+            let (guard, timed_out) = self
+                .shared
+                .changed
+                .wait_timeout(inner, remaining)
+                .unwrap_or_else(PoisonError::into_inner);
+            inner = guard;
+            if timed_out.timed_out() && inner.completed_flush < token {
+                if let Some(error) = &inner.error {
+                    return Err(error.clone());
+                }
+                return Err("audio decoder flush timed out".to_string());
+            }
+        }
+    }
+
+    pub fn reset(&self) -> Result<(), String> {
+        let mut inner = self.shared.lock();
+        if inner.state == DecoderQueueState::Closed {
+            return Err("audio decoder is closed".to_string());
+        }
+        inner.epoch = inner.epoch.wrapping_add(1);
+        inner.state = DecoderQueueState::Unconfigured;
+        inner.requires_keyframe = true;
+        inner.dropped_on_reset = inner
+            .dropped_on_reset
+            .saturating_add((inner.pending_decodes + inner.outputs.len()) as u64);
+        inner.pending_decodes = 0;
+        inner.outputs.clear();
+        inner.commands.clear();
+        inner.commands.push_back(AudioDecoderCommand::Reset);
+        self.shared.changed.notify_all();
+        Ok(())
+    }
+
+    pub fn close(&self) {
+        let mut inner = self.shared.lock();
+        inner.epoch = inner.epoch.wrapping_add(1);
+        inner.state = DecoderQueueState::Closed;
+        inner.closed = true;
+        inner.pending_decodes = 0;
+        inner.outputs.clear();
+        inner.commands.clear();
+        self.shared.changed.notify_all();
+    }
+
+    pub fn take_data(&self) -> Option<DecodedAudioData> {
+        self.shared.lock().outputs.pop_front()
+    }
+
+    pub fn drain_data(&self) -> Vec<DecodedAudioData> {
+        self.shared.lock().outputs.drain(..).collect()
+    }
+
+    pub fn take_error(&self) -> Option<String> {
+        self.shared.lock().error.take()
+    }
+}
+
+impl Drop for AudioDecoderQueue {
+    fn drop(&mut self) {
+        self.close();
+        if let Some(handle) = self
+            .worker
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            && handle.thread().id() != std::thread::current().id()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn run_audio_decoder_worker(
+    decoder: &dyn MediaDecoder,
+    shared: &AudioQueueShared,
+    waker: &Option<Waker>,
+) {
+    let wake = || {
+        if let Some(waker) = waker {
+            waker();
+        }
+    };
+    let mut active: Option<Box<dyn AudioPacketDecoder>> = None;
+    loop {
+        let command = {
+            let mut inner = shared.lock();
+            while !inner.closed && inner.commands.is_empty() {
+                inner = shared
+                    .changed
+                    .wait(inner)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+            if inner.closed {
+                return;
+            }
+            inner.commands.pop_front()
+        };
+        let Some(command) = command else {
+            continue;
+        };
+        match command {
+            AudioDecoderCommand::Configure { epoch, config } => {
+                if shared.lock().epoch != epoch {
+                    continue;
+                }
+                let opened = decoder.open_audio_decoder(&config);
+                let mut inner = shared.lock();
+                if inner.closed {
+                    return;
+                }
+                if inner.epoch != epoch {
+                    continue;
+                }
+                match opened {
+                    Ok(packet_decoder) => active = Some(packet_decoder),
+                    Err(error) => {
+                        fail_audio_decoder_queue(&mut inner, error);
+                        shared.changed.notify_all();
+                        drop(inner);
+                        wake();
+                        return;
+                    }
+                }
+            }
+            AudioDecoderCommand::Decode { epoch, chunk } => {
+                if shared.lock().epoch != epoch {
+                    continue;
+                }
+                let decoded = match active.as_mut() {
+                    Some(packet_decoder) => packet_decoder.decode(&chunk),
+                    None => Err("audio decoder is not configured".to_string()),
+                };
+                let mut inner = shared.lock();
+                if inner.closed {
+                    return;
+                }
+                if inner.epoch != epoch {
+                    if let Ok(frames) = decoded {
+                        inner.dropped_on_reset =
+                            inner.dropped_on_reset.saturating_add(frames.len() as u64);
+                    }
+                    continue;
+                }
+                inner.pending_decodes = inner.pending_decodes.saturating_sub(1);
+                match decoded {
+                    Ok(frames) => {
+                        let produced = frames.len() as u64;
+                        inner.decoded_frames = inner.decoded_frames.saturating_add(produced);
+                        inner.outputs.extend(frames);
+                        shared.changed.notify_all();
+                        drop(inner);
+                        if produced > 0 {
+                            wake();
+                        }
+                    }
+                    Err(error) => {
+                        fail_audio_decoder_queue(&mut inner, error);
+                        shared.changed.notify_all();
+                        drop(inner);
+                        wake();
+                        return;
+                    }
+                }
+            }
+            AudioDecoderCommand::Flush { epoch, token } => {
+                if shared.lock().epoch != epoch {
+                    continue;
+                }
+                let flushed = match active.as_mut() {
+                    Some(packet_decoder) => packet_decoder.flush(),
+                    None => Ok(Vec::new()),
+                };
+                let mut inner = shared.lock();
+                if inner.closed {
+                    return;
+                }
+                if inner.epoch != epoch {
+                    if let Ok(frames) = flushed {
+                        inner.dropped_on_reset =
+                            inner.dropped_on_reset.saturating_add(frames.len() as u64);
+                    }
+                    continue;
+                }
+                match flushed {
+                    Ok(frames) => {
+                        inner.decoded_frames =
+                            inner.decoded_frames.saturating_add(frames.len() as u64);
+                        inner.outputs.extend(frames);
+                        inner.completed_flush = inner.completed_flush.max(token);
+                        shared.changed.notify_all();
+                        drop(inner);
+                        wake();
+                    }
+                    Err(error) => {
+                        fail_audio_decoder_queue(&mut inner, error);
+                        shared.changed.notify_all();
+                        drop(inner);
+                        wake();
+                        return;
+                    }
+                }
+            }
+            AudioDecoderCommand::Reset => {
+                if let Some(packet_decoder) = active.as_mut() {
+                    let _ = packet_decoder.reset();
+                }
+                active = None;
+            }
+        }
+    }
+}
+
+fn fail_audio_decoder_queue(inner: &mut AudioQueueInner, error: String) {
     inner.error = Some(error);
     inner.state = DecoderQueueState::Closed;
     inner.closed = true;
@@ -1874,6 +2510,198 @@ mod tests {
                 .configure(VideoDecoderConfig::new("avc1.42E01E"))
                 .is_err()
         );
+        assert!(failing.reset().is_err());
+    }
+
+    struct MockAudioPacketDecoder {
+        rate: u32,
+        channels: u32,
+        fail_on_ts: Option<i64>,
+    }
+
+    impl AudioPacketDecoder for MockAudioPacketDecoder {
+        fn decode(&mut self, chunk: &EncodedAudioChunk) -> Result<Vec<DecodedAudioData>, String> {
+            if self.fail_on_ts == Some(chunk.timestamp_us) {
+                return Err("corrupt audio packet".to_string());
+            }
+            let level = chunk.data.first().copied().unwrap_or(0) as f32 / 255.0;
+            let frames = 4usize;
+            let mut samples = Vec::with_capacity(frames * self.channels as usize);
+            for frame_idx in 0..frames {
+                for ch in 0..self.channels {
+                    samples.push(level + ch as f32 * 0.25 + frame_idx as f32 * 0.01);
+                }
+            }
+            Ok(vec![DecodedAudioData::from_interleaved(
+                chunk.timestamp_us,
+                self.rate,
+                self.channels,
+                samples,
+            )])
+        }
+
+        fn flush(&mut self) -> Result<Vec<DecodedAudioData>, String> {
+            Ok(Vec::new())
+        }
+
+        fn reset(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    struct MockWebCodecsAudioHost {
+        matrix: CodecCapabilityMatrix,
+        fail_on_ts: Option<i64>,
+    }
+
+    impl MediaDecoder for MockWebCodecsAudioHost {
+        fn open(&self, _source: &MediaSource) -> Result<Box<dyn VideoReader>, String> {
+            Err("unused".to_string())
+        }
+
+        fn codec_capability_matrix(&self) -> CodecCapabilityMatrix {
+            self.matrix
+        }
+
+        fn open_audio_decoder(
+            &self,
+            config: &AudioDecoderConfig,
+        ) -> Result<Box<dyn AudioPacketDecoder>, String> {
+            Ok(Box::new(MockAudioPacketDecoder {
+                rate: config.sample_rate,
+                channels: config.number_of_channels,
+                fail_on_ts: self.fail_on_ts,
+            }))
+        }
+    }
+
+    #[test]
+    fn webcodecs_audio_decoder_queue_lifecycle_flush_reset_and_capabilities() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let matrix = CodecCapabilityMatrix {
+            h264: CodecCapabilityDetail {
+                software: true,
+                hardware: false,
+            },
+            vp9: CodecCapabilityDetail::default(),
+            av1: CodecCapabilityDetail::default(),
+            opus: CodecCapabilityDetail {
+                software: true,
+                hardware: false,
+            },
+            aac: CodecCapabilityDetail {
+                software: true,
+                hardware: false,
+            },
+        };
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = wakes.clone();
+        let queue = AudioDecoderQueue::new(
+            Arc::new(MockWebCodecsAudioHost {
+                matrix,
+                fail_on_ts: None,
+            }),
+            Some(Arc::new(move || {
+                wakes_cb.fetch_add(1, Ordering::Relaxed);
+            })),
+        );
+
+        assert_eq!(queue.state(), DecoderQueueState::Unconfigured);
+        let aac_sup = queue.is_config_supported(&AudioDecoderConfig::new("mp4a.40.2", 48_000, 2));
+        assert!(aac_sup.supported);
+        assert_eq!(aac_sup.codec, Some(MediaCodec::Aac));
+        let opus_sup = queue.is_config_supported(&AudioDecoderConfig::new("opus", 48_000, 1));
+        assert!(opus_sup.supported);
+        assert_eq!(opus_sup.codec, Some(MediaCodec::Opus));
+        // video codecs and invalid sample rates or channel counts are rejected
+        assert!(
+            !queue
+                .is_config_supported(&AudioDecoderConfig::new("avc1.42E01E", 48_000, 2))
+                .supported
+        );
+        assert!(
+            !queue
+                .is_config_supported(&AudioDecoderConfig::new("opus", 0, 2))
+                .supported
+        );
+        assert!(
+            !queue
+                .is_config_supported(&AudioDecoderConfig::new("mp4a.40.2", 48_000, 0))
+                .supported
+        );
+
+        let chunk = |kind, ts, byte| EncodedAudioChunk {
+            kind,
+            timestamp_us: ts,
+            duration_us: Some(20_000),
+            data: vec![byte].into(),
+        };
+        assert!(queue.decode(chunk(EncodedChunkKind::Key, 0, 1)).is_err());
+        assert!(queue.flush().is_err());
+
+        queue
+            .configure(AudioDecoderConfig::new("mp4a.40.2", 48_000, 2))
+            .expect("configure aac");
+        assert_eq!(queue.state(), DecoderQueueState::Configured);
+        assert!(queue.decode(chunk(EncodedChunkKind::Delta, 0, 1)).is_err());
+
+        queue
+            .decode(chunk(EncodedChunkKind::Key, 0, 128))
+            .expect("key chunk");
+        queue
+            .decode(chunk(EncodedChunkKind::Delta, 20_000, 64))
+            .expect("delta chunk");
+        let token = queue.flush().expect("flush audio");
+        queue
+            .wait_flush(token, std::time::Duration::from_secs(2))
+            .expect("audio flush completes");
+        let out = queue.drain_data();
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].sample_rate, 48_000);
+        assert_eq!(out[0].number_of_channels, 2);
+        assert_eq!(out[0].number_of_frames, 4);
+        assert_eq!(out[0].allocation_size(), 8 * 4);
+        let mut ch1 = [0.0f32; 4];
+        assert_eq!(out[0].copy_to_channel(1, &mut ch1).expect("copy ch1"), 4);
+        assert!((ch1[0] - (128.0 / 255.0 + 0.25)).abs() < 1e-4);
+        assert!(out[0].copy_to_channel(2, &mut ch1).is_err());
+        let bridged = out[1].to_audio_chunk();
+        assert!((bridged.time - 0.02).abs() < 1e-6);
+        assert_eq!(bridged.samples.len(), 8);
+        assert!(wakes.load(Ordering::Relaxed) >= 2);
+        assert_eq!(queue.metrics().decoded_frames, 2);
+
+        // reset discards queued output and returns to unconfigured
+        queue
+            .decode(chunk(EncodedChunkKind::Key, 40_000, 32))
+            .expect("post-flush key");
+        queue.reset().expect("reset audio");
+        assert_eq!(queue.state(), DecoderQueueState::Unconfigured);
+        assert!(queue.drain_data().is_empty());
+
+        // decoder errors transition to closed and surface through take_error
+        let failing = AudioDecoderQueue::new(
+            Arc::new(MockWebCodecsAudioHost {
+                matrix,
+                fail_on_ts: Some(10_000),
+            }),
+            None,
+        );
+        failing
+            .configure(AudioDecoderConfig::new("opus", 48_000, 1))
+            .expect("configure failing audio");
+        failing
+            .decode(chunk(EncodedChunkKind::Key, 10_000, 9))
+            .expect("enqueue bad audio");
+        let bad_token = failing.flush().expect("flush failing");
+        assert!(
+            failing
+                .wait_flush(bad_token, std::time::Duration::from_secs(2))
+                .is_err()
+        );
+        assert_eq!(failing.state(), DecoderQueueState::Closed);
+        assert!(failing.take_error().is_some_and(|e| e.contains("corrupt")));
         assert!(failing.reset().is_err());
     }
 }

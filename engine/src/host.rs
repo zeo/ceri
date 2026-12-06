@@ -19,10 +19,21 @@ use std::time::{Duration, Instant};
 
 mod a11y;
 mod automation;
+pub mod gpu;
 #[cfg(all(target_os = "windows", feature = "windowed"))]
 pub(crate) mod uia;
 
 pub use a11y::{A11yNode, AccessibilityAction, AccessibilitySnapshot, SharedAccessibility, Toggle};
+pub use gpu::{
+    GpuAdapter, GpuAdapterInfo, GpuAdapterOptions, GpuBackendKind, GpuBindGroup,
+    GpuBindGroupDescriptor, GpuBindGroupEntry, GpuBindingResource, GpuBlendState, GpuBuffer,
+    GpuBufferDescriptor, GpuBufferUsage, GpuCommandBuffer, GpuCommandEncoder, GpuComputePass,
+    GpuComputePipeline, GpuComputePipelineDescriptor, GpuDevice, GpuLimits, GpuLoadOp,
+    GpuPowerPreference, GpuPrimitiveTopology, GpuQueue, GpuRenderPass,
+    GpuRenderPassColorAttachment, GpuRenderPipeline, GpuRenderPipelineDescriptor, GpuRenderProgram,
+    GpuShaderModule, GpuShaderSource, GpuStoreOp, GpuTexture, GpuTextureDescriptor,
+    GpuTextureDimension, GpuTextureFormat, GpuTextureUsage, HostGpu,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PointerButton {
@@ -482,6 +493,13 @@ impl Frame {
     // base revision and device-pixel damage rects [left, top, right, bottom] when incremental
     pub fn damage_rects(&self) -> Option<(u64, Vec<[u32; 4]>)> {
         let (base, boxes) = self.canvas.revision().changed?;
+        #[cfg(feature = "windowed")]
+        {
+            let bounds = boxes.bounds();
+            if bounds[0] >= bounds[2] || bounds[1] >= bounds[3] {
+                return Some((base, Vec::new()));
+            }
+        }
         Some((base, boxes.iter().collect()))
     }
 }
@@ -1353,6 +1371,10 @@ impl EngineHost {
 
     pub fn scale(&self) -> f32 {
         self.scale
+    }
+
+    pub fn request_gpu_adapter(&self, options: &GpuAdapterOptions) -> Result<GpuAdapter, String> {
+        HostGpu::request_adapter(options)
     }
 
     pub fn accessibility_tree(&self) -> Option<AccessibilityNode> {

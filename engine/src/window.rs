@@ -56,55 +56,53 @@ impl SoftwareSurfaceState {
     }
 
     // advances the latest revision id without swapping buffers when clipped damage is empty
-    fn skip_offscreen_revision(
+    fn skip_offscreen_damage(
         &mut self,
-        revision: crate::paint::Revision,
+        revision_id: u64,
+        damage: Option<&(u64, Vec<[u32; 4]>)>,
+        canvas: (u32, u32),
         size: (u32, u32),
     ) -> bool {
         if self.history_size != Some(size) {
             return false;
         }
-        let Some((base, boxes)) = revision.changed else {
+        let Some((base, boxes)) = damage else {
             return false;
         };
-        if clip_box(boxes.bounds(), size).is_some() {
+        if !expand_canvas_edge_damage(boxes, canvas, size).is_empty() {
             return false;
         }
         if let Some(last) = self.history.back_mut()
-            && last.id == base
+            && last.id == *base
         {
-            last.id = revision.id;
+            last.id = revision_id;
             return true;
         }
         false
     }
 
     // computes (buffer copy spans, compositor damage rects) for single, double, or triple buffering
-    fn plan(
+    fn plan_damage(
         &self,
-        revision: crate::paint::Revision,
+        revision_id: u64,
+        damage: Option<&(u64, Vec<[u32; 4]>)>,
+        canvas: (u32, u32),
         age: u8,
         size: (u32, u32),
     ) -> (Vec<[u32; 4]>, Vec<[u32; 4]>) {
+        let _ = revision_id;
         let full = || {
             clip_box([0, 0, size.0, size.1], size)
                 .into_iter()
                 .collect::<Vec<_>>()
         };
-        let present_boxes = match revision.changed {
+        let present_boxes = match damage {
             Some((base, boxes))
                 if self.history_size == Some(size)
-                    && self.history.back().is_some_and(|last| last.id == base) =>
+                    && self.history.back().is_some_and(|last| last.id == *base) =>
             {
-                let raw: Vec<[u32; 4]> = if clip_box(boxes.bounds(), size).is_none() {
-                    Vec::new()
-                } else {
-                    boxes
-                        .iter()
-                        .filter_map(|rect| clip_box(rect, size))
-                        .collect()
-                };
-                coalesce_damage_boxes(&raw, size)
+                let expanded = expand_canvas_edge_damage(boxes, canvas, size);
+                coalesce_damage_boxes(&expanded, size)
             }
             _ => {
                 let whole = full();
@@ -129,6 +127,19 @@ impl SoftwareSurfaceState {
         (copy_boxes, present_boxes)
     }
 
+    #[cfg(test)]
+    fn plan(
+        &self,
+        revision: crate::paint::Revision,
+        age: u8,
+        size: (u32, u32),
+    ) -> (Vec<[u32; 4]>, Vec<[u32; 4]>) {
+        let damage = revision
+            .changed
+            .map(|(base, boxes)| (base, boxes.iter().collect::<Vec<_>>()));
+        self.plan_damage(revision.id, damage.as_ref(), size, age, size)
+    }
+
     fn record(&mut self, id: u64, size: (u32, u32), present_boxes: Vec<[u32; 4]>) {
         if self.history_size != Some(size) {
             self.history.clear();
@@ -140,6 +151,15 @@ impl SoftwareSurfaceState {
         });
         while self.history.len() > MAX_SOFTWARE_BUFFER_AGE {
             self.history.pop_front();
+        }
+    }
+
+    // updates the latest presented revision id in place when a frame skips buffer swap
+    fn advance_revision(&mut self, id: u64, size: (u32, u32)) {
+        if self.history_size == Some(size)
+            && let Some(last) = self.history.back_mut()
+        {
+            last.id = id;
         }
     }
 }
@@ -228,9 +248,12 @@ impl Output {
     fn present(
         &mut self,
         frame: &Frame,
+        damage: Option<&(u64, Vec<[u32; 4]>)>,
         width: NonZeroU32,
         height: NonZeroU32,
     ) -> Result<(), String> {
+        let revision_id = frame.canvas_revision();
+        let canvas_size = (frame.canvas.width(), frame.canvas.height());
         match self {
             #[cfg(target_os = "windows")]
             Self::Composition(presenter) => {
@@ -238,23 +261,28 @@ impl Output {
                     presenter.show_video();
                 }
                 presenter.set_edge(frame.background);
-                presenter.present(
+                let (base_revision, raw_boxes) = match damage {
+                    Some((base, boxes)) => (Some(*base), Some(boxes.as_slice())),
+                    None => (None, None),
+                };
+                presenter.present_with_damage(
                     frame.canvas.rgba_pixels(),
-                    (frame.canvas.width(), frame.canvas.height()),
+                    canvas_size,
                     (width.get(), height.get()),
-                    Some(frame.canvas.revision()),
+                    Some(revision_id),
+                    base_revision,
+                    raw_boxes,
                     &frame.planes,
                 )
             }
             #[cfg(target_os = "windows")]
-            Self::Layered(layered) => layered.present(frame, width, height),
+            Self::Layered(layered) => layered.present(frame, damage, width, height),
             Self::Software(surface, state, last) => {
-                let revision = frame.canvas.revision();
                 let size = (width.get(), height.get());
                 let has_planes = !frame.planes.is_empty();
                 if !has_planes
-                    && (state.is_same_frame(revision.id, size)
-                        || state.skip_offscreen_revision(revision, size))
+                    && (state.is_same_frame(revision_id, size)
+                        || state.skip_offscreen_damage(revision_id, damage, canvas_size, size))
                 {
                     *last = Some(frame.clone());
                     return Ok(());
@@ -278,7 +306,7 @@ impl Output {
                     let whole = vec![[0, 0, size.0, size.1]];
                     (whole.clone(), whole)
                 } else {
-                    state.plan(revision, buffer.age(), size)
+                    state.plan_damage(revision_id, damage, canvas_size, buffer.age(), size)
                 };
                 for changed in &copy_boxes {
                     present_frame(frame, size, *changed, &mut buffer);
@@ -307,10 +335,10 @@ impl Output {
                     if has_planes {
                         state.invalidate_history();
                     } else {
-                        state.record(revision.id, size, present_boxes);
+                        state.record(revision_id, size, present_boxes);
                     }
                 } else if !has_planes {
-                    state.record(revision.id, size, Vec::new());
+                    state.advance_revision(revision_id, size);
                 }
                 *last = Some(frame.clone());
                 Ok(())
@@ -675,14 +703,16 @@ impl LayeredSurface {
     fn present(
         &mut self,
         frame: &Frame,
+        damage: Option<&(u64, Vec<[u32; 4]>)>,
         width: NonZeroU32,
         height: NonZeroU32,
     ) -> Result<(), String> {
         let size = (width.get(), height.get());
-        let revision = frame.canvas.revision();
+        let revision_id = frame.canvas_revision();
+        let canvas_size = (frame.canvas.width(), frame.canvas.height());
         let has_planes = !frame.planes.is_empty();
         if !has_planes
-            && self.shown == Some((revision.id, size))
+            && self.shown == Some((revision_id, size))
             && self.presented
             && has_layered_style(self.hwnd)
         {
@@ -692,7 +722,7 @@ impl LayeredSurface {
         let boxes = if has_planes {
             vec![[0, 0, size.0, size.1]]
         } else {
-            damage_boxes(revision, self.shown, !resized, size)
+            damage_boxes_from_damage(damage, self.shown, !resized, canvas_size, size)
         };
         let mut dirty: Option<[u32; 4]> = None;
         for changed in boxes {
@@ -716,7 +746,7 @@ impl LayeredSurface {
         } else if !self.presented {
             self.commit(None)?;
         }
-        self.shown = (!has_planes).then_some((revision.id, size));
+        self.shown = (!has_planes).then_some((revision_id, size));
         self.last = Some(frame.clone());
         Ok(())
     }
@@ -1284,6 +1314,43 @@ struct App<F> {
 
 type Spawn = Rc<dyn Fn(Size, Option<String>) -> Result<EngineWorker, String>>;
 
+struct PendingFrame {
+    frame: Frame,
+    // chained (base_revision, rects) preserved across coalesced frames before redraw
+    damage: Option<(u64, Vec<[u32; 4]>)>,
+}
+
+impl PendingFrame {
+    fn replace(slot: &mut Option<Self>, next: Frame) {
+        let next_damage = next.damage_rects();
+        let coalesced = match slot.take() {
+            Some(prev)
+                if prev.frame.viewport == next.viewport
+                    && prev.frame.canvas.width() == next.canvas.width()
+                    && prev.frame.canvas.height() == next.canvas.height() =>
+            {
+                if next.canvas_revision() == prev.frame.canvas_revision() {
+                    prev.damage
+                } else if let (Some((prev_base, mut rects)), Some((next_base, next_rects))) =
+                    (prev.damage, next_damage.clone())
+                    && next_base == prev.frame.canvas_revision()
+                {
+                    rects.extend(next_rects);
+                    let canvas_size = (next.canvas.width(), next.canvas.height());
+                    Some((prev_base, coalesce_damage_boxes(&rects, canvas_size)))
+                } else {
+                    next_damage
+                }
+            }
+            _ => next_damage,
+        };
+        *slot = Some(Self {
+            frame: next,
+            damage: coalesced,
+        });
+    }
+}
+
 struct AppWindow {
     config: WindowConfig,
     // starts this window's engine, showing the recovery document with a reason
@@ -1292,7 +1359,7 @@ struct AppWindow {
     worker: EngineWorker,
     navigation_pending: bool,
     render_request: Option<u64>,
-    latest_frame: Option<Frame>,
+    latest_frame: Option<PendingFrame>,
     // input the worker's queue had no room for, in order, sent as it frees up; pressing,
     // releasing and typing are never dropped while a long task keeps the page busy
     backlog: std::collections::VecDeque<InputEvent>,
@@ -1784,8 +1851,8 @@ impl AppWindow {
             WindowAction::Title(title) => {
                 self.config.title = title;
                 self.applied_title = None;
-                if let Some(frame) = &self.latest_frame
-                    && frame.title.is_some()
+                if let Some(pending) = &self.latest_frame
+                    && pending.frame.title.is_some()
                 {
                     return;
                 }
@@ -2326,8 +2393,8 @@ impl AppWindow {
                     }
                     match result {
                         Ok(frame) => {
-                            if frame.is_some() {
-                                self.latest_frame = frame;
+                            if let Some(frame) = frame {
+                                PendingFrame::replace(&mut self.latest_frame, frame);
                                 #[cfg(target_os = "windows")]
                                 if let Some(uia) = &self.uia {
                                     uia.sync_focus();
@@ -2489,7 +2556,7 @@ impl AppWindow {
                 }
             }
         }
-        let Some(frame) = self.latest_frame.take() else {
+        let Some(PendingFrame { frame, damage }) = self.latest_frame.take() else {
             return;
         };
         if frame.viewport != viewport {
@@ -2531,7 +2598,7 @@ impl AppWindow {
                 self.compose_failed = true;
             }
         }
-        if let Err(error) = output.present(&frame, width, height) {
+        if let Err(error) = output.present(&frame, damage.as_ref(), width, height) {
             eprintln!("ceri: {error}");
             self.closing = true;
         }
@@ -2572,7 +2639,8 @@ impl AppWindow {
                     last,
                     NonZeroU32::new(window.inner_size().width),
                     NonZeroU32::new(window.inner_size().height),
-                ) && let Err(error) = output.present(&frame, width, height)
+                ) && let Err(error) =
+                    output.present(&frame, frame.damage_rects().as_ref(), width, height)
                 {
                     eprintln!("ceri: {error}");
                     self.closing = true;
@@ -3427,27 +3495,51 @@ fn rgba_to_bgra_span(src: &[u8], dst: &mut [u8]) {
     rgba_to_bgra_scalar(src, dst);
 }
 
+// expands damage touching the canvas edge so clamped padding pixels stay in sync with the surface
+fn expand_canvas_edge_damage(
+    boxes: &[[u32; 4]],
+    canvas: (u32, u32),
+    size: (u32, u32),
+) -> Vec<[u32; 4]> {
+    boxes
+        .iter()
+        .filter_map(|&[left, top, right, bottom]| {
+            let right = if right >= canvas.0 { size.0 } else { right };
+            let bottom = if bottom >= canvas.1 { size.1 } else { bottom };
+            clip_box([left, top, right, bottom], size)
+        })
+        .collect()
+}
+
 // clips each repainted box to the surface, or returns the full surface when reuse is not valid
 #[cfg(any(target_os = "windows", test))]
+fn damage_boxes_from_damage(
+    damage: Option<&(u64, Vec<[u32; 4]>)>,
+    shown: Option<(u64, (u32, u32))>,
+    can_reuse: bool,
+    canvas: (u32, u32),
+    size: (u32, u32),
+) -> Vec<[u32; 4]> {
+    match damage {
+        Some((base, boxes)) if can_reuse && shown == Some((*base, size)) => {
+            let expanded = expand_canvas_edge_damage(boxes, canvas, size);
+            coalesce_damage_boxes(&expanded, size)
+        }
+        _ => clip_box([0, 0, size.0, size.1], size).into_iter().collect(),
+    }
+}
+
+#[cfg(test)]
 fn damage_boxes(
     revision: crate::paint::Revision,
     shown: Option<(u64, (u32, u32))>,
     can_reuse: bool,
     size: (u32, u32),
 ) -> Vec<[u32; 4]> {
-    match revision.changed {
-        Some((base, boxes)) if can_reuse && shown == Some((base, size)) => {
-            if clip_box(boxes.bounds(), size).is_none() {
-                return Vec::new();
-            }
-            let clipped: Vec<[u32; 4]> = boxes
-                .iter()
-                .filter_map(|rect| clip_box(rect, size))
-                .collect();
-            coalesce_damage_boxes(&clipped, size)
-        }
-        _ => clip_box([0, 0, size.0, size.1], size).into_iter().collect(),
-    }
+    let damage = revision
+        .changed
+        .map(|(base, boxes)| (base, boxes.iter().collect::<Vec<_>>()));
+    damage_boxes_from_damage(damage.as_ref(), shown, can_reuse, size, size)
 }
 
 // copies the left, top, right and bottom box of the canvas into a surface buffer
@@ -4488,5 +4580,169 @@ mod geometry_tests {
         // age above max tracked buffer age falls back to full copy safely
         let (copy_old, _) = state.plan(c3.revision(), 4, size);
         assert_eq!(copy_old, vec![[0, 0, 200, 200]]);
+    }
+
+    #[test]
+    fn live_engine_host_frame_damage_routes_to_software_and_presenter_paths() {
+        let mut resources = crate::navigation::ResourceBundle::default();
+        resources
+            .insert(
+                "/index.html",
+                "text/html; charset=utf-8",
+                br#"<!doctype html><style>
+                    body { margin: 0; background: #ffffff; }
+                    #a { position: absolute; left: 8px; top: 8px; width: 16px; height: 16px; background: #102030; }
+                    #b { position: absolute; left: 160px; top: 140px; width: 20px; height: 20px; background: #102030; }
+                    .red { background: #dc143c !important; }
+                    .green { background: #1e963c !important; }
+                </style>
+                <div id="a" onclick="this.className='red'"></div>
+                <div id="b" onclick="this.className='green'"></div>"#
+                    .to_vec(),
+            )
+            .expect("html");
+        let viewport = crate::layout::Size {
+            width: 200.0,
+            height: 200.0,
+        };
+        let mut host =
+            crate::host::EngineHost::new(crate::navigation::Browser::new(resources), viewport);
+        host.navigate("https://app.ceri.invalid/")
+            .expect("navigate");
+
+        let f0 = host.render().expect("render f0").expect("frame 0");
+        assert!(f0.damage_rects().is_none(), "initial frame has full redraw");
+
+        // trigger incremental paint on #a via live host click input
+        host.input(crate::host::InputEvent::Click { x: 16.0, y: 16.0 })
+            .expect("click #a");
+        let f1 = host.render().expect("render f1").expect("frame 1");
+        let d1 = f1
+            .damage_rects()
+            .expect("frame 1 must carry incremental damage");
+        assert_eq!(d1.0, f0.canvas_revision());
+        assert_eq!(d1.1.len(), 1);
+        assert!(
+            d1.1[0][2] <= 40 && d1.1[0][3] <= 40,
+            "unexpected #a damage: {:?}",
+            d1.1
+        );
+
+        // trigger a second live incremental paint on #b
+        host.input(crate::host::InputEvent::Click { x: 170.0, y: 150.0 })
+            .expect("click #b");
+        let f2 = host.render().expect("render f2").expect("frame 2");
+        let d2 = f2
+            .damage_rects()
+            .expect("frame 2 must carry incremental damage");
+        assert_eq!(d2.0, f1.canvas_revision());
+        assert_eq!(d2.1.len(), 1);
+        assert!(
+            d2.1[0][0] >= 140 && d2.1[0][1] >= 120,
+            "unexpected #b damage: {:?}",
+            d2.1
+        );
+
+        // verify pending frame coalesces f1 + f2 when redraw lags, keeping f0 as base revision
+        let mut pending = None;
+        super::PendingFrame::replace(&mut pending, f1.clone());
+        super::PendingFrame::replace(&mut pending, f2.clone());
+        let merged = pending.expect("pending frame");
+        let merged_damage = merged.damage.expect("coalesced damage preserved");
+        assert_eq!(merged_damage.0, f0.canvas_revision());
+        assert_eq!(
+            merged_damage.1.len(),
+            2,
+            "disjoint #a and #b damage stay separate: {:?}",
+            merged_damage.1
+        );
+
+        // verify software surface state consumes live frame damage rects directly
+        let size = (200u32, 200u32);
+        let mut sw = super::SoftwareSurfaceState::default();
+        let (copy0, pres0) = sw.plan_damage(
+            f0.canvas_revision(),
+            f0.damage_rects().as_ref(),
+            size,
+            0,
+            size,
+        );
+        assert_eq!(copy0, vec![[0, 0, 200, 200]]);
+        sw.record(f0.canvas_revision(), size, pres0);
+
+        // verify advance_revision updates latest id in place without shifting buffer-age history
+        let hist_len_before = sw.history.len();
+        sw.advance_revision(f0.canvas_revision() + 99, size);
+        assert_eq!(sw.history.len(), hist_len_before);
+        assert!(sw.is_same_frame(f0.canvas_revision() + 99, size));
+        sw.advance_revision(f0.canvas_revision(), size);
+
+        let (copy_coalesced, pres_coalesced) = sw.plan_damage(
+            merged.frame.canvas_revision(),
+            Some(&merged_damage),
+            size,
+            1,
+            size,
+        );
+        assert_eq!(copy_coalesced.len(), 2);
+        assert_eq!(pres_coalesced.len(), 2);
+
+        // verify canvas-edge damage expands across surface padding when surface > canvas
+        let padded_surface = (202u32, 202u32);
+        let expanded =
+            super::expand_canvas_edge_damage(&[[180, 180, 200, 200]], size, padded_surface);
+        assert_eq!(expanded, vec![[180, 180, 202, 202]]);
+
+        // verify presenter damage path on windows consumes live frame damage rects directly
+        #[cfg(target_os = "windows")]
+        {
+            let mut presenter = crate::presenter::HeadlessD3d11Presenter::new(size.0, size.1)
+                .expect("headless d3d11 presenter");
+            presenter
+                .present_damage(
+                    f0.canvas.rgba_pixels(),
+                    size,
+                    size,
+                    Some(f0.canvas_revision()),
+                    None,
+                    None,
+                )
+                .expect("present f0");
+            assert_eq!(presenter.last_plan_counts(), (1, 1, 0));
+
+            presenter
+                .present_damage(
+                    f1.canvas.rgba_pixels(),
+                    size,
+                    size,
+                    Some(f1.canvas_revision()),
+                    Some(d1.0),
+                    Some(&d1.1),
+                )
+                .expect("present f1 with live damage");
+            assert_eq!(presenter.last_plan_counts(), (1, 1, 1));
+
+            presenter
+                .present_damage(
+                    f2.canvas.rgba_pixels(),
+                    size,
+                    size,
+                    Some(f2.canvas_revision()),
+                    Some(d2.0),
+                    Some(&d2.1),
+                )
+                .expect("present f2 with live damage");
+            assert_eq!(presenter.last_plan_counts(), (1, 2, 1));
+
+            // verify pixel readback reflects both incremental updates (#a red, #b green)
+            let bgra = presenter.readback_frame_bgra().expect("readback bgra");
+            let px = |x: usize, y: usize| -> [u8; 3] {
+                let at = (y * 200 + x) * 4;
+                [bgra[at + 2], bgra[at + 1], bgra[at]]
+            };
+            assert_eq!(px(16, 16), [0xdc, 0x14, 0x3c]);
+            assert_eq!(px(170, 150), [0x1e, 0x96, 0x3c]);
+            assert_eq!(px(100, 100), [0xff, 0xff, 0xff]);
+        }
     }
 }

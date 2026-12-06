@@ -4879,6 +4879,31 @@ impl HeadlessD3d11Presenter {
         readback_texture_bgra(&self.0.device, &self.0.context, frame, self.0.size)
     }
 
+    // presents a rendered host-gpu rgba8 or bgra8 texture through the presenter swapchain seam
+    pub fn present_gpu_texture(
+        &mut self,
+        device: &crate::host::GpuDevice,
+        texture: crate::host::GpuTexture,
+        revision_id: Option<u64>,
+    ) -> Result<(), String> {
+        let mut pixels = device.read_texture(texture)?;
+        match texture.format() {
+            crate::host::GpuTextureFormat::Rgba8Unorm => {}
+            crate::host::GpuTextureFormat::Bgra8Unorm => {
+                for px in pixels.as_chunks_mut::<4>().0 {
+                    px.swap(0, 2);
+                }
+            }
+            other => {
+                return Err(format!(
+                    "present_gpu_texture requires Rgba8Unorm or Bgra8Unorm, got {other:?}"
+                ));
+            }
+        }
+        let size = (texture.width(), texture.height());
+        self.present_damage(&pixels, size, size, revision_id, None, None)
+    }
+
     #[cfg(test)]
     fn readback_backbuffer_bgra(&self) -> Result<Vec<u8>, String> {
         // safety: swapchain is alive and GetBuffer(0) returns a COM-referenced back buffer
@@ -6305,5 +6330,68 @@ mod tests {
                 .expect("detached repeat present");
         }
         assert!(start.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn host_gpu_warp_render_target_presents_through_headless_presenter() {
+        use crate::host::{
+            GpuAdapterOptions, GpuBackendKind, GpuBlendState, GpuLoadOp, GpuPrimitiveTopology,
+            GpuRenderPassColorAttachment, GpuRenderPipelineDescriptor, GpuRenderProgram,
+            GpuShaderSource, GpuStoreOp, GpuTextureDescriptor, GpuTextureDimension,
+            GpuTextureFormat, GpuTextureUsage, HostGpu,
+        };
+
+        let adapter = HostGpu::request_adapter(&GpuAdapterOptions::warp()).expect("warp adapter");
+        assert_eq!(adapter.info().backend, GpuBackendKind::D3d11Warp);
+        let (device, queue) = adapter.request_device().expect("warp device");
+        let rt = device
+            .create_texture(&GpuTextureDescriptor {
+                label: Some("presenter-seam".to_string()),
+                width: 16,
+                height: 16,
+                format: GpuTextureFormat::Rgba8Unorm,
+                usage: GpuTextureUsage::RENDER_ATTACHMENT | GpuTextureUsage::COPY_SRC,
+                dimension: GpuTextureDimension::D2,
+            })
+            .expect("rt");
+        let shader = device
+            .create_shader_module(GpuShaderSource::Render(GpuRenderProgram::FullscreenSolid(
+                [0.2, 0.6, 0.8, 1.0],
+            )))
+            .expect("shader");
+        let pipe = device
+            .create_render_pipeline(&GpuRenderPipelineDescriptor {
+                label: None,
+                module: shader,
+                vertex_entry: "vs_main".to_string(),
+                fragment_entry: "ps_main".to_string(),
+                target_format: GpuTextureFormat::Rgba8Unorm,
+                topology: GpuPrimitiveTopology::TriangleList,
+                blend: GpuBlendState::Replace,
+            })
+            .expect("pipeline");
+        let mut enc = device.create_command_encoder();
+        {
+            let mut pass = enc.begin_render_pass(GpuRenderPassColorAttachment {
+                texture: rt,
+                load_op: GpuLoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
+                store_op: GpuStoreOp::Store,
+            });
+            pass.set_pipeline(pipe);
+            pass.draw(3, 0);
+        }
+        queue.submit(&[enc.finish()]).expect("submit");
+
+        let mut presenter = HeadlessD3d11Presenter::new(16, 16).expect("presenter");
+        presenter
+            .present_gpu_texture(&device, rt, Some(1))
+            .expect("present gpu texture");
+        let bgra = presenter.readback_frame_bgra().expect("readback");
+        // presenter stores bgra8: expect b~=204, g~=153, r~=51, a=255
+        let at = (8 * 16 + 8) * 4;
+        assert!(bgra[at].abs_diff(204) <= 2, "{:?}", &bgra[at..at + 4]);
+        assert!(bgra[at + 1].abs_diff(153) <= 2, "{:?}", &bgra[at..at + 4]);
+        assert!(bgra[at + 2].abs_diff(51) <= 2, "{:?}", &bgra[at..at + 4]);
+        assert_eq!(bgra[at + 3], 255);
     }
 }

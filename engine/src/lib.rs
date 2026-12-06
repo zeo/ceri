@@ -374,8 +374,16 @@ pub use font::{
 };
 pub use host::{
     A11yNode, AccessibilityAction, AccessibilitySnapshot, ENGINE_STACK, EngineHost, EngineWorker,
-    EngineWorkerEvent, Frame, InputEvent, InputResult, KeyModifiers, PointerButton, PrintDocument,
-    PrintOptions, PrintPage, PrintProvider, RegionPress, SharedAccessibility, Toggle,
+    EngineWorkerEvent, Frame, GpuAdapter, GpuAdapterInfo, GpuAdapterOptions, GpuBackendKind,
+    GpuBindGroup, GpuBindGroupDescriptor, GpuBindGroupEntry, GpuBindingResource, GpuBlendState,
+    GpuBuffer, GpuBufferDescriptor, GpuBufferUsage, GpuCommandBuffer, GpuCommandEncoder,
+    GpuComputePass, GpuComputePipeline, GpuComputePipelineDescriptor, GpuDevice, GpuLimits,
+    GpuLoadOp, GpuPowerPreference, GpuPrimitiveTopology, GpuQueue, GpuRenderPass,
+    GpuRenderPassColorAttachment, GpuRenderPipeline, GpuRenderPipelineDescriptor, GpuRenderProgram,
+    GpuShaderModule, GpuShaderSource, GpuStoreOp, GpuTexture, GpuTextureDescriptor,
+    GpuTextureDimension, GpuTextureFormat, GpuTextureUsage, HostGpu, InputEvent, InputResult,
+    KeyModifiers, PointerButton, PrintDocument, PrintOptions, PrintPage, PrintProvider,
+    RegionPress, SharedAccessibility, Toggle,
 };
 pub use image::{decode_rgba, icon_png, rasterize_icon};
 
@@ -406,12 +414,13 @@ pub use script::{
 };
 pub use sound::{AudioChunk, AudioInfo, AudioReader};
 pub use video::{
-    CodecCapabilities, CodecCapabilityDetail, CodecCapabilityMatrix, DecodedVideoFrame,
-    DecoderQueueMetrics, DecoderQueueState, EncodedChunkKind, EncodedVideoChunk,
-    HardwareAcceleration, MediaBytes, MediaCodec, MediaDecoder, MediaInfo, MediaSource,
-    Nv12SurfaceInfo, VideoColorSpace, VideoDecoderConfig, VideoDecoderQueue, VideoDecoderSupport,
-    VideoFrame, VideoPacketDecoder, VideoReader, VideoSurface, can_play_mime,
-    check_video_decoder_support,
+    AudioDecoderConfig, AudioDecoderQueue, AudioDecoderSupport, AudioPacketDecoder,
+    AudioSampleFormat, CodecCapabilities, CodecCapabilityDetail, CodecCapabilityMatrix,
+    DecodedAudioData, DecodedVideoFrame, DecoderQueueMetrics, DecoderQueueState, EncodedAudioChunk,
+    EncodedChunkKind, EncodedVideoChunk, HardwareAcceleration, MediaBytes, MediaCodec,
+    MediaDecoder, MediaInfo, MediaSource, Nv12SurfaceInfo, VideoColorSpace, VideoDecoderConfig,
+    VideoDecoderQueue, VideoDecoderSupport, VideoFrame, VideoPacketDecoder, VideoReader,
+    VideoSurface, can_play_mime, check_audio_decoder_support, check_video_decoder_support,
 };
 #[cfg(feature = "windowed")]
 pub use window::{
