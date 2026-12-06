@@ -185,6 +185,9 @@ impl ScriptRuntime {
     }
 
     fn is_plain_array_fast(&self, value: &Value) -> bool {
+        if self.active_realm != 0 {
+            return false;
+        }
         let heap = unsafe { &*super::heap::heap_ptr(self.heap_id) };
         let Value::Array(array) = value else {
             return false;
@@ -199,7 +202,45 @@ impl ScriptRuntime {
             return Err(self.range_error("Invalid array length"));
         }
         check_length(length as usize)?;
-        Ok(Self::new_array(vec![Value::Uninitialized; length as usize]))
+        Ok(self.make_array(vec![Value::Uninitialized; length as usize]))
+    }
+
+    fn resolve_array_species_ctor(
+        &mut self,
+        original: &Value,
+    ) -> Result<Option<Value>, ScriptError> {
+        let mut constructor = self.get_property(original, "constructor")?;
+        if Self::is_constructor(&constructor) {
+            let ctor_realm = self.get_function_realm(&constructor)?;
+            if ctor_realm != self.active_realm
+                && let Value::Object(object) = &constructor
+                && ObjectHandle::ptr_eq(object, &self.intrinsics_of(ctor_realm).array_constructor)
+            {
+                return Ok(None);
+            }
+        }
+        if !super::operations::is_primitive(&constructor) {
+            constructor = match self.get_property(&constructor, "@@species")? {
+                Value::Null => Value::Undefined,
+                species => species,
+            };
+        }
+        match &constructor {
+            Value::Undefined => Ok(None),
+            Value::Object(object)
+                if ObjectHandle::ptr_eq(object, &self.intrinsics.array_constructor) =>
+            {
+                Ok(None)
+            }
+            _ => {
+                if !Self::is_constructor(&constructor) {
+                    return Err(
+                        self.type_error("object.constructor[Symbol.species] is not a constructor")
+                    );
+                }
+                Ok(Some(constructor))
+            }
+        }
     }
 
     fn array_species_create(
@@ -207,43 +248,18 @@ impl ScriptRuntime {
         original: &Value,
         length: u64,
     ) -> Result<Value, ScriptError> {
-        if self.is_plain_array_fast(original) {
+        if self.active_realm == 0 && self.is_plain_array_fast(original) {
             return self.array_create_checked(length);
         }
         if !self.is_array(original)? {
             return self.array_create_checked(length);
         }
-        let mut constructor = self.get_property(original, "constructor")?;
-        if !super::operations::is_primitive(&constructor) {
-            if let Value::Object(object) = &constructor
-                && matches!(
-                    object.borrow().class,
-                    ObjectClass::Native(ref native) if matches!(**native, Native::ArrayConstructor)
-                )
-            {
-                return self.array_create_checked(length);
+        match self.resolve_array_species_ctor(original)? {
+            None => self.array_create_checked(length),
+            Some(constructor) => {
+                self.construct(constructor, vec![Value::Number(length as f64)], None)
             }
-            constructor = match self.get_property(&constructor, "@@species")? {
-                Value::Null => Value::Undefined,
-                species => species,
-            };
         }
-        match &constructor {
-            Value::Undefined => return self.array_create_checked(length),
-            Value::Object(object)
-                if matches!(
-                    object.borrow().class,
-                    ObjectClass::Native(ref native) if matches!(**native, Native::ArrayConstructor)
-                ) =>
-            {
-                return self.array_create_checked(length);
-            }
-            _ => {}
-        }
-        if !Self::is_constructor(&constructor) {
-            return Err(self.type_error("object.constructor[Symbol.species] is not a constructor"));
-        }
-        self.construct(constructor, vec![Value::Number(length as f64)], None)
     }
 
     // ArraySpeciesCreate: an array made like the receiver, so a subclass's map or filter
@@ -266,56 +282,21 @@ impl ScriptRuntime {
         set_length: bool,
     ) -> Result<Value, ScriptError> {
         let heap = unsafe { &*super::heap::heap_ptr(self.heap_id) };
-        if self.is_plain_array_fast(original) {
+        if self.active_realm == 0 && self.is_plain_array_fast(original) {
             return Ok(Value::Array(heap.alloc_array_fast(ArrayData::from(values))));
         }
         if !self.is_array(original)? {
             if species_len > u32::MAX as u64 {
                 return Err(self.range_error("Invalid array length"));
             }
-            return Ok(Value::Array(heap.alloc_array_fast(ArrayData::from(values))));
+            return Ok(self.make_array(values));
         }
-        let mut constructor = self.get_property(original, "constructor")?;
-        if !super::operations::is_primitive(&constructor) {
-            if let Value::Object(object) = &constructor
-                && matches!(
-                    object.borrow().class,
-                    ObjectClass::Native(ref native) if matches!(**native, Native::ArrayConstructor)
-                )
-            {
-                if species_len > u32::MAX as u64 {
-                    return Err(self.range_error("Invalid array length"));
-                }
-                return Ok(Self::new_array(values));
+        let Some(constructor) = self.resolve_array_species_ctor(original)? else {
+            if species_len > u32::MAX as u64 {
+                return Err(self.range_error("Invalid array length"));
             }
-            constructor = match self.get_property(&constructor, "@@species")? {
-                Value::Null => Value::Undefined,
-                species => species,
-            };
-        }
-        match &constructor {
-            Value::Undefined => {
-                if species_len > u32::MAX as u64 {
-                    return Err(self.range_error("Invalid array length"));
-                }
-                return Ok(Self::new_array(values));
-            }
-            Value::Object(object)
-                if matches!(
-                    object.borrow().class,
-                    ObjectClass::Native(ref native) if matches!(**native, Native::ArrayConstructor)
-                ) =>
-            {
-                if species_len > u32::MAX as u64 {
-                    return Err(self.range_error("Invalid array length"));
-                }
-                return Ok(Self::new_array(values));
-            }
-            _ => {}
-        }
-        if !Self::is_constructor(&constructor) {
-            return Err(self.type_error("object.constructor[Symbol.species] is not a constructor"));
-        }
+            return Ok(self.make_array(values));
+        };
         let made = self.construct(constructor, vec![Value::Number(species_len as f64)], None)?;
         let length = values.len();
         for (index, value) in values.into_iter().enumerate() {

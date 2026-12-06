@@ -380,6 +380,8 @@ pub(super) struct FrameExtra {
     saved_stack: Vec<Value>,
     // arguments awaiting placement into registers on frame entry
     init_args: Vec<Value>,
+    // caller realm for derived-constructor return validation across realms
+    construct_realm: Option<u16>,
 }
 
 impl Default for FrameExtra {
@@ -396,6 +398,7 @@ impl Default for FrameExtra {
             yield_raw: false,
             saved_stack: Vec::new(),
             init_args: Vec::new(),
+            construct_realm: None,
         }
     }
 }
@@ -413,6 +416,7 @@ impl FrameExtra {
             && !self.yield_raw
             && self.saved_stack.is_empty()
             && self.init_args.is_empty()
+            && self.construct_realm.is_none()
     }
 }
 
@@ -729,7 +733,7 @@ impl ScriptRuntime {
             code,
             None,
             Some(scope),
-            Value::Window,
+            self.global_this_value(),
             Value::Undefined,
             Value::Undefined,
             Vec::new(),
@@ -754,7 +758,7 @@ impl ScriptRuntime {
             code,
             None,
             Some(scope),
-            Value::Window,
+            self.global_this_value(),
             Value::Undefined,
             Value::Undefined,
             Vec::new(),
@@ -841,11 +845,13 @@ impl ScriptRuntime {
         let own_prototype = code.is_generator || (constructible && !code.is_async);
         // the closures of one arrow or method share their length and name until one changes
         if !own_prototype && let Some(template) = code.function_template.get() {
-            return Value::Object(new_object(JsObject::from_template(
+            let handle = new_object(JsObject::from_template(
                 template,
                 Some(prototype),
                 ObjectClass::Function(closure),
-            )));
+            ));
+            self.tag_object_realm(&handle);
+            return Value::Object(handle);
         }
         let mut object = JsObject::with_prototype(Some(prototype), ObjectClass::Function(closure));
         // length, name, and a prototype for what can be constructed or is a generator
@@ -872,6 +878,7 @@ impl ScriptRuntime {
             let _ = code.function_template.set(template);
         }
         let handle = new_object(object);
+        self.tag_object_realm(&handle);
         if code.is_generator {
             let proto = if code.is_async {
                 &self.intrinsics.async_generator_prototype
@@ -967,6 +974,16 @@ impl ScriptRuntime {
         this: Value,
         args: &[Value],
     ) -> Result<Value, ScriptError> {
+        if !self.extra_realms.is_empty()
+            && let Value::Object(obj) = callee
+        {
+            let target_realm = self.object_realm(obj);
+            if target_realm != self.active_realm {
+                return self.with_realm(target_realm, |rt| {
+                    rt.call_simple_closure(closure, callee, this, args)
+                });
+            }
+        }
         let _heap = super::heap::enter(self.heap_id);
         let marker = 0u8;
         let here = std::hint::black_box(&marker) as *const u8 as usize;
@@ -986,7 +1003,7 @@ impl ScriptRuntime {
         } else if code.strict || code.kind == FunctionKind::Arrow {
             this
         } else if matches!(this, Value::Undefined | Value::Null) {
-            Value::Window
+            self.global_this_value()
         } else if super::operations::is_primitive(&this) {
             self.coerce_object(this)?
         } else {
@@ -1256,6 +1273,16 @@ impl ScriptRuntime {
             };
             match kind {
                 CallKind::Function(closure) => {
+                    let callee_realm = self.object_realm(object);
+                    if callee_realm != self.active_realm {
+                        let result = self.with_realm(callee_realm, |rt| {
+                            match rt.prepare_call(callee, this, arguments, None)? {
+                                Prepared::Done(value) => Ok(value),
+                                Prepared::Frame(frame) => rt.run_to_value(frame),
+                            }
+                        })?;
+                        return Ok(Prepared::Done(result));
+                    }
                     if matches!(
                         closure.code.kind,
                         FunctionKind::ClassConstructor | FunctionKind::DerivedConstructor
@@ -1270,7 +1297,7 @@ impl ScriptRuntime {
                     } else if closure.code.strict || closure.code.kind == FunctionKind::Arrow {
                         this
                     } else if matches!(this, Value::Undefined | Value::Null) {
-                        Value::Window
+                        self.global_this_value()
                     } else if super::operations::is_primitive(&this) {
                         self.coerce_object(this)?
                     } else {
@@ -1333,78 +1360,97 @@ impl ScriptRuntime {
                     all.extend(arguments);
                     return self.prepare_call(target, this, all, None);
                 }
-                CallKind::Native(native) => match native.as_ref() {
-                    // keep Function.prototype.call and apply on the bytecode frame stack so
-                    // they avoid Rust stack recursion and preserve safepoint GC eligibility
-                    Native::FunctionCall => {
-                        if !is_callable(&this) {
-                            return Err(
-                                self.type_error("Function.prototype.call called on non-function")
-                            );
-                        }
-                        let mut arguments = arguments.into_iter();
-                        let receiver = arguments.next().unwrap_or(Value::Undefined);
-                        return self.prepare_call(this, receiver, arguments.collect(), None);
-                    }
-                    Native::FunctionApply => {
-                        if !is_callable(&this) {
-                            return Err(self.type_error(
-                                "Function.prototype.apply was called on a non-function",
-                            ));
-                        }
-                        let receiver = arguments.first().cloned().unwrap_or(Value::Undefined);
-                        let list =
-                            self.array_like_values(arguments.get(1).unwrap_or(&Value::Undefined))?;
-                        return self.prepare_call(this, receiver, list, None);
-                    }
-                    Native::Reflect(super::reflect::ReflectMethod::Apply) => {
-                        let target = arguments.first().cloned().unwrap_or(Value::Undefined);
-                        if !is_callable(&target) {
-                            return Err(self.type_error("Reflect.apply target is not a function"));
-                        }
-                        let receiver = arguments.get(1).cloned().unwrap_or(Value::Undefined);
-                        let args_list = arguments.get(2).unwrap_or(&Value::Undefined);
-                        if super::operations::is_primitive(args_list) {
-                            return Err(
-                                self.type_error("CreateListFromArrayLike called on non-object")
-                            );
-                        }
-                        let list = self.array_like_list(args_list)?;
-                        return self.prepare_call(target, receiver, list, None);
-                    }
-                    Native::Reflect(super::reflect::ReflectMethod::Get) => {
-                        let target = arguments.first().cloned().unwrap_or(Value::Undefined);
-                        if super::operations::is_primitive(&target) {
-                            return Err(self.type_error("Reflect target must be an object"));
-                        }
-                        let key =
-                            self.coerce_key(arguments.get(1).cloned().unwrap_or(Value::Undefined))?;
-                        let receiver = if arguments.len() > 2 {
-                            arguments[2].clone()
-                        } else {
-                            target.clone()
-                        };
-                        let outcome = match &target {
-                            Value::Object(object) => {
-                                self.ordinary_get_tail(object.clone(), &key, &receiver)?
+                CallKind::Native(native) => {
+                    let callee_realm = self.object_realm(object);
+                    match native.as_ref() {
+                        // keep Function.prototype.call and apply on the bytecode frame stack so
+                        // they avoid Rust stack recursion and preserve safepoint GC eligibility
+                        Native::FunctionCall => {
+                            if !is_callable(&this) {
+                                return Err(self.with_realm(callee_realm, |rt| {
+                                    rt.type_error("Function.prototype.call called on non-function")
+                                }));
                             }
-                            other => self.get_property_tail(other, &key)?,
-                        };
-                        return match outcome {
-                            super::operations::GetOutcome::Value(value) => {
-                                Ok(Prepared::Done(value))
-                            }
-                            super::operations::GetOutcome::Call {
-                                callee,
-                                this,
-                                arguments,
-                            } => self.prepare_call(callee, this, arguments, None),
-                        };
+                            let mut arguments = arguments.into_iter();
+                            let receiver = arguments.next().unwrap_or(Value::Undefined);
+                            return self.prepare_call(this, receiver, arguments.collect(), None);
+                        }
+                        Native::FunctionApply => {
+                            let (receiver, list) = self.with_realm(callee_realm, |rt| {
+                                if !is_callable(&this) {
+                                    return Err(rt.type_error(
+                                        "Function.prototype.apply was called on a non-function",
+                                    ));
+                                }
+                                let receiver =
+                                    arguments.first().cloned().unwrap_or(Value::Undefined);
+                                let list = rt.array_like_values(
+                                    arguments.get(1).unwrap_or(&Value::Undefined),
+                                )?;
+                                Ok((receiver, list))
+                            })?;
+                            return self.prepare_call(this, receiver, list, None);
+                        }
+                        Native::Reflect(super::reflect::ReflectMethod::Apply) => {
+                            let (target, receiver, list) = self.with_realm(callee_realm, |rt| {
+                                let target = arguments.first().cloned().unwrap_or(Value::Undefined);
+                                if !is_callable(&target) {
+                                    return Err(
+                                        rt.type_error("Reflect.apply target is not a function")
+                                    );
+                                }
+                                let receiver =
+                                    arguments.get(1).cloned().unwrap_or(Value::Undefined);
+                                let args_list = arguments.get(2).unwrap_or(&Value::Undefined);
+                                if super::operations::is_primitive(args_list) {
+                                    return Err(rt.type_error(
+                                        "CreateListFromArrayLike called on non-object",
+                                    ));
+                                }
+                                let list = rt.array_like_list(args_list)?;
+                                Ok((target, receiver, list))
+                            })?;
+                            return self.prepare_call(target, receiver, list, None);
+                        }
+                        Native::Reflect(super::reflect::ReflectMethod::Get) => {
+                            let outcome = self.with_realm(callee_realm, |rt| {
+                                let target = arguments.first().cloned().unwrap_or(Value::Undefined);
+                                if super::operations::is_primitive(&target) {
+                                    return Err(rt.type_error("Reflect target must be an object"));
+                                }
+                                let key = rt.coerce_key(
+                                    arguments.get(1).cloned().unwrap_or(Value::Undefined),
+                                )?;
+                                let receiver = if arguments.len() > 2 {
+                                    arguments[2].clone()
+                                } else {
+                                    target.clone()
+                                };
+                                match &target {
+                                    Value::Object(object) => {
+                                        rt.ordinary_get_tail(object.clone(), &key, &receiver)
+                                    }
+                                    other => rt.get_property_tail(other, &key),
+                                }
+                            })?;
+                            return match outcome {
+                                super::operations::GetOutcome::Value(value) => {
+                                    Ok(Prepared::Done(value))
+                                }
+                                super::operations::GetOutcome::Call {
+                                    callee,
+                                    this,
+                                    arguments,
+                                } => self.prepare_call(callee, this, arguments, None),
+                            };
+                        }
+                        other => {
+                            return Ok(Prepared::Done(self.with_realm(callee_realm, |rt| {
+                                rt.call_native(other, this, arguments)
+                            })?));
+                        }
                     }
-                    other => {
-                        return Ok(Prepared::Done(self.call_native(other, this, arguments)?));
-                    }
-                },
+                }
                 CallKind::Proxy(proxy) => {
                     if !proxy.callable {
                         return Err(self.type_error("value is not a function"));
@@ -1414,7 +1460,7 @@ impl ScriptRuntime {
                         Some(trap) => {
                             let handler =
                                 proxy.handler.borrow().clone().unwrap_or(Value::Undefined);
-                            let list = Self::new_array(arguments);
+                            let list = self.make_array(arguments);
                             self.prepare_call(trap, handler, vec![target, this, list], None)
                         }
                         None => self.prepare_call(target, this, arguments, None),
@@ -1451,6 +1497,22 @@ impl ScriptRuntime {
                         return Err(
                             self.type_error(format!("{} is not a constructor", closure.code.name))
                         );
+                    }
+                    let callee_realm = self.object_realm(object);
+                    if callee_realm != self.active_realm {
+                        let caller_realm = self.active_realm;
+                        let result = self.with_realm(callee_realm, |rt| {
+                            match rt.prepare_construct(callee, arguments, new_target)? {
+                                Prepared::Done(value) => Ok(value),
+                                Prepared::Frame(mut frame) => {
+                                    if frame.code.kind == FunctionKind::DerivedConstructor {
+                                        frame.extra_mut().construct_realm = Some(caller_realm);
+                                    }
+                                    rt.run_to_value(frame)
+                                }
+                            }
+                        })?;
+                        return Ok(Prepared::Done(result));
                     }
                     let this = if kind == FunctionKind::DerivedConstructor {
                         Value::Uninitialized
@@ -1491,12 +1553,18 @@ impl ScriptRuntime {
                     return self.prepare_construct(target, all, new_target);
                 }
                 ObjectClass::Native(native) => {
-                    return Ok(Prepared::Done(self.construct_native(
-                        Rc::unwrap_or_clone(native),
-                        arguments,
-                        new_target,
-                        Some(object),
-                    )?));
+                    if !native.is_constructor() {
+                        return Err(self.type_error("value is not a constructor"));
+                    }
+                    let callee_realm = self.object_realm(object);
+                    return Ok(Prepared::Done(self.with_realm(callee_realm, |rt| {
+                        rt.construct_native(
+                            Rc::unwrap_or_clone(native),
+                            arguments,
+                            new_target,
+                            Some(object),
+                        )
+                    })?));
                 }
                 ObjectClass::Proxy(proxy) => {
                     if !proxy.constructor {
@@ -1507,7 +1575,7 @@ impl ScriptRuntime {
                         Some(trap) => {
                             let handler =
                                 proxy.handler.borrow().clone().unwrap_or(Value::Undefined);
-                            let list = Self::new_array(arguments);
+                            let list = self.make_array(arguments);
                             let result =
                                 self.call_function(trap, handler, vec![target, list, new_target])?;
                             if super::operations::is_primitive(&result) {
@@ -1545,17 +1613,26 @@ impl ScriptRuntime {
             Value::Array(array) => Ok(self.array_prototype_wrapper(&array)),
             Value::TypedArray(array) => Ok(self.typed_prototype_wrapper(&array)),
             _ => {
-                self.check_function_realm(new_target)?;
+                let target_realm = self.get_function_realm(new_target)?;
+                if target_realm != self.active_realm {
+                    let target_intrinsics = self.intrinsics_of(target_realm);
+                    if let Some(mapped) = self
+                        .intrinsics
+                        .matching_prototype(default, target_intrinsics)
+                    {
+                        return Ok(mapped);
+                    }
+                }
                 Ok(default.clone())
             }
         }
     }
 
-    fn check_function_realm(&mut self, value: &Value) -> Result<(), ScriptError> {
+    pub(super) fn get_function_realm(&mut self, value: &Value) -> Result<u16, ScriptError> {
         let mut current = value.clone();
         loop {
             let Value::Object(object) = current else {
-                return Ok(());
+                return Ok(self.active_realm);
             };
             let class = object.borrow().class.clone();
             match class {
@@ -1568,7 +1645,10 @@ impl ScriptRuntime {
                         ));
                     }
                 },
-                _ => return Ok(()),
+                ObjectClass::Function(_) | ObjectClass::Native(_) => {
+                    return Ok(self.object_realm(&object));
+                }
+                _ => return Ok(self.active_realm),
             }
         }
     }
@@ -1814,9 +1894,10 @@ impl ScriptRuntime {
         arguments: Vec<Value>,
         new_target: &Value,
     ) -> Result<Value, ScriptError> {
+        let default = self.error_prototype(kind);
         let prototype = match new_target {
-            Value::Object(_) => self.prototype_from_constructor(new_target)?,
-            _ => self.error_prototype(kind),
+            Value::Object(_) => self.prototype_from_constructor_or(new_target, &default)?,
+            _ => default,
         };
         let mut object = JsObject::with_prototype(Some(prototype), ObjectClass::Error);
         // AggregateError(errors, message, options) and SuppressedError(error, suppressed, message)
@@ -2418,6 +2499,7 @@ impl ScriptRuntime {
     // a direct eval runs in a frame of its own over the caller's scopes, with the
     // caller's this, new.target, function and home object
     fn direct_eval(&mut self, source: &str) -> Result<Option<RunResult>, ScriptError> {
+        let fallback_this = self.global_this_value();
         let frame = self.frames.last_mut().expect("a frame is running");
         frame.mark_scopes_escaped();
         let caller_url = frame.code.url.get().cloned();
@@ -2426,7 +2508,7 @@ impl ScriptRuntime {
                 if frame.code.uses_lexical_this {
                     frame.this.clone()
                 } else {
-                    Self::lexical_value(frame, "%this").unwrap_or(Value::Window)
+                    Self::lexical_value(frame, "%this").unwrap_or(fallback_this)
                 },
                 Self::lexical_value(frame, "%newtarget").unwrap_or(Value::Undefined),
             )
@@ -2496,15 +2578,25 @@ impl ScriptRuntime {
                 _ if finished.code.kind == FunctionKind::DerivedConstructor
                     && !matches!(value, Value::Undefined) =>
                 {
-                    return Err(self.type_error(
-                        "derived constructors may only return an object or undefined",
-                    ));
+                    let err_realm = finished
+                        .extra
+                        .as_ref()
+                        .and_then(|e| e.construct_realm)
+                        .unwrap_or(self.active_realm);
+                    return Err(self.with_realm(err_realm, |rt| {
+                        rt.type_error("derived constructors may only return an object or undefined")
+                    }));
                 }
                 _ => {
                     if matches!(finished.this, Value::Uninitialized) {
-                        return Err(
-                            self.reference_error("must call super constructor before returning")
-                        );
+                        let err_realm = finished
+                            .extra
+                            .as_ref()
+                            .and_then(|e| e.construct_realm)
+                            .unwrap_or(self.active_realm);
+                        return Err(self.with_realm(err_realm, |rt| {
+                            rt.reference_error("must call super constructor before returning")
+                        }));
                     }
                     std::mem::replace(&mut finished.this, Value::Undefined)
                 }
@@ -2557,7 +2649,8 @@ impl ScriptRuntime {
             }
         };
         let code = closure.code.clone();
-        if code.reads_arguments
+        if !self.extra_realms.is_empty()
+            || code.reads_arguments
             || code.self_scope.is_some()
             || code.is_generator
             || code.is_async
@@ -2732,6 +2825,9 @@ impl ScriptRuntime {
         count: usize,
         method: bool,
     ) -> Result<FastNativeCall, ScriptError> {
+        if !self.extra_realms.is_empty() {
+            return Ok(FastNativeCall::NotHandled);
+        }
         let Some(arg_start) = self.vm_stack.len().checked_sub(count) else {
             return Ok(FastNativeCall::NotHandled);
         };
@@ -3563,6 +3659,9 @@ impl ScriptRuntime {
             match op {
                 Op::Nop => {}
                 Op::Undefined => unsafe { push_unchecked(&mut self.vm_stack, Value::Undefined) },
+                Op::Uninitialized => unsafe {
+                    push_unchecked(&mut self.vm_stack, Value::Uninitialized);
+                },
                 Op::Null => unsafe { push_unchecked(&mut self.vm_stack, Value::Null) },
                 Op::True => unsafe { push_unchecked(&mut self.vm_stack, Value::Bool(true)) },
                 Op::False => unsafe { push_unchecked(&mut self.vm_stack, Value::Bool(false)) },
@@ -3608,9 +3707,10 @@ impl ScriptRuntime {
                     let length = self.vm_stack.len();
                     self.vm_stack.swap(length - 1, length - 2);
                 }
-                Op::GlobalThis => unsafe {
-                    push_unchecked(&mut self.vm_stack, Value::Window);
-                },
+                Op::GlobalThis => {
+                    let global_this = self.global_this_value();
+                    unsafe { push_unchecked(&mut self.vm_stack, global_this) };
+                }
                 Op::TemplateConcat(1) if matches!(self.vm_stack.last(), Some(Value::String(_))) => {
                 }
                 Op::ChainStart => {
@@ -3848,6 +3948,9 @@ impl ScriptRuntime {
         sampling: bool,
         safepoint_at: &mut u64,
     ) -> Result<Option<RunResult>, ScriptError> {
+        if !self.extra_realms.is_empty() {
+            return Ok(None);
+        }
         loop {
             let code_ref = unsafe { &**code };
             let jit_opt = if let Some(cached) = code_ref.jit_code.get() {
@@ -4350,6 +4453,10 @@ impl ScriptRuntime {
             }
             Op::NewArray => {
                 let array = unsafe { &*heap_ptr }.alloc_array_fast(ArrayData::default());
+                if self.active_realm != 0 {
+                    array.borrow_mut().extra_mut().prototype =
+                        Some(Some(self.intrinsics.array_prototype.clone()));
+                }
                 unsafe { push_unchecked(&mut self.vm_stack, Value::Array(array)) };
             }
             Op::ArrayPush => {
@@ -5476,7 +5583,7 @@ impl ScriptRuntime {
         Ok(())
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn run_fast_push_scope(
         &mut self,
         heap: &super::heap::Heap,
@@ -5499,7 +5606,7 @@ impl ScriptRuntime {
         frame.scopes += 1;
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn run_fast_pop_scope(&mut self, heap: &super::heap::Heap, top: usize) {
         let frame = unsafe { self.frames.get_unchecked_mut(top) };
         if frame.scopes > 0 {
@@ -5523,7 +5630,7 @@ impl ScriptRuntime {
         }
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn run_fast_clone_scope(&mut self, heap: &super::heap::Heap, top: usize) {
         let frame = unsafe { self.frames.get_unchecked_mut(top) };
         let depth = frame.scopes;
@@ -5605,7 +5712,7 @@ impl ScriptRuntime {
         Ok(truthy)
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn run_fast_make_object(&mut self, heap: &super::heap::Heap, code: *const Code, template: u32) {
         let (keys, cell) = unsafe { (&*code).object_shapes.get_unchecked(template as usize) };
         let shape = cell
@@ -5633,7 +5740,7 @@ impl ScriptRuntime {
         self.vm_stack.push(Value::Object(object));
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn run_fast_make_array(&mut self, heap: &super::heap::Heap, count: usize) {
         let values = if count == 0 {
             Vec::new()
@@ -5642,10 +5749,14 @@ impl ScriptRuntime {
             self.vm_stack.split_off(start)
         };
         let array = heap.alloc_array_fast(ArrayData::from(values));
+        if self.active_realm != 0 {
+            array.borrow_mut().extra_mut().prototype =
+                Some(Some(self.intrinsics.array_prototype.clone()));
+        }
         self.vm_stack.push(Value::Array(array));
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn run_fast_closure(&mut self, top: usize, code: *const Code, index: u32) {
         let child = unsafe { (&*code).children.get_unchecked(index as usize).clone() };
         let frame = unsafe { self.frames.get_unchecked_mut(top) };
@@ -5783,7 +5894,7 @@ impl ScriptRuntime {
         Ok(())
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn run_fast_uninitialize(
         &mut self,
         heap: &super::heap::Heap,
@@ -5840,7 +5951,7 @@ impl ScriptRuntime {
         self.vm_stack.push(Value::Undefined);
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn run_fast_end_finally(
         &mut self,
         top: usize,
@@ -5916,7 +6027,7 @@ impl ScriptRuntime {
         }
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn run_fast_iter_rest(
         &mut self,
         heap: &super::heap::Heap,
@@ -6259,11 +6370,13 @@ impl ScriptRuntime {
             closure.set_lexical_this(this);
         }
         if let Some(template) = fast_template {
-            return Value::Object(heap.alloc_object_fast(JsObject::from_template(
+            let handle = heap.alloc_object_fast(JsObject::from_template(
                 template,
                 Some(self.intrinsics.function_prototype.clone()),
                 ObjectClass::Function(closure),
-            )));
+            ));
+            self.tag_object_realm(&handle);
+            return Value::Object(handle);
         }
         self.function_object(closure)
     }
@@ -6274,6 +6387,9 @@ impl ScriptRuntime {
     ))]
     #[inline]
     pub(super) fn jit_get_global_fast(&self, key: &str) -> Option<Value> {
+        if self.active_realm != 0 {
+            return None;
+        }
         let global = self.global.borrow();
         if global.lexicals.is_empty() || !global.lexicals.contains(key) {
             if let Some(value) = global.values.get(key) {
@@ -6830,7 +6946,7 @@ impl ScriptRuntime {
         any(target_os = "windows", target_os = "linux")
     ))]
     #[allow(clippy::too_many_arguments)]
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     pub(super) fn jit_exec_op(
         &mut self,
         heap: &super::heap::Heap,
@@ -6931,7 +7047,7 @@ impl ScriptRuntime {
         any(target_os = "windows", target_os = "linux")
     ))]
     #[allow(clippy::too_many_arguments)]
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn jit_exec_local_scope_op(
         &mut self,
         heap: &super::heap::Heap,
@@ -7252,7 +7368,7 @@ impl ScriptRuntime {
         target_arch = "x86_64",
         any(target_os = "windows", target_os = "linux")
     ))]
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn jit_exec_expr_op(
         &mut self,
         top: usize,
@@ -7397,7 +7513,7 @@ impl ScriptRuntime {
         target_arch = "x86_64",
         any(target_os = "windows", target_os = "linux")
     ))]
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn jit_exec_object_index_op(
         &mut self,
         heap: &super::heap::Heap,
@@ -7442,6 +7558,10 @@ impl ScriptRuntime {
             }
             Op::NewArray => {
                 let array = heap.alloc_array_fast(ArrayData::default());
+                if self.active_realm != 0 {
+                    array.borrow_mut().extra_mut().prototype =
+                        Some(Some(self.intrinsics.array_prototype.clone()));
+                }
                 self.vm_stack.push(Value::Array(array));
             }
             Op::MakeArray(count) => {
@@ -7453,6 +7573,10 @@ impl ScriptRuntime {
                     self.vm_stack.split_off(start)
                 };
                 let array = heap.alloc_array_fast(ArrayData::from(values));
+                if self.active_realm != 0 {
+                    array.borrow_mut().extra_mut().prototype =
+                        Some(Some(self.intrinsics.array_prototype.clone()));
+                }
                 self.vm_stack.push(Value::Array(array));
             }
             Op::ArrayPush => {
@@ -7626,7 +7750,7 @@ impl ScriptRuntime {
         any(target_os = "windows", target_os = "linux")
     ))]
     #[allow(clippy::too_many_arguments)]
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn jit_exec_iter_control_op(
         &mut self,
         heap: &super::heap::Heap,
@@ -8091,7 +8215,7 @@ impl ScriptRuntime {
     }
 
     // executes one opcode on the top frame; Some ends this run with a result
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn step_op(&mut self, op: Op, frame_floor: usize) -> Result<Option<RunResult>, ScriptError> {
         let top = self.frames.len() - 1;
         match op {
@@ -8114,7 +8238,7 @@ impl ScriptRuntime {
                 let length = self.vm_stack.len();
                 self.vm_stack.swap(length - 1, length - 2);
             }
-            Op::GlobalThis => self.vm_stack.push(Value::Window),
+            Op::GlobalThis => self.vm_stack.push(self.global_this_value()),
             Op::Uninitialized => self.vm_stack.push(Value::Uninitialized),
             Op::Jump(target) => self.frames[top].pc = target as usize,
             Op::ChainStart => {
@@ -8315,7 +8439,7 @@ impl ScriptRuntime {
         Ok(None)
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn step_literal_stack_op(&mut self, top: usize, op: Op) -> Result<(), ScriptError> {
         match op {
             Op::BigInt(index) => {
@@ -8409,7 +8533,7 @@ impl ScriptRuntime {
         Ok(())
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn step_local_global_op(&mut self, top: usize, op: Op) -> Result<(), ScriptError> {
         match op {
             Op::GetReg { reg, name } => {
@@ -8518,7 +8642,8 @@ impl ScriptRuntime {
                 let deleted = if self.global.borrow().lexicals.contains(&*name) {
                     false
                 } else {
-                    self.delete_property(&Value::Window, &name, false)?
+                    let target = self.global_this_value();
+                    self.delete_property(&target, &name, false)?
                 };
                 self.vm_stack.push(Value::Bool(deleted));
             }
@@ -8527,7 +8652,7 @@ impl ScriptRuntime {
         Ok(())
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn step_name_op(&mut self, top: usize, op: Op) -> Result<(), ScriptError> {
         match op {
             Op::GetName { name, depth, index } => {
@@ -8717,7 +8842,8 @@ impl ScriptRuntime {
                         if self.global.borrow().lexicals.contains(&*key) {
                             false
                         } else {
-                            self.delete_property(&Value::Window, &key, false)?
+                            let target = self.global_this_value();
+                            self.delete_property(&target, &key, false)?
                         }
                     }
                     None => false,
@@ -8729,7 +8855,7 @@ impl ScriptRuntime {
         Ok(())
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn step_scope_env_op(&mut self, top: usize, op: Op) -> Result<(), ScriptError> {
         match op {
             Op::PushScope(block) => {
@@ -8891,7 +9017,7 @@ impl ScriptRuntime {
         Ok(())
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn step_object_array_op(&mut self, top: usize, op: Op) -> Result<(), ScriptError> {
         match op {
             Op::NewObject => {
@@ -8917,7 +9043,7 @@ impl ScriptRuntime {
                 ));
                 self.vm_stack.push(Value::Object(object));
             }
-            Op::NewArray => self.vm_stack.push(Self::new_array(Vec::new())),
+            Op::NewArray => self.vm_stack.push(self.make_array(Vec::new())),
             Op::MakeArray(count) => {
                 let count = count as usize;
                 let values = if count == 0 {
@@ -8926,7 +9052,7 @@ impl ScriptRuntime {
                     let start = self.vm_stack.len() - count;
                     self.vm_stack.split_off(start)
                 };
-                self.vm_stack.push(Self::new_array(values));
+                self.vm_stack.push(self.make_array(values));
             }
             Op::ArrayPush => {
                 let value = self.pop();
@@ -9028,7 +9154,7 @@ impl ScriptRuntime {
         Ok(())
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn step_property_op(&mut self, top: usize, op: Op) -> Result<(), ScriptError> {
         match op {
             Op::GetProp { name, ic } => {
@@ -9179,7 +9305,7 @@ impl ScriptRuntime {
         Ok(())
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn step_call_op(
         &mut self,
         op: Op,
@@ -9212,7 +9338,7 @@ impl ScriptRuntime {
                 let direct = matches!(
                     callee.resolve(),
                     Value::Object(ref object)
-                        if matches!(object.borrow().class, ObjectClass::Native(ref native) if matches!(**native, Native::Eval))
+                        if ObjectHandle::ptr_eq(object, &self.intrinsics.eval_function)
                 );
                 if !direct {
                     return self.call_in_loop(callee, this, arguments);
@@ -9279,7 +9405,7 @@ impl ScriptRuntime {
         }
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn step_class_closure_op(&mut self, top: usize, op: Op) -> Result<(), ScriptError> {
         match op {
             Op::Closure(index) => {
@@ -9418,7 +9544,7 @@ impl ScriptRuntime {
         Ok(())
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn step_expr_jump_op(&mut self, top: usize, op: Op) -> Result<(), ScriptError> {
         match op {
             Op::Binary(operator) => {
@@ -9598,7 +9724,7 @@ impl ScriptRuntime {
         Ok(())
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn step_iter_control_op(
         &mut self,
         top: usize,
@@ -9759,18 +9885,14 @@ impl ScriptRuntime {
             }
             Op::ForInPrepare => {
                 let value = self.pop();
-                let keys = self.for_in_keys(&value)?;
-                let iterator = Value::VmIterator(Rc::new(RefCell::new(VmIterator::Keys {
-                    keys,
-                    index: 0,
-                    object: value,
-                })));
+                let iterator =
+                    Value::VmIterator(Rc::new(RefCell::new(self.for_in_prepare(value)?)));
                 self.vm_stack.push(iterator);
             }
             Op::ForInNext(target) => {
                 let iterator = self.vm_stack.last().cloned().unwrap_or(Value::Undefined);
                 match self.for_in_step(&iterator)? {
-                    Some(key) => self.vm_stack.push(Value::String(key.into())),
+                    Some(key) => self.vm_stack.push(Value::String(key)),
                     None => self.frames[top].pc = target as usize,
                 }
             }
@@ -9828,7 +9950,7 @@ impl ScriptRuntime {
         Ok(None)
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn step_suspend_op(
         &mut self,
         top: usize,
@@ -10025,7 +10147,7 @@ impl ScriptRuntime {
         }
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn step_fused_op(&mut self, top: usize, op: Op) -> Result<(), ScriptError> {
         match op {
             Op::GetRegProp { reg, name, ic } => {
@@ -10484,7 +10606,7 @@ impl ScriptRuntime {
         Ok(None)
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn step_tail_call(
         &mut self,
         op: Op,
@@ -10512,7 +10634,7 @@ impl ScriptRuntime {
             let direct = matches!(
                 callee.resolve(),
                 Value::Object(ref object)
-                    if matches!(object.borrow().class, ObjectClass::Native(ref native) if matches!(**native, Native::Eval))
+                    if ObjectHandle::ptr_eq(object, &self.intrinsics.eval_function)
             );
             if direct {
                 return match arguments.into_iter().next() {
@@ -10614,7 +10736,7 @@ impl ScriptRuntime {
         Ok(None)
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn resolve_target(
         &mut self,
         top: usize,
@@ -10641,7 +10763,7 @@ impl ScriptRuntime {
         }
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn typeof_global_value(&mut self, name: &str) -> Result<Value, ScriptError> {
         let is_lex = {
             let global = self.global.borrow();
@@ -10658,20 +10780,25 @@ impl ScriptRuntime {
                 Some(value) => Ok(value.resolve()),
             };
         }
+        if let Some(global_obj) = self.active_global_object() {
+            let target = Value::Object(global_obj);
+            if self.has_property(&target, name)? {
+                return self.get_property(&target, name);
+            }
+            return Ok(Value::Undefined);
+        }
         match self.get_global_accessor(name) {
             Some(value) => value,
             None => Ok(self.lookup_global(name).unwrap_or(Value::Undefined)),
         }
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn declare_global_lexical(&mut self, top: usize, name: u32) -> Result<(), ScriptError> {
         let name = self.frames[top].code.names[name as usize].to_string();
+        let target = self.global_this_value();
         let restricted = self
-            .global
-            .borrow()
-            .accessors
-            .get(&name)
+            .own_property_of(&target, &name)?
             .is_some_and(|property| !property.configurable);
         if restricted {
             return Err(self.throw_error(
@@ -10686,7 +10813,7 @@ impl ScriptRuntime {
         Ok(())
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn init_global_binding(
         &mut self,
         top: usize,
@@ -10701,6 +10828,29 @@ impl ScriptRuntime {
             return Ok(());
         }
         let is_eval = self.frames[top].is_eval();
+        if let Some(global_obj) = self.active_global_object() {
+            let non_configurable = global_obj
+                .borrow()
+                .property(&name)
+                .is_some_and(|property| !property.configurable);
+            let mut obj = global_obj.borrow_mut();
+            if non_configurable {
+                if let Some(slot) = obj.slot_mut(&name) {
+                    *slot = Slot::Data(value);
+                }
+            } else {
+                obj.define(
+                    name.to_string(),
+                    Property {
+                        slot: Slot::Data(value),
+                        enumerable: true,
+                        writable: true,
+                        configurable: is_eval,
+                    },
+                );
+            }
+            return Ok(());
+        }
         let mut global = self.global.borrow_mut();
         let non_configurable = global
             .accessors
@@ -10731,9 +10881,25 @@ impl ScriptRuntime {
         Ok(())
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn declare_global_var(&mut self, top: usize, name: u32) {
         let name = self.frames[top].code.names[name as usize].clone();
+        let is_eval = self.frames[top].is_eval();
+        if let Some(global_obj) = self.active_global_object() {
+            let mut obj = global_obj.borrow_mut();
+            if obj.property(&name).is_none() {
+                obj.define(
+                    name.to_string(),
+                    Property {
+                        slot: Slot::Data(Value::Undefined),
+                        enumerable: true,
+                        writable: true,
+                        configurable: is_eval,
+                    },
+                );
+            }
+            return;
+        }
         let has_own = {
             let global = self.global.borrow();
             global.values.contains_key(&*name) || global.accessors.contains_key(&*name)
@@ -10741,7 +10907,6 @@ impl ScriptRuntime {
         if has_own {
             return;
         }
-        let is_eval = self.frames[top].is_eval();
         let mut global = self.global.borrow_mut();
         if is_eval {
             global.values.insert(name.to_string(), Value::Undefined);
@@ -10758,7 +10923,7 @@ impl ScriptRuntime {
         }
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn close_iterator_abrupt(&mut self, iterator: Value) {
         if let Value::ArrayIter(iter_slot) = iterator {
             let slot = iter_slot as usize;
@@ -10774,7 +10939,7 @@ impl ScriptRuntime {
         self.pending_exception = saved;
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn close_iterator_pending(&mut self, top: usize, iterator: Value) -> Result<(), ScriptError> {
         let pending_base = self.frames[top].pending_base as usize;
         let is_throw = self.vm_pending.len() > pending_base

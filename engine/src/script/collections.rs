@@ -596,8 +596,16 @@ impl ScriptRuntime {
                 let Some(new_target) = new_target else {
                     return Err(self.type_error(format!("Constructor {kind:?} requires 'new'")));
                 };
+                let default = match kind {
+                    CollectionKind::Map => self.intrinsics.map_prototype.clone(),
+                    CollectionKind::Set => self.intrinsics.set_prototype.clone(),
+                    CollectionKind::WeakMap => self.intrinsics.weak_map_prototype.clone(),
+                    CollectionKind::WeakSet => self.intrinsics.weak_set_prototype.clone(),
+                };
                 let prototype = match &new_target {
-                    Value::Object(_) => Some(self.prototype_from_constructor(&new_target)?),
+                    Value::Object(_) => {
+                        Some(self.prototype_from_constructor_or(&new_target, &default)?)
+                    }
                     _ => None,
                 };
                 let (object, _) = self.new_collection(kind, prototype);
@@ -1035,9 +1043,12 @@ impl ScriptRuntime {
                     cells: Vec::new(),
                 }));
                 self.registries.push(Rc::downgrade(&registry));
+                let default = self.intrinsics.registry_prototype.clone();
                 let prototype = match &new_target {
-                    Some(target @ Value::Object(_)) => self.prototype_from_constructor(target)?,
-                    _ => self.intrinsics.registry_prototype.clone(),
+                    Some(target @ Value::Object(_)) => {
+                        self.prototype_from_constructor_or(target, &default)?
+                    }
+                    _ => default,
                 };
                 Ok(Value::Object(new_object(JsObject::with_prototype(
                     Some(prototype),

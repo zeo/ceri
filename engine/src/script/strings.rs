@@ -1074,6 +1074,8 @@ pub(super) fn locale_compare(left: &str, right: &str) -> std::cmp::Ordering {
         }
         return lb.len().cmp(&rb.len()).then(tie);
     }
+    let left = crate::unicode::normalize(left, crate::unicode::NormalizationForm::Nfc);
+    let right = crate::unicode::normalize(right, crate::unicode::NormalizationForm::Nfc);
     let folded = left.chars().flat_map(char::to_lowercase);
     folded
         .cmp(right.chars().flat_map(char::to_lowercase))

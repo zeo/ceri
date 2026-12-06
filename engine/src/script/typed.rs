@@ -623,11 +623,13 @@ impl ScriptRuntime {
     }
 
     fn apply_typed_prototype(
+        &self,
         made: &Value,
         prototype: super::object::ObjectHandle,
         default_proto: &super::object::ObjectHandle,
     ) {
-        if !super::object::ObjectHandle::ptr_eq(&prototype, default_proto)
+        if (self.active_realm != 0
+            || !super::object::ObjectHandle::ptr_eq(&prototype, default_proto))
             && let Value::TypedArray(array) = made
         {
             super::typed_object(array)
@@ -636,7 +638,7 @@ impl ScriptRuntime {
         }
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn call_typed_ctor(
         &mut self,
         kind: ElementKind,
@@ -690,7 +692,7 @@ impl ScriptRuntime {
                     if let Value::TypedArray(array) = &made {
                         array.borrow_mut().tracking = true;
                     }
-                    Self::apply_typed_prototype(&made, prototype, &default_proto);
+                    self.apply_typed_prototype(&made, prototype, &default_proto);
                     return Ok(made);
                 }
                 let end = match length {
@@ -720,7 +722,7 @@ impl ScriptRuntime {
                     return Err(self.range_error("Invalid typed array length"));
                 }
                 let made = new_typed(kind, buffer.clone(), offset as usize, end as usize);
-                Self::apply_typed_prototype(&made, prototype, &default_proto);
+                self.apply_typed_prototype(&made, prototype, &default_proto);
                 Ok(made)
             }
             Value::TypedArray(_) => {
@@ -733,7 +735,7 @@ impl ScriptRuntime {
                 }
                 let values = elements(&source.borrow());
                 let made = self.typed_from_values(kind, values)?;
-                Self::apply_typed_prototype(&made, prototype, &default_proto);
+                self.apply_typed_prototype(&made, prototype, &default_proto);
                 Ok(made)
             }
             Value::Object(_) | Value::Array(_) => {
@@ -774,7 +776,7 @@ impl ScriptRuntime {
                     out
                 };
                 let made = self.typed_from_values(kind, values)?;
-                Self::apply_typed_prototype(&made, prototype, &default_proto);
+                self.apply_typed_prototype(&made, prototype, &default_proto);
                 Ok(made)
             }
             _ => {
@@ -785,13 +787,13 @@ impl ScriptRuntime {
                 };
                 let buffer = self.allocate_u64(bytes)?;
                 let made = new_typed(kind, buffer, 0, bytes as usize);
-                Self::apply_typed_prototype(&made, prototype, &default_proto);
+                self.apply_typed_prototype(&made, prototype, &default_proto);
                 Ok(made)
             }
         }
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn call_typed_read(
         &mut self,
         array_method: ArrayMethod,
@@ -1035,7 +1037,7 @@ impl ScriptRuntime {
         }
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn call_typed_derive(
         &mut self,
         array_method: ArrayMethod,
@@ -1193,7 +1195,7 @@ impl ScriptRuntime {
         }
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn call_typed_mutate(
         &mut self,
         array_method: ArrayMethod,
@@ -1314,7 +1316,7 @@ impl ScriptRuntime {
         }
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn call_typed_buffer(
         &mut self,
         method: TypedMethod,
@@ -1363,7 +1365,9 @@ impl ScriptRuntime {
                 if shared {
                     self.set_buffer_flag(&buffer, super::realm::BUFFER_FLAG_SHARED);
                 }
-                if !super::object::ObjectHandle::ptr_eq(&prototype, &default_proto) {
+                if self.active_realm != 0
+                    || !super::object::ObjectHandle::ptr_eq(&prototype, &default_proto)
+                {
                     self.buffer_object(&buffer)
                         .borrow_mut()
                         .set_prototype(Some(prototype));
@@ -1628,7 +1632,7 @@ impl ScriptRuntime {
         }
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn call_typed_view(
         &mut self,
         method: TypedMethod,

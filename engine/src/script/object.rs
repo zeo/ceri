@@ -17,15 +17,32 @@ pub(super) const ATTR_DATA: u8 = ATTR_ENUMERABLE | ATTR_WRITABLE | ATTR_CONFIGUR
 #[derive(Clone, Copy)]
 pub(super) struct KeyHasher(u64);
 
+#[cold]
+#[inline(never)]
+fn init_key_seed(cell: &std::cell::Cell<u64>) -> u64 {
+    static PROCESS_SEED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let seed = *PROCESS_SEED.get_or_init(|| {
+        use std::hash::{BuildHasher, Hasher};
+        std::collections::hash_map::RandomState::new()
+            .build_hasher()
+            .finish()
+            | 1
+    });
+    cell.set(seed);
+    seed
+}
+
 impl Default for KeyHasher {
+    #[inline(always)]
     fn default() -> Self {
-        static SEED: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-        Self(*SEED.get_or_init(|| {
-            use std::hash::{BuildHasher, Hasher};
-            std::collections::hash_map::RandomState::new()
-                .build_hasher()
-                .finish()
-        }))
+        thread_local! {
+            static SEED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        }
+        let seed = SEED.with(|cell| {
+            let s = cell.get();
+            if s != 0 { s } else { init_key_seed(cell) }
+        });
+        Self(seed)
     }
 }
 

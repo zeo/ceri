@@ -28,9 +28,10 @@ pub(super) enum VmIterator {
         index: usize,
     },
     Keys {
-        keys: Vec<String>,
+        keys: Vec<JsStr>,
         index: usize,
         object: Value,
+        cached_shape_id: u32,
     },
     Object {
         iterator: Value,
@@ -789,6 +790,9 @@ impl ScriptRuntime {
                         right.string_value()
                     )));
                 }
+                if let Value::String(key) = &left {
+                    return Ok(Value::Bool(self.has_property(&right, key)?));
+                }
                 let key = self.coerce_key(left)?;
                 Value::Bool(self.has_property(&right, &key)?)
             }
@@ -1083,7 +1087,8 @@ impl ScriptRuntime {
         &mut self,
         value: &Value,
     ) -> Result<Option<ObjectHandle>, ScriptError> {
-        if let Value::Object(object) = value
+        if self.has_proxies
+            && let Value::Object(object) = value
             && let Some(proxy) = super::reflect::proxy_of(object)
         {
             return self.proxy_prototype(&proxy);
@@ -1390,12 +1395,21 @@ impl ScriptRuntime {
         }
         let mut current = object;
         loop {
-            if let Some(proxy) = super::reflect::proxy_of(&current) {
-                return self.proxy_get_tail(&proxy, key, receiver);
-            }
             let found = {
                 let borrowed = current.borrow();
-                if let ObjectClass::ArrayProto(array) = &borrowed.class {
+                if (borrowed.jit_flags & super::object::JIT_FLAG_NO_PROTO_IC) == 0 {
+                    match borrowed.property(key) {
+                        Some(property) => match property.slot {
+                            Slot::Data(value) => Found::Data(value.resolve()),
+                            Slot::Accessor(accessors) => Found::Getter(accessors.get.clone()),
+                        },
+                        None => Found::Next(borrowed.prototype_or(&self.intrinsics)),
+                    }
+                } else if let ObjectClass::Proxy(proxy) = &borrowed.class {
+                    let proxy = proxy.clone();
+                    drop(borrowed);
+                    return self.proxy_get_tail(&proxy, key, receiver);
+                } else if let ObjectClass::ArrayProto(array) = &borrowed.class {
                     let array_borrowed = array.borrow();
                     if let Some(property) = array_borrowed.own(key) {
                         match &property.slot {
@@ -1615,7 +1629,9 @@ impl ScriptRuntime {
     ) -> Result<bool, ScriptError> {
         let mut current = self.prototype_of(receiver);
         while let Some(proto) = current {
-            if let Some(proxy) = super::reflect::proxy_of(&proto) {
+            if self.has_proxies
+                && let Some(proxy) = super::reflect::proxy_of(&proto)
+            {
                 self.proxy_set(&proxy, key, value.clone(), receiver, strict)?;
                 return Ok(true);
             }
@@ -1764,6 +1780,29 @@ impl ScriptRuntime {
         receiver: &Value,
         strict: bool,
     ) -> Result<(), ScriptError> {
+        self.ordinary_set_inner(object, key, value, receiver, strict, strict)
+            .map(|_| ())
+    }
+
+    pub(super) fn ordinary_set_bool(
+        &mut self,
+        object: ObjectHandle,
+        key: &str,
+        value: Value,
+        receiver: &Value,
+    ) -> Result<bool, ScriptError> {
+        self.ordinary_set_inner(object, key, value, receiver, false, false)
+    }
+
+    fn ordinary_set_inner(
+        &mut self,
+        object: ObjectHandle,
+        key: &str,
+        value: Value,
+        receiver: &Value,
+        strict: bool,
+        throw_on_false: bool,
+    ) -> Result<bool, ScriptError> {
         enum Found {
             Accessor(Option<Value>),
             ReadOnly,
@@ -1772,8 +1811,15 @@ impl ScriptRuntime {
         }
         let mut current = object;
         loop {
-            if let Some(proxy) = super::reflect::proxy_of(&current) {
-                return self.proxy_set(&proxy, key, value, receiver, strict);
+            if self.has_proxies
+                && let Some(proxy) = super::reflect::proxy_of(&current)
+            {
+                return if throw_on_false {
+                    self.proxy_set(&proxy, key, value, receiver, strict)
+                        .map(|_| true)
+                } else {
+                    self.proxy_set_bool(&proxy, key, value, receiver)
+                };
             }
             let found = {
                 let borrowed = current.borrow();
@@ -1818,14 +1864,14 @@ impl ScriptRuntime {
                         let array = array.clone();
                         drop(borrowed);
                         let ok = self.typed_set_with_receiver(&array, key, value, receiver)?;
-                        if !ok && strict {
+                        if !ok && throw_on_false {
                             return Err(self.type_error(format!(
                                 "Cannot assign to property '{}' of {}",
                                 display_key(key),
                                 receiver_label(receiver)
                             )));
                         }
-                        return Ok(());
+                        return Ok(ok);
                     }
                     if let Some(obj) = array.borrow().object.clone() {
                         match obj.borrow().property(key) {
@@ -1849,7 +1895,7 @@ impl ScriptRuntime {
                     if let Some(Slot::Data(existing)) = current.borrow_mut().slot_mut(key) {
                         *existing = value;
                     }
-                    return Ok(());
+                    return Ok(true);
                 } else {
                     match borrowed.property(key) {
                         Some(property) => match property.slot {
@@ -1875,28 +1921,28 @@ impl ScriptRuntime {
                                 && is_throw_type_error(&setter)
                                 && is_sloppy_normal_function(receiver) =>
                         {
-                            Ok(())
+                            Ok(true)
                         }
                         Some(setter) => self
                             .call_function(setter, receiver.clone(), vec![value])
-                            .map(|_| ()),
-                        None if strict => Err(self.type_error(format!(
+                            .map(|_| true),
+                        None if throw_on_false => Err(self.type_error(format!(
                             "Cannot set property {} of {} which has only a getter",
                             display_key(key),
                             receiver_label(receiver)
                         ))),
-                        None => Ok(()),
+                        None => Ok(false),
                     };
                 }
                 Found::ReadOnly => {
-                    return if strict {
+                    return if throw_on_false {
                         Err(self.type_error(format!(
                             "Cannot assign to read only property '{}' of {}",
                             display_key(key),
                             receiver_label(receiver)
                         )))
                     } else {
-                        Ok(())
+                        Ok(false)
                     };
                 }
                 Found::Writable => break,
@@ -1908,7 +1954,7 @@ impl ScriptRuntime {
             Value::Object(object) => object.clone(),
             Value::TypedArray(array) => super::typed_object(array),
             other if is_primitive(other) => {
-                if strict {
+                if throw_on_false {
                     return Err(self.type_error(format!(
                         "Cannot create property '{}' on {} '{}'",
                         display_key(key),
@@ -1916,16 +1962,22 @@ impl ScriptRuntime {
                         other.string_value()
                     )));
                 }
-                return Ok(());
+                return Ok(false);
             }
             other => match self.wrapper_object(other) {
                 Some(object) => object,
-                None => return self.set_property(receiver, key, value, strict),
+                None => {
+                    return self
+                        .set_property(receiver, key, value, strict)
+                        .map(|_| true);
+                }
             },
         };
         let receiver_object = &receiver_handle;
         // a proxy receiver takes the write through its defineProperty path
-        if let Some(proxy) = super::reflect::proxy_of(receiver_object) {
+        if self.has_proxies
+            && let Some(proxy) = super::reflect::proxy_of(receiver_object)
+        {
             let existing = self.proxy_own_property(&proxy, key)?;
             let mut entries = vec![("value".to_string(), value)];
             if existing.is_none() {
@@ -1934,26 +1986,27 @@ impl ScriptRuntime {
                 }
             }
             let descriptor = self.object_from_entries(entries);
-            if !self.proxy_define(&proxy, key, &descriptor)? && strict {
+            let defined = self.proxy_define(&proxy, key, &descriptor)?;
+            if !defined && throw_on_false {
                 return Err(self.type_error(format!(
                     "'defineProperty' on proxy: trap returned falsish for property '{}'",
                     display_key(key)
                 )));
             }
-            return Ok(());
+            return Ok(defined);
         }
         let mut receiver_object = receiver_object.borrow_mut();
         if let Some(prop) = receiver_object.property(key) {
             if matches!(prop.slot, Slot::Accessor(_)) || !prop.writable {
                 drop(receiver_object);
-                if strict {
+                if throw_on_false {
                     return Err(self.type_error(format!(
                         "Cannot assign to read only property '{}' of {}",
                         display_key(key),
                         receiver_label(receiver)
                     )));
                 }
-                return Ok(());
+                return Ok(false);
             }
             let mapped_target = if let ObjectClass::Arguments(Some(mapped)) = &receiver_object.class
             {
@@ -1973,24 +2026,24 @@ impl ScriptRuntime {
             if let Some((scope, slot)) = mapped_target {
                 scope.borrow_mut().slots[slot as usize] = value;
             }
-            return Ok(());
+            return Ok(true);
         }
         if !receiver_object.extensible {
             drop(receiver_object);
-            if strict {
+            if throw_on_false {
                 return Err(self.type_error(format!(
                     "Cannot add property {}, object is not extensible",
                     display_key(key)
                 )));
             }
-            return Ok(());
+            return Ok(false);
         }
         receiver_object.define(key.to_string(), Property::data(value));
         drop(receiver_object);
         if ObjectHandle::ptr_eq(&receiver_handle, &self.intrinsics.array_prototype) {
             self.sync_array_prototype_length(key);
         }
-        Ok(())
+        Ok(true)
     }
 
     // integer-indexed exotic [[Set]] with arbitrary receiver
@@ -2034,7 +2087,8 @@ impl ScriptRuntime {
                 }
                 None => true,
             };
-            if let Value::Object(obj) = receiver
+            if self.has_proxies
+                && let Value::Object(obj) = receiver
                 && let Some(proxy) = super::reflect::proxy_of(obj)
             {
                 let mut entries = vec![("value".to_string(), value)];
@@ -2269,7 +2323,9 @@ impl ScriptRuntime {
             return self.delete_property(&object, key, strict);
         }
         match target {
-            Value::Object(object) if super::reflect::proxy_of(object).is_some() => {
+            Value::Object(object)
+                if self.has_proxies && super::reflect::proxy_of(object).is_some() =>
+            {
                 let proxy = super::reflect::proxy_of(object).expect("checked above");
                 self.proxy_delete(&proxy, key, strict)
             }
@@ -2375,6 +2431,13 @@ impl ScriptRuntime {
                     .get(key)
                     .is_some_and(|property| !property.configurable)
                 {
+                    drop(global);
+                    if strict {
+                        return Err(self.type_error(format!(
+                            "Cannot delete property '{}' of [object Window]",
+                            display_key(key)
+                        )));
+                    }
                     return Ok(false);
                 }
                 global.accessors.remove(key);
@@ -2394,10 +2457,19 @@ impl ScriptRuntime {
             Value::Object(object) => {
                 let mut current = Some(object.clone());
                 while let Some(object) = current {
-                    if let Some(proxy) = super::reflect::proxy_of(&object) {
+                    let borrowed = object.borrow();
+                    if (borrowed.jit_flags & super::object::JIT_FLAG_NO_PROTO_IC) == 0 {
+                        if borrowed.contains_key(key) {
+                            return Ok(true);
+                        }
+                        current = borrowed.prototype_or(&self.intrinsics);
+                        continue;
+                    }
+                    if let ObjectClass::Proxy(proxy) = &borrowed.class {
+                        let proxy = proxy.clone();
+                        drop(borrowed);
                         return self.proxy_has(&proxy, key);
                     }
-                    let borrowed = object.borrow();
                     if let ObjectClass::ArrayProto(array) = &borrowed.class {
                         let array_borrowed = array.borrow();
                         let has_own = key == "length"
@@ -2675,7 +2747,9 @@ impl ScriptRuntime {
             );
         }
         match source {
-            Value::Object(object) if super::reflect::proxy_of(object).is_some() => {
+            Value::Object(object)
+                if self.has_proxies && super::reflect::proxy_of(object).is_some() =>
+            {
                 let proxy = super::reflect::proxy_of(object).expect("checked above");
                 let keys = self.proxy_own_keys(&proxy)?;
                 let mut entries = Vec::new();
@@ -2814,11 +2888,69 @@ impl ScriptRuntime {
     }
 
     // for-in visits enumerable string keys along the prototype chain, each name once
+    pub(super) fn for_in_prepare(&mut self, value: Value) -> Result<VmIterator, ScriptError> {
+        if !self.has_proxies
+            && let Value::Object(object) = &value
+        {
+            let mut proto_has_enumerable = false;
+            let mut walk = object.borrow().prototype_or(&self.intrinsics);
+            while let Some(proto) = walk {
+                let borrowed = proto.borrow();
+                if borrowed.has_enumerable()
+                    || (borrowed.jit_flags & super::object::JIT_FLAG_NO_PROTO_IC) != 0
+                {
+                    proto_has_enumerable = true;
+                    break;
+                }
+                walk = borrowed.prototype_or(&self.intrinsics);
+            }
+            if !proto_has_enumerable {
+                let borrowed = object.borrow();
+                let shape_id = if (borrowed.jit_flags & super::object::JIT_FLAG_NO_PROTO_IC) == 0 {
+                    borrowed.shape_id
+                } else {
+                    0
+                };
+                let mut keys: Vec<JsStr> = Vec::new();
+                if let ObjectClass::String(text) = &borrowed.class {
+                    keys.extend(
+                        (0..super::strings::utf16_length(text))
+                            .map(|index| JsStr::from(index.to_string())),
+                    );
+                }
+                borrowed.visit_for_in_keys(|key, enumerable| {
+                    if enumerable {
+                        keys.push(JsStr::new(key));
+                    }
+                });
+                drop(borrowed);
+                return Ok(VmIterator::Keys {
+                    keys,
+                    index: 0,
+                    object: value,
+                    cached_shape_id: shape_id,
+                });
+            }
+        }
+        let keys: Vec<JsStr> = self
+            .for_in_keys(&value)?
+            .into_iter()
+            .map(JsStr::from)
+            .collect();
+        Ok(VmIterator::Keys {
+            keys,
+            index: 0,
+            object: value,
+            cached_shape_id: 0,
+        })
+    }
+
     pub(super) fn for_in_keys(&mut self, value: &Value) -> Result<Vec<String>, ScriptError> {
         if let Some(object) = self.wrapper_object(value) {
             return self.for_in_keys(&Value::Object(object));
         }
-        if let Value::Object(object) = value
+        if self.has_proxies
+            && let Value::Object(object) = value
             && super::reflect::proxy_of(object).is_some()
         {
             return self.own_enumerable_keys(value);
@@ -3044,7 +3176,7 @@ impl ScriptRuntime {
         }
     }
 
-    pub(super) fn for_in_step(&mut self, iterator: &Value) -> Result<Option<String>, ScriptError> {
+    pub(super) fn for_in_step(&mut self, iterator: &Value) -> Result<Option<JsStr>, ScriptError> {
         let Value::VmIterator(state) = iterator else {
             return Ok(None);
         };
@@ -3055,6 +3187,7 @@ impl ScriptRuntime {
                     keys,
                     index,
                     object,
+                    cached_shape_id,
                 } = &mut *state
                 else {
                     return Ok(None);
@@ -3063,6 +3196,12 @@ impl ScriptRuntime {
                     return Ok(None);
                 };
                 *index += 1;
+                if *cached_shape_id != 0
+                    && let Value::Object(obj) = object
+                    && obj.borrow().shape_id == *cached_shape_id
+                {
+                    return Ok(Some(key));
+                }
                 (key, object.clone())
             };
             // keys deleted during the loop are skipped
@@ -3260,6 +3399,9 @@ impl ScriptRuntime {
     }
 
     pub(super) fn namespace_object(&self, namespace: &ModuleNamespace) -> Value {
+        if let Some(existing) = namespace.object.borrow().as_ref() {
+            return existing.clone();
+        }
         let mut object = JsObject::with_prototype(None, ObjectClass::ModuleNamespace);
         for (name, value) in &namespace.values {
             object.define(
@@ -3282,18 +3424,31 @@ impl ScriptRuntime {
             },
         );
         object.extensible = false;
-        Value::Object(new_object(object))
+        let value = Value::Object(new_object(object));
+        *namespace.object.borrow_mut() = Some(value.clone());
+        value
     }
 
     // ---- globals ----
 
     pub(super) fn has_global_binding(&self, name: &str) -> bool {
+        if self.global.borrow().lexicals.contains(name) {
+            return true;
+        }
+        if let Some(global_obj) = self.active_global_object() {
+            let mut current = Some(global_obj);
+            while let Some(object) = current {
+                let borrowed = object.borrow();
+                if borrowed.property(name).is_some() {
+                    return true;
+                }
+                current = borrowed.prototype_or(&self.intrinsics);
+            }
+            return false;
+        }
         {
             let global = self.global.borrow();
-            if global.lexicals.contains(name)
-                || global.values.contains_key(name)
-                || global.accessors.contains_key(name)
-            {
+            if global.values.contains_key(name) || global.accessors.contains_key(name) {
                 return true;
             }
         }
@@ -3301,6 +3456,20 @@ impl ScriptRuntime {
     }
 
     pub(super) fn lookup_global(&self, name: &str) -> Option<Value> {
+        if let Some(global_obj) = self.active_global_object() {
+            let mut current = Some(global_obj);
+            while let Some(object) = current {
+                let borrowed = object.borrow();
+                if let Some(property) = borrowed.property(name) {
+                    return match &property.slot {
+                        Slot::Data(value) => Some(value.resolve()),
+                        Slot::Accessor(_) => None,
+                    };
+                }
+                current = borrowed.prototype_or(&self.intrinsics);
+            }
+            return None;
+        }
         if let Some(value) = self.global.borrow().values.get(name) {
             return Some(value.resolve());
         }
@@ -3348,6 +3517,13 @@ impl ScriptRuntime {
                 }
                 Some(value) => Ok(value.resolve()),
             };
+        }
+        if let Some(global_obj) = self.active_global_object() {
+            let target = Value::Object(global_obj);
+            if self.has_property(&target, name)? {
+                return self.get_property(&target, name);
+            }
+            return Err(self.reference_error(format!("{name} is not defined")));
         }
         if let Some(value) = self.get_global_accessor(name) {
             return value;
@@ -3402,6 +3578,13 @@ impl ScriptRuntime {
         strict: bool,
         allow_create: bool,
     ) -> Result<(), ScriptError> {
+        if let Some(global_obj) = self.active_global_object() {
+            let target = Value::Object(global_obj);
+            if strict && !allow_create && !self.has_property(&target, name)? {
+                return Err(self.reference_error(format!("{name} is not defined")));
+            }
+            return self.set_property(&target, name, value, strict);
+        }
         if name == "location" {
             self.request_location_navigation(value.string_value(), false);
             return Ok(());
@@ -3458,6 +3641,14 @@ impl ScriptRuntime {
                 Err(self.reference_error(format!("{name} is not defined")))
             }
             None => {
+                if !self.global.borrow().extensible {
+                    if strict {
+                        return Err(self.type_error(format!(
+                            "Cannot add property {name}, object is not extensible"
+                        )));
+                    }
+                    return Ok(());
+                }
                 self.global
                     .borrow_mut()
                     .values

@@ -186,6 +186,7 @@ impl ScriptRuntime {
                 .object
                 .as_ref()
                 .is_none_or(|object| object.borrow().extensible)),
+            Value::Window => Ok(self.global.borrow().extensible),
             other => Ok(!is_primitive(other)),
         }
     }
@@ -227,6 +228,10 @@ impl ScriptRuntime {
             }
             Value::TypedArray(array) => {
                 super::typed_object(array).borrow_mut().extensible = false;
+                Ok(true)
+            }
+            Value::Window => {
+                self.global.borrow_mut().extensible = false;
                 Ok(true)
             }
             _ => Ok(true),
@@ -427,34 +432,12 @@ impl ScriptRuntime {
                     if let Some(inner) = proxy_of(object) {
                         return self.proxy_set_bool(&inner, key, value, receiver);
                     }
-                    match self.ordinary_set(object.clone(), key, value, receiver, true) {
-                        Ok(()) => Ok(true),
-                        Err(error) => {
-                            let thrown = self.take_thrown(error);
-                            let is_type_error = matches!(&thrown, Value::Object(obj) if obj.borrow().prototype_or(&self.intrinsics).is_some_and(|proto| ObjectHandle::ptr_eq(&proto, &self.intrinsics.type_error_prototype)));
-                            if is_type_error {
-                                Ok(false)
-                            } else {
-                                Err(self.throw_value(thrown))
-                            }
-                        }
-                    }
+                    self.ordinary_set_bool(object.clone(), key, value, receiver)
                 }
                 Value::Array(array) if !matches!(receiver, Value::Array(other) if ArrayHandle::ptr_eq(array, other)) =>
                 {
                     let wrapper = self.array_prototype_wrapper(array);
-                    match self.ordinary_set(wrapper, key, value, receiver, true) {
-                        Ok(()) => Ok(true),
-                        Err(error) => {
-                            let thrown = self.take_thrown(error);
-                            let is_type_error = matches!(&thrown, Value::Object(obj) if obj.borrow().prototype_or(&self.intrinsics).is_some_and(|proto| ObjectHandle::ptr_eq(&proto, &self.intrinsics.type_error_prototype)));
-                            if is_type_error {
-                                Ok(false)
-                            } else {
-                                Err(self.throw_value(thrown))
-                            }
-                        }
-                    }
+                    self.ordinary_set_bool(wrapper, key, value, receiver)
                 }
                 other => match self.set_property(other, key, value, true) {
                     Ok(()) => Ok(true),
@@ -872,6 +855,7 @@ impl ScriptRuntime {
                     target: RefCell::new(Some(target)),
                     handler: RefCell::new(Some(handler)),
                 });
+                self.has_proxies = true;
                 let object = Value::Object(new_object(JsObject::with_prototype(
                     None,
                     ObjectClass::Proxy(proxy.clone()),

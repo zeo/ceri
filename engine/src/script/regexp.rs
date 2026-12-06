@@ -535,9 +535,12 @@ impl ScriptRuntime {
                     };
                     (s, fl)
                 };
+                let default = self.intrinsics.regexp_prototype.clone();
                 let prototype = match &new_target {
-                    Some(target @ Value::Object(_)) => self.prototype_from_constructor(target)?,
-                    _ => self.intrinsics.regexp_prototype.clone(),
+                    Some(target @ Value::Object(_)) => {
+                        self.prototype_from_constructor_or(target, &default)?
+                    }
+                    _ => default,
                 };
                 self.regexp_with_prototype(&source, &flags_str, prototype)
             }

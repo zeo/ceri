@@ -2990,3 +2990,364 @@ fn iterator_helpers_chain_deeply_without_stack_overflow() {
         .join()
         .expect("thread finished without stack overflow");
 }
+
+#[test]
+fn multi_realm_intrinsics_species_and_eval_follow_the_specification() {
+    let document = Document::parse("<p id='status'></p>").expect("document");
+    let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+    runtime.install_test262_host();
+    runtime
+        .execute(
+            r#"
+            const other = $262.createRealm();
+            const oGlobal = other.global;
+            const oArr = oGlobal.Array.from([1, 2, 3]);
+            const mapped = oArr.map((x) => x * 2);
+            const sliced = oArr.slice(1);
+            const constructed = Reflect.construct(Array, [], oGlobal.Object);
+            const oMap = new oGlobal.Map([["k", 1]]);
+            const oRe = new oGlobal.RegExp("ab");
+            const oTa = new oGlobal.Uint8Array(2);
+            const oErr = new oGlobal.TypeError("boom");
+
+            const sloppyThis = oGlobal.eval("(function () { return this; })()") === oGlobal;
+            const boxedProto =
+              Object.getPrototypeOf(oGlobal.eval("(function () { return this; }).call(7)")) ===
+              oGlobal.Number.prototype;
+            oGlobal.eval("var crossVar = 42;");
+
+            class DerivedBadRet extends oGlobal.Object {
+              constructor() {
+                return 5;
+              }
+            }
+            let badRetRealm = false;
+            try {
+              new DerivedBadRet();
+            } catch (e) {
+              badRetRealm = e instanceof TypeError && !(e instanceof oGlobal.TypeError);
+            }
+
+            class DerivedUninit extends oGlobal.Object {
+              constructor() {}
+            }
+            let uninitRealm = false;
+            try {
+              new DerivedUninit();
+            } catch (e) {
+              uninitRealm = e instanceof ReferenceError && !(e instanceof oGlobal.ReferenceError);
+            }
+
+            let nonCtorRealm = false;
+            try {
+              new (oGlobal.eval("() => {}"))();
+            } catch (e) {
+              nonCtorRealm = e instanceof TypeError && !(e instanceof oGlobal.TypeError);
+            }
+
+            const frozen = Object.defineProperty({}, "x", {
+              value: 1,
+              writable: false,
+              configurable: false,
+            });
+            const p = new oGlobal.Proxy(frozen, {
+              set() {
+                return true;
+              },
+            });
+            let proxyInvariantThrew = false;
+            try {
+              p.x = 2;
+            } catch (e) {
+              proxyInvariantThrew = e instanceof TypeError && !(e instanceof oGlobal.TypeError);
+            }
+            oGlobal.testProxy = p;
+            const otherProxyInvariantThrew = oGlobal.eval(
+              "(() => { try { testProxy.x = 2; return false; } catch (e) { return e instanceof TypeError; } })()"
+            );
+
+            console.log(
+              mapped instanceof oGlobal.Array,
+              sliced instanceof oGlobal.Array,
+              Object.getPrototypeOf(constructed) === oGlobal.Object.prototype,
+              oMap instanceof oGlobal.Map,
+              oRe instanceof oGlobal.RegExp,
+              oTa instanceof oGlobal.Uint8Array,
+              oErr instanceof oGlobal.TypeError,
+              sloppyThis,
+              boxedProto,
+              oGlobal.crossVar,
+              badRetRealm,
+              uninitRealm,
+              nonCtorRealm,
+              proxyInvariantThrew && otherProxyInvariantThrew
+            );
+            "#,
+        )
+        .expect("multi-realm script executes");
+    assert_eq!(
+        runtime.logs().join("\n"),
+        "true true true true true true true true true 42 true true true true"
+    );
+}
+
+#[test]
+fn global_declaration_instantiation_and_script_eval_follow_the_specification() {
+    let document = Document::parse("<p id='status'></p>").expect("document");
+    let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+    runtime.install_test262_host();
+    runtime
+        .execute(
+            r#"
+            $262.evalScript("let lexA = 1; var varB = 2;");
+            let dupLex = false;
+            try {
+              $262.evalScript("let lexA = 2;");
+            } catch (e) {
+              dupLex = e instanceof SyntaxError;
+            }
+            let varOverLex = false;
+            try {
+              $262.evalScript("var lexA = 3;");
+            } catch (e) {
+              varOverLex = e instanceof SyntaxError;
+            }
+            let restrictedLex = false;
+            try {
+              $262.evalScript("let NaN = 1;");
+            } catch (e) {
+              restrictedLex = e instanceof SyntaxError;
+            }
+            let strictDeleteThrew = false;
+            try {
+              (function () {
+                "use strict";
+                delete globalThis.NaN;
+              })();
+            } catch (e) {
+              strictDeleteThrew = e instanceof TypeError;
+            }
+            Object.preventExtensions(globalThis);
+            let nonExtVar = false;
+            try {
+              $262.evalScript("var brandNewGlobal = 1;");
+            } catch (e) {
+              nonExtVar = e instanceof TypeError;
+            }
+            $262.evalScript("var varB = 9;");
+            console.log(
+              lexA,
+              varB,
+              dupLex,
+              varOverLex,
+              restrictedLex,
+              strictDeleteThrew,
+              Object.isExtensible(globalThis),
+              nonExtVar
+            );
+            "#,
+        )
+        .expect("global declaration instantiation script executes");
+    assert_eq!(
+        runtime.logs().join("\n"),
+        "1 9 true true true true false true"
+    );
+}
+
+#[test]
+fn modules_promises_unicode_and_jit_tail_calls_follow_the_specification() {
+    let document = Document::parse("<p id='status'></p>").expect("document");
+    let mut bundle = ResourceBundle::default();
+    let origin = AppUrl::parse(&format!("{APP_ORIGIN}/entry.mjs")).expect("entry url");
+    bundle
+        .insert(
+            "/a.mjs",
+            "application/javascript",
+            b"export const x = 1;".to_vec(),
+        )
+        .expect("insert a");
+    bundle
+        .insert(
+            "/b.mjs",
+            "application/javascript",
+            b"export const x = 2;".to_vec(),
+        )
+        .expect("insert b");
+    bundle
+        .insert(
+            "/ambig.mjs",
+            "application/javascript",
+            b"export * from './a.mjs'; export * from './b.mjs';".to_vec(),
+        )
+        .expect("insert ambig");
+    bundle
+        .insert(
+            "/use_ambig.mjs",
+            "application/javascript",
+            b"import { x } from './ambig.mjs'; export const out = x;".to_vec(),
+        )
+        .expect("insert use_ambig");
+    bundle
+        .insert("/note.txt", "text/plain", b"hello text".to_vec())
+        .expect("insert note");
+    let mut runtime =
+        ScriptRuntime::with_resources(Rc::new(RefCell::new(document)), bundle, origin);
+    runtime
+        .execute(
+            r#"
+            (async () => {
+              const ns1 = await import("./a.mjs");
+              const ns2 = await import("./a.mjs");
+              const txt = await import("./note.txt", { with: { type: "text" } });
+              let ambigErr = "";
+              try {
+                await import("./use_ambig.mjs");
+              } catch (e) {
+                ambigErr = e.name;
+              }
+
+              // verify empty .then reaction schedules a microtask rather than settling synchronously
+              const order = [];
+              const p = Promise.resolve("v").then();
+              p.then(() => order.push("after-empty"));
+              Promise.resolve().then(() => order.push("tick1"));
+              await p;
+              await Promise.resolve();
+
+              const nfcEq = "e\u0301".localeCompare("\u00e9") === 0;
+              const cf1 = /\u0390/iu.test("\u1fd3");
+              const cf2 = /\u03b0/iu.test("\u1fe3");
+              const cf3 = /\ufb05/iu.test("\ufb06");
+
+              function countdown(n, acc) {
+                "use strict";
+                if (n === 0) return acc;
+                return countdown(n - 1, acc + 1);
+              }
+              const tailSum = countdown(20000, 0);
+
+              function sliceTail(s, a, b) {
+                "use strict";
+                return s.slice(a, b);
+              }
+              function subAndFind(s) {
+                "use strict";
+                return (
+                  s.substring(4, 1) +
+                  ":" +
+                  s.slice(-2) +
+                  ":" +
+                  s.startsWith("he") +
+                  ":" +
+                  s.endsWith("lo") +
+                  ":" +
+                  s.indexOf("ll") +
+                  ":" +
+                  s.charCodeAt(1) +
+                  ":" +
+                  Number.isNaN(s.charCodeAt(99))
+                );
+              }
+              let strRes = "";
+              for (let i = 0; i < 40; i++) {
+                strRes = sliceTail("hello", 1, -1) + "|" + subAndFind("hello");
+              }
+
+              // verify for-in shape cache invalidates when a key is deleted mid-loop
+              function runForIn(o) {
+                const seen = [];
+                for (const k in o) {
+                  seen.push(k);
+                  if (k === "a") delete o.b;
+                }
+                return seen.join(",");
+              }
+              let forInOut = "";
+              for (let i = 0; i < 40; i++) {
+                forInOut = runForIn({ a: 1, b: 2, c: 3 });
+              }
+
+              function checkIn(k, o) {
+                return k in o;
+              }
+              const proto = { inherited: 1 };
+              const child = Object.create(proto);
+              child.own = 2;
+              let inOk = true;
+              for (let i = 0; i < 40; i++) {
+                if (!checkIn("own", child) || !checkIn("inherited", child) || checkIn("nope", child)) {
+                  inOk = false;
+                }
+              }
+
+              // verify jit fast_call == 3 (non-simple params), slow tail calls, and gopd leaf
+              function nonSimple(a = 10, { b = 2 } = {}, ...rest) {
+                return a + b + rest.length;
+              }
+              function tailNonSimple(x) {
+                return nonSimple(x, { b: 3 }, 1, 2);
+              }
+              function tailKeys(o) {
+                return Object.keys(o);
+              }
+              function tailFnCall(fn, x) {
+                return fn.call(null, x, undefined, 9);
+              }
+              const gopd = Object.getOwnPropertyDescriptor;
+              const descObj = {
+                v: 7,
+                get g() {
+                  return 9;
+                },
+              };
+              let r2Ok = true;
+              for (let i = 0; i < 50; i++) {
+                if (nonSimple() !== 12 || nonSimple(5, { b: 4 }, 1) !== 10 || tailNonSimple(1) !== 6) {
+                  r2Ok = false;
+                }
+                if (tailKeys(child).join(",") !== "own" || tailFnCall(nonSimple, 3) !== 6) {
+                  r2Ok = false;
+                }
+                const d1 = Object.getOwnPropertyDescriptor(descObj, "v");
+                const d2 = gopd(descObj, "g");
+                const d3 = Object.getOwnPropertyDescriptor(descObj, "missing");
+                if (!d1 || d1.value !== 7 || !d1.writable || !d2 || typeof d2.get !== "function" || d3 !== undefined) {
+                  r2Ok = false;
+                }
+              }
+              function tailThrow(fn) {
+                return fn();
+              }
+              let tailErr = "";
+              for (let i = 0; i < 30; i++) {
+                try {
+                  tailThrow(i === 29 ? 123 : () => 1);
+                } catch (e) {
+                  tailErr = e.name;
+                }
+              }
+
+              console.log(
+                ns1 === ns2,
+                txt.default,
+                ambigErr,
+                order.join(","),
+                nfcEq,
+                cf1 && cf2 && cf3,
+                tailSum,
+                strRes,
+                forInOut,
+                inOk,
+                r2Ok,
+                tailErr
+              );
+            })();
+            "#,
+        )
+        .expect("modules/promises/unicode/jit test executes");
+    runtime.advance_time(1000).expect("microtasks drain");
+    assert_eq!(
+        runtime.logs().join("\n"),
+        "true hello text SyntaxError tick1,after-empty true true 20000 ell|ell:lo:true:true:2:101:true a,c true true TypeError"
+    );
+}

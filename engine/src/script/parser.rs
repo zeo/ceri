@@ -1624,7 +1624,7 @@ impl<'a> Parser<'a> {
         let start = self.offset()?;
         let start_pos = self.position;
         let left = self.parse_conditional(allow_in)?;
-        let operator = match self.peek_kind()? {
+        let operator = match &self.peek()?.kind {
             TokenKind::Punct(punct) => assign_operator(punct),
             _ => None,
         };
@@ -1715,53 +1715,99 @@ impl<'a> Parser<'a> {
 
     // tries the arrow parameter grammar and rewinds when no arrow follows
     fn try_parse_arrow(&mut self, allow_in: bool) -> Result<Option<Expr>, ScriptError> {
-        let start = self.offset()?;
+        let (start, starts_async, starts_paren, starts_ident) = {
+            let tok = self.peek()?;
+            match &tok.kind {
+                TokenKind::Punct("(") => (tok.start, false, true, false),
+                TokenKind::Identifier(word) => (tok.start, word == "async", false, true),
+                TokenKind::EscapedIdentifier(_) => (tok.start, false, false, true),
+                _ => return Ok(None),
+            }
+        };
         let mut is_async = false;
         let mut lookahead = 0;
-        if self.is_word("async")?
-            && !self.peek_at(1)?.newline_before
-            && matches!(
-                self.peek_at(1)?.kind,
-                TokenKind::Punct("(") | TokenKind::Identifier(_) | TokenKind::EscapedIdentifier(_)
-            )
-        {
-            is_async = true;
-            lookahead = 1;
+        let mut head_is_paren = starts_paren;
+        let mut head_is_ident = starts_ident;
+        if starts_async {
+            let next = self.peek_at(1)?;
+            if !next.newline_before {
+                match &next.kind {
+                    TokenKind::Punct("(") => {
+                        is_async = true;
+                        lookahead = 1;
+                        head_is_paren = true;
+                        head_is_ident = false;
+                    }
+                    TokenKind::Identifier(_) | TokenKind::EscapedIdentifier(_) => {
+                        is_async = true;
+                        lookahead = 1;
+                        head_is_paren = false;
+                        head_is_ident = true;
+                    }
+                    _ => {}
+                }
+            }
         }
         // a single identifier parameter: x => ...
-        let single = match self.peek_at(lookahead)?.kind.clone() {
-            TokenKind::Identifier(name) | TokenKind::EscapedIdentifier(name) => {
-                !self.is_reserved(&name) && !(is_async && name == "await")
+        if head_is_ident {
+            let after = self.peek_at(lookahead + 1)?;
+            if matches!(after.kind, TokenKind::Punct("=>")) && !after.newline_before {
+                let valid = match &self.tokens[self.position + lookahead].kind {
+                    TokenKind::Identifier(name) | TokenKind::EscapedIdentifier(name) => {
+                        !self.is_reserved(name) && !(is_async && name == "await")
+                    }
+                    _ => false,
+                };
+                if valid {
+                    if is_async {
+                        self.advance()?;
+                    }
+                    let saved_async = self.context.in_async;
+                    if is_async {
+                        self.context.in_async = true;
+                    }
+                    let name = self.parse_declared_identifier();
+                    self.context.in_async = saved_async;
+                    let name = name?;
+                    self.advance()?;
+                    let outer_eval = self.eval_context.take();
+                    return Ok(Some(self.parse_arrow_body(
+                        start,
+                        vec![Pattern::Identifier(name)],
+                        None,
+                        is_async,
+                        allow_in,
+                        outer_eval,
+                    )?));
+                }
             }
-            _ => false,
-        };
-        if single
-            && matches!(self.peek_at(lookahead + 1)?.kind, TokenKind::Punct("=>"))
-            && !self.peek_at(lookahead + 1)?.newline_before
-        {
-            if is_async {
-                self.advance()?;
-            }
-            let saved_async = self.context.in_async;
-            if is_async {
-                self.context.in_async = true;
-            }
-            let name = self.parse_declared_identifier();
-            self.context.in_async = saved_async;
-            let name = name?;
-            self.advance()?;
-            let outer_eval = self.eval_context.take();
-            return Ok(Some(self.parse_arrow_body(
-                start,
-                vec![Pattern::Identifier(name)],
-                None,
-                is_async,
-                allow_in,
-                outer_eval,
-            )?));
-        }
-        if !matches!(self.peek_at(lookahead)?.kind, TokenKind::Punct("(")) {
             return Ok(None);
+        }
+        if !head_is_paren {
+            return Ok(None);
+        }
+        // reject non-parameter (...) without scanning past tokens that need contextual lexing
+        let mut scan = lookahead + 1;
+        loop {
+            match &self.peek_at(scan)?.kind {
+                TokenKind::Punct(")") => {
+                    let after = self.peek_at(scan + 1)?;
+                    if !matches!(after.kind, TokenKind::Punct("=>")) || after.newline_before {
+                        return Ok(None);
+                    }
+                    break;
+                }
+                TokenKind::Identifier(_) | TokenKind::EscapedIdentifier(_) => {
+                    match &self.peek_at(scan + 1)?.kind {
+                        TokenKind::Punct(",") => scan += 2,
+                        TokenKind::Punct(")") => scan += 1,
+                        TokenKind::Punct("=") => break,
+                        _ => return Ok(None),
+                    }
+                }
+                TokenKind::Punct("..." | "{" | "[") => break,
+                _ => return Ok(None),
+            }
         }
         let saved_position = self.position;
         let saved_context = self.context;
@@ -1880,7 +1926,11 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_binary(&mut self, minimum: Precedence, allow_in: bool) -> Result<Expr, ScriptError> {
-        let mut left = if let TokenKind::PrivateName(name) = self.peek_kind()? {
+        let private_name = match &self.peek()?.kind {
+            TokenKind::PrivateName(name) => Some(name.clone()),
+            _ => None,
+        };
+        let mut left = if let Some(name) = private_name {
             if !allow_in || minimum.rank() >= Precedence::Relational.rank() {
                 return Err(self.error_here("unexpected private identifier"));
             }
@@ -1898,8 +1948,7 @@ impl<'a> Parser<'a> {
         let mut has_and_or = false;
         let mut has_coalesce = false;
         loop {
-            let kind = self.peek_kind()?;
-            let Some((precedence, operator)) = binary_operator(&kind, allow_in) else {
+            let Some((precedence, operator)) = binary_operator(&self.peek()?.kind, allow_in) else {
                 return Ok(left);
             };
             if precedence.rank() <= minimum.rank() {
@@ -1942,18 +1991,37 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_unary(&mut self) -> Result<Expr, ScriptError> {
-        let start = self.offset()?;
-        let operator = match self.peek_kind()? {
-            TokenKind::Punct("!") => Some(UnaryOperator::Not),
-            TokenKind::Punct("-") => Some(UnaryOperator::Negative),
-            TokenKind::Punct("+") => Some(UnaryOperator::Positive),
-            TokenKind::Punct("~") => Some(UnaryOperator::BitNot),
-            TokenKind::Identifier(word) if word == "typeof" => Some(UnaryOperator::TypeOf),
-            TokenKind::Identifier(word) if word == "void" => Some(UnaryOperator::Void),
-            TokenKind::Identifier(word) if word == "delete" => Some(UnaryOperator::Delete),
-            TokenKind::Identifier(word)
-                if word == "await" && (self.context.in_async || self.context.module) =>
-            {
+        enum UnaryHead {
+            Op(UnaryOperator),
+            Await,
+            Update(bool),
+            None,
+        }
+        let allow_await = self.context.in_async || self.context.module;
+        let (start, head) = {
+            let tok = self.peek()?;
+            let head = match &tok.kind {
+                TokenKind::Punct("!") => UnaryHead::Op(UnaryOperator::Not),
+                TokenKind::Punct("-") => UnaryHead::Op(UnaryOperator::Negative),
+                TokenKind::Punct("+") => UnaryHead::Op(UnaryOperator::Positive),
+                TokenKind::Punct("~") => UnaryHead::Op(UnaryOperator::BitNot),
+                TokenKind::Punct("++") => UnaryHead::Update(true),
+                TokenKind::Punct("--") => UnaryHead::Update(false),
+                TokenKind::Identifier(word) if word == "typeof" => {
+                    UnaryHead::Op(UnaryOperator::TypeOf)
+                }
+                TokenKind::Identifier(word) if word == "void" => UnaryHead::Op(UnaryOperator::Void),
+                TokenKind::Identifier(word) if word == "delete" => {
+                    UnaryHead::Op(UnaryOperator::Delete)
+                }
+                TokenKind::Identifier(word) if word == "await" && allow_await => UnaryHead::Await,
+                _ => UnaryHead::None,
+            };
+            (tok.start, head)
+        };
+        let operator = match head {
+            UnaryHead::Op(operator) => Some(operator),
+            UnaryHead::Await => {
                 if self.context.in_class_field {
                     return Err(self.error_here("await is not valid in a class field"));
                 }
@@ -1966,17 +2034,17 @@ impl<'a> Parser<'a> {
                 let argument = self.parse_unary()?;
                 return Ok(Expr::Await(Box::new(argument)));
             }
-            TokenKind::Punct(punct @ ("++" | "--")) => {
+            UnaryHead::Update(increment) => {
                 self.advance()?;
                 let target = self.parse_unary()?;
                 let target = self.check_update_target(target, start)?;
                 return Ok(Expr::Update {
-                    increment: punct == "++",
+                    increment,
                     prefix: true,
                     target: Box::new(target),
                 });
             }
-            _ => None,
+            UnaryHead::None => None,
         };
         let Some(operator) = operator else {
             return self.parse_postfix();
@@ -2035,13 +2103,23 @@ impl<'a> Parser<'a> {
     fn parse_postfix(&mut self) -> Result<Expr, ScriptError> {
         let start = self.offset()?;
         let expression = self.parse_left_hand_side()?;
-        if let TokenKind::Punct(punct @ ("++" | "--")) = self.peek_kind()?
-            && !self.newline_before_current()?
-        {
+        let post_inc = {
+            let tok = self.peek()?;
+            if !tok.newline_before {
+                match tok.kind {
+                    TokenKind::Punct("++") => Some(true),
+                    TokenKind::Punct("--") => Some(false),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(increment) = post_inc {
             self.advance()?;
             let target = self.check_update_target(expression, start)?;
             return Ok(Expr::Update {
-                increment: punct == "++",
+                increment,
                 prefix: false,
                 target: Box::new(target),
             });
@@ -2066,33 +2144,67 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_left_hand_side(&mut self) -> Result<Expr, ScriptError> {
-        let start = self.offset()?;
-        let mut expression = if self.is_word("new")? {
-            self.parse_new()?
-        } else if self.is_word("super")? {
-            self.parse_super()?
-        } else if self.is_word("import")? {
-            self.parse_import_expression()?
-        } else {
-            self.parse_primary()?
+        enum LhsHead {
+            New,
+            Super,
+            Import,
+            Primary,
+        }
+        let (start, head) = {
+            let tok = self.peek()?;
+            let head = match &tok.kind {
+                TokenKind::Identifier(w) if w == "new" => LhsHead::New,
+                TokenKind::Identifier(w) if w == "super" => LhsHead::Super,
+                TokenKind::Identifier(w) if w == "import" => LhsHead::Import,
+                _ => LhsHead::Primary,
+            };
+            (tok.start, head)
+        };
+        let mut expression = match head {
+            LhsHead::New => self.parse_new()?,
+            LhsHead::Super => self.parse_super()?,
+            LhsHead::Import => self.parse_import_expression()?,
+            LhsHead::Primary => self.parse_primary()?,
         };
         let mut in_chain = false;
+        enum Tail {
+            Dot,
+            OptDot,
+            Bracket,
+            Paren,
+            Template,
+            End,
+        }
         loop {
-            match self.peek_kind()? {
-                TokenKind::Punct(".") => {
+            let tail = match &self.peek()?.kind {
+                TokenKind::Punct(".") => Tail::Dot,
+                TokenKind::Punct("?.") => Tail::OptDot,
+                TokenKind::Punct("[") => Tail::Bracket,
+                TokenKind::Punct("(") => Tail::Paren,
+                TokenKind::Template { .. } => Tail::Template,
+                _ => Tail::End,
+            };
+            match tail {
+                Tail::Dot => {
                     self.advance()?;
                     expression = self.parse_member_name(expression, false)?;
                 }
-                TokenKind::Punct("?.") => {
+                Tail::OptDot => {
                     self.advance()?;
                     in_chain = true;
-                    expression = match self.peek_kind()? {
-                        TokenKind::Punct("(") => Expr::Call {
+                    let opt = match &self.peek()?.kind {
+                        TokenKind::Punct("(") => 0u8,
+                        TokenKind::Punct("[") => 1u8,
+                        TokenKind::Template { .. } => 2u8,
+                        _ => 3u8,
+                    };
+                    expression = match opt {
+                        0 => Expr::Call {
                             callee: Box::new(expression),
                             arguments: self.parse_arguments()?,
                             optional: true,
                         },
-                        TokenKind::Punct("[") => {
+                        1 => {
                             self.advance()?;
                             let index = self.parse_expression(true)?;
                             self.expect_punct("]")?;
@@ -2102,13 +2214,13 @@ impl<'a> Parser<'a> {
                                 optional: true,
                             }
                         }
-                        TokenKind::Template { .. } => {
+                        2 => {
                             return Err(self.error_here("an optional chain cannot be tagged"));
                         }
                         _ => self.parse_member_name(expression, true)?,
                     };
                 }
-                TokenKind::Punct("[") => {
+                Tail::Bracket => {
                     self.advance()?;
                     let index = self.parse_expression(true)?;
                     self.expect_punct("]")?;
@@ -2118,7 +2230,7 @@ impl<'a> Parser<'a> {
                         optional: false,
                     };
                 }
-                TokenKind::Punct("(") => {
+                Tail::Paren => {
                     if matches!(&expression, Expr::Identifier(name) if &**name == "eval") {
                         let context = EvalContext {
                             new_target: self.context.allow_new_target,
@@ -2134,13 +2246,13 @@ impl<'a> Parser<'a> {
                         optional: false,
                     };
                 }
-                TokenKind::Template { .. } => {
+                Tail::Template => {
                     if in_chain {
                         return Err(self.error_here("an optional chain cannot be tagged"));
                     }
                     expression = self.parse_tagged_template(expression)?;
                 }
-                _ => break,
+                Tail::End => break,
             }
         }
         let _ = start;

@@ -246,10 +246,14 @@ pub(super) enum Native {
     AudioConstructor(super::audio::AudioClass),
     // an audio context announcing that it resumed, suspended or closed
     AudioStateChange(u32),
+    HostCreateRealm,
+    HostEvalScript(u16),
+    HostDetachArrayBuffer,
+    HostGc,
 }
 
 impl Native {
-    fn is_constructor(&self) -> bool {
+    pub(super) fn is_constructor(&self) -> bool {
         matches!(
             self,
             Native::ObjectConstructor
@@ -382,6 +386,8 @@ pub(super) struct Intrinsics {
     pub(super) generator_prototype: ObjectHandle,
     pub(super) async_generator_prototype: ObjectHandle,
     pub(super) array_prototype: ObjectHandle,
+    pub(super) array_constructor: ObjectHandle,
+    pub(super) eval_function: ObjectHandle,
     pub(super) string_prototype: ObjectHandle,
     pub(super) number_prototype: ObjectHandle,
     pub(super) boolean_prototype: ObjectHandle,
@@ -423,8 +429,8 @@ pub(super) struct Intrinsics {
     pub(super) array_buffer_constructor: ObjectHandle,
     pub(super) shared_array_buffer_prototype: ObjectHandle,
     pub(super) shared_array_buffer_constructor: ObjectHandle,
-    pub(super) buffer_objects: RefCell<BufferObjectMap>,
-    pub(super) buffer_flags: RefCell<BufferFlagMap>,
+    pub(super) buffer_objects: Rc<RefCell<BufferObjectMap>>,
+    pub(super) buffer_flags: Rc<RefCell<BufferFlagMap>>,
     pub(super) data_view_prototype: ObjectHandle,
     pub(super) text_encoder_prototype: ObjectHandle,
     pub(super) bigint_prototype: ObjectHandle,
@@ -519,8 +525,160 @@ pub(super) const DOM_EXCEPTION_CODES: &[(&str, &str, u16)] = &[
     ("DataCloneError", "DATA_CLONE_ERR", 25),
 ];
 
+impl Intrinsics {
+    pub(super) fn matching_prototype(
+        &self,
+        proto: &ObjectHandle,
+        other: &Intrinsics,
+    ) -> Option<ObjectHandle> {
+        let pairs: [(&ObjectHandle, &ObjectHandle); 35] = [
+            (&self.object_prototype, &other.object_prototype),
+            (&self.function_prototype, &other.function_prototype),
+            (
+                &self.async_function_prototype,
+                &other.async_function_prototype,
+            ),
+            (
+                &self.generator_function_prototype,
+                &other.generator_function_prototype,
+            ),
+            (
+                &self.async_generator_function_prototype,
+                &other.async_generator_function_prototype,
+            ),
+            (&self.generator_prototype, &other.generator_prototype),
+            (
+                &self.async_generator_prototype,
+                &other.async_generator_prototype,
+            ),
+            (&self.array_prototype, &other.array_prototype),
+            (&self.string_prototype, &other.string_prototype),
+            (&self.number_prototype, &other.number_prototype),
+            (&self.boolean_prototype, &other.boolean_prototype),
+            (&self.symbol_prototype, &other.symbol_prototype),
+            (&self.bigint_prototype, &other.bigint_prototype),
+            (&self.error_prototype, &other.error_prototype),
+            (&self.type_error_prototype, &other.type_error_prototype),
+            (&self.range_error_prototype, &other.range_error_prototype),
+            (&self.syntax_error_prototype, &other.syntax_error_prototype),
+            (
+                &self.reference_error_prototype,
+                &other.reference_error_prototype,
+            ),
+            (&self.eval_error_prototype, &other.eval_error_prototype),
+            (&self.uri_error_prototype, &other.uri_error_prototype),
+            (
+                &self.aggregate_error_prototype,
+                &other.aggregate_error_prototype,
+            ),
+            (
+                &self.suppressed_error_prototype,
+                &other.suppressed_error_prototype,
+            ),
+            (
+                &self.dom_exception_prototype,
+                &other.dom_exception_prototype,
+            ),
+            (&self.promise_prototype, &other.promise_prototype),
+            (&self.regexp_prototype, &other.regexp_prototype),
+            (&self.iterator_prototype, &other.iterator_prototype),
+            (&self.map_prototype, &other.map_prototype),
+            (&self.set_prototype, &other.set_prototype),
+            (&self.weak_map_prototype, &other.weak_map_prototype),
+            (&self.weak_set_prototype, &other.weak_set_prototype),
+            (&self.weak_ref_prototype, &other.weak_ref_prototype),
+            (&self.registry_prototype, &other.registry_prototype),
+            (&self.date_prototype, &other.date_prototype),
+            (&self.array_buffer_prototype, &other.array_buffer_prototype),
+            (
+                &self.shared_array_buffer_prototype,
+                &other.shared_array_buffer_prototype,
+            ),
+        ];
+        for (mine, theirs) in pairs {
+            if ObjectHandle::ptr_eq(proto, mine) {
+                return Some(theirs.clone());
+            }
+        }
+        if ObjectHandle::ptr_eq(proto, &self.data_view_prototype) {
+            return Some(other.data_view_prototype.clone());
+        }
+        for (mine, theirs) in self
+            .typed_prototypes
+            .iter()
+            .zip(other.typed_prototypes.iter())
+        {
+            if ObjectHandle::ptr_eq(proto, mine) {
+                return Some(theirs.clone());
+            }
+        }
+        None
+    }
+
+    pub(super) fn collect_roots(&self, out: &mut Vec<ObjectHandle>) {
+        out.extend([
+            self.object_prototype.clone(),
+            self.function_prototype.clone(),
+            self.async_function_prototype.clone(),
+            self.generator_function_prototype.clone(),
+            self.async_generator_function_prototype.clone(),
+            self.generator_prototype.clone(),
+            self.async_generator_prototype.clone(),
+            self.array_prototype.clone(),
+            self.array_constructor.clone(),
+            self.eval_function.clone(),
+            self.string_prototype.clone(),
+            self.number_prototype.clone(),
+            self.boolean_prototype.clone(),
+            self.symbol_prototype.clone(),
+            self.bigint_prototype.clone(),
+            self.error_prototype.clone(),
+            self.type_error_prototype.clone(),
+            self.range_error_prototype.clone(),
+            self.syntax_error_prototype.clone(),
+            self.reference_error_prototype.clone(),
+            self.eval_error_prototype.clone(),
+            self.uri_error_prototype.clone(),
+            self.aggregate_error_prototype.clone(),
+            self.suppressed_error_prototype.clone(),
+            self.dom_exception_prototype.clone(),
+            self.promise_prototype.clone(),
+            self.promise_constructor.clone(),
+            self.regexp_prototype.clone(),
+            self.regexp_constructor.clone(),
+            self.regexp_string_iterator_prototype.clone(),
+            self.iterator_prototype.clone(),
+            self.array_iterator_prototype.clone(),
+            self.map_prototype.clone(),
+            self.set_prototype.clone(),
+            self.weak_map_prototype.clone(),
+            self.weak_set_prototype.clone(),
+            self.weak_ref_prototype.clone(),
+            self.registry_prototype.clone(),
+            self.collection_iterator_prototype.clone(),
+            self.set_iterator_prototype.clone(),
+            self.string_iterator_prototype.clone(),
+            self.date_prototype.clone(),
+            self.array_buffer_prototype.clone(),
+            self.array_buffer_constructor.clone(),
+            self.shared_array_buffer_prototype.clone(),
+            self.shared_array_buffer_constructor.clone(),
+            self.data_view_prototype.clone(),
+        ]);
+        if let Value::Object(obj) = &self.throw_type_error {
+            out.push(obj.clone());
+        }
+        if let Value::Object(obj) = &self.array_values {
+            out.push(obj.clone());
+        }
+        out.extend(self.typed_prototypes.iter().cloned());
+        out.extend(self.typed_constructors.iter().cloned());
+    }
+}
+
 pub(super) struct Builder {
     function_prototype: ObjectHandle,
+    tracked: Option<RefCell<Vec<ObjectHandle>>>,
 }
 
 impl Builder {
@@ -543,7 +701,11 @@ impl Builder {
                 ..Property::hidden(Value::String(name.to_string().into()))
             },
         );
-        new_object(object)
+        let handle = new_object(object);
+        if let Some(tracked) = &self.tracked {
+            tracked.borrow_mut().push(handle.clone());
+        }
+        handle
     }
 
     fn method(&self, target: &ObjectHandle, key: &str, native: Native, length: u32) {
@@ -616,6 +778,26 @@ impl Builder {
 }
 
 pub(super) fn create_intrinsics() -> (Intrinsics, Vec<(&'static str, Value)>) {
+    let (intrinsics, globals, _) = create_intrinsics_inner(
+        Rc::new(RefCell::new(HashMap::default())),
+        Rc::new(RefCell::new(HashMap::default())),
+        false,
+    );
+    (intrinsics, globals)
+}
+
+pub(super) fn create_intrinsics_for_realm(
+    buffer_objects: Rc<RefCell<BufferObjectMap>>,
+    buffer_flags: Rc<RefCell<BufferFlagMap>>,
+) -> (Intrinsics, Vec<(&'static str, Value)>, Vec<ObjectHandle>) {
+    create_intrinsics_inner(buffer_objects, buffer_flags, true)
+}
+
+fn create_intrinsics_inner(
+    buffer_objects: Rc<RefCell<BufferObjectMap>>,
+    buffer_flags: Rc<RefCell<BufferFlagMap>>,
+    track_objects: bool,
+) -> (Intrinsics, Vec<(&'static str, Value)>, Vec<ObjectHandle>) {
     let object_prototype = new_object(JsObject::with_prototype(None, ObjectClass::Ordinary));
     let function_prototype = new_object(JsObject::with_prototype(
         Some(object_prototype.clone()),
@@ -623,6 +805,7 @@ pub(super) fn create_intrinsics() -> (Intrinsics, Vec<(&'static str, Value)>) {
     ));
     let build = Builder {
         function_prototype: function_prototype.clone(),
+        tracked: track_objects.then(|| RefCell::new(vec![function_prototype.clone()])),
     };
     let mut globals = Vec::new();
 
@@ -944,10 +1127,8 @@ pub(super) fn create_intrinsics() -> (Intrinsics, Vec<(&'static str, Value)>) {
     build.value(&number, "parseInt", parse_int.clone());
     build.value(&number, "parseFloat", parse_float.clone());
     globals.push(("parseInt", parse_int));
-    globals.push((
-        "eval",
-        Value::Object(build.function(Native::Eval, "eval", 1)),
-    ));
+    let eval_function = build.function(Native::Eval, "eval", 1);
+    globals.push(("eval", Value::Object(eval_function.clone())));
     globals.push(("parseFloat", parse_float));
     for (name, native) in [
         ("encodeURI", Native::EncodeUri(false)),
@@ -1080,6 +1261,7 @@ pub(super) fn create_intrinsics() -> (Intrinsics, Vec<(&'static str, Value)>) {
         Native::Promise(Rc::new(super::promises::PromiseFunction::FromAsync)),
         1,
     );
+    let array_constructor = array.clone();
     globals.push(("Array", Value::Object(array)));
 
     let array_iterator_prototype = plain(&iterator_prototype);
@@ -2095,6 +2277,8 @@ pub(super) fn create_intrinsics() -> (Intrinsics, Vec<(&'static str, Value)>) {
         generator_prototype,
         async_generator_prototype,
         array_prototype,
+        array_constructor,
+        eval_function,
         string_prototype,
         number_prototype,
         boolean_prototype,
@@ -2136,8 +2320,8 @@ pub(super) fn create_intrinsics() -> (Intrinsics, Vec<(&'static str, Value)>) {
         array_buffer_constructor,
         shared_array_buffer_prototype,
         shared_array_buffer_constructor,
-        buffer_objects: RefCell::new(HashMap::default()),
-        buffer_flags: RefCell::new(HashMap::default()),
+        buffer_objects,
+        buffer_flags,
         data_view_prototype,
         text_encoder_prototype,
         text_decoder_prototype,
@@ -2180,7 +2364,11 @@ pub(super) fn create_intrinsics() -> (Intrinsics, Vec<(&'static str, Value)>) {
         urls,
         audio,
     };
-    (intrinsics, globals)
+    let tracked = build
+        .tracked
+        .map(|list| list.into_inner())
+        .unwrap_or_default();
+    (intrinsics, globals, tracked)
 }
 
 fn argument(arguments: &[Value], index: usize) -> Value {
@@ -2309,12 +2497,11 @@ impl ScriptRuntime {
         if let Some(name) = lexical {
             return Err(self.redeclaration(&name));
         }
-        // the global object here is always extensible, so CanDeclareGlobalVar holds for
-        // every name and CanDeclareGlobalFunction fails only on a property a function
-        // may not redefine
+        let global_target = self.global_this_value();
+        let extensible = self.is_extensible_value(&global_target)?;
         for name in &eval.functions {
-            let declarable = match self.own_property_of(&Value::Window, name)? {
-                None => true,
+            let declarable = match self.own_property_of(&global_target, name)? {
+                None => extensible,
                 Some(property) => {
                     property.configurable
                         || matches!(property.slot, Slot::Data(_))
@@ -2324,6 +2511,14 @@ impl ScriptRuntime {
             };
             if !declarable {
                 return Err(self.type_error(format!("cannot declare the global function {name}")));
+            }
+        }
+        for name in &eval.declared {
+            if eval.functions.contains(name) {
+                continue;
+            }
+            if self.own_property_of(&global_target, name)?.is_none() && !extensible {
+                return Err(self.type_error(format!("cannot declare the global variable {name}")));
             }
         }
         Ok(())
@@ -2338,12 +2533,13 @@ impl ScriptRuntime {
 
     // a native function object created at run time, such as a proxy's revoke function
     pub(super) fn native_function(&self, native: Native, name: &str, length: u32) -> Value {
-        Value::Object(
-            Builder {
-                function_prototype: self.intrinsics.function_prototype.clone(),
-            }
-            .function(native, name, length),
-        )
+        let handle = Builder {
+            function_prototype: self.intrinsics.function_prototype.clone(),
+            tracked: None,
+        }
+        .function(native, name, length);
+        self.tag_object_realm(&handle);
+        Value::Object(handle)
     }
 
     pub(super) fn is_constructor(value: &Value) -> bool {
@@ -2369,13 +2565,22 @@ impl ScriptRuntime {
     }
 
     pub(super) fn descriptor_value(&self, property: &Property) -> Value {
+        self.descriptor_value_ref(super::object::PropertyRef {
+            slot: &property.slot,
+            enumerable: property.enumerable,
+            writable: property.writable,
+            configurable: property.configurable,
+        })
+    }
+
+    pub(super) fn descriptor_value_ref(&self, property: super::object::PropertyRef<'_>) -> Value {
         thread_local! {
             static DATA_SHAPE: std::cell::OnceCell<Rc<super::object::Shape>> =
                 const { std::cell::OnceCell::new() };
             static ACCESSOR_SHAPE: std::cell::OnceCell<Rc<super::object::Shape>> =
                 const { std::cell::OnceCell::new() };
         }
-        let (shape, slots) = match &property.slot {
+        let (shape, slots) = match property.slot {
             Slot::Data(value) => (
                 DATA_SHAPE.with(|cell| {
                     cell.get_or_init(|| {
@@ -2536,7 +2741,8 @@ impl ScriptRuntime {
             }
             return self.own_property_of(&Value::Object(super::typed_object(array)), key);
         }
-        if let Value::Object(object) = value
+        if self.has_proxies
+            && let Value::Object(object) = value
             && let Some(proxy) = super::reflect::proxy_of(object)
         {
             return self.proxy_own_property(&proxy, key);
@@ -2623,7 +2829,8 @@ impl ScriptRuntime {
         if let Some(object) = self.wrapper_object(value) {
             return self.all_own_property_keys(&Value::Object(object));
         }
-        if let Value::Object(object) = value
+        if self.has_proxies
+            && let Value::Object(object) = value
             && let Some(proxy) = super::reflect::proxy_of(object)
         {
             return self.proxy_own_keys(&proxy);
@@ -2653,7 +2860,8 @@ impl ScriptRuntime {
         if let Some(object) = self.wrapper_object(value) {
             return self.own_property_keys(&Value::Object(object), symbols);
         }
-        if let Value::Object(object) = value
+        if self.has_proxies
+            && let Value::Object(object) = value
             && let Some(proxy) = super::reflect::proxy_of(object)
         {
             let keys = self.proxy_own_keys(&proxy)?;
@@ -2823,7 +3031,8 @@ impl ScriptRuntime {
         key: String,
         value: Value,
     ) -> Result<(), ScriptError> {
-        if let Value::Object(object) = target
+        if self.has_proxies
+            && let Value::Object(object) = target
             && let Some(proxy) = super::reflect::proxy_of(object)
         {
             let descriptor = self.object_from_entries(vec![
@@ -2857,7 +3066,8 @@ impl ScriptRuntime {
         if let Some(object) = self.wrapper_object(target) {
             return self.define_property_value(&Value::Object(object), key, descriptor);
         }
-        if let Value::Object(object) = target
+        if self.has_proxies
+            && let Value::Object(object) = target
             && let Some(proxy) = super::reflect::proxy_of(object)
         {
             if !self.proxy_define(&proxy, &key, descriptor)? {
@@ -2928,6 +3138,11 @@ impl ScriptRuntime {
             }
             Value::Window => {
                 let existing = self.own_property_of(&Value::Window, &key)?;
+                if existing.is_none() && !self.global.borrow().extensible {
+                    return Err(self.type_error(format!(
+                        "Cannot define property {key}, object is not extensible"
+                    )));
+                }
                 if let Some(current) = existing {
                     if !current.configurable {
                         let changes_kind = (present[4] || present[5])
@@ -3146,7 +3361,8 @@ impl ScriptRuntime {
         for (key, descriptor, property, present) in parsed {
             if let Some(object) = self.wrapper_object(target) {
                 self.apply_property_descriptor(&Value::Object(object), key, property, present)?;
-            } else if let Value::Object(object) = target
+            } else if self.has_proxies
+                && let Value::Object(object) = target
                 && let Some(proxy) = super::reflect::proxy_of(object)
             {
                 if !self.proxy_define(&proxy, &key, &descriptor)? {
@@ -3405,11 +3621,46 @@ impl ScriptRuntime {
             Native::FetchAbort(id) => self.abort_fetch(*id),
             Native::Source(member) => self.call_source(*member, this),
             Native::SourceReconnect(id) => self.reconnect_source(*id),
+            Native::HostCreateRealm
+            | Native::HostEvalScript(_)
+            | Native::HostDetachArrayBuffer
+            | Native::HostGc => self.call_host_realm_native(native, arguments),
             _ => self.call_builtin_misc_native(native, this, arguments),
         }
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn call_host_realm_native(
+        &mut self,
+        native: &Native,
+        arguments: Vec<Value>,
+    ) -> Result<Value, ScriptError> {
+        match native {
+            Native::HostCreateRealm => Ok(self.create_host_realm_object()),
+            Native::HostEvalScript(realm_id) => {
+                let source = match arguments.first() {
+                    Some(Value::String(text)) => text.to_string(),
+                    Some(other) => self.coerce_string(other.clone())?,
+                    None => String::new(),
+                };
+                self.with_realm(*realm_id, |rt| rt.eval_script_value(&source))
+            }
+            Native::HostDetachArrayBuffer => {
+                if let Some(Value::Bytes(buffer)) = arguments.first()
+                    && !self.is_shared_buffer(buffer)
+                {
+                    let mut borrowed = buffer.borrow_mut();
+                    borrowed.bytes.clear();
+                    borrowed.detached = true;
+                }
+                Ok(Value::Undefined)
+            }
+            Native::HostGc => Ok(Value::Undefined),
+            _ => unreachable!(),
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
     fn call_object_values_entries(
         &mut self,
         entries: bool,
@@ -3465,7 +3716,7 @@ impl ScriptRuntime {
         Ok(Self::new_array(values))
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn call_object_assign(
         &mut self,
         first: Value,
@@ -3558,7 +3809,7 @@ impl ScriptRuntime {
         Ok(target)
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn call_object_integrity(
         &mut self,
         native: &Native,
@@ -3638,6 +3889,10 @@ impl ScriptRuntime {
                                 }
                             }
                         }
+                        None
+                    }
+                    Value::Window => {
+                        self.global.borrow_mut().extensible = false;
                         None
                     }
                     _ => None,
@@ -3732,7 +3987,7 @@ impl ScriptRuntime {
         }
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn call_object_native(
         &mut self,
         native: &Native,
@@ -4007,7 +4262,7 @@ impl ScriptRuntime {
         }
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn call_function_symbol_error_native(
         &mut self,
         native: &Native,
@@ -4251,7 +4506,7 @@ impl ScriptRuntime {
         }
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn call_array_from(
         &mut self,
         this: Value,
@@ -4270,10 +4525,7 @@ impl ScriptRuntime {
         let is_default_array = matches!(
             &this,
             Value::Object(object)
-                if matches!(
-                    object.borrow().class,
-                    ObjectClass::Native(ref native) if matches!(**native, Native::ArrayConstructor)
-                )
+                if ObjectHandle::ptr_eq(object, &self.intrinsics.array_constructor)
         );
         let custom_ctor = !is_default_array && Self::is_constructor(&this);
         let iter_method = self.get_property(&first, "@@iterator")?;
@@ -4294,7 +4546,7 @@ impl ScriptRuntime {
         self.call_array_from_array_like(this, first, mapper, mapping, this_arg, custom_ctor)
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     #[allow(clippy::too_many_arguments)]
     fn call_array_from_iterable(
         &mut self,
@@ -4340,7 +4592,8 @@ impl ScriptRuntime {
                         .iter()
                         .any(|v| matches!(v, Value::Uninitialized))
                 {
-                    return Ok(Self::new_array(arr.borrow().to_vec()));
+                    let elems = arr.borrow().to_vec();
+                    return Ok(self.make_array(elems));
                 }
                 if mapping {
                     let fast_mapper = Self::simple_closure(&mapper);
@@ -4399,7 +4652,7 @@ impl ScriptRuntime {
                         }
                         k += 1;
                     }
-                    return Ok(Self::new_array(out));
+                    return Ok(self.make_array(out));
                 }
             }
             let iterator = self.call_function(iter_method, first, Vec::new())?;
@@ -4418,7 +4671,7 @@ impl ScriptRuntime {
                     return Err(self.type_error("Iterator result is not an object"));
                 }
                 if self.get_property(&step, "done")?.truthy() {
-                    return Ok(Self::new_array(out));
+                    return Ok(self.make_array(out));
                 }
                 let next_value = self.get_property(&step, "value")?;
                 let mapped = if mapping {
@@ -4496,7 +4749,7 @@ impl ScriptRuntime {
         }
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn call_array_from_array_like(
         &mut self,
         this: Value,
@@ -4561,7 +4814,7 @@ impl ScriptRuntime {
                 };
                 out.push(mapped);
             }
-            return Ok(Self::new_array(out));
+            return Ok(self.make_array(out));
         }
         let target = self.construct(this, vec![Value::Number(len as f64)], None)?;
         for k in 0..len {
@@ -4581,7 +4834,7 @@ impl ScriptRuntime {
         Ok(target)
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn call_array_iter_next(&mut self, this: Value) -> Result<Value, ScriptError> {
         let iteration = match &this {
             Value::Object(object) => match &object.borrow().class {
@@ -4638,7 +4891,7 @@ impl ScriptRuntime {
         Ok(self.iterator_result(value, false))
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn call_builtin_misc_native(
         &mut self,
         native: &Native,
@@ -4705,7 +4958,7 @@ impl ScriptRuntime {
         }
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn call_primitive_array_gen_native(
         &mut self,
         native: &Native,
@@ -4899,7 +5152,7 @@ impl ScriptRuntime {
         }
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn call_dom_ctor_error_native(
         &mut self,
         native: &Native,
@@ -4974,7 +5227,7 @@ impl ScriptRuntime {
         }
     }
 
-    #[inline(never)]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn call_global_bigint_json_native(
         &mut self,
         native: &Native,
@@ -5328,9 +5581,15 @@ impl ScriptRuntime {
                     arguments
                 };
                 let array = Self::new_array(values);
-                if subclass && let Value::Array(handle) = &array {
+                if (subclass || self.active_realm != 0)
+                    && let Value::Array(handle) = &array
+                {
                     let default = self.intrinsics.array_prototype.clone();
-                    let prototype = self.prototype_from_constructor_or(&new_target, &default)?;
+                    let prototype = if subclass {
+                        self.prototype_from_constructor_or(&new_target, &default)?
+                    } else {
+                        default
+                    };
                     handle.borrow_mut().extra_mut().prototype = Some(Some(prototype));
                 }
                 Ok(array)
@@ -5667,7 +5926,9 @@ impl ScriptRuntime {
         object: &ObjectHandle,
         prototype: Option<ObjectHandle>,
     ) -> Result<(), ScriptError> {
-        if let Some(proxy) = super::reflect::proxy_of(object) {
+        if self.has_proxies
+            && let Some(proxy) = super::reflect::proxy_of(object)
+        {
             if self.proxy_set_prototype(&proxy, prototype)? {
                 return Ok(());
             }

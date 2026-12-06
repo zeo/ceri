@@ -1146,7 +1146,7 @@ fn error(message: impl Into<String>) -> ScriptError {
 }
 
 // lexical declarations made directly in a statement list
-fn lexical_declarations(statements: &[Stmt]) -> Vec<(Name, BindingKind)> {
+pub(super) fn lexical_declarations(statements: &[Stmt]) -> Vec<(Name, BindingKind)> {
     let mut output = Vec::new();
     for statement in statements {
         match statement {
@@ -1953,6 +1953,8 @@ impl Compiler {
             1
         } else if !uses_regs && simple_params {
             2
+        } else if !uses_regs {
+            3
         } else {
             0
         };
@@ -3902,9 +3904,7 @@ impl Compiler {
             let block = self.state().scopes[target].block as usize;
             self.state().blocks[block] = layout;
         }
-        if function.kind == FunctionKind::DerivedConstructor
-            || function.kind == FunctionKind::ClassConstructor
-        {
+        if function.kind == FunctionKind::ClassConstructor {
             self.emit(Op::This);
         } else {
             self.emit(Op::Undefined);

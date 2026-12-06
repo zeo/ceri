@@ -2503,11 +2503,13 @@ struct State {
 // simple case folding in unicode mode
 fn canonicalize(value: u32, unicode: bool) -> u32 {
     if unicode {
-        if value == 0x017f {
-            return b's' as u32;
-        }
-        if value == 0x212a {
-            return b'k' as u32;
+        match value {
+            0x017f => return b's' as u32,
+            0x212a => return b'k' as u32,
+            0x1fd3 => return 0x0390,
+            0x1fe3 => return 0x03b0,
+            0xfb06 => return 0xfb05,
+            _ => {}
         }
     }
     let Some(character) = char::from_u32(value) else {
@@ -2549,6 +2551,12 @@ fn case_variants(value: u32, unicode: bool) -> Vec<u32> {
                 out.push(0x4b);
                 out.push(0x6b);
             }
+            0x0390 => out.push(0x1fd3),
+            0x1fd3 => out.push(0x0390),
+            0x03b0 => out.push(0x1fe3),
+            0x1fe3 => out.push(0x03b0),
+            0xfb05 => out.push(0xfb06),
+            0xfb06 => out.push(0xfb05),
             _ => {}
         }
     }

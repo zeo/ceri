@@ -18,22 +18,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 const STEP_LIMIT: u64 = 250_000_000;
 const HOST_PRELUDE: &str = r#"
 var print = function () { console.log(Array.prototype.join.call(arguments, " ")); };
-var $262 = (function () {
-  var abDetached = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "detached").get;
-  var abTransfer = ArrayBuffer.prototype.transfer;
-  return {
-    global: globalThis,
-    gc: function () {},
-    createRealm: function () { throw new Test262Error("this host has one realm"); },
-    detachArrayBuffer: function (buffer) {
-      if (!abDetached.call(buffer)) {
-        abTransfer.call(buffer, 0);
-      }
-    },
-    evalScript: function () { throw new Test262Error("this host has no evalScript"); },
-    agent: {},
-  };
-})();
 "#;
 
 #[derive(Default)]
@@ -202,6 +186,9 @@ fn run(path: &Path, root: &Path, harness: &Path, resources: &ResourceBundle) -> 
         ScriptRuntime::new(Rc::new(RefCell::new(document)))
     };
     runtime.set_step_limit(Some(STEP_LIMIT));
+    if !flag("raw") {
+        runtime.install_test262_host();
+    }
     let mut result = runtime.execute(&program);
     if result.is_ok() && flag("async") {
         for _ in 0..20 {

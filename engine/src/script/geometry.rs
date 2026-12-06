@@ -1748,6 +1748,7 @@ impl ScriptRuntime {
             callable: false,
             constructor: false,
         });
+        self.has_proxies = true;
         Value::Object(new_object(JsObject::with_prototype(
             None,
             ObjectClass::Proxy(proxy),

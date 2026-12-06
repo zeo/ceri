@@ -30,6 +30,23 @@ pub(super) struct ModuleGraph {
     records: HashMap<String, ModuleRecord>,
     // keys in the order they were instantiated
     order: Vec<String>,
+    namespaces: HashMap<String, ModuleNamespace>,
+}
+
+enum ExportResolution {
+    Found(Value),
+    Ambiguous,
+    NotFound,
+}
+
+fn same_export_binding(left: &Value, right: &Value) -> bool {
+    match (left, right) {
+        (
+            Value::Binding(a) | Value::ConstBinding(a),
+            Value::Binding(b) | Value::ConstBinding(b),
+        ) => Rc::ptr_eq(a, b),
+        _ => super::operations::same_value(left, right),
+    }
 }
 
 impl ScriptRuntime {
@@ -48,9 +65,10 @@ impl ScriptRuntime {
         self.link(&mut graph)?;
         let keys = graph.order.clone();
         for current in &keys {
-            let namespace = ModuleNamespace {
-                values: self.module_exports(&graph, current, &mut Vec::new())?,
-            };
+            let namespace = graph
+                .namespaces
+                .remove(current)
+                .unwrap_or_else(|| ModuleNamespace::new(BTreeMap::new()));
             self.module_cache.insert(current.clone(), namespace);
         }
         // keep every module scope in the graph rooted while evaluating modules
@@ -160,39 +178,78 @@ impl ScriptRuntime {
         key: &str,
         name: &str,
         visiting: &mut Vec<(String, String)>,
-    ) -> Option<Value> {
+    ) -> ExportResolution {
         if let Some(namespace) = self.module_cache.get(key) {
-            return namespace.values.get(name).cloned();
+            return match namespace.values.get(name) {
+                Some(value) => ExportResolution::Found(value.clone()),
+                None => ExportResolution::NotFound,
+            };
         }
         let visit = (key.to_string(), name.to_string());
         if visiting.contains(&visit) {
-            return None;
+            return ExportResolution::NotFound;
         }
         visiting.push(visit);
-        let record = graph.records.get(key)?;
+        let Some(record) = graph.records.get(key) else {
+            return ExportResolution::NotFound;
+        };
         if let Some(local) = record.locals.get(name) {
-            return Some(local.clone());
+            return ExportResolution::Found(local.clone());
         }
         for (from, imported, exported) in &record.module.reexports {
             if &**exported == name {
-                let source = record.dependency(from)?;
+                let Some(source) = record.dependency(from) else {
+                    return ExportResolution::NotFound;
+                };
                 return self.resolve_export(graph, source, imported, visiting);
             }
         }
         for (from, alias) in &record.module.namespace_exports {
             if &**alias == name {
-                let source = record.dependency(from)?.to_string();
-                let values = self.module_exports(graph, &source, visiting).ok()?;
-                return Some(self.namespace_object(&ModuleNamespace { values }));
+                let Some(source) = record.dependency(from) else {
+                    return ExportResolution::NotFound;
+                };
+                if let Some(cached) = self
+                    .module_cache
+                    .get(source)
+                    .or_else(|| graph.namespaces.get(source))
+                {
+                    return ExportResolution::Found(self.namespace_object(cached));
+                }
+                let Ok(values) = self.module_exports(graph, source, visiting) else {
+                    return ExportResolution::NotFound;
+                };
+                return ExportResolution::Found(
+                    self.namespace_object(&ModuleNamespace::new(values)),
+                );
             }
         }
         if name == "default" {
-            return None;
+            return ExportResolution::NotFound;
         }
-        record.module.star_exports.iter().find_map(|from| {
-            let source = record.dependency(from)?;
-            self.resolve_export(graph, source, name, visiting)
-        })
+        let mut found: Option<Value> = None;
+        for from in &record.module.star_exports {
+            let Some(source) = record.dependency(from) else {
+                continue;
+            };
+            match self.resolve_export(graph, source, name, visiting) {
+                ExportResolution::Ambiguous => return ExportResolution::Ambiguous,
+                ExportResolution::NotFound => {}
+                ExportResolution::Found(value) => {
+                    if let Some(existing) = &found {
+                        if !same_export_binding(existing, &value) {
+                            return ExportResolution::Ambiguous;
+                        }
+                    } else {
+                        found = Some(value);
+                    }
+                }
+            }
+        }
+        match found {
+            Some(value) => ExportResolution::Found(value),
+            None => ExportResolution::NotFound,
+        }
     }
 
     // every name a module exports, with its binding
@@ -238,7 +295,9 @@ impl ScriptRuntime {
             if values.contains_key(&name) {
                 continue;
             }
-            if let Some(value) = self.resolve_export(graph, key, &name, &mut Vec::new()) {
+            if let ExportResolution::Found(value) =
+                self.resolve_export(graph, key, &name, &mut Vec::new())
+            {
                 values.insert(name, value);
             }
         }
@@ -247,6 +306,47 @@ impl ScriptRuntime {
 
     // fills every import slot from the bindings the graph exports
     fn link(&mut self, graph: &mut ModuleGraph) -> Result<(), ScriptError> {
+        // verify indirect re-exports resolve unambiguously and non-circularly
+        for key in graph.order.clone() {
+            let reexports = {
+                let record = &graph.records[&key];
+                record
+                    .module
+                    .reexports
+                    .iter()
+                    .map(|(from, imported, exported)| {
+                        let source = record
+                            .dependency(from)
+                            .expect("every requested module was instantiated")
+                            .to_string();
+                        (from.clone(), imported.clone(), exported.clone(), source)
+                    })
+                    .collect::<Vec<_>>()
+            };
+            for (from, imported, exported, source) in reexports {
+                let mut visiting = vec![(key.clone(), exported.to_string())];
+                match self.resolve_export(graph, &source, &imported, &mut visiting) {
+                    ExportResolution::Found(_) => {}
+                    ExportResolution::Ambiguous => {
+                        return Err(self.throw_error(
+                            "SyntaxError",
+                            format!("ambiguous export {imported} from {from}"),
+                        ));
+                    }
+                    ExportResolution::NotFound => {
+                        return Err(self.throw_error(
+                            "SyntaxError",
+                            format!("module {from} has no export {imported}"),
+                        ));
+                    }
+                }
+            }
+        }
+        // build shared namespace records before binding namespace imports
+        for key in graph.order.clone() {
+            let values = self.module_exports(graph, &key, &mut Vec::new())?;
+            graph.namespaces.insert(key, ModuleNamespace::new(values));
+        }
         for key in graph.order.clone() {
             let mut slots = Vec::new();
             {
@@ -258,17 +358,36 @@ impl ScriptRuntime {
                         .to_string();
                     for (binding, slot) in bindings {
                         let value = match binding {
-                            ast::ImportBinding::Named { imported, .. } => self
-                                .resolve_export(graph, &source, imported, &mut Vec::new())
-                                .ok_or_else(|| {
-                                    runtime_error(format!(
-                                        "module {specifier} has no export {imported}"
-                                    ))
-                                })?,
+                            ast::ImportBinding::Named { imported, .. } => {
+                                match self.resolve_export(graph, &source, imported, &mut Vec::new())
+                                {
+                                    ExportResolution::Found(value) => value,
+                                    ExportResolution::Ambiguous => {
+                                        return Err(self.throw_error(
+                                            "SyntaxError",
+                                            format!("ambiguous export {imported} from {specifier}"),
+                                        ));
+                                    }
+                                    ExportResolution::NotFound => {
+                                        return Err(self.throw_error(
+                                            "SyntaxError",
+                                            format!("module {specifier} has no export {imported}"),
+                                        ));
+                                    }
+                                }
+                            }
                             ast::ImportBinding::Namespace(_) => {
-                                let values =
-                                    self.module_exports(graph, &source, &mut Vec::new())?;
-                                self.namespace_object(&ModuleNamespace { values })
+                                if let Some(cached) = self
+                                    .module_cache
+                                    .get(&source)
+                                    .or_else(|| graph.namespaces.get(&source))
+                                {
+                                    self.namespace_object(cached)
+                                } else {
+                                    let values =
+                                        self.module_exports(graph, &source, &mut Vec::new())?;
+                                    self.namespace_object(&ModuleNamespace::new(values))
+                                }
                             }
                         };
                         let value = match value {

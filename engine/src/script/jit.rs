@@ -1683,6 +1683,86 @@ extern "sysv64" fn helper_iter_rest_leaf(
     }
 }
 
+extern "sysv64" fn helper_for_in_next_leaf(
+    heap: *const Heap,
+    iter_slot: *const Value,
+    out: *mut Value,
+) -> u32 {
+    // 0 = slow path, 1 = pushed key, 2 = done (jump to target)
+    unsafe {
+        let Value::VmIterator(state) = &*iter_slot else {
+            return 0;
+        };
+        let Ok(mut borrowed) = state.try_borrow_mut() else {
+            return 0;
+        };
+        let super::operations::VmIterator::Keys {
+            keys,
+            index,
+            object,
+            cached_shape_id,
+        } = &mut *borrowed
+        else {
+            return 0;
+        };
+        if *index >= keys.len() {
+            return 2;
+        }
+        let valid = if *cached_shape_id != 0 {
+            matches!(
+                object,
+                Value::Object(obj)
+                    if (*heap)
+                        .object_ref(obj)
+                        .is_some_and(|o| o.shape_id == *cached_shape_id)
+            )
+        } else {
+            !matches!(object, Value::Object(_))
+        };
+        if !valid {
+            return 0;
+        }
+        let key = keys.get_unchecked(*index).clone();
+        *index += 1;
+        std::ptr::write(out, Value::String(key));
+        1
+    }
+}
+
+extern "sysv64" fn helper_in_leaf(
+    rt: *const ScriptRuntime,
+    heap: *const Heap,
+    left: *const Value,
+    right: *const Value,
+) -> u32 {
+    // 0 = slow path, 1 = false, 2 = true
+    unsafe {
+        let Value::String(key) = &*left else {
+            return 0;
+        };
+        let Value::Object(obj) = &*right else {
+            return 0;
+        };
+        let rt = &*rt;
+        let heap = &*heap;
+        let key_str: &str = key;
+        let mut cur = Some(obj.clone());
+        while let Some(handle) = cur {
+            let Some(borrowed) = heap.object_ref(&handle) else {
+                return 0;
+            };
+            if (borrowed.jit_flags & super::object::JIT_FLAG_NO_PROTO_IC) != 0 {
+                return 0;
+            }
+            if borrowed.contains_key(key_str) {
+                return 2;
+            }
+            cur = borrowed.prototype_or(&rt.intrinsics);
+        }
+        1
+    }
+}
+
 extern "sysv64" fn helper_str_eq(a: *const Value, b: *const Value) -> u32 {
     unsafe {
         if let (Value::String(sa), Value::String(sb)) = (&*a, &*b) {
@@ -2146,6 +2226,610 @@ unsafe fn fill_undefined_fast(ptr: *mut Value, count: usize) {
     }
 }
 
+#[inline(always)]
+unsafe fn try_fast_leaf_native(
+    ctx: &mut JitCtx,
+    heap: &Heap,
+    count_usize: usize,
+    is_method: bool,
+) -> bool {
+    unsafe {
+        if !(*ctx.rt).extra_realms.is_empty() {
+            return false;
+        }
+        let sp_len = (ctx.sp as usize - ctx.stack_ptr as usize) / std::mem::size_of::<Value>();
+        if sp_len < count_usize + 1 + usize::from(is_method) {
+            return false;
+        }
+        let arg_start = sp_len - count_usize;
+        let callee_at = arg_start - 1;
+        let return_base = callee_at - usize::from(is_method);
+        let stack_ptr = ctx.stack_ptr;
+        let is_array_is_array = match &*stack_ptr.add(callee_at) {
+            Value::Builtin(b) if matches!(b.as_ref(), Builtin::ArrayIsArray) => true,
+            Value::Object(obj) => heap.object_ref(obj).is_some_and(|o| {
+                matches!(
+                    &o.class,
+                    ObjectClass::Native(n) if matches!(n.as_ref(), Native::ArrayIsArray)
+                )
+            }),
+            _ => false,
+        };
+        if is_array_is_array {
+            let rt = &*ctx.rt;
+            let is_arr = if count_usize == 0 {
+                Some(false)
+            } else {
+                match &*stack_ptr.add(arg_start) {
+                    Value::Array(_) => Some(true),
+                    Value::Object(obj) => {
+                        if ObjectHandle::ptr_eq(obj, &rt.intrinsics.array_prototype) {
+                            Some(true)
+                        } else {
+                            heap.object_ref(obj)
+                                .is_some_and(|o| !matches!(o.class, ObjectClass::Proxy(_)))
+                                .then_some(false)
+                        }
+                    }
+                    other
+                        if other.is_copy()
+                            || matches!(other, Value::String(_) | Value::Element(_)) =>
+                    {
+                        Some(false)
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(is_arr) = is_arr {
+                for i in return_base..sp_len {
+                    let slot = stack_ptr.add(i);
+                    if !(*slot).is_copy() {
+                        drop_value_slow(std::ptr::read(slot));
+                    }
+                }
+                std::ptr::write(stack_ptr.add(return_base), Value::Bool(is_arr));
+                ctx.sp = stack_ptr.add(return_base + 1);
+                return true;
+            }
+        }
+        if let Value::Object(obj) = &*stack_ptr.add(callee_at)
+            && let Some(borrowed) = heap.object_ref(obj)
+            && let ObjectClass::Native(native) = &borrowed.class
+        {
+            match native.as_ref() {
+                Native::ObjectGetOwnPropertyDescriptor if count_usize == 2 => {
+                    if let (Value::Object(target), Value::String(key)) =
+                        (&*stack_ptr.add(arg_start), &*stack_ptr.add(arg_start + 1))
+                        && let Some(target_obj) = heap.object_ref(target)
+                        && !matches!(
+                            target_obj.class,
+                            ObjectClass::Proxy(_) | ObjectClass::String(_)
+                        )
+                    {
+                        let result = match target_obj.property(key) {
+                            Some(prop) => (&*ctx.rt).descriptor_value_ref(prop),
+                            None => Value::Undefined,
+                        };
+                        for i in return_base..sp_len {
+                            let slot = stack_ptr.add(i);
+                            if !(*slot).is_copy() {
+                                drop_value_slow(std::ptr::read(slot));
+                            }
+                        }
+                        std::ptr::write(stack_ptr.add(return_base), result);
+                        ctx.sp = stack_ptr.add(return_base + 1);
+                        return true;
+                    }
+                }
+                _ if !is_method => {}
+                Native::Array(super::arrays::ArrayMethod::Pop) => {
+                    if let Value::Array(arr_h) = &*stack_ptr.add(return_base)
+                        && let Some(array) = heap.array_mut(arr_h)
+                        && array.extra.is_none()
+                        && (&*ctx.rt).array_protos_clean(heap)
+                    {
+                        let value = array.values.pop().unwrap_or(Value::Undefined).filled();
+                        for i in arg_start..sp_len {
+                            let slot = stack_ptr.add(i);
+                            if !(*slot).is_copy() {
+                                drop_value_slow(std::ptr::read(slot));
+                            }
+                        }
+                        std::ptr::write(stack_ptr.add(return_base), value);
+                        ctx.sp = stack_ptr.add(return_base + 1);
+                        return true;
+                    }
+                }
+                Native::Array(super::arrays::ArrayMethod::Push) => {
+                    if let Value::Array(arr_h) = &*stack_ptr.add(return_base)
+                        && let Some(array) = heap.array_mut(arr_h)
+                        && array.extra.is_none()
+                        && (&*ctx.rt).array_protos_clean(heap)
+                        && array.values.len().saturating_add(count_usize)
+                            <= MAX_RUNTIME_ARRAY_LENGTH
+                    {
+                        let needed = array.values.len() + count_usize;
+                        if needed <= 2 && array.values.capacity() < needed {
+                            array.values.reserve_exact(count_usize);
+                        } else if count_usize > 0 {
+                            array.values.reserve(count_usize);
+                        }
+                        for i in 0..count_usize {
+                            array
+                                .values
+                                .push(std::ptr::read(stack_ptr.add(arg_start + i)));
+                        }
+                        let new_len = array.values.len();
+                        std::ptr::write(stack_ptr.add(return_base), Value::Number(new_len as f64));
+                        ctx.sp = stack_ptr.add(return_base + 1);
+                        return true;
+                    }
+                }
+                Native::Array(
+                    m @ (super::arrays::ArrayMethod::ForEach
+                    | super::arrays::ArrayMethod::Map
+                    | super::arrays::ArrayMethod::Filter
+                    | super::arrays::ArrayMethod::Some
+                    | super::arrays::ArrayMethod::Every
+                    | super::arrays::ArrayMethod::Find
+                    | super::arrays::ArrayMethod::FindIndex),
+                ) if count_usize >= 1 => {
+                    if let Value::Array(arr_h) = &*stack_ptr.add(return_base)
+                        && let Some(array) = heap.array_ref(arr_h)
+                        && array.values.is_empty()
+                    {
+                        let cb_ok = match &*stack_ptr.add(arg_start) {
+                            Value::Object(cb_h) => heap.object_ref(cb_h).is_some_and(|o| {
+                                matches!(
+                                    o.class,
+                                    ObjectClass::Function(_)
+                                        | ObjectClass::Native(_)
+                                        | ObjectClass::Bound(_)
+                                )
+                            }),
+                            Value::Builtin(_) => true,
+                            _ => false,
+                        };
+                        if cb_ok {
+                            let result = match m {
+                                super::arrays::ArrayMethod::Map
+                                | super::arrays::ArrayMethod::Filter => {
+                                    if array.extra.is_none()
+                                        && heap
+                                            .object_ref(&(*ctx.rt).intrinsics.array_prototype)
+                                            .is_some_and(|p| p.array_constructor_intact(heap))
+                                    {
+                                        Some(Value::Array(
+                                            heap.alloc_array_fast(ArrayData::from(Vec::new())),
+                                        ))
+                                    } else {
+                                        None
+                                    }
+                                }
+                                super::arrays::ArrayMethod::Some => Some(Value::Bool(false)),
+                                super::arrays::ArrayMethod::Every => Some(Value::Bool(true)),
+                                super::arrays::ArrayMethod::FindIndex => Some(Value::Number(-1.0)),
+                                _ => Some(Value::Undefined),
+                            };
+                            if let Some(res) = result {
+                                for i in arg_start..sp_len {
+                                    let slot = stack_ptr.add(i);
+                                    if !(*slot).is_copy() {
+                                        drop_value_slow(std::ptr::read(slot));
+                                    }
+                                }
+                                std::ptr::write(stack_ptr.add(return_base), res);
+                                ctx.sp = stack_ptr.add(return_base + 1);
+                                return true;
+                            }
+                        }
+                    }
+                }
+                Native::Collection(
+                    col_m @ (super::collections::CollectionMethod::Get(
+                        super::collections::CollectionKind::Map,
+                    )
+                    | super::collections::CollectionMethod::Has(
+                        super::collections::CollectionKind::Map
+                        | super::collections::CollectionKind::Set,
+                    )
+                    | super::collections::CollectionMethod::Set(
+                        super::collections::CollectionKind::Map,
+                    )
+                    | super::collections::CollectionMethod::Add(
+                        super::collections::CollectionKind::Set,
+                    )
+                    | super::collections::CollectionMethod::Delete(
+                        super::collections::CollectionKind::Map
+                        | super::collections::CollectionKind::Set,
+                    )
+                    | super::collections::CollectionMethod::Clear(
+                        super::collections::CollectionKind::Map
+                        | super::collections::CollectionKind::Set,
+                    )
+                    | super::collections::CollectionMethod::Size(
+                        super::collections::CollectionKind::Map
+                        | super::collections::CollectionKind::Set,
+                    )),
+                ) if count_usize <= 2 => {
+                    use super::collections::{CollectionKind as CK, CollectionMethod as CM};
+                    if let Value::Object(recv_h) = &*stack_ptr.add(return_base)
+                        && let Some(recv_obj) = heap.object_ref(recv_h)
+                    {
+                        let col_opt = match (&recv_obj.class, col_m) {
+                            (
+                                ObjectClass::Map(col),
+                                CM::Get(CK::Map)
+                                | CM::Has(CK::Map)
+                                | CM::Set(CK::Map)
+                                | CM::Delete(CK::Map)
+                                | CM::Clear(CK::Map)
+                                | CM::Size(CK::Map),
+                            )
+                            | (
+                                ObjectClass::Set(col),
+                                CM::Has(CK::Set)
+                                | CM::Add(CK::Set)
+                                | CM::Delete(CK::Set)
+                                | CM::Clear(CK::Set)
+                                | CM::Size(CK::Set),
+                            ) => Some(col),
+                            _ => None,
+                        };
+                        if let Some(col) = col_opt {
+                            match col_m {
+                                CM::Get(_) => {
+                                    if let Ok(map) = col.try_borrow() {
+                                        let res = if count_usize == 0 {
+                                            map.get(&Value::Undefined)
+                                        } else {
+                                            map.get(&*stack_ptr.add(arg_start))
+                                        }
+                                        .unwrap_or(Value::Undefined);
+                                        drop(map);
+                                        for i in arg_start..sp_len {
+                                            let slot = stack_ptr.add(i);
+                                            if !(*slot).is_copy() {
+                                                drop_value_slow(std::ptr::read(slot));
+                                            }
+                                        }
+                                        std::ptr::write(stack_ptr.add(return_base), res);
+                                        ctx.sp = stack_ptr.add(return_base + 1);
+                                        return true;
+                                    }
+                                }
+                                CM::Has(_) => {
+                                    if let Ok(map) = col.try_borrow() {
+                                        let has = if count_usize == 0 {
+                                            map.has(&Value::Undefined)
+                                        } else {
+                                            map.has(&*stack_ptr.add(arg_start))
+                                        };
+                                        drop(map);
+                                        for i in arg_start..sp_len {
+                                            let slot = stack_ptr.add(i);
+                                            if !(*slot).is_copy() {
+                                                drop_value_slow(std::ptr::read(slot));
+                                            }
+                                        }
+                                        std::ptr::write(
+                                            stack_ptr.add(return_base),
+                                            Value::Bool(has),
+                                        );
+                                        ctx.sp = stack_ptr.add(return_base + 1);
+                                        return true;
+                                    }
+                                }
+                                CM::Size(_) => {
+                                    if let Ok(map) = col.try_borrow() {
+                                        let len = map.len() as f64;
+                                        drop(map);
+                                        for i in arg_start..sp_len {
+                                            let slot = stack_ptr.add(i);
+                                            if !(*slot).is_copy() {
+                                                drop_value_slow(std::ptr::read(slot));
+                                            }
+                                        }
+                                        std::ptr::write(
+                                            stack_ptr.add(return_base),
+                                            Value::Number(len),
+                                        );
+                                        ctx.sp = stack_ptr.add(return_base + 1);
+                                        return true;
+                                    }
+                                }
+                                CM::Delete(_) => {
+                                    if let Ok(mut map) = col.try_borrow_mut() {
+                                        let deleted = if count_usize == 0 {
+                                            map.delete(&Value::Undefined)
+                                        } else {
+                                            map.delete(&*stack_ptr.add(arg_start))
+                                        };
+                                        drop(map);
+                                        for i in arg_start..sp_len {
+                                            let slot = stack_ptr.add(i);
+                                            if !(*slot).is_copy() {
+                                                drop_value_slow(std::ptr::read(slot));
+                                            }
+                                        }
+                                        std::ptr::write(
+                                            stack_ptr.add(return_base),
+                                            Value::Bool(deleted),
+                                        );
+                                        ctx.sp = stack_ptr.add(return_base + 1);
+                                        return true;
+                                    }
+                                }
+                                CM::Clear(_) => {
+                                    if let Ok(mut map) = col.try_borrow_mut() {
+                                        map.clear();
+                                        drop(map);
+                                        for i in arg_start..sp_len {
+                                            let slot = stack_ptr.add(i);
+                                            if !(*slot).is_copy() {
+                                                drop_value_slow(std::ptr::read(slot));
+                                            }
+                                        }
+                                        std::ptr::write(
+                                            stack_ptr.add(return_base),
+                                            Value::Undefined,
+                                        );
+                                        ctx.sp = stack_ptr.add(return_base + 1);
+                                        return true;
+                                    }
+                                }
+                                CM::Set(_) | CM::Add(_) => {
+                                    if let Ok(mut map) = col.try_borrow_mut()
+                                        && map.len() < MAX_RUNTIME_ARRAY_LENGTH
+                                    {
+                                        let key = if count_usize >= 1 {
+                                            std::ptr::read(stack_ptr.add(arg_start))
+                                        } else {
+                                            Value::Undefined
+                                        };
+                                        let val = if matches!(col_m, CM::Set(_)) && count_usize >= 2
+                                        {
+                                            std::ptr::read(stack_ptr.add(arg_start + 1))
+                                        } else {
+                                            if count_usize >= 2 {
+                                                std::ptr::read(stack_ptr.add(arg_start + 1))
+                                                    .fast_drop();
+                                            }
+                                            Value::Undefined
+                                        };
+                                        map.set(key, val);
+                                        drop(map);
+                                        // return_base already holds Copy receiver this
+                                        ctx.sp = stack_ptr.add(return_base + 1);
+                                        return true;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                Native::String(super::strings::StringMethod::Slice) if count_usize <= 2 => {
+                    if let Value::String(text) = &*stack_ptr.add(return_base)
+                        && text.is_ascii()
+                    {
+                        let len = text.len() as f64;
+                        let start_opt = if count_usize == 0 {
+                            Some(0.0)
+                        } else {
+                            match &*stack_ptr.add(arg_start) {
+                                Value::Undefined => Some(0.0),
+                                Value::Number(n) => Some(if n.is_nan() { 0.0 } else { n.trunc() }),
+                                _ => None,
+                            }
+                        };
+                        let end_opt = if count_usize < 2 {
+                            Some(len)
+                        } else {
+                            match &*stack_ptr.add(arg_start + 1) {
+                                Value::Undefined => Some(len),
+                                Value::Number(n) => Some(if n.is_nan() { 0.0 } else { n.trunc() }),
+                                _ => None,
+                            }
+                        };
+                        if let (Some(raw_s), Some(raw_e)) = (start_opt, end_opt) {
+                            let s = if raw_s < 0.0 {
+                                (len + raw_s).max(0.0)
+                            } else {
+                                raw_s.min(len)
+                            } as usize;
+                            let e = if raw_e < 0.0 {
+                                (len + raw_e).max(0.0)
+                            } else {
+                                raw_e.min(len)
+                            } as usize;
+                            if s == 0 && e == text.len() {
+                                ctx.sp = stack_ptr.add(return_base + 1);
+                                return true;
+                            }
+                            let res = if e <= s {
+                                JsStr::new("")
+                            } else {
+                                JsStr::new(&text[s..e])
+                            };
+                            drop_value_slow(std::ptr::read(stack_ptr.add(return_base)));
+                            std::ptr::write(stack_ptr.add(return_base), Value::String(res));
+                            ctx.sp = stack_ptr.add(return_base + 1);
+                            return true;
+                        }
+                    }
+                }
+                Native::String(super::strings::StringMethod::Substring) if count_usize <= 2 => {
+                    if let Value::String(text) = &*stack_ptr.add(return_base)
+                        && text.is_ascii()
+                    {
+                        let len = text.len() as f64;
+                        let start_opt = if count_usize == 0 {
+                            Some(0.0)
+                        } else {
+                            match &*stack_ptr.add(arg_start) {
+                                Value::Undefined => Some(0.0),
+                                Value::Number(n) => Some(if n.is_nan() { 0.0 } else { n.trunc() }),
+                                _ => None,
+                            }
+                        };
+                        let end_opt = if count_usize < 2 {
+                            Some(len)
+                        } else {
+                            match &*stack_ptr.add(arg_start + 1) {
+                                Value::Undefined => Some(len),
+                                Value::Number(n) => Some(if n.is_nan() { 0.0 } else { n.trunc() }),
+                                _ => None,
+                            }
+                        };
+                        if let (Some(raw_s), Some(raw_e)) = (start_opt, end_opt) {
+                            let s = raw_s.clamp(0.0, len) as usize;
+                            let e = raw_e.clamp(0.0, len) as usize;
+                            let (lo, hi) = if s <= e { (s, e) } else { (e, s) };
+                            if lo == 0 && hi == text.len() {
+                                ctx.sp = stack_ptr.add(return_base + 1);
+                                return true;
+                            }
+                            let res = if lo == hi {
+                                JsStr::new("")
+                            } else {
+                                JsStr::new(&text[lo..hi])
+                            };
+                            drop_value_slow(std::ptr::read(stack_ptr.add(return_base)));
+                            std::ptr::write(stack_ptr.add(return_base), Value::String(res));
+                            ctx.sp = stack_ptr.add(return_base + 1);
+                            return true;
+                        }
+                    }
+                }
+                Native::String(super::strings::StringMethod::CharCodeAt) if count_usize <= 1 => {
+                    if let Value::String(text) = &*stack_ptr.add(return_base)
+                        && text.is_ascii()
+                    {
+                        let idx_opt = if count_usize == 0 {
+                            Some(0.0)
+                        } else {
+                            match &*stack_ptr.add(arg_start) {
+                                Value::Undefined => Some(0.0),
+                                Value::Number(n) => Some(if n.is_nan() { 0.0 } else { n.trunc() }),
+                                _ => None,
+                            }
+                        };
+                        if let Some(idx) = idx_opt {
+                            let code = if idx < 0.0 || idx >= text.len() as f64 {
+                                f64::NAN
+                            } else {
+                                f64::from(text.as_bytes()[idx as usize])
+                            };
+                            drop_value_slow(std::ptr::read(stack_ptr.add(return_base)));
+                            std::ptr::write(stack_ptr.add(return_base), Value::Number(code));
+                            ctx.sp = stack_ptr.add(return_base + 1);
+                            return true;
+                        }
+                    }
+                }
+                Native::String(super::strings::StringMethod::LocaleCompare) => {
+                    if let Value::String(text) = &*stack_ptr.add(return_base) {
+                        let other_opt = if count_usize == 0 {
+                            Some("undefined")
+                        } else if let Value::String(other) = &*stack_ptr.add(arg_start) {
+                            Some(other.as_str())
+                        } else {
+                            None
+                        };
+                        if let Some(other) = other_opt {
+                            let num = match super::strings::locale_compare(text, other) {
+                                std::cmp::Ordering::Less => -1.0,
+                                std::cmp::Ordering::Equal => 0.0,
+                                std::cmp::Ordering::Greater => 1.0,
+                            };
+                            for i in return_base..sp_len {
+                                let slot = stack_ptr.add(i);
+                                if !(*slot).is_copy() {
+                                    drop_value_slow(std::ptr::read(slot));
+                                }
+                            }
+                            std::ptr::write(stack_ptr.add(return_base), Value::Number(num));
+                            ctx.sp = stack_ptr.add(return_base + 1);
+                            return true;
+                        }
+                    }
+                }
+                Native::String(super::strings::StringMethod::ToLowerCase) => {
+                    if let Value::String(text) = &*stack_ptr.add(return_base)
+                        && text.is_ascii()
+                    {
+                        let bytes = text.as_bytes();
+                        if !bytes.iter().any(u8::is_ascii_uppercase) {
+                            for i in callee_at..sp_len {
+                                let slot = stack_ptr.add(i);
+                                if !(*slot).is_copy() {
+                                    drop_value_slow(std::ptr::read(slot));
+                                }
+                            }
+                            ctx.sp = stack_ptr.add(return_base + 1);
+                            return true;
+                        } else if bytes.len() <= 256 {
+                            let mut buf = std::mem::MaybeUninit::<[u8; 256]>::uninit();
+                            let ptr = buf.as_mut_ptr() as *mut u8;
+                            for (i, &b) in bytes.iter().enumerate() {
+                                *ptr.add(i) = b.to_ascii_lowercase();
+                            }
+                            let lowered = JsStr::new(std::str::from_utf8_unchecked(
+                                std::slice::from_raw_parts(ptr, bytes.len()),
+                            ));
+                            for i in return_base..sp_len {
+                                let slot = stack_ptr.add(i);
+                                if !(*slot).is_copy() {
+                                    drop_value_slow(std::ptr::read(slot));
+                                }
+                            }
+                            std::ptr::write(stack_ptr.add(return_base), Value::String(lowered));
+                            ctx.sp = stack_ptr.add(return_base + 1);
+                            return true;
+                        }
+                    }
+                }
+                Native::String(
+                    sm @ (super::strings::StringMethod::Includes
+                    | super::strings::StringMethod::StartsWith
+                    | super::strings::StringMethod::EndsWith
+                    | super::strings::StringMethod::IndexOf),
+                ) if count_usize == 1 => {
+                    if let Value::String(text) = &*stack_ptr.add(return_base)
+                        && let Value::String(needle) = &*stack_ptr.add(arg_start)
+                        && (matches!(sm, super::strings::StringMethod::Includes)
+                            || (text.is_ascii() && needle.is_ascii()))
+                    {
+                        let out = match sm {
+                            super::strings::StringMethod::Includes => {
+                                Value::Bool(text.contains(needle.as_str()))
+                            }
+                            super::strings::StringMethod::StartsWith => {
+                                Value::Bool(text.starts_with(needle.as_str()))
+                            }
+                            super::strings::StringMethod::EndsWith => {
+                                Value::Bool(text.ends_with(needle.as_str()))
+                            }
+                            super::strings::StringMethod::IndexOf => {
+                                Value::Number(text.find(needle.as_str()).map_or(-1.0, |i| i as f64))
+                            }
+                            _ => unreachable!(),
+                        };
+                        drop_value_slow(std::ptr::read(stack_ptr.add(arg_start)));
+                        drop_value_slow(std::ptr::read(stack_ptr.add(return_base)));
+                        std::ptr::write(stack_ptr.add(return_base), out);
+                        ctx.sp = stack_ptr.add(return_base + 1);
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+}
+
 #[inline(never)]
 unsafe fn helper_call_native(
     run: *mut JitRun,
@@ -2159,470 +2843,8 @@ unsafe fn helper_call_native(
         let heap = &*ctx.heap;
         let count_usize = count as usize;
         let is_method = method != 0;
-        let sp_len = (ctx.sp as usize - ctx.stack_ptr as usize) / std::mem::size_of::<Value>();
-        if sp_len >= count_usize + 1 + usize::from(is_method) {
-            let arg_start = sp_len - count_usize;
-            let callee_at = arg_start - 1;
-            let return_base = callee_at - usize::from(is_method);
-            let stack_ptr = ctx.stack_ptr;
-            let is_array_is_array = match &*stack_ptr.add(callee_at) {
-                Value::Builtin(b) if matches!(b.as_ref(), Builtin::ArrayIsArray) => true,
-                Value::Object(obj) => heap.object_ref(obj).is_some_and(|o| {
-                    matches!(
-                        &o.class,
-                        ObjectClass::Native(n) if matches!(n.as_ref(), Native::ArrayIsArray)
-                    )
-                }),
-                _ => false,
-            };
-            if is_array_is_array {
-                let rt = &*ctx.rt;
-                let is_arr = if count_usize == 0 {
-                    Some(false)
-                } else {
-                    match &*stack_ptr.add(arg_start) {
-                        Value::Array(_) => Some(true),
-                        Value::Object(obj) => {
-                            if ObjectHandle::ptr_eq(obj, &rt.intrinsics.array_prototype) {
-                                Some(true)
-                            } else {
-                                heap.object_ref(obj)
-                                    .is_some_and(|o| !matches!(o.class, ObjectClass::Proxy(_)))
-                                    .then_some(false)
-                            }
-                        }
-                        other
-                            if other.is_copy()
-                                || matches!(other, Value::String(_) | Value::Element(_)) =>
-                        {
-                            Some(false)
-                        }
-                        _ => None,
-                    }
-                };
-                if let Some(is_arr) = is_arr {
-                    for i in return_base..sp_len {
-                        let slot = stack_ptr.add(i);
-                        if !(*slot).is_copy() {
-                            drop_value_slow(std::ptr::read(slot));
-                        }
-                    }
-                    std::ptr::write(stack_ptr.add(return_base), Value::Bool(is_arr));
-                    ctx.sp = stack_ptr.add(return_base + 1);
-                    return STATUS_OK;
-                }
-            }
-            match &*stack_ptr.add(callee_at) {
-                Value::Object(obj) if is_method => {
-                    if let Some(borrowed) = heap.object_ref(obj)
-                        && let ObjectClass::Native(native) = &borrowed.class
-                    {
-                        match native.as_ref() {
-                            Native::Array(super::arrays::ArrayMethod::Pop) => {
-                                if let Value::Array(arr_h) = &*stack_ptr.add(return_base)
-                                    && let Some(array) = heap.array_mut(arr_h)
-                                    && array.extra.is_none()
-                                    && (&*ctx.rt).array_protos_clean(heap)
-                                {
-                                    let value =
-                                        array.values.pop().unwrap_or(Value::Undefined).filled();
-                                    for i in arg_start..sp_len {
-                                        let slot = stack_ptr.add(i);
-                                        if !(*slot).is_copy() {
-                                            drop_value_slow(std::ptr::read(slot));
-                                        }
-                                    }
-                                    std::ptr::write(stack_ptr.add(return_base), value);
-                                    ctx.sp = stack_ptr.add(return_base + 1);
-                                    return STATUS_OK;
-                                }
-                            }
-                            Native::Array(super::arrays::ArrayMethod::Push) => {
-                                if let Value::Array(arr_h) = &*stack_ptr.add(return_base)
-                                    && let Some(array) = heap.array_mut(arr_h)
-                                    && array.extra.is_none()
-                                    && (&*ctx.rt).array_protos_clean(heap)
-                                    && array.values.len().saturating_add(count_usize)
-                                        <= MAX_RUNTIME_ARRAY_LENGTH
-                                {
-                                    let needed = array.values.len() + count_usize;
-                                    if needed <= 2 && array.values.capacity() < needed {
-                                        array.values.reserve_exact(count_usize);
-                                    } else if count_usize > 0 {
-                                        array.values.reserve(count_usize);
-                                    }
-                                    for i in 0..count_usize {
-                                        array
-                                            .values
-                                            .push(std::ptr::read(stack_ptr.add(arg_start + i)));
-                                    }
-                                    let new_len = array.values.len();
-                                    std::ptr::write(
-                                        stack_ptr.add(return_base),
-                                        Value::Number(new_len as f64),
-                                    );
-                                    ctx.sp = stack_ptr.add(return_base + 1);
-                                    return STATUS_OK;
-                                }
-                            }
-                            Native::Array(
-                                m @ (super::arrays::ArrayMethod::ForEach
-                                | super::arrays::ArrayMethod::Map
-                                | super::arrays::ArrayMethod::Filter
-                                | super::arrays::ArrayMethod::Some
-                                | super::arrays::ArrayMethod::Every
-                                | super::arrays::ArrayMethod::Find
-                                | super::arrays::ArrayMethod::FindIndex),
-                            ) if count_usize >= 1 => {
-                                if let Value::Array(arr_h) = &*stack_ptr.add(return_base)
-                                    && let Some(array) = heap.array_ref(arr_h)
-                                    && array.values.is_empty()
-                                {
-                                    let cb_ok = match &*stack_ptr.add(arg_start) {
-                                        Value::Object(cb_h) => {
-                                            heap.object_ref(cb_h).is_some_and(|o| {
-                                                matches!(
-                                                    o.class,
-                                                    ObjectClass::Function(_)
-                                                        | ObjectClass::Native(_)
-                                                        | ObjectClass::Bound(_)
-                                                )
-                                            })
-                                        }
-                                        Value::Builtin(_) => true,
-                                        _ => false,
-                                    };
-                                    if cb_ok {
-                                        let result = match m {
-                                            super::arrays::ArrayMethod::Map
-                                            | super::arrays::ArrayMethod::Filter => {
-                                                if array.extra.is_none()
-                                                    && heap
-                                                        .object_ref(
-                                                            &(*ctx.rt).intrinsics.array_prototype,
-                                                        )
-                                                        .is_some_and(|p| {
-                                                            p.array_constructor_intact(heap)
-                                                        })
-                                                {
-                                                    Some(Value::Array(heap.alloc_array_fast(
-                                                        ArrayData::from(Vec::new()),
-                                                    )))
-                                                } else {
-                                                    None
-                                                }
-                                            }
-                                            super::arrays::ArrayMethod::Some => {
-                                                Some(Value::Bool(false))
-                                            }
-                                            super::arrays::ArrayMethod::Every => {
-                                                Some(Value::Bool(true))
-                                            }
-                                            super::arrays::ArrayMethod::FindIndex => {
-                                                Some(Value::Number(-1.0))
-                                            }
-                                            _ => Some(Value::Undefined),
-                                        };
-                                        if let Some(res) = result {
-                                            for i in arg_start..sp_len {
-                                                let slot = stack_ptr.add(i);
-                                                if !(*slot).is_copy() {
-                                                    drop_value_slow(std::ptr::read(slot));
-                                                }
-                                            }
-                                            std::ptr::write(stack_ptr.add(return_base), res);
-                                            ctx.sp = stack_ptr.add(return_base + 1);
-                                            return STATUS_OK;
-                                        }
-                                    }
-                                }
-                            }
-                            Native::Collection(
-                                col_m @ (super::collections::CollectionMethod::Get(
-                                    super::collections::CollectionKind::Map,
-                                )
-                                | super::collections::CollectionMethod::Has(
-                                    super::collections::CollectionKind::Map
-                                    | super::collections::CollectionKind::Set,
-                                )
-                                | super::collections::CollectionMethod::Set(
-                                    super::collections::CollectionKind::Map,
-                                )
-                                | super::collections::CollectionMethod::Add(
-                                    super::collections::CollectionKind::Set,
-                                )
-                                | super::collections::CollectionMethod::Delete(
-                                    super::collections::CollectionKind::Map
-                                    | super::collections::CollectionKind::Set,
-                                )
-                                | super::collections::CollectionMethod::Clear(
-                                    super::collections::CollectionKind::Map
-                                    | super::collections::CollectionKind::Set,
-                                )
-                                | super::collections::CollectionMethod::Size(
-                                    super::collections::CollectionKind::Map
-                                    | super::collections::CollectionKind::Set,
-                                )),
-                            ) if count_usize <= 2 => {
-                                use super::collections::{
-                                    CollectionKind as CK, CollectionMethod as CM,
-                                };
-                                if let Value::Object(recv_h) = &*stack_ptr.add(return_base)
-                                    && let Some(recv_obj) = heap.object_ref(recv_h)
-                                {
-                                    let col_opt = match (&recv_obj.class, col_m) {
-                                        (
-                                            ObjectClass::Map(col),
-                                            CM::Get(CK::Map)
-                                            | CM::Has(CK::Map)
-                                            | CM::Set(CK::Map)
-                                            | CM::Delete(CK::Map)
-                                            | CM::Clear(CK::Map)
-                                            | CM::Size(CK::Map),
-                                        )
-                                        | (
-                                            ObjectClass::Set(col),
-                                            CM::Has(CK::Set)
-                                            | CM::Add(CK::Set)
-                                            | CM::Delete(CK::Set)
-                                            | CM::Clear(CK::Set)
-                                            | CM::Size(CK::Set),
-                                        ) => Some(col),
-                                        _ => None,
-                                    };
-                                    if let Some(col) = col_opt {
-                                        match col_m {
-                                            CM::Get(_) => {
-                                                if let Ok(map) = col.try_borrow() {
-                                                    let res = if count_usize == 0 {
-                                                        map.get(&Value::Undefined)
-                                                    } else {
-                                                        map.get(&*stack_ptr.add(arg_start))
-                                                    }
-                                                    .unwrap_or(Value::Undefined);
-                                                    drop(map);
-                                                    for i in arg_start..sp_len {
-                                                        let slot = stack_ptr.add(i);
-                                                        if !(*slot).is_copy() {
-                                                            drop_value_slow(std::ptr::read(slot));
-                                                        }
-                                                    }
-                                                    std::ptr::write(
-                                                        stack_ptr.add(return_base),
-                                                        res,
-                                                    );
-                                                    ctx.sp = stack_ptr.add(return_base + 1);
-                                                    return STATUS_OK;
-                                                }
-                                            }
-                                            CM::Has(_) => {
-                                                if let Ok(map) = col.try_borrow() {
-                                                    let has = if count_usize == 0 {
-                                                        map.has(&Value::Undefined)
-                                                    } else {
-                                                        map.has(&*stack_ptr.add(arg_start))
-                                                    };
-                                                    drop(map);
-                                                    for i in arg_start..sp_len {
-                                                        let slot = stack_ptr.add(i);
-                                                        if !(*slot).is_copy() {
-                                                            drop_value_slow(std::ptr::read(slot));
-                                                        }
-                                                    }
-                                                    std::ptr::write(
-                                                        stack_ptr.add(return_base),
-                                                        Value::Bool(has),
-                                                    );
-                                                    ctx.sp = stack_ptr.add(return_base + 1);
-                                                    return STATUS_OK;
-                                                }
-                                            }
-                                            CM::Size(_) => {
-                                                if let Ok(map) = col.try_borrow() {
-                                                    let len = map.len() as f64;
-                                                    drop(map);
-                                                    for i in arg_start..sp_len {
-                                                        let slot = stack_ptr.add(i);
-                                                        if !(*slot).is_copy() {
-                                                            drop_value_slow(std::ptr::read(slot));
-                                                        }
-                                                    }
-                                                    std::ptr::write(
-                                                        stack_ptr.add(return_base),
-                                                        Value::Number(len),
-                                                    );
-                                                    ctx.sp = stack_ptr.add(return_base + 1);
-                                                    return STATUS_OK;
-                                                }
-                                            }
-                                            CM::Delete(_) => {
-                                                if let Ok(mut map) = col.try_borrow_mut() {
-                                                    let deleted = if count_usize == 0 {
-                                                        map.delete(&Value::Undefined)
-                                                    } else {
-                                                        map.delete(&*stack_ptr.add(arg_start))
-                                                    };
-                                                    drop(map);
-                                                    for i in arg_start..sp_len {
-                                                        let slot = stack_ptr.add(i);
-                                                        if !(*slot).is_copy() {
-                                                            drop_value_slow(std::ptr::read(slot));
-                                                        }
-                                                    }
-                                                    std::ptr::write(
-                                                        stack_ptr.add(return_base),
-                                                        Value::Bool(deleted),
-                                                    );
-                                                    ctx.sp = stack_ptr.add(return_base + 1);
-                                                    return STATUS_OK;
-                                                }
-                                            }
-                                            CM::Clear(_) => {
-                                                if let Ok(mut map) = col.try_borrow_mut() {
-                                                    map.clear();
-                                                    drop(map);
-                                                    for i in arg_start..sp_len {
-                                                        let slot = stack_ptr.add(i);
-                                                        if !(*slot).is_copy() {
-                                                            drop_value_slow(std::ptr::read(slot));
-                                                        }
-                                                    }
-                                                    std::ptr::write(
-                                                        stack_ptr.add(return_base),
-                                                        Value::Undefined,
-                                                    );
-                                                    ctx.sp = stack_ptr.add(return_base + 1);
-                                                    return STATUS_OK;
-                                                }
-                                            }
-                                            CM::Set(_) | CM::Add(_) => {
-                                                if let Ok(mut map) = col.try_borrow_mut()
-                                                    && map.len() < MAX_RUNTIME_ARRAY_LENGTH
-                                                {
-                                                    let key = if count_usize >= 1 {
-                                                        std::ptr::read(stack_ptr.add(arg_start))
-                                                    } else {
-                                                        Value::Undefined
-                                                    };
-                                                    let val = if matches!(col_m, CM::Set(_))
-                                                        && count_usize >= 2
-                                                    {
-                                                        std::ptr::read(stack_ptr.add(arg_start + 1))
-                                                    } else {
-                                                        if count_usize >= 2 {
-                                                            std::ptr::read(
-                                                                stack_ptr.add(arg_start + 1),
-                                                            )
-                                                            .fast_drop();
-                                                        }
-                                                        Value::Undefined
-                                                    };
-                                                    map.set(key, val);
-                                                    drop(map);
-                                                    // return_base already holds Copy receiver this
-                                                    ctx.sp = stack_ptr.add(return_base + 1);
-                                                    return STATUS_OK;
-                                                }
-                                            }
-                                            _ => {}
-                                        }
-                                    }
-                                }
-                            }
-                            Native::String(super::strings::StringMethod::LocaleCompare) => {
-                                if let Value::String(text) = &*stack_ptr.add(return_base) {
-                                    let other_opt = if count_usize == 0 {
-                                        Some("undefined")
-                                    } else if let Value::String(other) = &*stack_ptr.add(arg_start)
-                                    {
-                                        Some(other.as_str())
-                                    } else {
-                                        None
-                                    };
-                                    if let Some(other) = other_opt {
-                                        let num = match super::strings::locale_compare(text, other)
-                                        {
-                                            std::cmp::Ordering::Less => -1.0,
-                                            std::cmp::Ordering::Equal => 0.0,
-                                            std::cmp::Ordering::Greater => 1.0,
-                                        };
-                                        for i in return_base..sp_len {
-                                            let slot = stack_ptr.add(i);
-                                            if !(*slot).is_copy() {
-                                                drop_value_slow(std::ptr::read(slot));
-                                            }
-                                        }
-                                        std::ptr::write(
-                                            stack_ptr.add(return_base),
-                                            Value::Number(num),
-                                        );
-                                        ctx.sp = stack_ptr.add(return_base + 1);
-                                        return STATUS_OK;
-                                    }
-                                }
-                            }
-                            Native::String(super::strings::StringMethod::ToLowerCase) => {
-                                if let Value::String(text) = &*stack_ptr.add(return_base)
-                                    && text.is_ascii()
-                                {
-                                    let bytes = text.as_bytes();
-                                    if !bytes.iter().any(u8::is_ascii_uppercase) {
-                                        for i in callee_at..sp_len {
-                                            let slot = stack_ptr.add(i);
-                                            if !(*slot).is_copy() {
-                                                drop_value_slow(std::ptr::read(slot));
-                                            }
-                                        }
-                                        ctx.sp = stack_ptr.add(return_base + 1);
-                                        return STATUS_OK;
-                                    } else if bytes.len() <= 256 {
-                                        let mut buf = std::mem::MaybeUninit::<[u8; 256]>::uninit();
-                                        let ptr = buf.as_mut_ptr() as *mut u8;
-                                        for (i, &b) in bytes.iter().enumerate() {
-                                            *ptr.add(i) = b.to_ascii_lowercase();
-                                        }
-                                        let lowered = JsStr::new(std::str::from_utf8_unchecked(
-                                            std::slice::from_raw_parts(ptr, bytes.len()),
-                                        ));
-                                        for i in return_base..sp_len {
-                                            let slot = stack_ptr.add(i);
-                                            if !(*slot).is_copy() {
-                                                drop_value_slow(std::ptr::read(slot));
-                                            }
-                                        }
-                                        std::ptr::write(
-                                            stack_ptr.add(return_base),
-                                            Value::String(lowered),
-                                        );
-                                        ctx.sp = stack_ptr.add(return_base + 1);
-                                        return STATUS_OK;
-                                    }
-                                }
-                            }
-                            Native::String(super::strings::StringMethod::Includes)
-                                if count_usize == 1 =>
-                            {
-                                if let Value::String(text) = &*stack_ptr.add(return_base)
-                                    && let Value::String(needle) = &*stack_ptr.add(arg_start)
-                                {
-                                    let found = text.contains(needle.as_str());
-                                    for i in return_base..sp_len {
-                                        let slot = stack_ptr.add(i);
-                                        if !(*slot).is_copy() {
-                                            drop_value_slow(std::ptr::read(slot));
-                                        }
-                                    }
-                                    std::ptr::write(stack_ptr.add(return_base), Value::Bool(found));
-                                    ctx.sp = stack_ptr.add(return_base + 1);
-                                    return STATUS_OK;
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                _ => {}
-            }
+        if try_fast_leaf_native(ctx, heap, count_usize, is_method) {
+            return STATUS_OK;
         }
         let rt = sync_from_jit(run);
         let top = (*run).ctx.top;
@@ -2780,35 +3002,66 @@ unsafe fn helper_call_scoped(
 ) -> u32 {
     unsafe {
         let mut slots = heap.alloc_scope_slots(code.layout.names.len(), false);
-        if count_usize > 0 {
-            let stack_ptr = ctx.stack_ptr;
-            for (position, slot) in code.param_slots.iter().enumerate() {
-                if let Some(slot) = slot {
-                    let arg = if position < count_usize {
-                        std::ptr::replace(stack_ptr.add(arg_start + position), Value::Undefined)
-                    } else {
-                        Value::Undefined
-                    };
-                    let old = std::mem::replace(slots.get_unchecked_mut(*slot as usize), arg);
-                    old.fast_drop();
-                }
-            }
-            for i in arg_start..(arg_start + count_usize) {
-                let slot = stack_ptr.add(i);
-                if !(*slot).is_copy() {
-                    drop_value_slow(std::ptr::read(slot));
-                }
-            }
-        }
         let max_pushes = code.max_pushes as usize;
         let max_scope_depth = code.max_scope_depth;
-        let cap_slots =
-            (ctx.stack_end as usize - ctx.stack_ptr as usize) / std::mem::size_of::<Value>();
-        if arg_start + max_pushes > cap_slots {
-            grow_stack_for_jit(ctx, rt, arg_start, max_pushes, max_pushes);
+        let initial_stack = if code.simple_params {
+            if count_usize > 0 {
+                let stack_ptr = ctx.stack_ptr;
+                for (position, slot) in code.param_slots.iter().enumerate() {
+                    if let Some(slot) = slot {
+                        let arg = if position < count_usize {
+                            std::ptr::replace(stack_ptr.add(arg_start + position), Value::Undefined)
+                        } else {
+                            Value::Undefined
+                        };
+                        let old = std::mem::replace(slots.get_unchecked_mut(*slot as usize), arg);
+                        old.fast_drop();
+                    }
+                }
+                for i in arg_start..(arg_start + count_usize) {
+                    let slot = stack_ptr.add(i);
+                    if !(*slot).is_copy() {
+                        drop_value_slow(std::ptr::read(slot));
+                    }
+                }
+            }
+            let cap_slots =
+                (ctx.stack_end as usize - ctx.stack_ptr as usize) / std::mem::size_of::<Value>();
+            if arg_start + max_pushes > cap_slots {
+                grow_stack_for_jit(ctx, rt, arg_start, max_pushes, max_pushes);
+            } else {
+                ctx.stack_safe_limit = ctx.stack_end.sub(max_pushes);
+            }
+            0usize
         } else {
-            ctx.stack_safe_limit = ctx.stack_end.sub(max_pushes);
-        }
+            for (slot, kind) in slots.iter_mut().zip(code.layout.kinds.iter()) {
+                if *kind == super::compiler::BindingKind::Param {
+                    *slot = Value::Uninitialized;
+                }
+            }
+            let args_vec = if count_usize == 0 {
+                Vec::new()
+            } else {
+                let mut v = Vec::with_capacity(count_usize);
+                std::ptr::copy_nonoverlapping(
+                    ctx.stack_ptr.add(arg_start),
+                    v.as_mut_ptr(),
+                    count_usize,
+                );
+                v.set_len(count_usize);
+                v
+            };
+            let args_array = heap.alloc_array_fast(ArrayData::from(args_vec));
+            let cap_slots =
+                (ctx.stack_end as usize - ctx.stack_ptr as usize) / std::mem::size_of::<Value>();
+            if arg_start + 1 + max_pushes > cap_slots {
+                grow_stack_for_jit(ctx, rt, arg_start, 1 + max_pushes, max_pushes);
+            } else {
+                ctx.stack_safe_limit = ctx.stack_end.sub(max_pushes);
+            }
+            std::ptr::write(ctx.stack_ptr.add(arg_start), Value::Array(args_array));
+            1usize
+        };
         let grows = code.layout.grows;
         let (slot_ptr, slot_len) = if grows {
             (std::ptr::null_mut(), 0usize)
@@ -2851,7 +3104,7 @@ unsafe fn helper_call_scoped(
         ctx.top = new_top;
         ctx.reg_base = arg_start;
         ctx.max_pushes = max_pushes;
-        ctx.sp = ctx.stack_ptr.add(arg_start);
+        ctx.sp = ctx.stack_ptr.add(arg_start + initial_stack);
         ctx.regs = ctx.stack_ptr.add(arg_start);
         ctx.this_ptr = &rt.frames.get_unchecked(new_top).this as *const Value;
         ctx.next_target = entry_target;
@@ -3079,7 +3332,10 @@ extern "sysv64" fn helper_call(
         let needed_bytes =
             (count_usize + 1 + usize::from(is_method)) * std::mem::size_of::<Value>();
         // fused zero-sync fast path for plain JIT-to-JIT JS calls
-        if rt.frames.len() < MAX_FRAMES && (sp as usize - stack_ptr as usize) >= needed_bytes {
+        if rt.extra_realms.is_empty()
+            && rt.frames.len() < MAX_FRAMES
+            && (sp as usize - stack_ptr as usize) >= needed_bytes
+        {
             let arg_start_ptr = sp.sub(count_usize);
             let callee_ptr = arg_start_ptr.sub(1);
             let (fast_call, entry_target, closure) = match &*callee_ptr {
@@ -3256,6 +3512,522 @@ extern "sysv64" fn helper_call(
             );
         }
         helper_call_slow(run, count, method, next_pc, return_target)
+    }
+}
+
+#[inline(never)]
+unsafe fn helper_tail_call_slow(run: *mut JitRun, count_usize: usize, try_plain: bool) -> u32 {
+    unsafe {
+        let ctx = &mut (*run).ctx;
+        let rt = &mut *ctx.rt;
+        let heap = &*ctx.heap;
+        let top = ctx.top;
+        let frame_floor = ctx.frame_floor;
+        let stack_ptr = ctx.stack_ptr;
+        let sp_len = (ctx.sp as usize - stack_ptr as usize) / std::mem::size_of::<Value>();
+        let this_at = sp_len - count_usize - 2;
+        let frame = rt.frames.get_unchecked(top);
+        let saved_return_base = frame.return_base;
+        let saved_return_target = frame.return_target;
+        let chain_base = frame.chain_base as usize;
+        let pending_base = frame.pending_base as usize;
+        let iter_base = frame.iter_base as usize;
+        // keep caller jit page alive across arbitrary native or js execution in the tail callee
+        (*run).prev_code = Some(frame.code.clone());
+        let needs_cleanup = (rt.vm_chains.len() > chain_base)
+            | (rt.vm_pending.len() > pending_base)
+            | (rt.vm_iters.len() > iter_base)
+            | (frame.scopes > 0)
+            | ((frame.flags & FLAG_OWNS_SCOPE) != 0);
+        if needs_cleanup {
+            clean_return_slow(ctx, rt, heap, top, chain_base, pending_base, iter_base);
+        }
+        let frame_ptr = rt.frames.as_mut_ptr().add(top);
+        rt.frames.set_len(top);
+        std::ptr::drop_in_place(frame_ptr);
+        if saved_return_base < this_at {
+            let mut cur = stack_ptr.add(saved_return_base);
+            let dead_end = stack_ptr.add(this_at);
+            while cur < dead_end {
+                if !(*cur).is_copy() {
+                    drop_value_slow(std::ptr::read(cur));
+                }
+                cur = cur.add(1);
+            }
+            std::ptr::copy(
+                stack_ptr.add(this_at),
+                stack_ptr.add(saved_return_base),
+                count_usize + 2,
+            );
+        }
+        rt.vm_stack.set_len(saved_return_base + count_usize + 2);
+        rt.steps = ctx.steps;
+        if try_plain && rt.jit_call_plain(heap, count_usize, true) {
+            rt.frames.get_unchecked_mut(top).return_target = saved_return_target;
+            (*run).ctx.steps = rt.steps;
+            return try_dispatch_top(run, rt);
+        }
+        let finished_sync = match rt.jit_call_fast_native(heap, count_usize, true) {
+            Ok(FastNativeCall::Done) => true,
+            Ok(FastNativeCall::FramePushed) => false,
+            Ok(FastNativeCall::FallbackMethod(new_count)) => {
+                match rt.jit_call_in_loop_stack(new_count, true) {
+                    Ok(()) => rt.frames.len() == top,
+                    Err(err) => {
+                        (*run).ctx.steps = rt.steps;
+                        (*run).error = Some(err);
+                        return STATUS_ERR;
+                    }
+                }
+            }
+            Ok(FastNativeCall::NotHandled) => match rt.jit_call_in_loop_stack(count_usize, true) {
+                Ok(()) => rt.frames.len() == top,
+                Err(err) => {
+                    (*run).ctx.steps = rt.steps;
+                    (*run).error = Some(err);
+                    return STATUS_ERR;
+                }
+            },
+            Err(err) => {
+                (*run).ctx.steps = rt.steps;
+                (*run).error = Some(err);
+                return STATUS_ERR;
+            }
+        };
+        if !finished_sync {
+            if rt.frames.len() > top {
+                rt.frames.get_unchecked_mut(top).return_target = saved_return_target;
+            }
+            (*run).ctx.steps = rt.steps;
+            return try_dispatch_top(run, rt);
+        }
+        if top == frame_floor {
+            let ret_val = rt.vm_stack.pop().unwrap_or(Value::Undefined);
+            (*run).ctx.cached_scope_raw = 0;
+            (*run).ctx.cached_scope_depth = 0;
+            (*run).ctx.steps = rt.steps;
+            (*run).result = Some(RunResult::Return(ret_val));
+            return STATUS_DONE;
+        }
+        if !saved_return_target.is_null() {
+            let new_top = top - 1;
+            let caller = rt.frames.get_unchecked(new_top);
+            let max_pushes = caller.code.max_pushes as usize;
+            let reg_base = caller.reg_base;
+            let max_scope_depth = caller.code.max_scope_depth;
+            let caller_scope_raw = scope_raw(&caller.scope);
+            let ctx = &mut (*run).ctx;
+            ctx.top = new_top;
+            ctx.reg_base = reg_base;
+            ctx.max_pushes = max_pushes;
+            ctx.next_target = saved_return_target;
+            sync_to_jit(run, rt, false);
+            if max_scope_depth > 0
+                && (caller_scope_raw == 0
+                    || ctx.cached_scope_raw != caller_scope_raw
+                    || ctx.cached_scope_depth < max_scope_depth)
+            {
+                fill_scope_cache_fast(
+                    ctx,
+                    rt,
+                    heap,
+                    &rt.frames.get_unchecked(new_top).scope,
+                    max_scope_depth,
+                );
+            }
+            return STATUS_DISPATCH_NEXT;
+        }
+        (*run).ctx.steps = rt.steps;
+        try_dispatch_top(run, rt)
+    }
+}
+
+extern "sysv64" fn helper_tail_call(
+    run: *mut JitRun,
+    count: u32,
+    op_pc: usize,
+    return_target: *const u8,
+) -> u32 {
+    unsafe {
+        let ctx = &mut (*run).ctx;
+        let rt = &mut *ctx.rt;
+        let heap = &*ctx.heap;
+        let top = ctx.top;
+        let frame = rt.frames.get_unchecked(top);
+        let eligible = !frame.construct()
+            && !frame.is_eval()
+            && (frame.flags & FLAG_CALLBACK_REUSE) == 0
+            && rt.vm_handlers.len() == frame.handler_base as usize;
+        if !eligible {
+            return helper_call(run, count, 1, op_pc + 1, return_target);
+        }
+        let count_usize = count as usize;
+        let stack_ptr = ctx.stack_ptr;
+        let sp = ctx.sp;
+        let needed_bytes = (count_usize + 2) * std::mem::size_of::<Value>();
+        if !rt.extra_realms.is_empty() || (sp as usize - stack_ptr as usize) < needed_bytes {
+            return helper_step_op(run, op_pc, 0);
+        }
+        let arg_start_ptr = sp.sub(count_usize);
+        let callee_ptr = arg_start_ptr.sub(1);
+        let this_ptr_slot = callee_ptr.sub(1);
+        enum TailTarget {
+            Js {
+                fast_call: u8,
+                entry_target: *const u8,
+                closure: Rc<Closure>,
+                callee_val: Value,
+                bound_this: Option<Value>,
+            },
+            LeafNative,
+            Slow,
+        }
+        let target = match &*callee_ptr {
+            Value::Object(obj) => match heap.object_ref(obj) {
+                Some(borrowed) => match &borrowed.class {
+                    ObjectClass::Function(closure) => {
+                        let fast_call = closure.code.fast_call;
+                        if fast_call != 0
+                            && let Some(jit) = closure.code.jit_code.get().and_then(Option::as_ref)
+                        {
+                            TailTarget::Js {
+                                fast_call,
+                                entry_target: jit.target(closure.code.entry),
+                                closure: closure.clone(),
+                                callee_val: Value::Object(obj.clone()),
+                                bound_this: None,
+                            }
+                        } else {
+                            TailTarget::Slow
+                        }
+                    }
+                    ObjectClass::Bound(bound) if bound.arguments.is_empty() => {
+                        if let Value::Object(target_h) = &bound.target
+                            && let Some(target_obj) = heap.object_ref(target_h)
+                            && let ObjectClass::Function(closure) = &target_obj.class
+                            && closure.code.fast_call != 0
+                            && let Some(jit) = closure.code.jit_code.get().and_then(Option::as_ref)
+                        {
+                            TailTarget::Js {
+                                fast_call: closure.code.fast_call,
+                                entry_target: jit.target(closure.code.entry),
+                                closure: closure.clone(),
+                                callee_val: bound.target.clone(),
+                                bound_this: Some(bound.this.clone()),
+                            }
+                        } else {
+                            TailTarget::Slow
+                        }
+                    }
+                    ObjectClass::Native(_) => TailTarget::LeafNative,
+                    _ => TailTarget::Slow,
+                },
+                None => TailTarget::Slow,
+            },
+            Value::Builtin(_) => TailTarget::LeafNative,
+            _ => TailTarget::Slow,
+        };
+        match target {
+            TailTarget::LeafNative => {
+                if try_fast_leaf_native(ctx, heap, count_usize, true) {
+                    return helper_return(run, op_pc + 1);
+                }
+                helper_tail_call_slow(run, count_usize, false)
+            }
+            TailTarget::Slow => helper_tail_call_slow(run, count_usize, true),
+            TailTarget::Js {
+                fast_call,
+                entry_target,
+                closure,
+                callee_val,
+                bound_this,
+            } => {
+                let raw_this = match bound_this {
+                    Some(bt) => {
+                        let old = std::ptr::replace(this_ptr_slot, Value::Undefined);
+                        old.fast_drop();
+                        bt
+                    }
+                    None => std::ptr::replace(this_ptr_slot, Value::Undefined),
+                };
+                let frame = rt.frames.get_unchecked(top);
+                let saved_return_base = frame.return_base;
+                let saved_return_target = frame.return_target;
+                let handler_base = frame.handler_base;
+                let chain_base = frame.chain_base;
+                let pending_base = frame.pending_base;
+                let iter_base = frame.iter_base;
+                let needs_cleanup = (rt.vm_chains.len() > chain_base as usize)
+                    | (rt.vm_pending.len() > pending_base as usize)
+                    | (rt.vm_iters.len() > iter_base as usize)
+                    | (frame.scopes > 0)
+                    | ((frame.flags & FLAG_OWNS_SCOPE) != 0);
+                if needs_cleanup {
+                    clean_return_slow(
+                        ctx,
+                        rt,
+                        heap,
+                        top,
+                        chain_base as usize,
+                        pending_base as usize,
+                        iter_base as usize,
+                    );
+                }
+                let frame_ptr = rt.frames.as_mut_ptr().add(top);
+                rt.frames.set_len(top);
+                if let Some(keep_code) = Frame::drop_in_place_keep_unique_code(frame_ptr) {
+                    (*run).prev_code = Some(keep_code);
+                }
+                let arg_start =
+                    (arg_start_ptr as usize - stack_ptr as usize) / std::mem::size_of::<Value>();
+                let this_at = arg_start - 2;
+                let mut cur = stack_ptr.add(saved_return_base);
+                let dead_end = stack_ptr.add(this_at);
+                while cur < dead_end {
+                    if !(*cur).is_copy() {
+                        drop_value_slow(std::ptr::read(cur));
+                    }
+                    cur = cur.add(1);
+                }
+                let code = closure.code.clone();
+                let this = if code.uses_lexical_this {
+                    raw_this.fast_drop();
+                    closure.lexical_this().unwrap_or(Value::Undefined)
+                } else if code.strict_or_arrow
+                    || !matches!(raw_this, Value::Undefined | Value::Null)
+                {
+                    raw_this
+                } else {
+                    Value::Window
+                };
+                let new_reg_base = saved_return_base + 1;
+                if fast_call == 1 {
+                    let max_pushes = code.max_pushes as usize;
+                    let max_scope_depth = code.max_scope_depth;
+                    let reg_count = code.registers as usize;
+                    let keep = count_usize.min(code.param_slots.len());
+                    if count_usize > keep {
+                        for i in (arg_start + keep)..(arg_start + count_usize) {
+                            let slot = stack_ptr.add(i);
+                            if !(*slot).is_copy() {
+                                drop_value_slow(std::ptr::read(slot));
+                            }
+                        }
+                    }
+                    std::ptr::write(stack_ptr.add(saved_return_base), callee_val);
+                    if keep > 0 {
+                        std::ptr::copy(stack_ptr.add(arg_start), stack_ptr.add(new_reg_base), keep);
+                    }
+                    let new_len = new_reg_base + reg_count;
+                    if (ctx.stack_end as usize - stack_ptr as usize)
+                        < (new_len + max_pushes) * std::mem::size_of::<Value>()
+                    {
+                        grow_stack_for_jit(
+                            ctx,
+                            rt,
+                            new_reg_base + keep,
+                            reg_count.saturating_sub(keep) + max_pushes,
+                            max_pushes,
+                        );
+                    } else {
+                        ctx.stack_safe_limit = ctx.stack_end.sub(max_pushes);
+                    }
+                    let base_ptr = ctx.stack_ptr;
+                    fill_undefined_fast(
+                        base_ptr.add(new_reg_base + keep),
+                        new_len - (new_reg_base + keep),
+                    );
+                    let pc = code.entry;
+                    let new_scope_raw = scope_raw(&closure.scope);
+                    let scope = closure.scope.clone();
+                    rt.frames.as_mut_ptr().add(top).write(Frame {
+                        code,
+                        closure: Some(closure),
+                        pc,
+                        reg_base: new_reg_base,
+                        stack_base: new_len,
+                        return_base: saved_return_base,
+                        return_target: saved_return_target,
+                        handler_base,
+                        chain_base,
+                        pending_base,
+                        iter_base,
+                        scope,
+                        this,
+                        function: Value::Undefined,
+                        scopes: 0,
+                        escaped_scopes: 0,
+                        flags: FLAG_USES_REGS | FLAG_CALLEE_ON_STACK,
+                        extra: None,
+                    });
+                    rt.frames.set_len(top + 1);
+                    ctx.top = top;
+                    ctx.reg_base = new_reg_base;
+                    ctx.max_pushes = max_pushes;
+                    ctx.sp = base_ptr.add(new_len);
+                    ctx.regs = base_ptr.add(new_reg_base);
+                    ctx.this_ptr = &rt.frames.get_unchecked(top).this as *const Value;
+                    ctx.next_target = entry_target;
+                    if max_scope_depth > 0
+                        && (new_scope_raw == 0
+                            || ctx.cached_scope_raw != new_scope_raw
+                            || ctx.cached_scope_depth < max_scope_depth)
+                    {
+                        fill_scope_cache_fast(
+                            ctx,
+                            rt,
+                            heap,
+                            &rt.frames.get_unchecked(top).scope,
+                            max_scope_depth,
+                        );
+                    }
+                    return STATUS_DISPATCH_NEXT;
+                }
+                let mut slots = heap.alloc_scope_slots(code.layout.names.len(), false);
+                let max_pushes = code.max_pushes as usize;
+                let max_scope_depth = code.max_scope_depth;
+                let initial_stack = if code.simple_params {
+                    if count_usize > 0 {
+                        for (position, slot) in code.param_slots.iter().enumerate() {
+                            if let Some(slot) = slot {
+                                let arg = if position < count_usize {
+                                    std::ptr::replace(
+                                        stack_ptr.add(arg_start + position),
+                                        Value::Undefined,
+                                    )
+                                } else {
+                                    Value::Undefined
+                                };
+                                let old =
+                                    std::mem::replace(slots.get_unchecked_mut(*slot as usize), arg);
+                                old.fast_drop();
+                            }
+                        }
+                        for i in arg_start..(arg_start + count_usize) {
+                            let slot = stack_ptr.add(i);
+                            if !(*slot).is_copy() {
+                                drop_value_slow(std::ptr::read(slot));
+                            }
+                        }
+                    }
+                    std::ptr::write(stack_ptr.add(saved_return_base), callee_val);
+                    let cap_slots = (ctx.stack_end as usize - ctx.stack_ptr as usize)
+                        / std::mem::size_of::<Value>();
+                    if new_reg_base + max_pushes > cap_slots {
+                        grow_stack_for_jit(ctx, rt, new_reg_base, max_pushes, max_pushes);
+                    } else {
+                        ctx.stack_safe_limit = ctx.stack_end.sub(max_pushes);
+                    }
+                    0usize
+                } else {
+                    for (slot, kind) in slots.iter_mut().zip(code.layout.kinds.iter()) {
+                        if *kind == super::compiler::BindingKind::Param {
+                            *slot = Value::Uninitialized;
+                        }
+                    }
+                    let args_vec = if count_usize == 0 {
+                        Vec::new()
+                    } else {
+                        let mut v = Vec::with_capacity(count_usize);
+                        std::ptr::copy_nonoverlapping(
+                            stack_ptr.add(arg_start),
+                            v.as_mut_ptr(),
+                            count_usize,
+                        );
+                        v.set_len(count_usize);
+                        v
+                    };
+                    let args_array = heap.alloc_array_fast(ArrayData::from(args_vec));
+                    std::ptr::write(stack_ptr.add(saved_return_base), callee_val);
+                    let cap_slots = (ctx.stack_end as usize - ctx.stack_ptr as usize)
+                        / std::mem::size_of::<Value>();
+                    if new_reg_base + 1 + max_pushes > cap_slots {
+                        grow_stack_for_jit(ctx, rt, new_reg_base, 1 + max_pushes, max_pushes);
+                    } else {
+                        ctx.stack_safe_limit = ctx.stack_end.sub(max_pushes);
+                    }
+                    std::ptr::write(ctx.stack_ptr.add(new_reg_base), Value::Array(args_array));
+                    1usize
+                };
+                let grows = code.layout.grows;
+                let (slot_ptr, slot_len) = if grows {
+                    (std::ptr::null_mut(), 0usize)
+                } else {
+                    (slots.as_mut_ptr(), slots.len())
+                };
+                let parent_raw = scope_raw(&closure.scope);
+                let scope = heap.alloc_scope_fast(Scope {
+                    slots,
+                    parent: closure.scope.clone(),
+                    layout: code.layout.clone(),
+                    extra: Grown::default(),
+                });
+                let new_scope_raw = scope.raw_bits();
+                let pc = code.entry;
+                rt.frames.as_mut_ptr().add(top).write(Frame {
+                    code,
+                    closure: Some(closure),
+                    pc,
+                    reg_base: new_reg_base,
+                    stack_base: new_reg_base,
+                    return_base: saved_return_base,
+                    return_target: saved_return_target,
+                    handler_base,
+                    chain_base,
+                    pending_base,
+                    iter_base,
+                    scope: Some(scope),
+                    this,
+                    function: Value::Undefined,
+                    scopes: 0,
+                    escaped_scopes: 0,
+                    flags: FLAG_OWNS_SCOPE | FLAG_CALLEE_ON_STACK,
+                    extra: None,
+                });
+                rt.frames.set_len(top + 1);
+                ctx.top = top;
+                ctx.reg_base = new_reg_base;
+                ctx.max_pushes = max_pushes;
+                ctx.sp = ctx.stack_ptr.add(new_reg_base + initial_stack);
+                ctx.regs = ctx.stack_ptr.add(new_reg_base);
+                ctx.this_ptr = &rt.frames.get_unchecked(top).this as *const Value;
+                ctx.next_target = entry_target;
+                if max_scope_depth > 0 {
+                    let needed = (max_scope_depth as usize).min(SCOPE_CACHE_DEPTH);
+                    if parent_raw != 0
+                        && ctx.cached_scope_raw == parent_raw
+                        && ctx.cached_scope_depth as usize + 1 >= needed
+                    {
+                        let new_depth =
+                            (ctx.cached_scope_depth as usize + 1).min(SCOPE_CACHE_DEPTH);
+                        for i in (1..new_depth).rev() {
+                            *ctx.scope_ptrs.get_unchecked_mut(i) =
+                                *ctx.scope_ptrs.get_unchecked(i - 1);
+                            *ctx.scope_lens.get_unchecked_mut(i) =
+                                *ctx.scope_lens.get_unchecked(i - 1);
+                        }
+                        ctx.scope_ptrs[0] = slot_ptr;
+                        ctx.scope_lens[0] = slot_len;
+                        ctx.cached_scope_raw = new_scope_raw;
+                        ctx.cached_scope_depth = new_depth as u8;
+                    } else if max_scope_depth == 1 {
+                        ctx.scope_ptrs[0] = slot_ptr;
+                        ctx.scope_lens[0] = slot_len;
+                        ctx.cached_scope_raw = new_scope_raw;
+                        ctx.cached_scope_depth = 1;
+                    } else {
+                        fill_scope_cache_fast(
+                            ctx,
+                            rt,
+                            heap,
+                            &rt.frames.get_unchecked(top).scope,
+                            max_scope_depth,
+                        );
+                    }
+                }
+                STATUS_DISPATCH_NEXT
+            }
+        }
     }
 }
 
@@ -5003,6 +5775,10 @@ impl<'a> Compiler<'a> {
                 self.asm.mov_m8_imm(R_SP, 0, VALUE_TAG_UNDEFINED);
                 self.asm.add_ri(R_SP, VAL_SIZE);
             }
+            Op::Uninitialized => {
+                self.asm.mov_m8_imm(R_SP, 0, VALUE_TAG_UNINITIALIZED);
+                self.asm.add_ri(R_SP, VAL_SIZE);
+            }
             Op::Null => {
                 self.asm.mov_m8_imm(R_SP, 0, VALUE_TAG_NULL);
                 self.asm.add_ri(R_SP, VAL_SIZE);
@@ -5584,6 +6360,27 @@ impl<'a> Compiler<'a> {
                     .call_abs(helper_iter_close_leaf as *const () as usize);
                 self.asm.sub_ri(R_SP, VAL_SIZE);
             }
+            Op::ForInNext(target) => {
+                let target = target as usize;
+                let slow = self.defer_step_op(op_pc, false, next_label);
+                let done_iter = self.asm.label();
+                self.asm.mov_rr(RDI, R_HEAP);
+                self.asm.lea_mem(RSI, R_SP, -VAL_SIZE);
+                self.asm.mov_rr(RDX, R_SP);
+                self.asm
+                    .call_abs(helper_for_in_next_leaf as *const () as usize);
+                self.asm.test_r32(RAX, RAX);
+                self.asm.jcc(CC_E, slow);
+                self.asm.cmp_r32_imm(RAX, 2);
+                self.asm.jcc(CC_E, done_iter);
+                self.asm.add_ri(R_SP, VAL_SIZE);
+                self.asm.jmp(next_label);
+                self.asm.bind(done_iter);
+                if target <= op_pc {
+                    self.emit_safepoint_inline(op_pc, target, true);
+                }
+                self.asm.jmp(self.pc_labels[target]);
+            }
             Op::PushScope(block) => {
                 self.asm.mov_rr(RDI, R_CTX);
                 self.asm.mov_ri32(RSI, block as u32);
@@ -5771,6 +6568,23 @@ impl<'a> Compiler<'a> {
                     self.asm.mov_ri32(RCX, 1);
                     self.asm.call_abs(helper_str_concat as *const () as usize);
                     self.asm.sub_ri(R_SP, VAL_SIZE);
+                } else if matches!(operator, BinaryOperator::In) {
+                    self.asm.mov_rr(RDI, R_RT);
+                    self.asm.mov_rr(RSI, R_HEAP);
+                    self.asm.lea_mem(RDX, R_SP, -2 * VAL_SIZE);
+                    self.asm.lea_mem(RCX, R_SP, -VAL_SIZE);
+                    self.asm.call_abs(helper_in_leaf as *const () as usize);
+                    self.asm.test_r32(RAX, RAX);
+                    self.asm.jcc(CC_E, slow);
+                    self.asm.sub_ri(RAX, 1);
+                    self.asm.mov_m8_r(RSP, SCRATCH_TMP, RAX);
+                    self.asm.movzx_r_m8(RAX, R_SP, -2 * VAL_SIZE);
+                    self.emit_drop_value(R_SP, -2 * VAL_SIZE);
+                    // right is Copy Value::Object on fast path
+                    self.asm.sub_ri(R_SP, VAL_SIZE);
+                    self.asm.mov_m8_imm(R_SP, -VAL_SIZE, VALUE_TAG_BOOL);
+                    self.asm.movzx_r_m8(RAX, RSP, SCRATCH_TMP);
+                    self.asm.mov_m8_r(R_SP, -VAL_SIZE + 8, RAX);
                 } else if self.emit_numeric_binary(
                     operator,
                     R_SP,
@@ -5826,6 +6640,18 @@ impl<'a> Compiler<'a> {
                     self.asm.mov_rr(RDX, R_SP);
                     self.asm.mov_ri32(RCX, 0);
                     self.asm.call_abs(helper_str_concat as *const () as usize);
+                    self.asm.add_ri(R_SP, VAL_SIZE);
+                } else if matches!(operator, BinaryOperator::In) {
+                    self.asm.mov_rr(RDI, R_RT);
+                    self.asm.mov_rr(RSI, R_HEAP);
+                    self.asm.lea_mem(RDX, R_REGS, loff);
+                    self.asm.lea_mem(RCX, R_REGS, roff);
+                    self.asm.call_abs(helper_in_leaf as *const () as usize);
+                    self.asm.test_r32(RAX, RAX);
+                    self.asm.jcc(CC_E, slow);
+                    self.asm.sub_ri(RAX, 1);
+                    self.asm.mov_m8_imm(R_SP, 0, VALUE_TAG_BOOL);
+                    self.asm.mov_m8_r(R_SP, 8, RAX);
                     self.asm.add_ri(R_SP, VAL_SIZE);
                 } else if self
                     .emit_numeric_binary(operator, R_REGS, loff, R_REGS, roff, R_SP, 0, slow)
@@ -6232,6 +7058,17 @@ impl<'a> Compiler<'a> {
                 self.emit_check_helper_status();
                 self.block_start = next_pc;
             }
+            Op::TailCallMethod(count) => {
+                self.emit_safepoint_inline(op_pc, op_pc, false);
+                self.asm.mov_mem_r(R_CTX, OFF_CTX_SP, R_SP);
+                self.asm.mov_rr(RDI, R_CTX);
+                self.asm.mov_ri32(RSI, count as u32);
+                self.asm.mov_ri32(RDX, op_pc as u32);
+                self.asm.lea_rip_label(RCX, next_label);
+                self.asm.call_abs(helper_tail_call as *const () as usize);
+                self.emit_check_helper_status();
+                self.block_start = next_pc;
+            }
             Op::Return => {
                 self.asm.mov_mem_r(R_CTX, OFF_CTX_SP, R_SP);
                 self.asm.mov_rr(RDI, R_CTX);
@@ -6586,7 +7423,7 @@ impl<'a> JitCallbackSession<'a> {
         expected_calls: usize,
     ) -> Option<Self> {
         let code = &closure.code;
-        if code.fast_call != 1 {
+        if !rt.extra_realms.is_empty() || code.fast_call != 1 {
             return None;
         }
         let marker = 0u8;

@@ -312,15 +312,23 @@ impl<T> Slab<T> {
         self.entry_if_alive(index, epoch).is_some()
     }
 
-    #[inline]
+    #[inline(always)]
     fn mark_entry(&self, index: u32, epoch: u32) -> Option<*const Entry<T>> {
-        let entry = self.entry_if_alive(index, epoch)?;
-        let meta = unsafe { (*entry).meta.get() };
-        if (meta & META_MARKED) != 0 {
+        let chunk = (index as usize) >> CHUNK_SHIFT;
+        let offset = (index as usize) & CHUNK_MASK;
+        let chunks = unsafe { &*self.chunks.get() };
+        let base = *chunks.get(chunk)?;
+        if base.is_null() {
             return None;
         }
-        unsafe { (*entry).meta.set(meta | META_MARKED) };
-        Some(entry)
+        let entry = unsafe { base.add(offset) };
+        let meta = unsafe { (*entry).meta.get() };
+        if (meta & (META_ALIVE | META_MARKED | META_GEN_MASK)) == (META_ALIVE | epoch) {
+            unsafe { (*entry).meta.set(meta | META_MARKED) };
+            Some(entry)
+        } else {
+            None
+        }
     }
 
     #[inline]
@@ -1184,7 +1192,7 @@ impl Tracer {
         self.seen_rc.insert(Rc::as_ptr(rc) as *const () as usize)
     }
 
-    #[inline]
+    #[inline(always)]
     pub(super) fn mark_object(&mut self, handle: ObjectHandle) {
         let (heap_id, epoch, index) = unpack_handle(handle.0);
         if heap_id != self.heap_id {
@@ -1196,7 +1204,7 @@ impl Tracer {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub(super) fn mark_array(&mut self, handle: ArrayHandle) {
         let (heap_id, epoch, index) = unpack_handle(handle.0);
         if heap_id != self.heap_id {
@@ -1208,7 +1216,7 @@ impl Tracer {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub(super) fn mark_scope(&mut self, handle: ScopeRef) {
         let (heap_id, epoch, index) = unpack_handle(handle.0);
         if heap_id != self.heap_id {
@@ -1229,18 +1237,22 @@ impl Tracer {
         unsafe { (*self.heap).objects.is_marked(index, epoch) }
     }
 
-    #[inline]
+    #[inline(always)]
     pub(super) fn trace_slot(&mut self, slot: &Slot) {
         match slot {
             Slot::Data(value) => self.trace_value(value),
-            Slot::Accessor(accessors) => {
-                if let Some(get) = &accessors.get {
-                    self.trace_value(get);
-                }
-                if let Some(set) = &accessors.set {
-                    self.trace_value(set);
-                }
-            }
+            Slot::Accessor(accessors) => self.trace_accessor_slow(accessors),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn trace_accessor_slow(&mut self, accessors: &super::object::Accessors) {
+        if let Some(get) = &accessors.get {
+            self.trace_value(get);
+        }
+        if let Some(set) = &accessors.set {
+            self.trace_value(set);
         }
     }
 
@@ -1250,6 +1262,7 @@ impl Tracer {
         }
     }
 
+    #[inline(always)]
     pub(super) fn trace_element(&mut self, handle: &ElementHandle) {
         self.mark_object(handle.object.clone());
     }
@@ -2083,9 +2096,19 @@ impl ScriptRuntime {
                 heap.objects.entry_if_alive(index, epoch).is_some()
             });
         }
+        {
+            let mut realm_map = self.realm_of_object.borrow_mut();
+            if !realm_map.is_empty() {
+                realm_map.retain(|handle, _| {
+                    let (_, epoch, index) = unpack_handle(handle.0);
+                    heap.objects.entry_if_alive(index, epoch).is_some()
+                });
+            }
+        }
         let survivors = heap.live_count();
         heap.allocs_since_gc.set(0);
-        heap.gc_threshold.set(survivors.max(MINIMUM_THRESHOLD));
+        heap.gc_threshold
+            .set(survivors.saturating_mul(2).max(MINIMUM_THRESHOLD));
 
         for collection in weak_maps {
             if let Ok(mut collection) = collection.try_borrow_mut() {

@@ -709,7 +709,6 @@ struct NodeHandle {
 
 // the global bindings: var and function declarations of classic scripts, top-level let and
 // const, and the host globals
-#[derive(Default)]
 struct Environment {
     values: HashMap<String, Value>,
     // the global object's accessors and data properties with other attributes than a
@@ -719,6 +718,26 @@ struct Environment {
     lexicals: HashSet<String>,
     // the built-in constructors and namespaces among the values, which are not enumerable
     hidden: HashSet<String>,
+    extensible: bool,
+}
+
+impl Default for Environment {
+    fn default() -> Self {
+        Self {
+            values: HashMap::default(),
+            accessors: HashMap::default(),
+            lexicals: HashSet::default(),
+            hidden: HashSet::default(),
+            extensible: true,
+        }
+    }
+}
+
+type RealmSlot = Option<(Box<Intrinsics>, Rc<RefCell<Environment>>)>;
+
+struct ExtraRealm {
+    global_object: ObjectHandle,
+    roots: Vec<ObjectHandle>,
 }
 
 impl Environment {
@@ -730,6 +749,7 @@ impl Environment {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DynamicImportType {
     Json,
+    Text,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -773,7 +793,12 @@ pub struct ScriptRuntime {
     resource_provider: Option<Rc<dyn ResourceProvider>>,
     base_url: Option<AppUrl>,
     global: Rc<RefCell<Environment>>,
-    intrinsics: Intrinsics,
+    intrinsics: Box<Intrinsics>,
+    active_realm: u16,
+    realm_slots: Vec<RealmSlot>,
+    extra_realms: Vec<ExtraRealm>,
+    realm_of_object: RefCell<HashMap<ObjectHandle, u16>>,
+    has_proxies: bool,
     location: LocationHandle,
     history: HistoryHandle,
     event_listeners: HashMap<ListenerTarget, Vec<events::Listener>>,
@@ -1239,6 +1264,16 @@ impl ModuleSourceLoader for RuntimeModuleLoader<'_> {
 #[derive(Clone)]
 pub(crate) struct ModuleNamespace {
     values: BTreeMap<String, Value>,
+    object: Rc<RefCell<Option<Value>>>,
+}
+
+impl ModuleNamespace {
+    fn new(values: BTreeMap<String, Value>) -> Self {
+        Self {
+            values,
+            object: Rc::new(RefCell::new(None)),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -1749,6 +1784,8 @@ struct Microtask {
 enum MicrotaskKind {
     // a then callback: its result resolves the derived promise
     Reaction(PromiseHandle),
+    // settle a derived promise without a handler callback in microtask order
+    Settle(PromiseHandle, PromiseOutcome),
     // a thenable's then method adopting into a promise; a throw goes to this reject function
     Adopt(Value),
     Plain,
@@ -2026,7 +2063,12 @@ impl ScriptRuntime {
             resource_provider,
             base_url,
             global,
-            intrinsics,
+            intrinsics: Box::new(intrinsics),
+            active_realm: 0,
+            realm_slots: Vec::new(),
+            extra_realms: Vec::new(),
+            realm_of_object: RefCell::new(HashMap::default()),
+            has_proxies: false,
             location,
             history,
             event_listeners: HashMap::default(),
@@ -2667,6 +2709,7 @@ impl ScriptRuntime {
     pub fn execute(&mut self, source: &str) -> Result<(), ScriptError> {
         let _heap = heap::enter(self.heap_id);
         let script = parser::parse_script(source)?;
+        self.validate_global_declarations(&script)?;
         let code = compiler::Compiler::new(source).compile_script(&script)?;
         self.register_script(&code, "", false);
         let outcome = self.run_script_code(code);
@@ -2676,6 +2719,308 @@ impl ScriptRuntime {
         outcome?;
         self.drain_microtasks()?;
         self.pump_workers().map(|_| ())
+    }
+
+    // exposes a multi-realm host object ($262) for ECMAScript conformance suites
+    pub fn install_test262_host(&mut self) {
+        let _heap = heap::enter(self.heap_id);
+        let host = self.build_host_realm_object(0, Value::Window);
+        self.global
+            .borrow_mut()
+            .values
+            .insert("$262".to_string(), host);
+    }
+
+    fn global_this_value(&self) -> Value {
+        if self.active_realm == 0 {
+            Value::Window
+        } else {
+            Value::Object(
+                self.extra_realms[(self.active_realm - 1) as usize]
+                    .global_object
+                    .clone(),
+            )
+        }
+    }
+
+    fn active_global_object(&self) -> Option<ObjectHandle> {
+        if self.active_realm == 0 {
+            None
+        } else {
+            Some(
+                self.extra_realms[(self.active_realm - 1) as usize]
+                    .global_object
+                    .clone(),
+            )
+        }
+    }
+
+    fn object_realm(&self, object: &ObjectHandle) -> u16 {
+        if self.extra_realms.is_empty() {
+            0
+        } else {
+            self.realm_of_object
+                .borrow()
+                .get(object)
+                .copied()
+                .unwrap_or(0)
+        }
+    }
+
+    fn tag_object_realm(&self, object: &ObjectHandle) {
+        if self.active_realm != 0 {
+            self.realm_of_object
+                .borrow_mut()
+                .insert(object.clone(), self.active_realm);
+        }
+    }
+
+    fn intrinsics_of(&self, realm: u16) -> &Intrinsics {
+        if realm == self.active_realm {
+            &self.intrinsics
+        } else {
+            &self.realm_slots[realm as usize]
+                .as_ref()
+                .expect("inactive realm slot must be populated")
+                .0
+        }
+    }
+
+    fn switch_realm(&mut self, target: u16) -> u16 {
+        let prev = self.active_realm;
+        if prev == target {
+            return prev;
+        }
+        let (next_intrinsics, next_global) = self.realm_slots[target as usize]
+            .take()
+            .expect("inactive realm slot must be populated");
+        let prev_intrinsics = std::mem::replace(&mut self.intrinsics, next_intrinsics);
+        let prev_global = std::mem::replace(&mut self.global, next_global);
+        self.realm_slots[prev as usize] = Some((prev_intrinsics, prev_global));
+        self.active_realm = target;
+        prev
+    }
+
+    fn with_realm<T>(&mut self, target: u16, f: impl FnOnce(&mut Self) -> T) -> T {
+        let prev = self.switch_realm(target);
+        let result = f(self);
+        self.switch_realm(prev);
+        result
+    }
+
+    fn make_array(&self, values: Vec<Value>) -> Value {
+        let array = Self::new_array(values);
+        if self.active_realm != 0
+            && let Value::Array(handle) = &array
+        {
+            handle.borrow_mut().extra_mut().prototype =
+                Some(Some(self.intrinsics.array_prototype.clone()));
+        }
+        array
+    }
+
+    fn build_host_realm_object(&self, realm_id: u16, global_value: Value) -> Value {
+        let intrinsics = self.intrinsics_of(realm_id);
+        let fn_proto = intrinsics.function_prototype.clone();
+        let obj_proto = intrinsics.object_prototype.clone();
+        let make_fn = |native: Native, name: &str, len: u32| -> Value {
+            let mut obj = JsObject::with_prototype(
+                Some(fn_proto.clone()),
+                object::ObjectClass::Native(Rc::new(native)),
+            );
+            obj.define(
+                "length".to_string(),
+                object::Property {
+                    writable: false,
+                    ..object::Property::hidden(Value::Number(f64::from(len)))
+                },
+            );
+            obj.define(
+                "name".to_string(),
+                object::Property {
+                    writable: false,
+                    ..object::Property::hidden(Value::String(name.to_string().into()))
+                },
+            );
+            let handle = object::new_object(obj);
+            if realm_id != 0 {
+                self.realm_of_object
+                    .borrow_mut()
+                    .insert(handle.clone(), realm_id);
+            }
+            Value::Object(handle)
+        };
+        let agent = object::new_object(JsObject::with_prototype(
+            Some(obj_proto.clone()),
+            object::ObjectClass::Ordinary,
+        ));
+        let mut host = JsObject::with_prototype(Some(obj_proto), object::ObjectClass::Ordinary);
+        host.define("global".to_string(), object::Property::data(global_value));
+        host.define(
+            "gc".to_string(),
+            object::Property::data(make_fn(Native::HostGc, "gc", 0)),
+        );
+        host.define(
+            "createRealm".to_string(),
+            object::Property::data(make_fn(Native::HostCreateRealm, "createRealm", 0)),
+        );
+        host.define(
+            "detachArrayBuffer".to_string(),
+            object::Property::data(make_fn(
+                Native::HostDetachArrayBuffer,
+                "detachArrayBuffer",
+                1,
+            )),
+        );
+        host.define(
+            "evalScript".to_string(),
+            object::Property::data(make_fn(Native::HostEvalScript(realm_id), "evalScript", 1)),
+        );
+        host.define(
+            "agent".to_string(),
+            object::Property::data(Value::Object(agent)),
+        );
+        Value::Object(object::new_object(host))
+    }
+
+    fn create_host_realm_object(&mut self) -> Value {
+        if self.realm_slots.is_empty() {
+            self.realm_slots.push(None);
+        }
+        let realm_id = self.realm_slots.len() as u16;
+        let buffer_objects = self.intrinsics.buffer_objects.clone();
+        let buffer_flags = self.intrinsics.buffer_flags.clone();
+        let (intrinsics, intrinsic_globals, mut tracked) =
+            realm::create_intrinsics_for_realm(buffer_objects, buffer_flags);
+        let global_object = object::new_object(JsObject::with_prototype(
+            Some(intrinsics.object_prototype.clone()),
+            object::ObjectClass::Ordinary,
+        ));
+        {
+            let mut global_mut = global_object.borrow_mut();
+            for (name, value) in intrinsic_globals {
+                global_mut.define(name.to_string(), object::Property::hidden(value));
+            }
+            global_mut.define(
+                "globalThis".to_string(),
+                object::Property::hidden(Value::Object(global_object.clone())),
+            );
+            for (name, value) in [
+                ("NaN", Value::Number(f64::NAN)),
+                ("Infinity", Value::Number(f64::INFINITY)),
+                ("undefined", Value::Undefined),
+            ] {
+                global_mut.define(
+                    name.to_string(),
+                    object::Property {
+                        slot: object::Slot::Data(value),
+                        enumerable: false,
+                        writable: false,
+                        configurable: false,
+                    },
+                );
+            }
+        }
+        {
+            let mut map = self.realm_of_object.borrow_mut();
+            for handle in &tracked {
+                map.insert(handle.clone(), realm_id);
+            }
+        }
+        intrinsics.collect_roots(&mut tracked);
+        self.realm_slots.push(Some((
+            Box::new(intrinsics),
+            Rc::new(RefCell::new(Environment::default())),
+        )));
+        self.extra_realms.push(ExtraRealm {
+            global_object: global_object.clone(),
+            roots: tracked,
+        });
+        self.build_host_realm_object(realm_id, Value::Object(global_object))
+    }
+
+    fn validate_global_declarations(&mut self, script: &ast::Script) -> Result<(), ScriptError> {
+        let global_target = self.global_this_value();
+        let lexicals = compiler::lexical_declarations(&script.body);
+        for (name, _) in &lexicals {
+            if self.global.borrow().lexicals.contains(&**name) {
+                return Err(self.throw_error(
+                    "SyntaxError",
+                    format!("Identifier '{name}' has already been declared"),
+                ));
+            }
+            if let Some(prop) = self.own_property_of(&global_target, name)?
+                && !prop.configurable
+            {
+                return Err(self.throw_error(
+                    "SyntaxError",
+                    format!("Identifier '{name}' has already been declared"),
+                ));
+            }
+        }
+        let mut vars = Vec::new();
+        ast::collect_var_names(&script.body, &mut vars);
+        let funcs = compiler::block_functions(&script.body);
+        let mut func_names: Vec<ast::Name> = Vec::new();
+        for func in &funcs {
+            let name = func.name.clone().expect("declarations are named");
+            if !func_names.contains(&name) {
+                func_names.push(name);
+            }
+        }
+        for name in vars.iter().chain(func_names.iter()) {
+            if self.global.borrow().lexicals.contains(&**name) {
+                return Err(self.throw_error(
+                    "SyntaxError",
+                    format!("Identifier '{name}' has already been declared"),
+                ));
+            }
+        }
+        let extensible = self.is_extensible_value(&global_target)?;
+        for name in &func_names {
+            match self.own_property_of(&global_target, name)? {
+                None => {
+                    if !extensible {
+                        return Err(self.type_error(format!(
+                            "Cannot declare global function '{name}': global object is not extensible"
+                        )));
+                    }
+                }
+                Some(prop) if !prop.configurable => {
+                    let ok = matches!(prop.slot, object::Slot::Data(_))
+                        && prop.writable
+                        && prop.enumerable;
+                    if !ok {
+                        return Err(self.type_error(format!(
+                            "Cannot declare global function '{name}': non-configurable property"
+                        )));
+                    }
+                }
+                Some(_) => {}
+            }
+        }
+        for name in &vars {
+            if func_names.contains(name) {
+                continue;
+            }
+            if self.own_property_of(&global_target, name)?.is_none() && !extensible {
+                return Err(self.type_error(format!(
+                    "Cannot declare global var '{name}': global object is not extensible"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn eval_script_value(&mut self, source: &str) -> Result<Value, ScriptError> {
+        let script = parser::parse_script(source)
+            .map_err(|error| self.throw_error("SyntaxError", error.message))?;
+        self.validate_global_declarations(&script)?;
+        let code = compiler::Compiler::new(source)
+            .compile_console_script(&script)
+            .map_err(|error| self.throw_error("SyntaxError", error.message))?;
+        self.register_script(&code, "", false);
+        self.run_script_code(code)
     }
 
     // after this many more VM instructions, running script stops without unwinding through
@@ -2814,7 +3159,14 @@ impl ScriptRuntime {
                 let value = self.parse_json(&source)?;
                 let mut values = BTreeMap::new();
                 values.insert("default".to_string(), value);
-                Ok(ModuleNamespace { values })
+                Ok(ModuleNamespace::new(values))
+            }
+            Some(DynamicImportType::Text) => {
+                let source = String::from_utf8(resource.body().to_vec())
+                    .map_err(|_| runtime_error(format!("module {} is not UTF-8", url.path())))?;
+                let mut values = BTreeMap::new();
+                values.insert("default".to_string(), Value::String(source.into()));
+                Ok(ModuleNamespace::new(values))
             }
         }
     }
@@ -10508,7 +10860,12 @@ impl ScriptRuntime {
                 kind: MicrotaskKind::Reaction(reaction.next),
             });
         } else {
-            self.settle_promise(&reaction.next, outcome);
+            self.microtasks.push_back(Microtask {
+                callback: Value::Undefined,
+                this: Value::Undefined,
+                arguments: Vec::new(),
+                kind: MicrotaskKind::Settle(reaction.next, outcome),
+            });
         }
     }
 
@@ -10584,24 +10941,35 @@ impl ScriptRuntime {
                     "microtask queue exceeded the deterministic limit",
                 ));
             }
-            self.active_microtasks.push(task.kind);
-            let prev_gc = self.gc_safepoint_allowed;
-            self.gc_safepoint_allowed = self.nested_runs == 0 && self.gc_inhibit == 0;
-            let outcome = self.call_function(task.callback, task.this, task.arguments);
-            self.gc_safepoint_allowed = prev_gc;
-            let kind = self.active_microtasks.pop().expect("active microtask");
-            match (kind, outcome) {
-                (MicrotaskKind::Reaction(next), Ok(value)) => self.resolve_promise(&next, value)?,
-                (MicrotaskKind::Reaction(next), Err(error)) => {
-                    let reason = self.take_thrown(error);
-                    self.settle_promise(&next, PromiseOutcome::Rejected(reason));
+            if let MicrotaskKind::Settle(next, outcome) = task.kind {
+                self.settle_promise(&next, outcome);
+            } else {
+                self.active_microtasks.push(task.kind);
+                let prev_gc = self.gc_safepoint_allowed;
+                self.gc_safepoint_allowed = self.nested_runs == 0 && self.gc_inhibit == 0;
+                let outcome = self.call_function(task.callback, task.this, task.arguments);
+                self.gc_safepoint_allowed = prev_gc;
+                let kind = self.active_microtasks.pop().expect("active microtask");
+                match (kind, outcome) {
+                    (MicrotaskKind::Reaction(next), Ok(value)) => {
+                        self.resolve_promise(&next, value)?
+                    }
+                    (MicrotaskKind::Reaction(next), Err(error)) => {
+                        let reason = self.take_thrown(error);
+                        self.settle_promise(&next, PromiseOutcome::Rejected(reason));
+                    }
+                    (MicrotaskKind::Adopt(reject), Err(error)) => {
+                        let reason = self.take_thrown(error);
+                        self.call_function(reject, Value::Undefined, vec![reason])?;
+                    }
+                    (MicrotaskKind::Plain, Err(error)) => self.report_exception(error),
+                    (
+                        MicrotaskKind::Adopt(_)
+                        | MicrotaskKind::Plain
+                        | MicrotaskKind::Settle(_, _),
+                        _,
+                    ) => {}
                 }
-                (MicrotaskKind::Adopt(reject), Err(error)) => {
-                    let reason = self.take_thrown(error);
-                    self.call_function(reject, Value::Undefined, vec![reason])?;
-                }
-                (MicrotaskKind::Plain, Err(error)) => self.report_exception(error),
-                (MicrotaskKind::Adopt(_) | MicrotaskKind::Plain, Ok(_)) => {}
             }
             executed += 1;
             if self.nested_runs == 0 && self.gc_inhibit == 0 && heap::gc_due(self.heap_id) {
@@ -16254,6 +16622,11 @@ impl ScriptRuntime {
             base_url: _,
             global,
             intrinsics: _,
+            active_realm: _,
+            realm_slots,
+            extra_realms,
+            realm_of_object: _,
+            has_proxies: _,
             location: _,
             history,
             event_listeners,
@@ -16424,6 +16797,21 @@ impl ScriptRuntime {
                 tracer.trace_slot(&property.slot);
             }
         }
+        for (_, env) in realm_slots.iter().flatten() {
+            let env = env.borrow();
+            for value in env.values.values() {
+                tracer.trace_value(value);
+            }
+            for property in env.accessors.values() {
+                tracer.trace_slot(&property.slot);
+            }
+        }
+        for extra in extra_realms {
+            tracer.mark_object(extra.global_object.clone());
+            for root in &extra.roots {
+                tracer.mark_object(root.clone());
+            }
+        }
         tracer.trace_value(&history.borrow().state);
         for listeners in event_listeners.values() {
             for listener in listeners {
@@ -16531,6 +16919,12 @@ impl ScriptRuntime {
             }
             match &task.kind {
                 MicrotaskKind::Reaction(promise) => tracer.trace_promise(promise),
+                MicrotaskKind::Settle(promise, outcome) => {
+                    tracer.trace_promise(promise);
+                    if let PromiseOutcome::Fulfilled(v) | PromiseOutcome::Rejected(v) = outcome {
+                        tracer.trace_value(v);
+                    }
+                }
                 MicrotaskKind::Adopt(reject) => tracer.trace_value(reject),
                 MicrotaskKind::Plain => {}
             }
@@ -16538,6 +16932,12 @@ impl ScriptRuntime {
         for kind in active_microtasks {
             match kind {
                 MicrotaskKind::Reaction(promise) => tracer.trace_promise(promise),
+                MicrotaskKind::Settle(promise, outcome) => {
+                    tracer.trace_promise(promise);
+                    if let PromiseOutcome::Fulfilled(v) | PromiseOutcome::Rejected(v) = outcome {
+                        tracer.trace_value(v);
+                    }
+                }
                 MicrotaskKind::Adopt(reject) => tracer.trace_value(reject),
                 MicrotaskKind::Plain => {}
             }
@@ -16585,6 +16985,9 @@ impl ScriptRuntime {
         for namespace in module_cache.values() {
             for value in namespace.values.values() {
                 tracer.trace_value(value);
+            }
+            if let Some(object) = namespace.object.borrow().as_ref() {
+                tracer.trace_value(object);
             }
         }
         for meta in import_metas.values() {
@@ -16651,12 +17054,13 @@ fn parse_dynamic_import_type(
     let Value::String(module_type) = module_type else {
         return Err(runtime_error("dynamic import type must be a string"));
     };
-    if &**module_type != "json" {
-        return Err(runtime_error(format!(
+    match &**module_type {
+        "json" => Ok(Some(DynamicImportType::Json)),
+        "text" => Ok(Some(DynamicImportType::Text)),
+        _ => Err(runtime_error(format!(
             "unsupported dynamic import type {module_type}"
-        )));
+        ))),
     }
-    Ok(Some(DynamicImportType::Json))
 }
 
 #[cfg(test)]
@@ -17461,7 +17865,7 @@ mod tests {
                 seen.push(delete globalThis.$state, "$state" in globalThis);
                 Object.defineProperty(globalThis, "fixed", { get: () => 1 });
                 try { fixed = 2; } catch (error) { seen.push(error instanceof TypeError); }
-                seen.push(delete globalThis.fixed);
+                try { delete globalThis.fixed; seen.push(false); } catch (error) { seen.push(error instanceof TypeError); }
                 document.getElementById("status").textContent = seen.join("|");
                 "##,
             )
@@ -17472,7 +17876,7 @@ mod tests {
             .expect("status should exist");
         assert_eq!(
             document.borrow().element_text_content(status).as_deref(),
-            Some("true|outside|typeof outside|4|4|function|9|5|false|true|false|true|false")
+            Some("true|outside|typeof outside|4|4|function|9|5|false|true|false|true|true")
         );
     }
 

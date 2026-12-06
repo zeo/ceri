@@ -270,10 +270,16 @@ impl ScriptRuntime {
             return Err(self.type_error("Promise resolver is not a function"));
         }
         let promise = Self::pending_promise();
-        if matches!(new_target, Value::Object(_)) && !self.is_intrinsic_promise(&new_target) {
-            let prototype = match self.get_property(&new_target, "prototype")? {
-                Value::Object(prototype) => prototype,
-                _ => self.intrinsics.promise_prototype.clone(),
+        if (matches!(new_target, Value::Object(_)) && !self.is_intrinsic_promise(&new_target))
+            || self.active_realm != 0
+        {
+            let default = self.intrinsics.promise_prototype.clone();
+            let prototype = if matches!(new_target, Value::Object(_))
+                && !self.is_intrinsic_promise(&new_target)
+            {
+                self.prototype_from_constructor_or(&new_target, &default)?
+            } else {
+                default
             };
             super::promise_object(&promise)
                 .borrow_mut()
