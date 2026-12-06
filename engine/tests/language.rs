@@ -3559,3 +3559,380 @@ fn errored_async_module_cycle_caches_identical_rejection_reason() {
     runtime.advance_time(1000).expect("microtasks drain");
     assert_eq!(runtime.logs().join("\n"), "true cycle-boom true");
 }
+
+#[test]
+fn es2025_modules_import_defer_attributes_and_top_level_using_work() {
+    let document = Document::parse("").expect("document");
+    let mut bundle = ResourceBundle::default();
+    let origin = AppUrl::parse(&format!("{APP_ORIGIN}/entry.mjs")).expect("entry url");
+    bundle
+        .insert(
+            "/lazy.mjs",
+            "application/javascript",
+            b"globalThis.log.push('lazy-eval'); export const x = 7;".to_vec(),
+        )
+        .expect("insert lazy");
+    bundle
+        .insert(
+            "/lazy2.mjs",
+            "application/javascript",
+            b"globalThis.log.push('lazy2-eval'); export const y = 9;".to_vec(),
+        )
+        .expect("insert lazy2");
+    bundle
+        .insert(
+            "/data.json",
+            "application/json",
+            br#"{"answer":42}"#.to_vec(),
+        )
+        .expect("insert json");
+    bundle
+        .insert("/note.txt", "text/plain", b"hello text".to_vec())
+        .expect("insert text");
+    bundle
+        .insert("/bin.dat", "application/octet-stream", vec![1, 2, 3, 4])
+        .expect("insert bytes");
+    let source = r#"
+        import defer * as lazy from "./lazy.mjs";
+        import data from "./data.json" with { type: "json" };
+        import note from "./note.txt" with { type: "text" };
+        import raw from "./bin.dat" with { type: "bytes" };
+
+        globalThis.log.push("after-imports:" + lazy[Symbol.toStringTag] + ":" + String(lazy.then));
+        globalThis.log.push("lazy.x=" + lazy.x);
+
+        const deferNs = await import.defer("./lazy2.mjs");
+        globalThis.log.push("before-lazy2:" + String(deferNs.then));
+        globalThis.log.push("lazy2.y=" + deferNs.y);
+
+        using d1 = { [Symbol.dispose]() { globalThis.log.push("disp1"); } };
+        await using d2 = { async [Symbol.asyncDispose]() { globalThis.log.push("disp2"); } };
+
+        let freezeThrew = false;
+        try { Object.freeze(lazy); } catch (e) { freezeThrew = e instanceof TypeError; }
+        globalThis.log.push(
+          "attrs:" + data.answer + ":" + note + ":" + raw.length + ":" + raw[3] + ":" + raw.buffer.immutable + ":" + freezeThrew
+        );
+    "#;
+    bundle
+        .insert(
+            "/entry.mjs",
+            "application/javascript",
+            source.as_bytes().to_vec(),
+        )
+        .expect("insert entry");
+    let mut runtime =
+        ScriptRuntime::with_resources(Rc::new(RefCell::new(document)), bundle, origin.clone());
+    runtime.execute("globalThis.log = [];").expect("init log");
+    runtime
+        .execute_module_source(source, origin)
+        .expect("module executes");
+    runtime.advance_time(1000).expect("microtasks drain");
+    runtime
+        .execute("console.log(globalThis.log.join('|'));")
+        .expect("log result");
+    assert_eq!(
+        runtime.logs().join("\n"),
+        "after-imports:Deferred Module:undefined|lazy-eval|lazy.x=7|before-lazy2:undefined|lazy2-eval|lazy2.y=9|attrs:42:hello text:4:4:true:true|disp2|disp1"
+    );
+}
+
+#[test]
+fn headers_get_set_cookie_iteration_and_request_json_work() {
+    let document = Document::parse("").expect("document");
+    let origin = AppUrl::parse(&format!("{APP_ORIGIN}/")).expect("origin");
+    let mut runtime = ScriptRuntime::with_resources(
+        Rc::new(RefCell::new(document)),
+        ResourceBundle::default(),
+        origin,
+    );
+    runtime
+        .execute(
+            r#"
+            (async () => {
+              const h = new Headers([["Set-Cookie", "a=1"], ["X-Test", "ok"], ["set-cookie", "b=2"]]);
+              h.append("Set-Cookie", "c=3");
+              const list1 = h.getSetCookie().join(",");
+              const joined = h.get("set-cookie");
+              const iter = [...h].map(([k, v]) => k + "=" + v).join(";");
+              const resp = new Response("ok", { headers: h });
+              const respCloneCookies = resp.clone().headers.getSetCookie().join(",");
+              const req = new Request("https://app.ceri.invalid/api", {
+                method: "POST",
+                headers: h,
+                body: JSON.stringify({ n: 99, tag: "ceri" }),
+              });
+              const reqClone = req.clone();
+              const parsed = await req.json();
+              const reqCloneCookies = reqClone.headers.getSetCookie().join(",");
+              h.set("Set-Cookie", "solo=9");
+              const afterSet = h.getSetCookie().join(",");
+              h.delete("set-cookie");
+              const afterDel = h.getSetCookie().length;
+              let badJson = false;
+              try {
+                await new Request("https://app.ceri.invalid/bad", { method: "POST", body: "{bad" }).json();
+              } catch (e) {
+                badJson = e instanceof SyntaxError;
+              }
+              console.log([
+                list1,
+                joined,
+                iter,
+                respCloneCookies,
+                reqCloneCookies,
+                parsed.n + ":" + parsed.tag,
+                afterSet,
+                afterDel,
+                badJson,
+              ].join("|"));
+            })();
+            "#,
+        )
+        .expect("script executes");
+    runtime.advance_time(1000).expect("microtasks drain");
+    assert_eq!(
+        runtime.logs().join("\n"),
+        "a=1,b=2,c=3|a=1, b=2, c=3|set-cookie=a=1;set-cookie=b=2;set-cookie=c=3;x-test=ok|a=1,b=2,c=3|a=1,b=2,c=3|99:ceri|solo=9|0|true"
+    );
+}
+
+#[test]
+fn structured_clone_handles_cycles_shared_buffers_regexp_dataview_and_rejects_invalid() {
+    let document = Document::parse("").expect("document");
+    let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+    runtime
+        .execute(
+            r#"
+            const shared = { v: 1 };
+            const obj = { a: shared, b: shared };
+            obj.self = obj;
+            const arr = [1];
+            arr.push(arr);
+            obj.arr = arr;
+
+            const m = new Map();
+            m.set("self", m);
+            const s = new Set();
+            s.add(s);
+            obj.m = m;
+            obj.s = s;
+
+            const re = /abc/gi;
+            re.lastIndex = 5;
+            obj.re = re;
+
+            const buf = new ArrayBuffer(8);
+            const u8 = new Uint8Array(buf, 2, 4);
+            u8[0] = 11;
+            u8[3] = 44;
+            const dv = new DataView(buf, 2, 4);
+            obj.u8 = u8;
+            obj.dv = dv;
+            obj.boxed = [new Boolean(false), new Number(7), new String("hi"), Object(10n)];
+
+            const clone = structuredClone(obj);
+            clone.u8[1] = 22;
+
+            const tbuf = new ArrayBuffer(4);
+            new Uint8Array(tbuf)[0] = 77;
+            const tclone = structuredClone(tbuf, { transfer: [tbuf] });
+
+            const imm = new ArrayBuffer(4).transferToImmutable();
+            const rejects = [
+              () => structuredClone(new WeakMap()),
+              () => structuredClone(Promise.resolve(1)),
+              () => structuredClone(new Proxy({}, {})),
+              () => structuredClone(imm, { transfer: [imm] }),
+            ].map((fn) => {
+              try { fn(); return "ok"; } catch (e) { return e.message.startsWith("DataCloneError:") ? "DataCloneError" : e.name; }
+            });
+
+            console.log([
+              clone !== obj && clone.self === clone,
+              clone.a === clone.b && clone.a !== shared,
+              clone.arr[1] === clone.arr && clone.arr !== arr,
+              clone.m.get("self") === clone.m && clone.m !== m,
+              clone.s.has(clone.s) && clone.s !== s,
+              clone.re.source + "/" + clone.re.flags + ":" + clone.re.lastIndex,
+              clone.u8.buffer === clone.dv.buffer && clone.u8.buffer !== buf,
+              clone.dv.getUint8(0) + "," + clone.dv.getUint8(1) + "," + clone.dv.getUint8(3) + ":" + dv.getUint8(1),
+              clone.boxed[0].valueOf() + ":" + clone.boxed[1].valueOf() + ":" + clone.boxed[2].valueOf() + ":" + String(clone.boxed[3].valueOf()),
+              tbuf.byteLength + ":" + new Uint8Array(tclone)[0],
+              rejects.join(","),
+            ].join("|"));
+            "#,
+        )
+        .expect("structuredClone test executes");
+    assert_eq!(
+        runtime.logs().join("\n"),
+        "true|true|true|true|true|abc/gi:0|true|11,22,44:0|false:7:hi:10|0:77|DataCloneError,DataCloneError,DataCloneError,DataCloneError"
+    );
+}
+
+#[test]
+fn subtle_crypto_hmac_and_dataview_digest_match_vectors() {
+    let document = Document::parse("").expect("document");
+    let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+    runtime
+        .execute(
+            r#"
+            (async () => {
+              const enc = (s) => new TextEncoder().encode(s);
+              const hex = (buf) => Array.from(new Uint8Array(buf), (b) => b.toString(16).padStart(2, "0")).join("");
+
+              // rfc 4231 test case 2 (hmac-sha-256)
+              const key = await crypto.subtle.importKey(
+                "raw",
+                enc("Jefe"),
+                { name: "HMAC", hash: "SHA-256" },
+                true,
+                ["sign", "verify"]
+              );
+              const sig = await crypto.subtle.sign("HMAC", key, enc("what do ya want for nothing?"));
+              const ok = await crypto.subtle.verify("HMAC", key, sig, enc("what do ya want for nothing?"));
+              const bad = await crypto.subtle.verify("HMAC", key, sig, enc("tampered"));
+
+              const rawOut = hex(await crypto.subtle.exportKey("raw", key));
+              const jwk = await crypto.subtle.exportKey("jwk", key);
+              const reimported = await crypto.subtle.importKey(
+                "jwk",
+                jwk,
+                { name: "HMAC", hash: "SHA-256" },
+                false,
+                ["verify"]
+              );
+              const jwkOk = await crypto.subtle.verify("HMAC", reimported, sig, enc("what do ya want for nothing?"));
+
+              let nonExtractRejected = false;
+              try { await crypto.subtle.exportKey("raw", reimported); } catch { nonExtractRejected = true; }
+              let usageRejected = false;
+              try { await crypto.subtle.sign("HMAC", reimported, enc("x")); } catch { usageRejected = true; }
+
+              const gen = await crypto.subtle.generateKey({ name: "HMAC", hash: "SHA-256" }, true, ["sign", "verify"]);
+              const genSig = await crypto.subtle.sign("HMAC", gen, enc("payload"));
+              const genOk = await crypto.subtle.verify("HMAC", gen, genSig, enc("payload"));
+
+              // dataview slice digest for "abc" inside "XabcY"
+              const sliceBuf = enc("XabcY").buffer;
+              const dvHash = hex(await crypto.subtle.digest("SHA-256", new DataView(sliceBuf, 1, 3)));
+
+              console.log([
+                hex(sig),
+                ok,
+                bad,
+                rawOut,
+                jwk.kty + ":" + jwk.alg,
+                jwkOk,
+                nonExtractRejected,
+                usageRejected,
+                genOk,
+                dvHash,
+              ].join("|"));
+            })();
+            "#,
+        )
+        .expect("subtle hmac test executes");
+    runtime.advance_time(1000).expect("microtasks drain");
+    assert_eq!(
+        runtime.logs().join("\n"),
+        "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843|true|false|4a656665|oct:HS256|true|true|true|true|ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+}
+
+#[test]
+fn regexp_named_backref_respects_unicode_surrogate_boundaries_and_jit_object_array_leaves() {
+    let document = Document::parse("<div id='box'><span>hi</span></div>").expect("document");
+    let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+    runtime
+        .execute(
+            r#"
+            const astral = "\u{1F600}";
+            const pairMatch = /(?<c>.)\k<c>/u.test(astral + astral);
+            const splitFail = /(?<c>.)\k<c>/u.test(astral + "\uD83D");
+
+            const nodeNameGet = Object.getOwnPropertyDescriptor(Node.prototype, "nodeName").get;
+            const firstChildGet = Object.getOwnPropertyDescriptor(Node.prototype, "firstChild").get;
+            const el = document.getElementById("box");
+            const arr = [1, NaN, -0, , "x"];
+
+            function hot(o, a, node) {
+              const k1 = Object.keys(o).join(",");
+              const k2 = Object.getOwnPropertyNames(o).join(",");
+              const c = Object.create(o);
+              const idx = a.indexOf(0) + ":" + a.indexOf(NaN) + ":" + a.indexOf(undefined);
+              const inc = a.includes(NaN) + ":" + a.includes(undefined) + ":" + a.includes("x");
+              const has = Object.prototype.hasOwnProperty.call(o, "b");
+              const tag = nodeNameGet.call(node) + ">" + nodeNameGet.call(firstChildGet.call(node));
+              return [k1, k2, Object.getPrototypeOf(c) === o, idx, inc, has, tag].join("|");
+            }
+
+            const base = { b: 2, a: 1 };
+            Object.defineProperty(base, "h", { value: 3, enumerable: false });
+            let out = "";
+            for (let i = 0; i < 40; i++) {
+              out = hot(base, arr, el);
+            }
+            console.log(pairMatch + ":" + splitFail + "|" + out);
+            "#,
+        )
+        .expect("named backref and jit leaf test executes");
+    assert_eq!(
+        runtime.logs().join("\n"),
+        "true:false|b,a|b,a,h|true|2:-1:-1|true:true:true|true|DIV>SPAN"
+    );
+}
+
+#[test]
+fn structured_clone_separates_object_and_array_pools_and_rejects_sab_transfer() {
+    let document = Document::parse("").expect("document");
+    let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+    runtime
+        .execute(
+            r#"
+            const objs = [];
+            for (let i = 0; i < 600; i++) {
+              objs.push({ kind: "obj", i });
+            }
+            const arrs = [];
+            for (let i = 0; i < 3000; i++) {
+              arrs.push([i, i + 1]);
+            }
+            const cloned = structuredClone({
+              objs: objs.slice(0, 500),
+              arrs: arrs.slice(1500, 2500),
+            });
+            let bad = 0;
+            for (let i = 0; i < cloned.objs.length; i++) {
+              const o = cloned.objs[i];
+              if (Array.isArray(o) || o.kind !== "obj" || o.i !== i) bad++;
+            }
+            for (let i = 0; i < cloned.arrs.length; i++) {
+              const a = cloned.arrs[i];
+              if (!Array.isArray(a) || a[0] !== 1500 + i || a[1] !== 1501 + i) bad++;
+            }
+
+            // object-to-array edge with shared pool index must not turn into a self-cycle
+            const edgeObj = { child: [10, 20] };
+            const edgeClone = structuredClone(edgeObj);
+            const edgeOk =
+              !Array.isArray(edgeClone) &&
+              Array.isArray(edgeClone.child) &&
+              edgeClone.child !== edgeClone &&
+              edgeClone.child[0] === 10 &&
+              edgeClone.child[1] === 20;
+
+            let sabTransferErr = "none";
+            try {
+              const sab = new SharedArrayBuffer(8);
+              structuredClone(sab, { transfer: [sab] });
+            } catch (e) {
+              sabTransferErr = e.message.startsWith("DataCloneError") ? "DataCloneError" : e.name;
+            }
+
+            console.log([bad, edgeOk, sabTransferErr].join("|"));
+            "#,
+        )
+        .expect("structuredClone pool isolation test executes");
+    assert_eq!(runtime.logs().join("\n"), "0|true|DataCloneError");
+}

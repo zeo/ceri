@@ -453,6 +453,25 @@ enum CloneValue {
     Set(Vec<CloneValue>),
     Bytes(Vec<u8>),
     TypedArray(typed::ElementKind, Vec<u8>),
+    TypedView {
+        kind: typed::ElementKind,
+        buffer: Box<CloneValue>,
+        byte_offset: usize,
+        byte_length: usize,
+    },
+    DataView {
+        buffer: Box<CloneValue>,
+        byte_offset: usize,
+        byte_length: usize,
+    },
+    RegExp {
+        source: String,
+        flags: String,
+    },
+    BoxedBool(bool),
+    BoxedNumber(f64),
+    BoxedString(String),
+    BoxedBigInt(String),
     BigInt(String),
     Blob {
         bytes: Vec<u8>,
@@ -469,6 +488,11 @@ enum CloneValue {
         message: String,
         code: Option<String>,
         class_name: String,
+    },
+    Ref(usize),
+    Graph {
+        nodes: Vec<CloneValue>,
+        root: Box<CloneValue>,
     },
 }
 
@@ -647,10 +671,16 @@ enum Builtin {
     StyleRemoveProperty(ElementHandle),
     Fetch,
     SubtleDigest,
+    SubtleImportKey,
+    SubtleExportKey,
+    SubtleGenerateKey,
+    SubtleSign,
+    SubtleVerify,
     CryptoGetRandomValues,
     CryptoRandomUuid,
     RequestClone(RequestHandle),
     RequestText(RequestHandle),
+    RequestJson(RequestHandle),
     RequestBytes(RequestHandle),
     RequestUint8(RequestHandle),
     RequestBlob(RequestHandle),
@@ -658,6 +688,7 @@ enum Builtin {
     HeadersAppend(HeadersHandle),
     HeadersDelete(HeadersHandle),
     HeadersGet(HeadersHandle),
+    HeadersGetSetCookie(HeadersHandle),
     HeadersHas(HeadersHandle),
     HeadersKeys(HeadersHandle),
     HeadersValues(HeadersHandle),
@@ -1027,6 +1058,9 @@ pub struct ScriptRuntime {
     bridge: Option<Box<bridge::BridgeState>>,
     module_cache: BTreeMap<String, ModuleNamespace>,
     module_errors: BTreeMap<String, Value>,
+    deferred_modules: HashMap<String, modules::DeferredModule>,
+    evaluating_modules: HashSet<String>,
+    crypto_keys: HashMap<usize, CryptoKeyData>,
     // one import.meta object per module, so what a module stores on it stays there
     import_metas: HashMap<String, ObjectHandle>,
     workers: Vec<WorkerHandle>,
@@ -1049,6 +1083,21 @@ pub(crate) trait ModuleSourceLoader {
         referrer: &AppUrl,
         reference: &str,
     ) -> Result<(AppUrl, String), ScriptError>;
+
+    fn load_module_bytes(
+        &mut self,
+        referrer: &AppUrl,
+        reference: &str,
+        kind: &ast::ImportKind,
+    ) -> Result<(AppUrl, Vec<u8>), ScriptError> {
+        if let ast::ImportKind::Unsupported(other) = kind {
+            return Err(runtime_error(format!(
+                "unsupported import attribute type '{other}'"
+            )));
+        }
+        let (url, source) = self.load_module(referrer, reference)?;
+        Ok((url, source.into_bytes()))
+    }
 }
 
 struct RuntimeModuleLoader<'a> {
@@ -1279,19 +1328,59 @@ impl ModuleSourceLoader for RuntimeModuleLoader<'_> {
             .map_err(|_| runtime_error(format!("module {} is not UTF-8", url.path())))?;
         Ok((url, source))
     }
+    fn load_module_bytes(
+        &mut self,
+        referrer: &AppUrl,
+        reference: &str,
+        kind: &ast::ImportKind,
+    ) -> Result<(AppUrl, Vec<u8>), ScriptError> {
+        if let ast::ImportKind::Unsupported(other) = kind {
+            return Err(runtime_error(format!(
+                "unsupported import attribute type '{other}'"
+            )));
+        }
+        let url = referrer
+            .resolve(reference)
+            .map_err(|error| runtime_error(error.to_string()))?;
+        permit_module(self.policies, &url)?;
+        let resource = resolve_runtime_resource(self.resources, self.provider, &url)?
+            .ok_or_else(|| runtime_error(format!("module {} was not found", url.path())))?;
+        match kind {
+            ast::ImportKind::Script if !is_javascript(&resource) => {
+                return Err(runtime_error(format!(
+                    "module {} has unsupported MIME type {}",
+                    url.path(),
+                    resource.mime_type()
+                )));
+            }
+            ast::ImportKind::Json if !is_json(&resource) => {
+                return Err(runtime_error(format!(
+                    "module {} has unsupported MIME type {}",
+                    url.path(),
+                    resource.mime_type()
+                )));
+            }
+            _ => {}
+        }
+        Ok((url, resource.body().to_vec()))
+    }
 }
 
 #[derive(Clone)]
 pub(crate) struct ModuleNamespace {
+    key: Rc<String>,
     values: BTreeMap<String, Value>,
     object: Rc<RefCell<Option<Value>>>,
+    deferred_object: Rc<RefCell<Option<Value>>>,
 }
 
 impl ModuleNamespace {
-    fn new(values: BTreeMap<String, Value>) -> Self {
+    fn with_key(key: impl Into<String>, values: BTreeMap<String, Value>) -> Self {
         Self {
+            key: Rc::new(key.into()),
             values,
             object: Rc::new(RefCell::new(None)),
+            deferred_object: Rc::new(RefCell::new(None)),
         }
     }
 }
@@ -1608,7 +1697,58 @@ impl ConstraintFlags {
 
 struct HeadersData {
     values: BTreeMap<String, String>,
+    set_cookies: Vec<String>,
     mutable: bool,
+}
+
+impl HeadersData {
+    fn append(&mut self, name: String, value: String) {
+        if name == "set-cookie" {
+            self.set_cookies.push(value.clone());
+        }
+        if let Some(existing) = self.values.get_mut(&name) {
+            existing.push_str(", ");
+            existing.push_str(&value);
+        } else {
+            self.values.insert(name, value);
+        }
+    }
+
+    fn set(&mut self, name: String, value: String) {
+        if name == "set-cookie" {
+            self.set_cookies.clear();
+            self.set_cookies.push(value.clone());
+        }
+        self.values.insert(name, value);
+    }
+
+    fn delete(&mut self, name: &str) {
+        if name == "set-cookie" {
+            self.set_cookies.clear();
+        }
+        self.values.remove(name);
+    }
+
+    fn iter_pairs(&self) -> Vec<(String, String)> {
+        let mut out = Vec::with_capacity(self.values.len() + self.set_cookies.len());
+        for (name, value) in &self.values {
+            if name == "set-cookie" && !self.set_cookies.is_empty() {
+                for cookie in &self.set_cookies {
+                    out.push((name.clone(), cookie.clone()));
+                }
+            } else {
+                out.push((name.clone(), value.clone()));
+            }
+        }
+        out
+    }
+}
+
+struct CryptoKeyData {
+    extractable: bool,
+    hash: String,
+    usages: Vec<String>,
+    bytes: Vec<u8>,
 }
 
 struct IteratorData {
@@ -2239,6 +2379,9 @@ impl ScriptRuntime {
             host_runtime_info,
             module_cache: BTreeMap::new(),
             module_errors: BTreeMap::new(),
+            deferred_modules: HashMap::default(),
+            evaluating_modules: HashSet::default(),
+            crypto_keys: HashMap::default(),
             import_metas: HashMap::default(),
             workers: Vec::new(),
             worker_sender: None,
@@ -2743,6 +2886,26 @@ impl ScriptRuntime {
         self.pump_workers().map(|_| ())
     }
 
+    pub fn execute_module_source(&mut self, source: &str, url: AppUrl) -> Result<(), ScriptError> {
+        let _heap = heap::enter(self.heap_id);
+        let policies = self.content_security_policy();
+        let resources = self.resources.clone().unwrap_or_default();
+        let provider = self.resource_provider.clone();
+        let mut loader = RuntimeModuleLoader {
+            resources: &resources,
+            provider: provider.as_deref(),
+            policies: &policies,
+        };
+        let outcome = self.execute_module_graph(source, url, &mut loader);
+        self.clear_script_origin();
+        if outcome.is_err() {
+            self.pending_exception = None;
+        }
+        outcome?;
+        self.drain_microtasks()?;
+        self.pump_workers().map(|_| ())
+    }
+
     // exposes a multi-realm host object ($262) for ECMAScript conformance suites
     pub fn install_test262_host(&mut self) {
         let _heap = heap::enter(self.heap_id);
@@ -2808,11 +2971,10 @@ impl ScriptRuntime {
         }
     }
 
-    fn switch_realm(&mut self, target: u16) -> u16 {
+    #[cold]
+    #[inline(never)]
+    fn switch_realm_slow(&mut self, target: u16) -> u16 {
         let prev = self.active_realm;
-        if prev == target {
-            return prev;
-        }
         let (next_intrinsics, next_global) = self.realm_slots[target as usize]
             .take()
             .expect("inactive realm slot must be populated");
@@ -2823,10 +2985,14 @@ impl ScriptRuntime {
         prev
     }
 
+    #[inline(always)]
     fn with_realm<T>(&mut self, target: u16, f: impl FnOnce(&mut Self) -> T) -> T {
-        let prev = self.switch_realm(target);
+        if self.active_realm == target {
+            return f(self);
+        }
+        let prev = self.switch_realm_slow(target);
         let result = f(self);
-        self.switch_realm(prev);
+        self.switch_realm_slow(prev);
         result
     }
 
@@ -3128,6 +3294,7 @@ impl ScriptRuntime {
         base_url: AppUrl,
         reference: &Value,
         attributes: Option<&Value>,
+        defer_phase: bool,
     ) -> Result<ModuleNamespace, ScriptError> {
         let reference = reference.string_value();
         let mapped = self.import_map.resolve(&reference, &base_url);
@@ -3164,7 +3331,8 @@ impl ScriptRuntime {
                     provider: provider.as_deref(),
                     policies: &policies,
                 };
-                let result = self.execute_module_graph(&source, url, &mut loader);
+                let result =
+                    self.execute_module_graph_with_phase(&source, url, &mut loader, defer_phase);
                 self.report_refusals();
                 result
             }
@@ -3176,19 +3344,31 @@ impl ScriptRuntime {
                         resource.mime_type()
                     )));
                 }
+                let key = format!("json:{url}");
+                if let Some(cached) = self.module_cache.get(&key) {
+                    return Ok(cached.clone());
+                }
                 let source = String::from_utf8(resource.body().to_vec())
                     .map_err(|_| runtime_error(format!("module {} is not UTF-8", url.path())))?;
                 let value = self.parse_json(&source)?;
                 let mut values = BTreeMap::new();
                 values.insert("default".to_string(), value);
-                Ok(ModuleNamespace::new(values))
+                let ns = ModuleNamespace::with_key(key.as_str(), values);
+                self.module_cache.insert(key, ns.clone());
+                Ok(ns)
             }
             Some(DynamicImportType::Text) => {
+                let key = format!("text:{url}");
+                if let Some(cached) = self.module_cache.get(&key) {
+                    return Ok(cached.clone());
+                }
                 let source = String::from_utf8(resource.body().to_vec())
                     .map_err(|_| runtime_error(format!("module {} is not UTF-8", url.path())))?;
                 let mut values = BTreeMap::new();
                 values.insert("default".to_string(), Value::String(source.into()));
-                Ok(ModuleNamespace::new(values))
+                let ns = ModuleNamespace::with_key(key.as_str(), values);
+                self.module_cache.insert(key, ns.clone());
+                Ok(ns)
             }
         }
     }
@@ -5198,6 +5378,11 @@ impl ScriptRuntime {
             },
             Value::SubtleCrypto => match property {
                 "digest" => Ok(Value::builtin(Builtin::SubtleDigest)),
+                "importKey" => Ok(Value::builtin(Builtin::SubtleImportKey)),
+                "exportKey" => Ok(Value::builtin(Builtin::SubtleExportKey)),
+                "generateKey" => Ok(Value::builtin(Builtin::SubtleGenerateKey)),
+                "sign" => Ok(Value::builtin(Builtin::SubtleSign)),
+                "verify" => Ok(Value::builtin(Builtin::SubtleVerify)),
                 _ => Err(runtime_error(format!(
                     "SubtleCrypto has no property {property}"
                 ))),
@@ -5799,6 +5984,7 @@ impl ScriptRuntime {
                     .unwrap_or(Value::Null)),
                 "clone" => Ok(Value::builtin(Builtin::RequestClone(request))),
                 "text" => Ok(Value::builtin(Builtin::RequestText(request))),
+                "json" => Ok(Value::builtin(Builtin::RequestJson(request))),
                 "arrayBuffer" => Ok(Value::builtin(Builtin::RequestBytes(request))),
                 "bytes" => Ok(Value::builtin(Builtin::RequestUint8(request))),
                 "blob" => Ok(Value::builtin(Builtin::RequestBlob(request))),
@@ -5809,10 +5995,11 @@ impl ScriptRuntime {
                 "append" => Ok(Value::builtin(Builtin::HeadersAppend(headers))),
                 "delete" => Ok(Value::builtin(Builtin::HeadersDelete(headers))),
                 "get" => Ok(Value::builtin(Builtin::HeadersGet(headers))),
+                "getSetCookie" => Ok(Value::builtin(Builtin::HeadersGetSetCookie(headers))),
                 "has" => Ok(Value::builtin(Builtin::HeadersHas(headers))),
                 "keys" => Ok(Value::builtin(Builtin::HeadersKeys(headers))),
                 "values" => Ok(Value::builtin(Builtin::HeadersValues(headers))),
-                "entries" => Ok(Value::builtin(Builtin::HeadersEntries(headers))),
+                "entries" | "@@iterator" => Ok(Value::builtin(Builtin::HeadersEntries(headers))),
                 "forEach" => Ok(Value::builtin(Builtin::HeadersForEach(headers))),
                 "set" => Ok(Value::builtin(Builtin::HeadersSet(headers))),
                 _ => Err(runtime_error(format!("headers has no property {property}"))),
@@ -6515,6 +6702,107 @@ impl ScriptRuntime {
         }
         let event = self.host_event(event_type, fields);
         self.deliver(&event, Value::Worker(worker.clone()), callbacks)
+    }
+
+    fn element_node_name_js(&self, handle: &ElementHandle) -> JsStr {
+        const COMMON: &[(&str, &str)] = &[
+            ("div", "DIV"),
+            ("span", "SPAN"),
+            ("tr", "TR"),
+            ("td", "TD"),
+            ("th", "TH"),
+            ("a", "A"),
+            ("p", "P"),
+            ("button", "BUTTON"),
+            ("input", "INPUT"),
+            ("li", "LI"),
+            ("ul", "UL"),
+            ("table", "TABLE"),
+            ("tbody", "TBODY"),
+            ("thead", "THEAD"),
+            ("section", "SECTION"),
+            ("header", "HEADER"),
+            ("footer", "FOOTER"),
+            ("main", "MAIN"),
+            ("label", "LABEL"),
+            ("img", "IMG"),
+            ("h1", "H1"),
+            ("h2", "H2"),
+            ("h3", "H3"),
+            ("h4", "H4"),
+            ("select", "SELECT"),
+            ("option", "OPTION"),
+            ("form", "FORM"),
+            ("nav", "NAV"),
+            ("code", "CODE"),
+            ("pre", "PRE"),
+        ];
+        thread_local! {
+            static TAG_CACHE: [JsStr; 34] = [
+                JsStr::new("DIV"),
+                JsStr::new("SPAN"),
+                JsStr::new("TR"),
+                JsStr::new("TD"),
+                JsStr::new("TH"),
+                JsStr::new("A"),
+                JsStr::new("P"),
+                JsStr::new("BUTTON"),
+                JsStr::new("INPUT"),
+                JsStr::new("LI"),
+                JsStr::new("UL"),
+                JsStr::new("TABLE"),
+                JsStr::new("TBODY"),
+                JsStr::new("THEAD"),
+                JsStr::new("SECTION"),
+                JsStr::new("HEADER"),
+                JsStr::new("FOOTER"),
+                JsStr::new("MAIN"),
+                JsStr::new("LABEL"),
+                JsStr::new("IMG"),
+                JsStr::new("H1"),
+                JsStr::new("H2"),
+                JsStr::new("H3"),
+                JsStr::new("H4"),
+                JsStr::new("SELECT"),
+                JsStr::new("OPTION"),
+                JsStr::new("FORM"),
+                JsStr::new("NAV"),
+                JsStr::new("CODE"),
+                JsStr::new("PRE"),
+                JsStr::new("#text"),
+                JsStr::new("#comment"),
+                JsStr::new("#document-fragment"),
+                JsStr::new("#document"),
+            ];
+        }
+        let document = self.document.borrow();
+        match document.kind(handle.id) {
+            Some(NodeKind::Element(element)) => {
+                if element.namespace == crate::dom::Namespace::Html {
+                    if let Some(index) = COMMON.iter().position(|(k, _)| *k == element.name) {
+                        return TAG_CACHE.with(|cache| cache[index].clone());
+                    }
+                    let bytes = element.name.as_bytes();
+                    if bytes.len() <= 32 && bytes.is_ascii() {
+                        let mut buf = [0u8; 32];
+                        for (i, &b) in bytes.iter().enumerate() {
+                            buf[i] = b.to_ascii_uppercase();
+                        }
+                        // safety: ASCII bytes remain valid UTF-8 after uppercasing
+                        let upper = unsafe { std::str::from_utf8_unchecked(&buf[..bytes.len()]) };
+                        return JsStr::new(upper);
+                    }
+                    JsStr::from(element.name.to_ascii_uppercase())
+                } else {
+                    JsStr::new(&element.name)
+                }
+            }
+            Some(NodeKind::Text(_)) => TAG_CACHE.with(|cache| cache[30].clone()),
+            Some(NodeKind::Comment(_)) => TAG_CACHE.with(|cache| cache[31].clone()),
+            Some(NodeKind::Fragment) => TAG_CACHE.with(|cache| cache[32].clone()),
+            Some(NodeKind::Document) => TAG_CACHE.with(|cache| cache[33].clone()),
+            None => JsStr::new(""),
+        }
     }
 
     fn element_node_name(&self, handle: &ElementHandle) -> String {
@@ -8268,8 +8556,10 @@ impl ScriptRuntime {
             .cloned()
             .unwrap_or(Value::Undefined)
             .resolve();
-        Ok(Value::Headers(headers_handle(
-            header_values_from_init(init)?,
+        let (values, set_cookies) = headers_parts_from_init(init)?;
+        Ok(Value::Headers(headers_handle_with_cookies(
+            values,
+            set_cookies,
             true,
         )))
     }
@@ -8280,35 +8570,48 @@ impl ScriptRuntime {
             .cloned()
             .unwrap_or(Value::Undefined)
             .resolve();
-        let (url, mut method, mut headers, mut body, mut cache_mode, mut redirect, mut signal) =
-            match input {
-                Value::Request(request) => (
+        let (
+            url,
+            mut method,
+            mut headers,
+            mut set_cookies,
+            mut body,
+            mut cache_mode,
+            mut redirect,
+            mut signal,
+        ) = match input {
+            Value::Request(request) => {
+                let h = request.headers.borrow();
+                (
                     request.url.clone(),
                     request.method.clone(),
-                    request.headers.borrow().values.clone(),
+                    h.values.clone(),
+                    h.set_cookies.clone(),
                     request_body_snapshot(&request.body)?,
                     request.cache_mode.clone(),
                     request.redirect,
                     request.signal.clone(),
-                ),
-                input => {
-                    let base_url = self.base_url.as_ref().ok_or_else(|| {
-                        runtime_error("Request is unavailable without a document URL")
-                    })?;
-                    let url = base_url
-                        .resolve(&input.string_value())
-                        .map_err(|error| runtime_error(error.to_string()))?;
-                    (
-                        url,
-                        "GET".to_string(),
-                        BTreeMap::new(),
-                        Vec::new(),
-                        ResourceCacheMode::Default,
-                        FetchRedirectMode::Follow,
-                        None,
-                    )
-                }
-            };
+                )
+            }
+            input => {
+                let base_url = self.base_url.as_ref().ok_or_else(|| {
+                    runtime_error("Request is unavailable without a document URL")
+                })?;
+                let url = base_url
+                    .resolve(&input.string_value())
+                    .map_err(|error| runtime_error(error.to_string()))?;
+                (
+                    url,
+                    "GET".to_string(),
+                    BTreeMap::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    ResourceCacheMode::Default,
+                    FetchRedirectMode::Follow,
+                    None,
+                )
+            }
+        };
         let init = arguments
             .get(1)
             .cloned()
@@ -8337,11 +8640,18 @@ impl ScriptRuntime {
                 };
             }
             if let Some(value) = init.get("headers").map(Value::resolve) {
-                headers = match value {
-                    Value::Undefined => headers,
-                    Value::Null => BTreeMap::new(),
-                    value => header_values_from_init(value)?,
-                };
+                match value {
+                    Value::Undefined => {}
+                    Value::Null => {
+                        headers = BTreeMap::new();
+                        set_cookies = Vec::new();
+                    }
+                    value => {
+                        let (vals, cookies) = headers_parts_from_init(value)?;
+                        headers = vals;
+                        set_cookies = cookies;
+                    }
+                }
             }
             if let Some(value) = init.get("body").map(Value::resolve) {
                 body = match value {
@@ -8363,7 +8673,7 @@ impl ScriptRuntime {
         }
         let normalized = ResourceRequest::new(url.clone(), method, headers, body)
             .map_err(|error| runtime_error(error.to_string()))?;
-        Ok(Value::Request(request_handle(
+        let built = request_handle(
             url,
             normalized.method().to_string(),
             normalized.headers().clone(),
@@ -8371,7 +8681,9 @@ impl ScriptRuntime {
             cache_mode,
             redirect,
             signal,
-        )))
+        );
+        built.headers.borrow_mut().set_cookies = set_cookies;
+        Ok(Value::Request(built))
     }
 
     fn construct_response(&self, arguments: Vec<Value>) -> Result<Value, ScriptError> {
@@ -8403,6 +8715,7 @@ impl ScriptRuntime {
         let mut status = 200;
         let mut status_text = String::new();
         let mut headers = BTreeMap::new();
+        let mut set_cookies = Vec::new();
         let init = match init {
             Value::Undefined | Value::Null => None,
             Value::Object(init) => Some(init),
@@ -8437,7 +8750,9 @@ impl ScriptRuntime {
             if let Some(value) = init.get("headers").map(Value::resolve)
                 && !matches!(value, Value::Undefined | Value::Null)
             {
-                headers = header_values_from_init(value)?;
+                let (vals, cookies) = headers_parts_from_init(value)?;
+                headers = vals;
+                set_cookies = cookies;
             }
         }
         let body_present = !matches!(body, Value::Undefined | Value::Null);
@@ -8459,7 +8774,7 @@ impl ScriptRuntime {
             status,
             status_text,
             mime_type,
-            headers_handle(headers, true),
+            headers_handle_with_cookies(headers, set_cookies, true),
             body,
             ResponseMetadata {
                 redirected: false,
@@ -8768,18 +9083,25 @@ impl ScriptRuntime {
             | Builtin::StructuredClone
             | Builtin::ClipboardReadText
             | Builtin::ClipboardWriteText) => self.call_builtin_blob_nodelist(builtin, arguments),
+            builtin @ (Builtin::SubtleDigest
+            | Builtin::SubtleImportKey
+            | Builtin::SubtleExportKey
+            | Builtin::SubtleGenerateKey
+            | Builtin::SubtleSign
+            | Builtin::SubtleVerify) => self.call_builtin_subtle(builtin, arguments),
             builtin @ (Builtin::Fetch
             | Builtin::CryptoGetRandomValues
             | Builtin::CryptoRandomUuid
-            | Builtin::SubtleDigest
             | Builtin::RequestClone(_)
             | Builtin::RequestText(_)
+            | Builtin::RequestJson(_)
             | Builtin::RequestBytes(_)
             | Builtin::RequestBlob(_)
             | Builtin::RequestFormData(_)
             | Builtin::HeadersAppend(_)
             | Builtin::HeadersDelete(_)
             | Builtin::HeadersGet(_)
+            | Builtin::HeadersGetSetCookie(_)
             | Builtin::HeadersHas(_)
             | Builtin::HeadersKeys(_)
             | Builtin::HeadersValues(_)
@@ -10100,6 +10422,345 @@ impl ScriptRuntime {
     }
 
     #[cfg_attr(debug_assertions, inline(never))]
+    fn call_builtin_subtle(
+        &mut self,
+        builtin: Builtin,
+        arguments: Vec<Value>,
+    ) -> Result<Value, ScriptError> {
+        let reject = |rt: &mut Self, name: &str, msg: String| {
+            Ok(Value::Promise(
+                rt.rejected_promise_value(subtle_error_value(name, msg)),
+            ))
+        };
+        match builtin {
+            Builtin::SubtleDigest => {
+                let algorithm = match subtle_algorithm_name(arguments.first()) {
+                    Ok(algorithm) => algorithm,
+                    Err(error) => return reject(self, "TypeError", error.message),
+                };
+                let bytes = match subtle_buffer_bytes(arguments.get(1)) {
+                    Ok(bytes) => bytes,
+                    Err(msg) => return reject(self, "TypeError", msg),
+                };
+                match subtle_digest(&algorithm, &bytes) {
+                    Ok(digest) => Ok(Value::Promise(
+                        self.fulfilled_promise(Value::Bytes(Rc::new(RefCell::new(digest.into())))),
+                    )),
+                    Err(error) => reject(self, "NotSupportedError", error),
+                }
+            }
+            Builtin::SubtleImportKey => {
+                let format = arguments
+                    .first()
+                    .map(Value::string_value)
+                    .unwrap_or_default();
+                let hash = match subtle_hmac_hash(arguments.get(2)) {
+                    Ok(hash) => hash,
+                    Err((name, msg)) => return reject(self, name, msg),
+                };
+                let extractable = arguments.get(3).is_some_and(Value::truthy);
+                let usages = match self.subtle_key_usages(arguments.get(4)) {
+                    Ok(usages) => usages,
+                    Err((name, msg)) => return reject(self, name, msg),
+                };
+                let key_bytes = match format.as_str() {
+                    "raw" => match subtle_buffer_bytes(arguments.get(1)) {
+                        Ok(bytes) => bytes,
+                        Err(msg) => return reject(self, "TypeError", msg),
+                    },
+                    "jwk" => match subtle_jwk_hmac_bytes(arguments.get(1), &hash, extractable) {
+                        Ok(bytes) => bytes,
+                        Err((name, msg)) => return reject(self, name, msg),
+                    },
+                    _ => {
+                        return reject(
+                            self,
+                            "NotSupportedError",
+                            format!("SubtleCrypto.importKey does not support format {format}"),
+                        );
+                    }
+                };
+                let key_obj = self.make_crypto_key(extractable, hash, usages, key_bytes);
+                Ok(Value::Promise(self.fulfilled_promise(key_obj)))
+            }
+            Builtin::SubtleExportKey => {
+                let format = arguments
+                    .first()
+                    .map(Value::string_value)
+                    .unwrap_or_default();
+                if format != "raw" && format != "jwk" {
+                    return reject(
+                        self,
+                        "NotSupportedError",
+                        format!("SubtleCrypto.exportKey does not support format {format}"),
+                    );
+                }
+                let Some(Value::Object(key_obj)) = arguments.get(1).map(Value::resolve) else {
+                    return reject(
+                        self,
+                        "TypeError",
+                        "SubtleCrypto.exportKey requires a CryptoKey".to_string(),
+                    );
+                };
+                let Some((extractable, hash, usages, bytes)) =
+                    self.crypto_keys.get(&key_obj.id()).map(|data| {
+                        (
+                            data.extractable,
+                            data.hash.clone(),
+                            data.usages.clone(),
+                            data.bytes.clone(),
+                        )
+                    })
+                else {
+                    return reject(
+                        self,
+                        "TypeError",
+                        "SubtleCrypto.exportKey requires a CryptoKey".to_string(),
+                    );
+                };
+                if !extractable {
+                    return reject(
+                        self,
+                        "InvalidAccessError",
+                        "key is not extractable".to_string(),
+                    );
+                }
+                let exported = if format == "raw" {
+                    Value::Bytes(Rc::new(RefCell::new(bytes.into())))
+                } else {
+                    let alg = subtle_jwk_hmac_alg(&hash);
+                    let k = subtle_base64url_encode(&bytes);
+                    let key_ops = Self::new_array(
+                        usages
+                            .into_iter()
+                            .map(|u| Value::String(u.into()))
+                            .collect(),
+                    );
+                    self.object_from_entries(vec![
+                        ("kty".to_string(), Value::String("oct".into())),
+                        ("k".to_string(), Value::String(k.into())),
+                        ("alg".to_string(), Value::String(alg.into())),
+                        ("ext".to_string(), Value::Bool(true)),
+                        ("key_ops".to_string(), key_ops),
+                    ])
+                };
+                Ok(Value::Promise(self.fulfilled_promise(exported)))
+            }
+            Builtin::SubtleGenerateKey => {
+                let hash = match subtle_hmac_hash(arguments.first()) {
+                    Ok(hash) => hash,
+                    Err((name, msg)) => return reject(self, name, msg),
+                };
+                let extractable = arguments.get(1).is_some_and(Value::truthy);
+                let usages = match self.subtle_key_usages(arguments.get(2)) {
+                    Ok(usages) => usages,
+                    Err((name, msg)) => return reject(self, name, msg),
+                };
+                let block_len = subtle_hash_block_size(&hash).unwrap_or(64);
+                let mut key_bytes = vec![0u8; block_len];
+                if let Err(err) = fill_random(&mut key_bytes) {
+                    return reject(self, "OperationError", err.to_string());
+                }
+                let key_obj = self.make_crypto_key(extractable, hash, usages, key_bytes);
+                Ok(Value::Promise(self.fulfilled_promise(key_obj)))
+            }
+            Builtin::SubtleSign => {
+                let alg = match subtle_algorithm_name(arguments.first()) {
+                    Ok(name) => name,
+                    Err(error) => return reject(self, "TypeError", error.message),
+                };
+                if alg != "HMAC" {
+                    return reject(
+                        self,
+                        "NotSupportedError",
+                        format!("SubtleCrypto.sign does not support algorithm {alg}"),
+                    );
+                }
+                let Some(Value::Object(key_obj)) = arguments.get(1).map(Value::resolve) else {
+                    return reject(
+                        self,
+                        "TypeError",
+                        "SubtleCrypto.sign requires a CryptoKey".to_string(),
+                    );
+                };
+                let Some((hash, key_bytes, can_sign)) =
+                    self.crypto_keys.get(&key_obj.id()).map(|k| {
+                        (
+                            k.hash.clone(),
+                            k.bytes.clone(),
+                            k.usages.iter().any(|u| u == "sign"),
+                        )
+                    })
+                else {
+                    return reject(
+                        self,
+                        "TypeError",
+                        "SubtleCrypto.sign requires a CryptoKey".to_string(),
+                    );
+                };
+                if !can_sign {
+                    return reject(
+                        self,
+                        "InvalidAccessError",
+                        "key does not allow sign usage".to_string(),
+                    );
+                }
+                let data = match subtle_buffer_bytes(arguments.get(2)) {
+                    Ok(bytes) => bytes,
+                    Err(msg) => return reject(self, "TypeError", msg),
+                };
+                match subtle_hmac(&hash, &key_bytes, &data) {
+                    Ok(mac) => Ok(Value::Promise(
+                        self.fulfilled_promise(Value::Bytes(Rc::new(RefCell::new(mac.into())))),
+                    )),
+                    Err(msg) => reject(self, "NotSupportedError", msg),
+                }
+            }
+            Builtin::SubtleVerify => {
+                let alg = match subtle_algorithm_name(arguments.first()) {
+                    Ok(name) => name,
+                    Err(error) => return reject(self, "TypeError", error.message),
+                };
+                if alg != "HMAC" {
+                    return reject(
+                        self,
+                        "NotSupportedError",
+                        format!("SubtleCrypto.verify does not support algorithm {alg}"),
+                    );
+                }
+                let Some(Value::Object(key_obj)) = arguments.get(1).map(Value::resolve) else {
+                    return reject(
+                        self,
+                        "TypeError",
+                        "SubtleCrypto.verify requires a CryptoKey".to_string(),
+                    );
+                };
+                let Some((hash, key_bytes, can_verify)) =
+                    self.crypto_keys.get(&key_obj.id()).map(|k| {
+                        (
+                            k.hash.clone(),
+                            k.bytes.clone(),
+                            k.usages.iter().any(|u| u == "verify"),
+                        )
+                    })
+                else {
+                    return reject(
+                        self,
+                        "TypeError",
+                        "SubtleCrypto.verify requires a CryptoKey".to_string(),
+                    );
+                };
+                if !can_verify {
+                    return reject(
+                        self,
+                        "InvalidAccessError",
+                        "key does not allow verify usage".to_string(),
+                    );
+                }
+                let signature = match subtle_buffer_bytes(arguments.get(2)) {
+                    Ok(bytes) => bytes,
+                    Err(msg) => return reject(self, "TypeError", msg),
+                };
+                let data = match subtle_buffer_bytes(arguments.get(3)) {
+                    Ok(bytes) => bytes,
+                    Err(msg) => return reject(self, "TypeError", msg),
+                };
+                match subtle_hmac(&hash, &key_bytes, &data) {
+                    Ok(expected) => {
+                        let valid = signature.len() == expected.len()
+                            && signature
+                                .iter()
+                                .zip(expected.iter())
+                                .fold(0u8, |acc, (&a, &b)| acc | (a ^ b))
+                                == 0;
+                        Ok(Value::Promise(self.fulfilled_promise(Value::Bool(valid))))
+                    }
+                    Err(msg) => reject(self, "NotSupportedError", msg),
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn subtle_key_usages(
+        &mut self,
+        value: Option<&Value>,
+    ) -> Result<Vec<String>, (&'static str, String)> {
+        let Some(value) = value.map(Value::resolve) else {
+            return Err(("TypeError", "key usages are required".to_string()));
+        };
+        let items = self
+            .iterate_to_vec(value)
+            .map_err(|e| ("TypeError", e.message))?;
+        let mut usages = Vec::new();
+        for item in items {
+            let name = item.string_value();
+            if !matches!(name.as_str(), "sign" | "verify") {
+                return Err((
+                    "SyntaxError",
+                    format!("unsupported HMAC key usage '{name}'"),
+                ));
+            }
+            if !usages.contains(&name) {
+                usages.push(name);
+            }
+        }
+        if usages.is_empty() {
+            return Err(("SyntaxError", "key usages cannot be empty".to_string()));
+        }
+        Ok(usages)
+    }
+
+    fn make_crypto_key(
+        &mut self,
+        extractable: bool,
+        hash: String,
+        usages: Vec<String>,
+        bytes: Vec<u8>,
+    ) -> Value {
+        let hash_obj = plain_object(vec![(
+            "name".to_string(),
+            Value::String(hash.clone().into()),
+        )]);
+        let alg_obj = plain_object(vec![
+            ("name".to_string(), Value::String("HMAC".into())),
+            ("hash".to_string(), hash_obj),
+            (
+                "length".to_string(),
+                Value::Number((bytes.len() * 8) as f64),
+            ),
+        ]);
+        let usages_arr = Self::new_array(
+            usages
+                .iter()
+                .map(|u| Value::String(u.clone().into()))
+                .collect(),
+        );
+        let obj = new_object(JsObject::new());
+        {
+            let mut borrowed = obj.borrow_mut();
+            borrowed.insert("type".to_string(), Value::String("secret".into()));
+            borrowed.insert("extractable".to_string(), Value::Bool(extractable));
+            borrowed.insert("algorithm".to_string(), alg_obj);
+            borrowed.insert("usages".to_string(), usages_arr);
+            borrowed.define(
+                "@@toStringTag".to_string(),
+                object::Property::hidden(Value::String("CryptoKey".into())),
+            );
+        }
+        self.crypto_keys.insert(
+            obj.id(),
+            CryptoKeyData {
+                extractable,
+                hash,
+                usages,
+                bytes,
+            },
+        );
+        Value::Object(obj)
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
     fn call_builtin_fetch_crypto_headers(
         &mut self,
         builtin: Builtin,
@@ -10155,41 +10816,26 @@ impl ScriptRuntime {
                 fill_random(&mut bytes).map_err(|error| runtime_error(error.to_string()))?;
                 Ok(Value::String(uuid_v4(bytes).into()))
             }
-            Builtin::SubtleDigest => {
-                let algorithm = match subtle_algorithm_name(arguments.first()) {
-                    Ok(algorithm) => algorithm,
-                    Err(error) => {
-                        return Ok(Value::Promise(self.rejected_promise_value(
-                            subtle_error_value("TypeError", error.message),
-                        )));
-                    }
-                };
-                let bytes = match arguments.get(1).map(Value::resolve) {
-                    Some(Value::Bytes(bytes)) => bytes.borrow().to_vec(),
-                    Some(Value::TypedArray(array)) => uint8_array_bytes(&array.borrow()),
-                    _ => {
-                        return Ok(Value::Promise(self.rejected_promise_value(
-                            subtle_error_value(
-                                "TypeError",
-                                "SubtleCrypto.digest expects an ArrayBuffer or Uint8Array",
-                            ),
-                        )));
-                    }
-                };
-                match subtle_digest(&algorithm, &bytes) {
-                    Ok(digest) => Ok(Value::Promise(
-                        self.fulfilled_promise(Value::Bytes(Rc::new(RefCell::new(digest.into())))),
-                    )),
-                    Err(error) => Ok(Value::Promise(
-                        self.rejected_promise_value(subtle_error_value("NotSupportedError", error)),
-                    )),
-                }
-            }
             Builtin::RequestClone(request) => Ok(Value::Request(clone_request(&request)?)),
             Builtin::RequestText(request) => match self.consume_request_body(&request) {
                 Ok(body) => Ok(Value::Promise(self.fulfilled_promise(Value::String(
                     String::from_utf8_lossy(&body).into_owned().into(),
                 )))),
+                Err(error) => Ok(Value::Promise(self.rejected_promise(error.message))),
+            },
+            Builtin::RequestJson(request) => match self.consume_request_body(&request) {
+                Ok(body) => match String::from_utf8(body) {
+                    Ok(text) => match self.parse_json(&text) {
+                        Ok(value) => Ok(Value::Promise(self.fulfilled_promise(value))),
+                        Err(error) => {
+                            let reason = self.take_thrown(error);
+                            Ok(Value::Promise(self.rejected_promise_value(reason)))
+                        }
+                    },
+                    Err(_) => Ok(Value::Promise(
+                        self.rejected_promise("request body is not UTF-8".to_string()),
+                    )),
+                },
                 Err(error) => Ok(Value::Promise(self.rejected_promise(error.message))),
             },
             Builtin::RequestBytes(request) => match self.consume_request_body(&request) {
@@ -10236,12 +10882,7 @@ impl ScriptRuntime {
                 if !headers.mutable {
                     return Err(runtime_error("headers are immutable"));
                 }
-                if let Some(existing) = headers.values.get_mut(&name) {
-                    existing.push_str(", ");
-                    existing.push_str(&value);
-                } else {
-                    headers.values.insert(name, value);
-                }
+                headers.append(name, value);
                 Ok(Value::Undefined)
             }
             Builtin::HeadersDelete(headers) => {
@@ -10250,7 +10891,7 @@ impl ScriptRuntime {
                 if !headers.mutable {
                     return Err(runtime_error("headers are immutable"));
                 }
-                headers.values.remove(&name);
+                headers.delete(&name);
                 Ok(Value::Undefined)
             }
             Builtin::HeadersGet(headers) => {
@@ -10263,6 +10904,14 @@ impl ScriptRuntime {
                     .map(|text| Value::String(text.into()))
                     .unwrap_or(Value::Null))
             }
+            Builtin::HeadersGetSetCookie(headers) => Ok(Self::new_array(
+                headers
+                    .borrow()
+                    .set_cookies
+                    .iter()
+                    .map(|cookie| Value::String(cookie.clone().into()))
+                    .collect(),
+            )),
             Builtin::HeadersHas(headers) => {
                 let name = normalized_header_name(&arguments)?;
                 Ok(Value::Bool(headers.borrow().values.contains_key(&name)))
@@ -10270,30 +10919,28 @@ impl ScriptRuntime {
             Builtin::HeadersKeys(headers) => Ok(iterator_value(
                 headers
                     .borrow()
-                    .values
-                    .keys()
-                    .cloned()
-                    .map(|text| Value::String(text.into()))
+                    .iter_pairs()
+                    .into_iter()
+                    .map(|(name, _)| Value::String(name.into()))
                     .collect(),
             )),
             Builtin::HeadersValues(headers) => Ok(iterator_value(
                 headers
                     .borrow()
-                    .values
-                    .values()
-                    .cloned()
-                    .map(|text| Value::String(text.into()))
+                    .iter_pairs()
+                    .into_iter()
+                    .map(|(_, value)| Value::String(value.into()))
                     .collect(),
             )),
             Builtin::HeadersEntries(headers) => Ok(iterator_value(
                 headers
                     .borrow()
-                    .values
-                    .iter()
+                    .iter_pairs()
+                    .into_iter()
                     .map(|(name, value)| {
                         Self::new_array(vec![
-                            Value::String(name.clone().into()),
-                            Value::String(value.clone().into()),
+                            Value::String(name.into()),
+                            Value::String(value.into()),
                         ])
                     })
                     .collect(),
@@ -10303,15 +10950,12 @@ impl ScriptRuntime {
                 if !is_callable(&callback) {
                     return Err(runtime_error("headers.forEach callback must be a function"));
                 }
-                let entries = headers
-                    .borrow()
-                    .values
-                    .iter()
-                    .map(|(name, value)| (name.clone(), value.clone()))
-                    .collect::<Vec<_>>();
+                let this_arg = arguments.get(1).cloned().unwrap_or(Value::Undefined);
+                let entries = headers.borrow().iter_pairs();
                 for (name, value) in entries {
-                    self.call(
+                    self.call_function(
                         callback.clone(),
+                        this_arg.clone(),
                         vec![
                             Value::String(value.into()),
                             Value::String(name.into()),
@@ -10327,7 +10971,7 @@ impl ScriptRuntime {
                 if !headers.mutable {
                     return Err(runtime_error("headers are immutable"));
                 }
-                headers.values.insert(name, value);
+                headers.set(name, value);
                 Ok(Value::Undefined)
             }
             _ => unreachable!(),
@@ -10412,7 +11056,11 @@ impl ScriptRuntime {
                 }
                 let headers = {
                     let headers = response.headers.borrow();
-                    headers_handle(headers.values.clone(), headers.mutable)
+                    headers_handle_with_cookies(
+                        headers.values.clone(),
+                        headers.set_cookies.clone(),
+                        headers.mutable,
+                    )
                 };
                 let cloned = response_data(
                     response.url.clone(),
@@ -13043,11 +13691,24 @@ impl Value {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum CloneKey {
+    Object(usize),
+    Array(usize),
+    Bytes(usize),
+    TypedArray(usize),
+    Blob(usize),
+    File(usize),
+    Error(usize),
+}
+
 struct CloneContext {
     max_bytes: usize,
     bytes: usize,
     nodes: usize,
-    active: HashSet<usize>,
+    seen: HashMap<CloneKey, usize>,
+    table: Vec<CloneValue>,
+    has_shared_or_cycle: bool,
 }
 
 impl CloneContext {
@@ -13056,7 +13717,9 @@ impl CloneContext {
             max_bytes,
             bytes: 0,
             nodes: 0,
-            active: HashSet::default(),
+            seen: HashMap::default(),
+            table: Vec::new(),
+            has_shared_or_cycle: false,
         }
     }
 
@@ -13082,17 +13745,77 @@ impl CloneContext {
         Ok(())
     }
 
-    fn enter(&mut self, pointer: usize) -> Result<(), ScriptError> {
-        if !self.active.insert(pointer) {
-            return Err(data_clone_error(
-                "cyclic values are not supported in this slice",
-            ));
+    fn lookup_or_reserve(&mut self, key: CloneKey) -> Result<Result<usize, usize>, ScriptError> {
+        if let Some(&id) = self.seen.get(&key) {
+            self.has_shared_or_cycle = true;
+            return Ok(Err(id));
         }
-        Ok(())
+        let id = self.table.len();
+        if id >= MAX_CLONE_NODES {
+            return Err(data_clone_error("maximum value node count exceeded"));
+        }
+        self.table.push(CloneValue::Undefined);
+        self.seen.insert(key, id);
+        Ok(Ok(id))
     }
+}
 
-    fn leave(&mut self, pointer: usize) {
-        self.active.remove(&pointer);
+fn unwrap_acyclic_clone(table: &mut [CloneValue], value: CloneValue) -> CloneValue {
+    match value {
+        CloneValue::Ref(id) => {
+            let inner = std::mem::replace(&mut table[id], CloneValue::Undefined);
+            unwrap_acyclic_clone(table, inner)
+        }
+        CloneValue::Array(items) => CloneValue::Array(
+            items
+                .into_iter()
+                .map(|v| unwrap_acyclic_clone(table, v))
+                .collect(),
+        ),
+        CloneValue::Object(entries) => CloneValue::Object(
+            entries
+                .into_iter()
+                .map(|(k, v)| (k, unwrap_acyclic_clone(table, v)))
+                .collect(),
+        ),
+        CloneValue::Map(entries) => CloneValue::Map(
+            entries
+                .into_iter()
+                .map(|(k, v)| {
+                    (
+                        unwrap_acyclic_clone(table, k),
+                        unwrap_acyclic_clone(table, v),
+                    )
+                })
+                .collect(),
+        ),
+        CloneValue::Set(items) => CloneValue::Set(
+            items
+                .into_iter()
+                .map(|v| unwrap_acyclic_clone(table, v))
+                .collect(),
+        ),
+        CloneValue::TypedView {
+            kind,
+            buffer,
+            byte_offset,
+            byte_length,
+        } => CloneValue::TypedView {
+            kind,
+            buffer: Box::new(unwrap_acyclic_clone(table, *buffer)),
+            byte_offset,
+            byte_length,
+        },
+        CloneValue::DataView {
+            buffer,
+            byte_offset,
+            byte_length,
+        } => CloneValue::DataView {
+            buffer: Box::new(unwrap_acyclic_clone(table, *buffer)),
+            byte_offset,
+            byte_length,
+        },
+        other => other,
     }
 }
 
@@ -13141,6 +13864,16 @@ impl ScriptRuntime {
                     "ArrayBuffer at index {index} is already detached"
                 )));
             }
+            if self.is_shared_buffer(&buffer) {
+                return Err(data_clone_error(format!(
+                    "SharedArrayBuffer at index {index} cannot be transferred"
+                )));
+            }
+            if self.is_immutable_buffer(&buffer) {
+                return Err(data_clone_error(format!(
+                    "ArrayBuffer at index {index} is immutable and cannot be transferred"
+                )));
+            }
             if buffers.iter().any(|seen| Rc::ptr_eq(seen, &buffer)) {
                 return Err(data_clone_error(format!(
                     "ArrayBuffer at index {index} is a duplicate of an earlier ArrayBuffer"
@@ -13154,7 +13887,15 @@ impl ScriptRuntime {
 
 fn clone_payload(value: &Value, max_bytes: usize) -> Result<CloneValue, ScriptError> {
     let mut context = CloneContext::new(max_bytes);
-    clone_value(value, &mut context, 0)
+    let root = clone_value(value, &mut context, 0)?;
+    if context.has_shared_or_cycle {
+        Ok(CloneValue::Graph {
+            nodes: context.table,
+            root: Box::new(root),
+        })
+    } else {
+        Ok(unwrap_acyclic_clone(&mut context.table, root))
+    }
 }
 
 fn clone_text(value: &str, context: &mut CloneContext, label: &str) -> Result<String, ScriptError> {
@@ -13165,6 +13906,263 @@ fn clone_text(value: &str, context: &mut CloneContext, label: &str) -> Result<St
     Ok(value.to_string())
 }
 
+#[cfg_attr(debug_assertions, inline(never))]
+fn clone_object_value(
+    object: &ObjectHandle,
+    context: &mut CloneContext,
+    depth: usize,
+) -> Result<CloneValue, ScriptError> {
+    let class = {
+        let borrowed = object.borrow();
+        if borrowed.is_callable() {
+            return Err(data_clone_error("value is not cloneable"));
+        }
+        borrowed.class.clone()
+    };
+    let id = match context.lookup_or_reserve(CloneKey::Object(object.id()))? {
+        Ok(id) => id,
+        Err(existing) => return Ok(CloneValue::Ref(existing)),
+    };
+    let node = match class {
+        ObjectClass::Ordinary => {
+            let properties: Vec<(String, Value)> = object
+                .borrow()
+                .iter()
+                .filter(|(k, _)| !object::is_symbol_key(k) && !object::is_private_key(k))
+                .collect();
+            properties
+                .into_iter()
+                .map(|(key, value)| {
+                    Ok((
+                        clone_text(&key, context, "object key")?,
+                        clone_value(&value, context, depth + 1)?,
+                    ))
+                })
+                .collect::<Result<Vec<_>, ScriptError>>()
+                .map(CloneValue::Object)?
+        }
+        other => clone_object_class(object, other, context, depth)?,
+    };
+    context.table[id] = node;
+    Ok(CloneValue::Ref(id))
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn clone_object_class(
+    object: &ObjectHandle,
+    class: ObjectClass,
+    context: &mut CloneContext,
+    depth: usize,
+) -> Result<CloneValue, ScriptError> {
+    Ok(match class {
+        ObjectClass::Map(collection) => {
+            let entries = collection.borrow().values();
+            entries
+                .iter()
+                .map(|(key, value)| {
+                    Ok((
+                        clone_value(key, context, depth + 1)?,
+                        clone_value(value, context, depth + 1)?,
+                    ))
+                })
+                .collect::<Result<Vec<_>, ScriptError>>()
+                .map(CloneValue::Map)?
+        }
+        ObjectClass::Set(collection) => {
+            let entries = collection.borrow().values();
+            entries
+                .iter()
+                .map(|(key, _)| clone_value(key, context, depth + 1))
+                .collect::<Result<Vec<_>, _>>()
+                .map(CloneValue::Set)?
+        }
+        ObjectClass::Date(time) => CloneValue::Date(time),
+        ObjectClass::RegExp(data) => CloneValue::RegExp {
+            source: clone_text(&data.source, context, "RegExp source")?,
+            flags: clone_text(&data.regex.flags.text(), context, "RegExp flags")?,
+        },
+        ObjectClass::DataView(view) => {
+            let (byte_offset, byte_length) = {
+                let buf = view.buffer.borrow();
+                if buf.detached {
+                    return Err(data_clone_error(
+                        "An ArrayBuffer is detached and could not be cloned",
+                    ));
+                }
+                let end = if view.tracking {
+                    buf.len()
+                } else {
+                    view.end.min(buf.len())
+                };
+                if view.start > end {
+                    return Err(data_clone_error("DataView is out of bounds"));
+                }
+                (view.start, end - view.start)
+            };
+            let buffer = clone_value(&Value::Bytes(view.buffer.clone()), context, depth + 1)?;
+            CloneValue::DataView {
+                buffer: Box::new(buffer),
+                byte_offset,
+                byte_length,
+            }
+        }
+        ObjectClass::Boolean(b) => CloneValue::BoxedBool(b),
+        ObjectClass::Number(n) => CloneValue::BoxedNumber(n),
+        ObjectClass::String(s) => {
+            CloneValue::BoxedString(clone_text(&s, context, "String object")?)
+        }
+        ObjectClass::BigInt(n) => {
+            CloneValue::BoxedBigInt(clone_text(&n.to_string_radix(10), context, "BigInt")?)
+        }
+        ObjectClass::Error => {
+            let read = |key: &str| {
+                let mut current = Some(object.clone());
+                while let Some(link) = current {
+                    let link = link.borrow();
+                    if let Some(value) = link.get(key) {
+                        return value.string_value();
+                    }
+                    current = link.explicit_prototype();
+                }
+                String::new()
+            };
+            let name = read("name");
+            let message = read("message");
+            CloneValue::Error {
+                name: clone_text(&name, context, "Error name")?,
+                message: clone_text(&message, context, "Error message")?,
+                code: None,
+                class_name: clone_text(&name, context, "Error class")?,
+            }
+        }
+        _ => return Err(data_clone_error("value is not cloneable")),
+    })
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn clone_array_value(
+    array: &ArrayHandle,
+    context: &mut CloneContext,
+    depth: usize,
+) -> Result<CloneValue, ScriptError> {
+    let id = match context.lookup_or_reserve(CloneKey::Array(array.id()))? {
+        Ok(id) => id,
+        Err(existing) => return Ok(CloneValue::Ref(existing)),
+    };
+    let values = array.borrow().clone();
+    let cloned = values
+        .iter()
+        .map(|value| clone_value(value, context, depth + 1))
+        .collect::<Result<Vec<_>, _>>()?;
+    context.table[id] = CloneValue::Array(cloned);
+    Ok(CloneValue::Ref(id))
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn clone_binary_or_error_value(
+    value: &Value,
+    context: &mut CloneContext,
+    depth: usize,
+) -> Result<CloneValue, ScriptError> {
+    match value {
+        Value::Bytes(bytes) => {
+            if bytes.borrow().detached {
+                return Err(data_clone_error(
+                    "An ArrayBuffer is detached and could not be cloned",
+                ));
+            }
+            let id = match context.lookup_or_reserve(CloneKey::Bytes(Rc::as_ptr(bytes) as usize))? {
+                Ok(id) => id,
+                Err(existing) => return Ok(CloneValue::Ref(existing)),
+            };
+            let bytes = bytes.borrow().to_vec();
+            context.account_bytes(bytes.len())?;
+            context.table[id] = CloneValue::Bytes(bytes);
+            Ok(CloneValue::Ref(id))
+        }
+        Value::TypedArray(array) => {
+            let id = match context
+                .lookup_or_reserve(CloneKey::TypedArray(Rc::as_ptr(array) as usize))?
+            {
+                Ok(id) => id,
+                Err(existing) => return Ok(CloneValue::Ref(existing)),
+            };
+            let (kind, buffer_handle, byte_offset, byte_length) = {
+                let array = array.borrow();
+                if array.buffer.borrow().detached {
+                    return Err(data_clone_error(
+                        "An ArrayBuffer is detached and could not be cloned",
+                    ));
+                }
+                let range = typed::byte_range(&array);
+                if range.end > array.buffer.borrow().len() {
+                    return Err(data_clone_error("typed array view is out of bounds"));
+                }
+                (
+                    array.kind,
+                    array.buffer.clone(),
+                    range.start,
+                    range.end - range.start,
+                )
+            };
+            let buffer = clone_value(&Value::Bytes(buffer_handle), context, depth + 1)?;
+            context.table[id] = CloneValue::TypedView {
+                kind,
+                buffer: Box::new(buffer),
+                byte_offset,
+                byte_length,
+            };
+            Ok(CloneValue::Ref(id))
+        }
+        Value::Blob(blob) => {
+            let id = match context.lookup_or_reserve(CloneKey::Blob(Rc::as_ptr(blob) as usize))? {
+                Ok(id) => id,
+                Err(existing) => return Ok(CloneValue::Ref(existing)),
+            };
+            let bytes = blob.bytes.clone();
+            context.account_bytes(bytes.len())?;
+            context.table[id] = CloneValue::Blob {
+                bytes,
+                mime_type: clone_text(&blob.mime_type, context, "Blob type")?,
+            };
+            Ok(CloneValue::Ref(id))
+        }
+        Value::File(file) => {
+            let id = match context.lookup_or_reserve(CloneKey::File(Rc::as_ptr(file) as usize))? {
+                Ok(id) => id,
+                Err(existing) => return Ok(CloneValue::Ref(existing)),
+            };
+            let bytes = file.bytes.clone();
+            context.account_bytes(bytes.len())?;
+            context.table[id] = CloneValue::File {
+                bytes,
+                mime_type: clone_text(&file.mime_type, context, "File type")?,
+                name: clone_text(&file.name, context, "File name")?,
+                last_modified: file.last_modified,
+            };
+            Ok(CloneValue::Ref(id))
+        }
+        Value::Error(error) => {
+            let id = match context.lookup_or_reserve(CloneKey::Error(Rc::as_ptr(error) as usize))? {
+                Ok(id) => id,
+                Err(existing) => return Ok(CloneValue::Ref(existing)),
+            };
+            context.table[id] = CloneValue::Error {
+                name: clone_text(&error.name, context, "Error name")?,
+                message: clone_text(&error.message, context, "Error message")?,
+                code: error
+                    .code
+                    .as_deref()
+                    .map(|value| clone_text(value, context, "Error code"))
+                    .transpose()?,
+                class_name: clone_text(&error.class_name, context, "Error class")?,
+            };
+            Ok(CloneValue::Ref(id))
+        }
+        _ => Err(data_clone_error("value is not cloneable")),
+    }
+}
+
 fn clone_value(
     value: &Value,
     context: &mut CloneContext,
@@ -13173,216 +14171,367 @@ fn clone_value(
     context.visit(depth)?;
     match value {
         Value::Binding(binding) | Value::ConstBinding(binding) => {
-            let pointer = Rc::as_ptr(binding) as usize;
-            context.enter(pointer)?;
             let value = binding.borrow().clone();
-            let result = clone_value(&value, context, depth + 1);
-            context.leave(pointer);
-            result
+            clone_value(&value, context, depth + 1)
         }
         Value::Undefined => Ok(CloneValue::Undefined),
         Value::Null => Ok(CloneValue::Null),
         Value::Bool(value) => Ok(CloneValue::Bool(*value)),
         Value::Number(value) => Ok(CloneValue::Number(*value)),
         Value::String(value) => Ok(CloneValue::String(clone_text(value, context, "string")?)),
-        Value::Object(object) => {
-            let pointer = object.id();
-            let (callable, error) = {
-                let object = object.borrow();
-                (
-                    object.is_callable(),
-                    matches!(object.class, ObjectClass::Error),
-                )
-            };
-            if callable {
-                return Err(data_clone_error("value is not cloneable"));
-            }
-            let class = object.borrow().class.clone();
-            match class {
-                ObjectClass::Map(collection) | ObjectClass::Set(collection) => {
-                    let set = matches!(object.borrow().class, ObjectClass::Set(_));
-                    context.enter(pointer)?;
-                    let entries = collection.borrow().values();
-                    let result = if set {
-                        entries
-                            .iter()
-                            .map(|(key, _)| clone_value(key, context, depth + 1))
-                            .collect::<Result<Vec<_>, _>>()
-                            .map(CloneValue::Set)
-                    } else {
-                        entries
-                            .iter()
-                            .map(|(key, value)| {
-                                Ok((
-                                    clone_value(key, context, depth + 1)?,
-                                    clone_value(value, context, depth + 1)?,
-                                ))
-                            })
-                            .collect::<Result<Vec<_>, ScriptError>>()
-                            .map(CloneValue::Map)
-                    };
-                    context.leave(pointer);
-                    return result;
-                }
-                ObjectClass::Date(time) => return Ok(CloneValue::Date(time)),
-                _ => {}
-            }
-            if error {
-                let read = |key: &str| {
-                    let mut current = Some(object.clone());
-                    while let Some(link) = current {
-                        let link = link.borrow();
-                        if let Some(value) = link.get(key) {
-                            return value.string_value();
-                        }
-                        current = link.explicit_prototype();
-                    }
-                    String::new()
-                };
-                let name = read("name");
-                let message = read("message");
-                return Ok(CloneValue::Error {
-                    name: clone_text(&name, context, "Error name")?,
-                    message: clone_text(&message, context, "Error message")?,
-                    code: None,
-                    class_name: clone_text(&name, context, "Error class")?,
-                });
-            }
-            context.enter(pointer)?;
-            let properties: Vec<(String, Value)> = object.borrow().iter().collect();
-            let result = properties
-                .into_iter()
-                .map(|(key, value)| {
-                    Ok((
-                        clone_text(&key, context, "object key")?,
-                        clone_value(&value, context, depth + 1)?,
-                    ))
-                })
-                .collect::<Result<Vec<_>, ScriptError>>();
-            context.leave(pointer);
-            result.map(CloneValue::Object)
-        }
-        Value::Array(array) => {
-            let pointer = array.id();
-            context.enter(pointer)?;
-            let values = array.borrow().clone();
-            let result = values
-                .iter()
-                .map(|value| clone_value(value, context, depth + 1))
-                .collect::<Result<Vec<_>, _>>();
-            context.leave(pointer);
-            result.map(CloneValue::Array)
-        }
-        Value::Bytes(bytes) => {
-            if bytes.borrow().detached {
-                return Err(data_clone_error(
-                    "An ArrayBuffer is detached and could not be cloned",
-                ));
-            }
-            let pointer = Rc::as_ptr(bytes) as usize;
-            context.enter(pointer)?;
-            let bytes = bytes.borrow().to_vec();
-            let result = context
-                .account_bytes(bytes.len())
-                .map(|_| CloneValue::Bytes(bytes));
-            context.leave(pointer);
-            result
-        }
-        Value::TypedArray(array) => {
-            let pointer = Rc::as_ptr(array) as usize;
-            context.enter(pointer)?;
-            let array = array.borrow();
-            let kind = array.kind;
-            let bytes = array
-                .buffer
-                .borrow()
-                .get(typed::byte_range(&array))
-                .ok_or_else(|| data_clone_error("typed array view is out of bounds"))?
-                .to_vec();
-            let result = context
-                .account_bytes(bytes.len())
-                .map(|_| CloneValue::TypedArray(kind, bytes));
-            drop(array);
-            context.leave(pointer);
-            result
-        }
-        Value::Blob(blob) => {
-            let pointer = Rc::as_ptr(blob) as usize;
-            context.enter(pointer)?;
-            let bytes = blob.bytes.clone();
-            let result = context.account_bytes(bytes.len()).and_then(|_| {
-                Ok(CloneValue::Blob {
-                    bytes,
-                    mime_type: clone_text(&blob.mime_type, context, "Blob type")?,
-                })
-            });
-            context.leave(pointer);
-            result
-        }
-        Value::File(file) => {
-            let pointer = Rc::as_ptr(file) as usize;
-            context.enter(pointer)?;
-            let bytes = file.bytes.clone();
-            let result = context.account_bytes(bytes.len()).and_then(|_| {
-                Ok(CloneValue::File {
-                    bytes,
-                    mime_type: clone_text(&file.mime_type, context, "File type")?,
-                    name: clone_text(&file.name, context, "File name")?,
-                    last_modified: file.last_modified,
-                })
-            });
-            context.leave(pointer);
-            result
-        }
-        Value::Error(error) => {
-            let pointer = Rc::as_ptr(error) as usize;
-            context.enter(pointer)?;
-            let result = (|| {
-                Ok(CloneValue::Error {
-                    name: clone_text(&error.name, context, "Error name")?,
-                    message: clone_text(&error.message, context, "Error message")?,
-                    code: error
-                        .code
-                        .as_deref()
-                        .map(|value| clone_text(value, context, "Error code"))
-                        .transpose()?,
-                    class_name: clone_text(&error.class_name, context, "Error class")?,
-                })
-            })();
-            context.leave(pointer);
-            result
-        }
+        Value::Object(object) => clone_object_value(object, context, depth),
+        Value::Array(array) => clone_array_value(array, context, depth),
+        Value::Bytes(_)
+        | Value::TypedArray(_)
+        | Value::Blob(_)
+        | Value::File(_)
+        | Value::Error(_) => clone_binary_or_error_value(value, context, depth),
         Value::Symbol(_) => Err(data_clone_error("Symbol values cannot be cloned")),
         Value::BigInt(value) => Ok(CloneValue::BigInt(value.to_string_radix(10))),
         _ => Err(data_clone_error("value is not cloneable")),
     }
 }
 
+fn clone_regexp_value(source: &str, flags: &str) -> Result<Value, ScriptError> {
+    let parsed_flags =
+        pattern::Flags::parse(flags).map_err(|_| data_clone_error("RegExp flags are invalid"))?;
+    let regex = pattern::Regex::new(source, parsed_flags)
+        .map_err(|_| data_clone_error("RegExp pattern is invalid"))?;
+    let mut obj = JsObject::with_class(ObjectClass::RegExp(Rc::new(pattern::RegExpData {
+        source: source.to_string(),
+        regex: Rc::new(regex),
+    })));
+    obj.define(
+        "lastIndex".to_string(),
+        object::Property {
+            slot: object::Slot::Data(Value::Number(0.0)),
+            enumerable: false,
+            writable: true,
+            configurable: false,
+        },
+    );
+    Ok(Value::Object(new_object(obj)))
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn alloc_clone_shell(node: &CloneValue) -> Result<Value, ScriptError> {
+    Ok(match node {
+        CloneValue::Object(_) => Value::Object(new_object(JsObject::new())),
+        CloneValue::Array(_) => Value::Array(heap::alloc_array(Vec::new().into())),
+        CloneValue::Map(_) => Value::Object(new_object(JsObject::with_class(ObjectClass::Map(
+            Rc::new(RefCell::new(collections::Collection::new(false))),
+        )))),
+        CloneValue::Set(_) => Value::Object(new_object(JsObject::with_class(ObjectClass::Set(
+            Rc::new(RefCell::new(collections::Collection::new(false))),
+        )))),
+        CloneValue::Bytes(bytes) => Value::Bytes(Rc::new(RefCell::new(bytes.clone().into()))),
+        CloneValue::Date(time) => {
+            Value::Object(new_object(JsObject::with_class(ObjectClass::Date(*time))))
+        }
+        CloneValue::RegExp { source, flags } => clone_regexp_value(source, flags)?,
+        CloneValue::BoxedBool(b) => {
+            Value::Object(new_object(JsObject::with_class(ObjectClass::Boolean(*b))))
+        }
+        CloneValue::BoxedNumber(n) => {
+            Value::Object(new_object(JsObject::with_class(ObjectClass::Number(*n))))
+        }
+        CloneValue::BoxedString(s) => Value::Object(new_object(JsObject::with_class(
+            ObjectClass::String(s.clone().into()),
+        ))),
+        CloneValue::BoxedBigInt(digits) => {
+            let bi = bigint::BigInt::parse(digits)
+                .ok_or_else(|| data_clone_error("BigInt digits are invalid"))?;
+            Value::Object(new_object(JsObject::with_class(ObjectClass::BigInt(
+                Rc::new(bi),
+            ))))
+        }
+        CloneValue::Blob { bytes, mime_type } => Value::Blob(Rc::new(BlobData {
+            bytes: bytes.clone(),
+            mime_type: mime_type.clone(),
+        })),
+        CloneValue::File {
+            bytes,
+            mime_type,
+            name,
+            last_modified,
+        } => Value::File(Rc::new(FileData {
+            bytes: bytes.clone(),
+            mime_type: mime_type.clone(),
+            name: name.clone(),
+            last_modified: *last_modified,
+        })),
+        CloneValue::Error {
+            name,
+            message,
+            code,
+            class_name,
+        } => Value::Error(Rc::new(ErrorData {
+            name: name.clone(),
+            message: message.clone(),
+            code: code.clone(),
+            class_name: class_name.clone(),
+        })),
+        CloneValue::TypedArray(kind, bytes) => {
+            let end = bytes.len();
+            typed::new_typed(*kind, Rc::new(RefCell::new(bytes.clone().into())), 0, end)
+        }
+        _ => Value::Undefined,
+    })
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn populate_clone_views(
+    nodes: &[CloneValue],
+    graph_shells: &mut [Value],
+) -> Result<(), ScriptError> {
+    for (id, node) in nodes.iter().enumerate() {
+        match node {
+            CloneValue::TypedView {
+                kind,
+                buffer,
+                byte_offset,
+                byte_length,
+            } => {
+                let Value::Bytes(buf) = (**buffer).clone().into_value_with(graph_shells)? else {
+                    return Err(data_clone_error("typed array buffer is invalid"));
+                };
+                let end = byte_offset
+                    .checked_add(*byte_length)
+                    .ok_or_else(|| data_clone_error("typed array view overflow"))?;
+                if end > buf.borrow().len() {
+                    return Err(data_clone_error("typed array view is out of bounds"));
+                }
+                graph_shells[id] = typed::new_typed(*kind, buf, *byte_offset, end);
+            }
+            CloneValue::DataView {
+                buffer,
+                byte_offset,
+                byte_length,
+            } => {
+                let Value::Bytes(buf) = (**buffer).clone().into_value_with(graph_shells)? else {
+                    return Err(data_clone_error("DataView buffer is invalid"));
+                };
+                let end = byte_offset
+                    .checked_add(*byte_length)
+                    .ok_or_else(|| data_clone_error("DataView range overflow"))?;
+                if end > buf.borrow().len() {
+                    return Err(data_clone_error("DataView is out of bounds"));
+                }
+                graph_shells[id] = Value::Object(new_object(JsObject::with_class(
+                    ObjectClass::DataView(Box::new(object::DataViewRange {
+                        buffer: buf,
+                        start: *byte_offset,
+                        end,
+                        tracking: false,
+                    })),
+                )));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn populate_clone_containers(
+    nodes: Vec<CloneValue>,
+    graph_shells: &[Value],
+) -> Result<(), ScriptError> {
+    for (id, node) in nodes.into_iter().enumerate() {
+        match node {
+            CloneValue::Object(properties) => {
+                if let Value::Object(obj) = &graph_shells[id] {
+                    for (key, value) in properties {
+                        let resolved = value.into_value_with(graph_shells)?;
+                        obj.borrow_mut().insert(key, resolved);
+                    }
+                }
+            }
+            CloneValue::Array(values) => {
+                if let Value::Array(arr) = &graph_shells[id] {
+                    let mut items = Vec::with_capacity(values.len());
+                    for value in values {
+                        items.push(value.into_value_with(graph_shells)?);
+                    }
+                    arr.borrow_mut().values = items;
+                }
+            }
+            CloneValue::Map(entries) => {
+                if let Value::Object(obj) = &graph_shells[id]
+                    && let ObjectClass::Map(collection) = obj.borrow().class.clone()
+                {
+                    for (key, value) in entries {
+                        let k = key.into_value_with(graph_shells)?;
+                        let v = value.into_value_with(graph_shells)?;
+                        collection.borrow_mut().set(k, v);
+                    }
+                }
+            }
+            CloneValue::Set(values) => {
+                if let Value::Object(obj) = &graph_shells[id]
+                    && let ObjectClass::Set(collection) = obj.borrow().class.clone()
+                {
+                    for value in values {
+                        let v = value.into_value_with(graph_shells)?;
+                        collection.borrow_mut().set(v, Value::Undefined);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn into_graph_value(nodes: Vec<CloneValue>, root: CloneValue) -> Result<Value, ScriptError> {
+    // pass 1: allocate shells for every referenced node so cycles and aliases share identity
+    let mut graph_shells = Vec::with_capacity(nodes.len());
+    for node in &nodes {
+        graph_shells.push(alloc_clone_shell(node)?);
+    }
+    // pass 1b: construct buffer views once all Bytes shells exist
+    populate_clone_views(&nodes, &mut graph_shells)?;
+    // pass 2: populate container edges so cycles point at the real shells
+    populate_clone_containers(nodes, &graph_shells)?;
+    root.into_value_with(&graph_shells)
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn into_leaf_clone_value(value: CloneValue, shells: &[Value]) -> Result<Value, ScriptError> {
+    Ok(match value {
+        CloneValue::Date(time) => {
+            Value::Object(new_object(JsObject::with_class(ObjectClass::Date(time))))
+        }
+        CloneValue::RegExp { source, flags } => clone_regexp_value(&source, &flags)?,
+        CloneValue::BoxedBool(b) => {
+            Value::Object(new_object(JsObject::with_class(ObjectClass::Boolean(b))))
+        }
+        CloneValue::BoxedNumber(n) => {
+            Value::Object(new_object(JsObject::with_class(ObjectClass::Number(n))))
+        }
+        CloneValue::BoxedString(s) => Value::Object(new_object(JsObject::with_class(
+            ObjectClass::String(s.into()),
+        ))),
+        CloneValue::BoxedBigInt(digits) => {
+            let bi = bigint::BigInt::parse(&digits)
+                .ok_or_else(|| data_clone_error("BigInt digits are invalid"))?;
+            Value::Object(new_object(JsObject::with_class(ObjectClass::BigInt(
+                Rc::new(bi),
+            ))))
+        }
+        CloneValue::Bytes(bytes) => Value::Bytes(Rc::new(RefCell::new(bytes.into()))),
+        CloneValue::BigInt(digits) => Value::BigInt(Rc::new(
+            bigint::BigInt::parse(&digits)
+                .ok_or_else(|| data_clone_error("BigInt digits are invalid"))?,
+        )),
+        CloneValue::TypedArray(kind, bytes) => {
+            let end = bytes.len();
+            typed::new_typed(kind, Rc::new(RefCell::new(bytes.into())), 0, end)
+        }
+        CloneValue::TypedView {
+            kind,
+            buffer,
+            byte_offset,
+            byte_length,
+        } => {
+            let Value::Bytes(buf) = buffer.into_value_with(shells)? else {
+                return Err(data_clone_error("typed array buffer is invalid"));
+            };
+            let end = byte_offset
+                .checked_add(byte_length)
+                .ok_or_else(|| data_clone_error("typed array view overflow"))?;
+            if end > buf.borrow().len() {
+                return Err(data_clone_error("typed array view is out of bounds"));
+            }
+            typed::new_typed(kind, buf, byte_offset, end)
+        }
+        CloneValue::DataView {
+            buffer,
+            byte_offset,
+            byte_length,
+        } => {
+            let Value::Bytes(buf) = buffer.into_value_with(shells)? else {
+                return Err(data_clone_error("DataView buffer is invalid"));
+            };
+            let end = byte_offset
+                .checked_add(byte_length)
+                .ok_or_else(|| data_clone_error("DataView range overflow"))?;
+            if end > buf.borrow().len() {
+                return Err(data_clone_error("DataView is out of bounds"));
+            }
+            Value::Object(new_object(JsObject::with_class(ObjectClass::DataView(
+                Box::new(object::DataViewRange {
+                    buffer: buf,
+                    start: byte_offset,
+                    end,
+                    tracking: false,
+                }),
+            ))))
+        }
+        CloneValue::Blob { bytes, mime_type } => {
+            Value::Blob(Rc::new(BlobData { bytes, mime_type }))
+        }
+        CloneValue::File {
+            bytes,
+            mime_type,
+            name,
+            last_modified,
+        } => Value::File(Rc::new(FileData {
+            bytes,
+            mime_type,
+            name,
+            last_modified,
+        })),
+        CloneValue::Error {
+            name,
+            message,
+            code,
+            class_name,
+        } => Value::Error(Rc::new(ErrorData {
+            name,
+            message,
+            code,
+            class_name,
+        })),
+        _ => Value::Undefined,
+    })
+}
+
 impl CloneValue {
     fn into_value(self) -> Result<Value, ScriptError> {
+        self.into_value_with(&[])
+    }
+
+    fn into_value_with(self, shells: &[Value]) -> Result<Value, ScriptError> {
         Ok(match self {
             Self::Undefined => Value::Undefined,
             Self::Null => Value::Null,
             Self::Bool(value) => Value::Bool(value),
             Self::Number(value) => Value::Number(value),
             Self::String(value) => Value::String(value.into()),
+            Self::Ref(id) => shells
+                .get(id)
+                .cloned()
+                .ok_or_else(|| data_clone_error("structured clone reference out of bounds"))?,
+            Self::Graph { nodes, root } => into_graph_value(nodes, *root)?,
             Self::Array(values) => Value::Array(heap::alloc_array(
                 values
                     .into_iter()
-                    .map(Self::into_value)
+                    .map(|v| v.into_value_with(shells))
                     .collect::<Result<Vec<_>, _>>()?
                     .into(),
             )),
             Self::Object(properties) => plain_object(
                 properties
                     .into_iter()
-                    .map(|(key, value)| Ok((key, value.into_value()?)))
+                    .map(|(key, value)| Ok((key, value.into_value_with(shells)?)))
                     .collect::<Result<Vec<_>, ScriptError>>()?,
             ),
             Self::Map(entries) => {
                 let mut collection = collections::Collection::new(false);
                 for (key, value) in entries {
-                    collection.set(key.into_value()?, value.into_value()?);
+                    collection.set(key.into_value_with(shells)?, value.into_value_with(shells)?);
                 }
                 Value::Object(new_object(JsObject::with_class(ObjectClass::Map(Rc::new(
                     RefCell::new(collection),
@@ -13391,47 +14540,13 @@ impl CloneValue {
             Self::Set(values) => {
                 let mut collection = collections::Collection::new(false);
                 for value in values {
-                    collection.set(value.into_value()?, Value::Undefined);
+                    collection.set(value.into_value_with(shells)?, Value::Undefined);
                 }
                 Value::Object(new_object(JsObject::with_class(ObjectClass::Set(Rc::new(
                     RefCell::new(collection),
                 )))))
             }
-            Self::Date(time) => {
-                Value::Object(new_object(JsObject::with_class(ObjectClass::Date(time))))
-            }
-            Self::Bytes(bytes) => Value::Bytes(Rc::new(RefCell::new(bytes.into()))),
-            Self::BigInt(digits) => Value::BigInt(Rc::new(
-                bigint::BigInt::parse(&digits)
-                    .ok_or_else(|| data_clone_error("BigInt digits are invalid"))?,
-            )),
-            Self::TypedArray(kind, bytes) => {
-                let end = bytes.len();
-                typed::new_typed(kind, Rc::new(RefCell::new(bytes.into())), 0, end)
-            }
-            Self::Blob { bytes, mime_type } => Value::Blob(Rc::new(BlobData { bytes, mime_type })),
-            Self::File {
-                bytes,
-                mime_type,
-                name,
-                last_modified,
-            } => Value::File(Rc::new(FileData {
-                bytes,
-                mime_type,
-                name,
-                last_modified,
-            })),
-            Self::Error {
-                name,
-                message,
-                code,
-                class_name,
-            } => Value::Error(Rc::new(ErrorData {
-                name,
-                message,
-                code,
-                class_name,
-            })),
+            other => into_leaf_clone_value(other, shells)?,
         })
     }
 }
@@ -13770,6 +14885,77 @@ fn write_clone_value(
                 "structured clone Error class",
             )?;
         }
+        CloneValue::RegExp { source, flags } => {
+            writer.write_u8(18);
+            writer.write_string(
+                source,
+                MAX_CLONE_STRING_BYTES,
+                "structured clone RegExp source",
+            )?;
+            writer.write_string(
+                flags,
+                MAX_CLONE_STRING_BYTES,
+                "structured clone RegExp flags",
+            )?;
+        }
+        CloneValue::DataView {
+            buffer,
+            byte_offset,
+            byte_length,
+        } => {
+            writer.write_u8(19);
+            write_clone_value(writer, buffer, depth + 1)?;
+            writer.write_u32(*byte_offset as u32);
+            writer.write_u32(*byte_length as u32);
+        }
+        CloneValue::TypedView {
+            kind,
+            buffer,
+            byte_offset,
+            byte_length,
+        } => {
+            writer.write_u8(20);
+            let index = typed::ELEMENT_KINDS
+                .iter()
+                .position(|(candidate, _)| candidate == kind)
+                .unwrap_or(0);
+            writer.write_u8(index as u8);
+            write_clone_value(writer, buffer, depth + 1)?;
+            writer.write_u32(*byte_offset as u32);
+            writer.write_u32(*byte_length as u32);
+        }
+        CloneValue::BoxedBool(b) => {
+            writer.write_u8(21);
+            writer.write_bool(*b);
+        }
+        CloneValue::BoxedNumber(n) => {
+            writer.write_u8(22);
+            writer.write_u64(n.to_bits());
+        }
+        CloneValue::BoxedString(s) => {
+            writer.write_u8(23);
+            writer.write_string(s, MAX_CLONE_STRING_BYTES, "structured clone String object")?;
+        }
+        CloneValue::BoxedBigInt(digits) => {
+            writer.write_u8(24);
+            writer.write_string(
+                digits,
+                MAX_CLONE_STRING_BYTES,
+                "structured clone BigInt object",
+            )?;
+        }
+        CloneValue::Ref(id) => {
+            writer.write_u8(25);
+            writer.write_u32(*id as u32);
+        }
+        CloneValue::Graph { nodes, root } => {
+            writer.write_u8(26);
+            writer.write_count(nodes.len(), MAX_CLONE_NODES, "structured clone graph")?;
+            for node in nodes {
+                write_clone_value(writer, node, depth + 1)?;
+            }
+            write_clone_value(writer, root, depth + 1)?;
+        }
     }
     Ok(())
 }
@@ -13946,6 +15132,60 @@ fn read_clone_value(
                 return Err(storage_invalid("structured clone BigInt is invalid"));
             }
             Ok(CloneValue::BigInt(digits))
+        }
+        18 => {
+            let source = read_clone_string(reader, context, "structured clone RegExp source")?;
+            let flags = read_clone_string(reader, context, "structured clone RegExp flags")?;
+            Ok(CloneValue::RegExp { source, flags })
+        }
+        19 => {
+            let buffer = Box::new(read_clone_value(reader, context, depth + 1)?);
+            let byte_offset = reader.read_u32()? as usize;
+            let byte_length = reader.read_u32()? as usize;
+            Ok(CloneValue::DataView {
+                buffer,
+                byte_offset,
+                byte_length,
+            })
+        }
+        20 => {
+            let index = usize::from(reader.read_u8()?);
+            let (kind, _) = *typed::ELEMENT_KINDS
+                .get(index)
+                .ok_or_else(|| storage_invalid("structured clone typed array kind is invalid"))?;
+            let buffer = Box::new(read_clone_value(reader, context, depth + 1)?);
+            let byte_offset = reader.read_u32()? as usize;
+            let byte_length = reader.read_u32()? as usize;
+            Ok(CloneValue::TypedView {
+                kind,
+                buffer,
+                byte_offset,
+                byte_length,
+            })
+        }
+        21 => Ok(CloneValue::BoxedBool(reader.read_bool()?)),
+        22 => Ok(CloneValue::BoxedNumber(f64::from_bits(reader.read_u64()?))),
+        23 => Ok(CloneValue::BoxedString(read_clone_string(
+            reader,
+            context,
+            "structured clone String object",
+        )?)),
+        24 => {
+            let digits = read_clone_string(reader, context, "structured clone BigInt object")?;
+            if bigint::BigInt::parse(&digits).is_none() {
+                return Err(storage_invalid("structured clone BigInt object is invalid"));
+            }
+            Ok(CloneValue::BoxedBigInt(digits))
+        }
+        25 => Ok(CloneValue::Ref(reader.read_u32()? as usize)),
+        26 => {
+            let count = reader.read_count(MAX_CLONE_NODES, "structured clone graph")?;
+            let mut nodes = Vec::with_capacity(count);
+            for _ in 0..count {
+                nodes.push(read_clone_value(reader, context, depth + 1)?);
+            }
+            let root = Box::new(read_clone_value(reader, context, depth + 1)?);
+            Ok(CloneValue::Graph { nodes, root })
         }
         _ => Err(storage_invalid("structured clone type tag is invalid")),
     }
@@ -14734,7 +15974,20 @@ fn valid_status_text(status_text: &str) -> bool {
 }
 
 fn headers_handle(values: BTreeMap<String, String>, mutable: bool) -> HeadersHandle {
-    Rc::new(RefCell::new(HeadersData { values, mutable }))
+    let set_cookies = values.get("set-cookie").cloned().into_iter().collect();
+    headers_handle_with_cookies(values, set_cookies, mutable)
+}
+
+fn headers_handle_with_cookies(
+    values: BTreeMap<String, String>,
+    set_cookies: Vec<String>,
+    mutable: bool,
+) -> HeadersHandle {
+    Rc::new(RefCell::new(HeadersData {
+        values,
+        set_cookies,
+        mutable,
+    }))
 }
 
 fn request_body_snapshot(body: &ResponseBodyHandle) -> Result<Vec<u8>, ScriptError> {
@@ -14746,15 +15999,18 @@ fn request_body_snapshot(body: &ResponseBodyHandle) -> Result<Vec<u8>, ScriptErr
 }
 
 fn clone_request(request: &RequestHandle) -> Result<RequestHandle, ScriptError> {
-    Ok(request_handle(
+    let headers_ref = request.headers.borrow();
+    let cloned = request_handle(
         request.url.clone(),
         request.method.clone(),
-        request.headers.borrow().values.clone(),
+        headers_ref.values.clone(),
         request_body_snapshot(&request.body)?,
         request.cache_mode.clone(),
         request.redirect,
         request.signal.clone(),
-    ))
+    );
+    cloned.headers.borrow_mut().set_cookies = headers_ref.set_cookies.clone();
+    Ok(cloned)
 }
 
 fn request_handle(
@@ -16209,6 +17465,163 @@ fn subtle_algorithm_name(value: Option<&Value>) -> Result<String, ScriptError> {
     Ok(name.to_ascii_uppercase())
 }
 
+fn subtle_buffer_bytes(value: Option<&Value>) -> Result<Vec<u8>, String> {
+    match value.map(Value::resolve) {
+        Some(Value::Bytes(bytes)) => {
+            let b = bytes.borrow();
+            if b.detached {
+                return Err("ArrayBuffer is detached".to_string());
+            }
+            Ok(b.to_vec())
+        }
+        Some(Value::TypedArray(array)) => Ok(uint8_array_bytes(&array.borrow())),
+        Some(Value::Object(obj)) => {
+            if let ObjectClass::DataView(view) = &obj.borrow().class {
+                let buf = view.buffer.borrow();
+                if buf.detached {
+                    return Err("ArrayBuffer is detached".to_string());
+                }
+                let end = if view.tracking {
+                    buf.len()
+                } else {
+                    view.end.min(buf.len())
+                };
+                if view.start > end {
+                    return Err("DataView is out of bounds".to_string());
+                }
+                Ok(buf[view.start..end].to_vec())
+            } else {
+                Err("SubtleCrypto.digest expects an ArrayBuffer or Uint8Array".to_string())
+            }
+        }
+        _ => Err("SubtleCrypto.digest expects an ArrayBuffer or Uint8Array".to_string()),
+    }
+}
+
+fn subtle_hash_block_size(hash: &str) -> Option<usize> {
+    match hash {
+        "SHA-1" | "SHA-256" => Some(64),
+        "SHA-384" | "SHA-512" => Some(128),
+        _ => None,
+    }
+}
+
+fn subtle_jwk_hmac_alg(hash: &str) -> &'static str {
+    match hash {
+        "SHA-1" => "HS1",
+        "SHA-256" => "HS256",
+        "SHA-384" => "HS384",
+        "SHA-512" => "HS512",
+        _ => "HS256",
+    }
+}
+
+fn subtle_base64url_encode(bytes: &[u8]) -> String {
+    canvas::base64(bytes)
+        .replace('+', "-")
+        .replace('/', "_")
+        .trim_end_matches('=')
+        .to_string()
+}
+
+fn subtle_base64url_decode(text: &str) -> Option<Vec<u8>> {
+    let mut standard = text.replace('-', "+").replace('_', "/");
+    while !standard.len().is_multiple_of(4) {
+        standard.push('=');
+    }
+    crate::image::decode_base64(&standard)
+}
+
+fn subtle_jwk_hmac_bytes(
+    value: Option<&Value>,
+    hash: &str,
+    extractable: bool,
+) -> Result<Vec<u8>, (&'static str, String)> {
+    let Some(Value::Object(obj)) = value.map(Value::resolve) else {
+        return Err(("TypeError", "JWK keyData must be an object".to_string()));
+    };
+    let obj = obj.borrow();
+    let kty = obj.get("kty").map(Value::string_value).unwrap_or_default();
+    if kty != "oct" {
+        return Err(("DataError", format!("HMAC JWK kty must be oct, got {kty}")));
+    }
+    if let Some(alg_val) = obj.get("alg") {
+        let alg = alg_val.string_value();
+        let expected = subtle_jwk_hmac_alg(hash);
+        if alg != expected {
+            return Err((
+                "DataError",
+                format!("HMAC JWK alg {alg} does not match {expected}"),
+            ));
+        }
+    }
+    if let Some(ext_val) = obj.get("ext")
+        && extractable
+        && !ext_val.truthy()
+    {
+        return Err((
+            "DataError",
+            "JWK ext is false for extractable key".to_string(),
+        ));
+    }
+    let Some(k_val) = obj.get("k") else {
+        return Err(("DataError", "HMAC JWK requires k".to_string()));
+    };
+    let k_str = k_val.string_value();
+    let bytes = subtle_base64url_decode(&k_str)
+        .ok_or_else(|| ("DataError", "HMAC JWK k is not valid base64url".to_string()))?;
+    if bytes.is_empty() {
+        return Err(("DataError", "HMAC JWK key must not be empty".to_string()));
+    }
+    Ok(bytes)
+}
+
+fn subtle_hmac_hash(value: Option<&Value>) -> Result<String, (&'static str, String)> {
+    let alg_name = subtle_algorithm_name(value).map_err(|e| ("TypeError", e.message))?;
+    if alg_name != "HMAC" {
+        return Err((
+            "NotSupportedError",
+            format!("SubtleCrypto does not support algorithm {alg_name}"),
+        ));
+    }
+    let Some(Value::Object(obj)) = value.map(Value::resolve) else {
+        return Err(("TypeError", "HMAC algorithm requires a hash".to_string()));
+    };
+    let hash_val = obj.borrow().get("hash").cloned();
+    let hash = subtle_algorithm_name(hash_val.as_ref()).map_err(|e| ("TypeError", e.message))?;
+    if subtle_hash_block_size(&hash).is_none() {
+        return Err((
+            "NotSupportedError",
+            format!("HMAC does not support hash {hash}"),
+        ));
+    }
+    Ok(hash)
+}
+
+fn subtle_hmac(hash: &str, key: &[u8], data: &[u8]) -> Result<Vec<u8>, String> {
+    let block_size =
+        subtle_hash_block_size(hash).ok_or_else(|| format!("HMAC does not support hash {hash}"))?;
+    let mut key_block = vec![0u8; block_size];
+    if key.len() > block_size {
+        let hashed = subtle_digest(hash, key)?;
+        key_block[..hashed.len()].copy_from_slice(&hashed);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = Vec::with_capacity(block_size + data.len());
+    for &b in &key_block {
+        inner.push(b ^ 0x36);
+    }
+    inner.extend_from_slice(data);
+    let inner_digest = subtle_digest(hash, &inner)?;
+    let mut outer = Vec::with_capacity(block_size + inner_digest.len());
+    for &b in &key_block {
+        outer.push(b ^ 0x5c);
+    }
+    outer.extend_from_slice(&inner_digest);
+    subtle_digest(hash, &outer)
+}
+
 fn subtle_digest(algorithm: &str, data: &[u8]) -> Result<Vec<u8>, String> {
     match algorithm {
         "SHA-1" => Ok(sha1_digest(data)),
@@ -16786,14 +18199,33 @@ fn normalized_header_pair(arguments: &[Value]) -> Result<(String, String), Scrip
 }
 
 fn header_values_from_init(init: Value) -> Result<BTreeMap<String, String>, ScriptError> {
+    headers_parts_from_init(init).map(|(values, _)| values)
+}
+
+fn headers_parts_from_init(
+    init: Value,
+) -> Result<(BTreeMap<String, String>, Vec<String>), ScriptError> {
+    let mut set_cookies = Vec::new();
     let values = match init.resolve() {
         Value::Undefined | Value::Null => BTreeMap::new(),
-        Value::Headers(headers) => headers.borrow().values.clone(),
-        Value::Object(object) => object
-            .borrow()
-            .iter()
-            .map(|(name, value)| (name.clone(), value.string_value()))
-            .collect(),
+        Value::Headers(headers) => {
+            let borrowed = headers.borrow();
+            set_cookies = borrowed.set_cookies.clone();
+            borrowed.values.clone()
+        }
+        Value::Object(object) => {
+            let map: BTreeMap<String, String> = object
+                .borrow()
+                .iter()
+                .map(|(name, value)| (name.clone(), value.string_value()))
+                .collect();
+            let normalized =
+                normalize_headers(map).map_err(|error| runtime_error(error.to_string()))?;
+            if let Some(cookie) = normalized.get("set-cookie") {
+                set_cookies.push(cookie.clone());
+            }
+            return Ok((normalized, set_cookies));
+        }
         Value::Array(array) => {
             let mut values: BTreeMap<String, String> = BTreeMap::new();
             for entry in array.borrow().iter() {
@@ -16811,6 +18243,9 @@ fn header_values_from_init(init: Value) -> Result<BTreeMap<String, String>, Scri
                     .into_iter()
                     .next()
                     .ok_or_else(|| runtime_error("header name is empty"))?;
+                if name == "set-cookie" {
+                    set_cookies.push(value.clone());
+                }
                 if let Some(existing) = values.get_mut(&name) {
                     existing.push_str(", ");
                     existing.push_str(&value);
@@ -16818,7 +18253,7 @@ fn header_values_from_init(init: Value) -> Result<BTreeMap<String, String>, Scri
                     values.insert(name, value);
                 }
             }
-            values
+            return Ok((values, set_cookies));
         }
         _ => {
             return Err(runtime_error(
@@ -16826,7 +18261,8 @@ fn header_values_from_init(init: Value) -> Result<BTreeMap<String, String>, Scri
             ));
         }
     };
-    normalize_headers(values).map_err(|error| runtime_error(error.to_string()))
+    let normalized = normalize_headers(values).map_err(|error| runtime_error(error.to_string()))?;
+    Ok((normalized, set_cookies))
 }
 
 fn parse_cache_mode(
@@ -17026,23 +18462,24 @@ impl ScriptRuntime {
     }
 
     fn trace_roots(&self, tracer: &mut heap::Tracer) {
+        // exhaustive field destructuring keeps new runtime fields from skipping gc tracing
         let ScriptRuntime {
             document: _,
             resources: _,
             resource_provider: _,
             base_url: _,
-            global,
+            global: _,
             intrinsics: _,
             active_realm: _,
-            realm_slots,
-            extra_realms,
+            realm_slots: _,
+            extra_realms: _,
             realm_of_object: _,
             has_proxies: _,
             location: _,
-            history,
-            event_listeners,
-            event_handlers,
-            attribute_handlers,
+            history: _,
+            event_listeners: _,
+            event_handlers: _,
+            attribute_handlers: _,
             focused_element: _,
             forced_pseudo_classes: _,
             pointer_modality: _,
@@ -17065,7 +18502,7 @@ impl ScriptRuntime {
             key_detail: _,
             key_text_suppressed: _,
             reporting_error: _,
-            selection,
+            selection: _,
             reported_selection: _,
             layout_inputs: _,
             measured: _,
@@ -17075,62 +18512,62 @@ impl ScriptRuntime {
             checked_controls: _,
             checked_version: _,
             computed_styles: _,
-            computed_style_template,
+            computed_style_template: _,
             heap_id: _,
             has_weak_refs: _,
             gc_safepoint_allowed: _,
             gc_inhibit: _,
-            temp_roots,
-            active_microtasks,
-            active_module_scopes,
-            frames,
-            vm_stack,
+            temp_roots: _,
+            active_microtasks: _,
+            active_module_scopes: _,
+            frames: _,
+            vm_stack: _,
             vm_handlers: _,
             vm_chains: _,
-            vm_pending,
-            vm_iters,
-            bound_templates,
+            vm_pending: _,
+            vm_iters: _,
+            bound_templates: _,
             frame_interval: _,
             visible: _,
             media_queries: _,
-            media_list_prototype,
-            performance,
-            visual_viewport,
-            media_devices,
-            service_workers,
-            view_transition,
+            media_list_prototype: _,
+            performance: _,
+            visual_viewport: _,
+            media_devices: _,
+            service_workers: _,
+            view_transition: _,
             reported_viewport: _,
-            performance_entries,
-            perf_observers,
+            performance_entries: _,
+            perf_observers: _,
             event_targets: _,
             next_event_target: _,
-            held_targets,
-            observers,
+            held_targets: _,
+            observers: _,
             next_observer: _,
-            xhr,
+            xhr: _,
             sockets: _,
             notices: _,
             channels: _,
-            readers,
+            readers: _,
             ports: _,
-            animations,
-            audio,
+            animations: _,
+            audio: _,
             images: _,
             object_urls: _,
-            image_loads,
+            image_loads: _,
             current_script: _,
-            media,
+            media: _,
             dialogs: _,
             top_layer: _,
             popovers: _,
             popover_toggles: _,
             hovered_node: _,
             history_activation: _,
-            custom_definitions,
+            custom_definitions: _,
             custom_states: _,
             construction_stack: _,
-            when_defined,
-            custom_registry,
+            when_defined: _,
+            custom_registry: _,
             import_map: _,
             selected_files: _,
             file_lists: _,
@@ -17138,61 +18575,64 @@ impl ScriptRuntime {
             clipboard_provider: _,
             script_dialogs: _,
             display: _,
-            screen_object,
+            screen_object: _,
             scroll_offsets: _,
             cookies: _,
             viewport: _,
             canvas_contexts: _,
-            webgl_contexts,
+            webgl_contexts: _,
             offscreen_canvases: _,
             logs: _,
             clock: _,
             next_task_id: _,
-            tasks,
-            microtasks,
-            rejections,
+            tasks: _,
+            microtasks: _,
+            rejections: _,
             pending_navigation: _,
             pending_history: _,
-            pending_exception,
+            pending_exception: _,
             iterable_callsite: _,
             nested_runs: _,
             stack_base: _,
             private_names: _,
             symbol_counter: _,
-            joining,
-            template_cache,
+            joining: _,
+            template_cache: _,
             registries: _,
-            fetches,
+            fetches: _,
             event_sources: _,
             activated_at: _,
             fullscreen_element: _,
-            font_set,
-            font_set_faces,
-            sheet_objects,
-            adopted_sheets,
-            lock_queue,
+            font_set: _,
+            font_set_faces: _,
+            sheet_objects: _,
+            adopted_sheets: _,
+            lock_queue: _,
             next_fetch_id: _,
             pattern_cache: _,
             random_state: _,
             console_depth: _,
-            inspector,
-            debugger,
+            inspector: _,
+            debugger: _,
             console_timers: _,
             console_counts: _,
             time_origin: _,
             time_zone: _,
             locale: _,
             host_runtime_info: _,
-            bridge,
-            module_cache,
-            module_errors,
-            import_metas,
-            workers,
+            bridge: _,
+            module_cache: _,
+            module_errors: _,
+            deferred_modules: _,
+            evaluating_modules: _,
+            crypto_keys: _,
+            import_metas: _,
+            workers: _,
             worker_sender: _,
             worker_script_type: _,
             worker_resource_sender: _,
             worker_resource_receiver: _,
-            node_handles,
+            node_handles: _,
             step_limit: _,
             steps: _,
             interrupted: _,
@@ -17200,8 +18640,16 @@ impl ScriptRuntime {
             orphan_recheck_at: _,
         } = self;
 
+        self.trace_roots_realms_and_events(tracer);
+        self.trace_roots_vm_and_tasks(tracer);
+        self.trace_roots_web_apis(tracer);
+        self.trace_roots_modules_and_dom(tracer);
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn trace_roots_realms_and_events(&self, tracer: &mut heap::Tracer) {
         {
-            let env = global.borrow();
+            let env = self.global.borrow();
             for value in env.values.values() {
                 tracer.trace_value(value);
             }
@@ -17209,7 +18657,7 @@ impl ScriptRuntime {
                 tracer.trace_slot(&property.slot);
             }
         }
-        for (_, env) in realm_slots.iter().flatten() {
+        for (_, env) in self.realm_slots.iter().flatten() {
             let env = env.borrow();
             for value in env.values.values() {
                 tracer.trace_value(value);
@@ -17218,112 +18666,60 @@ impl ScriptRuntime {
                 tracer.trace_slot(&property.slot);
             }
         }
-        for extra in extra_realms {
+        for extra in &self.extra_realms {
             tracer.mark_object(extra.global_object.clone());
             for root in &extra.roots {
                 tracer.mark_object(root.clone());
             }
         }
-        tracer.trace_value(&history.borrow().state);
-        for listeners in event_listeners.values() {
+        tracer.trace_value(&self.history.borrow().state);
+        for listeners in self.event_listeners.values() {
             for listener in listeners {
                 listener.trace(tracer);
             }
         }
-        for value in event_handlers.values() {
+        for value in self.event_handlers.values() {
             tracer.trace_value(value);
         }
-        for (_, value) in attribute_handlers.values() {
+        for (_, value) in self.attribute_handlers.values() {
             tracer.trace_value(value);
         }
-        tracer.mark_object(selection.object.clone());
-        if let Some(range) = selection.range() {
+        tracer.mark_object(self.selection.object.clone());
+        if let Some(range) = self.selection.range() {
             tracer.mark_object(range.object.clone());
         }
-        if let Some(template) = computed_style_template {
+        if let Some(template) = &self.computed_style_template {
             tracer.trace_jsobject(template);
         }
-        for value in temp_roots {
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn trace_roots_vm_and_tasks(&self, tracer: &mut heap::Tracer) {
+        for value in &self.temp_roots {
             tracer.trace_value(value);
         }
-        for frame in frames {
+        for frame in &self.frames {
             frame.trace(tracer);
         }
-        for value in vm_stack {
+        for value in &self.vm_stack {
             tracer.trace_value(value);
         }
-        for pending in vm_pending {
+        for pending in &self.vm_pending {
             pending.trace(tracer);
         }
-        for (array, _) in vm_iters {
+        for (array, _) in &self.vm_iters {
             tracer.mark_array(array.clone());
         }
-        for template in bound_templates.values() {
+        for template in self.bound_templates.values() {
             tracer.trace_object_template(template);
         }
-        if let Some(proto) = media_list_prototype {
-            tracer.mark_object(proto.clone());
-        }
-        tracer.trace_value(performance);
-        if let Some(obj) = visual_viewport {
-            tracer.mark_object(obj.clone());
-        }
-        if let Some(obj) = media_devices {
-            tracer.mark_object(obj.clone());
-        }
-        if let Some(obj) = service_workers {
-            tracer.mark_object(obj.clone());
-        }
-        if let Some((value, vt)) = view_transition {
-            tracer.trace_value(value);
-            vt.trace(tracer);
-        }
-        for entry in performance_entries {
-            tracer.trace_value(&entry.detail);
-        }
-        for (object, observer) in perf_observers {
-            tracer.mark_object(object.clone());
-            observer.trace(tracer);
-        }
-        for handle in held_targets.values() {
-            tracer.mark_object(handle.clone());
-        }
-        for record in observers.values() {
-            record.trace(tracer);
-        }
-        for state in xhr.values() {
-            state.trace(tracer);
-        }
-        readers.trace(tracer);
-        animations.trace(tracer);
-        audio.trace(tracer);
-        for load in image_loads.values() {
-            load.trace(tracer);
-        }
-        media.trace(tracer);
-        for definition in custom_definitions {
-            definition.trace(tracer);
-        }
-        for promise in when_defined.values() {
-            tracer.trace_promise(promise);
-        }
-        tracer.trace_value(custom_registry);
-        if let Some(screen) = &*screen_object.borrow() {
-            tracer.trace_value(screen);
-        }
-        for (object, gl) in webgl_contexts.values() {
-            tracer.mark_object(object.clone());
-            if tracer.visit_rc(gl) {
-                gl.borrow().trace(tracer);
-            }
-        }
-        for task in tasks {
+        for task in &self.tasks {
             tracer.trace_value(&task.callback);
             for arg in &task.arguments {
                 tracer.trace_value(arg);
             }
         }
-        for task in microtasks {
+        for task in &self.microtasks {
             tracer.trace_value(&task.callback);
             tracer.trace_value(&task.this);
             for arg in &task.arguments {
@@ -17341,7 +18737,7 @@ impl ScriptRuntime {
                 MicrotaskKind::Plain => {}
             }
         }
-        for kind in active_microtasks {
+        for kind in &self.active_microtasks {
             match kind {
                 MicrotaskKind::Reaction(promise) => tracer.trace_promise(promise),
                 MicrotaskKind::Settle(promise, outcome) => {
@@ -17354,64 +18750,137 @@ impl ScriptRuntime {
                 MicrotaskKind::Plain => {}
             }
         }
-        for scope in active_module_scopes {
-            tracer.mark_scope(scope.clone());
-        }
-        for promise in rejections.borrow().iter() {
+        for promise in self.rejections.borrow().iter() {
             tracer.trace_promise(promise);
         }
-        if let Some((value, _)) = pending_exception {
+        if let Some((value, _)) = &self.pending_exception {
             tracer.trace_value(value);
         }
-        for array in joining {
+        for array in &self.joining {
             tracer.mark_array(array.clone());
         }
-        for (_, value) in template_cache.values() {
+        for (_, value) in self.template_cache.values() {
             tracer.trace_value(value);
         }
-        for fetch in fetches.borrow().iter() {
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn trace_roots_web_apis(&self, tracer: &mut heap::Tracer) {
+        if let Some(proto) = &self.media_list_prototype {
+            tracer.mark_object(proto.clone());
+        }
+        tracer.trace_value(&self.performance);
+        if let Some(obj) = &self.visual_viewport {
+            tracer.mark_object(obj.clone());
+        }
+        if let Some(obj) = &self.media_devices {
+            tracer.mark_object(obj.clone());
+        }
+        if let Some(obj) = &self.service_workers {
+            tracer.mark_object(obj.clone());
+        }
+        if let Some((value, vt)) = &self.view_transition {
+            tracer.trace_value(value);
+            vt.trace(tracer);
+        }
+        for entry in &self.performance_entries {
+            tracer.trace_value(&entry.detail);
+        }
+        for (object, observer) in &self.perf_observers {
+            tracer.mark_object(object.clone());
+            observer.trace(tracer);
+        }
+        for handle in self.held_targets.values() {
+            tracer.mark_object(handle.clone());
+        }
+        for record in self.observers.values() {
+            record.trace(tracer);
+        }
+        for state in self.xhr.values() {
+            state.trace(tracer);
+        }
+        self.readers.trace(tracer);
+        self.animations.trace(tracer);
+        self.audio.trace(tracer);
+        for load in self.image_loads.values() {
+            load.trace(tracer);
+        }
+        self.media.trace(tracer);
+        for definition in &self.custom_definitions {
+            definition.trace(tracer);
+        }
+        for promise in self.when_defined.values() {
+            tracer.trace_promise(promise);
+        }
+        tracer.trace_value(&self.custom_registry);
+        if let Some(screen) = &*self.screen_object.borrow() {
+            tracer.trace_value(screen);
+        }
+        for (object, gl) in self.webgl_contexts.values() {
+            tracer.mark_object(object.clone());
+            if tracer.visit_rc(gl) {
+                gl.borrow().trace(tracer);
+            }
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn trace_roots_modules_and_dom(&self, tracer: &mut heap::Tracer) {
+        for scope in &self.active_module_scopes {
+            tracer.mark_scope(scope.clone());
+        }
+        for fetch in self.fetches.borrow().iter() {
             fetch.trace(tracer);
         }
-        if let Some(obj) = &*font_set.borrow() {
+        if let Some(obj) = &*self.font_set.borrow() {
             tracer.mark_object(obj.clone());
         }
-        for obj in font_set_faces.borrow().iter() {
+        for obj in self.font_set_faces.borrow().iter() {
             tracer.mark_object(obj.clone());
         }
-        for obj in sheet_objects.borrow().values() {
+        for obj in self.sheet_objects.borrow().values() {
             tracer.mark_object(obj.clone());
         }
-        for list in adopted_sheets.borrow().values() {
+        for list in self.adopted_sheets.borrow().values() {
             for obj in list {
                 tracer.mark_object(obj.clone());
             }
         }
-        for req in lock_queue.borrow().iter() {
+        for req in self.lock_queue.borrow().iter() {
             req.trace(tracer);
         }
-        inspector.trace(tracer);
-        debugger.trace(tracer);
-        if let Some(state) = bridge {
+        self.inspector.trace(tracer);
+        self.debugger.trace(tracer);
+        if let Some(state) = &self.bridge {
             state.trace(tracer);
         }
-        for namespace in module_cache.values() {
+        for namespace in self.module_cache.values() {
             for value in namespace.values.values() {
                 tracer.trace_value(value);
             }
             if let Some(object) = namespace.object.borrow().as_ref() {
                 tracer.trace_value(object);
             }
+            if let Some(object) = namespace.deferred_object.borrow().as_ref() {
+                tracer.trace_value(object);
+            }
         }
-        for error in module_errors.values() {
+        for deferred in self.deferred_modules.values() {
+            tracer.mark_scope(deferred.scope.clone());
+            if let Some(promise) = &deferred.pending_promise {
+                tracer.trace_promise(promise);
+            }
+        }
+        for error in self.module_errors.values() {
             tracer.trace_value(error);
         }
-        for meta in import_metas.values() {
+        for meta in self.import_metas.values() {
             tracer.mark_object(meta.clone());
         }
-        for worker in workers {
+        for worker in &self.workers {
             tracer.trace_worker(worker);
         }
-        for handle in node_handles.borrow().values() {
+        for handle in self.node_handles.borrow().values() {
             tracer.mark_object(handle.object.clone());
         }
     }
@@ -25766,22 +27235,18 @@ mod tests {
     }
 
     #[test]
-    fn script_created_cycles_are_rejected_by_structured_clone() {
+    fn script_created_cycles_are_preserved_by_structured_clone() {
         let document = document("<p id='status'>idle</p>");
         let mut runtime = ScriptRuntime::new(document.clone());
         runtime
             .execute(
                 r#"
                 const status = document.getElementById("status");
-                const cyclic = {};
+                const cyclic = { tag: "loop" };
                 cyclic.self = cyclic;
-                let message = "unexpected";
-                try {
-                  structuredClone(cyclic);
-                } catch (error) {
-                  message = error.message;
-                }
-                status.textContent = (cyclic.self === cyclic) + "|" + message;
+                const copy = structuredClone(cyclic);
+                status.textContent = (cyclic.self === cyclic) + "|" + (copy !== cyclic) + "|" +
+                  (copy.self === copy) + "|" + copy.tag;
                 "#,
             )
             .expect("script-created cycle should execute");
@@ -25791,7 +27256,7 @@ mod tests {
             .expect("status should exist");
         assert_eq!(
             document.borrow().element_text_content(status).as_deref(),
-            Some("true|DataCloneError: cyclic values are not supported in this slice")
+            Some("true|true|true|loop")
         );
     }
 
@@ -25838,7 +27303,7 @@ mod tests {
     }
 
     #[test]
-    fn structured_clone_rejects_cycles_and_functions_and_transfers_buffers() {
+    fn structured_clone_preserves_cycles_rejects_functions_and_transfers_buffers() {
         let document = document("<p id='status'>idle</p>");
         let mut runtime = ScriptRuntime::new(document.clone());
         let _heap = heap::enter(runtime.heap_id);
@@ -25846,12 +27311,18 @@ mod tests {
         cyclic
             .borrow_mut()
             .insert("self".to_string(), Value::Object(cyclic.clone()));
-        let cycle_error = clone_payload(&Value::Object(cyclic), MAX_CLONE_BYTES)
-            .expect_err("cyclic clone should fail");
-        assert_eq!(
-            cycle_error.message,
-            "DataCloneError: cyclic values are not supported in this slice"
-        );
+        let cloned_cyclic = clone_payload(&Value::Object(cyclic.clone()), MAX_CLONE_BYTES)
+            .and_then(CloneValue::into_value)
+            .expect("cyclic clone should succeed");
+        if let Value::Object(copy_obj) = cloned_cyclic {
+            assert!(!object::ObjectHandle::ptr_eq(&copy_obj, &cyclic));
+            let self_ref = copy_obj.borrow().get("self").cloned();
+            assert!(
+                matches!(self_ref, Some(Value::Object(ref inner)) if object::ObjectHandle::ptr_eq(inner, &copy_obj))
+            );
+        } else {
+            panic!("expected cloned object");
+        }
         runtime
             .execute(
                 r#"

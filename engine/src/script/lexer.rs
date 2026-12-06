@@ -42,6 +42,7 @@ pub(super) struct Token {
 pub(super) struct Lexer<'a> {
     source: &'a str,
     position: usize,
+    allow_html_comments: bool,
 }
 
 #[inline(always)]
@@ -88,13 +89,25 @@ fn in_ranges(ranges: &[(u32, u32)], point: u32) -> bool {
 
 impl<'a> Lexer<'a> {
     pub(super) fn new(source: &'a str) -> Self {
+        Self::with_goal(source, true)
+    }
+
+    pub(super) fn new_module(source: &'a str) -> Self {
+        Self::with_goal(source, false)
+    }
+
+    fn with_goal(source: &'a str, allow_html_comments: bool) -> Self {
         // a hashbang comment is only allowed as the very first characters
         let position = if source.starts_with("#!") {
             source.find(is_line_terminator).unwrap_or(source.len())
         } else {
             0
         };
-        Self { source, position }
+        Self {
+            source,
+            position,
+            allow_html_comments,
+        }
     }
 
     pub(super) fn source(&self) -> &'a str {
@@ -169,7 +182,7 @@ impl<'a> Lexer<'a> {
                     }
                     pos += 2 + end + 2;
                 }
-                b'<' if self.source[pos..].starts_with("<!--") => {
+                b'<' if self.allow_html_comments && self.source[pos..].starts_with("<!--") => {
                     pos += 4;
                     while pos < len {
                         let b = bytes[pos];
@@ -190,7 +203,10 @@ impl<'a> Lexer<'a> {
                         pos += 1;
                     }
                 }
-                b'-' if (newline || pos == 0) && self.source[pos..].starts_with("-->") => {
+                b'-' if self.allow_html_comments
+                    && (newline || pos == 0)
+                    && self.source[pos..].starts_with("-->") =>
+                {
                     pos += 3;
                     while pos < len {
                         let b = bytes[pos];

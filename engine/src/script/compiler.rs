@@ -325,7 +325,7 @@ pub(super) enum Op {
     // async yield*: [iterator result] -> [iterator value], or the final value at the target
     DelegateUnpack(u32),
     Await,
-    DynamicImport(bool),
+    DynamicImport(u8),
     // fused superinstructions emitted by the post-compile peephole pass
     GetRegProp {
         reg: u16,
@@ -935,13 +935,20 @@ pub(super) struct Compiler {
     pattern_callsite: Option<u32>,
 }
 
+pub(super) type ModuleImportEntry = (Name, ImportKind, bool, Vec<(ImportBinding, u16)>);
+type ModuleBodyDecls = (Vec<(u16, u32)>, Vec<u16>);
+
 pub(super) struct ModuleCode {
     pub(super) code: Rc<Code>,
-    pub(super) imports: Vec<(Name, Vec<(ImportBinding, u16)>)>,
+    pub(super) requested: Vec<(Name, ImportKind, bool)>,
+    pub(super) imports: Vec<ModuleImportEntry>,
     pub(super) exports: Vec<(Name, u16)>,
-    pub(super) reexports: Vec<(Name, Name, Name)>,
-    pub(super) star_exports: Vec<Name>,
-    pub(super) namespace_exports: Vec<(Name, Name)>,
+    pub(super) reexports: Vec<(Name, ImportKind, Name, Name)>,
+    pub(super) star_exports: Vec<(Name, ImportKind)>,
+    pub(super) namespace_exports: Vec<(Name, ImportKind, Name)>,
+    pub(super) hoisted_functions: Vec<(u16, u32)>,
+    pub(super) lexical_slots: Vec<u16>,
+    pub(super) has_tla: bool,
 }
 
 // one of a direct eval caller's live scopes
@@ -1194,6 +1201,20 @@ fn property_name(key: &PropertyKey) -> Option<&str> {
         PropertyKey::Static(name) => Some(name),
         _ => None,
     }
+}
+
+fn module_using_kind(body: &[Stmt]) -> Option<bool> {
+    let mut found = None;
+    for statement in body {
+        if let Stmt::Declaration { declarators, .. } = statement {
+            for declarator in declarators {
+                if let Some(Expr::Disposal(Disposal::Use { asynchronous }, _)) = &declarator.init {
+                    found = Some(found.unwrap_or(false) || *asynchronous);
+                }
+            }
+        }
+    }
+    found
 }
 
 impl Compiler {
@@ -1551,6 +1572,7 @@ impl Compiler {
         for _ in 0..4 {
             self.emit(Op::Nop);
         }
+        let mut requested = Vec::new();
         let mut imports = Vec::new();
         let mut exports = Vec::new();
         let mut reexports = Vec::new();
@@ -1560,6 +1582,11 @@ impl Compiler {
         for item in &module.items {
             match item {
                 ModuleItem::Import(import) => {
+                    requested.push((
+                        import.specifier.clone(),
+                        import.kind.clone(),
+                        import.deferred,
+                    ));
                     let mut bindings = Vec::new();
                     for binding in &import.bindings {
                         let local = match binding {
@@ -1569,7 +1596,12 @@ impl Compiler {
                         let slot = self.declare(&local, BindingKind::Import);
                         bindings.push((binding.clone(), slot));
                     }
-                    imports.push((import.specifier.clone(), bindings));
+                    imports.push((
+                        import.specifier.clone(),
+                        import.kind.clone(),
+                        import.deferred,
+                        bindings,
+                    ));
                 }
                 ModuleItem::Statement(statement) => statements.push(statement.clone()),
                 ModuleItem::Export(export) => match export {
@@ -1594,10 +1626,20 @@ impl Compiler {
                         exports.push(("default".into(), local.clone()));
                         statements.push(statement.clone());
                     }
-                    ExportDeclaration::Named { bindings, from } => match from {
+                    ExportDeclaration::Named {
+                        bindings,
+                        from,
+                        kind,
+                    } => match from {
                         Some(from) => {
+                            requested.push((from.clone(), kind.clone(), false));
                             for (imported, exported) in bindings {
-                                reexports.push((from.clone(), imported.clone(), exported.clone()));
+                                reexports.push((
+                                    from.clone(),
+                                    kind.clone(),
+                                    imported.clone(),
+                                    exported.clone(),
+                                ));
                             }
                         }
                         None => {
@@ -1606,14 +1648,19 @@ impl Compiler {
                             }
                         }
                     },
-                    ExportDeclaration::All { from, alias } => match alias {
-                        Some(alias) => namespace_exports.push((from.clone(), alias.clone())),
-                        None => star_exports.push(from.clone()),
-                    },
+                    ExportDeclaration::All { from, alias, kind } => {
+                        requested.push((from.clone(), kind.clone(), false));
+                        match alias {
+                            Some(alias) => {
+                                namespace_exports.push((from.clone(), kind.clone(), alias.clone()))
+                            }
+                            None => star_exports.push((from.clone(), kind.clone())),
+                        }
+                    }
                 },
             }
         }
-        self.declare_function_body(&statements)?;
+        let (hoisted_functions, lexical_slots) = self.declare_module_body(&statements)?;
         let mut export_slots = Vec::new();
         for (exported, local) in exports {
             let slot = match self.state().scopes[0].bindings.get(&local) {
@@ -1622,8 +1669,40 @@ impl Compiler {
             };
             export_slots.push((exported, slot));
         }
-        for statement in &statements {
-            self.compile_statement(statement)?;
+        if let Some(asynchronous) = module_using_kind(&statements) {
+            let using_scope: Name = "%using".into();
+            let using_error: Name = "%using_err".into();
+            let slot = self.declare(&using_scope, BindingKind::Const);
+            self.compile_expression(&Expr::Disposal(
+                Disposal::Scope { asynchronous },
+                Vec::new(),
+            ))?;
+            self.emit(Op::InitLocal {
+                depth: 0,
+                index: slot,
+            });
+            let end_stmt = |is_err: bool| {
+                let mut args = vec![Expr::Identifier(using_scope.clone())];
+                if is_err {
+                    args.push(Expr::Identifier(using_error.clone()));
+                }
+                let end = Expr::Disposal(Disposal::End { error: is_err }, args);
+                Stmt::Expression(if asynchronous {
+                    Expr::Await(Box::new(end))
+                } else {
+                    end
+                })
+            };
+            let handler = CatchClause {
+                param: Some(Pattern::Identifier(using_error.clone())),
+                body: vec![end_stmt(true)],
+            };
+            let finalizer = vec![end_stmt(false)];
+            self.compile_try_inner(&statements, Some(&handler), Some(&finalizer), false)?;
+        } else {
+            for statement in &statements {
+                self.compile_statement(statement)?;
+            }
         }
         self.emit(Op::Undefined);
         self.emit(Op::Return);
@@ -1641,13 +1720,18 @@ impl Compiler {
             true,
             Vec::new(),
         ));
+        let has_tla = code.ops.iter().any(|op| matches!(op, Op::Await));
         Ok(ModuleCode {
             code,
+            requested,
             imports,
             exports: export_slots,
             reexports,
             star_exports,
             namespace_exports,
+            hoisted_functions,
+            lexical_slots,
+            has_tla,
         })
     }
 
@@ -2388,6 +2472,36 @@ impl Compiler {
     }
 
     // ---- statements ----
+
+    fn declare_module_body(&mut self, body: &[Stmt]) -> Result<ModuleBodyDecls, ScriptError> {
+        let mut vars = Vec::new();
+        collect_var_names(body, &mut vars);
+        let functions = block_functions(body);
+        let target = self.state().function_scope_index();
+        for name in vars {
+            self.state().scopes[target].declare(name, BindingKind::Var);
+        }
+        let mut lexical_slots = Vec::new();
+        for (name, kind) in lexical_declarations(body) {
+            let slot = self.declare(&name, kind);
+            lexical_slots.push(slot);
+        }
+        let mut fn_slots = Vec::new();
+        for function in &functions {
+            let name = function.name.clone().expect("declarations are named");
+            let slot = self.declare(&name, BindingKind::Function);
+            fn_slots.push(slot);
+        }
+        let mut hoisted = Vec::new();
+        for (function, slot) in functions.into_iter().zip(fn_slots) {
+            let code = self.build_function(&function)?;
+            let state = self.state();
+            let child = state.children.len() as u32;
+            state.children.push(code);
+            hoisted.push((slot, child));
+        }
+        Ok((hoisted, lexical_slots))
+    }
 
     fn declare_function_body(&mut self, body: &[Stmt]) -> Result<(), ScriptError> {
         let mut vars = Vec::new();
@@ -3209,6 +3323,16 @@ impl Compiler {
         handler: Option<&CatchClause>,
         finalizer: Option<&[Stmt]>,
     ) -> Result<(), ScriptError> {
+        self.compile_try_inner(block, handler, finalizer, true)
+    }
+
+    fn compile_try_inner(
+        &mut self,
+        block: &[Stmt],
+        handler: Option<&CatchClause>,
+        finalizer: Option<&[Stmt]>,
+        block_scoped: bool,
+    ) -> Result<(), ScriptError> {
         let finally_handler = if finalizer.is_some() {
             let at = self.emit(Op::PushHandler {
                 catch: NO_TARGET,
@@ -3225,7 +3349,11 @@ impl Compiler {
                 finally: NO_TARGET,
             });
             self.state().handler_depth += 1;
-            self.compile_block(block)?;
+            if block_scoped {
+                self.compile_block(block)?;
+            } else {
+                self.compile_statements(block)?;
+            }
             self.emit(Op::PopHandler);
             self.state().handler_depth -= 1;
             let skip = self.emit(Op::Jump(0));
@@ -3253,8 +3381,10 @@ impl Compiler {
                 }
             }
             self.patch_here(skip);
-        } else {
+        } else if block_scoped {
             self.compile_block(block)?;
+        } else {
+            self.compile_statements(block)?;
         }
         if let (Some(at), Some(finalizer)) = (finally_handler, finalizer) {
             self.emit(Op::PopHandler);
@@ -3727,12 +3857,17 @@ impl Compiler {
         target: &Pattern,
     ) -> Result<(), ScriptError> {
         if let Pattern::Identifier(name) = target {
+            let inferred: Name = if &**name == "*default*" {
+                "default".into()
+            } else {
+                name.clone()
+            };
             match expression {
                 Expr::Function(function) if function.name.is_none() => {
-                    return self.compile_function_named(function, Some(name));
+                    return self.compile_function_named(function, Some(&inferred));
                 }
                 Expr::Class(class) if class.name.is_none() => {
-                    return self.compile_class(class, Some(name));
+                    return self.compile_class(class, Some(&inferred));
                 }
                 // a using declaration names its initializer as a const would
                 Expr::Disposal(step @ Disposal::Use { .. }, arguments) => {
@@ -4481,7 +4616,7 @@ impl Compiler {
             Expr::DynamicImport {
                 specifier,
                 options,
-                source_phase,
+                phase,
             } => {
                 self.compile_expression(specifier)?;
                 match options {
@@ -4490,7 +4625,12 @@ impl Compiler {
                         self.emit(Op::Undefined);
                     }
                 }
-                self.emit(Op::DynamicImport(*source_phase));
+                let phase_tag = match phase {
+                    DynamicImportPhase::Evaluation => 0,
+                    DynamicImportPhase::Source => 1,
+                    DynamicImportPhase::Defer => 2,
+                };
+                self.emit(Op::DynamicImport(phase_tag));
             }
         }
         Ok(())

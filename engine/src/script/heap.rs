@@ -1672,11 +1672,17 @@ impl Tracer {
             | Builtin::ElementClassListSupports
             | Builtin::Fetch
             | Builtin::SubtleDigest
+            | Builtin::SubtleImportKey
+            | Builtin::SubtleExportKey
+            | Builtin::SubtleGenerateKey
+            | Builtin::SubtleSign
+            | Builtin::SubtleVerify
             | Builtin::CryptoGetRandomValues
             | Builtin::CryptoRandomUuid
             | Builtin::HeadersAppend(_)
             | Builtin::HeadersDelete(_)
             | Builtin::HeadersGet(_)
+            | Builtin::HeadersGetSetCookie(_)
             | Builtin::HeadersHas(_)
             | Builtin::HeadersKeys(_)
             | Builtin::HeadersValues(_)
@@ -1822,6 +1828,7 @@ impl Tracer {
             }
             Builtin::RequestClone(r)
             | Builtin::RequestText(r)
+            | Builtin::RequestJson(r)
             | Builtin::RequestBytes(r)
             | Builtin::RequestUint8(r)
             | Builtin::RequestBlob(r)
@@ -1895,11 +1902,15 @@ impl Tracer {
         if let Some(prototype) = object.own_prototype() {
             self.mark_object(prototype.clone());
         }
+        if (object.jit_flags & super::object::JIT_FLAG_ORDINARY) != 0 {
+            return;
+        }
         match &object.class {
             ObjectClass::Ordinary
             | ObjectClass::Arguments(None)
             | ObjectClass::RawJson
             | ObjectClass::ModuleNamespace
+            | ObjectClass::DeferredModuleNamespace(_)
             | ObjectClass::Locale(_)
             | ObjectClass::DisplayNames(_)
             | ObjectClass::DurationFormat(_)

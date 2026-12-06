@@ -770,12 +770,12 @@ impl ScriptRuntime {
         }
     }
 
-    pub(super) fn run_module_code(
+    pub(super) fn run_module_code_step(
         &mut self,
         code: Rc<Code>,
         scope: ScopeRef,
         url: AppUrl,
-    ) -> Result<Value, ScriptError> {
+    ) -> Result<Option<PromiseHandle>, ScriptError> {
         code.set_url(&Rc::new(url));
         let closure = Rc::new(Closure::new(code.clone(), None));
         let mut frame = Frame::new(
@@ -788,13 +788,12 @@ impl ScriptRuntime {
             Vec::new(),
         );
         frame.scope = Some(scope);
-        // modules may await at the top level; the rest of the module runs as microtasks settle
         let prev_gc = self.gc_safepoint_allowed;
         self.gc_safepoint_allowed = self.nested_runs == 0 && self.gc_inhibit == 0;
         let outcome = self.run(frame);
         self.gc_safepoint_allowed = prev_gc;
         match outcome? {
-            RunResult::Return(value) => Ok(value),
+            RunResult::Return(_) => Ok(None),
             RunResult::Await(value, frame) => {
                 let promise = new_promise(PromiseOutcome::Pending);
                 // module evaluation inspects and propagates rejection directly
@@ -806,12 +805,7 @@ impl ScriptRuntime {
                     await_return: false,
                 }));
                 self.await_then_resume(value, state)?;
-                let root_base = self.temp_roots.len();
-                self.temp_roots.push(Value::Promise(promise.clone()));
-                let drained = self.drain_microtasks();
-                self.temp_roots.truncate(root_base);
-                drained?;
-                Ok(Value::Promise(promise))
+                Ok(Some(promise))
             }
             RunResult::Yield(..) | RunResult::YieldRaw(..) => {
                 Err(runtime_error("modules cannot yield"))
@@ -1696,7 +1690,7 @@ impl ScriptRuntime {
                         .borrow_mut()
                         .define(field.key.clone(), Property::hidden(value));
                 } else {
-                    self.define_own(object, field.key.clone(), Property::data(value))?;
+                    self.create_data_property_or_throw(target, field.key.clone(), value)?;
                 }
             }
             FieldKind::Method(method) => {
@@ -2823,6 +2817,281 @@ impl ScriptRuntime {
     }
 
     // zero-allocation fast paths for the hottest native calls directly from vm_stack
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn call_fast_bound(
+        &mut self,
+        heap: &super::heap::Heap,
+        count: usize,
+        method: bool,
+        arg_start: usize,
+        callee_at: usize,
+        return_base: usize,
+    ) -> Result<FastNativeCall, ScriptError> {
+        let Value::Object(bound_handle) =
+            (unsafe { self.vm_stack.get_unchecked(callee_at).clone() })
+        else {
+            return Ok(FastNativeCall::NotHandled);
+        };
+        let (target, bound_this, bound_len) = {
+            let Some(borrowed) = (unsafe { heap.object_ref(&bound_handle) }) else {
+                return Ok(FastNativeCall::NotHandled);
+            };
+            let ObjectClass::Bound(bound) = &borrowed.class else {
+                return Ok(FastNativeCall::NotHandled);
+            };
+            (
+                bound.target.clone(),
+                bound.this.clone(),
+                bound.arguments.len(),
+            )
+        };
+        if bound_len == 0 {
+            // common zero-bound-arg case avoids initializing a 256-byte argument buffer
+            let extra_slots = usize::from(!method);
+            if extra_slots > 0 {
+                reserve_headroom(&mut self.vm_stack, extra_slots);
+            }
+            unsafe {
+                let ptr = self.vm_stack.as_mut_ptr();
+                if method {
+                    std::ptr::read(ptr.add(return_base)).fast_drop();
+                } else if count > 0 {
+                    std::ptr::copy(ptr.add(arg_start), ptr.add(return_base + 2), count);
+                }
+                ptr.add(return_base).write(bound_this);
+                ptr.add(return_base + 1).write(target);
+                self.vm_stack.set_len(return_base + 2 + count);
+            }
+            if self.call_plain(heap, count, true) {
+                return Ok(FastNativeCall::FramePushed);
+            }
+            return Ok(FastNativeCall::FallbackMethod(count));
+        }
+        let mut bound_args: [Value; 16] = [const { Value::Undefined }; 16];
+        {
+            let Some(borrowed) = (unsafe { heap.object_ref(&bound_handle) }) else {
+                return Ok(FastNativeCall::NotHandled);
+            };
+            let ObjectClass::Bound(bound) = &borrowed.class else {
+                return Ok(FastNativeCall::NotHandled);
+            };
+            for (dst, src) in bound_args
+                .iter_mut()
+                .take(bound_len)
+                .zip(bound.arguments.iter())
+            {
+                *dst = src.clone();
+            }
+        }
+        let new_count = bound_len + count;
+        // rewrite [..., (orig_this?), bound_fn, a0..aN] -> [..., bound_this, target, b0..bM, a0..aN]
+        let extra_slots = bound_len + usize::from(!method);
+        reserve_headroom(&mut self.vm_stack, extra_slots);
+        unsafe {
+            let ptr = self.vm_stack.as_mut_ptr();
+            if method {
+                std::ptr::read(ptr.add(return_base)).fast_drop();
+            }
+            let new_arg_start = return_base + 2;
+            if count > 0 {
+                std::ptr::copy(
+                    ptr.add(arg_start),
+                    ptr.add(new_arg_start + bound_len),
+                    count,
+                );
+            }
+            ptr.add(return_base).write(bound_this);
+            ptr.add(return_base + 1).write(target);
+            for (i, slot) in bound_args.iter_mut().take(bound_len).enumerate() {
+                ptr.add(new_arg_start + i)
+                    .write(std::mem::replace(slot, Value::Undefined));
+            }
+            std::mem::forget(bound_args);
+            self.vm_stack.set_len(new_arg_start + new_count);
+        }
+        if self.call_plain(heap, new_count, true) {
+            return Ok(FastNativeCall::FramePushed);
+        }
+        Ok(FastNativeCall::FallbackMethod(new_count))
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn call_fast_collection(
+        &mut self,
+        heap: &super::heap::Heap,
+        col_method: super::collections::CollectionMethod,
+        count: usize,
+        arg_start: usize,
+        return_base: usize,
+    ) -> Result<FastNativeCall, ScriptError> {
+        use super::collections::{CollectionKind as CK, CollectionMethod as M};
+        let Value::Object(obj) = (unsafe { self.vm_stack.get_unchecked(return_base) }) else {
+            return Ok(FastNativeCall::NotHandled);
+        };
+        let Some(borrowed) = (unsafe { heap.object_ref(obj) }) else {
+            return Ok(FastNativeCall::NotHandled);
+        };
+        let collection = match (&borrowed.class, col_method) {
+            (
+                ObjectClass::Map(col),
+                M::Get(CK::Map)
+                | M::Has(CK::Map)
+                | M::Set(CK::Map)
+                | M::Delete(CK::Map)
+                | M::Clear(CK::Map)
+                | M::Size(CK::Map),
+            )
+            | (
+                ObjectClass::Set(col),
+                M::Has(CK::Set)
+                | M::Add(CK::Set)
+                | M::Delete(CK::Set)
+                | M::Clear(CK::Set)
+                | M::Size(CK::Set),
+            ) => col.clone(),
+            _ => return Ok(FastNativeCall::NotHandled),
+        };
+        if matches!(col_method, M::Set(_) | M::Add(_))
+            && collection.borrow().len() >= MAX_RUNTIME_ARRAY_LENGTH
+        {
+            return Ok(FastNativeCall::NotHandled);
+        }
+        let result = match col_method {
+            M::Get(_) => {
+                let value = if count == 0 {
+                    collection.borrow().get(&Value::Undefined)
+                } else {
+                    let key = unsafe { self.vm_stack.get_unchecked(arg_start) };
+                    collection.borrow().get(key)
+                }
+                .unwrap_or(Value::Undefined);
+                truncate_stack(&mut self.vm_stack, return_base);
+                value
+            }
+            M::Has(_) => {
+                let has = if count == 0 {
+                    collection.borrow().has(&Value::Undefined)
+                } else {
+                    let key = unsafe { self.vm_stack.get_unchecked(arg_start) };
+                    collection.borrow().has(key)
+                };
+                truncate_stack(&mut self.vm_stack, return_base);
+                Value::Bool(has)
+            }
+            M::Size(_) => {
+                let len = collection.borrow().len() as f64;
+                truncate_stack(&mut self.vm_stack, return_base);
+                Value::Number(len)
+            }
+            M::Delete(_) => {
+                let deleted = if count == 0 {
+                    collection.borrow_mut().delete(&Value::Undefined)
+                } else {
+                    let key = unsafe { self.vm_stack.get_unchecked(arg_start) };
+                    collection.borrow_mut().delete(key)
+                };
+                truncate_stack(&mut self.vm_stack, return_base);
+                Value::Bool(deleted)
+            }
+            M::Clear(_) => {
+                collection.borrow_mut().clear();
+                truncate_stack(&mut self.vm_stack, return_base);
+                Value::Undefined
+            }
+            M::Set(_) | M::Add(_) => {
+                // safety: this and callee are Copy Value::Object; move args out directly
+                let (this_val, key, val) = unsafe {
+                    let ptr = self.vm_stack.as_ptr();
+                    let this_val = std::ptr::read(ptr.add(return_base));
+                    let key = if count >= 1 {
+                        std::ptr::read(ptr.add(arg_start))
+                    } else {
+                        Value::Undefined
+                    };
+                    let val = if matches!(col_method, M::Set(_)) && count >= 2 {
+                        std::ptr::read(ptr.add(arg_start + 1))
+                    } else {
+                        if count >= 2 {
+                            std::ptr::read(ptr.add(arg_start + 1)).fast_drop();
+                        }
+                        Value::Undefined
+                    };
+                    self.vm_stack.set_len(return_base);
+                    (this_val, key, val)
+                };
+                collection.borrow_mut().set(key, val);
+                this_val
+            }
+            _ => unreachable!(),
+        };
+        self.vm_stack.push(result);
+        Ok(FastNativeCall::Done)
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn call_fast_dom(
+        &mut self,
+        member: super::interfaces::DomMember,
+        count: usize,
+        arg_start: usize,
+        return_base: usize,
+    ) -> Result<FastNativeCall, ScriptError> {
+        let this_ok = matches!(
+            unsafe { self.vm_stack.get_unchecked(return_base) },
+            Value::Element(_) | Value::Document
+        );
+        if !this_ok {
+            return Ok(FastNativeCall::NotHandled);
+        }
+        let mut args = [
+            Value::Undefined,
+            Value::Undefined,
+            Value::Undefined,
+            Value::Undefined,
+        ];
+        // safety: arg_start + count == vm_stack.len(), callee is Copy Value::Object
+        let this = unsafe {
+            let base = self.vm_stack.as_ptr();
+            for (i, slot) in args.iter_mut().take(count).enumerate() {
+                *slot = std::ptr::read(base.add(arg_start + i));
+            }
+            let this = std::ptr::read(base.add(return_base));
+            self.vm_stack.set_len(return_base);
+            this
+        };
+        let outcome = self.call_dom_hot(member, &this, &args[..count]);
+        match outcome {
+            Ok(Some(value)) => {
+                for slot in &mut args[..count] {
+                    std::mem::replace(slot, Value::Undefined).fast_drop();
+                }
+                std::mem::forget(args);
+                this.fast_drop();
+                self.vm_stack.push(value);
+                Ok(FastNativeCall::Done)
+            }
+            Ok(None) => {
+                let mut arguments = Vec::with_capacity(count);
+                for slot in &mut args[..count] {
+                    arguments.push(std::mem::replace(slot, Value::Undefined));
+                }
+                std::mem::forget(args);
+                let value = self.call_dom(member, this, arguments)?;
+                self.vm_stack.push(value);
+                Ok(FastNativeCall::Done)
+            }
+            Err(error) => {
+                for slot in &mut args[..count] {
+                    std::mem::replace(slot, Value::Undefined).fast_drop();
+                }
+                std::mem::forget(args);
+                this.fast_drop();
+                Err(error)
+            }
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
     fn call_fast_native(
         &mut self,
         heap: &super::heap::Heap,
@@ -2968,92 +3237,7 @@ impl ScriptRuntime {
                 Ok(FastNativeCall::Done)
             }
             HotNative::Bound => {
-                let Value::Object(bound_handle) =
-                    (unsafe { self.vm_stack.get_unchecked(callee_at).clone() })
-                else {
-                    return Ok(FastNativeCall::NotHandled);
-                };
-                let (target, bound_this, bound_len) = {
-                    let Some(borrowed) = (unsafe { heap.object_ref(&bound_handle) }) else {
-                        return Ok(FastNativeCall::NotHandled);
-                    };
-                    let ObjectClass::Bound(bound) = &borrowed.class else {
-                        return Ok(FastNativeCall::NotHandled);
-                    };
-                    (
-                        bound.target.clone(),
-                        bound.this.clone(),
-                        bound.arguments.len(),
-                    )
-                };
-                if bound_len == 0 {
-                    // common zero-bound-arg case avoids initializing a 256-byte argument buffer
-                    let extra_slots = usize::from(!method);
-                    if extra_slots > 0 {
-                        reserve_headroom(&mut self.vm_stack, extra_slots);
-                    }
-                    unsafe {
-                        let ptr = self.vm_stack.as_mut_ptr();
-                        if method {
-                            std::ptr::read(ptr.add(return_base)).fast_drop();
-                        } else if count > 0 {
-                            std::ptr::copy(ptr.add(arg_start), ptr.add(return_base + 2), count);
-                        }
-                        ptr.add(return_base).write(bound_this);
-                        ptr.add(return_base + 1).write(target);
-                        self.vm_stack.set_len(return_base + 2 + count);
-                    }
-                    if self.call_plain(heap, count, true) {
-                        return Ok(FastNativeCall::FramePushed);
-                    }
-                    return Ok(FastNativeCall::FallbackMethod(count));
-                }
-                let mut bound_args: [Value; 16] = [const { Value::Undefined }; 16];
-                {
-                    let Some(borrowed) = (unsafe { heap.object_ref(&bound_handle) }) else {
-                        return Ok(FastNativeCall::NotHandled);
-                    };
-                    let ObjectClass::Bound(bound) = &borrowed.class else {
-                        return Ok(FastNativeCall::NotHandled);
-                    };
-                    for (dst, src) in bound_args
-                        .iter_mut()
-                        .take(bound_len)
-                        .zip(bound.arguments.iter())
-                    {
-                        *dst = src.clone();
-                    }
-                }
-                let new_count = bound_len + count;
-                // rewrite [..., (orig_this?), bound_fn, a0..aN] -> [..., bound_this, target, b0..bM, a0..aN]
-                let extra_slots = bound_len + usize::from(!method);
-                reserve_headroom(&mut self.vm_stack, extra_slots);
-                unsafe {
-                    let ptr = self.vm_stack.as_mut_ptr();
-                    if method {
-                        std::ptr::read(ptr.add(return_base)).fast_drop();
-                    }
-                    let new_arg_start = return_base + 2;
-                    if count > 0 {
-                        std::ptr::copy(
-                            ptr.add(arg_start),
-                            ptr.add(new_arg_start + bound_len),
-                            count,
-                        );
-                    }
-                    ptr.add(return_base).write(bound_this);
-                    ptr.add(return_base + 1).write(target);
-                    for (i, slot) in bound_args.iter_mut().take(bound_len).enumerate() {
-                        ptr.add(new_arg_start + i)
-                            .write(std::mem::replace(slot, Value::Undefined));
-                    }
-                    std::mem::forget(bound_args);
-                    self.vm_stack.set_len(new_arg_start + new_count);
-                }
-                if self.call_plain(heap, new_count, true) {
-                    return Ok(FastNativeCall::FramePushed);
-                }
-                Ok(FastNativeCall::FallbackMethod(new_count))
+                self.call_fast_bound(heap, count, method, arg_start, callee_at, return_base)
             }
             HotNative::ArrayIsArray => {
                 let is_arr = if count == 0 {
@@ -3090,109 +3274,7 @@ impl ScriptRuntime {
                 Ok(FastNativeCall::Done)
             }
             HotNative::Collection(col_method) => {
-                use super::collections::{CollectionKind as CK, CollectionMethod as M};
-                let Value::Object(obj) = (unsafe { self.vm_stack.get_unchecked(return_base) })
-                else {
-                    return Ok(FastNativeCall::NotHandled);
-                };
-                let Some(borrowed) = (unsafe { heap.object_ref(obj) }) else {
-                    return Ok(FastNativeCall::NotHandled);
-                };
-                let collection = match (&borrowed.class, col_method) {
-                    (
-                        ObjectClass::Map(col),
-                        M::Get(CK::Map)
-                        | M::Has(CK::Map)
-                        | M::Set(CK::Map)
-                        | M::Delete(CK::Map)
-                        | M::Clear(CK::Map)
-                        | M::Size(CK::Map),
-                    )
-                    | (
-                        ObjectClass::Set(col),
-                        M::Has(CK::Set)
-                        | M::Add(CK::Set)
-                        | M::Delete(CK::Set)
-                        | M::Clear(CK::Set)
-                        | M::Size(CK::Set),
-                    ) => col.clone(),
-                    _ => return Ok(FastNativeCall::NotHandled),
-                };
-                if matches!(col_method, M::Set(_) | M::Add(_))
-                    && collection.borrow().len() >= MAX_RUNTIME_ARRAY_LENGTH
-                {
-                    return Ok(FastNativeCall::NotHandled);
-                }
-                let result = match col_method {
-                    M::Get(_) => {
-                        let value = if count == 0 {
-                            collection.borrow().get(&Value::Undefined)
-                        } else {
-                            let key = unsafe { self.vm_stack.get_unchecked(arg_start) };
-                            collection.borrow().get(key)
-                        }
-                        .unwrap_or(Value::Undefined);
-                        truncate_stack(&mut self.vm_stack, return_base);
-                        value
-                    }
-                    M::Has(_) => {
-                        let has = if count == 0 {
-                            collection.borrow().has(&Value::Undefined)
-                        } else {
-                            let key = unsafe { self.vm_stack.get_unchecked(arg_start) };
-                            collection.borrow().has(key)
-                        };
-                        truncate_stack(&mut self.vm_stack, return_base);
-                        Value::Bool(has)
-                    }
-                    M::Size(_) => {
-                        let len = collection.borrow().len() as f64;
-                        truncate_stack(&mut self.vm_stack, return_base);
-                        Value::Number(len)
-                    }
-                    M::Delete(_) => {
-                        let deleted = if count == 0 {
-                            collection.borrow_mut().delete(&Value::Undefined)
-                        } else {
-                            let key = unsafe { self.vm_stack.get_unchecked(arg_start) };
-                            collection.borrow_mut().delete(key)
-                        };
-                        truncate_stack(&mut self.vm_stack, return_base);
-                        Value::Bool(deleted)
-                    }
-                    M::Clear(_) => {
-                        collection.borrow_mut().clear();
-                        truncate_stack(&mut self.vm_stack, return_base);
-                        Value::Undefined
-                    }
-                    M::Set(_) | M::Add(_) => {
-                        // safety: this and callee are Copy Value::Object; move args out directly
-                        let (this_val, key, val) = unsafe {
-                            let ptr = self.vm_stack.as_ptr();
-                            let this_val = std::ptr::read(ptr.add(return_base));
-                            let key = if count >= 1 {
-                                std::ptr::read(ptr.add(arg_start))
-                            } else {
-                                Value::Undefined
-                            };
-                            let val = if matches!(col_method, M::Set(_)) && count >= 2 {
-                                std::ptr::read(ptr.add(arg_start + 1))
-                            } else {
-                                if count >= 2 {
-                                    std::ptr::read(ptr.add(arg_start + 1)).fast_drop();
-                                }
-                                Value::Undefined
-                            };
-                            self.vm_stack.set_len(return_base);
-                            (this_val, key, val)
-                        };
-                        collection.borrow_mut().set(key, val);
-                        this_val
-                    }
-                    _ => unreachable!(),
-                };
-                self.vm_stack.push(result);
-                Ok(FastNativeCall::Done)
+                self.call_fast_collection(heap, col_method, count, arg_start, return_base)
             }
             HotNative::ObjectGetOwnPropertyDescriptor => {
                 let (Value::Object(obj), Value::String(key)) =
@@ -3205,78 +3287,18 @@ impl ScriptRuntime {
                 let Some(borrowed) = (unsafe { heap.object_ref(obj) }) else {
                     return Ok(FastNativeCall::NotHandled);
                 };
-                if matches!(
-                    borrowed.class,
-                    ObjectClass::Proxy(_)
-                        | ObjectClass::String(_)
-                        | ObjectClass::Arguments(Some(_))
-                ) {
+                if (borrowed.jit_flags & super::object::JIT_FLAG_NO_PROTO_IC) != 0 {
                     return Ok(FastNativeCall::NotHandled);
                 }
-                let found = borrowed.property(key).map(|prop| prop.to_property());
-                truncate_stack(&mut self.vm_stack, return_base);
-                let result = match found {
-                    Some(property) => self.descriptor_value(&property),
+                let result = match borrowed.property(key) {
+                    Some(prop) => self.descriptor_value_fast(heap, prop),
                     None => Value::Undefined,
                 };
+                truncate_stack(&mut self.vm_stack, return_base);
                 self.vm_stack.push(result);
                 Ok(FastNativeCall::Done)
             }
-            HotNative::Dom(member) => {
-                let this_ok = matches!(
-                    unsafe { self.vm_stack.get_unchecked(return_base) },
-                    Value::Element(_) | Value::Document
-                );
-                if !this_ok {
-                    return Ok(FastNativeCall::NotHandled);
-                }
-                let mut args = [
-                    Value::Undefined,
-                    Value::Undefined,
-                    Value::Undefined,
-                    Value::Undefined,
-                ];
-                // safety: arg_start + count == vm_stack.len(), callee is Copy Value::Object
-                let this = unsafe {
-                    let base = self.vm_stack.as_ptr();
-                    for (i, slot) in args.iter_mut().take(count).enumerate() {
-                        *slot = std::ptr::read(base.add(arg_start + i));
-                    }
-                    let this = std::ptr::read(base.add(return_base));
-                    self.vm_stack.set_len(return_base);
-                    this
-                };
-                let outcome = self.call_dom_hot(member, &this, &args[..count]);
-                match outcome {
-                    Ok(Some(value)) => {
-                        for slot in &mut args[..count] {
-                            std::mem::replace(slot, Value::Undefined).fast_drop();
-                        }
-                        std::mem::forget(args);
-                        this.fast_drop();
-                        self.vm_stack.push(value);
-                        Ok(FastNativeCall::Done)
-                    }
-                    Ok(None) => {
-                        let mut arguments = Vec::with_capacity(count);
-                        for slot in &mut args[..count] {
-                            arguments.push(std::mem::replace(slot, Value::Undefined));
-                        }
-                        std::mem::forget(args);
-                        let value = self.call_dom(member, this, arguments)?;
-                        self.vm_stack.push(value);
-                        Ok(FastNativeCall::Done)
-                    }
-                    Err(error) => {
-                        for slot in &mut args[..count] {
-                            std::mem::replace(slot, Value::Undefined).fast_drop();
-                        }
-                        std::mem::forget(args);
-                        this.fast_drop();
-                        Err(error)
-                    }
-                }
-            }
+            HotNative::Dom(member) => self.call_fast_dom(member, count, arg_start, return_base),
             HotNative::ArrayPush => {
                 let Value::Array(array_handle) =
                     (unsafe { self.vm_stack.get_unchecked(return_base) })
@@ -3374,15 +3396,31 @@ impl ScriptRuntime {
                 Ok(FastNativeCall::Done)
             }
             HotNative::FunctionCall => {
-                let is_fn = match unsafe { self.vm_stack.get_unchecked(return_base) } {
-                    Value::Object(target) => unsafe { heap.object_ref(target) }
-                        .is_some_and(|obj| matches!(obj.class, ObjectClass::Function(_))),
-                    _ => false,
+                enum CallTargetKind {
+                    Js,
+                    Native,
+                    Other,
+                }
+                let target_kind = match unsafe { self.vm_stack.get_unchecked(return_base) } {
+                    Value::Object(target) => {
+                        unsafe { heap.object_ref(target) }.map_or(CallTargetKind::Other, |obj| {
+                            match &obj.class {
+                                ObjectClass::Function(_) => CallTargetKind::Js,
+                                ObjectClass::Native(n)
+                                    if !matches!(n.as_ref(), Native::FunctionCall) =>
+                                {
+                                    CallTargetKind::Native
+                                }
+                                _ => CallTargetKind::Other,
+                            }
+                        })
+                    }
+                    _ => CallTargetKind::Other,
                 };
-                if !is_fn {
+                if matches!(target_kind, CallTargetKind::Other) {
                     return Ok(FastNativeCall::NotHandled);
                 }
-                if count == 0 {
+                let new_count = if count == 0 {
                     // safety: both target and call_fn are Copy Value::Object
                     unsafe {
                         let ptr = self.vm_stack.as_mut_ptr();
@@ -3390,28 +3428,36 @@ impl ScriptRuntime {
                         ptr.add(callee_at).write(target);
                         ptr.add(return_base).write(Value::Undefined);
                     }
-                    if self.call_plain(heap, 0, true) {
-                        return Ok(FastNativeCall::FramePushed);
+                    0
+                } else {
+                    let new_count = count - 1;
+                    // safety: rewrite [target, call_fn, new_this, a1..] -> [new_this, target, a1..]
+                    unsafe {
+                        let ptr = self.vm_stack.as_mut_ptr();
+                        let target = std::ptr::read(ptr.add(return_base));
+                        let new_this = std::ptr::read(ptr.add(arg_start));
+                        ptr.add(return_base).write(new_this);
+                        ptr.add(callee_at).write(target);
+                        if new_count > 0 {
+                            std::ptr::copy(ptr.add(arg_start + 1), ptr.add(arg_start), new_count);
+                        }
+                        self.vm_stack.set_len(arg_start + new_count);
                     }
-                    return Ok(FastNativeCall::FallbackMethod(0));
-                }
-                let new_count = count - 1;
-                // safety: rewrite [target, call_fn, new_this, a1..] -> [new_this, target, a1..]
-                unsafe {
-                    let ptr = self.vm_stack.as_mut_ptr();
-                    let target = std::ptr::read(ptr.add(return_base));
-                    let new_this = std::ptr::read(ptr.add(arg_start));
-                    ptr.add(return_base).write(new_this);
-                    ptr.add(callee_at).write(target);
-                    if new_count > 0 {
-                        std::ptr::copy(ptr.add(arg_start + 1), ptr.add(arg_start), new_count);
+                    new_count
+                };
+                match target_kind {
+                    CallTargetKind::Js => {
+                        if self.call_plain(heap, new_count, true) {
+                            return Ok(FastNativeCall::FramePushed);
+                        }
+                        Ok(FastNativeCall::FallbackMethod(new_count))
                     }
-                    self.vm_stack.set_len(arg_start + new_count);
+                    CallTargetKind::Native => match self.call_fast_native(heap, new_count, true)? {
+                        FastNativeCall::NotHandled => Ok(FastNativeCall::FallbackMethod(new_count)),
+                        other => Ok(other),
+                    },
+                    CallTargetKind::Other => unreachable!(),
                 }
-                if self.call_plain(heap, new_count, true) {
-                    return Ok(FastNativeCall::FramePushed);
-                }
-                Ok(FastNativeCall::FallbackMethod(new_count))
             }
         }
     }
@@ -3483,10 +3529,12 @@ impl ScriptRuntime {
     #[inline(always)]
     fn try_fast_get_index(heap: &super::heap::Heap, object: &Value, key: &Value) -> Option<Value> {
         match (object, key) {
-            (Value::Array(array), Value::Number(number))
-                if *number >= 0.0 && number.fract() == 0.0 =>
-            {
-                let idx = *number as usize;
+            (Value::Array(array), Value::Number(number)) => {
+                let num = *number;
+                let idx = num as usize;
+                if (idx as f64) != num {
+                    return None;
+                }
                 let data = unsafe { heap.array_ref(array)? };
                 let value = data.values.get(idx)?;
                 if matches!(value, Value::Uninitialized) {
@@ -3498,11 +3546,13 @@ impl ScriptRuntime {
                 let data = unsafe { heap.object_ref(obj)? };
                 data.own_data_or_missing(heap, key)
             }
-            (Value::String(text), Value::Number(number))
-                if text.is_ascii() && *number >= 0.0 && number.fract() == 0.0 =>
-            {
-                let idx = *number as usize;
-                if idx < text.len() {
+            (Value::String(text), Value::Number(number)) => {
+                let num = *number;
+                let idx = num as usize;
+                if (idx as f64) != num || idx >= text.len() {
+                    return None;
+                }
+                if idx == 0 && text.as_bytes()[0] < 0x80 || text.is_ascii() {
                     Some(Value::String(JsStr::new(&text[idx..idx + 1])))
                 } else {
                     None
@@ -3521,10 +3571,12 @@ impl ScriptRuntime {
         protos_clean: bool,
     ) -> Result<(), Value> {
         match (object, key) {
-            (Value::Array(array), Value::Number(number))
-                if *number >= 0.0 && number.fract() == 0.0 && *number < 4_294_967_295.0 =>
-            {
-                let idx = *number as usize;
+            (Value::Array(array), Value::Number(number)) => {
+                let num = *number;
+                let idx = num as usize;
+                if (idx as f64) != num || idx >= u32::MAX as usize {
+                    return Err(value);
+                }
                 let Some(data) = (unsafe { heap.array_mut(array) }) else {
                     return Err(value);
                 };
@@ -6295,9 +6347,6 @@ impl ScriptRuntime {
         let Value::String(text) = &*slot else {
             return false;
         };
-        if !text.is_ascii() {
-            return false;
-        }
         let intact = unsafe { heap.object_ref(&self.intrinsics.string_prototype) }
             .is_some_and(|o| o.string_split_intact(heap))
             && unsafe { heap.object_ref(&self.intrinsics.regexp_prototype) }
@@ -6320,6 +6369,7 @@ impl ScriptRuntime {
         let Some(kind) = split_kind else {
             return false;
         };
+        // UTF-8 continuation bytes are >= 0x80 so ASCII delimiter bytes never split a character
         let bytes = text.as_bytes();
         let last_cut = match kind {
             super::pattern::AsciiSplit::One(b0) => bytes.iter().rposition(|&b| b == b0),
@@ -6327,7 +6377,7 @@ impl ScriptRuntime {
                 bytes.iter().rposition(|&b| b == b0 || b == b1)
             }
             super::pattern::AsciiSplit::Mask(mask) => {
-                bytes.iter().rposition(|&b| (mask >> b) & 1 == 1)
+                bytes.iter().rposition(|&b| b < 128 && (mask >> b) & 1 == 1)
             }
         };
         if let Some(pos) = last_cut {
@@ -8117,36 +8167,42 @@ impl ScriptRuntime {
         let cache = &code.ics[ic as usize];
         let key = code.names[name as usize].clone();
         let outcome = self.get_property_tail(&object, &key)?;
-        match &object {
-            Value::Object(handle) => {
-                if let Ok(object) = handle.try_borrow() {
-                    object.record_get_ic(&key, cache);
+        if !cache.is_megamorphic() {
+            match &object {
+                Value::Object(handle) => {
+                    if let Ok(object) = handle.try_borrow() {
+                        object.record_get_ic(&key, cache);
+                    }
                 }
-            }
-            Value::Element(handle) => {
-                if let Ok(object) = handle.object.try_borrow() {
-                    object.record_get_ic(&key, cache);
+                Value::Element(handle) => {
+                    if let Ok(object) = handle.object.try_borrow() {
+                        object.record_get_ic(&key, cache);
+                    }
                 }
-            }
-            Value::Array(array) => {
-                if &*key == "length" {
-                    cache.record_array_length();
-                } else if array.borrow().extra.is_none() && key.parse::<usize>().is_err() {
-                    JsObject::record_array_method_ic(&self.intrinsics.array_prototype, &key, cache);
+                Value::Array(array) => {
+                    if &*key == "length" {
+                        cache.record_array_length();
+                    } else if array.borrow().extra.is_none() && key.parse::<usize>().is_err() {
+                        JsObject::record_array_method_ic(
+                            &self.intrinsics.array_prototype,
+                            &key,
+                            cache,
+                        );
+                    }
                 }
-            }
-            Value::String(_) => {
-                if &*key == "length" {
-                    cache.record_string_length();
-                } else if super::object::array_index(&key).is_none() {
-                    JsObject::record_string_method_ic(
-                        &self.intrinsics.string_prototype,
-                        &key,
-                        cache,
-                    );
+                Value::String(_) => {
+                    if &*key == "length" {
+                        cache.record_string_length();
+                    } else if super::object::array_index(&key).is_none() {
+                        JsObject::record_string_method_ic(
+                            &self.intrinsics.string_prototype,
+                            &key,
+                            cache,
+                        );
+                    }
                 }
+                _ => {}
             }
-            _ => {}
         }
         match outcome {
             super::operations::GetOutcome::Value(value) => {
@@ -8158,6 +8214,26 @@ impl ScriptRuntime {
                 this,
                 arguments,
             } => {
+                if arguments.is_empty()
+                    && self.extra_realms.is_empty()
+                    && self.custom_definitions.is_empty()
+                    && let Value::Object(obj) = &callee
+                    && let Some(member) = unsafe {
+                        (&*super::heap::heap_ptr(self.heap_id))
+                            .object_ref(obj)
+                            .and_then(|o| match &o.class {
+                                ObjectClass::Native(n) => match n.as_ref() {
+                                    Native::Dom(m) if m.is_hot() => Some(*m),
+                                    _ => None,
+                                },
+                                _ => None,
+                            })
+                    }
+                    && let Some(value) = self.call_dom_hot(member, &this, &[])?
+                {
+                    self.vm_stack.push(value);
+                    return Ok(false);
+                }
                 self.call_in_loop(callee, this, arguments)?;
                 Ok(true)
             }
@@ -10191,7 +10267,7 @@ impl ScriptRuntime {
                 extra.pending = pending;
                 Ok(Some(RunResult::Await(value, Box::new(frame))))
             }
-            Op::DynamicImport(source_phase) => {
+            Op::DynamicImport(phase) => {
                 let options = self.pop();
                 let specifier = self.pop();
                 let url = self.frames[top]
@@ -10200,7 +10276,7 @@ impl ScriptRuntime {
                     .get()
                     .map(|url| (**url).clone())
                     .or_else(|| self.base_url.clone());
-                let promise = self.dynamic_import_promise(url, specifier, options, source_phase);
+                let promise = self.dynamic_import_promise(url, specifier, options, phase);
                 self.vm_stack.push(promise);
                 Ok(None)
             }

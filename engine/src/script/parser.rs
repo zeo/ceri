@@ -282,6 +282,18 @@ impl<'a> Parser<'a> {
         }
     }
 
+    pub(super) fn new_module(source: &'a str) -> Self {
+        Self {
+            lexer: Lexer::new_module(source),
+            tokens: Vec::new(),
+            position: 0,
+            previous_end: 0,
+            context: Context::default(),
+            labels: Vec::new(),
+            eval_context: None,
+        }
+    }
+
     pub(super) fn parse_script(mut self) -> Result<Script, ScriptError> {
         let (body, strict, _) = self.parse_body_with_directives(true)?;
         self.expect_eof()?;
@@ -309,11 +321,6 @@ impl<'a> Parser<'a> {
             } else {
                 items.push(ModuleItem::Statement(Stmt::Position(self.offset()?)));
                 let statement = self.parse_statement_list_item()?;
-                if using_kind(std::slice::from_ref(&statement)).is_some() {
-                    return Err(self.error_here(
-                        "using declarations at the top level of a module are not supported",
-                    ));
-                }
                 items.push(ModuleItem::Statement(statement));
             }
         }
@@ -786,7 +793,7 @@ impl<'a> Parser<'a> {
         let (asynchronous, at) = if self.is_word("using")? {
             (false, 1)
         } else if self.is_word("await")?
-            && (self.context.in_async || self.context.module)
+            && self.context.in_async
             && self.is_word_at(1, "using")?
             && !self.peek_at(1)?.newline_before
         {
@@ -2049,7 +2056,7 @@ impl<'a> Parser<'a> {
             Update(bool),
             None,
         }
-        let allow_await = self.context.in_async || self.context.module;
+        let allow_await = self.context.in_async;
         let (start, head) = {
             let tok = self.peek()?;
             let head = match &tok.kind {
@@ -2346,7 +2353,17 @@ impl<'a> Parser<'a> {
         } else if self.is_word("super")? {
             self.parse_super()?
         } else if self.is_word("import")? {
-            return Err(self.error_here("import cannot be constructed"));
+            if self.peek_punct_at(1)? == Some(".") && self.is_word_at(2, "meta")? {
+                self.advance()?;
+                self.advance()?;
+                self.advance()?;
+                if !self.context.module {
+                    return Err(self.error_here("import.meta is only valid in a module"));
+                }
+                Expr::ImportMeta
+            } else {
+                return Err(self.error_here("import cannot be constructed"));
+            }
         } else {
             self.parse_primary()?
         };
@@ -2417,7 +2434,7 @@ impl<'a> Parser<'a> {
 
     fn parse_import_expression(&mut self) -> Result<Expr, ScriptError> {
         self.advance()?;
-        let mut source_phase = false;
+        let mut phase = DynamicImportPhase::Evaluation;
         if self.eat_punct(".")? {
             if self.is_word("meta")? {
                 self.advance()?;
@@ -2428,9 +2445,10 @@ impl<'a> Parser<'a> {
             }
             if self.is_word("source")? {
                 self.advance()?;
-                source_phase = true;
+                phase = DynamicImportPhase::Source;
             } else if self.is_word("defer")? {
                 self.advance()?;
+                phase = DynamicImportPhase::Defer;
             } else {
                 return Err(self.error_here("expected meta, source, or defer after import."));
             }
@@ -2448,7 +2466,7 @@ impl<'a> Parser<'a> {
         Ok(Expr::DynamicImport {
             specifier,
             options,
-            source_phase,
+            phase,
         })
     }
 
@@ -3296,25 +3314,70 @@ impl<'a> Parser<'a> {
 
     // ---- modules ----
 
-    fn parse_module_export_name(&mut self) -> Result<Name, ScriptError> {
-        if let TokenKind::String(value) = self.peek_kind()? {
-            self.advance()?;
-            return Ok(value.into());
+    fn parse_module_export_name(&mut self) -> Result<(Name, bool), ScriptError> {
+        if let TokenKind::String(_) = self.peek_kind()? {
+            let token = self.advance()?;
+            let raw = &self.lexer.source()[token.start..token.end];
+            if has_unpaired_surrogate_escape(raw) {
+                return Err(ScriptError {
+                    offset: token.start,
+                    message: "module export name must be well-formed Unicode".to_string(),
+                    name: "SyntaxError".to_string(),
+                });
+            }
+            let TokenKind::String(value) = token.kind else {
+                unreachable!()
+            };
+            return Ok((value.into(), true));
         }
-        self.parse_identifier_name()
+        Ok((self.parse_identifier_name()?, false))
     }
 
-    fn parse_module_specifier(&mut self) -> Result<Name, ScriptError> {
+    fn parse_import_attributes(&mut self) -> Result<ImportKind, ScriptError> {
+        let mut kind = ImportKind::Script;
+        if !self.is_word("with")? || self.newline_before_current()? {
+            return Ok(kind);
+        }
+        self.advance()?;
+        self.expect_punct("{")?;
+        let mut seen: Vec<String> = Vec::new();
+        while !self.eat_punct("}")? {
+            let key = match self.peek_kind()? {
+                TokenKind::String(value) => {
+                    self.advance()?;
+                    value
+                }
+                _ => self.parse_identifier_name()?.to_string(),
+            };
+            if seen.iter().any(|existing| existing == &key) {
+                return Err(self.error_here(format!("duplicate import attribute '{key}'")));
+            }
+            seen.push(key.clone());
+            self.expect_punct(":")?;
+            let value = match self.advance()?.kind {
+                TokenKind::String(value) => value,
+                _ => return Err(self.error_here("import attribute value must be a string")),
+            };
+            if key == "type" {
+                kind = match value.as_str() {
+                    "json" => ImportKind::Json,
+                    "text" => ImportKind::Text,
+                    "bytes" => ImportKind::Bytes,
+                    _ => ImportKind::Unsupported(value.into()),
+                };
+            }
+            if !self.is_punct("}")? {
+                self.expect_punct(",")?;
+            }
+        }
+        Ok(kind)
+    }
+
+    fn parse_module_specifier(&mut self) -> Result<(Name, ImportKind), ScriptError> {
         match self.advance()?.kind {
             TokenKind::String(value) => {
-                // import attributes such as with { type: "json" } are read and kept aside
-                if (self.is_word("with")? || self.is_word("assert")?)
-                    && !self.newline_before_current()?
-                {
-                    self.advance()?;
-                    self.parse_object_literal()?;
-                }
-                Ok(value.into())
+                let kind = self.parse_import_attributes()?;
+                Ok((value.into(), kind))
             }
             _ => Err(self.error_here("expected a module specifier string")),
         }
@@ -3323,15 +3386,24 @@ impl<'a> Parser<'a> {
     fn parse_import(&mut self) -> Result<ImportDeclaration, ScriptError> {
         self.advance()?;
         if let TokenKind::String(_) = self.peek_kind()? {
-            let specifier = self.parse_module_specifier()?;
+            let (specifier, kind) = self.parse_module_specifier()?;
             self.consume_semicolon()?;
             return Ok(ImportDeclaration {
                 specifier,
                 bindings: Vec::new(),
+                kind,
+                deferred: false,
             });
         }
         let mut bindings = Vec::new();
-        if self.is_binding_identifier()? {
+        let mut deferred = false;
+        if self.is_word("defer")?
+            && self.peek_punct_at(1)? == Some("*")
+            && !self.peek_at(1)?.newline_before
+        {
+            self.advance()?;
+            deferred = true;
+        } else if self.is_binding_identifier()? {
             let local = self.parse_declared_identifier()?;
             if &*local == "source" && self.is_binding_identifier()? {
                 if self.is_word("from")? {
@@ -3341,11 +3413,13 @@ impl<'a> Parser<'a> {
                             imported: "default".into(),
                             local,
                         });
-                        let specifier = self.parse_module_specifier()?;
+                        let (specifier, kind) = self.parse_module_specifier()?;
                         self.consume_semicolon()?;
                         return Ok(ImportDeclaration {
                             specifier,
                             bindings,
+                            kind,
+                            deferred: false,
                         });
                     }
                     bindings.push(ImportBinding::Named {
@@ -3353,11 +3427,13 @@ impl<'a> Parser<'a> {
                         local: "from".into(),
                     });
                     self.expect_word("from")?;
-                    let specifier = self.parse_module_specifier()?;
+                    let (specifier, kind) = self.parse_module_specifier()?;
                     self.consume_semicolon()?;
                     return Ok(ImportDeclaration {
                         specifier,
                         bindings,
+                        kind,
+                        deferred: false,
                     });
                 }
                 let source_local = self.parse_declared_identifier()?;
@@ -3366,11 +3442,13 @@ impl<'a> Parser<'a> {
                     local: source_local,
                 });
                 self.expect_word("from")?;
-                let specifier = self.parse_module_specifier()?;
+                let (specifier, kind) = self.parse_module_specifier()?;
                 self.consume_semicolon()?;
                 return Ok(ImportDeclaration {
                     specifier,
                     bindings,
+                    kind,
+                    deferred: false,
                 });
             }
             bindings.push(ImportBinding::Named {
@@ -3379,11 +3457,13 @@ impl<'a> Parser<'a> {
             });
             if !self.eat_punct(",")? {
                 self.expect_word("from")?;
-                let specifier = self.parse_module_specifier()?;
+                let (specifier, kind) = self.parse_module_specifier()?;
                 self.consume_semicolon()?;
                 return Ok(ImportDeclaration {
                     specifier,
                     bindings,
+                    kind,
+                    deferred: false,
                 });
             }
         }
@@ -3393,10 +3473,19 @@ impl<'a> Parser<'a> {
         } else {
             self.expect_punct("{")?;
             while !self.eat_punct("}")? {
-                let imported = self.parse_module_export_name()?;
+                let (imported, is_string) = self.parse_module_export_name()?;
                 let local = if self.eat_word("as")? {
                     self.parse_declared_identifier()?
                 } else {
+                    if is_string
+                        || self.is_reserved(&imported)
+                        || &*imported == "eval"
+                        || &*imported == "arguments"
+                    {
+                        return Err(
+                            self.error_here(format!("invalid imported binding name '{imported}'"))
+                        );
+                    }
                     imported.clone()
                 };
                 bindings.push(ImportBinding::Named { imported, local });
@@ -3406,27 +3495,30 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect_word("from")?;
-        let specifier = self.parse_module_specifier()?;
+        let (specifier, kind) = self.parse_module_specifier()?;
         self.consume_semicolon()?;
         Ok(ImportDeclaration {
             specifier,
             bindings,
+            kind,
+            deferred,
         })
     }
 
     fn parse_export(&mut self) -> Result<Vec<ModuleItem>, ScriptError> {
         if self.eat_punct("*")? {
             let alias = if self.eat_word("as")? {
-                Some(self.parse_module_export_name()?)
+                Some(self.parse_module_export_name()?.0)
             } else {
                 None
             };
             self.expect_word("from")?;
-            let from = self.parse_module_specifier()?;
+            let (from, kind) = self.parse_module_specifier()?;
             self.consume_semicolon()?;
             return Ok(vec![ModuleItem::Export(ExportDeclaration::All {
                 from,
                 alias,
+                kind,
             })]);
         }
         if self.eat_word("default")? {
@@ -3435,7 +3527,10 @@ impl<'a> Parser<'a> {
             let statement = if self.is_word("function")? {
                 self.advance()?;
                 self.parse_default_function(start, false)?
-            } else if self.is_word("async")? && self.is_word_at(1, "function")? {
+            } else if self.is_word("async")?
+                && self.is_word_at(1, "function")?
+                && !self.peek_at(1)?.newline_before
+            {
                 self.advance()?;
                 self.advance()?;
                 self.parse_default_function(start, true)?
@@ -3468,10 +3563,17 @@ impl<'a> Parser<'a> {
         }
         if self.eat_punct("{")? {
             let mut bindings = Vec::new();
+            let mut string_locals = false;
+            let mut reserved_locals = false;
             while !self.eat_punct("}")? {
-                let local = self.parse_module_export_name()?;
+                let (local, local_is_string) = self.parse_module_export_name()?;
+                if local_is_string {
+                    string_locals = true;
+                } else if self.is_reserved(&local) {
+                    reserved_locals = true;
+                }
                 let exported = if self.eat_word("as")? {
-                    self.parse_module_export_name()?
+                    self.parse_module_export_name()?.0
                 } else {
                     local.clone()
                 };
@@ -3480,15 +3582,20 @@ impl<'a> Parser<'a> {
                     self.expect_punct(",")?;
                 }
             }
-            let from = if self.eat_word("from")? {
-                Some(self.parse_module_specifier()?)
+            let (from, kind) = if self.eat_word("from")? {
+                let (specifier, kind) = self.parse_module_specifier()?;
+                (Some(specifier), kind)
             } else {
-                None
+                if string_locals || reserved_locals {
+                    return Err(self.error_here("local export specifier must be an identifier"));
+                }
+                (None, ImportKind::Script)
             };
             self.consume_semicolon()?;
             return Ok(vec![ModuleItem::Export(ExportDeclaration::Named {
                 bindings,
                 from,
+                kind,
             })]);
         }
         let statement = if self.is_word("var")? {
@@ -3499,7 +3606,8 @@ impl<'a> Parser<'a> {
         if !matches!(
             statement,
             Stmt::Declaration { .. } | Stmt::Function(_) | Stmt::Class(_)
-        ) {
+        ) || using_kind(std::slice::from_ref(&statement)).is_some()
+        {
             return Err(self.error_here("expected a declaration after export"));
         }
         Ok(vec![ModuleItem::Export(ExportDeclaration::Declaration(
@@ -3544,17 +3652,219 @@ fn syntax_error(message: &str) -> ScriptError {
     }
 }
 
+fn has_unpaired_surrogate_escape(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.len() < 2 {
+        return false;
+    }
+    let inner = &raw[1..raw.len() - 1];
+    let mut units: Vec<u16> = Vec::new();
+    let mut chars = inner.char_indices().peekable();
+    while let Some((_, ch)) = chars.next() {
+        if ch != '\\' {
+            let mut buf = [0u16; 2];
+            units.extend_from_slice(ch.encode_utf16(&mut buf));
+            continue;
+        }
+        let Some((_, esc)) = chars.next() else {
+            break;
+        };
+        match esc {
+            'u' => {
+                if let Some(&(_, '{')) = chars.peek() {
+                    chars.next();
+                    let mut val = 0u32;
+                    while let Some(&(_, c)) = chars.peek() {
+                        chars.next();
+                        if c == '}' {
+                            break;
+                        }
+                        if let Some(d) = c.to_digit(16) {
+                            val = val.saturating_mul(16).saturating_add(d);
+                        }
+                    }
+                    if val <= 0xFFFF {
+                        units.push(val as u16);
+                    } else if let Some(cp) = char::from_u32(val) {
+                        let mut buf = [0u16; 2];
+                        units.extend_from_slice(cp.encode_utf16(&mut buf));
+                    }
+                } else {
+                    let mut val = 0u16;
+                    for _ in 0..4 {
+                        if let Some((_, c)) = chars.next()
+                            && let Some(d) = c.to_digit(16)
+                        {
+                            val = val * 16 + d as u16;
+                        }
+                    }
+                    units.push(val);
+                }
+            }
+            'x' => {
+                let mut val = 0u16;
+                for _ in 0..2 {
+                    if let Some((_, c)) = chars.next()
+                        && let Some(d) = c.to_digit(16)
+                    {
+                        val = val * 16 + d as u16;
+                    }
+                }
+                units.push(val);
+            }
+            _ => units.push(esc as u16),
+        }
+    }
+    let mut i = 0;
+    while i < units.len() {
+        let u = units[i];
+        if (0xD800..=0xDBFF).contains(&u) {
+            if i + 1 < units.len() && (0xDC00..=0xDFFF).contains(&units[i + 1]) {
+                i += 2;
+                continue;
+            }
+            return true;
+        }
+        if (0xDC00..=0xDFFF).contains(&u) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 fn validate_module(items: &[ModuleItem]) -> Result<(), ScriptError> {
+    let mut lex_names: Vec<Name> = Vec::new();
+    let mut var_names: Vec<Name> = Vec::new();
+    let mut exported_names: Vec<Name> = Vec::new();
+    let mut local_exports: Vec<Name> = Vec::new();
+
+    let push_lex = |lex: &mut Vec<Name>, name: Name| -> Result<(), ScriptError> {
+        if lex.contains(&name) {
+            return Err(syntax_error(&format!(
+                "identifier '{name}' has already been declared"
+            )));
+        }
+        lex.push(name);
+        Ok(())
+    };
+    let push_export = |exported: &mut Vec<Name>, name: Name| -> Result<(), ScriptError> {
+        if exported.contains(&name) {
+            return Err(syntax_error(&format!("duplicate export '{name}'")));
+        }
+        exported.push(name);
+        Ok(())
+    };
+
     for item in items {
         match item {
-            ModuleItem::Statement(stmt) => validate_statement(stmt)?,
-            ModuleItem::Export(ExportDeclaration::Declaration(stmt))
-            | ModuleItem::Export(ExportDeclaration::Default {
-                statement: stmt, ..
-            }) => {
-                validate_statement(stmt)?;
+            ModuleItem::Import(import) => {
+                for binding in &import.bindings {
+                    let local = match binding {
+                        ImportBinding::Named { local, .. } | ImportBinding::Namespace(local) => {
+                            local.clone()
+                        }
+                    };
+                    push_lex(&mut lex_names, local)?;
+                }
             }
-            _ => {}
+            ModuleItem::Statement(stmt) => {
+                validate_statement(stmt)?;
+                match stmt {
+                    Stmt::Declaration {
+                        kind: DeclarationKind::Let | DeclarationKind::Const,
+                        declarators,
+                    } => {
+                        let mut names = Vec::new();
+                        for d in declarators {
+                            bound_names(&d.target, &mut names);
+                        }
+                        for name in names {
+                            push_lex(&mut lex_names, name)?;
+                        }
+                    }
+                    Stmt::Function(f) => {
+                        if let Some(name) = &f.name {
+                            push_lex(&mut lex_names, name.clone())?;
+                        }
+                    }
+                    Stmt::Class(c) => {
+                        if let Some(name) = &c.name {
+                            push_lex(&mut lex_names, name.clone())?;
+                        }
+                    }
+                    _ => collect_var_names(std::slice::from_ref(stmt), &mut var_names),
+                }
+            }
+            ModuleItem::Export(export) => match export {
+                ExportDeclaration::Declaration(stmt) => {
+                    validate_statement(stmt)?;
+                    let mut names = Vec::new();
+                    match stmt {
+                        Stmt::Declaration { kind, declarators } => {
+                            for d in declarators {
+                                bound_names(&d.target, &mut names);
+                            }
+                            if matches!(kind, DeclarationKind::Var) {
+                                var_names.extend(names.iter().cloned());
+                            } else {
+                                for name in &names {
+                                    push_lex(&mut lex_names, name.clone())?;
+                                }
+                            }
+                        }
+                        Stmt::Function(f) => {
+                            if let Some(name) = &f.name {
+                                names.push(name.clone());
+                                push_lex(&mut lex_names, name.clone())?;
+                            }
+                        }
+                        Stmt::Class(c) => {
+                            if let Some(name) = &c.name {
+                                names.push(name.clone());
+                                push_lex(&mut lex_names, name.clone())?;
+                            }
+                        }
+                        _ => {}
+                    }
+                    for name in names {
+                        push_export(&mut exported_names, name)?;
+                    }
+                }
+                ExportDeclaration::Default { local, statement } => {
+                    validate_statement(statement)?;
+                    push_export(&mut exported_names, "default".into())?;
+                    if &**local != "*default*" && &**local != "default" {
+                        push_lex(&mut lex_names, local.clone())?;
+                    }
+                }
+                ExportDeclaration::Named { bindings, from, .. } => {
+                    for (local, exported) in bindings {
+                        push_export(&mut exported_names, exported.clone())?;
+                        if from.is_none() {
+                            local_exports.push(local.clone());
+                        }
+                    }
+                }
+                ExportDeclaration::All { alias, .. } => {
+                    if let Some(alias) = alias {
+                        push_export(&mut exported_names, alias.clone())?;
+                    }
+                }
+            },
+        }
+    }
+
+    for name in &var_names {
+        if lex_names.contains(name) {
+            return Err(syntax_error(&format!(
+                "identifier '{name}' has already been declared"
+            )));
+        }
+    }
+    for name in &local_exports {
+        if !lex_names.contains(name) && !var_names.contains(name) {
+            return Err(syntax_error(&format!("module exports undeclared '{name}'")));
         }
     }
     Ok(())
@@ -3914,7 +4224,7 @@ pub(super) fn parse_eval(
 }
 
 pub(super) fn parse_module(source: &str) -> Result<Module, ScriptError> {
-    Parser::new(source).parse_module()
+    Parser::new_module(source).parse_module()
 }
 
 // a function body for the Function constructor: parameters and body text are parsed together
@@ -4158,7 +4468,7 @@ mod tests {
             "import a, { b as c, default as d } from './x.js'; import * as ns from './y.js'; import './z.js';
              import json from './data.json' with { type: 'json' };
              export const e = 1, f = 2; export function g() {} export class H {}
-             export { e as default2, f }; export * from './w.js'; export * as all from './v.js';
+             export { e as default2, f as f2 }; export * from './w.js'; export * as all from './v.js';
              export { q as r } from './u.js'; export default async function () {}
              const top = await import('./late.js'); console.log(import.meta.url);",
         )

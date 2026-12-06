@@ -910,6 +910,26 @@ impl ScriptRuntime {
                     }
                     _ => {
                         let (property, present) = self.descriptor_from(&descriptor)?;
+                        if let Value::Object(object) = &first {
+                            let deferred_key = match &object.borrow().class {
+                                ObjectClass::DeferredModuleNamespace(k) => Some(k.clone()),
+                                _ => None,
+                            };
+                            if let Some(module_key) = deferred_key
+                                && key != "then"
+                                && !super::object::is_symbol_key(&key)
+                            {
+                                self.ensure_deferred_evaluated(&module_key)?;
+                            }
+                            if matches!(
+                                object.borrow().class,
+                                ObjectClass::ModuleNamespace
+                                    | ObjectClass::DeferredModuleNamespace(_)
+                            ) && !super::object::is_symbol_key(&key)
+                            {
+                                let _ = self.own_property_of(&first, &key)?;
+                            }
+                        }
                         match self.apply_property_descriptor(&first, key, property, present) {
                             Ok(()) => Ok(Value::Bool(true)),
                             Err(_) => {

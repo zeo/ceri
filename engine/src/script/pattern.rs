@@ -2445,6 +2445,7 @@ impl Regex {
                                 position.checked_sub(length).filter(|&t| {
                                     !(self.flags.full_unicode()
                                         && t > 0
+                                        && t < subject.len()
                                         && (0xd800..0xdc00).contains(&subject[t - 1])
                                         && (0xdc00..0xe000).contains(&subject[t]))
                                 })
@@ -2499,9 +2500,24 @@ impl Regex {
                         Some((start, end)) => {
                             let length = end - start;
                             let target_opt = if backward {
-                                position.checked_sub(length)
+                                position.checked_sub(length).filter(|&t| {
+                                    !(self.flags.full_unicode()
+                                        && t > 0
+                                        && t < subject.len()
+                                        && (0xd800..0xdc00).contains(&subject[t - 1])
+                                        && (0xdc00..0xe000).contains(&subject[t]))
+                                })
                             } else {
-                                (position + length <= subject.len()).then_some(position)
+                                (position + length <= subject.len())
+                                    .then_some(position)
+                                    .filter(|&t| {
+                                        let end_pos = t + length;
+                                        !(self.flags.full_unicode()
+                                            && end_pos < subject.len()
+                                            && end_pos > 0
+                                            && (0xd800..0xdc00).contains(&subject[end_pos - 1])
+                                            && (0xdc00..0xe000).contains(&subject[end_pos]))
+                                    })
                             };
                             let matches = target_opt.is_some_and(|target| {
                                 (0..length).all(|offset| {
@@ -2892,5 +2908,21 @@ mod tests {
         let regex = Regex::new("(a+)+$", Flags::default()).unwrap();
         let subject: Vec<u16> = format!("{}b", "a".repeat(40)).encode_utf16().collect();
         assert!(regex.find(&subject, 0, false).is_err());
+    }
+
+    #[test]
+    fn lookbehind_backrefs_guard_trailing_lone_surrogate_at_end() {
+        let numbered = Regex::new("(?<=()\\1)$", Flags::parse("u").unwrap()).unwrap();
+        let named = Regex::new("(?<=(?<a>)\\k<a>)$", Flags::parse("u").unwrap()).unwrap();
+        for subject in [&[0xd800u16][..], &[0xd83du16, 0xde00, 0xd800][..]] {
+            let m1 = numbered
+                .find(subject, 0, false)
+                .expect("numbered lookbehind succeeds");
+            assert!(m1.is_some());
+            let m2 = named
+                .find(subject, 0, false)
+                .expect("named lookbehind succeeds");
+            assert!(m2.is_some());
+        }
     }
 }

@@ -262,6 +262,7 @@ pub(super) enum ObjectClass {
     // what JSON.rawJSON makes, which JSON.stringify writes out as its text
     RawJson,
     ModuleNamespace,
+    DeferredModuleNamespace(Rc<String>),
     Locale(Rc<super::locale::LocaleTag>),
     DisplayNames(Rc<super::displaynames::DisplayOptions>),
     DurationFormat(Rc<super::durationformat::DurationOptions>),
@@ -368,6 +369,9 @@ pub(super) struct Shape {
     has_enumerable: bool,
     // true if any key on this shape is an array index
     has_integer_key: bool,
+    // lazily cached spec-ordered own string keys for immutable shared shapes
+    string_keys_cache: std::cell::OnceCell<Box<[super::jsstr::JsStr]>>,
+    enum_keys_cache: std::cell::OnceCell<Box<[super::jsstr::JsStr]>>,
 }
 
 fn next_shape_id() -> u32 {
@@ -410,6 +414,8 @@ impl Shape {
                 own: false,
                 has_enumerable: false,
                 has_integer_key: false,
+                string_keys_cache: std::cell::OnceCell::new(),
+                enum_keys_cache: std::cell::OnceCell::new(),
             });
         }
         ROOT.with(Rc::clone)
@@ -462,6 +468,8 @@ impl Shape {
             own: true,
             has_enumerable: self.has_enumerable,
             has_integer_key: self.has_integer_key,
+            string_keys_cache: std::cell::OnceCell::new(),
+            enum_keys_cache: std::cell::OnceCell::new(),
         }
     }
 
@@ -556,6 +564,8 @@ impl Shape {
                 own: false,
                 has_enumerable: self.has_enumerable,
                 has_integer_key: self.has_integer_key,
+                string_keys_cache: std::cell::OnceCell::new(),
+                enum_keys_cache: std::cell::OnceCell::new(),
             };
             next.push_own(key.clone(), attrs);
             let next = Rc::new(next);
@@ -594,6 +604,8 @@ impl Shape {
             own: false,
             has_enumerable: self.has_enumerable,
             has_integer_key: self.has_integer_key,
+            string_keys_cache: std::cell::OnceCell::new(),
+            enum_keys_cache: std::cell::OnceCell::new(),
         };
         next.push_own(key.clone(), attrs);
         let next = Rc::new(next);
@@ -910,6 +922,12 @@ impl PropIc {
         }
     }
 
+    #[inline(always)]
+    pub(super) fn is_megamorphic(&self) -> bool {
+        // safety: single-threaded VM read of eviction counter
+        unsafe { (*self.0.get()).next >= 32 }
+    }
+
     fn replace_or_insert(&self, matches_existing: impl Fn(&IcEntry) -> bool, entry: IcEntry) {
         // safety: single-threaded VM, never re-entered during mutation
         let inner = unsafe { &mut *self.0.get() };
@@ -931,8 +949,11 @@ impl PropIc {
                 return;
             }
         }
+        if inner.next >= 32 {
+            return;
+        }
         let slot = inner.next as usize % PIC_SIZE;
-        inner.next = inner.next.wrapping_add(1);
+        inner.next = inner.next.saturating_add(1);
         inner.entries[slot] = entry;
         if slot < MONO_COUNT {
             Self::sync_mono(inner);
@@ -1217,6 +1238,8 @@ fn class_jit_flags(class: &ObjectClass) -> u8 {
         ObjectClass::String(_)
         | ObjectClass::ArrayProto(_)
         | ObjectClass::TypedArrayProto(_)
+        | ObjectClass::ModuleNamespace
+        | ObjectClass::DeferredModuleNamespace(_)
         | ObjectClass::Arguments(Some(_)) => JIT_FLAG_NO_PROTO_IC,
         _ => 0,
     }
@@ -1398,14 +1421,7 @@ impl JsObject {
 
     #[inline]
     pub(super) fn own_data_or_missing(&self, heap: &super::heap::Heap, key: &str) -> Option<Value> {
-        if matches!(
-            self.class,
-            ObjectClass::Proxy(_)
-                | ObjectClass::String(_)
-                | ObjectClass::ArrayProto(_)
-                | ObjectClass::TypedArrayProto(_)
-                | ObjectClass::Arguments(Some(_))
-        ) {
+        if (self.jit_flags & JIT_FLAG_NO_PROTO_IC) != 0 {
             return None;
         }
         if let Some(index) = self.shape.position(key) {
@@ -1424,7 +1440,7 @@ impl JsObject {
                 let borrowed = unsafe { heap.object_ref(proto)? };
                 if borrowed.prototype.is_none()
                     && !borrowed.orphan
-                    && matches!(borrowed.class, ObjectClass::Ordinary)
+                    && (borrowed.jit_flags & JIT_FLAG_ORDINARY) != 0
                     && borrowed.shape.position(key).is_none()
                 {
                     Some(Value::Undefined)
@@ -2056,14 +2072,7 @@ impl JsObject {
     }
 
     pub(super) fn record_get_ic(&self, key: &str, ic: &PropIc) {
-        if self.shape.own
-            || matches!(
-                self.class,
-                ObjectClass::Proxy(_)
-                    | ObjectClass::ArrayProto(_)
-                    | ObjectClass::TypedArrayProto(_)
-            )
-        {
+        if ic.is_megamorphic() || self.shape.own || (self.jit_flags & JIT_FLAG_NO_PROTO_IC) != 0 {
             return;
         }
         let shape_ptr = Rc::as_ptr(&self.shape);
@@ -2427,6 +2436,12 @@ impl JsObject {
                 ObjectClass::Map(_) => intrinsics.map_prototype.clone(),
                 ObjectClass::Set(_) => intrinsics.set_prototype.clone(),
                 ObjectClass::Date(_) => intrinsics.date_prototype.clone(),
+                ObjectClass::RegExp(_) => intrinsics.regexp_prototype.clone(),
+                ObjectClass::DataView(_) => intrinsics.data_view_prototype.clone(),
+                ObjectClass::Boolean(_) => intrinsics.boolean_prototype.clone(),
+                ObjectClass::Number(_) => intrinsics.number_prototype.clone(),
+                ObjectClass::String(_) => intrinsics.string_prototype.clone(),
+                ObjectClass::BigInt(_) => intrinsics.bigint_prototype.clone(),
                 ObjectClass::Promise => intrinsics.promise_prototype.clone(),
                 ObjectClass::TypedArray(kind) => {
                     let index = super::typed::ELEMENT_KINDS
@@ -2476,6 +2491,12 @@ impl JsObject {
             self.shape_id = 0;
         }
         Rc::get_mut(&mut self.shape).expect("an own shape has no other holder")
+    }
+
+    #[inline(always)]
+    pub(super) fn slot_ref(&self, key: &str) -> Option<&Slot> {
+        let position = self.position(key)?;
+        self.properties.get(position)
     }
 
     #[inline]
@@ -2564,6 +2585,107 @@ impl JsObject {
         shape.reindex();
         shape.recompute_flags();
         slot.value().cloned()
+    }
+
+    fn build_string_jsstr_keys(&self, enumerable_only: bool) -> Vec<super::jsstr::JsStr> {
+        if enumerable_only && !self.shape.has_enumerable {
+            return Vec::new();
+        }
+        if !self.shape.has_integer_key {
+            let mut out = Vec::with_capacity(self.shape.keys.len());
+            if enumerable_only {
+                for (key, &attrs) in self.shape.keys.iter().zip(&self.shape.attrs) {
+                    if (attrs & ATTR_ENUMERABLE) != 0 && !is_private_key(key) && !is_symbol_key(key)
+                    {
+                        out.push(super::jsstr::JsStr::new(key));
+                    }
+                }
+            } else {
+                for key in &self.shape.keys {
+                    if !is_private_key(key) && !is_symbol_key(key) {
+                        out.push(super::jsstr::JsStr::new(key));
+                    }
+                }
+            }
+            return out;
+        }
+        let mut integers: Vec<(u32, &str)> = Vec::new();
+        let mut strings: Vec<&str> = Vec::new();
+        for (key, &attrs) in self.shape.keys.iter().zip(&self.shape.attrs) {
+            if enumerable_only && (attrs & ATTR_ENUMERABLE) == 0 {
+                continue;
+            }
+            if is_private_key(key) || is_symbol_key(key) {
+                continue;
+            }
+            match array_index(key) {
+                Some(index) => integers.push((index, key)),
+                None => strings.push(key),
+            }
+        }
+        integers.sort_unstable_by_key(|(index, _)| *index);
+        let mut out = Vec::with_capacity(integers.len() + strings.len());
+        for (_, key) in integers {
+            out.push(super::jsstr::JsStr::new(key));
+        }
+        for key in strings {
+            out.push(super::jsstr::JsStr::new(key));
+        }
+        out
+    }
+
+    // own non-symbol non-private string keys as Values in spec order, cached on shared shapes
+    pub(super) fn own_string_key_values(&self) -> Vec<Value> {
+        if !self.shape.own {
+            let cached = self
+                .shape
+                .string_keys_cache
+                .get_or_init(|| self.build_string_jsstr_keys(false).into_boxed_slice());
+            return cached
+                .iter()
+                .map(|key| Value::String(key.clone()))
+                .collect();
+        }
+        self.build_string_jsstr_keys(false)
+            .into_iter()
+            .map(Value::String)
+            .collect()
+    }
+
+    // own enumerable string keys as Values in spec order, cached on shared shapes
+    pub(super) fn own_enumerable_string_key_values(&self) -> Vec<Value> {
+        if !self.shape.has_enumerable {
+            return Vec::new();
+        }
+        if !self.shape.own {
+            let cached = self
+                .shape
+                .enum_keys_cache
+                .get_or_init(|| self.build_string_jsstr_keys(true).into_boxed_slice());
+            return cached
+                .iter()
+                .map(|key| Value::String(key.clone()))
+                .collect();
+        }
+        self.build_string_jsstr_keys(true)
+            .into_iter()
+            .map(Value::String)
+            .collect()
+    }
+
+    // own enumerable string keys as JsStrs in spec order, cached on shared shapes
+    pub(super) fn own_enumerable_jsstr_keys(&self) -> Vec<super::jsstr::JsStr> {
+        if !self.shape.has_enumerable {
+            return Vec::new();
+        }
+        if !self.shape.own {
+            let cached = self
+                .shape
+                .enum_keys_cache
+                .get_or_init(|| self.build_string_jsstr_keys(true).into_boxed_slice());
+            return cached.to_vec();
+        }
+        self.build_string_jsstr_keys(true)
     }
 
     // own property keys in spec order: integer keys ascending, then strings in insertion order

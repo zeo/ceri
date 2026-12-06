@@ -1416,7 +1416,7 @@ impl ScriptRuntime {
                 },
             ))),
             (Value::Element(handle), "nodeName", Access::Get) => {
-                Ok(Some(Value::String(self.element_node_name(handle).into())))
+                Ok(Some(Value::String(self.element_node_name_js(handle))))
             }
             (Value::Element(handle), "style", Access::Get) => {
                 Ok(Some(Value::Style(handle.clone())))

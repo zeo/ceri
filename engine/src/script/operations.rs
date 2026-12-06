@@ -1251,7 +1251,7 @@ impl ScriptRuntime {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub(super) fn array_protos_clean(&self, heap: &super::heap::Heap) -> bool {
         let ap_ok = unsafe { heap.object_ref(&self.intrinsics.array_prototype) }.is_some_and(|o| {
             (o.shape_id() == self.intrinsics.array_proto_shape || o.has_no_indexed_keys())
@@ -1409,71 +1409,138 @@ impl ScriptRuntime {
             Getter(Option<Value>),
             Next(Option<ObjectHandle>),
         }
+        let heap = unsafe { &*super::heap::heap_ptr(self.heap_id) };
         let mut current = object;
         loop {
             let found = {
-                let borrowed = current.borrow();
-                if (borrowed.jit_flags & super::object::JIT_FLAG_NO_PROTO_IC) == 0 {
-                    match borrowed.property(key) {
-                        Some(property) => match property.slot {
-                            Slot::Data(value) => Found::Data(value.resolve()),
-                            Slot::Accessor(accessors) => Found::Getter(accessors.get.clone()),
-                        },
+                // safety: non-reentrant read of plain prototype chain objects before any getter runs
+                if let Some(borrowed) = unsafe { heap.object_ref(&current) }
+                    && (borrowed.jit_flags & super::object::JIT_FLAG_NO_PROTO_IC) == 0
+                {
+                    match borrowed.slot_ref(key) {
+                        Some(Slot::Data(value)) => Found::Data(value.resolve()),
+                        Some(Slot::Accessor(accessors)) => Found::Getter(accessors.get.clone()),
                         None => Found::Next(borrowed.prototype_or(&self.intrinsics)),
                     }
-                } else if let ObjectClass::Proxy(proxy) = &borrowed.class {
-                    let proxy = proxy.clone();
-                    drop(borrowed);
-                    return self.proxy_get_tail(&proxy, key, receiver);
-                } else if let ObjectClass::ArrayProto(array) = &borrowed.class {
-                    let array_borrowed = array.borrow();
-                    if let Some(property) = array_borrowed.own(key) {
-                        match &property.slot {
-                            Slot::Data(value) => Found::Data(value.resolve()),
-                            Slot::Accessor(accessors) => Found::Getter(accessors.get.clone()),
+                } else {
+                    let borrowed = current.borrow();
+                    if (borrowed.jit_flags & super::object::JIT_FLAG_NO_PROTO_IC) == 0 {
+                        match borrowed.slot_ref(key) {
+                            Some(Slot::Data(value)) => Found::Data(value.resolve()),
+                            Some(Slot::Accessor(accessors)) => Found::Getter(accessors.get.clone()),
+                            None => Found::Next(borrowed.prototype_or(&self.intrinsics)),
                         }
-                    } else if key == "length" {
-                        Found::Data(Value::Number(array_borrowed.logical_len() as f64))
-                    } else if let Some(index) = array_index(key)
-                        && let Some(value) = array_borrowed.get(index as usize)
-                        && !matches!(value, Value::Uninitialized)
+                    } else if let ObjectClass::Proxy(proxy) = &borrowed.class {
+                        let proxy = proxy.clone();
+                        drop(borrowed);
+                        return self.proxy_get_tail(&proxy, key, receiver);
+                    } else if let ObjectClass::ArrayProto(array) = &borrowed.class {
+                        let array_borrowed = array.borrow();
+                        if let Some(property) = array_borrowed.own(key) {
+                            match &property.slot {
+                                Slot::Data(value) => Found::Data(value.resolve()),
+                                Slot::Accessor(accessors) => Found::Getter(accessors.get.clone()),
+                            }
+                        } else if key == "length" {
+                            Found::Data(Value::Number(array_borrowed.logical_len() as f64))
+                        } else if let Some(index) = array_index(key)
+                            && let Some(value) = array_borrowed.get(index as usize)
+                            && !matches!(value, Value::Uninitialized)
+                        {
+                            Found::Data(value.clone())
+                        } else {
+                            Found::Next(borrowed.prototype_or(&self.intrinsics))
+                        }
+                    } else if let ObjectClass::TypedArrayProto(array) = &borrowed.class {
+                        if let Some(number) = super::typed::canonical_numeric_index(key) {
+                            let ta_borrowed = array.borrow();
+                            let value = super::typed::valid_index(&ta_borrowed, number)
+                                .and_then(|index| super::typed::read_element(&ta_borrowed, index))
+                                .unwrap_or(Value::Undefined);
+                            Found::Data(value)
+                        } else if let Some(obj) = array.borrow().object.clone() {
+                            match obj.borrow().property(key) {
+                                Some(property) => match property.slot {
+                                    Slot::Data(value) => Found::Data(value.resolve()),
+                                    Slot::Accessor(accessors) => {
+                                        Found::Getter(accessors.get.clone())
+                                    }
+                                },
+                                None => Found::Next(borrowed.prototype_or(&self.intrinsics)),
+                            }
+                        } else {
+                            Found::Next(borrowed.prototype_or(&self.intrinsics))
+                        }
+                    } else if matches!(borrowed.class, ObjectClass::ModuleNamespace) {
+                        match borrowed.property(key) {
+                            Some(property) => match property.slot {
+                                Slot::Data(value) => {
+                                    let resolved = value.resolve();
+                                    if matches!(resolved, Value::Uninitialized) {
+                                        drop(borrowed);
+                                        return Err(self.reference_error(format!(
+                                            "Cannot access '{key}' before initialization"
+                                        )));
+                                    }
+                                    Found::Data(resolved)
+                                }
+                                Slot::Accessor(accessors) => Found::Getter(accessors.get.clone()),
+                            },
+                            None => Found::Next(None),
+                        }
+                    } else if let ObjectClass::DeferredModuleNamespace(module_key) = &borrowed.class
                     {
-                        Found::Data(value.clone())
+                        if key == "then" {
+                            Found::Data(Value::Undefined)
+                        } else if super::object::is_symbol_key(key) {
+                            match borrowed.property(key) {
+                                Some(property) => match property.slot {
+                                    Slot::Data(value) => Found::Data(value.resolve()),
+                                    Slot::Accessor(accessors) => {
+                                        Found::Getter(accessors.get.clone())
+                                    }
+                                },
+                                None => Found::Next(None),
+                            }
+                        } else {
+                            let module_key = module_key.clone();
+                            drop(borrowed);
+                            self.ensure_deferred_evaluated(&module_key)?;
+                            let borrowed = current.borrow();
+                            match borrowed.property(key) {
+                                Some(property) => match property.slot {
+                                    Slot::Data(value) => {
+                                        let resolved = value.resolve();
+                                        if matches!(resolved, Value::Uninitialized) {
+                                            drop(borrowed);
+                                            return Err(self.reference_error(format!(
+                                                "Cannot access '{key}' before initialization"
+                                            )));
+                                        }
+                                        Found::Data(resolved)
+                                    }
+                                    Slot::Accessor(accessors) => {
+                                        Found::Getter(accessors.get.clone())
+                                    }
+                                },
+                                None => Found::Next(None),
+                            }
+                        }
+                    } else if let ObjectClass::Arguments(Some(mapped)) = &borrowed.class
+                        && let Some((_, slot)) = mapped.slot_for(key)
+                    {
+                        Found::Data(mapped.scope.borrow().slots[slot as usize].clone())
                     } else {
-                        Found::Next(borrowed.prototype_or(&self.intrinsics))
-                    }
-                } else if let ObjectClass::TypedArrayProto(array) = &borrowed.class {
-                    if let Some(number) = super::typed::canonical_numeric_index(key) {
-                        let ta_borrowed = array.borrow();
-                        let value = super::typed::valid_index(&ta_borrowed, number)
-                            .and_then(|index| super::typed::read_element(&ta_borrowed, index))
-                            .unwrap_or(Value::Undefined);
-                        Found::Data(value)
-                    } else if let Some(obj) = array.borrow().object.clone() {
-                        match obj.borrow().property(key) {
+                        match borrowed.property(key) {
                             Some(property) => match property.slot {
                                 Slot::Data(value) => Found::Data(value.resolve()),
                                 Slot::Accessor(accessors) => Found::Getter(accessors.get.clone()),
                             },
-                            None => Found::Next(borrowed.prototype_or(&self.intrinsics)),
+                            None => match exotic_own(&borrowed, key) {
+                                Some(value) => Found::Data(value),
+                                None => Found::Next(borrowed.prototype_or(&self.intrinsics)),
+                            },
                         }
-                    } else {
-                        Found::Next(borrowed.prototype_or(&self.intrinsics))
-                    }
-                } else if let ObjectClass::Arguments(Some(mapped)) = &borrowed.class
-                    && let Some((_, slot)) = mapped.slot_for(key)
-                {
-                    Found::Data(mapped.scope.borrow().slots[slot as usize].clone())
-                } else {
-                    match borrowed.property(key) {
-                        Some(property) => match property.slot {
-                            Slot::Data(value) => Found::Data(value.resolve()),
-                            Slot::Accessor(accessors) => Found::Getter(accessors.get.clone()),
-                        },
-                        None => match exotic_own(&borrowed, key) {
-                            Some(value) => Found::Data(value),
-                            None => Found::Next(borrowed.prototype_or(&self.intrinsics)),
-                        },
                     }
                 }
             };
@@ -1839,7 +1906,10 @@ impl ScriptRuntime {
             }
             let found = {
                 let borrowed = current.borrow();
-                if matches!(borrowed.class, ObjectClass::ModuleNamespace) {
+                if matches!(
+                    borrowed.class,
+                    ObjectClass::ModuleNamespace | ObjectClass::DeferredModuleNamespace(_)
+                ) {
                     Found::ReadOnly
                 } else if let ObjectClass::ArrayProto(array) = &borrowed.class {
                     let array_borrowed = array.borrow();
@@ -2010,6 +2080,25 @@ impl ScriptRuntime {
                 )));
             }
             return Ok(defined);
+        }
+        if matches!(
+            receiver_object.borrow().class,
+            ObjectClass::ModuleNamespace | ObjectClass::DeferredModuleNamespace(_)
+        ) {
+            let existing = self.own_property_of(receiver, key)?;
+            let ok = if let Some(prop) = existing {
+                matches!(prop.slot, Slot::Data(ref current) if same_value(current, &value))
+            } else {
+                false
+            };
+            if !ok && throw_on_false {
+                return Err(self.type_error(format!(
+                    "Cannot assign to read only property '{}' of {}",
+                    display_key(key),
+                    receiver_label(receiver)
+                )));
+            }
+            return Ok(ok);
         }
         let mut receiver_object = receiver_object.borrow_mut();
         if let Some(prop) = receiver_object.property(key) {
@@ -2346,6 +2435,18 @@ impl ScriptRuntime {
                 self.proxy_delete(&proxy, key, strict)
             }
             Value::Object(object) => {
+                let deferred_key = match &object.borrow().class {
+                    ObjectClass::DeferredModuleNamespace(k) => Some(k.clone()),
+                    _ => None,
+                };
+                if let Some(module_key) = deferred_key {
+                    if key == "then" {
+                        return Ok(true);
+                    }
+                    if !super::object::is_symbol_key(key) {
+                        self.ensure_deferred_evaluated(&module_key)?;
+                    }
+                }
                 if let ObjectClass::String(text) = &object.borrow().class {
                     let non_config = key == "length"
                         || array_index(key)
@@ -2517,6 +2618,18 @@ impl ScriptRuntime {
                         }
                         current = borrowed.prototype_or(&self.intrinsics);
                         continue;
+                    }
+                    if let ObjectClass::DeferredModuleNamespace(module_key) = &borrowed.class {
+                        if key == "then" {
+                            return Ok(false);
+                        }
+                        if super::object::is_symbol_key(key) {
+                            return Ok(borrowed.contains_key(key));
+                        }
+                        let module_key = module_key.clone();
+                        drop(borrowed);
+                        self.ensure_deferred_evaluated(&module_key)?;
+                        return Ok(object.borrow().contains_key(key));
                     }
                     if borrowed.contains_key(key) || exotic_own(&borrowed, key).is_some() {
                         return Ok(true);
@@ -2790,6 +2903,13 @@ impl ScriptRuntime {
                 Ok(entries)
             }
             Value::Object(object) => {
+                let deferred_key = match &object.borrow().class {
+                    ObjectClass::DeferredModuleNamespace(k) => Some(k.clone()),
+                    _ => None,
+                };
+                if let Some(module_key) = deferred_key {
+                    self.ensure_deferred_evaluated(&module_key)?;
+                }
                 let keys: Vec<String> = {
                     let borrowed = object.borrow();
                     let mut keys = Vec::new();
@@ -2806,11 +2926,25 @@ impl ScriptRuntime {
                         "object property count exceeds the deterministic limit",
                     ));
                 }
+                let is_namespace = matches!(
+                    object.borrow().class,
+                    ObjectClass::ModuleNamespace | ObjectClass::DeferredModuleNamespace(_)
+                );
+                let is_deferred = matches!(
+                    object.borrow().class,
+                    ObjectClass::DeferredModuleNamespace(_)
+                );
                 let mut entries = Vec::with_capacity(keys.len());
                 for key in keys {
+                    if is_deferred && key == "then" {
+                        continue;
+                    }
                     let value = if with_values {
                         self.ordinary_get(object.clone(), &key, source)?
                     } else {
+                        if is_namespace {
+                            let _ = self.own_property_of(source, &key)?;
+                        }
                         Value::Undefined
                     };
                     entries.push((key, value));
@@ -2909,6 +3043,10 @@ impl ScriptRuntime {
     pub(super) fn for_in_prepare(&mut self, value: Value) -> Result<VmIterator, ScriptError> {
         if !self.has_proxies
             && let Value::Object(object) = &value
+            && !matches!(
+                object.borrow().class,
+                ObjectClass::ModuleNamespace | ObjectClass::DeferredModuleNamespace(_)
+            )
         {
             let mut proto_has_enumerable = false;
             let mut walk = object.borrow().prototype_or(&self.intrinsics);
@@ -2929,18 +3067,19 @@ impl ScriptRuntime {
                 } else {
                     0
                 };
-                let mut keys: Vec<JsStr> = Vec::new();
-                if let ObjectClass::String(text) = &borrowed.class {
-                    keys.extend(
-                        (0..super::strings::utf16_length(text))
-                            .map(|index| JsStr::from(index.to_string())),
-                    );
-                }
-                borrowed.visit_for_in_keys(|key, enumerable| {
-                    if enumerable {
-                        keys.push(JsStr::new(key));
-                    }
-                });
+                let keys: Vec<JsStr> = if let ObjectClass::String(text) = &borrowed.class {
+                    let mut keys: Vec<JsStr> = (0..super::strings::utf16_length(text))
+                        .map(|index| JsStr::from(index.to_string()))
+                        .collect();
+                    borrowed.visit_for_in_keys(|key, enumerable| {
+                        if enumerable {
+                            keys.push(JsStr::new(key));
+                        }
+                    });
+                    keys
+                } else {
+                    borrowed.own_enumerable_jsstr_keys()
+                };
                 drop(borrowed);
                 return Ok(VmIterator::Keys {
                     keys,
@@ -2995,6 +3134,21 @@ impl ScriptRuntime {
                     walk = borrowed.prototype_or(&self.intrinsics);
                 }
                 if !proto_has_enumerable {
+                    let deferred_key = match &object.borrow().class {
+                        ObjectClass::DeferredModuleNamespace(k) => Some(k.clone()),
+                        _ => None,
+                    };
+                    if let Some(module_key) = deferred_key {
+                        self.ensure_deferred_evaluated(&module_key)?;
+                    }
+                    let is_namespace = matches!(
+                        object.borrow().class,
+                        ObjectClass::ModuleNamespace | ObjectClass::DeferredModuleNamespace(_)
+                    );
+                    let is_deferred = matches!(
+                        object.borrow().class,
+                        ObjectClass::DeferredModuleNamespace(_)
+                    );
                     let borrowed = object.borrow();
                     let mut keys = Vec::new();
                     if let ObjectClass::String(text) = &borrowed.class {
@@ -3003,6 +3157,15 @@ impl ScriptRuntime {
                         );
                     }
                     borrowed.collect_enumerable_keys(false, &mut keys);
+                    drop(borrowed);
+                    if is_deferred {
+                        keys.retain(|k| k != "then");
+                    }
+                    if is_namespace {
+                        for key in &keys {
+                            let _ = self.own_property_of(value, key)?;
+                        }
+                    }
                     return Ok(keys);
                 }
                 let mut seen = HashSet::default();
@@ -3348,8 +3511,10 @@ impl ScriptRuntime {
         base_url: Option<AppUrl>,
         specifier: Value,
         options: Value,
-        source_phase: bool,
+        phase: u8,
     ) -> Value {
+        let source_phase = phase == 1;
+        let defer_phase = phase == 2;
         let outcome = (|| -> Result<ModuleNamespace, ScriptError> {
             let specifier_str = self.coerce_string(specifier)?;
             let mut type_attribute: Option<Value> = None;
@@ -3391,8 +3556,12 @@ impl ScriptRuntime {
                         let with_obj = self.object_from_entries(vec![("type".to_string(), kind)]);
                         self.object_from_entries(vec![("with".to_string(), with_obj)])
                     });
-                    let namespace =
-                        self.dynamic_import(base_url, &specifier_val, normalized.as_ref())?;
+                    let namespace = self.dynamic_import(
+                        base_url,
+                        &specifier_val,
+                        normalized.as_ref(),
+                        defer_phase,
+                    )?;
                     if source_phase {
                         // source text modules have no source phase representation
                         return Err(self.throw_error(
@@ -3406,7 +3575,11 @@ impl ScriptRuntime {
         })();
         Value::Promise(match outcome {
             Ok(namespace) => {
-                let namespace = self.namespace_object(&namespace);
+                let namespace = if defer_phase {
+                    self.deferred_namespace_object(&namespace)
+                } else {
+                    self.namespace_object(&namespace)
+                };
                 self.fulfilled_promise(namespace)
             }
             Err(error) => {
@@ -3416,12 +3589,91 @@ impl ScriptRuntime {
         })
     }
 
+    pub(super) fn namespace_shell(&self, key: &str) -> ModuleNamespace {
+        let object = JsObject::with_prototype(None, ObjectClass::ModuleNamespace);
+        let ns = ModuleNamespace::with_key(key, BTreeMap::new());
+        *ns.object.borrow_mut() = Some(Value::Object(new_object(object)));
+        ns
+    }
+
+    pub(super) fn deferred_namespace_object(&self, namespace: &ModuleNamespace) -> Value {
+        if let Some(existing) = namespace.deferred_object.borrow().as_ref() {
+            return existing.clone();
+        }
+        let mut object = JsObject::with_prototype(
+            None,
+            ObjectClass::DeferredModuleNamespace(namespace.key.clone()),
+        );
+        let mut sorted: Vec<(&String, &Value)> = namespace.values.iter().collect();
+        sorted.sort_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
+        for (name, value) in sorted {
+            object.define(
+                name.clone(),
+                Property {
+                    slot: Slot::Data(value.clone()),
+                    enumerable: true,
+                    writable: true,
+                    configurable: false,
+                },
+            );
+        }
+        object.define(
+            "@@toStringTag".to_string(),
+            Property {
+                slot: Slot::Data(Value::String("Deferred Module".to_string().into())),
+                enumerable: false,
+                writable: false,
+                configurable: false,
+            },
+        );
+        object.extensible = false;
+        let value = Value::Object(new_object(object));
+        *namespace.deferred_object.borrow_mut() = Some(value.clone());
+        value
+    }
+
+    pub(super) fn populate_namespace_object(
+        &self,
+        namespace: &mut ModuleNamespace,
+        values: BTreeMap<String, Value>,
+    ) {
+        let mut sorted: Vec<(&String, &Value)> = values.iter().collect();
+        sorted.sort_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
+        if let Some(Value::Object(handle)) = namespace.object.borrow().as_ref() {
+            let mut object = handle.borrow_mut();
+            for (name, value) in sorted {
+                object.define(
+                    name.clone(),
+                    Property {
+                        slot: Slot::Data(value.clone()),
+                        enumerable: true,
+                        writable: true,
+                        configurable: false,
+                    },
+                );
+            }
+            object.define(
+                "@@toStringTag".to_string(),
+                Property {
+                    slot: Slot::Data(Value::String("Module".to_string().into())),
+                    enumerable: false,
+                    writable: false,
+                    configurable: false,
+                },
+            );
+            object.extensible = false;
+        }
+        namespace.values = values;
+    }
+
     pub(super) fn namespace_object(&self, namespace: &ModuleNamespace) -> Value {
         if let Some(existing) = namespace.object.borrow().as_ref() {
             return existing.clone();
         }
         let mut object = JsObject::with_prototype(None, ObjectClass::ModuleNamespace);
-        for (name, value) in &namespace.values {
+        let mut sorted: Vec<(&String, &Value)> = namespace.values.iter().collect();
+        sorted.sort_by(|(a, _), (b, _)| a.encode_utf16().cmp(b.encode_utf16()));
+        for (name, value) in sorted {
             object.define(
                 name.clone(),
                 Property {
@@ -4275,14 +4527,9 @@ fn host_iterable_values(value: &Value) -> Option<Vec<Value>> {
         Value::FileList(files) => files.iter().cloned().map(Value::File).collect(),
         Value::Headers(headers) => headers
             .borrow()
-            .values
-            .iter()
-            .map(|(name, value)| {
-                pair(
-                    Value::String(name.clone().into()),
-                    Value::String(value.clone().into()),
-                )
-            })
+            .iter_pairs()
+            .into_iter()
+            .map(|(name, value)| pair(Value::String(name.into()), Value::String(value.into())))
             .collect(),
         _ => return None,
     })

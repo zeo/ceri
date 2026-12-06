@@ -336,8 +336,15 @@ pub(super) enum Expr {
     DynamicImport {
         specifier: Box<Expr>,
         options: Option<Box<Expr>>,
-        source_phase: bool,
+        phase: DynamicImportPhase,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DynamicImportPhase {
+    Evaluation,
+    Source,
+    Defer,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -422,10 +429,22 @@ pub(super) enum ImportBinding {
     Namespace(Name),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Default)]
+pub(crate) enum ImportKind {
+    #[default]
+    Script,
+    Json,
+    Text,
+    Bytes,
+    Unsupported(Name),
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct ImportDeclaration {
     pub(super) specifier: Name,
     pub(super) bindings: Vec<ImportBinding>,
+    pub(super) kind: ImportKind,
+    pub(super) deferred: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -434,11 +453,13 @@ pub(super) enum ExportDeclaration {
     Named {
         bindings: Vec<(Name, Name)>,
         from: Option<Name>,
+        kind: ImportKind,
     },
     // export * from "x", or export * as name from "x"
     All {
         from: Name,
         alias: Option<Name>,
+        kind: ImportKind,
     },
     // a declaration whose bound names are exported under the same names
     Declaration(Stmt),

@@ -379,6 +379,8 @@ pub(super) struct Intrinsics {
     pub(super) object_prototype: ObjectHandle,
     pub(super) object_proto_shape: u32,
     pub(super) array_proto_shape: u32,
+    pub(super) data_descriptor_shape: Rc<super::object::Shape>,
+    pub(super) accessor_descriptor_shape: Rc<super::object::Shape>,
     pub(super) function_prototype: ObjectHandle,
     pub(super) async_function_prototype: ObjectHandle,
     pub(super) generator_function_prototype: ObjectHandle,
@@ -2266,10 +2268,16 @@ fn create_intrinsics_inner(
     let array_proto_shape = array_prototype.borrow().shape_id();
     let regexp_proto_shape = regexp_prototype.borrow().shape_id();
     let regexp_ctor_shape = regexp_constructor.borrow().shape_id();
+    let data_descriptor_shape =
+        super::object::Shape::from_keys(&["value", "writable", "enumerable", "configurable"]);
+    let accessor_descriptor_shape =
+        super::object::Shape::from_keys(&["get", "set", "enumerable", "configurable"]);
     let intrinsics = Intrinsics {
         object_prototype,
         object_proto_shape,
         array_proto_shape,
+        data_descriptor_shape,
+        accessor_descriptor_shape,
         function_prototype,
         async_function_prototype,
         generator_function_prototype,
@@ -2573,26 +2581,15 @@ impl ScriptRuntime {
         })
     }
 
-    pub(super) fn descriptor_value_ref(&self, property: super::object::PropertyRef<'_>) -> Value {
-        thread_local! {
-            static DATA_SHAPE: std::cell::OnceCell<Rc<super::object::Shape>> =
-                const { std::cell::OnceCell::new() };
-            static ACCESSOR_SHAPE: std::cell::OnceCell<Rc<super::object::Shape>> =
-                const { std::cell::OnceCell::new() };
-        }
+    #[inline]
+    pub(super) fn descriptor_value_fast(
+        &self,
+        heap: &super::heap::Heap,
+        property: super::object::PropertyRef<'_>,
+    ) -> Value {
         let (shape, slots) = match property.slot {
             Slot::Data(value) => (
-                DATA_SHAPE.with(|cell| {
-                    cell.get_or_init(|| {
-                        super::object::Shape::from_keys(&[
-                            "value",
-                            "writable",
-                            "enumerable",
-                            "configurable",
-                        ])
-                    })
-                    .clone()
-                }),
+                self.intrinsics.data_descriptor_shape.clone(),
                 vec![
                     Slot::Data(value.resolve()),
                     Slot::Data(Value::Bool(property.writable)),
@@ -2601,17 +2598,7 @@ impl ScriptRuntime {
                 ],
             ),
             Slot::Accessor(accessors) => (
-                ACCESSOR_SHAPE.with(|cell| {
-                    cell.get_or_init(|| {
-                        super::object::Shape::from_keys(&[
-                            "get",
-                            "set",
-                            "enumerable",
-                            "configurable",
-                        ])
-                    })
-                    .clone()
-                }),
+                self.intrinsics.accessor_descriptor_shape.clone(),
                 vec![
                     Slot::Data(accessors.get.clone().unwrap_or(Value::Undefined)),
                     Slot::Data(accessors.set.clone().unwrap_or(Value::Undefined)),
@@ -2620,12 +2607,17 @@ impl ScriptRuntime {
                 ],
             ),
         };
-        let object = new_object(JsObject::from_shape(
+        let object = heap.alloc_object_fast(JsObject::from_shape(
             shape,
             slots,
             Some(self.intrinsics.object_prototype.clone()),
         ));
         Value::Object(object)
+    }
+
+    pub(super) fn descriptor_value_ref(&self, property: super::object::PropertyRef<'_>) -> Value {
+        let heap = unsafe { &*super::heap::heap_ptr(self.heap_id) };
+        self.descriptor_value_fast(heap, property)
     }
 
     // the own property of any value, as getOwnPropertyDescriptor and hasOwnProperty see it
@@ -2749,11 +2741,37 @@ impl ScriptRuntime {
         }
         Ok(match value {
             Value::Object(object) => {
+                let deferred_key = match &object.borrow().class {
+                    ObjectClass::DeferredModuleNamespace(k) => Some(k.clone()),
+                    _ => None,
+                };
+                if let Some(module_key) = deferred_key {
+                    if key == "then" {
+                        return Ok(None);
+                    }
+                    if !is_symbol_key(key) {
+                        self.ensure_deferred_evaluated(&module_key)?;
+                    }
+                }
                 let borrowed = object.borrow();
                 match borrowed.property(key) {
                     Some(property) => {
                         let mut property = property.to_property();
-                        if let ObjectClass::Arguments(Some(mapped)) = &borrowed.class
+                        if matches!(
+                            borrowed.class,
+                            ObjectClass::ModuleNamespace | ObjectClass::DeferredModuleNamespace(_)
+                        ) && !is_symbol_key(key)
+                            && let Slot::Data(ref val) = property.slot
+                        {
+                            let resolved = val.resolve();
+                            if matches!(resolved, Value::Uninitialized) {
+                                drop(borrowed);
+                                return Err(self.reference_error(format!(
+                                    "Cannot access '{key}' before initialization"
+                                )));
+                            }
+                            property.slot = Slot::Data(resolved);
+                        } else if let ObjectClass::Arguments(Some(mapped)) = &borrowed.class
                             && let Some((_, slot)) = mapped.slot_for(key)
                         {
                             property.slot =
@@ -2835,6 +2853,15 @@ impl ScriptRuntime {
         {
             return self.proxy_own_keys(&proxy);
         }
+        if let Value::Object(object) = value {
+            let deferred_key = match &object.borrow().class {
+                ObjectClass::DeferredModuleNamespace(k) => Some(k.clone()),
+                _ => None,
+            };
+            if let Some(module_key) = deferred_key {
+                self.ensure_deferred_evaluated(&module_key)?;
+            }
+        }
         let mut keys = self.own_keys(value, false);
         keys.extend(self.own_keys(value, true));
         if let Value::TypedArray(array) = value
@@ -2869,6 +2896,15 @@ impl ScriptRuntime {
                 .into_iter()
                 .filter(|key| is_symbol_key(key) == symbols)
                 .collect());
+        }
+        if let Value::Object(object) = value {
+            let deferred_key = match &object.borrow().class {
+                ObjectClass::DeferredModuleNamespace(k) => Some(k.clone()),
+                _ => None,
+            };
+            if let Some(module_key) = deferred_key {
+                self.ensure_deferred_evaluated(&module_key)?;
+            }
         }
         let mut keys = self.own_keys(value, symbols);
         if let Value::TypedArray(array) = value
@@ -3214,11 +3250,38 @@ impl ScriptRuntime {
             }
             _ => return Err(self.type_error("Object.defineProperty called on non-object")),
         };
-        if !is_symbol_key(&key) && matches!(object.borrow().class, ObjectClass::ModuleNamespace) {
+        let is_deferred_ns = match &object.borrow().class {
+            ObjectClass::DeferredModuleNamespace(k) => Some(k.clone()),
+            _ => None,
+        };
+        if let Some(module_key) = is_deferred_ns {
+            if key == "then" {
+                return Err(self.type_error(format!("Cannot define property {key}")));
+            }
+            if !is_symbol_key(&key) {
+                self.ensure_deferred_evaluated(&module_key)?;
+            }
+        }
+        if !is_symbol_key(&key)
+            && matches!(
+                object.borrow().class,
+                ObjectClass::ModuleNamespace | ObjectClass::DeferredModuleNamespace(_)
+            )
+        {
             let current = object.borrow().property(&key).map(|p| p.to_property());
             let Some(current) = current else {
                 return Err(self.type_error(format!("Cannot define property {key}")));
             };
+            let current_val = current
+                .slot
+                .value()
+                .map(Value::resolve)
+                .unwrap_or(Value::Undefined);
+            if matches!(current_val, Value::Uninitialized) {
+                return Err(
+                    self.reference_error(format!("Cannot access '{key}' before initialization"))
+                );
+            }
             let invalid = (present[1] && property.configurable)
                 || (present[0] && !property.enumerable)
                 || present[4]
@@ -3226,7 +3289,7 @@ impl ScriptRuntime {
                 || (present[3] && !property.writable)
                 || (present[2]
                     && !same_value(
-                        current.slot.value().unwrap_or(&Value::Undefined),
+                        &current_val,
                         property.slot.value().unwrap_or(&Value::Undefined),
                     ));
             if invalid {
@@ -3854,6 +3917,32 @@ impl ScriptRuntime {
                     }
                     return Ok(first);
                 }
+                if let Value::Object(object) = &first
+                    && matches!(
+                        object.borrow().class,
+                        ObjectClass::ModuleNamespace | ObjectClass::DeferredModuleNamespace(_)
+                    )
+                {
+                    if !matches!(native, Native::ObjectPreventExtensions) {
+                        let deferred_key = match &object.borrow().class {
+                            ObjectClass::DeferredModuleNamespace(k) => Some(k.clone()),
+                            _ => None,
+                        };
+                        if let Some(module_key) = deferred_key {
+                            self.ensure_deferred_evaluated(&module_key)?;
+                        }
+                        let keys = self.own_keys(&first, false);
+                        for key in &keys {
+                            let _ = self.own_property_of(&first, key)?;
+                        }
+                        if matches!(native, Native::ObjectFreeze) && !keys.is_empty() {
+                            return Err(self.type_error(
+                                "Cannot redefine property on module namespace object",
+                            ));
+                        }
+                    }
+                    return Ok(first);
+                }
                 let target = match &first {
                     Value::TypedArray(array) => {
                         let immutable = self.is_immutable_buffer(&array.borrow().buffer);
@@ -4079,6 +4168,14 @@ impl ScriptRuntime {
             Native::ObjectGetOwnPropertyNames | Native::ObjectGetOwnPropertySymbols => {
                 let symbols = matches!(native, Native::ObjectGetOwnPropertySymbols);
                 let target = self.coerce_object(first)?;
+                if !symbols
+                    && let Value::Object(object) = &target
+                    && let Some(borrowed) =
+                        (unsafe { (&*super::heap::heap_ptr(self.heap_id)).object_ref(object) })
+                    && (borrowed.jit_flags & super::object::JIT_FLAG_NO_PROTO_IC) == 0
+                {
+                    return Ok(Self::new_array(borrowed.own_string_key_values()));
+                }
                 let keys = self
                     .own_property_keys(&target, symbols)?
                     .into_iter()
@@ -4114,6 +4211,13 @@ impl ScriptRuntime {
             }
             Native::ObjectKeys => {
                 let target = self.coerce_object(first)?;
+                if let Value::Object(object) = &target
+                    && let Some(borrowed) =
+                        (unsafe { (&*super::heap::heap_ptr(self.heap_id)).object_ref(object) })
+                    && (borrowed.jit_flags & super::object::JIT_FLAG_NO_PROTO_IC) == 0
+                {
+                    return Ok(Self::new_array(borrowed.own_enumerable_string_key_values()));
+                }
                 let keys = self.own_enumerable_keys(&target)?;
                 Ok(Self::new_array(
                     keys.into_iter()

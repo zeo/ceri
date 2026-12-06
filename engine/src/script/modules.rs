@@ -5,23 +5,42 @@
 use super::compiler::ModuleCode;
 use super::*;
 
+pub(super) struct DeferredModule {
+    pub(super) url: AppUrl,
+    pub(super) code: Rc<compiler::Code>,
+    pub(super) scope: vm::ScopeRef,
+    pub(super) dependencies: Vec<(String, bool)>,
+    pub(super) has_tla: bool,
+    pub(super) pending_promise: Option<PromiseHandle>,
+}
+
 struct ModuleRecord {
     url: AppUrl,
-    module: ModuleCode,
-    scope: vm::ScopeRef,
-    // the module's own exports, as binding cells in its scope
+    module: Option<ModuleCode>,
+    scope: Option<vm::ScopeRef>,
+    // the module's own exports, as binding cells in its scope or synthetic values
     locals: BTreeMap<String, Value>,
-    // each specifier this module requested, in source order, with the module it named
-    dependencies: Vec<(String, String)>,
+    // each specifier this module requested, in source order, with kind, deferred flag, and key
+    dependencies: Vec<(String, ast::ImportKind, bool, String)>,
     evaluated: bool,
 }
 
 impl ModuleRecord {
-    fn dependency(&self, specifier: &str) -> Option<&str> {
+    fn dependency(&self, specifier: &str, kind: &ast::ImportKind) -> Option<&str> {
         self.dependencies
             .iter()
-            .find(|(requested, _)| requested == specifier)
-            .map(|(_, key)| key.as_str())
+            .find(|(requested, k, _, _)| requested == specifier && k == kind)
+            .map(|(_, _, _, key)| key.as_str())
+    }
+}
+
+fn module_cache_key(url: &AppUrl, kind: &ast::ImportKind) -> String {
+    match kind {
+        ast::ImportKind::Script => url.to_string(),
+        ast::ImportKind::Json => format!("json:{url}"),
+        ast::ImportKind::Text => format!("text:{url}"),
+        ast::ImportKind::Bytes => format!("bytes:{url}"),
+        ast::ImportKind::Unsupported(other) => format!("{other}:{url}"),
     }
 }
 
@@ -49,6 +68,8 @@ fn same_export_binding(left: &Value, right: &Value) -> bool {
     }
 }
 
+type ModuleDepEdges = HashMap<String, Vec<String>>;
+
 impl ScriptRuntime {
     pub(super) fn execute_module_graph<L: ModuleSourceLoader>(
         &mut self,
@@ -56,12 +77,32 @@ impl ScriptRuntime {
         url: AppUrl,
         loader: &mut L,
     ) -> Result<ModuleNamespace, ScriptError> {
+        self.execute_module_graph_with_phase(source, url, loader, false)
+    }
+
+    pub(super) fn execute_module_graph_with_phase<L: ModuleSourceLoader>(
+        &mut self,
+        source: &str,
+        url: AppUrl,
+        loader: &mut L,
+        defer_phase: bool,
+    ) -> Result<ModuleNamespace, ScriptError> {
         let key = url.to_string();
         if let Some(error_value) = self.module_errors.get(&key).cloned() {
             return Err(self.throw_value(error_value));
         }
-        if let Some(namespace) = self.module_cache.get(&key) {
-            return Ok(namespace.clone());
+        if self.module_cache.contains_key(&key) {
+            if self.deferred_modules.contains_key(&key) {
+                let mut stack = Vec::new();
+                let mut pending = Vec::new();
+                let res = if defer_phase {
+                    self.evaluate_async_transitive(&key, &mut stack, &mut pending)
+                } else {
+                    self.evaluate_stored(&key, &mut stack, &mut pending)
+                };
+                self.finish_graph_evaluation(res, &mut pending, &stack, None)?;
+            }
+            return Ok(self.module_cache[&key].clone());
         }
         let mut graph = ModuleGraph::default();
         self.instantiate(&mut graph, source, url, loader)?;
@@ -71,44 +112,410 @@ impl ScriptRuntime {
             let namespace = graph
                 .namespaces
                 .remove(current)
-                .unwrap_or_else(|| ModuleNamespace::new(BTreeMap::new()));
+                .unwrap_or_else(|| ModuleNamespace::with_key(current.as_str(), BTreeMap::new()));
             self.module_cache.insert(current.clone(), namespace);
         }
-        // keep every module scope in the graph rooted while evaluating modules
-        let module_root_base = self.active_module_scopes.len();
-        self.active_module_scopes
-            .extend(graph.records.values().map(|record| record.scope.clone()));
+        let dep_edges: HashMap<String, Vec<String>> = graph
+            .records
+            .iter()
+            .map(|(k, r)| {
+                (
+                    k.clone(),
+                    r.dependencies
+                        .iter()
+                        .map(|(_, _, _, d)| d.clone())
+                        .collect(),
+                )
+            })
+            .collect();
+        for current in &keys {
+            if let Some(record) = graph.records.remove(current)
+                && !record.evaluated
+                && let (Some(module), Some(scope)) = (record.module, record.scope)
+            {
+                let deps = record
+                    .dependencies
+                    .into_iter()
+                    .map(|(_, _, deferred, dep_key)| (dep_key, deferred))
+                    .collect();
+                self.deferred_modules.insert(
+                    current.clone(),
+                    DeferredModule {
+                        url: record.url,
+                        code: module.code,
+                        scope,
+                        dependencies: deps,
+                        has_tla: module.has_tla,
+                        pending_promise: None,
+                    },
+                );
+            }
+        }
         let mut stack = Vec::new();
-        let eval_result = self.evaluate(&mut graph, &key, &mut stack);
-        self.active_module_scopes.truncate(module_root_base);
-        // record the evaluation error on the failing module, its cycle, and its ancestors
-        if let Err((failing, error)) = eval_result {
+        let mut pending = Vec::new();
+        let eval_result = if defer_phase {
+            self.evaluate_async_transitive(&key, &mut stack, &mut pending)
+        } else {
+            self.evaluate_stored(&key, &mut stack, &mut pending)
+        };
+        self.finish_graph_evaluation(eval_result, &mut pending, &stack, Some((&keys, &dep_edges)))?;
+        Ok(self.module_cache[&key].clone())
+    }
+
+    fn finish_graph_evaluation(
+        &mut self,
+        eval_result: Result<(), (String, ScriptError)>,
+        pending: &mut Vec<(String, PromiseHandle)>,
+        stack: &[String],
+        graph_info: Option<(&[String], &ModuleDepEdges)>,
+    ) -> Result<(), ScriptError> {
+        let final_result = match eval_result {
+            Ok(()) => self.await_pending_modules(pending),
+            Err(err) => Err(err),
+        };
+        if let Err((failing, error)) = final_result {
+            for (k, _) in pending.drain(..) {
+                self.evaluating_modules.remove(&k);
+            }
+            for k in stack {
+                self.evaluating_modules.remove(k);
+            }
+            self.evaluating_modules.remove(&failing);
             let thrown = self.take_thrown(error);
             let mut failed = HashSet::default();
             failed.insert(failing.clone());
             for ancestor in stack {
-                failed.insert(ancestor);
+                failed.insert(ancestor.clone());
             }
-            // any evaluated module that can reach the failing module belongs to its cycle
-            for current in &keys {
-                if !failed.contains(current)
-                    && graph.records.get(current).is_some_and(|r| r.evaluated)
-                    && module_reaches(&graph, current, &failing)
-                {
-                    failed.insert(current.clone());
+            if let Some((keys, dep_edges)) = graph_info {
+                for current in keys {
+                    if !failed.contains(current)
+                        && !self.deferred_modules.contains_key(current)
+                        && edges_reach(dep_edges, current, &failing)
+                    {
+                        failed.insert(current.clone());
+                    }
                 }
-            }
-            for current in &keys {
-                if failed.contains(current) {
+                for current in keys {
+                    if failed.contains(current) {
+                        self.module_cache.remove(current);
+                        self.deferred_modules.remove(current);
+                        self.module_errors.insert(current.clone(), thrown.clone());
+                    }
+                }
+            } else {
+                for current in &failed {
                     self.module_cache.remove(current);
+                    self.deferred_modules.remove(current);
                     self.module_errors.insert(current.clone(), thrown.clone());
-                } else if !graph.records.get(current).is_some_and(|r| r.evaluated) {
-                    self.module_cache.remove(current);
                 }
             }
             return Err(self.throw_value(thrown));
         }
-        Ok(self.module_cache[&key].clone())
+        Ok(())
+    }
+
+    fn await_pending_modules(
+        &mut self,
+        pending: &mut Vec<(String, PromiseHandle)>,
+    ) -> Result<(), (String, ScriptError)> {
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let items = std::mem::take(pending);
+        let root_base = self.temp_roots.len();
+        for (_, promise) in &items {
+            self.temp_roots.push(Value::Promise(promise.clone()));
+        }
+        let drained = self.drain_microtasks();
+        self.temp_roots.truncate(root_base);
+        if let Err(err) = drained {
+            for (k, _) in &items {
+                self.evaluating_modules.remove(k);
+                self.deferred_modules.remove(k);
+            }
+            return Err((items[0].0.clone(), err));
+        }
+        let mut first_error: Option<(String, Value)> = None;
+        for (k, promise) in items {
+            let outcome = {
+                let mut data = promise.borrow_mut();
+                match data.outcome.clone() {
+                    PromiseOutcome::Rejected(reason) => {
+                        data.handled = true;
+                        Some(Err(reason))
+                    }
+                    PromiseOutcome::Fulfilled(_) => Some(Ok(())),
+                    PromiseOutcome::Pending => None,
+                }
+            };
+            match outcome {
+                Some(Ok(())) => {
+                    self.evaluating_modules.remove(&k);
+                    self.deferred_modules.remove(&k);
+                }
+                Some(Err(reason)) => {
+                    self.evaluating_modules.remove(&k);
+                    self.deferred_modules.remove(&k);
+                    if first_error.is_none() {
+                        first_error = Some((k, reason));
+                    }
+                }
+                None => {
+                    // stays in evaluating_modules and deferred_modules until its promise settles
+                    if let Some(rec) = self.deferred_modules.get_mut(&k) {
+                        rec.pending_promise = Some(promise);
+                    }
+                }
+            }
+        }
+        if let Some((failing, reason)) = first_error {
+            return Err((failing, self.throw_value(reason)));
+        }
+        Ok(())
+    }
+
+    fn gather_async_transitive(
+        &self,
+        key: &str,
+        seen: &mut HashSet<String>,
+        out: &mut Vec<String>,
+    ) {
+        if !seen.insert(key.to_string()) {
+            return;
+        }
+        if self.evaluating_modules.contains(key) {
+            return;
+        }
+        let Some(rec) = self.deferred_modules.get(key) else {
+            return;
+        };
+        if rec.has_tla {
+            if !out.contains(&key.to_string()) {
+                out.push(key.to_string());
+            }
+            return;
+        }
+        for (dep, _) in &rec.dependencies {
+            self.gather_async_transitive(dep, seen, out);
+        }
+    }
+
+    fn evaluate_async_transitive(
+        &mut self,
+        key: &str,
+        stack: &mut Vec<String>,
+        pending: &mut Vec<(String, PromiseHandle)>,
+    ) -> Result<(), (String, ScriptError)> {
+        let mut async_deps = Vec::new();
+        self.gather_async_transitive(key, &mut HashSet::default(), &mut async_deps);
+        for dep in async_deps {
+            self.evaluate_stored(&dep, stack, pending)?;
+        }
+        Ok(())
+    }
+
+    fn evaluate_stored(
+        &mut self,
+        key: &str,
+        stack: &mut Vec<String>,
+        pending: &mut Vec<(String, PromiseHandle)>,
+    ) -> Result<(), (String, ScriptError)> {
+        if let Some(error_value) = self.module_errors.get(key).cloned() {
+            return Err((key.to_string(), self.throw_value(error_value)));
+        }
+        if !self.deferred_modules.contains_key(key) || self.evaluating_modules.contains(key) {
+            return Ok(());
+        }
+        self.evaluating_modules.insert(key.to_string());
+        stack.push(key.to_string());
+        let dependencies = self.deferred_modules[key].dependencies.clone();
+        let mut dep_pending = Vec::new();
+        for (dep_key, is_deferred) in dependencies {
+            let res = if is_deferred {
+                self.evaluate_async_transitive(&dep_key, stack, &mut dep_pending)
+            } else {
+                self.evaluate_stored(&dep_key, stack, &mut dep_pending)
+            };
+            if let Err(err) = res {
+                for (k, _) in dep_pending {
+                    self.evaluating_modules.remove(&k);
+                }
+                self.evaluating_modules.remove(key);
+                stack.pop();
+                return Err(err);
+            }
+        }
+        if !dep_pending.is_empty()
+            && let Err(err) = self.await_pending_modules(&mut dep_pending)
+        {
+            self.evaluating_modules.remove(key);
+            stack.pop();
+            return Err(err);
+        }
+        let Some((code, scope, url)) = self
+            .deferred_modules
+            .get(key)
+            .map(|r| (r.code.clone(), r.scope.clone(), r.url.clone()))
+        else {
+            self.evaluating_modules.remove(key);
+            stack.pop();
+            return Ok(());
+        };
+        match self.run_module_code_step(code, scope, url) {
+            Ok(None) => {
+                self.evaluating_modules.remove(key);
+                self.deferred_modules.remove(key);
+                stack.pop();
+                Ok(())
+            }
+            Ok(Some(promise)) => {
+                if let Some(rec) = self.deferred_modules.get_mut(key) {
+                    rec.pending_promise = Some(promise.clone());
+                }
+                pending.push((key.to_string(), promise));
+                stack.pop();
+                Ok(())
+            }
+            Err(error) => {
+                self.evaluating_modules.remove(key);
+                stack.pop();
+                Err((key.to_string(), error))
+            }
+        }
+    }
+
+    fn ready_for_sync_execution(&self, key: &str, seen: &mut HashSet<String>) -> bool {
+        if !seen.insert(key.to_string()) {
+            return true;
+        }
+        if self.evaluating_modules.contains(key) {
+            return false;
+        }
+        let Some(rec) = self.deferred_modules.get(key) else {
+            return true;
+        };
+        if rec.has_tla {
+            return false;
+        }
+        for (dep, _) in &rec.dependencies {
+            if !self.ready_for_sync_execution(dep, seen) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn sync_settled_async_modules(&mut self) {
+        let keys: Vec<String> = self
+            .deferred_modules
+            .iter()
+            .filter_map(|(k, r)| r.pending_promise.as_ref().map(|_| k.clone()))
+            .collect();
+        for key in keys {
+            let outcome = self
+                .deferred_modules
+                .get(&key)
+                .and_then(|r| r.pending_promise.as_ref())
+                .and_then(|p| {
+                    let mut data = p.borrow_mut();
+                    match data.outcome.clone() {
+                        PromiseOutcome::Fulfilled(_) => Some(Ok(())),
+                        PromiseOutcome::Rejected(reason) => {
+                            data.handled = true;
+                            Some(Err(reason))
+                        }
+                        PromiseOutcome::Pending => None,
+                    }
+                });
+            match outcome {
+                Some(Ok(())) => {
+                    self.evaluating_modules.remove(&key);
+                    self.deferred_modules.remove(&key);
+                }
+                Some(Err(reason)) => {
+                    self.evaluating_modules.remove(&key);
+                    self.deferred_modules.remove(&key);
+                    self.module_cache.remove(&key);
+                    self.module_errors.insert(key, reason);
+                }
+                None => {}
+            }
+        }
+    }
+
+    pub(super) fn ensure_deferred_evaluated(&mut self, key: &str) -> Result<(), ScriptError> {
+        self.sync_settled_async_modules();
+        if let Some(error_value) = self.module_errors.get(key).cloned() {
+            return Err(self.throw_value(error_value));
+        }
+        if !self.deferred_modules.contains_key(key) {
+            if self.evaluating_modules.contains(key) {
+                return Err(self.type_error(
+                    "Cannot synchronously evaluate a module that is currently evaluating",
+                ));
+            }
+            return Ok(());
+        }
+        if !self.ready_for_sync_execution(key, &mut HashSet::default()) {
+            return Err(self.type_error(
+                "Cannot synchronously evaluate an async or currently-evaluating module",
+            ));
+        }
+        let mut stack = Vec::new();
+        let mut pending = Vec::new();
+        let res = self.evaluate_stored(key, &mut stack, &mut pending);
+        self.finish_graph_evaluation(res, &mut pending, &stack, None)
+    }
+
+    fn instantiate_synthetic(
+        &mut self,
+        graph: &mut ModuleGraph,
+        bytes: Vec<u8>,
+        url: AppUrl,
+        kind: &ast::ImportKind,
+    ) -> Result<(), ScriptError> {
+        let key = module_cache_key(&url, kind);
+        let value = match kind {
+            ast::ImportKind::Json => {
+                let text = String::from_utf8(bytes)
+                    .map_err(|_| runtime_error(format!("module {} is not UTF-8", url.path())))?;
+                self.parse_json(&text)?
+            }
+            ast::ImportKind::Text => {
+                let text = String::from_utf8(bytes)
+                    .map_err(|_| runtime_error(format!("module {} is not UTF-8", url.path())))?;
+                Value::String(text.into())
+            }
+            ast::ImportKind::Bytes => {
+                let length = bytes.len();
+                let buffer = Rc::new(RefCell::new(ByteBuffer {
+                    bytes,
+                    max: None,
+                    detached: false,
+                }));
+                self.set_buffer_flag(&buffer, realm::BUFFER_FLAG_IMMUTABLE);
+                typed::new_typed(typed::ElementKind::Uint8, buffer, 0, length)
+            }
+            ast::ImportKind::Script | ast::ImportKind::Unsupported(_) => {
+                return Err(runtime_error("unexpected synthetic module kind"));
+            }
+        };
+        let mut locals = BTreeMap::new();
+        locals.insert("default".to_string(), value);
+        graph.order.push(key.clone());
+        graph.records.insert(
+            key,
+            ModuleRecord {
+                url,
+                module: None,
+                scope: None,
+                locals,
+                dependencies: Vec::new(),
+                evaluated: true,
+            },
+        );
+        Ok(())
     }
 
     fn instantiate<L: ModuleSourceLoader>(
@@ -125,71 +532,91 @@ impl ScriptRuntime {
         self.register_script(&module.code, &key, true);
         let scope = vm::Scope::new(module.code.layout.clone(), None);
         // an import exported again is resolved through the module it came from, since this
-        // module's slot only receives that binding once it links
+        // module's slot only receives that binding once it links; deferred namespaces keep
+        // their local binding cell so re-exporting them does not trigger eager evaluation
         let mut exports = Vec::new();
         for (exported, slot) in std::mem::take(&mut module.exports) {
-            let imported = module.imports.iter().find_map(|(specifier, bindings)| {
-                bindings
+            let imported =
+                module
+                    .imports
                     .iter()
-                    .find(|(_, imported_slot)| *imported_slot == slot)
-                    .map(|(binding, _)| (specifier.clone(), binding.clone()))
-            });
+                    .find_map(|(specifier, kind, deferred, bindings)| {
+                        bindings
+                            .iter()
+                            .find(|(_, imported_slot)| *imported_slot == slot)
+                            .map(|(binding, _)| {
+                                (specifier.clone(), kind.clone(), *deferred, binding.clone())
+                            })
+                    });
             match imported {
-                Some((from, ast::ImportBinding::Named { imported, .. })) => {
-                    module.reexports.push((from, imported, exported))
+                Some((from, kind, _, ast::ImportBinding::Named { imported, .. })) => {
+                    module.reexports.push((from, kind, imported, exported))
                 }
-                Some((from, ast::ImportBinding::Namespace(_))) => {
-                    module.namespace_exports.push((from, exported))
+                Some((from, kind, false, ast::ImportBinding::Namespace(_))) => {
+                    module.namespace_exports.push((from, kind, exported))
                 }
-                None => exports.push((exported, slot)),
+                _ => exports.push((exported, slot)),
             }
         }
         module.exports = exports;
+        {
+            let mut borrowed = scope.borrow_mut();
+            for &slot in &module.lexical_slots {
+                borrowed.slots[slot as usize] = Value::Uninitialized;
+            }
+        }
         let mut locals = BTreeMap::new();
         for (exported, slot) in &module.exports {
-            let cell = Rc::new(RefCell::new(Value::Undefined));
-            scope.borrow_mut().slots[*slot as usize] = Value::Binding(cell.clone());
+            let cell = {
+                let mut borrowed = scope.borrow_mut();
+                match &borrowed.slots[*slot as usize] {
+                    Value::Binding(existing) => existing.clone(),
+                    initial => {
+                        let cell = Rc::new(RefCell::new(initial.clone()));
+                        borrowed.slots[*slot as usize] = Value::Binding(cell.clone());
+                        cell
+                    }
+                }
+            };
             locals.insert(exported.to_string(), Value::ConstBinding(cell));
         }
-        let specifiers = module
-            .imports
-            .iter()
-            .map(|(specifier, _)| specifier.clone())
-            .chain(module.reexports.iter().map(|(from, _, _)| from.clone()))
-            .chain(
-                module
-                    .namespace_exports
-                    .iter()
-                    .map(|(from, _)| from.clone()),
-            )
-            .chain(module.star_exports.iter().cloned())
-            .collect::<Vec<_>>();
+        let requested = module.requested.clone();
         graph.order.push(key.clone());
         graph.records.insert(
             key.clone(),
             ModuleRecord {
                 url: url.clone(),
-                module,
-                scope,
+                module: Some(module),
+                scope: Some(scope),
                 locals,
                 dependencies: Vec::new(),
                 evaluated: false,
             },
         );
-        for specifier in specifiers {
+        for (specifier, kind, deferred) in requested {
             let mapped = self.import_map.resolve(&specifier, &url);
-            let (dependency_url, dependency_source) =
-                loader.load_module(&url, mapped.as_deref().unwrap_or(&specifier))?;
-            let dependency = dependency_url.to_string();
+            let target_ref = mapped.as_deref().unwrap_or(&specifier);
+            let (dependency_url, bytes) = loader.load_module_bytes(&url, target_ref, &kind)?;
+            let dependency = module_cache_key(&dependency_url, &kind);
             if let Some(record) = graph.records.get_mut(&key) {
-                record
-                    .dependencies
-                    .push((specifier.to_string(), dependency.clone()));
+                record.dependencies.push((
+                    specifier.to_string(),
+                    kind.clone(),
+                    deferred,
+                    dependency.clone(),
+                ));
             }
             if !graph.records.contains_key(&dependency)
                 && !self.module_cache.contains_key(&dependency)
             {
-                self.instantiate(graph, &dependency_source, dependency_url, loader)?;
+                if matches!(kind, ast::ImportKind::Script) {
+                    let dependency_source = String::from_utf8(bytes).map_err(|_| {
+                        runtime_error(format!("module {} is not UTF-8", dependency_url.path()))
+                    })?;
+                    self.instantiate(graph, &dependency_source, dependency_url, loader)?;
+                } else {
+                    self.instantiate_synthetic(graph, bytes, dependency_url, &kind)?;
+                }
             }
         }
         Ok(())
@@ -220,17 +647,20 @@ impl ScriptRuntime {
         if let Some(local) = record.locals.get(name) {
             return ExportResolution::Found(local.clone());
         }
-        for (from, imported, exported) in &record.module.reexports {
+        let Some(module) = record.module.as_ref() else {
+            return ExportResolution::NotFound;
+        };
+        for (from, kind, imported, exported) in &module.reexports {
             if &**exported == name {
-                let Some(source) = record.dependency(from) else {
+                let Some(source) = record.dependency(from, kind) else {
                     return ExportResolution::NotFound;
                 };
                 return self.resolve_export(graph, source, imported, visiting);
             }
         }
-        for (from, alias) in &record.module.namespace_exports {
+        for (from, kind, alias) in &module.namespace_exports {
             if &**alias == name {
-                let Some(source) = record.dependency(from) else {
+                let Some(source) = record.dependency(from, kind) else {
                     return ExportResolution::NotFound;
                 };
                 if let Some(cached) = self
@@ -240,20 +670,15 @@ impl ScriptRuntime {
                 {
                     return ExportResolution::Found(self.namespace_object(cached));
                 }
-                let Ok(values) = self.module_exports(graph, source, visiting) else {
-                    return ExportResolution::NotFound;
-                };
-                return ExportResolution::Found(
-                    self.namespace_object(&ModuleNamespace::new(values)),
-                );
+                return ExportResolution::NotFound;
             }
         }
         if name == "default" {
             return ExportResolution::NotFound;
         }
         let mut found: Option<Value> = None;
-        for from in &record.module.star_exports {
-            let Some(source) = record.dependency(from) else {
+        for (from, kind) in &module.star_exports {
+            let Some(source) = record.dependency(from, kind) else {
                 continue;
             };
             match self.resolve_export(graph, source, name, visiting) {
@@ -290,27 +715,27 @@ impl ScriptRuntime {
             return Ok(BTreeMap::new());
         };
         let mut names = record.locals.keys().cloned().collect::<Vec<_>>();
-        names.extend(
-            record
-                .module
-                .reexports
-                .iter()
-                .map(|(_, _, exported)| exported.to_string()),
-        );
-        names.extend(
-            record
-                .module
-                .namespace_exports
-                .iter()
-                .map(|(_, alias)| alias.to_string()),
-        );
-        let marker = (key.to_string(), "*".to_string());
-        if !visiting.contains(&marker) {
-            visiting.push(marker);
-            for from in &record.module.star_exports {
-                if let Some(source) = record.dependency(from) {
-                    let starred = self.module_exports(graph, source, visiting)?;
-                    names.extend(starred.into_keys().filter(|name| name != "default"));
+        if let Some(module) = record.module.as_ref() {
+            names.extend(
+                module
+                    .reexports
+                    .iter()
+                    .map(|(_, _, _, exported)| exported.to_string()),
+            );
+            names.extend(
+                module
+                    .namespace_exports
+                    .iter()
+                    .map(|(_, _, alias)| alias.to_string()),
+            );
+            let marker = (key.to_string(), "*".to_string());
+            if !visiting.contains(&marker) {
+                visiting.push(marker);
+                for (from, kind) in &module.star_exports {
+                    if let Some(source) = record.dependency(from, kind) {
+                        let starred = self.module_exports(graph, source, visiting)?;
+                        names.extend(starred.into_keys().filter(|name| name != "default"));
+                    }
                 }
             }
         }
@@ -330,17 +755,25 @@ impl ScriptRuntime {
 
     // fills every import slot from the bindings the graph exports
     fn link(&mut self, graph: &mut ModuleGraph) -> Result<(), ScriptError> {
+        // pre-allocate namespace shells so circular namespace re-exports resolve without recursing
+        for key in &graph.order {
+            graph
+                .namespaces
+                .insert(key.clone(), self.namespace_shell(key));
+        }
         // verify indirect re-exports resolve unambiguously and non-circularly
         for key in graph.order.clone() {
             let reexports = {
                 let record = &graph.records[&key];
-                record
-                    .module
+                let Some(module) = record.module.as_ref() else {
+                    continue;
+                };
+                module
                     .reexports
                     .iter()
-                    .map(|(from, imported, exported)| {
+                    .map(|(from, kind, imported, exported)| {
                         let source = record
-                            .dependency(from)
+                            .dependency(from, kind)
                             .expect("every requested module was instantiated")
                             .to_string();
                         (from.clone(), imported.clone(), exported.clone(), source)
@@ -366,18 +799,23 @@ impl ScriptRuntime {
                 }
             }
         }
-        // build shared namespace records before binding namespace imports
+        // populate shared namespace records before binding namespace imports
         for key in graph.order.clone() {
             let values = self.module_exports(graph, &key, &mut Vec::new())?;
-            graph.namespaces.insert(key, ModuleNamespace::new(values));
+            if let Some(ns) = graph.namespaces.get_mut(&key) {
+                self.populate_namespace_object(ns, values);
+            }
         }
         for key in graph.order.clone() {
             let mut slots = Vec::new();
             {
                 let record = &graph.records[&key];
-                for (specifier, bindings) in &record.module.imports {
+                let Some(module) = record.module.as_ref() else {
+                    continue;
+                };
+                for (specifier, kind, deferred, bindings) in &module.imports {
                     let source = record
-                        .dependency(specifier)
+                        .dependency(specifier, kind)
                         .expect("every requested module was instantiated")
                         .to_string();
                     for (binding, slot) in bindings {
@@ -406,11 +844,20 @@ impl ScriptRuntime {
                                     .get(&source)
                                     .or_else(|| graph.namespaces.get(&source))
                                 {
-                                    self.namespace_object(cached)
+                                    if *deferred {
+                                        self.deferred_namespace_object(cached)
+                                    } else {
+                                        self.namespace_object(cached)
+                                    }
                                 } else {
                                     let values =
                                         self.module_exports(graph, &source, &mut Vec::new())?;
-                                    self.namespace_object(&ModuleNamespace::new(values))
+                                    let ns = ModuleNamespace::with_key(source.as_str(), values);
+                                    if *deferred {
+                                        self.deferred_namespace_object(&ns)
+                                    } else {
+                                        self.namespace_object(&ns)
+                                    }
                                 }
                             }
                         };
@@ -424,79 +871,59 @@ impl ScriptRuntime {
                     }
                 }
             }
-            let mut scope = graph.records[&key].scope.borrow_mut();
-            for (slot, value) in slots {
-                scope.slots[slot as usize] = value;
-            }
-        }
-        Ok(())
-    }
-
-    // runs a module after its dependencies; a module already running in a cycle is skipped
-    fn evaluate(
-        &mut self,
-        graph: &mut ModuleGraph,
-        key: &str,
-        stack: &mut Vec<String>,
-    ) -> Result<(), (String, ScriptError)> {
-        if let Some(error_value) = self.module_errors.get(key).cloned() {
-            return Err((key.to_string(), self.throw_value(error_value)));
-        }
-        let Some(record) = graph.records.get_mut(key) else {
-            return Ok(());
-        };
-        if record.evaluated {
-            return Ok(());
-        }
-        record.evaluated = true;
-        stack.push(key.to_string());
-        let dependencies = record
-            .dependencies
-            .iter()
-            .map(|(_, key)| key.clone())
-            .collect::<Vec<_>>();
-        for dependency in dependencies {
-            self.evaluate(graph, &dependency, stack)?;
-        }
-        let record = &graph.records[key];
-        let (code, scope, url) = (
-            record.module.code.clone(),
-            record.scope.clone(),
-            record.url.clone(),
-        );
-        let outcome = self
-            .run_module_code(code, scope, url)
-            .map_err(|error| (key.to_string(), error))?;
-        if let Value::Promise(promise) = outcome {
-            let rejected = {
-                let mut data = promise.borrow_mut();
-                if let PromiseOutcome::Rejected(reason) = data.outcome.clone() {
-                    data.handled = true;
-                    Some(reason)
-                } else {
-                    None
+            if let Some(scope_ref) = graph.records[&key].scope.as_ref() {
+                let mut scope = scope_ref.borrow_mut();
+                for (slot, value) in slots {
+                    match &scope.slots[slot as usize] {
+                        Value::Binding(cell) | Value::ConstBinding(cell) => {
+                            *cell.borrow_mut() = value;
+                        }
+                        _ => scope.slots[slot as usize] = value,
+                    }
                 }
-            };
-            if let Some(reason) = rejected {
-                return Err((key.to_string(), self.throw_value(reason)));
             }
         }
-        stack.pop();
+        // instantiate hoisted module function declarations before any module body evaluates
+        for key in graph.order.clone() {
+            let (hoisted, scope) = {
+                let record = &graph.records[&key];
+                let (Some(module), Some(scope)) = (record.module.as_ref(), record.scope.as_ref())
+                else {
+                    continue;
+                };
+                let hoisted: Vec<(u16, Rc<compiler::Code>)> = module
+                    .hoisted_functions
+                    .iter()
+                    .map(|&(slot, child)| (slot, module.code.children[child as usize].clone()))
+                    .collect();
+                (hoisted, scope.clone())
+            };
+            for (slot, child) in hoisted {
+                let closure = self.new_closure(child, Some(scope.clone()));
+                let mut borrowed = scope.borrow_mut();
+                match &borrowed.slots[slot as usize] {
+                    Value::Binding(cell) | Value::ConstBinding(cell) => {
+                        *cell.borrow_mut() = closure;
+                    }
+                    _ => borrowed.slots[slot as usize] = closure,
+                }
+            }
+        }
         Ok(())
     }
 }
 
-fn module_reaches(graph: &ModuleGraph, start: &str, target: &str) -> bool {
+fn edges_reach(edges: &HashMap<String, Vec<String>>, start: &str, target: &str) -> bool {
     let mut visited = HashSet::default();
     let mut work = vec![start];
     while let Some(current) = work.pop() {
         if !visited.insert(current) {
             continue;
         }
-        let Some(record) = graph.records.get(current) else {
+        let Some(deps) = edges.get(current) else {
             continue;
         };
-        for (_, dep) in &record.dependencies {
+        for dep in deps {
             if dep == target {
                 return true;
             }

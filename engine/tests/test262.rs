@@ -3,7 +3,7 @@
 // or CERI_TEST262_REPORT=<file> to write every failure with its reason
 //
 // each test runs once: strict when it is flagged onlyStrict, non-strict otherwise; module
-// tests are counted as skipped until the runner can host a module graph
+// tests run their harness prelude as a classic script and then evaluate as an ES module
 
 use ceri_engine::{APP_ORIGIN, AppUrl, Document, ResourceBundle, ScriptRuntime, mime_type_for};
 use std::cell::RefCell;
@@ -30,7 +30,6 @@ struct Metadata {
 enum Outcome {
     Pass,
     Fail(String),
-    Skip,
 }
 
 fn root() -> PathBuf {
@@ -130,8 +129,11 @@ fn module_resources(root: &Path) -> ResourceBundle {
     let mut bundle = ResourceBundle::default();
     for subdir in [
         "test/language/expressions/dynamic-import",
+        "test/language/expressions/import.meta",
         "test/language/import",
         "test/language/module-code",
+        "test/language/statements/await-using",
+        "test/language/statements/using",
     ] {
         collect_bundle_dir(root, &root.join(subdir), &mut bundle);
     }
@@ -150,15 +152,13 @@ fn run(path: &Path, root: &Path, harness: &Path, resources: &ResourceBundle) -> 
     };
     let metadata = metadata(&source);
     let flag = |name: &str| metadata.flags.iter().any(|flag| flag == name);
-    if flag("module") {
-        return Outcome::Skip;
-    }
-    let mut program = String::new();
-    if flag("onlyStrict") {
-        program.push_str("\"use strict\";\n");
+    let is_module = flag("module");
+    let mut prelude = String::new();
+    if !is_module && flag("onlyStrict") {
+        prelude.push_str("\"use strict\";\n");
     }
     if !flag("raw") {
-        program.push_str(HOST_PRELUDE);
+        prelude.push_str(HOST_PRELUDE);
         let mut includes = vec!["assert.js".to_string(), "sta.js".to_string()];
         if flag("async") {
             includes.push("doneprintHandle.js".to_string());
@@ -166,22 +166,35 @@ fn run(path: &Path, root: &Path, harness: &Path, resources: &ResourceBundle) -> 
         includes.extend(metadata.includes.iter().cloned());
         for include in includes {
             match fs::read_to_string(harness.join(&include)) {
-                Ok(text) => program.push_str(&text),
+                Ok(text) => prelude.push_str(&text),
                 Err(error) => return Outcome::Fail(format!("missing include {include}: {error}")),
             }
-            program.push('\n');
+            prelude.push('\n');
         }
     }
-    program.push_str(&source);
 
     let document = Document::parse("").expect("an empty document parses");
-    let mut runtime = if source.contains("import")
+    let module_url = if (is_module || source.contains("import"))
         && let Ok(relative) = path.strip_prefix(root)
-        && let Ok(base_url) = AppUrl::parse(&format!(
+    {
+        AppUrl::parse(&format!(
             "{APP_ORIGIN}/{}",
             relative.to_string_lossy().replace('\\', "/")
-        )) {
-        ScriptRuntime::with_resources(Rc::new(RefCell::new(document)), resources.clone(), base_url)
+        ))
+        .ok()
+    } else {
+        None
+    };
+    let mut runtime = if let Some(base_url) = module_url.clone() {
+        let mut bundle = resources.clone();
+        if is_module {
+            let _ = bundle.insert(
+                base_url.path(),
+                mime_type_for(path),
+                source.as_bytes().to_vec(),
+            );
+        }
+        ScriptRuntime::with_resources(Rc::new(RefCell::new(document)), bundle, base_url)
     } else {
         ScriptRuntime::new(Rc::new(RefCell::new(document)))
     };
@@ -189,7 +202,23 @@ fn run(path: &Path, root: &Path, harness: &Path, resources: &ResourceBundle) -> 
     if !flag("raw") {
         runtime.install_test262_host();
     }
-    let mut result = runtime.execute(&program);
+    let mut result = if is_module {
+        let prelude_ok = if prelude.is_empty() {
+            Ok(())
+        } else {
+            runtime.execute(&prelude)
+        };
+        match prelude_ok {
+            Ok(()) => match module_url {
+                Some(url) => runtime.execute_module_source(&source, url),
+                None => return Outcome::Fail("module test has no resolvable URL".to_string()),
+            },
+            Err(error) => Err(error),
+        }
+    } else {
+        prelude.push_str(&source);
+        runtime.execute(&prelude)
+    };
     if result.is_ok() && flag("async") {
         for _ in 0..20 {
             if runtime
@@ -251,7 +280,7 @@ fn pinned_test262_subset_matches_its_expectations() {
     }
     let next = AtomicUsize::new(0);
     let failures = Mutex::new(Vec::new());
-    let (passed, skipped) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let passed = AtomicUsize::new(0);
     // CERI_TEST262_WORKERS caps the threads, since tests that build arrays near the length
     // limit take hundreds of megabytes each and a full machine can run out
     let workers = std::env::var("CERI_TEST262_WORKERS")
@@ -286,9 +315,6 @@ fn pinned_test262_subset_matches_its_expectations() {
                             Outcome::Pass => {
                                 passed.fetch_add(1, Ordering::Relaxed);
                             }
-                            Outcome::Skip => {
-                                skipped.fetch_add(1, Ordering::Relaxed);
-                            }
                             Outcome::Fail(reason) => {
                                 let name = path
                                     .strip_prefix(&root)
@@ -306,10 +332,9 @@ fn pinned_test262_subset_matches_its_expectations() {
     let mut failures = failures.into_inner().expect("failure list");
     failures.sort();
     let passed = passed.into_inner();
-    let skipped = skipped.into_inner();
     let total = tests.len();
     println!(
-        "test262: {passed} passed, {} failed, {skipped} skipped of {total}",
+        "test262: {passed} passed, {} failed, 0 skipped of {total}",
         failures.len()
     );
 
