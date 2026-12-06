@@ -406,8 +406,8 @@ pub use script::{
 };
 pub use sound::{AudioChunk, AudioInfo, AudioReader};
 pub use video::{
-    MediaBytes, MediaDecoder, MediaInfo, MediaSource, Nv12SurfaceInfo, VideoColorSpace, VideoFrame,
-    VideoReader, VideoSurface,
+    CodecCapabilities, MediaBytes, MediaCodec, MediaDecoder, MediaInfo, MediaSource,
+    Nv12SurfaceInfo, VideoColorSpace, VideoFrame, VideoReader, VideoSurface, can_play_mime,
 };
 #[cfg(feature = "windowed")]
 pub use window::{

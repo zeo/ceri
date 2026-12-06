@@ -11,7 +11,7 @@ use crate::paint::{Plane, PlaneFrame, Revision};
 use crate::video::{VideoColorSpace, VideoSurface};
 use std::ffi::c_void;
 use std::sync::{Arc, OnceLock, Weak};
-use windows::Win32::Foundation::{HANDLE, HMODULE, HWND, RECT};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HMODULE, HWND, RECT, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL,
@@ -44,11 +44,14 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows::Win32::Graphics::Dxgi::{
     DXGI_PRESENT, DXGI_PRESENT_PARAMETERS, DXGI_SCALING_STRETCH,
     DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
-    DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIFactory1,
-    IDXGIFactory2, IDXGIKeyedMutex, IDXGIOutput6, IDXGISwapChain1, IDXGISwapChain3,
+    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+    DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIFactory1, IDXGIFactory2, IDXGIKeyedMutex,
+    IDXGIOutput6, IDXGISwapChain1, IDXGISwapChain2, IDXGISwapChain3,
 };
 use windows::Win32::Graphics::Gdi::{HMONITOR, MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::Threading::WaitForSingleObjectEx;
+use windows::Win32::UI::WindowsAndMessaging::IsIconic;
 use windows::core::{GUID, HRESULT, Interface, PCSTR, s, w};
 
 type FarProc = unsafe extern "system" fn() -> isize;
@@ -273,12 +276,32 @@ fn failed(step: &'static str) -> impl Fn(windows::core::Error) -> String {
     move |error| format!("{step}: {error}")
 }
 
+const MAX_FRAME_LATENCY: u32 = 1;
+const FRAME_LATENCY_WAIT_MS: u32 = 20;
+
+struct LatencyWaitableHandle(HANDLE);
+
+impl Drop for LatencyWaitableHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // safety: handle was returned by getframelatencywaitableobject and owned exclusively here
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
 pub(crate) struct Presenter {
     hwnd: isize,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     factory: IDXGIFactory2,
+    // declared before swapchain so the waitable handle closes before swapchain release
+    latency_waitable: Option<LatencyWaitableHandle>,
     swapchain: IDXGISwapChain1,
+    swapchain_flags: DXGI_SWAP_CHAIN_FLAG,
+    max_frame_latency: Option<u32>,
     composition: IDCompositionDevice,
     // the target keeps the tree on the window; its root holds the planes under the canvas
     target: Option<IDCompositionTarget>,
@@ -319,6 +342,8 @@ pub(crate) struct Presenter {
     sdr_only: bool,
     // lazily allocated hlsl nv12->bgra pipeline so windows without nv12 stay compact
     nv12: Option<Box<Nv12Converter>>,
+    // lazily allocated gpu bilinear blit shader for zero-readback dpi scale transitions
+    bgra_blit: Option<Box<BgraBlitPipeline>>,
 }
 
 type Nv12SrvPair = (ID3D11ShaderResourceView, ID3D11ShaderResourceView);
@@ -457,13 +482,14 @@ impl Presenter {
                 .GetAdapter()
                 .and_then(|adapter| adapter.GetParent())
                 .map_err(failed("no DXGI factory"))?;
-            let swapchain = swapchain_for(
-                &factory,
-                &device,
-                (width, height),
-                DXGI_FORMAT_B8G8R8A8_UNORM,
-                DXGI_ALPHA_MODE_PREMULTIPLIED,
-            )?;
+            let (swapchain, swapchain_flags, latency_waitable, max_frame_latency) =
+                swapchain_for_canvas(
+                    &factory,
+                    &device,
+                    (width, height),
+                    DXGI_FORMAT_B8G8R8A8_UNORM,
+                    DXGI_ALPHA_MODE_PREMULTIPLIED,
+                )?;
             let mut raw_comp: *mut c_void = std::ptr::null_mut();
             (api.create_composition)(dxgi.as_raw(), &IDCompositionDevice::IID, &mut raw_comp)
                 .ok()
@@ -487,7 +513,10 @@ impl Presenter {
                 device,
                 context,
                 factory,
+                latency_waitable,
                 swapchain,
+                swapchain_flags,
+                max_frame_latency,
                 composition,
                 target: None,
                 may_move: warp,
@@ -509,6 +538,7 @@ impl Presenter {
                 display: None,
                 sdr_only: false,
                 nv12: None,
+                bgra_blit: None,
             })
         }
     }
@@ -574,14 +604,14 @@ impl Presenter {
             self.presented = false;
             self.last_boxes.clear();
             self.last_overlay_boxes.clear();
-            // SAFETY: no back buffer reference is held across the resize
+            // safety: no back buffer reference is held across the resize and original swapchain flags stay intact
             unsafe {
                 self.swapchain.ResizeBuffers(
                     BUFFER_COUNT,
                     columns,
                     rows,
                     DXGI_FORMAT_B8G8R8A8_UNORM,
-                    DXGI_SWAP_CHAIN_FLAG(0),
+                    self.swapchain_flags,
                 )
             }
             .map_err(|error| format!("the swapchain could not resize: {error}"))?;
@@ -845,6 +875,7 @@ impl Presenter {
                 }
             }
         }
+        self.pace_attached_present();
         // safety: back buffer is released before present1 and dirty_rects outlives the call
         unsafe {
             drop(buffer);
@@ -945,40 +976,127 @@ impl Presenter {
         self.edge = [blue, green, red, 255];
     }
 
+    fn wait_for_frame_slot(&self, timeout_ms: u32) -> bool {
+        let Some(waitable) = &self.latency_waitable else {
+            return true;
+        };
+        // safety: waitable handle is valid for the lifetime of self
+        unsafe { WaitForSingleObjectEx(waitable.0, timeout_ms, false) == WAIT_OBJECT_0 }
+    }
+
+    // paces attached non-minimized presents without ever blocking idle sleep or detached swapchains
+    fn pace_attached_present(&self) {
+        if self.target.is_none() || self.hwnd == 0 || self.latency_waitable.is_none() {
+            return;
+        }
+        // safety: hwnd is the window attached to this presenter
+        if unsafe { IsIconic(HWND(self.hwnd as *mut _)).as_bool() } {
+            return;
+        }
+        let _ = self.wait_for_frame_slot(FRAME_LATENCY_WAIT_MS);
+    }
+
     // keeps the window covered as it resizes, before a frame of the new size is made: the
     // last frame stays where it was and the rest takes its edge colour, where the window
     // would otherwise show through blank
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn extend(&mut self, surface: (u32, u32)) -> Result<(), String> {
+        self.extend_scaled(surface, 1.0)
+    }
+
+    // preserves previous frame content across resize and dpi transitions without corner-shrink flashes
+    pub(crate) fn extend_scaled(
+        &mut self,
+        surface: (u32, u32),
+        dpi_ratio: f32,
+    ) -> Result<(), String> {
         let surface = (surface.0.max(1), surface.1.max(1));
+        let ratio = if dpi_ratio.is_finite() && (0.25..=4.0).contains(&dpi_ratio) {
+            dpi_ratio
+        } else {
+            1.0
+        };
         let Some(old) = self.frame.clone() else {
             return Ok(());
         };
-        if surface == self.size {
+        let scaling_dpi = (ratio - 1.0).abs() > 1e-3;
+        if surface == self.size && !scaling_dpi {
             return Ok(());
         }
-        let kept = [0, 0, self.size.0.min(surface.0), self.size.1.min(surface.1)];
         let frame = self.frame_texture(surface)?;
         let (columns, rows) = surface;
-        // SAFETY: no back buffer reference is held across the resize, every box lies inside
-        // the textures it names, and the staging rows hold the boxes they are copied into
-        unsafe {
-            self.context.CopySubresourceRegion(
-                &frame,
-                0,
-                0,
-                0,
-                0,
-                &old,
-                0,
-                Some(&D3D11_BOX {
-                    left: 0,
-                    top: 0,
-                    front: 0,
-                    right: kept[2],
-                    bottom: kept[3],
-                    back: 1,
-                }),
+        let kept = if scaling_dpi {
+            let target_w = ((self.size.0 as f32 * ratio).round().max(1.0) as u32).min(columns);
+            let target_h = ((self.size.1 as f32 * ratio).round().max(1.0) as u32).min(rows);
+            let uv_max = (
+                (target_w as f32 / (self.size.0 as f32 * ratio)).clamp(1e-4, 1.0),
+                (target_h as f32 / (self.size.1 as f32 * ratio)).clamp(1e-4, 1.0),
             );
+            let blitted = self
+                .bgra_blit
+                .get_or_insert_with(|| Box::new(BgraBlitPipeline::default()))
+                .blit(
+                    &self.device,
+                    &self.context,
+                    &old,
+                    &frame,
+                    (target_w, target_h),
+                    uv_max,
+                )
+                .is_ok();
+            if blitted {
+                [0, 0, target_w, target_h]
+            } else {
+                let copy_w = self.size.0.min(columns);
+                let copy_h = self.size.1.min(rows);
+                // safety: copy box lies inside both old and frame textures
+                unsafe {
+                    self.context.CopySubresourceRegion(
+                        &frame,
+                        0,
+                        0,
+                        0,
+                        0,
+                        &old,
+                        0,
+                        Some(&D3D11_BOX {
+                            left: 0,
+                            top: 0,
+                            front: 0,
+                            right: copy_w,
+                            bottom: copy_h,
+                            back: 1,
+                        }),
+                    );
+                }
+                [0, 0, copy_w, copy_h]
+            }
+        } else {
+            let kept = [0, 0, self.size.0.min(columns), self.size.1.min(rows)];
+            // safety: kept box lies inside both old and frame textures
+            unsafe {
+                self.context.CopySubresourceRegion(
+                    &frame,
+                    0,
+                    0,
+                    0,
+                    0,
+                    &old,
+                    0,
+                    Some(&D3D11_BOX {
+                        left: 0,
+                        top: 0,
+                        front: 0,
+                        right: kept[2],
+                        bottom: kept[3],
+                        back: 1,
+                    }),
+                );
+            }
+            kept
+        };
+        // safety: no back buffer reference is held across resize and original swapchain flags stay intact
+        unsafe {
             for [left, top, right, bottom] in
                 [[kept[2], 0, columns, rows], [0, kept[3], kept[2], rows]]
             {
@@ -1007,15 +1125,19 @@ impl Presenter {
                     0,
                 );
             }
-            self.swapchain
-                .ResizeBuffers(
-                    BUFFER_COUNT,
-                    columns,
-                    rows,
-                    DXGI_FORMAT_B8G8R8A8_UNORM,
-                    DXGI_SWAP_CHAIN_FLAG(0),
-                )
-                .map_err(|error| format!("the swapchain could not resize: {error}"))?;
+            if surface != self.size {
+                self.swapchain
+                    .ResizeBuffers(
+                        BUFFER_COUNT,
+                        columns,
+                        rows,
+                        DXGI_FORMAT_B8G8R8A8_UNORM,
+                        self.swapchain_flags,
+                    )
+                    .map_err(|error| format!("the swapchain could not resize: {error}"))?;
+            }
+            // drain a signaled latency token without stalling live drag-resize frames
+            let _ = self.wait_for_frame_slot(0);
             let buffer: ID3D11Texture2D = self
                 .swapchain
                 .GetBuffer(0)
@@ -1023,7 +1145,7 @@ impl Presenter {
             self.context.CopyResource(&buffer, &frame);
             drop(buffer);
             self.swapchain
-                .Present(1, DXGI_PRESENT(0))
+                .Present(0, DXGI_PRESENT(0))
                 .ok()
                 .map_err(|error| format!("the frame could not be presented: {error}"))?;
         }
@@ -1353,7 +1475,7 @@ impl Presenter {
                 Quality: 0,
             },
             Usage: D3D11_USAGE_DEFAULT,
-            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+            BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
             ..Default::default()
         };
         let mut frame = None;
@@ -1486,14 +1608,14 @@ impl Presenter {
             self.presented = false;
             self.last_boxes.clear();
             self.last_overlay_boxes.clear();
-            // safety: no back buffer reference is held across the resize
+            // safety: no back buffer reference is held across resize and original swapchain flags stay intact
             unsafe {
                 self.swapchain.ResizeBuffers(
                     BUFFER_COUNT,
                     surface.0,
                     surface.1,
                     DXGI_FORMAT_B8G8R8A8_UNORM,
-                    DXGI_SWAP_CHAIN_FLAG(0),
+                    self.swapchain_flags,
                 )
             }
             .map_err(|error| format!("the swapchain could not resize: {error}"))?;
@@ -1563,12 +1685,66 @@ fn shows_hdr10(swapchain: &IDXGISwapChain1) -> bool {
     }
 }
 
+type CanvasSwapchain = (
+    IDXGISwapChain1,
+    DXGI_SWAP_CHAIN_FLAG,
+    Option<LatencyWaitableHandle>,
+    Option<u32>,
+);
+
+fn swapchain_for_canvas(
+    factory: &IDXGIFactory2,
+    device: &ID3D11Device,
+    size: (u32, u32),
+    format: DXGI_FORMAT,
+    alpha: DXGI_ALPHA_MODE,
+) -> Result<CanvasSwapchain, String> {
+    let waitable_flag = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+    if let Ok(swapchain) =
+        swapchain_for_with_flags(factory, device, size, format, alpha, waitable_flag)
+    {
+        // safety: plain com calls on the swapchain just created with waitable flag
+        let (waitable, latency) = unsafe {
+            if let Ok(sc2) = swapchain.cast::<IDXGISwapChain2>() {
+                let _ = sc2.SetMaximumFrameLatency(MAX_FRAME_LATENCY);
+                let actual = sc2.GetMaximumFrameLatency().ok();
+                let handle = sc2.GetFrameLatencyWaitableObject();
+                let owned = (!handle.is_invalid()).then_some(LatencyWaitableHandle(handle));
+                (owned, actual)
+            } else {
+                (None, None)
+            }
+        };
+        return Ok((swapchain, waitable_flag, waitable, latency));
+    }
+    let swapchain = swapchain_for(factory, device, size, format, alpha)?;
+    Ok((swapchain, DXGI_SWAP_CHAIN_FLAG(0), None, None))
+}
+
 fn swapchain_for(
+    factory: &IDXGIFactory2,
+    device: &ID3D11Device,
+    size: (u32, u32),
+    format: DXGI_FORMAT,
+    alpha: DXGI_ALPHA_MODE,
+) -> Result<IDXGISwapChain1, String> {
+    swapchain_for_with_flags(
+        factory,
+        device,
+        size,
+        format,
+        alpha,
+        DXGI_SWAP_CHAIN_FLAG(0),
+    )
+}
+
+fn swapchain_for_with_flags(
     factory: &IDXGIFactory2,
     device: &ID3D11Device,
     (width, height): (u32, u32),
     format: DXGI_FORMAT,
     alpha: DXGI_ALPHA_MODE,
+    flags: DXGI_SWAP_CHAIN_FLAG,
 ) -> Result<IDXGISwapChain1, String> {
     let description = DXGI_SWAP_CHAIN_DESC1 {
         Width: width,
@@ -1583,11 +1759,148 @@ fn swapchain_for(
         Scaling: DXGI_SCALING_STRETCH,
         SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
         AlphaMode: alpha,
+        Flags: flags.0 as u32,
         ..Default::default()
     };
-    // SAFETY: the description outlives the call
+    // safety: the description outlives the call
     unsafe { factory.CreateSwapChainForComposition(device, &description, None) }
         .map_err(failed("the composition swapchain could not be created"))
+}
+
+const BGRA_BLIT_HLSL: &str = "
+Texture2D src_tex : register(t0);
+SamplerState linear_samp : register(s0);
+cbuffer BlitParams : register(b0) { float4 uv_scale; };
+struct VsOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
+VsOut vs_blit(uint id : SV_VertexID) {
+    float2 uv = float2((id << 1) & 2, id & 2);
+    VsOut o;
+    o.pos = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
+    o.uv = uv * uv_scale.xy;
+    return o;
+}
+float4 ps_blit(VsOut i) : SV_Target {
+    return src_tex.Sample(linear_samp, i.uv);
+}
+";
+
+#[derive(Default)]
+struct BgraBlitPipeline {
+    vs: Option<ID3D11VertexShader>,
+    ps: Option<ID3D11PixelShader>,
+    sampler: Option<ID3D11SamplerState>,
+    cbuffer: Option<ID3D11Buffer>,
+    failed: bool,
+}
+
+impl BgraBlitPipeline {
+    fn ensure(&mut self, device: &ID3D11Device) -> Result<(), String> {
+        if self.vs.is_some() {
+            return Ok(());
+        }
+        if self.failed {
+            return Err("bgra blit shader unavailable".to_string());
+        }
+        let compiled = (|| -> Result<(), String> {
+            let vs_bytes = compile_hlsl(BGRA_BLIT_HLSL, s!("vs_blit"), s!("vs_4_0"))?;
+            let ps_bytes = compile_hlsl(BGRA_BLIT_HLSL, s!("ps_blit"), s!("ps_4_0"))?;
+            let mut vs = None;
+            let mut ps = None;
+            let mut sampler = None;
+            let mut cbuffer = None;
+            let sampler_desc = D3D11_SAMPLER_DESC {
+                Filter: D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT,
+                AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+                AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+                ComparisonFunc: D3D11_COMPARISON_NEVER,
+                MaxLOD: f32::MAX,
+                ..Default::default()
+            };
+            let cb_desc = D3D11_BUFFER_DESC {
+                ByteWidth: 16,
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                ..Default::default()
+            };
+            // safety: bytecode and descriptor structs remain valid for the com calls
+            unsafe {
+                device
+                    .CreateVertexShader(&vs_bytes, None, Some(&mut vs))
+                    .map_err(failed("bgra blit vertex shader failed"))?;
+                device
+                    .CreatePixelShader(&ps_bytes, None, Some(&mut ps))
+                    .map_err(failed("bgra blit pixel shader failed"))?;
+                device
+                    .CreateSamplerState(&sampler_desc, Some(&mut sampler))
+                    .map_err(failed("bgra blit sampler failed"))?;
+                device
+                    .CreateBuffer(&cb_desc, None, Some(&mut cbuffer))
+                    .map_err(failed("bgra blit cbuffer failed"))?;
+            }
+            self.vs = vs;
+            self.ps = ps;
+            self.sampler = sampler;
+            self.cbuffer = cbuffer;
+            Ok(())
+        })();
+        if compiled.is_err() {
+            self.failed = true;
+        }
+        compiled
+    }
+
+    fn blit(
+        &mut self,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        src: &ID3D11Texture2D,
+        dst: &ID3D11Texture2D,
+        dst_size: (u32, u32),
+        uv_max: (f32, f32),
+    ) -> Result<(), String> {
+        self.ensure(device)?;
+        let (Some(vs), Some(ps), Some(sampler), Some(cbuffer)) =
+            (&self.vs, &self.ps, &self.sampler, &self.cbuffer)
+        else {
+            return Err("bgra blit pipeline incomplete".to_string());
+        };
+        let mut srv = None;
+        let mut rtv = None;
+        let params: [f32; 4] = [uv_max.0, uv_max.1, 0.0, 0.0];
+        let viewport = D3D11_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: dst_size.0 as f32,
+            Height: dst_size.1 as f32,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        // safety: src has shader_resource bind flag and dst has render_target bind flag
+        unsafe {
+            device
+                .CreateShaderResourceView(src, None, Some(&mut srv))
+                .map_err(failed("bgra blit srv failed"))?;
+            device
+                .CreateRenderTargetView(dst, None, Some(&mut rtv))
+                .map_err(failed("bgra blit rtv failed"))?;
+            context.UpdateSubresource(cbuffer, 0, None, params.as_ptr().cast(), 0, 0);
+            context.IASetInputLayout(None);
+            context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            context.VSSetShader(vs, None);
+            context.VSSetConstantBuffers(0, Some(&[Some(cbuffer.clone())]));
+            context.PSSetShader(ps, None);
+            context.PSSetShaderResources(0, Some(&[srv]));
+            context.PSSetSamplers(0, Some(&[Some(sampler.clone())]));
+            context.OMSetBlendState(None, None, 0xffff_ffff);
+            context.OMSetRenderTargets(Some(&[rtv]), None);
+            context.RSSetViewports(Some(&[viewport]));
+            context.Draw(3, 0);
+            context.PSSetShaderResources(0, Some(&[None]));
+            context.OMSetRenderTargets(Some(&[None]), None);
+        }
+        Ok(())
+    }
 }
 
 // the clip visual takes the device box and the content visual maps frame pixels onto the
@@ -4038,6 +4351,27 @@ impl HeadlessD3d11Presenter {
         self.0.set_edge(rgb);
     }
 
+    pub fn size(&self) -> (u32, u32) {
+        self.0.size
+    }
+
+    pub fn frame_latency_waitable_active(&self) -> bool {
+        self.0.latency_waitable.is_some()
+            && self.0.swapchain_flags == DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT
+    }
+
+    pub fn max_frame_latency(&self) -> Option<u32> {
+        self.0.max_frame_latency
+    }
+
+    pub fn try_wait_frame_slot(&self, timeout_ms: u32) -> bool {
+        self.0.wait_for_frame_slot(timeout_ms)
+    }
+
+    pub fn extend_scaled(&mut self, surface: (u32, u32), dpi_ratio: f32) -> Result<(), String> {
+        self.0.extend_scaled(surface, dpi_ratio)
+    }
+
     pub fn set_nv12_cpu_fallback(&mut self, force_cpu: bool) {
         self.0
             .nv12
@@ -5908,5 +6242,68 @@ mod tests {
             assert_eq!(p010_res.fallback, None);
             assert_eq!(p010_reads.load(Ordering::SeqCst), 0);
         }
+    }
+
+    #[test]
+    fn headless_d3d11_warp_waitable_latency_and_flicker_free_resize_dpi_preservation() {
+        let mut presenter = HeadlessD3d11Presenter::new(16, 12).expect("warp presenter");
+        assert!(presenter.frame_latency_waitable_active());
+        assert_eq!(presenter.max_frame_latency(), Some(1));
+        assert!(presenter.try_wait_frame_slot(0));
+        presenter.set_edge([20, 40, 60]);
+
+        // paint left half red and right half green at 16x12
+        let mut rgba = vec![0u8; 16 * 12 * 4];
+        for y in 0..12 {
+            for x in 0..16 {
+                let at = (y * 16 + x) * 4;
+                if x < 8 {
+                    rgba[at..at + 4].copy_from_slice(&[220, 30, 10, 255]);
+                } else {
+                    rgba[at..at + 4].copy_from_slice(&[20, 200, 40, 255]);
+                }
+            }
+        }
+        presenter
+            .present_damage(&rgba, (16, 12), (16, 12), Some(1), None, None)
+            .expect("initial frame");
+
+        // 1:1 resize keeps top-left content crisp and fills newly exposed edge strips
+        presenter.extend((24, 18)).expect("1:1 extend");
+        assert_eq!(presenter.size(), (24, 18));
+        assert!(presenter.frame_latency_waitable_active());
+        let resized = presenter.readback_frame_bgra().expect("readback 1:1");
+        let px = |buf: &[u8], w: usize, x: usize, y: usize| -> [u8; 4] {
+            let at = (y * w + x) * 4;
+            [buf[at], buf[at + 1], buf[at + 2], buf[at + 3]]
+        };
+        // preserved red & green inside original 16x12
+        assert_eq!(px(&resized, 24, 3, 4), [10, 30, 220, 255]);
+        assert_eq!(px(&resized, 24, 12, 4), [40, 200, 20, 255]);
+        // exposed right and bottom strips hold swizzled edge [60, 40, 20, 255]
+        assert_eq!(px(&resized, 24, 20, 4), [60, 40, 20, 255]);
+        assert_eq!(px(&resized, 24, 4, 15), [60, 40, 20, 255]);
+
+        // reset back to crisp 16x12 frame then simulate a 2x dpi transition to 32x24
+        presenter
+            .present_damage(&rgba, (16, 12), (16, 12), Some(2), None, None)
+            .expect("reset 16x12");
+        presenter
+            .extend_scaled((32, 24), 2.0)
+            .expect("2x dpi scaled extend");
+        assert_eq!(presenter.size(), (32, 24));
+        let dpi2x = presenter.readback_frame_bgra().expect("readback 2x dpi");
+        // red half now spans x in 0..16 and green half spans x in 16..32 across full height
+        assert_eq!(px(&dpi2x, 32, 4, 18), [10, 30, 220, 255]);
+        assert_eq!(px(&dpi2x, 32, 26, 18), [40, 200, 20, 255]);
+
+        // repeated detached presents must never block on the waitable latency handle
+        let start = std::time::Instant::now();
+        for rev in 3..8 {
+            presenter
+                .present_damage(&rgba, (16, 12), (16, 12), Some(rev), None, None)
+                .expect("detached repeat present");
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
     }
 }

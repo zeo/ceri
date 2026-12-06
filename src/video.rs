@@ -2,8 +2,8 @@
 // linux; the engine runs each reader on a media element's own decode or sound thread
 
 use ceri_engine::{
-    AudioChunk, AudioInfo, AudioReader, MediaDecoder, MediaInfo, MediaSource, VideoFrame,
-    VideoReader,
+    AudioChunk, AudioInfo, AudioReader, CodecCapabilities, MediaDecoder, MediaInfo, MediaSource,
+    VideoFrame, VideoReader,
 };
 
 #[derive(Default)]
@@ -22,16 +22,12 @@ impl MediaDecoder for DesktopVideo {
         Ok(Box::new(platform::Sound::open(source)?))
     }
 
+    fn codec_capabilities(&self) -> CodecCapabilities {
+        platform::codec_capabilities()
+    }
+
     fn can_play(&self, mime_type: &str) -> &'static str {
-        let essence = mime_type.split(';').next().unwrap_or_default().trim();
-        if platform::TYPES
-            .iter()
-            .any(|known| known.eq_ignore_ascii_case(essence))
-        {
-            "maybe"
-        } else {
-            ""
-        }
+        ceri_engine::can_play_mime(mime_type, platform::TYPES, self.codec_capabilities())
     }
 }
 
@@ -672,7 +668,8 @@ mod platform {
     use super::nv12::ycbcr_rows;
     pub(super) use super::nv12::{Area, CpuUnpack, natural_size, unpack_nv12};
     use super::{
-        AudioChunk, AudioInfo, AudioReader, MediaInfo, MediaSource, VideoFrame, VideoReader,
+        AudioChunk, AudioInfo, AudioReader, CodecCapabilities, MediaInfo, MediaSource, VideoFrame,
+        VideoReader,
     };
     use ceri_engine::{MediaBytes, Nv12SurfaceInfo, VideoColorSpace, VideoSurface};
     use std::ffi::c_void;
@@ -729,25 +726,32 @@ mod platform {
         DXGI_SHARED_RESOURCE_READ, DXGI_SHARED_RESOURCE_WRITE, IDXGIKeyedMutex, IDXGIResource1,
     };
     use windows::Win32::Media::MediaFoundation::{
-        IMF2DBuffer, IMFAttributes, IMFByteStream, IMFDXGIBuffer, IMFDXGIDeviceManager,
-        IMFMediaBuffer, IMFMediaType, IMFSample, IMFSourceReader, MF_BYTESTREAM_CONTENT_TYPE,
-        MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
-        MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_MAX_LUMINANCE_LEVEL,
-        MF_MT_MAX_MASTERING_LUMINANCE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_PIXEL_ASPECT_RATIO,
-        MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX,
-        MF_PD_DURATION, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SOURCE_READER_ALL_STREAMS,
+        IMF2DBuffer, IMFActivate, IMFAttributes, IMFByteStream, IMFDXGIBuffer,
+        IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaType, IMFSample, IMFSourceReader,
+        MF_BYTESTREAM_CONTENT_TYPE, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_NUM_CHANNELS,
+        MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE,
+        MF_MT_MAX_LUMINANCE_LEVEL, MF_MT_MAX_MASTERING_LUMINANCE, MF_MT_MINIMUM_DISPLAY_APERTURE,
+        MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION,
+        MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX, MF_PD_DURATION,
+        MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SOURCE_READER_ALL_STREAMS,
         MF_SOURCE_READER_D3D_MANAGER, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
         MF_SOURCE_READER_FIRST_AUDIO_STREAM, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
         MF_SOURCE_READER_MEDIASOURCE, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
-        MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR, MF_VERSION, MFAudioFormat_Float,
-        MFMediaType_Audio, MFMediaType_Video, MFNominalRange_0_255, MFSTARTUP_LITE, MFVideoArea,
-        MFVideoFormat_NV12, MFVideoFormat_P010, MFVideoFormat_RGB32, MFVideoTransFunc_2084,
-        MFVideoTransFunc_HLG, MFVideoTransferFunction, MFVideoTransferMatrix,
-        MFVideoTransferMatrix_BT601, MFVideoTransferMatrix_BT709, MFVideoTransferMatrix_BT2020_10,
-        MFVideoTransferMatrix_BT2020_12,
+        MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR, MF_VERSION, MFAudioFormat_AAC,
+        MFAudioFormat_Float, MFAudioFormat_Opus, MFMediaType_Audio, MFMediaType_Video,
+        MFNominalRange_0_255, MFSTARTUP_LITE, MFT_CATEGORY_AUDIO_DECODER,
+        MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE,
+        MFT_ENUM_FLAG_LOCALMFT, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
+        MFT_REGISTER_TYPE_INFO, MFVideoArea, MFVideoFormat_AV1, MFVideoFormat_H264,
+        MFVideoFormat_NV12, MFVideoFormat_P010, MFVideoFormat_RGB32, MFVideoFormat_VP90,
+        MFVideoTransFunc_2084, MFVideoTransFunc_HLG, MFVideoTransferFunction,
+        MFVideoTransferMatrix, MFVideoTransferMatrix_BT601, MFVideoTransferMatrix_BT709,
+        MFVideoTransferMatrix_BT2020_10, MFVideoTransferMatrix_BT2020_12,
     };
     use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
-    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+    use windows::Win32::System::Com::{
+        COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+    };
     use windows::Win32::System::Com::{
         ISequentialStream_Impl, IStream, IStream_Impl, LOCKTYPE, STATFLAG, STATSTG, STGC,
         STGM_READ, STGTY_STREAM, STREAM_SEEK, STREAM_SEEK_CUR, STREAM_SEEK_END, STREAM_SEEK_SET,
@@ -789,6 +793,14 @@ mod platform {
     type MfCreateMediaTypeFn = unsafe extern "system" fn(*mut *mut c_void) -> HRESULT;
     type MfCreateDxgiManagerFn = unsafe extern "system" fn(*mut u32, *mut *mut c_void) -> HRESULT;
     type MfCreateByteStreamFn = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT;
+    type MftEnumExFn = unsafe extern "system" fn(
+        GUID,
+        u32,
+        *const MFT_REGISTER_TYPE_INFO,
+        *const MFT_REGISTER_TYPE_INFO,
+        *mut *mut *mut c_void,
+        *mut u32,
+    ) -> HRESULT;
     type MfCreateReaderFromUrlFn =
         unsafe extern "system" fn(PCWSTR, *mut c_void, *mut *mut c_void) -> HRESULT;
     type MfCreateReaderFromStreamFn =
@@ -800,6 +812,7 @@ mod platform {
         create_media_type: MfCreateMediaTypeFn,
         create_dxgi_manager: MfCreateDxgiManagerFn,
         create_byte_stream: MfCreateByteStreamFn,
+        enum_mfts: Option<MftEnumExFn>,
     }
 
     struct MfReadWrite {
@@ -863,6 +876,8 @@ mod platform {
                             || "MFCreateMFByteStreamOnStream was not found".to_string(),
                         )?,
                     ),
+                    enum_mfts: GetProcAddress(module, s!("MFTEnumEx"))
+                        .map(|proc| std::mem::transmute::<FarProc, MftEnumExFn>(proc)),
                 })
             }
         })
@@ -902,7 +917,87 @@ mod platform {
         "audio/mp4",
         "audio/mpeg",
         "audio/aac",
+        "audio/webm",
     ];
+
+    pub(super) fn codec_capabilities() -> CodecCapabilities {
+        static CAPS: OnceLock<CodecCapabilities> = OnceLock::new();
+        *CAPS.get_or_init(|| {
+            let Ok(_apartment) = apartment() else {
+                return CodecCapabilities::default();
+            };
+            let Ok(mf) = mfplat() else {
+                return CodecCapabilities::default();
+            };
+            let Some(enum_mfts) = mf.enum_mfts else {
+                return CodecCapabilities::default();
+            };
+            let flags = (MFT_ENUM_FLAG_SYNCMFT.0
+                | MFT_ENUM_FLAG_ASYNCMFT.0
+                | MFT_ENUM_FLAG_HARDWARE.0
+                | MFT_ENUM_FLAG_LOCALMFT.0
+                | MFT_ENUM_FLAG_SORTANDFILTER.0) as u32;
+            let has_decoder = |category: GUID, major: GUID, subtype: GUID| -> bool {
+                let input = MFT_REGISTER_TYPE_INFO {
+                    guidMajorType: major,
+                    guidSubtype: subtype,
+                };
+                let mut activates: *mut *mut c_void = std::ptr::null_mut();
+                let mut count = 0u32;
+                // safety: input and out pointers are valid locals; returned com array is released below
+                let hr = unsafe {
+                    enum_mfts(
+                        category,
+                        flags,
+                        &input,
+                        std::ptr::null(),
+                        &mut activates,
+                        &mut count,
+                    )
+                };
+                if !activates.is_null() {
+                    // safety: mftenumex allocated an array of count imfactivate pointers via cotaskmemalloc
+                    unsafe {
+                        for idx in 0..count as usize {
+                            let raw = *activates.add(idx);
+                            if !raw.is_null() {
+                                drop(IMFActivate::from_raw(raw));
+                            }
+                        }
+                        CoTaskMemFree(Some(activates.cast()));
+                    }
+                }
+                hr.is_ok() && count > 0
+            };
+            CodecCapabilities {
+                h264: has_decoder(
+                    MFT_CATEGORY_VIDEO_DECODER,
+                    MFMediaType_Video,
+                    MFVideoFormat_H264,
+                ),
+                vp9: has_decoder(
+                    MFT_CATEGORY_VIDEO_DECODER,
+                    MFMediaType_Video,
+                    MFVideoFormat_VP90,
+                ),
+                av1: has_decoder(
+                    MFT_CATEGORY_VIDEO_DECODER,
+                    MFMediaType_Video,
+                    MFVideoFormat_AV1,
+                ),
+                opus: has_decoder(
+                    MFT_CATEGORY_AUDIO_DECODER,
+                    MFMediaType_Audio,
+                    MFAudioFormat_Opus,
+                ),
+                aac: has_decoder(
+                    MFT_CATEGORY_AUDIO_DECODER,
+                    MFMediaType_Audio,
+                    MFAudioFormat_AAC,
+                ),
+            }
+        })
+    }
 
     const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
     const AUDIO: u32 = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
@@ -2290,6 +2385,8 @@ float4 pixels(float4 at : SV_Position) : SV_Target {
         stream: u32,
         mut changed: impl FnMut() -> Result<(), String>,
     ) -> Result<Option<(IMFSample, f64)>, String> {
+        const MAX_EMPTY_READS: usize = 64;
+        let mut empty_reads = 0usize;
         loop {
             let mut flags = 0;
             let mut time = 0;
@@ -2319,19 +2416,40 @@ float4 pixels(float4 at : SV_Position) : SV_Target {
             if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 != 0 {
                 return Ok(None);
             }
+            empty_reads += 1;
+            if empty_reads > MAX_EMPTY_READS {
+                return Ok(None);
+            }
         }
     }
 
-    fn seek(reader: &IMFSourceReader, seconds: f64) -> Result<(), String> {
-        let mut position = PROPVARIANT::default();
-        // SAFETY: fills the eight byte integer member that VT_I8 names
+    fn seek(reader: &IMFSourceReader, stream: u32, seconds: f64) -> Result<(), String> {
+        let clamped = if seconds.is_finite() {
+            seconds.max(0.0)
+        } else {
+            0.0
+        };
+        let ticks = (clamped * TICKS).clamp(0.0, (i64::MAX / 2) as f64) as i64;
+        let set_pos = |pos_ticks: i64| -> Result<(), String> {
+            let mut position = PROPVARIANT::default();
+            // safety: fills the eight byte integer member that vt_i8 names
+            unsafe {
+                let value = &mut position.Anonymous.Anonymous;
+                value.vt = VT_I8;
+                value.Anonymous.hVal = pos_ticks;
+                reader
+                    .SetCurrentPosition(&GUID::zeroed(), &position)
+                    .map_err(text)
+            }
+        };
+        // safety: flushing clears stale decoder/eof state before seeking to a new keyframe
         unsafe {
-            let value = &mut position.Anonymous.Anonymous;
-            value.vt = VT_I8;
-            value.Anonymous.hVal = (seconds.max(0.0) * TICKS) as i64;
-            reader
-                .SetCurrentPosition(&GUID::zeroed(), &position)
-                .map_err(text)
+            let _ = reader.Flush(stream);
+        }
+        match set_pos(ticks) {
+            Ok(()) => Ok(()),
+            Err(err) if ticks > 0 => set_pos(0).map_err(|_| err),
+            Err(err) => Err(err),
         }
     }
 
@@ -2447,7 +2565,9 @@ float4 pixels(float4 at : SV_Position) : SV_Target {
             let Ok(mut stream) = Stream::open(&source, Some(gpu), false) else {
                 return false;
             };
-            if seconds > FORWARD_STEP && seek(&stream.reader, seconds - stream.shift).is_err() {
+            if seconds > FORWARD_STEP
+                && seek(&stream.reader, VIDEO, seconds - stream.shift).is_err()
+            {
                 return false;
             }
             let Ok(first) = stream.next() else {
@@ -2465,7 +2585,7 @@ float4 pixels(float4 at : SV_Position) : SV_Target {
             let source = self.upgrade.take()?;
             let gpu = ready.as_ref()?;
             let mut stream = Stream::open(&source, Some(gpu), false).ok()?;
-            seek(&stream.reader, (after - stream.shift).max(0.0)).ok()?;
+            seek(&stream.reader, VIDEO, (after - stream.shift).max(0.0)).ok()?;
             // advance past already-delivered frames so mid-stream switching drops nothing
             let next = loop {
                 match stream.next().ok()? {
@@ -2788,21 +2908,31 @@ float4 pixels(float4 at : SV_Position) : SV_Target {
         }
 
         fn seek(&mut self, seconds: f64) -> Result<(), String> {
-            let target = seconds.max(0.0);
-            if self.upgrade_for_seek(target) {
+            let target = if seconds.is_finite() {
+                seconds.max(0.0)
+            } else {
+                0.0
+            };
+            let clamped =
+                if self.stream.info.duration.is_finite() && self.stream.info.duration > 0.0 {
+                    target.min(self.stream.info.duration)
+                } else {
+                    target
+                };
+            if self.upgrade_for_seek(clamped) {
                 self.last_time = None;
                 self.at_start = false;
                 return Ok(());
             }
             if let Some(frame) = &self.stream.pending
-                && frame.time <= target + NEAR
-                && target - frame.time <= FORWARD_STEP
+                && frame.time <= clamped + NEAR
+                && clamped - frame.time <= FORWARD_STEP
             {
                 // keep the probed start frame so short initial seeks avoid flushing the decoder
                 self.last_time = None;
                 return Ok(());
             }
-            if self.stream.pending.is_none() && self.at_start && target <= FORWARD_STEP {
+            if self.stream.pending.is_none() && self.at_start && clamped <= FORWARD_STEP {
                 // a freshly opened reader already sits at the stream start
                 self.last_time = None;
                 return Ok(());
@@ -2810,7 +2940,7 @@ float4 pixels(float4 at : SV_Position) : SV_Target {
             self.stream.pending = None;
             self.last_time = None;
             self.at_start = false;
-            seek(&self.stream.reader, target - self.stream.shift)
+            seek(&self.stream.reader, VIDEO, clamped - self.stream.shift)
         }
 
         fn read(&mut self) -> Result<Option<VideoFrame>, String> {
@@ -2910,7 +3040,7 @@ float4 pixels(float4 at : SV_Position) : SV_Target {
         }
 
         fn seek(&mut self, seconds: f64) -> Result<(), String> {
-            seek(&self.reader, seconds - self.shift)
+            seek(&self.reader, AUDIO, seconds - self.shift)
         }
 
         fn read(&mut self) -> Result<Option<AudioChunk>, String> {
@@ -3141,7 +3271,8 @@ mod mp4 {
 #[cfg(not(target_os = "windows"))]
 mod platform {
     use super::{
-        AudioChunk, AudioInfo, AudioReader, MediaInfo, MediaSource, VideoFrame, VideoReader,
+        AudioChunk, AudioInfo, AudioReader, CodecCapabilities, MediaInfo, MediaSource, VideoFrame,
+        VideoReader,
     };
     use ceri_engine::MediaBytes;
     use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
@@ -3149,6 +3280,17 @@ mod platform {
     use std::time::{Duration, Instant};
 
     pub(super) fn warm_gpu() {}
+
+    pub(super) fn codec_capabilities() -> CodecCapabilities {
+        #[cfg(target_pointer_width = "64")]
+        {
+            ffmpeg::codec_capabilities()
+        }
+        #[cfg(not(target_pointer_width = "64"))]
+        {
+            CodecCapabilities::default()
+        }
+    }
 
     pub(super) const TYPES: &[&str] = &[
         "video/mp4",
@@ -3798,6 +3940,7 @@ mod platform {
         const AV_TIME_BASE: f64 = 1_000_000.0;
         const AV_LOG_QUIET: c_int = -8;
         const SWS_BILINEAR: c_int = 2;
+        const AV_FRAME_FLAG_CORRUPT: c_int = 1 << 0;
         const AV_FRAME_FLAG_DISCARD: c_int = 1 << 2;
         const AV_COL_RANGE_JPEG: c_int = 2;
         const AV_COL_PRI_BT709: c_int = 1;
@@ -4527,6 +4670,28 @@ mod platform {
             false
         }
 
+        pub(super) fn codec_capabilities() -> super::CodecCapabilities {
+            static CAPS: OnceLock<super::CodecCapabilities> = OnceLock::new();
+            *CAPS.get_or_init(|| {
+                let Ok(ff) = api() else {
+                    return super::CodecCapabilities::default();
+                };
+                let has_any = |names: &[&std::ffi::CStr]| -> bool {
+                    names.iter().any(|name| {
+                        // safety: name is static nul-terminated and avcodec_find_decoder_by_name returns static ptr
+                        unsafe { !(ff.avcodec_find_decoder_by_name)(name.as_ptr()).is_null() }
+                    })
+                };
+                super::CodecCapabilities {
+                    h264: has_any(&[c"h264", c"h264_vaapi", c"libopenh264"]),
+                    vp9: has_any(&[c"vp9", c"libvpx-vp9"]),
+                    av1: has_any(&[c"av1", c"libdav1d", c"libaom-av1"]),
+                    opus: has_any(&[c"opus", c"libopus"]),
+                    aac: has_any(&[c"aac", c"aac_fixed", c"libfdk_aac"]),
+                }
+            })
+        }
+
         #[cfg(test)]
         pub(in crate::video) fn decoder_name_supports_vaapi(name: &str) -> bool {
             let Ok(ff) = api() else {
@@ -4609,6 +4774,7 @@ mod platform {
             eof: bool,
             draining: bool,
             using_vaapi: bool,
+            recovering_seek: bool,
         }
 
         // safety: each Demuxer owns its ffmpeg contexts exclusively on one engine decode thread
@@ -4639,6 +4805,7 @@ mod platform {
                     eof: false,
                     draining: false,
                     using_vaapi: false,
+                    recovering_seek: false,
                 };
                 // safety: all ffmpeg pointers are null-checked and released in Drop
                 unsafe {
@@ -4894,14 +5061,30 @@ mod platform {
                             (self.ff.avcodec_flush_buffers)(self.codec);
                             self.eof = true;
                             self.draining = true;
+                            self.recovering_seek = false;
                             return Ok(());
                         }
-                        return Err(format!("ffmpeg could not seek ({status})"));
+                        if seconds > 0.0 {
+                            status = (self.ff.av_seek_frame)(
+                                self.fmt,
+                                self.stream_index,
+                                start_offset,
+                                AVSEEK_FLAG_BACKWARD,
+                            );
+                            if status < 0 {
+                                status =
+                                    (self.ff.av_seek_frame)(self.fmt, -1, 0, AVSEEK_FLAG_BACKWARD);
+                            }
+                        }
+                        if status < 0 {
+                            return Err(format!("ffmpeg could not seek ({status})"));
+                        }
                     }
                     (self.ff.avcodec_flush_buffers)(self.codec);
                 }
                 self.eof = false;
                 self.draining = false;
+                self.recovering_seek = true;
                 Ok(())
             }
 
@@ -4920,13 +5103,17 @@ mod platform {
                         (ff.av_frame_unref)(self.frame);
                         let received = (ff.avcodec_receive_frame)(self.codec, self.frame);
                         if received == 0 {
-                            if ((*self.frame).flags & AV_FRAME_FLAG_DISCARD) != 0 {
+                            let flags = (*self.frame).flags;
+                            if (flags & AV_FRAME_FLAG_DISCARD) != 0
+                                || (self.recovering_seek && (flags & AV_FRAME_FLAG_CORRUPT) != 0)
+                            {
                                 discarded += 1;
                                 if discarded > MAX_DISCARDED_FRAMES_PER_CALL {
                                     return Err("ffmpeg exceeded discarded frame limit".to_string());
                                 }
                                 continue;
                             }
+                            self.recovering_seek = false;
                             return Ok(true);
                         }
                         if received == AVERROR_EOF {
@@ -4938,7 +5125,7 @@ mod platform {
                             if consecutive_errors > MAX_DECODE_ERRORS_CONSECUTIVE {
                                 return Err(format!("ffmpeg decode failed ({received})"));
                             }
-                            return Err(format!("ffmpeg decode failed ({received})"));
+                            continue;
                         }
                         if self.draining {
                             self.eof = true;
@@ -5483,6 +5670,7 @@ mod platform {
                     return Ok(());
                 }
                 self.pending = None;
+                self.last = target;
                 self.demux.seek(target)
             }
 
@@ -6183,14 +6371,120 @@ mod tests {
     }
 
     #[test]
-    fn can_play_type_answers_maybe_for_containers_it_reads() {
+    fn can_play_type_probes_codecs_and_answers_maybe_for_bare_containers() {
+        let caps = DesktopVideo.codec_capabilities();
+        assert!(caps.h264, "host decoder must expose h264 capability");
+        assert!(caps.aac, "host decoder must expose aac capability");
         assert_eq!(
             DesktopVideo.can_play("video/mp4; codecs=\"avc1.42E01E\""),
-            "maybe"
+            "probably"
+        );
+        assert_eq!(
+            DesktopVideo.can_play("video/mp4; codecs=\"avc1.42E01E, mp4a.40.2\""),
+            "probably"
+        );
+        assert_eq!(
+            DesktopVideo.can_play("video/webm; codecs=\"vp09.00.10.08\""),
+            if caps.vp9 { "probably" } else { "" }
+        );
+        assert_eq!(
+            DesktopVideo.can_play("video/mp4; codecs=\"av01.0.04M.08\""),
+            if caps.av1 { "probably" } else { "" }
+        );
+        assert_eq!(
+            DesktopVideo.can_play("audio/webm; codecs=\"opus\""),
+            if caps.opus { "probably" } else { "" }
+        );
+        assert_eq!(DesktopVideo.can_play("video/mp4; codecs=\"bogus99\""), "");
+        assert_eq!(
+            DesktopVideo.can_play("video/webm; codecs=\"avc1.42E01E\""),
+            ""
         );
         assert_eq!(DesktopVideo.can_play("VIDEO/WEBM"), "maybe");
         assert_eq!(DesktopVideo.can_play("audio/mpeg"), "maybe");
         assert_eq!(DesktopVideo.can_play("video/x-unknown"), "");
+    }
+
+    #[test]
+    fn keyframe_and_timestamp_seek_recovery_across_eof_and_edge_targets() {
+        let reel = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("reel.mp4");
+        let mut reader = DesktopVideo
+            .open(&MediaSource::File(reel))
+            .expect("open reel.mp4");
+        let info = reader.info();
+        assert!(info.width > 0 && info.height > 0);
+        let first = reader
+            .read()
+            .expect("first frame")
+            .expect("stream has frame 0");
+        assert!(first.time.is_finite() && first.time >= 0.0);
+
+        // drain past eof then seek back to keyframe 0 and verify clean recovery
+        let mut count = 1usize;
+        while reader.read().expect("drain read").is_some() {
+            count += 1;
+            if count > 512 {
+                break;
+            }
+        }
+        reader.seek(0.0).expect("seek to start after eof");
+        let recovered = reader
+            .read()
+            .expect("post-eof read")
+            .expect("frame after eof recovery");
+        assert!(
+            recovered.time <= first.time + 0.05,
+            "expected keyframe near start, got {}",
+            recovered.time
+        );
+
+        // non-finite and negative targets clamp cleanly to start
+        reader.seek(f64::NAN).expect("nan seek clamps cleanly");
+        let after_nan = reader
+            .read()
+            .expect("post-nan read")
+            .expect("frame after nan seek");
+        assert!(after_nan.time >= 0.0 && after_nan.time <= 0.1);
+
+        reader.seek(-5.0).expect("negative seek clamps cleanly");
+        let after_neg = reader
+            .read()
+            .expect("post-neg read")
+            .expect("frame after neg seek");
+        assert!(after_neg.time >= 0.0 && after_neg.time <= 0.1);
+
+        // mid-stream seek lands at or before target and advances monotonically
+        if info.duration.is_finite() && info.duration > 0.4 {
+            let mid = info.duration * 0.5;
+            reader.seek(mid).expect("mid-stream seek");
+            let mut prev_t = -1.0;
+            let mut saw_frame = false;
+            for _ in 0..8 {
+                let Some(frame) = reader.read().expect("post-mid read") else {
+                    break;
+                };
+                assert!(
+                    frame.time >= prev_t - 0.002,
+                    "timestamps regressed: {} < {}",
+                    frame.time,
+                    prev_t
+                );
+                prev_t = frame.time;
+                saw_frame = true;
+            }
+            assert!(saw_frame, "mid-stream seek produced no frames");
+
+            // seeking past duration must recover cleanly without error
+            reader.seek(info.duration + 10.0).expect("past-eof seek");
+            reader.seek(0.0).expect("rewind after past-eof seek");
+            assert!(
+                reader.read().expect("rewind read").is_some(),
+                "reader stayed stuck after past-eof seek"
+            );
+        }
     }
 
     #[cfg(target_os = "windows")]

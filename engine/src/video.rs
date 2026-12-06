@@ -159,12 +159,144 @@ impl Picture {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MediaCodec {
+    H264,
+    Vp9,
+    Av1,
+    Opus,
+    Aac,
+}
+
+impl MediaCodec {
+    // maps rfc 6381 codec strings (e.g. avc1.42e01e, vp09.00.10.08, av01.0.04m.08, opus, mp4a.40.2)
+    pub fn from_rfc6381(token: &str) -> Option<Self> {
+        let trimmed = token.trim().trim_matches('"').trim_matches('\'').trim();
+        if trimmed.is_empty()
+            || trimmed
+                .bytes()
+                .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+        {
+            return None;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let valid_dotted = |prefix: &str| {
+            lower == prefix
+                || lower.strip_prefix(prefix).is_some_and(|rest| {
+                    rest.starts_with('.') && rest.len() > 1 && !rest.ends_with('.')
+                })
+        };
+        if valid_dotted("avc1") || valid_dotted("avc3") || lower == "h264" || lower == "h.264" {
+            Some(Self::H264)
+        } else if lower == "vp9" || valid_dotted("vp09") {
+            Some(Self::Vp9)
+        } else if lower == "av1" || valid_dotted("av01") {
+            Some(Self::Av1)
+        } else if lower == "opus" {
+            Some(Self::Opus)
+        } else if lower == "aac" || valid_dotted("mp4a.40") {
+            Some(Self::Aac)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CodecCapabilities {
+    pub h264: bool,
+    pub vp9: bool,
+    pub av1: bool,
+    pub opus: bool,
+    pub aac: bool,
+}
+
+impl CodecCapabilities {
+    pub fn supports(self, codec: MediaCodec) -> bool {
+        match codec {
+            MediaCodec::H264 => self.h264,
+            MediaCodec::Vp9 => self.vp9,
+            MediaCodec::Av1 => self.av1,
+            MediaCodec::Opus => self.opus,
+            MediaCodec::Aac => self.aac,
+        }
+    }
+}
+
+fn codec_allowed_in_container(essence: &str, codec: MediaCodec) -> bool {
+    let lower = essence.to_ascii_lowercase();
+    match lower.as_str() {
+        "video/mp4" | "video/x-matroska" => true,
+        "audio/mp4" => matches!(codec, MediaCodec::Aac | MediaCodec::Opus),
+        "video/webm" => matches!(codec, MediaCodec::Vp9 | MediaCodec::Av1 | MediaCodec::Opus),
+        "audio/webm" | "video/ogg" | "audio/ogg" => matches!(codec, MediaCodec::Opus),
+        "audio/aac" => matches!(codec, MediaCodec::Aac),
+        _ => false,
+    }
+}
+
+// answers html can-play-type using container support plus probed codec capabilities
+pub fn can_play_mime(
+    mime_type: &str,
+    containers: &[&str],
+    caps: CodecCapabilities,
+) -> &'static str {
+    let mut parts = mime_type.split(';');
+    let essence = parts.next().unwrap_or_default().trim();
+    if !containers
+        .iter()
+        .any(|known| known.eq_ignore_ascii_case(essence))
+    {
+        return "";
+    }
+    let mut codecs_param = None;
+    for param in parts {
+        let param = param.trim();
+        if let Some((key, value)) = param.split_once('=')
+            && key.trim().eq_ignore_ascii_case("codecs")
+        {
+            codecs_param = Some(value.trim());
+            break;
+        }
+    }
+    let Some(raw_codecs) = codecs_param else {
+        return "maybe";
+    };
+    let unquoted = raw_codecs
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| {
+            raw_codecs
+                .strip_prefix('\'')
+                .and_then(|s| s.strip_suffix('\''))
+        })
+        .unwrap_or(raw_codecs)
+        .trim();
+    if unquoted.is_empty() {
+        return "";
+    }
+    for token in unquoted.split(',') {
+        let Some(codec) = MediaCodec::from_rfc6381(token) else {
+            return "";
+        };
+        if !codec_allowed_in_container(essence, codec) || !caps.supports(codec) {
+            return "";
+        }
+    }
+    "probably"
+}
+
 pub trait MediaDecoder: Send + Sync {
     fn open(&self, source: &MediaSource) -> Result<Box<dyn VideoReader>, String>;
 
     // the source's sound; a WAVE file of PCM never reaches here, the engine reads it itself
     fn open_audio(&self, _source: &MediaSource) -> Result<Box<dyn AudioReader>, String> {
         Err("the decoder plays no sound".to_string())
+    }
+
+    // probed decoder availability for standard modern web audio and video codecs
+    fn codec_capabilities(&self) -> CodecCapabilities {
+        CodecCapabilities::default()
     }
 
     // "probably", "maybe" or "", as canPlayType answers for a MIME type
@@ -267,6 +399,11 @@ impl Track {
     }
 
     pub(crate) fn seek(&self, id: u64, seconds: f64) {
+        let seconds = if seconds.is_finite() {
+            seconds.max(0.0)
+        } else {
+            0.0
+        };
         let mut state = self.lock();
         if state.wanted.is_none()
             && let (Some((front, _)), Some((back, _))) = (state.frames.front(), state.frames.back())
@@ -430,20 +567,45 @@ fn seek_to(
     forward: bool,
     superseded: impl Fn() -> bool,
 ) -> (Vec<VideoFrame>, bool) {
+    const MAX_POST_SEEK_ERRORS: usize = 4;
+    let target = if target.is_finite() {
+        target.max(0.0)
+    } else {
+        0.0
+    };
     if !forward && reader.seek(target).is_err() {
-        return (Vec::new(), true);
+        // recover from missing seek indexes by rewinding to keyframe 0 and stepping forward
+        if target == 0.0 || reader.seek(0.0).is_err() {
+            return (Vec::new(), true);
+        }
     }
-    let mut last = None;
+    let mut last: Option<VideoFrame> = None;
+    let mut errors = 0usize;
     loop {
         if superseded() {
             return (Vec::new(), false);
         }
         match reader.read() {
+            Ok(Some(frame)) if !frame.time.is_finite() => continue,
             Ok(Some(frame)) if frame.time > target + NEAR => {
                 return (last.into_iter().chain([frame]).collect(), false);
             }
-            Ok(Some(frame)) => last = Some(frame),
-            Ok(None) | Err(_) => return (last.into_iter().collect(), true),
+            Ok(Some(frame)) => {
+                errors = 0;
+                if last
+                    .as_ref()
+                    .is_none_or(|prev| frame.time + NEAR >= prev.time)
+                {
+                    last = Some(frame);
+                }
+            }
+            Ok(None) => return (last.into_iter().collect(), true),
+            Err(_) => {
+                errors += 1;
+                if errors > MAX_POST_SEEK_ERRORS {
+                    return (last.into_iter().collect(), true);
+                }
+            }
         }
     }
 }
@@ -679,5 +841,118 @@ mod tests {
         let opaque = to_image(2, 1, &rgbx_frame).expect("rgbx image");
         assert_eq!(opaque.pixels[0].alpha, 255);
         assert_eq!(opaque.pixels[1].alpha, 255);
+    }
+
+    #[test]
+    fn can_play_mime_probes_rfc6381_codecs_and_containers() {
+        let containers = &["video/mp4", "video/webm", "audio/mp4", "audio/webm"];
+        let caps = CodecCapabilities {
+            h264: true,
+            vp9: true,
+            av1: false,
+            opus: true,
+            aac: true,
+        };
+        assert_eq!(can_play_mime("video/mp4", containers, caps), "maybe");
+        assert_eq!(
+            can_play_mime(
+                "video/mp4; codecs=\"avc1.42E01E, mp4a.40.2\"",
+                containers,
+                caps
+            ),
+            "probably"
+        );
+        assert_eq!(
+            can_play_mime(
+                "video/webm; codecs=\"vp09.00.10.08, opus\"",
+                containers,
+                caps
+            ),
+            "probably"
+        );
+        // unsupported av1 returns empty string even in a known container
+        assert_eq!(
+            can_play_mime("video/mp4; codecs=\"av01.0.04M.08\"", containers, caps),
+            ""
+        );
+        // container/codec mismatch (h264 in webm, vp9 in audio/mp4) returns empty string
+        assert_eq!(
+            can_play_mime("video/webm; codecs=\"avc1.42E01E\"", containers, caps),
+            ""
+        );
+        assert_eq!(
+            can_play_mime("audio/mp4; codecs=\"vp9\"", containers, caps),
+            ""
+        );
+        // unknown or malformed codec tokens return empty string
+        assert_eq!(
+            can_play_mime("video/mp4; codecs=\"not-a-codec\"", containers, caps),
+            ""
+        );
+        assert_eq!(
+            can_play_mime("video/mp4; codecs=\"\"", containers, caps),
+            ""
+        );
+        assert_eq!(can_play_mime("video/x-unknown", containers, caps), "");
+    }
+
+    #[test]
+    fn seek_recovers_from_failed_index_seek_and_transient_corrupt_packets() {
+        struct FlakySeekReader {
+            index: usize,
+            glitch_left: usize,
+            rewound_to_zero: bool,
+        }
+
+        impl VideoReader for FlakySeekReader {
+            fn info(&self) -> MediaInfo {
+                MediaInfo {
+                    duration: 1.0,
+                    width: 1,
+                    height: 1,
+                }
+            }
+
+            fn seek(&mut self, seconds: f64) -> Result<(), String> {
+                if seconds > 0.0 {
+                    return Err("no seek index".to_string());
+                }
+                self.rewound_to_zero = true;
+                self.index = 0;
+                self.glitch_left = 2;
+                Ok(())
+            }
+
+            fn read(&mut self) -> Result<Option<VideoFrame>, String> {
+                if self.glitch_left > 0 {
+                    self.glitch_left -= 1;
+                    return Err("transient corrupt packet".to_string());
+                }
+                if self.index >= 10 {
+                    return Ok(None);
+                }
+                let time = self.index as f64 * 0.1;
+                self.index += 1;
+                Ok(Some(VideoFrame {
+                    time,
+                    width: 1,
+                    height: 1,
+                    bgra: vec![0, 0, 255, 255],
+                    surface: None,
+                }))
+            }
+        }
+
+        let mut reader = FlakySeekReader {
+            index: 8,
+            glitch_left: 0,
+            rewound_to_zero: false,
+        };
+        let (frames, ended) = seek_to(&mut reader, 0.35, false, || false);
+        assert!(reader.rewound_to_zero);
+        assert!(!ended);
+        assert_eq!(frames.len(), 2);
+        assert!((frames[0].time - 0.3).abs() < 1e-6, "{}", frames[0].time);
+        assert!((frames[1].time - 0.4).abs() < 1e-6, "{}", frames[1].time);
     }
 }

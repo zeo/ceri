@@ -186,6 +186,16 @@ impl Output {
         width: NonZeroU32,
         height: NonZeroU32,
     ) -> Result<(), String> {
+        self.present_stale_scaled(frame, width, height, 1.0)
+    }
+
+    fn present_stale_scaled(
+        &mut self,
+        frame: &Frame,
+        width: NonZeroU32,
+        height: NonZeroU32,
+        dpi_ratio: f32,
+    ) -> Result<(), String> {
         match self {
             #[cfg(target_os = "windows")]
             Self::Composition(presenter) => {
@@ -230,7 +240,12 @@ impl Output {
                 let mut buffer = surface
                     .buffer_mut()
                     .map_err(|error| format!("window surface buffer failed: {error}"))?;
-                present_stale_software(frame, (width.get(), height.get()), &mut buffer);
+                present_stale_software_scaled(
+                    frame,
+                    (width.get(), height.get()),
+                    dpi_ratio,
+                    &mut buffer,
+                );
                 buffer
                     .present()
                     .map_err(|error| format!("window surface present failed: {error}"))
@@ -238,11 +253,12 @@ impl Output {
         }
     }
 
-    // covers a window grown past its last frame until a frame of the new size comes
-    #[cfg(target_os = "windows")]
-    fn extend(&mut self, width: u32, height: u32) -> Result<(), String> {
+    // covers a window grown past its last frame or moved across dpi displays until a new frame arrives
+    fn extend(&mut self, width: u32, height: u32, dpi_ratio: f32) -> Result<(), String> {
         match self {
-            Self::Composition(presenter) => presenter.extend((width, height)),
+            #[cfg(target_os = "windows")]
+            Self::Composition(presenter) => presenter.extend_scaled((width, height), dpi_ratio),
+            #[cfg(target_os = "windows")]
             Self::Layered(layered) => layered.extend(width, height),
             Self::Software(_, _, last) => {
                 let (Some(last), Some(width), Some(height)) = (
@@ -252,7 +268,7 @@ impl Output {
                 ) else {
                     return Ok(());
                 };
-                self.present_stale(&last, width, height)
+                self.present_stale_scaled(&last, width, height, dpi_ratio)
             }
         }
     }
@@ -1129,6 +1145,8 @@ struct AppWindow {
     viewport: Size,
     // the monitor's scale times the page zoom
     scale: f32,
+    // pending scale ratio between a dpi change and its matching resize event
+    pending_dpi_scale: Option<f32>,
     // the display's refresh rate in millihertz, once the engine was told
     refresh_rate: Option<u32>,
     // the last display the page was told of
@@ -1247,6 +1265,7 @@ where
             applied_cursor: None,
             viewport,
             scale: 1.0,
+            pending_dpi_scale: None,
             refresh_rate: None,
             display: None,
             page_shown: true,
@@ -1803,10 +1822,14 @@ impl AppWindow {
                 // a minimized window reports no size, or on windows its caption's size, and its
                 // page keeps the one it had, as in chromium, instead of laying out again twice
                 let sized = size.width > 0 && size.height > 0 && !self.minimized();
-                #[cfg(target_os = "windows")]
+                let dpi_ratio = if sized {
+                    self.pending_dpi_scale.take().unwrap_or(1.0)
+                } else {
+                    1.0
+                };
                 if sized
                     && let Some(output) = &mut self.output
-                    && let Err(error) = output.extend(size.width, size.height)
+                    && let Err(error) = output.extend(size.width, size.height, dpi_ratio)
                 {
                     eprintln!("ceri: {error}");
                 }
@@ -1829,7 +1852,11 @@ impl AppWindow {
                 self.request_redraw();
             }
             WindowEvent::ScaleFactorChanged { .. } => {
+                let prev_scale = self.scale;
                 let scale = self.window_scale();
+                if prev_scale > 0.0 && (scale - prev_scale).abs() > 1e-3 {
+                    self.pending_dpi_scale = Some(scale / prev_scale);
+                }
                 self.submit(InputEvent::ScaleChanged(scale));
                 self.publish();
                 self.request_redraw();
@@ -3020,9 +3047,14 @@ fn present_frame(
     }
 }
 
-// copies an earlier-size canvas directly into a software surface buffer, filling exposed edges
-// with the page background colour
-fn present_stale_software(frame: &Frame, (width, height): (u32, u32), buffer: &mut [u32]) {
+// copies an earlier-size canvas directly into a software surface buffer, scaling across dpi
+// switches when dpi_ratio differs from 1.0 and filling exposed edges with the page background
+fn present_stale_software_scaled(
+    frame: &Frame,
+    (width, height): (u32, u32),
+    dpi_ratio: f32,
+    buffer: &mut [u32],
+) {
     let (columns, rows) = (width as usize, height as usize);
     let canvas = &frame.canvas;
     let pixels = canvas.rgba_pixels();
@@ -3030,6 +3062,32 @@ fn present_stale_software(frame: &Frame, (width, height): (u32, u32), buffer: &m
     let (canvas_columns, canvas_rows) = (canvas.width() as usize, canvas.height() as usize);
     let [red, green, blue] = frame.background;
     let fill = u32::from(red) << 16 | u32::from(green) << 8 | u32::from(blue);
+    let ratio = if dpi_ratio.is_finite() && (0.25..=4.0).contains(&dpi_ratio) {
+        dpi_ratio
+    } else {
+        1.0
+    };
+    if (ratio - 1.0).abs() > 1e-3 && canvas_columns > 0 && canvas_rows > 0 {
+        let scaled_columns =
+            ((canvas_columns as f32 * ratio).round().max(1.0) as usize).min(columns);
+        let scaled_rows = ((canvas_rows as f32 * ratio).round().max(1.0) as usize).min(rows);
+        let inv = 1.0 / ratio;
+        for row in 0..scaled_rows {
+            let src_y = (((row as f32 + 0.5) * inv).floor() as usize).min(canvas_rows - 1);
+            let source = &pixels[src_y * stride..src_y * stride + canvas_columns * 4];
+            let target = &mut buffer[row * columns..(row + 1) * columns];
+            for (col, pixel) in target[..scaled_columns].iter_mut().enumerate() {
+                let src_x = (((col as f32 + 0.5) * inv).floor() as usize).min(canvas_columns - 1);
+                let rgba = &source[src_x * 4..src_x * 4 + 4];
+                *pixel = u32::from(rgba[0]) << 16 | u32::from(rgba[1]) << 8 | u32::from(rgba[2]);
+            }
+            target[scaled_columns..].fill(fill);
+        }
+        if scaled_rows < rows {
+            buffer[scaled_rows * columns..rows * columns].fill(fill);
+        }
+        return;
+    }
     let shared_columns = columns.min(canvas_columns);
     let shared_rows = rows.min(canvas_rows);
     for row in 0..shared_rows {
@@ -3046,6 +3104,11 @@ fn present_stale_software(frame: &Frame, (width, height): (u32, u32), buffer: &m
     if shared_rows < rows {
         buffer[shared_rows * columns..rows * columns].fill(fill);
     }
+}
+
+#[cfg(test)]
+fn present_stale_software(frame: &Frame, size: (u32, u32), buffer: &mut [u32]) {
+    present_stale_software_scaled(frame, size, 1.0, buffer);
 }
 
 // packs premultiplied RGBA canvas pixels into a top-down premultiplied BGRA DIB section,
@@ -3812,5 +3875,59 @@ mod geometry_tests {
     fn background_throttling_opt_out_is_idempotent() {
         super::disable_background_throttling();
         super::disable_background_throttling();
+    }
+
+    #[test]
+    fn present_stale_software_scaled_preserves_dpi_scale_and_fills_edges() {
+        let mut resources = crate::navigation::ResourceBundle::default();
+        resources
+            .insert(
+                "/index.html",
+                "text/html; charset=utf-8",
+                br#"<style>
+                    body { margin: 0; background: #0a141e; }
+                    #l { position: absolute; left: 0; top: 0; width: 4px; height: 4px; background: #c80a14; }
+                    #r { position: absolute; left: 4px; top: 0; width: 4px; height: 4px; background: #0ab41e; }
+                </style><div id="l"></div><div id="r"></div>"#
+                    .to_vec(),
+            )
+            .expect("html resource");
+        let viewport = crate::layout::Size {
+            width: 8.0,
+            height: 4.0,
+        };
+        let mut browser = crate::navigation::Browser::new(resources);
+        browser
+            .navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        let (canvas, _) = browser
+            .paint_planes(viewport, 1.0, false)
+            .expect("paint canvas");
+        let frame = crate::host::Frame {
+            sequence: 1,
+            viewport,
+            scale: 1.0,
+            title: None,
+            fullscreen: false,
+            background: [15, 25, 35],
+            canvas,
+            planes: Vec::new(),
+        };
+        let mut buf_2x = vec![0u32; 20 * 10];
+        super::present_stale_software_scaled(&frame, (20, 10), 2.0, &mut buf_2x);
+        let red = (0xc8u32 << 16) | (0x0a << 8) | 0x14;
+        let green = (0x0au32 << 16) | (0xb4 << 8) | 0x1e;
+        let bg = (15u32 << 16) | (25 << 8) | 35;
+        assert_eq!(buf_2x[2 * 20 + 2], red);
+        assert_eq!(buf_2x[6 * 20 + 12], green);
+        assert_eq!(buf_2x[2 * 20 + 18], bg);
+        assert_eq!(buf_2x[9 * 20 + 4], bg);
+
+        let mut buf_1x = vec![0u32; 12 * 6];
+        super::present_stale_software(&frame, (12, 6), &mut buf_1x);
+        assert_eq!(buf_1x[1], red);
+        assert_eq!(buf_1x[6], green);
+        assert_eq!(buf_1x[10], bg);
+        assert_eq!(buf_1x[5 * 12], bg);
     }
 }
