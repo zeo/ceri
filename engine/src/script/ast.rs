@@ -336,6 +336,7 @@ pub(super) enum Expr {
     DynamicImport {
         specifier: Box<Expr>,
         options: Option<Box<Expr>>,
+        source_phase: bool,
     },
 }
 

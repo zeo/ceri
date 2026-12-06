@@ -1841,8 +1841,9 @@ impl Tracer {
         }
         match &object.class {
             ObjectClass::Ordinary
-            | ObjectClass::Arguments
+            | ObjectClass::Arguments(None)
             | ObjectClass::RawJson
+            | ObjectClass::ModuleNamespace
             | ObjectClass::Locale(_)
             | ObjectClass::DisplayNames(_)
             | ObjectClass::DurationFormat(_)
@@ -1873,7 +1874,13 @@ impl Tracer {
             | ObjectClass::Sheet(_)
             | ObjectClass::Segmenter(_)
             | ObjectClass::TypedArray(_) => {}
+            ObjectClass::Arguments(Some(mapped)) => self.mark_scope(mapped.scope.clone()),
             ObjectClass::ArrayProto(array) => self.mark_array(array.clone()),
+            ObjectClass::TypedArrayProto(array) => {
+                if let Some(object) = &array.borrow().object {
+                    self.mark_object(object.clone());
+                }
+            }
             ObjectClass::Function(closure) => self.trace_closure(closure),
             ObjectClass::Bound(bound) => {
                 self.trace_value(&bound.target);
@@ -2056,6 +2063,12 @@ impl ScriptRuntime {
                     false
                 }
             });
+        }
+        {
+            let mut buffer_flags = self.intrinsics.buffer_flags.borrow_mut();
+            if !buffer_flags.is_empty() {
+                buffer_flags.retain(|_, (weak, _)| weak.strong_count() > 0);
+            }
         }
         tracer.drain();
         tracer.ephemeron_fixpoint();

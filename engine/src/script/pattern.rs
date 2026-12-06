@@ -85,6 +85,7 @@ enum Property {
     Ascii,
     AsciiHexDigit,
     Emoji,
+    Han,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -636,8 +637,8 @@ impl<'a> Parser<'a> {
     fn alternative(&mut self) -> Result<(Node, Vec<String>), String> {
         let mut terms = Vec::new();
         let mut names: Vec<String> = Vec::new();
-        while let Some(character) = self.peek_char() {
-            if character == '|' || character == ')' {
+        while let Some(unit) = self.peek() {
+            if unit == '|' as u32 || unit == ')' as u32 {
                 break;
             }
             let (term, term_names) = self.term()?;
@@ -1292,6 +1293,7 @@ impl<'a> Parser<'a> {
             "ASCII" => Ok(Property::Ascii),
             "ASCII_Hex_Digit" | "AHex" => Ok(Property::AsciiHexDigit),
             "Emoji" | "Extended_Pictographic" | "Emoji_Presentation" => Ok(Property::Emoji),
+            "Script=Han" | "sc=Han" | "Script_Extensions=Han" | "scx=Han" => Ok(Property::Han),
             _ => Err(syntax(format!("Invalid property name {name}"))),
         }
     }
@@ -1585,10 +1587,10 @@ impl<'a> Parser<'a> {
             ..Class::default()
         };
         loop {
-            let Some(character) = self.peek_char() else {
+            let Some(unit) = self.peek() else {
                 return Err(syntax("Unterminated character class"));
             };
-            if character == ']' {
+            if unit == ']' as u32 {
                 self.position += 1;
                 return Ok(class);
             }
@@ -2614,7 +2616,36 @@ fn has_property(property: Property, value: u32) -> bool {
         Property::Ascii => value < 128,
         Property::AsciiHexDigit => matches!(value, 0x30..=0x39 | 0x41..=0x46 | 0x61..=0x66),
         Property::Emoji => is_emoji_base(value),
+        Property::Han => is_han(value),
     }
+}
+
+fn is_han(value: u32) -> bool {
+    matches!(
+        value,
+        0x2e80..=0x2e99
+            | 0x2e9b..=0x2ef3
+            | 0x2f00..=0x2fd5
+            | 0x3005
+            | 0x3007
+            | 0x3021..=0x3029
+            | 0x3038..=0x303b
+            | 0x3400..=0x4dbf
+            | 0x4e00..=0x9fff
+            | 0xf900..=0xfa6d
+            | 0xfa70..=0xfad9
+            | 0x16fe2..=0x16fe3
+            | 0x16ff0..=0x16ff1
+            | 0x20000..=0x2a6df
+            | 0x2a700..=0x2b739
+            | 0x2b740..=0x2b81d
+            | 0x2b820..=0x2cea1
+            | 0x2ceb0..=0x2ebe0
+            | 0x2ebf0..=0x2ee5d
+            | 0x2f800..=0x2fa1d
+            | 0x30000..=0x3134a
+            | 0x31350..=0x323af
+    )
 }
 
 // the source text as RegExp.prototype.source shows it

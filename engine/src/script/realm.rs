@@ -53,6 +53,9 @@ pub(super) enum Native {
     ObjectLookupGetter,
     ObjectLookupSetter,
     FunctionConstructor,
+    AsyncFunctionConstructor,
+    GeneratorFunctionConstructor,
+    AsyncGeneratorFunctionConstructor,
     FunctionPrototype,
     FunctionCall,
     FunctionApply,
@@ -65,6 +68,7 @@ pub(super) enum Native {
     SymbolKeyFor,
     SymbolToString,
     SymbolValueOf,
+    SymbolToPrimitive,
     SymbolDescription,
     ErrorConstructor(&'static str),
     ErrorToString,
@@ -82,10 +86,12 @@ pub(super) enum Native {
     NumberIsInteger,
     NumberIsSafeInteger,
     NumberIsNaN,
+    NumberIsFinite,
     StringConstructor,
     StringToString,
     StringFromCharCode,
     ArrayConstructor,
+    ArrayIsArray,
     ArrayFrom,
     ArrayOf,
     ArrayValues,
@@ -248,6 +254,11 @@ impl Native {
             self,
             Native::ObjectConstructor
                 | Native::FunctionConstructor
+                | Native::AsyncFunctionConstructor
+                | Native::GeneratorFunctionConstructor
+                | Native::AsyncGeneratorFunctionConstructor
+                | Native::SymbolConstructor
+                | Native::BigIntCall
                 | Native::ErrorConstructor(_)
                 | Native::BooleanConstructor
                 | Native::NumberConstructor
@@ -260,7 +271,9 @@ impl Native {
                 | Native::Collection(super::collections::CollectionMethod::RegistryConstructor)
                 | Native::Date(super::dates::DateMethod::Constructor)
                 | Native::Typed(super::typed::TypedMethod::Constructor(_))
+                | Native::Typed(super::typed::TypedMethod::AbstractConstructor)
                 | Native::Typed(super::typed::TypedMethod::BufferConstructor)
+                | Native::Typed(super::typed::TypedMethod::SharedBufferConstructor)
                 | Native::Typed(super::typed::TypedMethod::ViewConstructor)
                 | Native::Codec(super::encoding::CodecMethod::EncoderConstructor)
                 | Native::Codec(super::encoding::CodecMethod::DecoderConstructor)
@@ -353,6 +366,10 @@ const HOST_INTERFACES: &[&str] = &[
 
 pub(super) type BufferObjectMap =
     HashMap<usize, (std::rc::Weak<RefCell<ByteBuffer>>, ObjectHandle)>;
+pub(super) type BufferFlagMap = HashMap<usize, (std::rc::Weak<RefCell<ByteBuffer>>, u8)>;
+
+pub(super) const BUFFER_FLAG_SHARED: u8 = 1;
+pub(super) const BUFFER_FLAG_IMMUTABLE: u8 = 2;
 
 pub(super) struct Intrinsics {
     pub(super) object_prototype: ObjectHandle,
@@ -369,6 +386,7 @@ pub(super) struct Intrinsics {
     pub(super) number_prototype: ObjectHandle,
     pub(super) boolean_prototype: ObjectHandle,
     pub(super) symbol_prototype: ObjectHandle,
+    pub(super) throw_type_error: Value,
     pub(super) error_prototype: ObjectHandle,
     pub(super) type_error_prototype: ObjectHandle,
     pub(super) range_error_prototype: ObjectHandle,
@@ -396,12 +414,17 @@ pub(super) struct Intrinsics {
     pub(super) weak_ref_prototype: ObjectHandle,
     pub(super) registry_prototype: ObjectHandle,
     pub(super) collection_iterator_prototype: ObjectHandle,
+    pub(super) set_iterator_prototype: ObjectHandle,
+    pub(super) string_iterator_prototype: ObjectHandle,
     pub(super) date_prototype: ObjectHandle,
     pub(super) typed_prototypes: Vec<ObjectHandle>,
     pub(super) typed_constructors: Vec<ObjectHandle>,
     pub(super) array_buffer_prototype: ObjectHandle,
     pub(super) array_buffer_constructor: ObjectHandle,
+    pub(super) shared_array_buffer_prototype: ObjectHandle,
+    pub(super) shared_array_buffer_constructor: ObjectHandle,
     pub(super) buffer_objects: RefCell<BufferObjectMap>,
+    pub(super) buffer_flags: RefCell<BufferFlagMap>,
     pub(super) data_view_prototype: ObjectHandle,
     pub(super) text_encoder_prototype: ObjectHandle,
     pub(super) bigint_prototype: ObjectHandle,
@@ -743,11 +766,22 @@ pub(super) fn create_intrinsics() -> (Intrinsics, Vec<(&'static str, Value)>) {
         1,
         &function_prototype,
     );
+    let function_ctor = function.clone();
     globals.push(("Function", Value::Object(function)));
 
     let symbol_prototype = plain(&object_prototype);
     build.method(&symbol_prototype, "toString", Native::SymbolToString, 0);
     build.method(&symbol_prototype, "valueOf", Native::SymbolValueOf, 0);
+    let symbol_to_primitive = build.function(Native::SymbolToPrimitive, "[Symbol.toPrimitive]", 1);
+    symbol_prototype.borrow_mut().define(
+        "@@toPrimitive".to_string(),
+        Property {
+            slot: Slot::Data(Value::Object(symbol_to_primitive)),
+            enumerable: false,
+            writable: false,
+            configurable: true,
+        },
+    );
     build.getter(
         &symbol_prototype,
         "description",
@@ -939,7 +973,7 @@ pub(super) fn create_intrinsics() -> (Intrinsics, Vec<(&'static str, Value)>) {
         "isFinite",
         Value::Object(build.function(Native::GlobalIsFinite, "isFinite", 1)),
     ));
-    build.value(&number, "isFinite", Value::builtin(Builtin::NumberIsFinite));
+    build.method(&number, "isFinite", Native::NumberIsFinite, 1);
     build.method(&number, "isInteger", Native::NumberIsInteger, 1);
     build.method(&number, "isSafeInteger", Native::NumberIsSafeInteger, 1);
     build.method(&number, "isNaN", Native::NumberIsNaN, 1);
@@ -985,6 +1019,15 @@ pub(super) fn create_intrinsics() -> (Intrinsics, Vec<(&'static str, Value)>) {
     );
 
     let array_prototype = plain(&object_prototype);
+    array_prototype.borrow_mut().define(
+        "length".to_string(),
+        Property {
+            slot: Slot::Data(Value::Number(0.0)),
+            enumerable: false,
+            writable: true,
+            configurable: false,
+        },
+    );
     let array_values = Value::Object(build.function(Native::ArrayValues, "values", 0));
     build.value(&array_prototype, "values", array_values.clone());
     build.value(&array_prototype, "@@iterator", array_values.clone());
@@ -1026,7 +1069,8 @@ pub(super) fn create_intrinsics() -> (Intrinsics, Vec<(&'static str, Value)>) {
         },
     );
     let array = build.constructor(Native::ArrayConstructor, "Array", 1, &array_prototype);
-    build.value(&array, "isArray", Value::builtin(Builtin::ArrayIsArray));
+    build.method(&array, "isArray", Native::ArrayIsArray, 1);
+    let _ = (Builtin::NumberIsFinite, Builtin::ArrayIsArray);
     build.method(&array, "from", Native::ArrayFrom, 1);
     build.method(&array, "of", Native::ArrayOf, 0);
     build.getter(&array, "@@species", Native::IteratorSelf, None);
@@ -1073,6 +1117,22 @@ pub(super) fn create_intrinsics() -> (Intrinsics, Vec<(&'static str, Value)>) {
         "@@toStringTag",
         Value::String("GeneratorFunction".into()),
     );
+    let generator_function = build.constructor(
+        Native::GeneratorFunctionConstructor,
+        "GeneratorFunction",
+        1,
+        &generator_function_prototype,
+    );
+    generator_function
+        .borrow_mut()
+        .set_prototype(Some(function_ctor.clone()));
+    generator_function_prototype.borrow_mut().define(
+        "constructor".to_string(),
+        Property {
+            writable: false,
+            ..Property::hidden(Value::Object(generator_function))
+        },
+    );
 
     let async_generator_prototype = plain(&async_iterator_prototype);
     build.method(
@@ -1111,11 +1171,43 @@ pub(super) fn create_intrinsics() -> (Intrinsics, Vec<(&'static str, Value)>) {
         "@@toStringTag",
         Value::String("AsyncGeneratorFunction".into()),
     );
+    let async_generator_function = build.constructor(
+        Native::AsyncGeneratorFunctionConstructor,
+        "AsyncGeneratorFunction",
+        1,
+        &async_generator_function_prototype,
+    );
+    async_generator_function
+        .borrow_mut()
+        .set_prototype(Some(function_ctor.clone()));
+    async_generator_function_prototype.borrow_mut().define(
+        "constructor".to_string(),
+        Property {
+            writable: false,
+            ..Property::hidden(Value::Object(async_generator_function))
+        },
+    );
     let async_function_prototype = plain(&function_prototype);
     build.value(
         &async_function_prototype,
         "@@toStringTag",
         Value::String("AsyncFunction".to_string().into()),
+    );
+    let async_function = build.constructor(
+        Native::AsyncFunctionConstructor,
+        "AsyncFunction",
+        1,
+        &async_function_prototype,
+    );
+    async_function
+        .borrow_mut()
+        .set_prototype(Some(function_ctor));
+    async_function_prototype.borrow_mut().define(
+        "constructor".to_string(),
+        Property {
+            writable: false,
+            ..Property::hidden(Value::Object(async_function))
+        },
     );
 
     let promise_prototype = plain(&object_prototype);
@@ -1251,6 +1343,30 @@ pub(super) fn create_intrinsics() -> (Intrinsics, Vec<(&'static str, Value)>) {
         &collection_iterator_prototype,
         "@@toStringTag",
         Value::String("Map Iterator".into()),
+    );
+    let set_iterator_prototype = plain(&iterator_prototype);
+    build.method(
+        &set_iterator_prototype,
+        "next",
+        Native::Collection(C::CursorNext),
+        0,
+    );
+    build.value(
+        &set_iterator_prototype,
+        "@@toStringTag",
+        Value::String("Set Iterator".into()),
+    );
+    let string_iterator_prototype = plain(&iterator_prototype);
+    build.method(
+        &string_iterator_prototype,
+        "next",
+        Native::ArrayIteratorNext,
+        0,
+    );
+    build.value(
+        &string_iterator_prototype,
+        "@@toStringTag",
+        Value::String("String Iterator".into()),
     );
 
     let map_prototype = plain(&object_prototype);
@@ -1486,6 +1602,9 @@ pub(super) fn create_intrinsics() -> (Intrinsics, Vec<(&'static str, Value)>) {
     for (key, method, length) in TYPED_METHODS {
         build.method(&typed_prototype, key, Native::Typed(*method), *length);
     }
+    if let Some(array_to_string) = array_prototype.borrow().get("toString").cloned() {
+        build.value(&typed_prototype, "toString", array_to_string);
+    }
     let typed_values = Value::Object(build.function(Native::Typed(T::Values), "values", 0));
     build.value(&typed_prototype, "values", typed_values.clone());
     build.value(&typed_prototype, "@@iterator", typed_values);
@@ -1558,6 +1677,7 @@ pub(super) fn create_intrinsics() -> (Intrinsics, Vec<(&'static str, Value)>) {
         ("maxByteLength", T::BufferMaxByteLength),
         ("resizable", T::BufferResizable),
         ("detached", T::BufferDetached),
+        ("immutable", T::BufferImmutable),
     ] {
         build.getter(&array_buffer_prototype, key, Native::Typed(member), None);
     }
@@ -1565,6 +1685,8 @@ pub(super) fn create_intrinsics() -> (Intrinsics, Vec<(&'static str, Value)>) {
         ("resize", T::BufferResize, 1),
         ("transfer", T::BufferTransfer(true), 0),
         ("transferToFixedLength", T::BufferTransfer(false), 0),
+        ("transferToImmutable", T::BufferTransferImmutable, 0),
+        ("sliceToImmutable", T::BufferSliceImmutable, 2),
     ] {
         build.method(&array_buffer_prototype, key, Native::Typed(member), length);
     }
@@ -1583,6 +1705,50 @@ pub(super) fn create_intrinsics() -> (Intrinsics, Vec<(&'static str, Value)>) {
     build.getter(&array_buffer, "@@species", Native::IteratorSelf, None);
     let array_buffer_constructor = array_buffer.clone();
     globals.push(("ArrayBuffer", Value::Object(array_buffer)));
+
+    let shared_array_buffer_prototype = plain(&object_prototype);
+    for (key, member) in [
+        ("byteLength", T::SharedBufferByteLength),
+        ("maxByteLength", T::SharedBufferMaxByteLength),
+        ("growable", T::SharedBufferGrowable),
+    ] {
+        build.getter(
+            &shared_array_buffer_prototype,
+            key,
+            Native::Typed(member),
+            None,
+        );
+    }
+    for (key, member, length) in [
+        ("grow", T::SharedBufferGrow, 1),
+        ("slice", T::SharedBufferSlice, 2),
+    ] {
+        build.method(
+            &shared_array_buffer_prototype,
+            key,
+            Native::Typed(member),
+            length,
+        );
+    }
+    build.value(
+        &shared_array_buffer_prototype,
+        "@@toStringTag",
+        Value::String("SharedArrayBuffer".into()),
+    );
+    let shared_array_buffer = build.constructor(
+        Native::Typed(T::SharedBufferConstructor),
+        "SharedArrayBuffer",
+        1,
+        &shared_array_buffer_prototype,
+    );
+    build.getter(
+        &shared_array_buffer,
+        "@@species",
+        Native::IteratorSelf,
+        None,
+    );
+    let shared_array_buffer_constructor = shared_array_buffer.clone();
+    globals.push(("SharedArrayBuffer", Value::Object(shared_array_buffer)));
     let data_view_prototype = plain(&object_prototype);
     for (key, method) in [
         ("buffer", T::ViewBuffer),
@@ -1933,6 +2099,7 @@ pub(super) fn create_intrinsics() -> (Intrinsics, Vec<(&'static str, Value)>) {
         number_prototype,
         boolean_prototype,
         symbol_prototype,
+        throw_type_error,
         error_prototype,
         type_error_prototype,
         range_error_prototype,
@@ -1960,12 +2127,17 @@ pub(super) fn create_intrinsics() -> (Intrinsics, Vec<(&'static str, Value)>) {
         weak_ref_prototype,
         registry_prototype,
         collection_iterator_prototype,
+        set_iterator_prototype,
+        string_iterator_prototype,
         date_prototype,
         typed_prototypes,
         typed_constructors,
         array_buffer_prototype,
         array_buffer_constructor,
+        shared_array_buffer_prototype,
+        shared_array_buffer_constructor,
         buffer_objects: RefCell::new(HashMap::default()),
+        buffer_flags: RefCell::new(HashMap::default()),
         data_view_prototype,
         text_encoder_prototype,
         text_decoder_prototype,
@@ -2022,8 +2194,18 @@ impl ScriptRuntime {
         parameters: &str,
         body: &str,
     ) -> Result<Value, ScriptError> {
+        self.compile_function_kind(parameters, body, false, false)
+    }
+
+    pub(super) fn compile_function_kind(
+        &mut self,
+        parameters: &str,
+        body: &str,
+        is_async: bool,
+        is_generator: bool,
+    ) -> Result<Value, ScriptError> {
         let (function, source) =
-            super::parser::parse_function_source(parameters, body, false, false)
+            super::parser::parse_function_source(parameters, body, is_async, is_generator)
                 .map_err(|error| self.throw_error("SyntaxError", error.message))?;
         let code = Compiler::new(&source)
             .compile_function(&function)
@@ -2243,6 +2425,56 @@ impl ScriptRuntime {
 
     // the own property of any value, as getOwnPropertyDescriptor and hasOwnProperty see it
     // backing object for arraybuffer expandos and custom prototypes
+    #[inline]
+    pub(super) fn buffer_flags(&self, bytes: &BytesHandle) -> u8 {
+        let map = self.intrinsics.buffer_flags.borrow();
+        if map.is_empty() {
+            return 0;
+        }
+        let key = Rc::as_ptr(bytes) as usize;
+        map.get(&key)
+            .filter(|(weak, _)| {
+                weak.upgrade()
+                    .is_some_and(|alive| Rc::ptr_eq(&alive, bytes))
+            })
+            .map_or(0, |(_, flags)| *flags)
+    }
+
+    #[inline]
+    pub(super) fn is_shared_buffer(&self, bytes: &BytesHandle) -> bool {
+        (self.buffer_flags(bytes) & BUFFER_FLAG_SHARED) != 0
+    }
+
+    #[inline]
+    pub(super) fn is_immutable_buffer(&self, bytes: &BytesHandle) -> bool {
+        (self.buffer_flags(bytes) & BUFFER_FLAG_IMMUTABLE) != 0
+    }
+
+    pub(super) fn set_buffer_flag(&self, bytes: &BytesHandle, flag: u8) {
+        let key = Rc::as_ptr(bytes) as usize;
+        let mut map = self.intrinsics.buffer_flags.borrow_mut();
+        if map.len() > 64 {
+            map.retain(|_, (weak, _)| weak.strong_count() > 0);
+        }
+        let current = map
+            .get(&key)
+            .filter(|(weak, _)| {
+                weak.upgrade()
+                    .is_some_and(|alive| Rc::ptr_eq(&alive, bytes))
+            })
+            .map_or(0, |(_, flags)| *flags);
+        map.insert(key, (Rc::downgrade(bytes), current | flag));
+    }
+
+    #[inline]
+    pub(super) fn default_buffer_prototype(&self, bytes: &BytesHandle) -> ObjectHandle {
+        if self.is_shared_buffer(bytes) {
+            self.intrinsics.shared_array_buffer_prototype.clone()
+        } else {
+            self.intrinsics.array_buffer_prototype.clone()
+        }
+    }
+
     pub(super) fn buffer_object(&self, bytes: &BytesHandle) -> ObjectHandle {
         let key = Rc::as_ptr(bytes) as usize;
         {
@@ -2256,7 +2488,7 @@ impl ScriptRuntime {
             }
         }
         let object = new_object(JsObject::with_prototype(
-            Some(self.intrinsics.array_buffer_prototype.clone()),
+            Some(self.default_buffer_prototype(bytes)),
             ObjectClass::Ordinary,
         ));
         let mut map = self.intrinsics.buffer_objects.borrow_mut();
@@ -2289,13 +2521,14 @@ impl ScriptRuntime {
         if let Value::TypedArray(array) = value {
             if let Some(number) = super::typed::canonical_numeric_index(key) {
                 let borrowed = array.borrow();
+                let mutable = !self.is_immutable_buffer(&borrowed.buffer);
                 return Ok(super::typed::valid_index(&borrowed, number)
                     .and_then(|index| super::typed::read_element(&borrowed, index))
                     .map(|element| Property {
                         slot: Slot::Data(element),
                         enumerable: true,
-                        writable: true,
-                        configurable: true,
+                        writable: mutable,
+                        configurable: mutable,
                     }));
             }
             if array.borrow().object.is_none() {
@@ -2312,7 +2545,16 @@ impl ScriptRuntime {
             Value::Object(object) => {
                 let borrowed = object.borrow();
                 match borrowed.property(key) {
-                    Some(property) => Some(property.to_property()),
+                    Some(property) => {
+                        let mut property = property.to_property();
+                        if let ObjectClass::Arguments(Some(mapped)) = &borrowed.class
+                            && let Some((_, slot)) = mapped.slot_for(key)
+                        {
+                            property.slot =
+                                Slot::Data(mapped.scope.borrow().slots[slot as usize].clone());
+                        }
+                        Some(property)
+                    }
                     None => match &borrowed.class {
                         ObjectClass::String(text) => string_own_property(text, key),
                         _ => None,
@@ -2359,6 +2601,9 @@ impl ScriptRuntime {
                 }
             }
             Value::Window => {
+                if key.starts_with(super::operations::GLOBAL_LEXICAL_PREFIX) {
+                    return Ok(None);
+                }
                 let global = self.global.borrow();
                 global.accessors.get(key).cloned().or_else(|| {
                     global.values.get(key).map(|value| Property {
@@ -2436,11 +2681,15 @@ impl ScriptRuntime {
                 if let ObjectClass::String(text) = &borrowed.class
                     && !symbols
                 {
-                    let mut indices: Vec<String> = (0..super::strings::utf16_length(text))
+                    let indices: Vec<String> = (0..super::strings::utf16_length(text))
                         .map(|index| index.to_string())
                         .collect();
-                    indices.push("length".to_string());
                     keys.splice(0..0, indices);
+                    let insert_at = keys
+                        .iter()
+                        .take_while(|key| array_index(key).is_some())
+                        .count();
+                    keys.insert(insert_at, "length".to_string());
                 }
                 keys
             }
@@ -2485,11 +2734,18 @@ impl ScriptRuntime {
                 keys.push("length".to_string());
                 keys
             }
+            Value::TypedArray(array) if !symbols => {
+                (0..super::typed::element_count(&array.borrow()))
+                    .map(|index| index.to_string())
+                    .collect()
+            }
+            Value::TypedArray(_) => Vec::new(),
             Value::Window if !symbols => {
                 let global = self.global.borrow();
                 global
                     .values
                     .keys()
+                    .filter(|key| !key.starts_with(super::operations::GLOBAL_LEXICAL_PREFIX))
                     .chain(global.accessors.keys())
                     .cloned()
                     .collect()
@@ -2627,7 +2883,31 @@ impl ScriptRuntime {
             Value::TypedArray(array) => match super::typed::canonical_numeric_index(&key) {
                 Some(number) => {
                     let index = super::typed::valid_index(&array.borrow(), number);
-                    // an element is always a writable, enumerable and configurable value
+                    let immutable = self.is_immutable_buffer(&array.borrow().buffer);
+                    if immutable {
+                        let Some(index) = index else {
+                            return Err(self.type_error(format!("Cannot redefine property: {key}")));
+                        };
+                        let refused = (present[1] && property.configurable)
+                            || (present[0] && !property.enumerable)
+                            || present[4]
+                            || present[5]
+                            || (present[3] && property.writable);
+                        if refused {
+                            return Err(self.type_error(format!("Cannot redefine property: {key}")));
+                        }
+                        if let (true, Slot::Data(value)) = (present[2], property.slot) {
+                            let current = super::typed::read_element(&array.borrow(), index)
+                                .unwrap_or(Value::Undefined);
+                            if !same_value(&current, &value) {
+                                return Err(
+                                    self.type_error(format!("Cannot redefine property: {key}"))
+                                );
+                            }
+                        }
+                        return Ok(());
+                    }
+                    // a mutable element is always a writable, enumerable and configurable value
                     let refused = (present[1] && !property.configurable)
                         || (present[0] && !property.enumerable)
                         || present[4]
@@ -2647,26 +2927,58 @@ impl ScriptRuntime {
                 return self.define_array_property(array, key, property, present);
             }
             Value::Window => {
-                let existing = self.global.borrow().accessors.get(&key).cloned();
+                let existing = self.own_property_of(&Value::Window, &key)?;
                 if let Some(current) = existing {
                     if !current.configurable {
-                        return Err(self.type_error(format!("Cannot redefine property: {key}")));
+                        let changes_kind = (present[4] || present[5])
+                            != matches!(current.slot, Slot::Accessor { .. })
+                            && (present[2] || present[3] || present[4] || present[5]);
+                        let invalid = (present[1] && property.configurable)
+                            || (present[0] && property.enumerable != current.enumerable)
+                            || changes_kind
+                            || match (&current.slot, &property.slot) {
+                                (Slot::Data(old), Slot::Data(new)) => {
+                                    !current.writable
+                                        && ((present[3] && property.writable)
+                                            || (present[2] && !same_value(old, new)))
+                                }
+                                (Slot::Accessor(old), Slot::Accessor(new)) => {
+                                    (present[4] && !same_optional(&old.get, &new.get))
+                                        || (present[5] && !same_optional(&old.set, &new.set))
+                                }
+                                _ => false,
+                            };
+                        if invalid {
+                            return Err(self.type_error(format!("Cannot redefine property: {key}")));
+                        }
                     }
-                    if let (Slot::Accessor(old), Slot::Accessor(new)) =
-                        (current.slot, &mut property.slot)
-                    {
-                        if !present[4] {
-                            new.get = old.get;
+                    if !present[0] {
+                        property.enumerable = current.enumerable;
+                    }
+                    if !present[1] {
+                        property.configurable = current.configurable;
+                    }
+                    match (&current.slot, &mut property.slot) {
+                        (Slot::Data(old), Slot::Data(new)) if !(present[4] || present[5]) => {
+                            if !present[2] {
+                                *new = old.clone();
+                            }
+                            if !present[3] {
+                                property.writable = current.writable;
+                            }
                         }
-                        if !present[5] {
-                            new.set = old.set;
+                        (Slot::Accessor(old), Slot::Accessor(new)) => {
+                            if !present[4] {
+                                new.get = old.get.clone();
+                            }
+                            if !present[5] {
+                                new.set = old.set.clone();
+                            }
                         }
-                        if !present[0] {
-                            property.enumerable = current.enumerable;
+                        (Slot::Accessor { .. }, Slot::Data(_)) if !(present[2] || present[3]) => {
+                            property.slot = current.slot.clone();
                         }
-                        if !present[1] {
-                            property.configurable = current.configurable;
-                        }
+                        _ => {}
                     }
                 }
                 let mut global = self.global.borrow_mut();
@@ -2687,10 +2999,52 @@ impl ScriptRuntime {
             }
             _ => return Err(self.type_error("Object.defineProperty called on non-object")),
         };
-        let existing = object
-            .borrow()
-            .property(&key)
-            .map(|property| property.to_property());
+        if !is_symbol_key(&key) && matches!(object.borrow().class, ObjectClass::ModuleNamespace) {
+            let current = object.borrow().property(&key).map(|p| p.to_property());
+            let Some(current) = current else {
+                return Err(self.type_error(format!("Cannot define property {key}")));
+            };
+            let invalid = (present[1] && property.configurable)
+                || (present[0] && !property.enumerable)
+                || present[4]
+                || present[5]
+                || (present[3] && !property.writable)
+                || (present[2]
+                    && !same_value(
+                        current.slot.value().unwrap_or(&Value::Undefined),
+                        property.slot.value().unwrap_or(&Value::Undefined),
+                    ));
+            if invalid {
+                return Err(self.type_error(format!("Cannot redefine property: {key}")));
+            }
+            return Ok(());
+        }
+        let mapped_entry = {
+            let borrowed = object.borrow();
+            if let ObjectClass::Arguments(Some(mapped)) = &borrowed.class {
+                mapped
+                    .slot_for(&key)
+                    .map(|(idx, slot)| (idx, slot, mapped.scope.clone()))
+            } else {
+                None
+            }
+        };
+        let existing = {
+            let borrowed = object.borrow();
+            match borrowed.property(&key) {
+                Some(property) => {
+                    let mut property = property.to_property();
+                    if let Some((_, slot, ref scope)) = mapped_entry {
+                        property.slot = Slot::Data(scope.borrow().slots[slot as usize].clone());
+                    }
+                    Some(property)
+                }
+                None => match &borrowed.class {
+                    ObjectClass::String(text) => string_own_property(text, &key),
+                    _ => None,
+                },
+            }
+        };
         match existing {
             None => {
                 if !object.borrow().extensible {
@@ -2698,7 +3052,10 @@ impl ScriptRuntime {
                         "Cannot define property {key}, object is not extensible"
                     )));
                 }
-                object.borrow_mut().define(key, property);
+                object.borrow_mut().define(key.clone(), property);
+                if ObjectHandle::ptr_eq(&object, &self.intrinsics.array_prototype) {
+                    self.sync_array_prototype_length(&key);
+                }
             }
             Some(current) => {
                 if !current.configurable {
@@ -2752,7 +3109,27 @@ impl ScriptRuntime {
                     }
                     _ => {}
                 }
-                object.borrow_mut().define(key, property);
+                let updated_data = if present[2] && !(present[4] || present[5]) {
+                    property.slot.value().cloned()
+                } else {
+                    None
+                };
+                let unmap = mapped_entry.is_some()
+                    && (present[4] || present[5] || (present[3] && !property.writable));
+                object.borrow_mut().define(key.clone(), property);
+                if ObjectHandle::ptr_eq(&object, &self.intrinsics.array_prototype) {
+                    self.sync_array_prototype_length(&key);
+                }
+                if let Some((idx, slot, scope)) = mapped_entry {
+                    if let Some(value) = updated_data {
+                        scope.borrow_mut().slots[slot as usize] = value;
+                    }
+                    if unmap
+                        && let ObjectClass::Arguments(Some(mapped)) = &mut object.borrow_mut().class
+                    {
+                        mapped.slots[idx] = None;
+                    }
+                }
             }
         }
         Ok(())
@@ -2810,8 +3187,25 @@ impl ScriptRuntime {
         match value {
             Value::Undefined | Value::Null => Ok(Vec::new()),
             Value::Array(array) => Ok(array.borrow().to_vec()),
-            Value::Object(_) => self.array_like_list(value),
+            Value::Object(_) | Value::TypedArray(_) => self.array_like_list(value),
             _ => Err(self.type_error("CreateListFromArrayLike called on non-object")),
+        }
+    }
+
+    pub(super) fn sync_array_prototype_length(&self, key: &str) {
+        let Some(index) = array_index(key) else {
+            return;
+        };
+        let mut proto = self.intrinsics.array_prototype.borrow_mut();
+        let current = match proto.get("length") {
+            Some(Value::Number(n)) => *n,
+            _ => 0.0,
+        };
+        let needed = (index as f64) + 1.0;
+        if needed > current
+            && let Some(Slot::Data(slot)) = proto.slot_mut("length")
+        {
+            *slot = Value::Number(needed);
         }
     }
 
@@ -2919,6 +3313,9 @@ impl ScriptRuntime {
             | Native::ObjectLookupGetter
             | Native::ObjectLookupSetter => self.call_object_native(native, this, arguments),
             Native::FunctionConstructor
+            | Native::AsyncFunctionConstructor
+            | Native::GeneratorFunctionConstructor
+            | Native::AsyncGeneratorFunctionConstructor
             | Native::FunctionPrototype
             | Native::FunctionCall
             | Native::FunctionApply
@@ -2931,6 +3328,7 @@ impl ScriptRuntime {
             | Native::SymbolKeyFor
             | Native::SymbolToString
             | Native::SymbolValueOf
+            | Native::SymbolToPrimitive
             | Native::SymbolDescription
             | Native::ErrorConstructor(_)
             | Native::ErrorToString
@@ -3207,7 +3605,9 @@ impl ScriptRuntime {
                 }
                 let target = match &first {
                     Value::TypedArray(array) => {
+                        let immutable = self.is_immutable_buffer(&array.borrow().buffer);
                         if !matches!(native, Native::ObjectPreventExtensions)
+                            && !immutable
                             && (super::typed::element_count(&array.borrow()) > 0
                                 || array.borrow().buffer.borrow().max.is_some())
                         {
@@ -3217,6 +3617,7 @@ impl ScriptRuntime {
                         }
                         Some(super::typed_object(array))
                     }
+                    Value::Bytes(bytes) => Some(self.buffer_object(bytes)),
                     Value::Object(object) => Some(object.clone()),
                     Value::Array(array) => {
                         let wanted = match native {
@@ -3281,6 +3682,36 @@ impl ScriptRuntime {
                                         || (attrs & super::object::ATTR_ACCESSOR) != 0)
                             })
                     }
+                    Value::Bytes(bytes) => {
+                        self.existing_buffer_object(bytes).is_some_and(|object| {
+                            let object = object.borrow();
+                            !object.extensible
+                                && object.attrs().iter().all(|&attrs| {
+                                    (attrs & super::object::ATTR_CONFIGURABLE) == 0
+                                        && (!frozen
+                                            || (attrs & super::object::ATTR_WRITABLE) == 0
+                                            || (attrs & super::object::ATTR_ACCESSOR) != 0)
+                                })
+                        })
+                    }
+                    Value::TypedArray(array) => {
+                        let borrowed = array.borrow();
+                        let immutable = self.is_immutable_buffer(&borrowed.buffer);
+                        let elem_ok = immutable
+                            || (super::typed::element_count(&borrowed) == 0
+                                && borrowed.buffer.borrow().max.is_none());
+                        elem_ok
+                            && borrowed.object.as_ref().is_some_and(|object| {
+                                let object = object.borrow();
+                                !object.extensible
+                                    && object.attrs().iter().all(|&attrs| {
+                                        (attrs & super::object::ATTR_CONFIGURABLE) == 0
+                                            && (!frozen
+                                                || (attrs & super::object::ATTR_WRITABLE) == 0
+                                                || (attrs & super::object::ATTR_ACCESSOR) != 0)
+                                    })
+                            })
+                    }
                     Value::Array(array) => {
                         let array = array.borrow();
                         let empty = array
@@ -3317,6 +3748,7 @@ impl ScriptRuntime {
                 let prototype = match &first {
                     Value::Object(prototype) => Some(prototype.clone()),
                     Value::Array(array) => Some(self.array_prototype_wrapper(array)),
+                    Value::TypedArray(array) => Some(self.typed_prototype_wrapper(array)),
                     Value::Null => None,
                     _ => {
                         return Err(
@@ -3364,6 +3796,7 @@ impl ScriptRuntime {
                 let prototype = match argument(&arguments, 1) {
                     Value::Object(prototype) => Some(prototype),
                     Value::Array(array) => Some(self.array_prototype_wrapper(&array)),
+                    Value::TypedArray(array) => Some(self.typed_prototype_wrapper(&array)),
                     Value::Null => None,
                     _ => {
                         return Err(
@@ -3375,6 +3808,11 @@ impl ScriptRuntime {
                     if !self.set_array_prototype(array, prototype) {
                         return Err(self.type_error("#<Array> is not extensible"));
                     }
+                    return Ok(first);
+                }
+                if let Value::TypedArray(array) = &first {
+                    let object = super::typed_object(array);
+                    self.set_object_prototype(&object, prototype)?;
                     return Ok(first);
                 }
                 let target = self.wrapper_object(&first).map(Value::Object);
@@ -3467,6 +3905,7 @@ impl ScriptRuntime {
                 let target_proto = match receiver {
                     Value::Object(prototype) => prototype,
                     Value::Array(array) => self.array_prototype_wrapper(&array),
+                    Value::TypedArray(array) => self.typed_prototype_wrapper(&array),
                     _ => return Ok(Value::Bool(false)),
                 };
                 let mut current = self.prototype_of_value(&first)?;
@@ -3503,12 +3942,17 @@ impl ScriptRuntime {
                 let proto = match first {
                     Value::Object(prototype) => Some(Some(prototype)),
                     Value::Array(array) => Some(Some(self.array_prototype_wrapper(&array))),
+                    Value::TypedArray(array) => Some(Some(self.typed_prototype_wrapper(&array))),
                     Value::Null => Some(None),
                     _ => None,
                 };
                 if let Some(prototype) = proto {
                     match &this {
                         Value::Object(object) => self.set_object_prototype(object, prototype)?,
+                        Value::TypedArray(array) => {
+                            let object = super::typed_object(array);
+                            self.set_object_prototype(&object, prototype)?;
+                        }
                         Value::Array(array) if !self.set_array_prototype(array, prototype) => {
                             return Err(self.type_error("#<Array> is not extensible"));
                         }
@@ -3572,8 +4016,11 @@ impl ScriptRuntime {
     ) -> Result<Value, ScriptError> {
         let first = argument(&arguments, 0);
         match native {
-            Native::FunctionConstructor => self.construct_native(
-                Native::FunctionConstructor,
+            Native::FunctionConstructor
+            | Native::AsyncFunctionConstructor
+            | Native::GeneratorFunctionConstructor
+            | Native::AsyncGeneratorFunctionConstructor => self.construct_native(
+                native.clone(),
                 arguments,
                 Value::Undefined,
                 None,
@@ -3601,15 +4048,24 @@ impl ScriptRuntime {
                     return Err(self.type_error("Bind must be called on a function"));
                 }
                 let bound: Vec<Value> = arguments.iter().skip(1).cloned().collect();
-                let target_length = match self.get_property(&this, "length")? {
-                    Value::Number(length) if length.is_finite() => length.max(0.0),
-                    _ => 0.0,
+                let target_length = if self.own_property_of(&this, "length")?.is_some() {
+                    match self.get_property(&this, "length")? {
+                        Value::Number(length) if length == f64::INFINITY => f64::INFINITY,
+                        Value::Number(length) if length.is_finite() => length.trunc().max(0.0),
+                        _ => 0.0,
+                    }
+                } else {
+                    0.0
                 };
                 let target_name: JsStr = match self.get_property(&this, "name")? {
                     Value::String(name) => name,
                     _ => JsStr::default(),
                 };
-                let length = (target_length - bound.len() as f64).max(0.0);
+                let length = if target_length.is_infinite() {
+                    f64::INFINITY
+                } else {
+                    (target_length - bound.len() as f64).max(0.0)
+                };
                 let prototype = self.prototype_of(&this);
                 let class = ObjectClass::Bound(Box::new(super::object::BoundFunction {
                     target: this,
@@ -3657,6 +4113,9 @@ impl ScriptRuntime {
                 Ok(Value::String(self.function_source(&this).into()))
             }
             Native::FunctionHasInstance => {
+                if !is_callable(&this) {
+                    return Ok(Value::Bool(false));
+                }
                 Ok(Value::Bool(self.ordinary_has_instance(&this, &first)?))
             }
             Native::ThrowTypeError => Err(self.type_error(
@@ -3692,7 +4151,9 @@ impl ScriptRuntime {
                     format!("Symbol({})", symbol_description(&key).unwrap_or_default()).into(),
                 ))
             }
-            Native::SymbolValueOf => Ok(Value::Symbol(self.this_symbol(&this)?.into())),
+            Native::SymbolValueOf | Native::SymbolToPrimitive => {
+                Ok(Value::Symbol(self.this_symbol(&this)?.into()))
+            }
             Native::SymbolDescription => {
                 let key = self.this_symbol(&this)?;
                 Ok(symbol_description(&key)
@@ -3769,27 +4230,9 @@ impl ScriptRuntime {
                     None => {
                         self.create_data_property_or_throw(&this, "stack".to_string(), first)?;
                     }
-                    Some(existing) => match existing.slot {
-                        Slot::Accessor(acc) => match acc.set {
-                            Some(setter) => {
-                                self.call_function(setter, this, vec![first])?;
-                            }
-                            None => {
-                                return Err(self.type_error(
-                                    "Cannot set property stack which has only a getter",
-                                ));
-                            }
-                        },
-                        Slot::Data(_) => {
-                            if !existing.writable {
-                                return Err(self.type_error(
-                                    "Cannot assign to read only property 'stack'",
-                                ));
-                            }
-                            let desc = self.object_from_entries(vec![("value".to_string(), first)]);
-                            self.define_property_value(&this, "stack".to_string(), &desc)?;
-                        }
-                    },
+                    Some(_) => {
+                        self.set_property(&this, "stack", first, true)?;
+                    }
                 }
                 Ok(Value::Undefined)
             }
@@ -4202,9 +4645,76 @@ impl ScriptRuntime {
         this: Value,
         arguments: Vec<Value>,
     ) -> Result<Value, ScriptError> {
+        match native {
+            Native::BooleanConstructor
+            | Native::BooleanToString
+            | Native::BooleanValueOf
+            | Native::NumberConstructor
+            | Native::NumberToString
+            | Native::NumberValueOf
+            | Native::NumberIsInteger
+            | Native::NumberIsSafeInteger
+            | Native::NumberIsNaN
+            | Native::NumberIsFinite
+            | Native::NumberFormat(_)
+            | Native::ArrayIsArray
+            | Native::StringConstructor
+            | Native::StringToString
+            | Native::StringFromCharCode
+            | Native::ArrayConstructor
+            | Native::ArrayOf
+            | Native::ArrayValues
+            | Native::ArrayKeys
+            | Native::ArrayEntries
+            | Native::GeneratorNext
+            | Native::GeneratorReturn
+            | Native::GeneratorThrow
+            | Native::AsyncGeneratorNext
+            | Native::AsyncGeneratorReturn
+            | Native::AsyncGeneratorThrow
+            | Native::AsyncResume(_, _)
+            | Native::IterResultWrap(_) => {
+                self.call_primitive_array_gen_native(native, this, arguments)
+            }
+            Native::DomConstructor(_)
+            | Native::EventConstructor(_)
+            | Native::RangeConstructor(_)
+            | Native::MatrixConstructor(_)
+            | Native::UrlConstructor
+            | Native::UrlSearchParamsConstructor
+            | Native::AudioConstructor(_)
+            | Native::XhrConstructor
+            | Native::SocketConstructor
+            | Native::NoticeConstructor
+            | Native::ChannelConstructor
+            | Native::ReaderConstructor
+            | Native::MessageChannelConstructor
+            | Native::DataTransferConstructor
+            | Native::QuadConstructor
+            | Native::PortConstructor
+            | Native::IllegalConstructor
+            | Native::AnimConstructor
+            | Native::ClipboardItemConstructor
+            | Native::SourceConstructor
+            | Native::ReportError
+            | Native::DomExceptionConstructor
+            | Native::RectConstructor(_)
+            | Native::PointConstructor(_)
+            | Native::ObserverConstructor(_) => self.call_dom_ctor_error_native(native, arguments),
+            _ => self.call_global_bigint_json_native(native, this, arguments),
+        }
+    }
+
+    #[inline(never)]
+    fn call_primitive_array_gen_native(
+        &mut self,
+        native: &Native,
+        this: Value,
+        arguments: Vec<Value>,
+    ) -> Result<Value, ScriptError> {
         let first = argument(&arguments, 0);
         match native {
-            Native::BooleanConstructor => Ok(Value::Bool(first.truthy())),
+            Native::BooleanConstructor => Ok(Value::Bool(super::operations::is_truthy(&first))),
             Native::BooleanToString | Native::BooleanValueOf => {
                 let value = match &this {
                     Value::Bool(value) => Some(*value),
@@ -4257,6 +4767,10 @@ impl ScriptRuntime {
             Native::NumberIsNaN => Ok(Value::Bool(
                 matches!(first, Value::Number(number) if number.is_nan()),
             )),
+            Native::NumberIsFinite => Ok(Value::Bool(
+                matches!(first, Value::Number(number) if number.is_finite()),
+            )),
+            Native::ArrayIsArray => Ok(Value::Bool(self.is_array(&first)?)),
             Native::StringConstructor => {
                 let text = match first {
                     Value::Undefined if arguments.is_empty() => String::new(),
@@ -4288,12 +4802,9 @@ impl ScriptRuntime {
                 }
                 Ok(Value::String(String::from_utf16_lossy(&units).into()))
             }
-            Native::ArrayConstructor => self.construct_native(
-                Native::ArrayConstructor,
-                arguments,
-                Value::Undefined,
-                None,
-            ),
+            Native::ArrayConstructor => {
+                self.construct_native(Native::ArrayConstructor, arguments, Value::Undefined, None)
+            }
             Native::ArrayOf => {
                 let len = arguments.len();
                 let is_default_array = matches!(
@@ -4384,6 +4895,18 @@ impl ScriptRuntime {
                 let number = self.this_number(&this, "toFixed")?;
                 self.format_number(*format, number, first)
             }
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline(never)]
+    fn call_dom_ctor_error_native(
+        &mut self,
+        native: &Native,
+        arguments: Vec<Value>,
+    ) -> Result<Value, ScriptError> {
+        let first = argument(&arguments, 0);
+        match native {
             Native::DomConstructor(name)
             | Native::EventConstructor(name)
             | Native::RangeConstructor(name) => Err(self.type_error(format!(
@@ -4447,6 +4970,19 @@ impl ScriptRuntime {
                 "Failed to construct '{}': Please use the 'new' operator",
                 kind.name()
             ))),
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline(never)]
+    fn call_global_bigint_json_native(
+        &mut self,
+        native: &Native,
+        this: Value,
+        arguments: Vec<Value>,
+    ) -> Result<Value, ScriptError> {
+        let first = argument(&arguments, 0);
+        match native {
             Native::ParseInt => {
                 let text = self.coerce_string(first)?;
                 let radix = self.coerce_int32(argument(&arguments, 1))?;
@@ -4697,7 +5233,10 @@ impl ScriptRuntime {
                     ObjectClass::Ordinary,
                 ))))
             }
-            Native::FunctionConstructor => {
+            Native::FunctionConstructor
+            | Native::AsyncFunctionConstructor
+            | Native::GeneratorFunctionConstructor
+            | Native::AsyncGeneratorFunctionConstructor => {
                 let mut parameters = Vec::new();
                 for value in arguments.iter().take(arguments.len().saturating_sub(1)) {
                     parameters.push(self.coerce_string(value.clone())?);
@@ -4710,8 +5249,35 @@ impl ScriptRuntime {
                     self.report(message.clone());
                     return Err(self.throw_error("EvalError", message));
                 }
-                self.compile_function_text(&parameters.join(","), &body)
+                let is_async = matches!(
+                    native,
+                    Native::AsyncFunctionConstructor | Native::AsyncGeneratorFunctionConstructor
+                );
+                let is_generator = matches!(
+                    native,
+                    Native::GeneratorFunctionConstructor
+                        | Native::AsyncGeneratorFunctionConstructor
+                );
+                let func = self.compile_function_kind(
+                    &parameters.join(","),
+                    &body,
+                    is_async,
+                    is_generator,
+                )?;
+                if subclass && let Value::Object(object) = &func {
+                    let fallback = match (is_async, is_generator) {
+                        (true, true) => self.intrinsics.async_generator_function_prototype.clone(),
+                        (true, false) => self.intrinsics.async_function_prototype.clone(),
+                        (false, true) => self.intrinsics.generator_function_prototype.clone(),
+                        (false, false) => self.intrinsics.function_prototype.clone(),
+                    };
+                    let prototype = self.prototype_from_constructor_or(&new_target, &fallback)?;
+                    object.borrow_mut().set_prototype(Some(prototype));
+                }
+                Ok(func)
             }
+            Native::SymbolConstructor => Err(self.type_error("Symbol is not a constructor")),
+            Native::BigIntCall => Err(self.type_error("BigInt is not a constructor")),
             Native::ErrorConstructor(kind) => {
                 let target = if subclass {
                     new_target
@@ -4720,15 +5286,27 @@ impl ScriptRuntime {
                 };
                 self.construct_error_object(kind, arguments, &target)
             }
-            Native::BooleanConstructor | Native::NumberConstructor | Native::StringConstructor => {
+            Native::BooleanConstructor | Native::NumberConstructor => {
                 let primitive = self.call_native(&native, Value::Undefined, arguments)?;
                 let wrapped = self.coerce_object(primitive)?;
                 if subclass && let Value::Object(object) = &wrapped {
                     let default = match native {
                         Native::BooleanConstructor => self.intrinsics.boolean_prototype.clone(),
-                        Native::NumberConstructor => self.intrinsics.number_prototype.clone(),
-                        _ => self.intrinsics.string_prototype.clone(),
+                        _ => self.intrinsics.number_prototype.clone(),
                     };
+                    let prototype = self.prototype_from_constructor_or(&new_target, &default)?;
+                    object.borrow_mut().set_prototype(Some(prototype));
+                }
+                Ok(wrapped)
+            }
+            Native::StringConstructor => {
+                let text = match arguments.first() {
+                    None => String::new(),
+                    Some(other) => self.coerce_string(other.clone())?,
+                };
+                let wrapped = self.coerce_object(Value::String(text.into()))?;
+                if subclass && let Value::Object(object) = &wrapped {
+                    let default = self.intrinsics.string_prototype.clone();
                     let prototype = self.prototype_from_constructor_or(&new_target, &default)?;
                     object.borrow_mut().set_prototype(Some(prototype));
                 }
@@ -4769,34 +5347,16 @@ impl ScriptRuntime {
                 self.call_collection(method, Value::Undefined, arguments, Some(new_target))
             }
             Native::Date(method) => {
+                if !matches!(method, super::dates::DateMethod::Constructor) {
+                    return Err(self.type_error("Value is not a constructor"));
+                }
                 self.call_date(method, Value::Undefined, arguments, Some(new_target))
             }
             Native::Typed(method) => {
-                let made = self.call_typed(
-                    method,
-                    Value::Undefined,
-                    arguments,
-                    Some(new_target.clone()),
-                )?;
-                // a subclass hands its own prototype to the typed array or buffer it constructs
-                if let (Value::TypedArray(array), Value::Object(_)) = (&made, &new_target)
-                    && let Value::Object(prototype) = self.get_property(&new_target, "prototype")?
-                    && !self
-                        .prototype_of(&made)
-                        .is_some_and(|current| ObjectHandle::ptr_eq(&current, &prototype))
-                {
-                    super::typed_object(array)
-                        .borrow_mut()
-                        .set_prototype(Some(prototype));
-                } else if let (Value::Bytes(bytes), Value::Object(_)) = (&made, &new_target)
-                    && let Value::Object(prototype) = self.get_property(&new_target, "prototype")?
-                    && !ObjectHandle::ptr_eq(&self.intrinsics.array_buffer_prototype, &prototype)
-                {
-                    self.buffer_object(bytes)
-                        .borrow_mut()
-                        .set_prototype(Some(prototype));
+                if !Native::Typed(method).is_constructor() {
+                    return Err(self.type_error("Value is not a constructor"));
                 }
-                Ok(made)
+                self.call_typed(method, Value::Undefined, arguments, Some(new_target))
             }
             Native::DomConstructor(name) => self.construct_dom(name, arguments, new_target),
             Native::EventConstructor(name) => self.construct_event(name, arguments, new_target),
@@ -5033,11 +5593,11 @@ impl ScriptRuntime {
             && property.enumerable
             && property.configurable;
         let mut data = array.borrow_mut();
-        if let Some(extra) = data.extra.as_mut() {
-            extra.properties.retain(|(name, _)| *name != key);
-        }
         match (index, plain) {
             (Some(index), true) => {
+                if let Some(extra) = data.extra.as_mut() {
+                    extra.properties.retain(|(name, _)| *name != key);
+                }
                 let Slot::Data(value) = property.slot else {
                     unreachable!("plain is data")
                 };
@@ -5054,11 +5614,19 @@ impl ScriptRuntime {
                     data.resize(index + 1, Value::Uninitialized);
                 }
                 data[index] = Value::Uninitialized;
-                data.extra_mut().properties.push((key, property));
+                let props = &mut data.extra_mut().properties;
+                match props.iter_mut().find(|(name, _)| *name == key) {
+                    Some((_, slot)) => *slot = property,
+                    None => props.push((key, property)),
+                }
                 Ok(())
             }
             (None, _) => {
-                data.extra_mut().properties.push((key, property));
+                let props = &mut data.extra_mut().properties;
+                match props.iter_mut().find(|(name, _)| *name == key) {
+                    Some((_, slot)) => *slot = property,
+                    None => props.push((key, property)),
+                }
                 Ok(())
             }
         }
@@ -5155,7 +5723,7 @@ impl ScriptRuntime {
                 ObjectClass::String(_) => "String",
                 ObjectClass::Date(_) => "Date",
                 ObjectClass::RegExp(_) => "RegExp",
-                ObjectClass::Arguments => "Arguments",
+                ObjectClass::Arguments(_) => "Arguments",
                 ObjectClass::ArrayProto(_) => "Array",
                 _ => "Object",
             },

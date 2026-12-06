@@ -248,7 +248,7 @@ impl ScriptRuntime {
                 }
                 seen.pop();
                 let prefix = match class {
-                    ObjectClass::Arguments => "[Arguments] ",
+                    ObjectClass::Arguments(_) => "[Arguments] ",
                     _ => "",
                 };
                 if parts.is_empty() {

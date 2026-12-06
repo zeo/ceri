@@ -5,7 +5,7 @@
 // each test runs once: strict when it is flagged onlyStrict, non-strict otherwise; module
 // tests are counted as skipped until the runner can host a module graph
 
-use ceri_engine::{Document, ScriptRuntime};
+use ceri_engine::{APP_ORIGIN, AppUrl, Document, ResourceBundle, ScriptRuntime, mime_type_for};
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::fs;
@@ -18,14 +18,22 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 const STEP_LIMIT: u64 = 250_000_000;
 const HOST_PRELUDE: &str = r#"
 var print = function () { console.log(Array.prototype.join.call(arguments, " ")); };
-var $262 = {
-  global: globalThis,
-  gc: function () {},
-  createRealm: function () { throw new Test262Error("this host has one realm"); },
-  detachArrayBuffer: function () { throw new Test262Error("this host cannot detach buffers"); },
-  evalScript: function () { throw new Test262Error("this host has no evalScript"); },
-  agent: {},
-};
+var $262 = (function () {
+  var abDetached = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "detached").get;
+  var abTransfer = ArrayBuffer.prototype.transfer;
+  return {
+    global: globalThis,
+    gc: function () {},
+    createRealm: function () { throw new Test262Error("this host has one realm"); },
+    detachArrayBuffer: function (buffer) {
+      if (!abDetached.call(buffer)) {
+        abTransfer.call(buffer, 0);
+      }
+    },
+    evalScript: function () { throw new Test262Error("this host has no evalScript"); },
+    agent: {},
+  };
+})();
 "#;
 
 #[derive(Default)]
@@ -72,8 +80,9 @@ fn metadata(source: &str) -> Metadata {
         return metadata;
     };
     let block = &source[start + 5..start + length];
+    let normalized = block.replace("\r\n", "\n");
     let mut section = "";
-    for line in block.lines() {
+    for line in normalized.split(['\r', '\n']) {
         let trimmed = line.trim();
         if let Some(item) = trimmed.strip_prefix("- ") {
             if section == "includes" {
@@ -116,7 +125,36 @@ fn metadata(source: &str) -> Metadata {
     metadata
 }
 
-fn run(path: &Path, harness: &Path) -> Outcome {
+fn collect_bundle_dir(root: &Path, directory: &Path, bundle: &mut ResourceBundle) {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_bundle_dir(root, &path, bundle);
+        } else if let Ok(relative) = path.strip_prefix(root)
+            && let Ok(bytes) = fs::read(&path)
+        {
+            let resource_path = format!("/{}", relative.to_string_lossy().replace('\\', "/"));
+            let _ = bundle.insert(&resource_path, mime_type_for(&path), bytes);
+        }
+    }
+}
+
+fn module_resources(root: &Path) -> ResourceBundle {
+    let mut bundle = ResourceBundle::default();
+    for subdir in [
+        "test/language/expressions/dynamic-import",
+        "test/language/import",
+        "test/language/module-code",
+    ] {
+        collect_bundle_dir(root, &root.join(subdir), &mut bundle);
+    }
+    bundle
+}
+
+fn run(path: &Path, root: &Path, harness: &Path, resources: &ResourceBundle) -> Outcome {
     // with CERI_TEST262_TRACE set, each test is named before it runs, to find one that
     // takes the process down
     if std::env::var_os("CERI_TEST262_TRACE").is_some() {
@@ -153,7 +191,16 @@ fn run(path: &Path, harness: &Path) -> Outcome {
     program.push_str(&source);
 
     let document = Document::parse("").expect("an empty document parses");
-    let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+    let mut runtime = if source.contains("import")
+        && let Ok(relative) = path.strip_prefix(root)
+        && let Ok(base_url) = AppUrl::parse(&format!(
+            "{APP_ORIGIN}/{}",
+            relative.to_string_lossy().replace('\\', "/")
+        )) {
+        ScriptRuntime::with_resources(Rc::new(RefCell::new(document)), resources.clone(), base_url)
+    } else {
+        ScriptRuntime::new(Rc::new(RefCell::new(document)))
+    };
     runtime.set_step_limit(Some(STEP_LIMIT));
     let mut result = runtime.execute(&program);
     if result.is_ok() && flag("async") {
@@ -207,6 +254,7 @@ fn run(path: &Path, harness: &Path) -> Outcome {
 fn pinned_test262_subset_matches_its_expectations() {
     let root = root();
     let harness = root.join("harness");
+    let resources = module_resources(&root);
     let mut tests = Vec::new();
     collect(&root.join("test"), &mut tests);
     // CERI_TEST262_FILTER keeps the tests whose path contains it, for focused runs
@@ -237,7 +285,7 @@ fn pinned_test262_subset_matches_its_expectations() {
                         let started = std::time::Instant::now();
                         let outcome =
                             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                run(path, &harness)
+                                run(path, &root, &harness, &resources)
                             }))
                             .unwrap_or_else(|_| Outcome::Fail("the engine panicked".to_string()));
                         if std::env::var_os("CERI_TEST262_TRACE").is_some() {

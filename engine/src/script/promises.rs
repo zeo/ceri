@@ -214,7 +214,7 @@ impl ScriptRuntime {
     }
 
     // PromiseResolve(C, x): a promise made by C already passes through
-    fn promise_resolve_with(
+    pub(super) fn promise_resolve_with(
         &mut self,
         constructor: &Value,
         value: Value,
@@ -228,6 +228,11 @@ impl ScriptRuntime {
         let (promise, resolve, _) = self.promise_capability(constructor)?;
         self.call_function(resolve, Value::Undefined, vec![value])?;
         Ok(promise)
+    }
+
+    pub(super) fn promise_resolve_intrinsic(&mut self, value: Value) -> Result<Value, ScriptError> {
+        let constructor = Value::Object(self.intrinsics.promise_constructor.clone());
+        self.promise_resolve_with(&constructor, value)
     }
 
     fn invoke_then(&mut self, promise: Value, arguments: Vec<Value>) -> Result<Value, ScriptError> {

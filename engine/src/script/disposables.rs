@@ -425,6 +425,12 @@ impl ScriptRuntime {
             std::mem::take(&mut *stack.resources.borrow_mut())
         };
         if stack.asynchronous {
+            if resources.is_empty() {
+                return match thrown {
+                    Some(error) => Err(self.throw_value(error)),
+                    None => Ok(Value::Undefined),
+                };
+            }
             return Ok(Value::Promise(
                 self.dispose_resources_async(resources, thrown),
             ));

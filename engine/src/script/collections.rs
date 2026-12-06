@@ -469,7 +469,11 @@ impl ScriptRuntime {
     }
 
     fn cursor_value(&self, cursor: Cursor) -> Value {
-        let prototype = self.intrinsics.collection_iterator_prototype.clone();
+        let prototype = if cursor.set {
+            self.intrinsics.set_iterator_prototype.clone()
+        } else {
+            self.intrinsics.collection_iterator_prototype.clone()
+        };
         Value::Object(new_object(JsObject::with_prototype(
             Some(prototype),
             ObjectClass::Cursor(Rc::new(RefCell::new(cursor))),
@@ -1006,7 +1010,13 @@ impl ScriptRuntime {
                     return Err(self.type_error("WeakRef: target must be an object"));
                 };
                 self.has_weak_refs.set(true);
-                let prototype = self.intrinsics.weak_ref_prototype.clone();
+                let prototype = match &new_target {
+                    Some(target @ Value::Object(_)) => self.prototype_from_constructor_or(
+                        target,
+                        &self.intrinsics.weak_ref_prototype.clone(),
+                    )?,
+                    _ => self.intrinsics.weak_ref_prototype.clone(),
+                };
                 Ok(Value::Object(new_object(JsObject::with_prototype(
                     Some(prototype),
                     ObjectClass::WeakRef(target.downgrade()),

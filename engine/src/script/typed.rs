@@ -324,10 +324,19 @@ pub(super) enum TypedMethod {
     BufferMaxByteLength,
     BufferResizable,
     BufferDetached,
+    BufferImmutable,
     BufferResize,
     // transfer when true keeps the buffer resizable, transferToFixedLength when false
     BufferTransfer(bool),
+    BufferTransferImmutable,
     BufferSlice,
+    BufferSliceImmutable,
+    SharedBufferConstructor,
+    SharedBufferByteLength,
+    SharedBufferMaxByteLength,
+    SharedBufferGrowable,
+    SharedBufferGrow,
+    SharedBufferSlice,
     ViewConstructor,
     ViewBuffer,
     ViewByteLength,
@@ -374,7 +383,6 @@ pub(super) const TYPED_METHODS: &[(&str, TypedMethod, u32)] = &[
         TypedMethod::Read(ArrayMethod::ToLocaleString),
         0,
     ),
-    ("toString", TypedMethod::Read(ArrayMethod::ToString), 0),
     ("filter", TypedMethod::Derive(ArrayMethod::Filter), 1),
     ("map", TypedMethod::Derive(ArrayMethod::Map), 1),
     ("slice", TypedMethod::Derive(ArrayMethod::Slice), 2),
@@ -442,30 +450,57 @@ impl ScriptRuntime {
         Ok(array)
     }
 
-    fn this_buffer(&mut self, this: &Value) -> Result<BytesHandle, ScriptError> {
+    fn valid_typed_write(&mut self, value: &Value) -> Result<TypedArrayHandle, ScriptError> {
+        let array = self.this_typed(value)?;
+        if self.is_immutable_buffer(&array.borrow().buffer) {
+            return Err(
+                self.type_error("Cannot modify a typed array backed by an immutable ArrayBuffer")
+            );
+        }
+        if typed_range(&array.borrow()).is_none() {
+            return Err(self.type_error(
+                "Cannot perform this operation on a typed array whose buffer is detached or out of bounds",
+            ));
+        }
+        Ok(array)
+    }
+
+    fn this_array_buffer(&mut self, this: &Value) -> Result<BytesHandle, ScriptError> {
         match this {
-            Value::Bytes(buffer) => Ok(buffer.clone()),
+            Value::Bytes(buffer) if !self.is_shared_buffer(buffer) => Ok(buffer.clone()),
             _ => Err(self.type_error("this is not an ArrayBuffer")),
         }
     }
 
-    fn index_argument(&mut self, value: Value, label: &str) -> Result<usize, ScriptError> {
+    fn this_shared_buffer(&mut self, this: &Value) -> Result<BytesHandle, ScriptError> {
+        match this {
+            Value::Bytes(buffer) if self.is_shared_buffer(buffer) => Ok(buffer.clone()),
+            _ => Err(self.type_error("this is not a SharedArrayBuffer")),
+        }
+    }
+
+    // to index: integer in 0..=2^53-1
+    fn coerce_index_u64(&mut self, value: Value, label: &str) -> Result<u64, ScriptError> {
         let number = match value {
             Value::Undefined => 0.0,
             other => self.coerce_number(other)?,
         };
         let number = if number.is_nan() { 0.0 } else { number.trunc() };
-        if number < 0.0 || number > MAX_TYPED_ARRAY_BYTES as f64 {
+        if number < 0.0 || number > 9_007_199_254_740_991.0 {
             return Err(self.range_error(format!("Invalid {label}")));
         }
-        Ok(number as usize)
+        Ok(number as u64)
+    }
+
+    fn allocate_u64(&mut self, bytes: u64) -> Result<BytesHandle, ScriptError> {
+        if bytes > MAX_TYPED_ARRAY_BYTES as u64 {
+            return Err(self.range_error("Array buffer allocation failed"));
+        }
+        Ok(Rc::new(RefCell::new(vec![0; bytes as usize].into())))
     }
 
     fn allocate(&mut self, bytes: usize) -> Result<BytesHandle, ScriptError> {
-        if bytes > MAX_TYPED_ARRAY_BYTES {
-            return Err(self.range_error("Array buffer allocation failed"));
-        }
-        Ok(Rc::new(RefCell::new(vec![0; bytes].into())))
+        self.allocate_u64(bytes as u64)
     }
 
     fn species_constructor(
@@ -494,9 +529,14 @@ impl ScriptRuntime {
         &mut self,
         constructor: Value,
         arguments: Vec<Value>,
+        for_write: bool,
     ) -> Result<Value, ScriptError> {
         let made = self.construct(constructor, arguments.clone(), None)?;
-        let ta = self.valid_typed(&made)?;
+        let ta = if for_write {
+            self.valid_typed_write(&made)?
+        } else {
+            self.valid_typed(&made)?
+        };
         if arguments.len() == 1
             && let Value::Number(expected) = arguments[0]
             && (element_count(&ta.borrow()) as f64) < expected
@@ -511,6 +551,7 @@ impl ScriptRuntime {
         exemplar: &Value,
         kind: ElementKind,
         arguments: Vec<Value>,
+        for_write: bool,
     ) -> Result<Value, ScriptError> {
         let index = ELEMENT_KINDS
             .iter()
@@ -518,7 +559,7 @@ impl ScriptRuntime {
             .unwrap_or(0);
         let default = self.intrinsics.typed_constructors[index].clone();
         let constructor = self.species_constructor(exemplar, default)?;
-        let made = self.typed_array_create(constructor, arguments)?;
+        let made = self.typed_array_create(constructor, arguments, for_write)?;
         if let Value::TypedArray(ta) = &made
             && ta.borrow().kind.is_bigint() != kind.is_bigint()
         {
@@ -581,6 +622,1156 @@ impl ScriptRuntime {
         Ok(())
     }
 
+    fn apply_typed_prototype(
+        made: &Value,
+        prototype: super::object::ObjectHandle,
+        default_proto: &super::object::ObjectHandle,
+    ) {
+        if !super::object::ObjectHandle::ptr_eq(&prototype, default_proto)
+            && let Value::TypedArray(array) = made
+        {
+            super::typed_object(array)
+                .borrow_mut()
+                .set_prototype(Some(prototype));
+        }
+    }
+
+    #[inline(never)]
+    fn call_typed_ctor(
+        &mut self,
+        kind: ElementKind,
+        arguments: Vec<Value>,
+        new_target: Option<Value>,
+    ) -> Result<Value, ScriptError> {
+        let Some(nt) = new_target else {
+            return Err(self.type_error(format!("Constructor {} requires 'new'", kind.name())));
+        };
+        let proto_index = ELEMENT_KINDS
+            .iter()
+            .position(|(candidate, _)| *candidate == kind)
+            .unwrap_or(0);
+        let default_proto = self.intrinsics.typed_prototypes[proto_index].clone();
+        let first = argument(&arguments, 0);
+        match &first {
+            Value::Bytes(buffer) => {
+                let prototype = self.prototype_from_constructor_or(&nt, &default_proto)?;
+                let offset =
+                    self.coerce_index_u64(argument(&arguments, 1), "typed array offset")?;
+                let elem_size = kind.size() as u64;
+                if !offset.is_multiple_of(elem_size) {
+                    return Err(self.range_error(format!(
+                        "start offset of {} should be a multiple of {}",
+                        kind.name(),
+                        kind.size()
+                    )));
+                }
+                let length = match argument(&arguments, 2) {
+                    Value::Undefined => None,
+                    length => Some(self.coerce_index_u64(length, "typed array length")?),
+                };
+                if buffer.borrow().detached {
+                    return Err(
+                        self.type_error("Cannot construct a typed array on a detached ArrayBuffer")
+                    );
+                }
+                let buffer_length = buffer.borrow().len() as u64;
+                if length.is_none() && buffer.borrow().max.is_some() {
+                    if offset > buffer_length {
+                        return Err(self.range_error(format!(
+                            "Start offset {offset} is outside the bounds of the buffer"
+                        )));
+                    }
+                    let made = new_typed(
+                        kind,
+                        buffer.clone(),
+                        offset as usize,
+                        buffer_length as usize,
+                    );
+                    if let Value::TypedArray(array) = &made {
+                        array.borrow_mut().tracking = true;
+                    }
+                    Self::apply_typed_prototype(&made, prototype, &default_proto);
+                    return Ok(made);
+                }
+                let end = match length {
+                    None => {
+                        if offset > buffer_length
+                            || !(buffer_length - offset).is_multiple_of(elem_size)
+                        {
+                            return Err(self.range_error(format!(
+                                "byte length of {} should be a multiple of {}",
+                                kind.name(),
+                                kind.size()
+                            )));
+                        }
+                        buffer_length
+                    }
+                    Some(length) => {
+                        let Some(byte_len) = length.checked_mul(elem_size) else {
+                            return Err(self.range_error("Invalid typed array length"));
+                        };
+                        let Some(end) = offset.checked_add(byte_len) else {
+                            return Err(self.range_error("Invalid typed array length"));
+                        };
+                        end
+                    }
+                };
+                if offset > buffer_length || end > buffer_length {
+                    return Err(self.range_error("Invalid typed array length"));
+                }
+                let made = new_typed(kind, buffer.clone(), offset as usize, end as usize);
+                Self::apply_typed_prototype(&made, prototype, &default_proto);
+                Ok(made)
+            }
+            Value::TypedArray(_) => {
+                let prototype = self.prototype_from_constructor_or(&nt, &default_proto)?;
+                let source = self.valid_typed(&first)?;
+                if source.borrow().kind.is_bigint() != kind.is_bigint() {
+                    return Err(self.type_error(
+                        "Cannot mix BigInt and other types in TypedArray constructor",
+                    ));
+                }
+                let values = elements(&source.borrow());
+                let made = self.typed_from_values(kind, values)?;
+                Self::apply_typed_prototype(&made, prototype, &default_proto);
+                Ok(made)
+            }
+            Value::Object(_) | Value::Array(_) => {
+                let prototype = self.prototype_from_constructor_or(&nt, &default_proto)?;
+                let iter_method = self.get_property(&first, "@@iterator")?;
+                let values = if !matches!(iter_method, Value::Undefined | Value::Null) {
+                    if !is_callable(&iter_method) {
+                        return Err(self.type_error("Symbol.iterator is not a function"));
+                    }
+                    let iterator = self.call_function(iter_method, first, Vec::new())?;
+                    if super::operations::is_primitive(&iterator) {
+                        return Err(self
+                            .type_error("Result of the Symbol.iterator method is not an object"));
+                    }
+                    let next = self.get_property(&iterator, "next")?;
+                    let mut out = Vec::new();
+                    loop {
+                        let step =
+                            self.call_function(next.clone(), iterator.clone(), Vec::new())?;
+                        if super::operations::is_primitive(&step) {
+                            return Err(self.type_error("Iterator result is not an object"));
+                        }
+                        if super::operations::is_truthy(&self.get_property(&step, "done")?) {
+                            break;
+                        }
+                        out.push(self.get_property(&step, "value")?);
+                    }
+                    out
+                } else {
+                    let len = self.array_like_length(&first)?;
+                    if len > MAX_TYPED_ARRAY_BYTES as u64 {
+                        return Err(self.range_error("Invalid typed array length"));
+                    }
+                    let mut out = Vec::with_capacity(len as usize);
+                    for k in 0..len {
+                        out.push(self.get_property(&first, &k.to_string())?);
+                    }
+                    out
+                };
+                let made = self.typed_from_values(kind, values)?;
+                Self::apply_typed_prototype(&made, prototype, &default_proto);
+                Ok(made)
+            }
+            _ => {
+                let length = self.coerce_index_u64(first, "typed array length")?;
+                let prototype = self.prototype_from_constructor_or(&nt, &default_proto)?;
+                let Some(bytes) = length.checked_mul(kind.size() as u64) else {
+                    return Err(self.range_error("Array buffer allocation failed"));
+                };
+                let buffer = self.allocate_u64(bytes)?;
+                let made = new_typed(kind, buffer, 0, bytes as usize);
+                Self::apply_typed_prototype(&made, prototype, &default_proto);
+                Ok(made)
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn call_typed_read(
+        &mut self,
+        array_method: ArrayMethod,
+        this: Value,
+        arguments: Vec<Value>,
+    ) -> Result<Value, ScriptError> {
+        let array = self.valid_typed(&this)?;
+        let len = element_count(&array.borrow());
+        let first = argument(&arguments, 0);
+        match array_method {
+            ArrayMethod::At => {
+                let n = match first {
+                    Value::Undefined => 0.0,
+                    v => {
+                        let n = self.coerce_number(v)?;
+                        if n.is_nan() { 0.0 } else { n.trunc() }
+                    }
+                };
+                let k = if n >= 0.0 { n } else { len as f64 + n };
+                if k < 0.0 || k >= len as f64 {
+                    return Ok(Value::Undefined);
+                }
+                Ok(read_element(&array.borrow(), k as usize).unwrap_or(Value::Undefined))
+            }
+            ArrayMethod::Includes => {
+                if len == 0 {
+                    return Ok(Value::Bool(false));
+                }
+                let n = match argument(&arguments, 1) {
+                    Value::Undefined => 0.0,
+                    v => {
+                        let n = self.coerce_number(v)?;
+                        if n.is_nan() { 0.0 } else { n.trunc() }
+                    }
+                };
+                if n.is_infinite() && n > 0.0 {
+                    return Ok(Value::Bool(false));
+                }
+                let start = if n < 0.0 {
+                    (len as f64 + n).max(0.0) as usize
+                } else {
+                    n.min(len as f64) as usize
+                };
+                for k in start..len {
+                    let elem = read_element(&array.borrow(), k).unwrap_or(Value::Undefined);
+                    if super::operations::same_value_zero(&first, &elem) {
+                        return Ok(Value::Bool(true));
+                    }
+                }
+                Ok(Value::Bool(false))
+            }
+            ArrayMethod::IndexOf => {
+                if len == 0 {
+                    return Ok(Value::Number(-1.0));
+                }
+                let n = match argument(&arguments, 1) {
+                    Value::Undefined => 0.0,
+                    v => {
+                        let n = self.coerce_number(v)?;
+                        if n.is_nan() { 0.0 } else { n.trunc() }
+                    }
+                };
+                if n.is_infinite() && n > 0.0 {
+                    return Ok(Value::Number(-1.0));
+                }
+                let start = if n < 0.0 {
+                    (len as f64 + n).max(0.0) as usize
+                } else {
+                    n.min(len as f64) as usize
+                };
+                for k in start..len {
+                    if let Some(elem) = read_element(&array.borrow(), k)
+                        && super::operations::strict_equals(&first, &elem)
+                    {
+                        return Ok(Value::Number(k as f64));
+                    }
+                }
+                Ok(Value::Number(-1.0))
+            }
+            ArrayMethod::LastIndexOf => {
+                if len == 0 {
+                    return Ok(Value::Number(-1.0));
+                }
+                let n = if arguments.len() >= 2 {
+                    let n = self.coerce_number(argument(&arguments, 1))?;
+                    if n.is_nan() { 0.0 } else { n.trunc() }
+                } else {
+                    (len - 1) as f64
+                };
+                if n.is_infinite() && n < 0.0 {
+                    return Ok(Value::Number(-1.0));
+                }
+                let k = if n >= 0.0 {
+                    n.min((len - 1) as f64)
+                } else {
+                    len as f64 + n
+                };
+                if k < 0.0 {
+                    return Ok(Value::Number(-1.0));
+                }
+                for i in (0..=k as usize).rev() {
+                    if let Some(elem) = read_element(&array.borrow(), i)
+                        && super::operations::strict_equals(&first, &elem)
+                    {
+                        return Ok(Value::Number(i as f64));
+                    }
+                }
+                Ok(Value::Number(-1.0))
+            }
+            ArrayMethod::Join => {
+                let separator = match first {
+                    Value::Undefined => ",".to_string(),
+                    other => self.coerce_string(other)?,
+                };
+                let mut out = String::new();
+                for k in 0..len {
+                    if k > 0 {
+                        out.push_str(&separator);
+                    }
+                    if let Some(elem) = read_element(&array.borrow(), k) {
+                        out.push_str(&self.coerce_string(elem)?);
+                    }
+                }
+                Ok(Value::String(out.into()))
+            }
+            ArrayMethod::ToLocaleString => {
+                let mut parts = Vec::with_capacity(len);
+                for k in 0..len {
+                    match read_element(&array.borrow(), k) {
+                        None => parts.push(String::new()),
+                        Some(elem) => {
+                            let method = self.get_property(&elem, "toLocaleString")?;
+                            if !is_callable(&method) {
+                                return Err(self.type_error("toLocaleString is not a function"));
+                            }
+                            let formatted = self.call_function(method, elem, arguments.clone())?;
+                            parts.push(self.coerce_string(formatted)?);
+                        }
+                    }
+                }
+                Ok(Value::String(parts.join(",").into()))
+            }
+            ArrayMethod::ForEach
+            | ArrayMethod::Every
+            | ArrayMethod::Some
+            | ArrayMethod::Find
+            | ArrayMethod::FindIndex => {
+                let callback = argument(&arguments, 0);
+                if !is_callable(&callback) {
+                    return Err(self.type_error("TypedArray callback is not a function"));
+                }
+                let this_arg = argument(&arguments, 1);
+                for index in 0..len {
+                    let value = read_element(&array.borrow(), index).unwrap_or(Value::Undefined);
+                    let result = self.call_function(
+                        callback.clone(),
+                        this_arg.clone(),
+                        vec![value.clone(), Value::Number(index as f64), this.clone()],
+                    )?;
+                    let truthy = super::operations::is_truthy(&result);
+                    match array_method {
+                        ArrayMethod::Every if !truthy => return Ok(Value::Bool(false)),
+                        ArrayMethod::Some if truthy => return Ok(Value::Bool(true)),
+                        ArrayMethod::Find if truthy => return Ok(value),
+                        ArrayMethod::FindIndex if truthy => {
+                            return Ok(Value::Number(index as f64));
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(match array_method {
+                    ArrayMethod::Every => Value::Bool(true),
+                    ArrayMethod::Some => Value::Bool(false),
+                    ArrayMethod::FindIndex => Value::Number(-1.0),
+                    _ => Value::Undefined,
+                })
+            }
+            ArrayMethod::FindLast | ArrayMethod::FindLastIndex => {
+                let callback = argument(&arguments, 0);
+                if !is_callable(&callback) {
+                    return Err(self.type_error("TypedArray callback is not a function"));
+                }
+                let this_arg = argument(&arguments, 1);
+                for index in (0..len).rev() {
+                    let value = read_element(&array.borrow(), index).unwrap_or(Value::Undefined);
+                    let result = self.call_function(
+                        callback.clone(),
+                        this_arg.clone(),
+                        vec![value.clone(), Value::Number(index as f64), this.clone()],
+                    )?;
+                    if super::operations::is_truthy(&result) {
+                        return Ok(match array_method {
+                            ArrayMethod::FindLast => value,
+                            _ => Value::Number(index as f64),
+                        });
+                    }
+                }
+                Ok(match array_method {
+                    ArrayMethod::FindLast => Value::Undefined,
+                    _ => Value::Number(-1.0),
+                })
+            }
+            ArrayMethod::Reduce | ArrayMethod::ReduceRight => {
+                let callback = argument(&arguments, 0);
+                if !is_callable(&callback) {
+                    return Err(self.type_error("TypedArray callback is not a function"));
+                }
+                let forward = matches!(array_method, ArrayMethod::Reduce);
+                let mut step = 0usize;
+                let mut accumulator = if arguments.len() >= 2 {
+                    arguments[1].clone()
+                } else {
+                    if len == 0 {
+                        return Err(self.type_error("Reduce of empty array with no initial value"));
+                    }
+                    let first_idx = if forward { 0 } else { len - 1 };
+                    step = 1;
+                    read_element(&array.borrow(), first_idx).unwrap_or(Value::Undefined)
+                };
+                while step < len {
+                    let index = if forward { step } else { len - 1 - step };
+                    step += 1;
+                    let value = read_element(&array.borrow(), index).unwrap_or(Value::Undefined);
+                    accumulator = self.call_function(
+                        callback.clone(),
+                        Value::Undefined,
+                        vec![
+                            accumulator,
+                            value,
+                            Value::Number(index as f64),
+                            this.clone(),
+                        ],
+                    )?;
+                }
+                Ok(accumulator)
+            }
+            _ => {
+                let copy = Self::new_array(elements(&array.borrow()));
+                self.call_array_method(array_method, copy, arguments)
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn call_typed_derive(
+        &mut self,
+        array_method: ArrayMethod,
+        this: Value,
+        arguments: Vec<Value>,
+    ) -> Result<Value, ScriptError> {
+        let array = self.valid_typed(&this)?;
+        let kind = array.borrow().kind;
+        let first = argument(&arguments, 0);
+        match array_method {
+            ArrayMethod::Filter => {
+                let len = element_count(&array.borrow());
+                let callback = argument(&arguments, 0);
+                if !is_callable(&callback) {
+                    return Err(self.type_error("TypedArray callback is not a function"));
+                }
+                let this_arg = argument(&arguments, 1);
+                let mut kept = Vec::new();
+                for index in 0..len {
+                    let value = read_element(&array.borrow(), index).unwrap_or(Value::Undefined);
+                    let res = self.call_function(
+                        callback.clone(),
+                        this_arg.clone(),
+                        vec![value.clone(), Value::Number(index as f64), this.clone()],
+                    )?;
+                    if super::operations::is_truthy(&res) {
+                        kept.push(value);
+                    }
+                }
+                let result = self.typed_array_species_create(
+                    &this,
+                    kind,
+                    vec![Value::Number(kept.len() as f64)],
+                    true,
+                )?;
+                for (index, value) in kept.into_iter().enumerate() {
+                    self.set_index(&result, Value::Number(index as f64), value, true)?;
+                }
+                Ok(result)
+            }
+            ArrayMethod::Map => {
+                let len = element_count(&array.borrow());
+                let callback = argument(&arguments, 0);
+                if !is_callable(&callback) {
+                    return Err(self.type_error("TypedArray callback is not a function"));
+                }
+                let this_arg = argument(&arguments, 1);
+                let result = self.typed_array_species_create(
+                    &this,
+                    kind,
+                    vec![Value::Number(len as f64)],
+                    true,
+                )?;
+                for index in 0..len {
+                    let value = read_element(&array.borrow(), index).unwrap_or(Value::Undefined);
+                    let mapped = self.call_function(
+                        callback.clone(),
+                        this_arg.clone(),
+                        vec![value, Value::Number(index as f64), this.clone()],
+                    )?;
+                    self.set_index(&result, Value::Number(index as f64), mapped, true)?;
+                }
+                Ok(result)
+            }
+            ArrayMethod::Slice => {
+                let len = element_count(&array.borrow());
+                let start = match first {
+                    Value::Undefined => 0.0,
+                    value => self.coerce_number(value)?.trunc(),
+                };
+                let end = match argument(&arguments, 1) {
+                    Value::Undefined => len as f64,
+                    value => self.coerce_number(value)?.trunc(),
+                };
+                let start = relative(if start.is_nan() { 0.0 } else { start }, len);
+                let end = relative(if end.is_nan() { 0.0 } else { end }, len);
+                let count = end.saturating_sub(start);
+                let result = self.typed_array_species_create(
+                    &this,
+                    kind,
+                    vec![Value::Number(count as f64)],
+                    true,
+                )?;
+                if count > 0 {
+                    self.valid_typed(&this)?;
+                    let current_len = element_count(&array.borrow());
+                    let copy_end = end.min(current_len);
+                    for offset in 0..copy_end.saturating_sub(start) {
+                        let value = read_element(&array.borrow(), start + offset)
+                            .unwrap_or(Value::Undefined);
+                        self.set_index(&result, Value::Number(offset as f64), value, true)?;
+                    }
+                }
+                Ok(result)
+            }
+            ArrayMethod::With => {
+                let len = element_count(&array.borrow());
+                let relative_index = match first {
+                    Value::Undefined => 0.0,
+                    v => {
+                        let n = self.coerce_number(v)?;
+                        if n.is_nan() { 0.0 } else { n.trunc() }
+                    }
+                };
+                let actual = if relative_index < 0.0 {
+                    len as f64 + relative_index
+                } else {
+                    relative_index
+                };
+                let value = self.typed_element_value(kind, argument(&arguments, 1))?;
+                let valid = typed_range(&array.borrow()).is_some()
+                    && actual >= 0.0
+                    && actual < element_count(&array.borrow()) as f64;
+                if !valid {
+                    return Err(self.range_error("Invalid index"));
+                }
+                let actual_idx = actual as usize;
+                let buffer = self.allocate(len * kind.size())?;
+                let out_ta = TypedArrayData {
+                    buffer,
+                    start: 0,
+                    end: len * kind.size(),
+                    tracking: false,
+                    kind,
+                    object: None,
+                };
+                for k in 0..len {
+                    let elem = if k == actual_idx {
+                        value.clone()
+                    } else {
+                        let raw = read_element(&array.borrow(), k).unwrap_or(Value::Undefined);
+                        self.typed_element_value(kind, raw)?
+                    };
+                    write_element(&out_ta, k, &elem);
+                }
+                Ok(Value::TypedArray(Rc::new(RefCell::new(out_ta))))
+            }
+            _ => {
+                let copy = Self::new_array(elements(&array.borrow()));
+                // numbers sort numerically in typed arrays
+                let arguments = if matches!(array_method, ArrayMethod::ToSorted)
+                    && matches!(first, Value::Undefined)
+                {
+                    vec![self.numeric_comparator()]
+                } else {
+                    arguments
+                };
+                let result = self.call_array_method(array_method, copy, arguments)?;
+                let values = match result {
+                    Value::Array(values) => values.borrow().to_vec(),
+                    other => vec![other],
+                };
+                self.typed_from_values(kind, values)
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn call_typed_mutate(
+        &mut self,
+        array_method: ArrayMethod,
+        this: Value,
+        arguments: Vec<Value>,
+    ) -> Result<Value, ScriptError> {
+        let first = argument(&arguments, 0);
+        if matches!(array_method, ArrayMethod::Sort)
+            && !matches!(first, Value::Undefined)
+            && !is_callable(&first)
+        {
+            return Err(
+                self.type_error("The comparison function must be either a function or undefined")
+            );
+        }
+        let array = self.valid_typed_write(&this)?;
+        let len = element_count(&array.borrow());
+        match array_method {
+            ArrayMethod::Fill => {
+                let kind = array.borrow().kind;
+                let value = self.typed_element_value(kind, first)?;
+                let start = match argument(&arguments, 1) {
+                    Value::Undefined => 0.0,
+                    v => self.coerce_number(v)?.trunc(),
+                };
+                let end = match argument(&arguments, 2) {
+                    Value::Undefined => len as f64,
+                    v => self.coerce_number(v)?.trunc(),
+                };
+                let start = relative(if start.is_nan() { 0.0 } else { start }, len);
+                let end = relative(if end.is_nan() { 0.0 } else { end }, len);
+                if typed_range(&array.borrow()).is_none() {
+                    return Err(self.type_error(
+                        "Cannot perform %TypedArray%.prototype.fill on a typed array whose buffer is detached or out of bounds",
+                    ));
+                }
+                let current_len = element_count(&array.borrow());
+                let final_end = end.min(current_len);
+                let borrowed = array.borrow();
+                for k in start..final_end {
+                    write_element(&borrowed, k, &value);
+                }
+                Ok(this)
+            }
+            ArrayMethod::CopyWithin => {
+                let to = match first {
+                    Value::Undefined => 0.0,
+                    v => self.coerce_number(v)?.trunc(),
+                };
+                let start = match argument(&arguments, 1) {
+                    Value::Undefined => 0.0,
+                    v => self.coerce_number(v)?.trunc(),
+                };
+                let end = match argument(&arguments, 2) {
+                    Value::Undefined => len as f64,
+                    v => self.coerce_number(v)?.trunc(),
+                };
+                let to = relative(if to.is_nan() { 0.0 } else { to }, len);
+                let start = relative(if start.is_nan() { 0.0 } else { start }, len);
+                let end = relative(if end.is_nan() { 0.0 } else { end }, len);
+                let mut count = end.saturating_sub(start).min(len.saturating_sub(to));
+                if count > 0 {
+                    if typed_range(&array.borrow()).is_none() {
+                        return Err(self.type_error(
+                            "Cannot perform %TypedArray%.prototype.copyWithin on a typed array whose buffer is detached or out of bounds",
+                        ));
+                    }
+                    let current_len = element_count(&array.borrow());
+                    count = count
+                        .min(current_len.saturating_sub(start))
+                        .min(current_len.saturating_sub(to));
+                    if count > 0 {
+                        let borrowed = array.borrow();
+                        let size = borrowed.kind.size();
+                        let src_start = borrowed.start + start * size;
+                        let src_end = src_start + count * size;
+                        let dst_start = borrowed.start + to * size;
+                        borrowed
+                            .buffer
+                            .borrow_mut()
+                            .copy_within(src_start..src_end, dst_start);
+                    }
+                }
+                Ok(this)
+            }
+            ArrayMethod::Reverse => {
+                let borrowed = array.borrow();
+                let size = borrowed.kind.size();
+                let base = borrowed.start;
+                let mut buffer = borrowed.buffer.borrow_mut();
+                for i in 0..(len / 2) {
+                    let lo = base + i * size;
+                    let hi = base + (len - 1 - i) * size;
+                    for b in 0..size {
+                        buffer.swap(lo + b, hi + b);
+                    }
+                }
+                Ok(this)
+            }
+            _ => {
+                let copy = Self::new_array(elements(&array.borrow()));
+                let arguments = if matches!(array_method, ArrayMethod::Sort)
+                    && matches!(first, Value::Undefined)
+                {
+                    vec![self.numeric_comparator()]
+                } else {
+                    arguments
+                };
+                self.call_array_method(array_method, copy.clone(), arguments)?;
+                if let Value::Array(values) = copy {
+                    let values = values.borrow().clone();
+                    for (index, value) in values.into_iter().enumerate() {
+                        self.typed_set(&array, index, value)?;
+                    }
+                }
+                Ok(this)
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn call_typed_buffer(
+        &mut self,
+        method: TypedMethod,
+        this: Value,
+        arguments: Vec<Value>,
+        new_target: Option<Value>,
+    ) -> Result<Value, ScriptError> {
+        use TypedMethod as M;
+        let first = argument(&arguments, 0);
+        match method {
+            M::BufferConstructor | M::SharedBufferConstructor => {
+                let shared = matches!(method, M::SharedBufferConstructor);
+                let Some(nt) = new_target else {
+                    return Err(self.type_error(if shared {
+                        "Constructor SharedArrayBuffer requires 'new'"
+                    } else {
+                        "Constructor ArrayBuffer requires 'new'"
+                    }));
+                };
+                let length = self.coerce_index_u64(first, "array buffer length")?;
+                let options = argument(&arguments, 1);
+                let max = if !super::operations::is_primitive(&options) {
+                    match self.get_property(&options, "maxByteLength")? {
+                        Value::Undefined => None,
+                        max => Some(self.coerce_index_u64(max, "array buffer max length")?),
+                    }
+                } else {
+                    None
+                };
+                if max.is_some_and(|max| length > max) {
+                    return Err(self.range_error(
+                        "Invalid array buffer length: larger than its maxByteLength",
+                    ));
+                }
+                let default_proto = if shared {
+                    self.intrinsics.shared_array_buffer_prototype.clone()
+                } else {
+                    self.intrinsics.array_buffer_prototype.clone()
+                };
+                let prototype = self.prototype_from_constructor_or(&nt, &default_proto)?;
+                if max.is_some_and(|max| max > MAX_TYPED_ARRAY_BYTES as u64) {
+                    return Err(self.range_error("Invalid array buffer max length"));
+                }
+                let buffer = self.allocate_u64(length)?;
+                buffer.borrow_mut().max = max.map(|m| m as usize);
+                if shared {
+                    self.set_buffer_flag(&buffer, super::realm::BUFFER_FLAG_SHARED);
+                }
+                if !super::object::ObjectHandle::ptr_eq(&prototype, &default_proto) {
+                    self.buffer_object(&buffer)
+                        .borrow_mut()
+                        .set_prototype(Some(prototype));
+                }
+                Ok(Value::Bytes(buffer))
+            }
+            M::BufferByteLength => {
+                let buffer = self.this_array_buffer(&this)?;
+                let buffer = buffer.borrow();
+                Ok(Value::Number(if buffer.detached {
+                    0.0
+                } else {
+                    buffer.len() as f64
+                }))
+            }
+            M::BufferMaxByteLength => {
+                let buffer = self.this_array_buffer(&this)?;
+                let buffer = buffer.borrow();
+                Ok(Value::Number(if buffer.detached {
+                    0.0
+                } else {
+                    buffer.max.unwrap_or(buffer.len()) as f64
+                }))
+            }
+            M::BufferResizable => Ok(Value::Bool(
+                self.this_array_buffer(&this)?.borrow().max.is_some(),
+            )),
+            M::BufferDetached => Ok(Value::Bool(
+                self.this_array_buffer(&this)?.borrow().detached,
+            )),
+            M::BufferImmutable => {
+                let buffer = self.this_array_buffer(&this)?;
+                Ok(Value::Bool(self.is_immutable_buffer(&buffer)))
+            }
+            M::BufferResize => {
+                let buffer = self.this_array_buffer(&this)?;
+                let Some(max) = buffer.borrow().max else {
+                    return Err(self.type_error(
+                        "Method ArrayBuffer.prototype.resize called on a fixed-length buffer",
+                    ));
+                };
+                let length = self.coerce_index_u64(first, "array buffer length")?;
+                if buffer.borrow().detached {
+                    return Err(self.type_error("Cannot resize a detached ArrayBuffer"));
+                }
+                if length > max as u64 {
+                    return Err(
+                        self.range_error("ArrayBuffer.prototype.resize: Invalid length parameter")
+                    );
+                }
+                buffer.borrow_mut().resize(length as usize, 0);
+                Ok(Value::Undefined)
+            }
+            M::BufferTransfer(_) | M::BufferTransferImmutable => {
+                let to_immutable = matches!(method, M::BufferTransferImmutable);
+                let keep_resizable = matches!(method, M::BufferTransfer(true));
+                let buffer = self.this_array_buffer(&this)?;
+                let length = match first {
+                    Value::Undefined => buffer.borrow().len() as u64,
+                    value => self.coerce_index_u64(value, "array buffer length")?,
+                };
+                if buffer.borrow().detached {
+                    return Err(self.type_error("Cannot transfer a detached ArrayBuffer"));
+                }
+                if self.is_immutable_buffer(&buffer) {
+                    return Err(self.type_error("Cannot transfer an immutable ArrayBuffer"));
+                }
+                let max = if !to_immutable && keep_resizable {
+                    buffer.borrow().max
+                } else {
+                    None
+                };
+                if max.is_some_and(|max| length > max as u64) {
+                    return Err(self.range_error(
+                        "Invalid array buffer length: larger than its maxByteLength",
+                    ));
+                }
+                if length > MAX_TYPED_ARRAY_BYTES as u64 {
+                    return Err(self.range_error("Array buffer allocation failed"));
+                }
+                let mut bytes = std::mem::take(&mut buffer.borrow_mut().bytes);
+                buffer.borrow_mut().detached = true;
+                bytes.resize(length as usize, 0);
+                let made = Rc::new(RefCell::new(ByteBuffer {
+                    bytes,
+                    max,
+                    detached: false,
+                }));
+                if to_immutable {
+                    self.set_buffer_flag(&made, super::realm::BUFFER_FLAG_IMMUTABLE);
+                }
+                Ok(Value::Bytes(made))
+            }
+            M::BufferIsView => Ok(Value::Bool(
+                matches!(first, Value::TypedArray(_))
+                    || matches!(&first, Value::Object(object) if matches!(object.borrow().class, ObjectClass::DataView(_))),
+            )),
+            M::BufferSlice => {
+                let bytes = self.this_array_buffer(&this)?;
+                if bytes.borrow().detached {
+                    return Err(self.type_error("Cannot slice a detached ArrayBuffer"));
+                }
+                let length = bytes.borrow().len();
+                let start = match first {
+                    Value::Undefined => 0.0,
+                    value => self.coerce_number(value)?.trunc(),
+                };
+                let end = match argument(&arguments, 1) {
+                    Value::Undefined => length as f64,
+                    value => self.coerce_number(value)?.trunc(),
+                };
+                let start = relative(if start.is_nan() { 0.0 } else { start }, length);
+                let end = relative(if end.is_nan() { 0.0 } else { end }, length).max(start);
+                let new_len = end - start;
+                let ctor = self
+                    .species_constructor(&this, self.intrinsics.array_buffer_constructor.clone())?;
+                let made = self.construct(ctor, vec![Value::Number(new_len as f64)], None)?;
+                let Value::Bytes(new_bytes) = &made else {
+                    return Err(
+                        self.type_error("ArrayBuffer species did not return an ArrayBuffer")
+                    );
+                };
+                if self.is_shared_buffer(new_bytes) {
+                    return Err(self.type_error("ArrayBuffer species returned a SharedArrayBuffer"));
+                }
+                if new_bytes.borrow().detached {
+                    return Err(self.type_error("ArrayBuffer species returned a detached buffer"));
+                }
+                if self.is_immutable_buffer(new_bytes) {
+                    return Err(self.type_error("ArrayBuffer species returned an immutable buffer"));
+                }
+                if Rc::ptr_eq(new_bytes, &bytes) {
+                    return Err(self.type_error("ArrayBuffer species returned the same buffer"));
+                }
+                if new_bytes.borrow().len() < new_len {
+                    return Err(self.type_error("ArrayBuffer species returned too small buffer"));
+                }
+                if bytes.borrow().detached {
+                    return Err(self.type_error("Cannot slice a detached ArrayBuffer"));
+                }
+                let src = bytes.borrow();
+                let copy_end = end.min(src.len());
+                let copy_len = copy_end.saturating_sub(start);
+                if copy_len > 0 {
+                    new_bytes.borrow_mut()[..copy_len]
+                        .copy_from_slice(&src[start..start + copy_len]);
+                }
+                Ok(made)
+            }
+            M::BufferSliceImmutable => {
+                let bytes = self.this_array_buffer(&this)?;
+                if bytes.borrow().detached {
+                    return Err(self.type_error("Cannot slice a detached ArrayBuffer"));
+                }
+                let length = bytes.borrow().len();
+                let start = match first {
+                    Value::Undefined => 0.0,
+                    value => self.coerce_number(value)?.trunc(),
+                };
+                let end = match argument(&arguments, 1) {
+                    Value::Undefined => length as f64,
+                    value => self.coerce_number(value)?.trunc(),
+                };
+                let start = relative(if start.is_nan() { 0.0 } else { start }, length);
+                let end = relative(if end.is_nan() { 0.0 } else { end }, length).max(start);
+                let new_len = end - start;
+                if bytes.borrow().detached {
+                    return Err(self.type_error("Cannot slice a detached ArrayBuffer"));
+                }
+                let src = bytes.borrow();
+                if start > src.len() || start + new_len > src.len() {
+                    return Err(self.range_error("ArrayBuffer shrank below slice range"));
+                }
+                let copied = src[start..start + new_len].to_vec();
+                drop(src);
+                let made = Rc::new(RefCell::new(ByteBuffer {
+                    bytes: copied,
+                    max: None,
+                    detached: false,
+                }));
+                self.set_buffer_flag(&made, super::realm::BUFFER_FLAG_IMMUTABLE);
+                Ok(Value::Bytes(made))
+            }
+            M::SharedBufferByteLength => {
+                let buffer = self.this_shared_buffer(&this)?;
+                Ok(Value::Number(buffer.borrow().len() as f64))
+            }
+            M::SharedBufferMaxByteLength => {
+                let buffer = self.this_shared_buffer(&this)?;
+                let buffer = buffer.borrow();
+                Ok(Value::Number(buffer.max.unwrap_or(buffer.len()) as f64))
+            }
+            M::SharedBufferGrowable => Ok(Value::Bool(
+                self.this_shared_buffer(&this)?.borrow().max.is_some(),
+            )),
+            M::SharedBufferGrow => {
+                let buffer = self.this_shared_buffer(&this)?;
+                let Some(max) = buffer.borrow().max else {
+                    return Err(self.type_error(
+                        "Method SharedArrayBuffer.prototype.grow called on a fixed-length buffer",
+                    ));
+                };
+                let length = self.coerce_index_u64(first, "shared array buffer length")?;
+                let current = buffer.borrow().len() as u64;
+                if length < current || length > max as u64 {
+                    return Err(self.range_error(
+                        "SharedArrayBuffer.prototype.grow: Invalid length parameter",
+                    ));
+                }
+                buffer.borrow_mut().resize(length as usize, 0);
+                Ok(Value::Undefined)
+            }
+            M::SharedBufferSlice => {
+                let bytes = self.this_shared_buffer(&this)?;
+                let length = bytes.borrow().len();
+                let start = match first {
+                    Value::Undefined => 0.0,
+                    value => self.coerce_number(value)?.trunc(),
+                };
+                let end = match argument(&arguments, 1) {
+                    Value::Undefined => length as f64,
+                    value => self.coerce_number(value)?.trunc(),
+                };
+                let start = relative(if start.is_nan() { 0.0 } else { start }, length);
+                let end = relative(if end.is_nan() { 0.0 } else { end }, length).max(start);
+                let new_len = end - start;
+                let ctor = self.species_constructor(
+                    &this,
+                    self.intrinsics.shared_array_buffer_constructor.clone(),
+                )?;
+                let made = self.construct(ctor, vec![Value::Number(new_len as f64)], None)?;
+                let Value::Bytes(new_bytes) = &made else {
+                    return Err(self.type_error(
+                        "SharedArrayBuffer species did not return a SharedArrayBuffer",
+                    ));
+                };
+                if !self.is_shared_buffer(new_bytes) {
+                    return Err(self.type_error(
+                        "SharedArrayBuffer species did not return a SharedArrayBuffer",
+                    ));
+                }
+                if Rc::ptr_eq(new_bytes, &bytes) {
+                    return Err(
+                        self.type_error("SharedArrayBuffer species returned the same buffer")
+                    );
+                }
+                if new_bytes.borrow().len() < new_len {
+                    return Err(
+                        self.type_error("SharedArrayBuffer species returned too small buffer")
+                    );
+                }
+                let src = bytes.borrow();
+                let copy_end = end.min(src.len());
+                let copy_len = copy_end.saturating_sub(start);
+                if copy_len > 0 {
+                    new_bytes.borrow_mut()[..copy_len]
+                        .copy_from_slice(&src[start..start + copy_len]);
+                }
+                Ok(made)
+            }
+            _ => unreachable!("non-buffer method"),
+        }
+    }
+
+    #[inline(never)]
+    fn call_typed_view(
+        &mut self,
+        method: TypedMethod,
+        this: Value,
+        arguments: Vec<Value>,
+        new_target: Option<Value>,
+    ) -> Result<Value, ScriptError> {
+        use TypedMethod as M;
+        let first = argument(&arguments, 0);
+        if matches!(method, M::ViewConstructor) {
+            let Some(nt) = new_target else {
+                return Err(self.type_error("Constructor DataView requires 'new'"));
+            };
+            let Value::Bytes(buffer) = &first else {
+                return Err(self
+                    .type_error("First argument to DataView constructor must be an ArrayBuffer"));
+            };
+            let offset = self.coerce_index_u64(argument(&arguments, 1), "DataView offset")?;
+            if buffer.borrow().detached {
+                return Err(
+                    self.type_error("Cannot construct a DataView on a detached ArrayBuffer")
+                );
+            }
+            let buffer_len = buffer.borrow().len() as u64;
+            if offset > buffer_len {
+                return Err(self.range_error("Invalid DataView offset"));
+            }
+            let view_length = match argument(&arguments, 2) {
+                Value::Undefined => None,
+                value => {
+                    let len = self.coerce_index_u64(value, "DataView length")?;
+                    if offset.checked_add(len).is_none_or(|end| end > buffer_len) {
+                        return Err(self.range_error("Invalid DataView length"));
+                    }
+                    Some(len)
+                }
+            };
+            let default_proto = self.intrinsics.data_view_prototype.clone();
+            let prototype = self.prototype_from_constructor_or(&nt, &default_proto)?;
+            if buffer.borrow().detached {
+                return Err(
+                    self.type_error("Cannot construct a DataView on a detached ArrayBuffer")
+                );
+            }
+            let length = buffer.borrow().len() as u64;
+            if offset > length {
+                return Err(self.range_error("Invalid DataView offset"));
+            }
+            let tracking = view_length.is_none() && buffer.borrow().max.is_some();
+            let end = match view_length {
+                None => length,
+                Some(vl) => match offset.checked_add(vl) {
+                    Some(end) if end <= length => end,
+                    _ => return Err(self.range_error("Invalid DataView length")),
+                },
+            };
+            return Ok(Value::Object(new_object(JsObject::with_prototype(
+                Some(prototype),
+                ObjectClass::DataView(Box::new(crate::script::object::DataViewRange {
+                    buffer: buffer.clone(),
+                    start: offset as usize,
+                    end: end as usize,
+                    tracking,
+                })),
+            ))));
+        }
+        let view = match &this {
+            Value::Object(object) => match &object.borrow().class {
+                ObjectClass::DataView(view) => {
+                    Some((view.buffer.clone(), view.start, view.end, view.tracking))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some((buffer, start, end, tracking)) = view else {
+            return Err(self.type_error("this is not a DataView"));
+        };
+        let range = || view_range(&buffer.borrow(), start, end, tracking, 1);
+        let out_of_bounds = "Cannot read a DataView whose buffer is detached or out of bounds";
+        match method {
+            M::ViewBuffer => Ok(Value::Bytes(buffer)),
+            M::ViewByteLength | M::ViewByteOffset => match range() {
+                Some((start, end)) => Ok(Value::Number(if matches!(method, M::ViewByteLength) {
+                    end - start
+                } else {
+                    start
+                } as f64)),
+                None => Err(self.type_error(out_of_bounds)),
+            },
+            M::ViewGet(kind) | M::ViewSet(kind) => {
+                if matches!(method, M::ViewSet(_)) && self.is_immutable_buffer(&buffer) {
+                    return Err(self.type_error(
+                        "Cannot write to a DataView backed by an immutable ArrayBuffer",
+                    ));
+                }
+                let offset = self.coerce_index_u64(first, "offset")?;
+                let size = kind.size();
+                let converted = match method {
+                    M::ViewSet(_) => Some(self.typed_element_value(kind, argument(&arguments, 1))?),
+                    _ => None,
+                };
+                let Some((start, end)) = range() else {
+                    return Err(self.type_error(out_of_bounds));
+                };
+                let Some(end_pos) = (start as u64)
+                    .checked_add(offset)
+                    .and_then(|p| p.checked_add(size as u64))
+                else {
+                    return Err(self.range_error("Offset is outside the bounds of the DataView"));
+                };
+                if end_pos > end as u64 {
+                    return Err(self.range_error("Offset is outside the bounds of the DataView"));
+                }
+                let little = super::operations::is_truthy(&argument(
+                    &arguments,
+                    if matches!(method, M::ViewGet(_)) {
+                        1
+                    } else {
+                        2
+                    },
+                ));
+                let position = start + offset as usize;
+                if let M::ViewGet(_) = method {
+                    let mut bytes = buffer.borrow()[position..position + size].to_vec();
+                    if !little {
+                        bytes.reverse();
+                    }
+                    Ok(kind.read_value(&bytes))
+                } else {
+                    let converted = converted.expect("converted above");
+                    let mut bytes = kind.encode_value(&converted);
+                    if !little {
+                        bytes.reverse();
+                    }
+                    buffer.borrow_mut()[position..position + size].copy_from_slice(&bytes);
+                    Ok(Value::Undefined)
+                }
+            }
+            _ => unreachable!("matched above"),
+        }
+    }
+
     pub(super) fn call_typed(
         &mut self,
         method: TypedMethod,
@@ -592,130 +1783,7 @@ impl ScriptRuntime {
         let first = argument(&arguments, 0);
         match method {
             M::Text(method) => self.call_uint8_text(method, this, arguments),
-            M::Constructor(kind) => {
-                if new_target.is_none() {
-                    return Err(
-                        self.type_error(format!("Constructor {} requires 'new'", kind.name()))
-                    );
-                }
-                match &first {
-                    Value::Bytes(buffer) => {
-                        let offset =
-                            self.index_argument(argument(&arguments, 1), "typed array offset")?;
-                        if offset % kind.size() != 0 {
-                            return Err(self.range_error(format!(
-                                "start offset of {} should be a multiple of {}",
-                                kind.name(),
-                                kind.size()
-                            )));
-                        }
-                        let length = match argument(&arguments, 2) {
-                            Value::Undefined => None,
-                            length => Some(self.index_argument(length, "typed array length")?),
-                        };
-                        if buffer.borrow().detached {
-                            return Err(self.type_error(
-                                "Cannot construct a typed array on a detached ArrayBuffer",
-                            ));
-                        }
-                        let buffer_length = buffer.borrow().len();
-                        if length.is_none() && buffer.borrow().max.is_some() {
-                            if offset > buffer_length {
-                                return Err(self.range_error(format!(
-                                    "Start offset {offset} is outside the bounds of the buffer"
-                                )));
-                            }
-                            let array = new_typed(kind, buffer.clone(), offset, buffer_length);
-                            if let Value::TypedArray(array) = &array {
-                                array.borrow_mut().tracking = true;
-                            }
-                            return Ok(array);
-                        }
-                        let end = match length {
-                            None => {
-                                if (buffer_length - offset.min(buffer_length)) % kind.size() != 0 {
-                                    return Err(self.range_error(format!(
-                                        "byte length of {} should be a multiple of {}",
-                                        kind.name(),
-                                        kind.size()
-                                    )));
-                                }
-                                buffer_length
-                            }
-                            Some(length) => {
-                                let Some(byte_len) = length.checked_mul(kind.size()) else {
-                                    return Err(self.range_error("Invalid typed array length"));
-                                };
-                                let Some(end) = offset.checked_add(byte_len) else {
-                                    return Err(self.range_error("Invalid typed array length"));
-                                };
-                                end
-                            }
-                        };
-                        if offset > buffer_length || end > buffer_length {
-                            return Err(self.range_error("Invalid typed array length"));
-                        }
-                        Ok(new_typed(kind, buffer.clone(), offset, end))
-                    }
-                    Value::TypedArray(_) => {
-                        let source = self.valid_typed(&first)?;
-                        if source.borrow().kind.is_bigint() != kind.is_bigint() {
-                            return Err(self.type_error(
-                                "Cannot mix BigInt and other types in TypedArray constructor",
-                            ));
-                        }
-                        let values = elements(&source.borrow());
-                        self.typed_from_values(kind, values)
-                    }
-                    Value::Object(_) | Value::Array(_) => {
-                        let iter_method = self.get_property(&first, "@@iterator")?;
-                        let values = if !matches!(iter_method, Value::Undefined | Value::Null) {
-                            if !is_callable(&iter_method) {
-                                return Err(self.type_error("Symbol.iterator is not a function"));
-                            }
-                            let iterator = self.call_function(iter_method, first, Vec::new())?;
-                            if super::operations::is_primitive(&iterator) {
-                                return Err(self.type_error(
-                                    "Result of the Symbol.iterator method is not an object",
-                                ));
-                            }
-                            let next = self.get_property(&iterator, "next")?;
-                            let mut out = Vec::new();
-                            loop {
-                                let step =
-                                    self.call_function(next.clone(), iterator.clone(), Vec::new())?;
-                                if super::operations::is_primitive(&step) {
-                                    return Err(self.type_error("Iterator result is not an object"));
-                                }
-                                if self.get_property(&step, "done")?.truthy() {
-                                    break;
-                                }
-                                out.push(self.get_property(&step, "value")?);
-                            }
-                            out
-                        } else {
-                            let len = self.array_like_length(&first)?;
-                            if len > MAX_TYPED_ARRAY_BYTES as u64 {
-                                return Err(self.range_error("Invalid typed array length"));
-                            }
-                            let mut out = Vec::with_capacity(len as usize);
-                            for k in 0..len {
-                                out.push(self.get_property(&first, &k.to_string())?);
-                            }
-                            out
-                        };
-                        self.typed_from_values(kind, values)
-                    }
-                    _ => {
-                        let length = self.index_argument(first, "typed array length")?;
-                        let Some(bytes) = length.checked_mul(kind.size()) else {
-                            return Err(self.range_error("Array buffer allocation failed"));
-                        };
-                        let buffer = self.allocate(bytes)?;
-                        Ok(new_typed(kind, buffer, 0, bytes))
-                    }
-                }
-            }
+            M::Constructor(kind) => self.call_typed_ctor(kind, arguments, new_target),
             M::AbstractConstructor => {
                 Err(self.type_error("Abstract class TypedArray not directly constructable"))
             }
@@ -724,7 +1792,7 @@ impl ScriptRuntime {
                     return Err(self.type_error("TypedArray.of called on non-constructor"));
                 }
                 let len = arguments.len();
-                let made = self.typed_array_create(this, vec![Value::Number(len as f64)])?;
+                let made = self.typed_array_create(this, vec![Value::Number(len as f64)], true)?;
                 for (index, value) in arguments.into_iter().enumerate() {
                     self.set_index(&made, Value::Number(index as f64), value, true)?;
                 }
@@ -762,13 +1830,14 @@ impl ScriptRuntime {
                         if super::operations::is_primitive(&step) {
                             return Err(self.type_error("Iterator result is not an object"));
                         }
-                        if self.get_property(&step, "done")?.truthy() {
+                        if super::operations::is_truthy(&self.get_property(&step, "done")?) {
                             break;
                         }
                         values.push(self.get_property(&step, "value")?);
                     }
                     let len = values.len();
-                    let target = self.typed_array_create(this, vec![Value::Number(len as f64)])?;
+                    let target =
+                        self.typed_array_create(this, vec![Value::Number(len as f64)], true)?;
                     for (k, value) in values.into_iter().enumerate() {
                         let mapped = if mapping {
                             self.call_function(
@@ -785,7 +1854,8 @@ impl ScriptRuntime {
                 }
                 let array_like = self.coerce_object(first)?;
                 let len = self.array_like_length(&array_like)?;
-                let target = self.typed_array_create(this, vec![Value::Number(len as f64)])?;
+                let target =
+                    self.typed_array_create(this, vec![Value::Number(len as f64)], true)?;
                 for k in 0..len {
                     let value = self.get_property(&array_like, &k.to_string())?;
                     let mapped = if mapping {
@@ -824,6 +1894,11 @@ impl ScriptRuntime {
             }),
             M::Set => {
                 let array = self.this_typed(&this)?;
+                if self.is_immutable_buffer(&array.borrow().buffer) {
+                    return Err(self.type_error(
+                        "Cannot perform %TypedArray%.prototype.set on an immutable ArrayBuffer",
+                    ));
+                }
                 let target_offset = match argument(&arguments, 1) {
                     Value::Undefined => 0.0,
                     v => {
@@ -911,7 +1986,7 @@ impl ScriptRuntime {
                         Value::Number((end - begin) as f64),
                     ]
                 };
-                self.typed_array_species_create(&this, kind, args)
+                self.typed_array_species_create(&this, kind, args, false)
             }
             M::Values | M::Keys | M::Entries => {
                 self.valid_typed(&this)?;
@@ -931,574 +2006,33 @@ impl ScriptRuntime {
                     ObjectClass::ArrayIterator(Rc::new(RefCell::new(iteration))),
                 ))))
             }
-            M::Read(array_method) => {
-                let array = self.valid_typed(&this)?;
-                let len = element_count(&array.borrow());
-                match array_method {
-                    ArrayMethod::ForEach
-                    | ArrayMethod::Every
-                    | ArrayMethod::Some
-                    | ArrayMethod::Find
-                    | ArrayMethod::FindIndex => {
-                        let callback = argument(&arguments, 0);
-                        if !is_callable(&callback) {
-                            return Err(self.type_error("TypedArray callback is not a function"));
-                        }
-                        let this_arg = argument(&arguments, 1);
-                        for index in 0..len {
-                            let value =
-                                read_element(&array.borrow(), index).unwrap_or(Value::Undefined);
-                            let result = self.call_function(
-                                callback.clone(),
-                                this_arg.clone(),
-                                vec![value.clone(), Value::Number(index as f64), this.clone()],
-                            )?;
-                            match array_method {
-                                ArrayMethod::Every if !result.truthy() => {
-                                    return Ok(Value::Bool(false));
-                                }
-                                ArrayMethod::Some if result.truthy() => {
-                                    return Ok(Value::Bool(true));
-                                }
-                                ArrayMethod::Find if result.truthy() => return Ok(value),
-                                ArrayMethod::FindIndex if result.truthy() => {
-                                    return Ok(Value::Number(index as f64));
-                                }
-                                _ => {}
-                            }
-                        }
-                        Ok(match array_method {
-                            ArrayMethod::Every => Value::Bool(true),
-                            ArrayMethod::Some => Value::Bool(false),
-                            ArrayMethod::FindIndex => Value::Number(-1.0),
-                            _ => Value::Undefined,
-                        })
-                    }
-                    ArrayMethod::FindLast | ArrayMethod::FindLastIndex => {
-                        let callback = argument(&arguments, 0);
-                        if !is_callable(&callback) {
-                            return Err(self.type_error("TypedArray callback is not a function"));
-                        }
-                        let this_arg = argument(&arguments, 1);
-                        for index in (0..len).rev() {
-                            let value =
-                                read_element(&array.borrow(), index).unwrap_or(Value::Undefined);
-                            let result = self.call_function(
-                                callback.clone(),
-                                this_arg.clone(),
-                                vec![value.clone(), Value::Number(index as f64), this.clone()],
-                            )?;
-                            if result.truthy() {
-                                return Ok(match array_method {
-                                    ArrayMethod::FindLast => value,
-                                    _ => Value::Number(index as f64),
-                                });
-                            }
-                        }
-                        Ok(match array_method {
-                            ArrayMethod::FindLast => Value::Undefined,
-                            _ => Value::Number(-1.0),
-                        })
-                    }
-                    ArrayMethod::Reduce | ArrayMethod::ReduceRight => {
-                        let callback = argument(&arguments, 0);
-                        if !is_callable(&callback) {
-                            return Err(self.type_error("TypedArray callback is not a function"));
-                        }
-                        let forward = matches!(array_method, ArrayMethod::Reduce);
-                        let mut step = 0usize;
-                        let mut accumulator = if arguments.len() >= 2 {
-                            arguments[1].clone()
-                        } else {
-                            if len == 0 {
-                                return Err(
-                                    self.type_error("Reduce of empty array with no initial value")
-                                );
-                            }
-                            let first_idx = if forward { 0 } else { len - 1 };
-                            step = 1;
-                            read_element(&array.borrow(), first_idx).unwrap_or(Value::Undefined)
-                        };
-                        while step < len {
-                            let index = if forward { step } else { len - 1 - step };
-                            step += 1;
-                            let value =
-                                read_element(&array.borrow(), index).unwrap_or(Value::Undefined);
-                            accumulator = self.call_function(
-                                callback.clone(),
-                                Value::Undefined,
-                                vec![
-                                    accumulator,
-                                    value,
-                                    Value::Number(index as f64),
-                                    this.clone(),
-                                ],
-                            )?;
-                        }
-                        Ok(accumulator)
-                    }
-                    _ => {
-                        let copy = Self::new_array(elements(&array.borrow()));
-                        self.call_array_method(array_method, copy, arguments)
-                    }
-                }
-            }
-            M::Derive(array_method) => {
-                let array = self.valid_typed(&this)?;
-                let kind = array.borrow().kind;
-                match array_method {
-                    ArrayMethod::Filter => {
-                        let len = element_count(&array.borrow());
-                        let callback = argument(&arguments, 0);
-                        if !is_callable(&callback) {
-                            return Err(self.type_error("TypedArray callback is not a function"));
-                        }
-                        let this_arg = argument(&arguments, 1);
-                        let mut kept = Vec::new();
-                        for index in 0..len {
-                            let value =
-                                read_element(&array.borrow(), index).unwrap_or(Value::Undefined);
-                            let selected = self
-                                .call_function(
-                                    callback.clone(),
-                                    this_arg.clone(),
-                                    vec![value.clone(), Value::Number(index as f64), this.clone()],
-                                )?
-                                .truthy();
-                            if selected {
-                                kept.push(value);
-                            }
-                        }
-                        let result = self.typed_array_species_create(
-                            &this,
-                            kind,
-                            vec![Value::Number(kept.len() as f64)],
-                        )?;
-                        for (index, value) in kept.into_iter().enumerate() {
-                            self.set_index(&result, Value::Number(index as f64), value, true)?;
-                        }
-                        Ok(result)
-                    }
-                    ArrayMethod::Map => {
-                        let len = element_count(&array.borrow());
-                        let callback = argument(&arguments, 0);
-                        if !is_callable(&callback) {
-                            return Err(self.type_error("TypedArray callback is not a function"));
-                        }
-                        let this_arg = argument(&arguments, 1);
-                        let result = self.typed_array_species_create(
-                            &this,
-                            kind,
-                            vec![Value::Number(len as f64)],
-                        )?;
-                        for index in 0..len {
-                            let value =
-                                read_element(&array.borrow(), index).unwrap_or(Value::Undefined);
-                            let mapped = self.call_function(
-                                callback.clone(),
-                                this_arg.clone(),
-                                vec![value, Value::Number(index as f64), this.clone()],
-                            )?;
-                            self.set_index(&result, Value::Number(index as f64), mapped, true)?;
-                        }
-                        Ok(result)
-                    }
-                    ArrayMethod::Slice => {
-                        let len = element_count(&array.borrow());
-                        let start = match first {
-                            Value::Undefined => 0.0,
-                            value => self.coerce_number(value)?.trunc(),
-                        };
-                        let end = match argument(&arguments, 1) {
-                            Value::Undefined => len as f64,
-                            value => self.coerce_number(value)?.trunc(),
-                        };
-                        let start = relative(if start.is_nan() { 0.0 } else { start }, len);
-                        let end = relative(if end.is_nan() { 0.0 } else { end }, len);
-                        let count = end.saturating_sub(start);
-                        let result = self.typed_array_species_create(
-                            &this,
-                            kind,
-                            vec![Value::Number(count as f64)],
-                        )?;
-                        if count > 0 {
-                            self.valid_typed(&this)?;
-                            let current_len = element_count(&array.borrow());
-                            let copy_end = end.min(current_len);
-                            for offset in 0..copy_end.saturating_sub(start) {
-                                let value = read_element(&array.borrow(), start + offset)
-                                    .unwrap_or(Value::Undefined);
-                                self.set_index(&result, Value::Number(offset as f64), value, true)?;
-                            }
-                        }
-                        Ok(result)
-                    }
-                    ArrayMethod::With => {
-                        let len = element_count(&array.borrow());
-                        let relative_index = match first {
-                            Value::Undefined => 0.0,
-                            v => {
-                                let n = self.coerce_number(v)?;
-                                if n.is_nan() { 0.0 } else { n.trunc() }
-                            }
-                        };
-                        let actual = if relative_index < 0.0 {
-                            len as f64 + relative_index
-                        } else {
-                            relative_index
-                        };
-                        let value = self.typed_element_value(kind, argument(&arguments, 1))?;
-                        if actual < 0.0 || actual >= len as f64 {
-                            return Err(self.range_error("Invalid index"));
-                        }
-                        let current_len = element_count(&array.borrow());
-                        if typed_range(&array.borrow()).is_none() || actual >= current_len as f64 {
-                            return Err(self.range_error("Invalid index"));
-                        }
-                        let mut values = elements(&array.borrow());
-                        values.resize(
-                            len,
-                            if kind.is_bigint() {
-                                Value::BigInt(Rc::new(super::bigint::BigInt::from_i64(0)))
-                            } else {
-                                Value::Number(0.0)
-                            },
-                        );
-                        values[actual as usize] = value;
-                        self.typed_from_values(kind, values)
-                    }
-                    _ => {
-                        let copy = Self::new_array(elements(&array.borrow()));
-                        // numbers sort numerically in typed arrays
-                        let arguments = if matches!(array_method, ArrayMethod::ToSorted)
-                            && matches!(first, Value::Undefined)
-                        {
-                            vec![self.numeric_comparator()]
-                        } else {
-                            arguments
-                        };
-                        let result = self.call_array_method(array_method, copy, arguments)?;
-                        let values = match result {
-                            Value::Array(values) => values.borrow().to_vec(),
-                            other => vec![other],
-                        };
-                        self.typed_from_values(kind, values)
-                    }
-                }
-            }
-            M::Mutate(array_method) => {
-                let array = self.valid_typed(&this)?;
-                let copy = Self::new_array(elements(&array.borrow()));
-                let mut arguments = if matches!(array_method, ArrayMethod::Sort)
-                    && matches!(first, Value::Undefined)
-                {
-                    vec![self.numeric_comparator()]
-                } else {
-                    arguments
-                };
-                if matches!(array_method, ArrayMethod::Fill) {
-                    let kind = array.borrow().kind;
-                    let value = self.typed_element_value(kind, first)?;
-                    match arguments.first_mut() {
-                        Some(slot) => *slot = value,
-                        None => arguments.push(value),
-                    }
-                }
-                self.call_array_method(array_method, copy.clone(), arguments)?;
-                // fill coerces its arguments first, which may have shrunk the buffer
-                if matches!(array_method, ArrayMethod::Fill)
-                    && typed_range(&array.borrow()).is_none()
-                {
-                    return Err(self.type_error(
-                        "Cannot perform %TypedArray%.prototype.fill on a typed array whose buffer is detached or out of bounds",
-                    ));
-                }
-                if let Value::Array(values) = copy {
-                    let values = values.borrow().clone();
-                    for (index, value) in values.into_iter().enumerate() {
-                        self.typed_set(&array, index, value)?;
-                    }
-                }
-                Ok(this)
-            }
-            M::BufferConstructor => {
-                if new_target.is_none() {
-                    return Err(self.type_error("Constructor ArrayBuffer requires 'new'"));
-                }
-                let length = self.index_argument(first, "array buffer length")?;
-                let options = argument(&arguments, 1);
-                let max = match &options {
-                    Value::Object(_) => match self.get_property(&options, "maxByteLength")? {
-                        Value::Undefined => None,
-                        max => Some(self.index_argument(max, "array buffer max length")?),
-                    },
-                    _ => None,
-                };
-                if max.is_some_and(|max| length > max) {
-                    return Err(self.range_error(
-                        "Invalid array buffer length: larger than its maxByteLength",
-                    ));
-                }
-                if max.is_some_and(|max| max > MAX_TYPED_ARRAY_BYTES) {
-                    return Err(self.range_error("Invalid array buffer max length"));
-                }
-                let buffer = self.allocate(length)?;
-                buffer.borrow_mut().max = max;
-                Ok(Value::Bytes(buffer))
-            }
-            M::BufferMaxByteLength => {
-                let buffer = self.this_buffer(&this)?;
-                let buffer = buffer.borrow();
-                Ok(Value::Number(if buffer.detached {
-                    0.0
-                } else {
-                    buffer.max.unwrap_or(buffer.len()) as f64
-                }))
-            }
-            M::BufferResizable => Ok(Value::Bool(self.this_buffer(&this)?.borrow().max.is_some())),
-            M::BufferDetached => Ok(Value::Bool(self.this_buffer(&this)?.borrow().detached)),
-            M::BufferResize => {
-                let buffer = self.this_buffer(&this)?;
-                let Some(max) = buffer.borrow().max else {
-                    return Err(self.type_error(
-                        "Method ArrayBuffer.prototype.resize called on a fixed-length buffer",
-                    ));
-                };
-                let length = self.index_argument(first, "array buffer length")?;
-                if buffer.borrow().detached {
-                    return Err(self.type_error("Cannot resize a detached ArrayBuffer"));
-                }
-                if length > max {
-                    return Err(
-                        self.range_error("ArrayBuffer.prototype.resize: Invalid length parameter")
-                    );
-                }
-                buffer.borrow_mut().resize(length, 0);
-                Ok(Value::Undefined)
-            }
-            M::BufferTransfer(keep_resizable) => {
-                let buffer = self.this_buffer(&this)?;
-                let length = match first {
-                    Value::Undefined => buffer.borrow().len(),
-                    value => self.index_argument(value, "array buffer length")?,
-                };
-                if buffer.borrow().detached {
-                    return Err(self.type_error("Cannot transfer a detached ArrayBuffer"));
-                }
-                let max = if keep_resizable {
-                    buffer.borrow().max
-                } else {
-                    None
-                };
-                if max.is_some_and(|max| length > max) {
-                    return Err(self.range_error(
-                        "Invalid array buffer length: larger than its maxByteLength",
-                    ));
-                }
-                if length > MAX_TYPED_ARRAY_BYTES {
-                    return Err(self.range_error("Array buffer allocation failed"));
-                }
-                let mut bytes = std::mem::take(&mut buffer.borrow_mut().bytes);
-                buffer.borrow_mut().detached = true;
-                bytes.resize(length, 0);
-                Ok(Value::Bytes(Rc::new(RefCell::new(ByteBuffer {
-                    bytes,
-                    max,
-                    detached: false,
-                }))))
-            }
-            M::BufferIsView => Ok(Value::Bool(
-                matches!(first, Value::TypedArray(_))
-                    || matches!(&first, Value::Object(object) if matches!(object.borrow().class, ObjectClass::DataView(_))),
-            )),
-            M::BufferByteLength => match &this {
-                Value::Bytes(bytes) => Ok(Value::Number(bytes.borrow().len() as f64)),
-                _ => Err(self.type_error("this is not an ArrayBuffer")),
-            },
-            M::BufferSlice => {
-                let Value::Bytes(bytes) = &this else {
-                    return Err(self.type_error("this is not an ArrayBuffer"));
-                };
-                if bytes.borrow().detached {
-                    return Err(self.type_error("Cannot slice a detached ArrayBuffer"));
-                }
-                let length = bytes.borrow().len();
-                let start = match first {
-                    Value::Undefined => 0.0,
-                    value => self.coerce_number(value)?.trunc(),
-                };
-                let end = match argument(&arguments, 1) {
-                    Value::Undefined => length as f64,
-                    value => self.coerce_number(value)?.trunc(),
-                };
-                let start = relative(if start.is_nan() { 0.0 } else { start }, length);
-                let end = relative(if end.is_nan() { 0.0 } else { end }, length).max(start);
-                let new_len = end - start;
-                let ctor = self
-                    .species_constructor(&this, self.intrinsics.array_buffer_constructor.clone())?;
-                let made = self.construct(ctor, vec![Value::Number(new_len as f64)], None)?;
-                let Value::Bytes(new_bytes) = &made else {
-                    return Err(
-                        self.type_error("ArrayBuffer species did not return an ArrayBuffer")
-                    );
-                };
-                if new_bytes.borrow().detached {
-                    return Err(self.type_error("ArrayBuffer species returned a detached buffer"));
-                }
-                if Rc::ptr_eq(new_bytes, bytes) {
-                    return Err(self.type_error("ArrayBuffer species returned the same buffer"));
-                }
-                if new_bytes.borrow().len() < new_len {
-                    return Err(self.type_error("ArrayBuffer species returned too small buffer"));
-                }
-                if bytes.borrow().detached {
-                    return Err(self.type_error("Cannot slice a detached ArrayBuffer"));
-                }
-                let src = bytes.borrow();
-                let copy_end = end.min(src.len());
-                let copy_len = copy_end.saturating_sub(start);
-                if copy_len > 0 {
-                    new_bytes.borrow_mut()[..copy_len]
-                        .copy_from_slice(&src[start..start + copy_len]);
-                }
-                Ok(made)
-            }
-            M::ViewConstructor => {
-                let Some(nt) = new_target else {
-                    return Err(self.type_error("Constructor DataView requires 'new'"));
-                };
-                let Value::Bytes(buffer) = &first else {
-                    return Err(self.type_error(
-                        "First argument to DataView constructor must be an ArrayBuffer",
-                    ));
-                };
-                let offset = self.index_argument(argument(&arguments, 1), "DataView offset")?;
-                if buffer.borrow().detached {
-                    return Err(
-                        self.type_error("Cannot construct a DataView on a detached ArrayBuffer")
-                    );
-                }
-                let buffer_len = buffer.borrow().len();
-                if offset > buffer_len {
-                    return Err(self.range_error("Invalid DataView offset"));
-                }
-                let view_length = match argument(&arguments, 2) {
-                    Value::Undefined => None,
-                    value => {
-                        let len = self.index_argument(value, "DataView length")?;
-                        if offset.checked_add(len).is_none_or(|end| end > buffer_len) {
-                            return Err(self.range_error("Invalid DataView length"));
-                        }
-                        Some(len)
-                    }
-                };
-                let default_proto = self.intrinsics.data_view_prototype.clone();
-                let prototype = self.prototype_from_constructor_or(&nt, &default_proto)?;
-                if buffer.borrow().detached {
-                    return Err(
-                        self.type_error("Cannot construct a DataView on a detached ArrayBuffer")
-                    );
-                }
-                let length = buffer.borrow().len();
-                if offset > length {
-                    return Err(self.range_error("Invalid DataView offset"));
-                }
-                let tracking = view_length.is_none() && buffer.borrow().max.is_some();
-                let end = match view_length {
-                    None => length,
-                    Some(vl) => match offset.checked_add(vl) {
-                        Some(end) if end <= length => end,
-                        _ => return Err(self.range_error("Invalid DataView length")),
-                    },
-                };
-                Ok(Value::Object(new_object(JsObject::with_prototype(
-                    Some(prototype),
-                    ObjectClass::DataView(Box::new(crate::script::object::DataViewRange {
-                        buffer: buffer.clone(),
-                        start: offset,
-                        end,
-                        tracking,
-                    })),
-                ))))
-            }
-            M::ViewBuffer
+            M::Read(array_method) => self.call_typed_read(array_method, this, arguments),
+            M::Derive(array_method) => self.call_typed_derive(array_method, this, arguments),
+            M::Mutate(array_method) => self.call_typed_mutate(array_method, this, arguments),
+            M::BufferConstructor
+            | M::BufferIsView
+            | M::BufferByteLength
+            | M::BufferMaxByteLength
+            | M::BufferResizable
+            | M::BufferDetached
+            | M::BufferImmutable
+            | M::BufferResize
+            | M::BufferTransfer(_)
+            | M::BufferTransferImmutable
+            | M::BufferSlice
+            | M::BufferSliceImmutable
+            | M::SharedBufferConstructor
+            | M::SharedBufferByteLength
+            | M::SharedBufferMaxByteLength
+            | M::SharedBufferGrowable
+            | M::SharedBufferGrow
+            | M::SharedBufferSlice => self.call_typed_buffer(method, this, arguments, new_target),
+            M::ViewConstructor
+            | M::ViewBuffer
             | M::ViewByteLength
             | M::ViewByteOffset
             | M::ViewGet(_)
-            | M::ViewSet(_) => {
-                let view = match &this {
-                    Value::Object(object) => match &object.borrow().class {
-                        ObjectClass::DataView(view) => {
-                            Some((view.buffer.clone(), view.start, view.end, view.tracking))
-                        }
-                        _ => None,
-                    },
-                    _ => None,
-                };
-                let Some((buffer, start, end, tracking)) = view else {
-                    return Err(self.type_error("this is not a DataView"));
-                };
-                let range = || view_range(&buffer.borrow(), start, end, tracking, 1);
-                let out_of_bounds =
-                    "Cannot read a DataView whose buffer is detached or out of bounds";
-                match method {
-                    M::ViewBuffer => Ok(Value::Bytes(buffer)),
-                    M::ViewByteLength | M::ViewByteOffset => match range() {
-                        Some((start, end)) => {
-                            Ok(Value::Number(if matches!(method, M::ViewByteLength) {
-                                end - start
-                            } else {
-                                start
-                            } as f64))
-                        }
-                        None => Err(self.type_error(out_of_bounds)),
-                    },
-                    M::ViewGet(kind) | M::ViewSet(kind) => {
-                        let offset = self.index_argument(first, "offset")?;
-                        let size = kind.size();
-                        let converted = match method {
-                            M::ViewSet(_) => {
-                                Some(self.typed_element_value(kind, argument(&arguments, 1))?)
-                            }
-                            _ => None,
-                        };
-                        let Some((start, end)) = range() else {
-                            return Err(self.type_error(out_of_bounds));
-                        };
-                        if start + offset + size > end {
-                            return Err(
-                                self.range_error("Offset is outside the bounds of the DataView")
-                            );
-                        }
-                        let little = argument(
-                            &arguments,
-                            if matches!(method, M::ViewGet(_)) {
-                                1
-                            } else {
-                                2
-                            },
-                        )
-                        .truthy();
-                        let position = start + offset;
-                        if let M::ViewGet(_) = method {
-                            let mut bytes = buffer.borrow()[position..position + size].to_vec();
-                            if !little {
-                                bytes.reverse();
-                            }
-                            Ok(kind.read_value(&bytes))
-                        } else {
-                            let converted = converted.expect("converted above");
-                            let mut bytes = kind.encode_value(&converted);
-                            if !little {
-                                bytes.reverse();
-                            }
-                            buffer.borrow_mut()[position..position + size].copy_from_slice(&bytes);
-                            Ok(Value::Undefined)
-                        }
-                    }
-                    _ => unreachable!("matched above"),
-                }
-            }
+            | M::ViewSet(_) => self.call_typed_view(method, this, arguments, new_target),
         }
     }
 
@@ -1694,6 +2228,54 @@ mod tests {
         assert_eq!(
             document.borrow().element_text_content(out).as_deref(),
             Some("15,16|TypeError|true|true|true|RangeError|TypeError|true|2|4")
+        );
+    }
+
+    #[test]
+    fn shared_immutable_buffers_and_typed_array_prototype_set() {
+        let document =
+            crate::dom::Document::parse(r#"<p id="out"></p>"#).expect("document should parse");
+        let document = Rc::new(RefCell::new(document));
+        let mut runtime = ScriptRuntime::new(document.clone());
+        runtime
+            .execute(
+                r#"
+                const seen = [];
+                const sab = new SharedArrayBuffer(4, { maxByteLength: 8 });
+                seen.push(sab.byteLength, sab.maxByteLength, sab.growable, Object.prototype.toString.call(sab));
+                sab.grow(8);
+                seen.push(sab.byteLength);
+                try { ArrayBuffer.prototype.slice.call(sab); } catch (e) { seen.push(e.name); }
+                const ab = new ArrayBuffer(4);
+                new Uint8Array(ab).set([1, 2, 3, 4]);
+                const imm = ab.transferToImmutable();
+                seen.push(ab.detached, ab.immutable, imm.immutable, imm.byteLength);
+                const iv = new Uint8Array(imm);
+                const d0 = Object.getOwnPropertyDescriptor(iv, 0);
+                seen.push(d0.value, d0.writable, d0.configurable);
+                try { iv.fill(9); } catch (e) { seen.push(e.name); }
+                try { new DataView(imm).setUint8(0, 1); } catch (e) { seen.push(e.name); }
+                const sliced = imm.sliceToImmutable(1, 3);
+                seen.push(sliced.immutable, new Uint8Array(sliced).join());
+                const ta = new Uint8Array([10, 20]);
+                const child = Object.create(ta);
+                let coerced = 0;
+                const val = { valueOf() { coerced++; return 7; } };
+                child[0] = val;
+                child[5] = val;
+                seen.push(ta[0], child[0] === val, Object.prototype.hasOwnProperty.call(child, "5"), coerced);
+                seen.push(new DataView(new Uint8Array([0, 0, 0, 0, 0, 0, 0, 255]).buffer).getBigInt64(0, 0n));
+                seen.push(Uint8Array.prototype.toString === Array.prototype.toString);
+                document.getElementById("out").textContent = seen.join("|");
+                "#,
+            )
+            .expect("script should run");
+        let out = document.borrow().find_element_by_id("out").unwrap();
+        assert_eq!(
+            document.borrow().element_text_content(out).as_deref(),
+            Some(
+                "4|8|true|[object SharedArrayBuffer]|8|TypeError|true|false|true|4|1|false|false|TypeError|TypeError|true|2,3|10|true|false|0|255|true"
+            )
         );
     }
 }

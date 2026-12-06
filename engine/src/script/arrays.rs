@@ -922,6 +922,13 @@ impl ScriptRuntime {
                         }
                     }
                 }
+                ObjectClass::TypedArrayProto(array) => {
+                    let len = super::typed::element_count(&array.borrow()) as u64;
+                    let upper = len.min(max);
+                    if min < upper {
+                        indices.extend(min..upper);
+                    }
+                }
                 _ => {}
             }
             for key in borrowed.ordered_keys() {

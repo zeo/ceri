@@ -1168,7 +1168,7 @@ extern "sysv64" fn helper_drop_in_place(ptr: *mut Value) {
 }
 
 extern "sysv64" fn helper_truthy_slow(ptr: *const Value) -> u32 {
-    unsafe { u32::from((*ptr).truthy()) }
+    unsafe { u32::from(super::operations::is_truthy(&*ptr)) }
 }
 
 extern "sysv64" fn helper_read_binding(slot_ptr: *const Value, out: *mut Value) -> u32 {
@@ -2023,8 +2023,15 @@ extern "sysv64" fn helper_step_op(run: *mut JitRun, op_pc: usize, refresh_scopes
         let frame_floor = (*run).ctx.frame_floor;
         let heap = &*(*run).ctx.heap;
         let op = *rt.frames.get_unchecked(top).code.ops.get_unchecked(op_pc);
-        if matches!(op, Op::EndFinally) {
-            // keep returning function's executable page alive if EndFinally finishes the frame
+        let is_tail_call = matches!(
+            op,
+            Op::TailCallMethod(_)
+                | Op::TailCallMethodSpread
+                | Op::TailCallEval(_)
+                | Op::TailCallEvalSpread
+        );
+        if matches!(op, Op::EndFinally) || is_tail_call {
+            // keep returning function's executable page alive if the op finishes the frame
             (*run).prev_code = Some(rt.frames.get_unchecked(top).code.clone());
         }
         let next_pc = op_pc + 1;
@@ -2044,7 +2051,10 @@ extern "sysv64" fn helper_step_op(run: *mut JitRun, op_pc: usize, refresh_scopes
                 STATUS_DONE
             }
             Ok(None) => {
-                if rt.frames.len() != frames_before || rt.frames.get_unchecked(top).pc != next_pc {
+                if is_tail_call
+                    || rt.frames.len() != frames_before
+                    || rt.frames.get_unchecked(top).pc != next_pc
+                {
                     try_dispatch_top(run, rt)
                 } else {
                     sync_to_jit(run, rt, refresh_scopes != 0);
@@ -2155,38 +2165,54 @@ unsafe fn helper_call_native(
             let callee_at = arg_start - 1;
             let return_base = callee_at - usize::from(is_method);
             let stack_ptr = ctx.stack_ptr;
-            match &*stack_ptr.add(callee_at) {
-                Value::Builtin(b) if matches!(b.as_ref(), Builtin::ArrayIsArray) => {
-                    let is_arr = if count_usize == 0 {
-                        Some(false)
-                    } else {
-                        match &*stack_ptr.add(arg_start) {
-                            Value::Array(_) => Some(true),
-                            Value::Object(obj) => heap
-                                .object_ref(obj)
-                                .is_some_and(|o| !matches!(o.class, ObjectClass::Proxy(_)))
-                                .then_some(false),
-                            other
-                                if other.is_copy()
-                                    || matches!(other, Value::String(_) | Value::Element(_)) =>
-                            {
-                                Some(false)
+            let is_array_is_array = match &*stack_ptr.add(callee_at) {
+                Value::Builtin(b) if matches!(b.as_ref(), Builtin::ArrayIsArray) => true,
+                Value::Object(obj) => heap.object_ref(obj).is_some_and(|o| {
+                    matches!(
+                        &o.class,
+                        ObjectClass::Native(n) if matches!(n.as_ref(), Native::ArrayIsArray)
+                    )
+                }),
+                _ => false,
+            };
+            if is_array_is_array {
+                let rt = &*ctx.rt;
+                let is_arr = if count_usize == 0 {
+                    Some(false)
+                } else {
+                    match &*stack_ptr.add(arg_start) {
+                        Value::Array(_) => Some(true),
+                        Value::Object(obj) => {
+                            if ObjectHandle::ptr_eq(obj, &rt.intrinsics.array_prototype) {
+                                Some(true)
+                            } else {
+                                heap.object_ref(obj)
+                                    .is_some_and(|o| !matches!(o.class, ObjectClass::Proxy(_)))
+                                    .then_some(false)
                             }
-                            _ => None,
                         }
-                    };
-                    if let Some(is_arr) = is_arr {
-                        for i in return_base..sp_len {
-                            let slot = stack_ptr.add(i);
-                            if !(*slot).is_copy() {
-                                drop_value_slow(std::ptr::read(slot));
-                            }
+                        other
+                            if other.is_copy()
+                                || matches!(other, Value::String(_) | Value::Element(_)) =>
+                        {
+                            Some(false)
                         }
-                        std::ptr::write(stack_ptr.add(return_base), Value::Bool(is_arr));
-                        ctx.sp = stack_ptr.add(return_base + 1);
-                        return STATUS_OK;
+                        _ => None,
                     }
+                };
+                if let Some(is_arr) = is_arr {
+                    for i in return_base..sp_len {
+                        let slot = stack_ptr.add(i);
+                        if !(*slot).is_copy() {
+                            drop_value_slow(std::ptr::read(slot));
+                        }
+                    }
+                    std::ptr::write(stack_ptr.add(return_base), Value::Bool(is_arr));
+                    ctx.sp = stack_ptr.add(return_base + 1);
+                    return STATUS_OK;
                 }
+            }
+            match &*stack_ptr.add(callee_at) {
                 Value::Object(obj) if is_method => {
                     if let Some(borrowed) = heap.object_ref(obj)
                         && let ObjectClass::Native(native) = &borrowed.class

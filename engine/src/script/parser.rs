@@ -65,7 +65,10 @@ struct Context {
     allow_new_target: bool,
     in_async: bool,
     in_generator: bool,
+    disallow_yield_expr: bool,
+    disallow_await_expr: bool,
     in_class_field: bool,
+    disallow_arguments: bool,
     // a class static block reserves await up to the next function, arrow parameters included
     in_static_block: bool,
     allow_super_call: bool,
@@ -80,6 +83,8 @@ pub(super) struct Parser<'a> {
     position: usize,
     previous_end: usize,
     context: Context,
+    // active labels enclosing the current statement within the current function/script
+    labels: Vec<Name>,
     // the context of the first call of a name eval in the function being parsed
     eval_context: Option<EvalContext>,
 }
@@ -185,15 +190,7 @@ fn assign_operator(punct: &str) -> Option<AssignOperator> {
 
 // property keys written as numbers use the number's canonical string
 pub(super) fn number_key(value: f64) -> Name {
-    if value.is_finite() && value.fract() == 0.0 && value.abs() < 1e21 {
-        format!("{}", value as i128).into()
-    } else if value.is_nan() {
-        "NaN".into()
-    } else if value.is_infinite() {
-        if value > 0.0 { "Infinity" } else { "-Infinity" }.into()
-    } else {
-        format!("{value}").into()
-    }
+    super::operations::number_to_string(value).into()
 }
 
 // the hidden bindings a block with using declarations disposes through, names no script can write
@@ -280,6 +277,7 @@ impl<'a> Parser<'a> {
             position: 0,
             previous_end: 0,
             context: Context::default(),
+            labels: Vec::new(),
             eval_context: None,
         }
     }
@@ -764,7 +762,7 @@ impl<'a> Parser<'a> {
             self.consume_semicolon()?;
             return Ok(Stmt::Declaration { kind, declarators });
         }
-        self.parse_statement()
+        self.parse_statement_in(false, !self.context.strict)
     }
 
     // Some(true) at "await using" and Some(false) at "using" when a name follows on the same
@@ -788,7 +786,10 @@ impl<'a> Parser<'a> {
                     (!RESERVED.contains(&name.as_str())
                         || matches!(name.as_str(), "yield" | "await"))
                         && name != "let"
-                        && !(for_head && name == "of")
+                        && !(for_head
+                            && !asynchronous
+                            && name == "of"
+                            && !matches!(self.peek_at(at + 1)?.kind, TokenKind::Punct("=")))
                 }
                 _ => false,
             };
@@ -810,6 +811,21 @@ impl<'a> Parser<'a> {
         })
     }
 
+    fn check_lexical_target(&self, target: &Pattern, offset: usize) -> Result<(), ScriptError> {
+        let mut names = Vec::new();
+        bound_names(target, &mut names);
+        for name in names {
+            if &*name == "let" {
+                return Err(ScriptError {
+                    offset,
+                    message: "let is disallowed as a lexically bound name".to_string(),
+                    name: "SyntaxError".to_string(),
+                });
+            }
+        }
+        Ok(())
+    }
+
     fn parse_declarators(
         &mut self,
         kind: DeclarationKind,
@@ -817,7 +833,11 @@ impl<'a> Parser<'a> {
     ) -> Result<Vec<Declarator>, ScriptError> {
         let mut declarators = Vec::new();
         loop {
+            let target_start = self.offset()?;
             let target = self.parse_binding_target()?;
+            if kind != DeclarationKind::Var {
+                self.check_lexical_target(&target, target_start)?;
+            }
             let init = if self.eat_punct("=")? {
                 Some(self.parse_assignment(allow_in)?)
             } else {
@@ -837,10 +857,14 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_statement(&mut self) -> Result<Stmt, ScriptError> {
-        self.parse_statement_in(false)
+        self.parse_statement_in(false, false)
     }
 
-    fn parse_statement_in(&mut self, allow_sloppy_function: bool) -> Result<Stmt, ScriptError> {
+    fn parse_statement_in(
+        &mut self,
+        allow_sloppy_function: bool,
+        allow_labelled_function: bool,
+    ) -> Result<Stmt, ScriptError> {
         let kind = self.peek_kind()?;
         match kind {
             TokenKind::Punct("{") => {
@@ -997,10 +1021,21 @@ impl<'a> Parser<'a> {
                 }
                 _ if matches!(self.peek_punct_at(1)?, Some(":")) && !self.is_reserved(&word) => {
                     let label: Name = word.into();
+                    if self.labels.contains(&label) {
+                        return Err(
+                            self.error_here(format!("label '{label}' has already been declared"))
+                        );
+                    }
                     self.advance()?;
                     self.advance()?;
-                    let body = Box::new(self.parse_statement_in(!self.context.strict)?);
-                    Ok(Stmt::Labeled { label, body })
+                    self.labels.push(label.clone());
+                    let body =
+                        self.parse_statement_in(allow_labelled_function, allow_labelled_function);
+                    self.labels.pop();
+                    Ok(Stmt::Labeled {
+                        label,
+                        body: Box::new(body?),
+                    })
                 }
                 _ => self.parse_expression_statement(),
             },
@@ -1008,10 +1043,21 @@ impl<'a> Parser<'a> {
                 if matches!(self.peek_punct_at(1)?, Some(":")) && !self.is_reserved(&word) =>
             {
                 let label: Name = word.into();
+                if self.labels.contains(&label) {
+                    return Err(
+                        self.error_here(format!("label '{label}' has already been declared"))
+                    );
+                }
                 self.advance()?;
                 self.advance()?;
-                let body = Box::new(self.parse_statement_in(!self.context.strict)?);
-                Ok(Stmt::Labeled { label, body })
+                self.labels.push(label.clone());
+                let body =
+                    self.parse_statement_in(allow_labelled_function, allow_labelled_function);
+                self.labels.pop();
+                Ok(Stmt::Labeled {
+                    label,
+                    body: Box::new(body?),
+                })
             }
             _ => self.parse_expression_statement(),
         }
@@ -1042,9 +1088,9 @@ impl<'a> Parser<'a> {
         let test = self.parse_expression(true)?;
         self.expect_punct(")")?;
         let allow_fun = !self.context.strict;
-        let consequent = Box::new(self.parse_statement_in(allow_fun)?);
+        let consequent = Box::new(self.parse_statement_in(allow_fun, false)?);
         let alternate = if self.eat_word("else")? {
-            Some(Box::new(self.parse_statement_in(allow_fun)?))
+            Some(Box::new(self.parse_statement_in(allow_fun, false)?))
         } else {
             None
         };
@@ -1053,6 +1099,35 @@ impl<'a> Parser<'a> {
             consequent,
             alternate,
         })
+    }
+
+    fn check_for_lexical(
+        &self,
+        names: &[Name],
+        body: &Stmt,
+        offset: usize,
+    ) -> Result<(), ScriptError> {
+        let mut seen = HashSet::default();
+        for name in names {
+            if &**name == "let" {
+                return Err(ScriptError {
+                    offset,
+                    message: "let is disallowed as a lexically bound name".to_string(),
+                    name: "SyntaxError".to_string(),
+                });
+            }
+            if !seen.insert(name.clone()) {
+                return Err(self.declaration_error(name, offset));
+            }
+        }
+        let mut vars = Vec::new();
+        collect_var_names_in(body, &mut vars);
+        for var in vars {
+            if seen.contains(&var) {
+                return Err(self.declaration_error(&var, offset));
+            }
+        }
+        Ok(())
     }
 
     fn parse_for(&mut self) -> Result<Stmt, ScriptError> {
@@ -1124,21 +1199,28 @@ impl<'a> Parser<'a> {
                 declarators: using_declarators(declarators, asynchronous),
             })
         } else if self.is_word("var")? || self.is_word("const")? || self.is_let_declaration()? {
+            let decl_start = self.offset()?;
             let kind = match self.advance()?.kind {
                 TokenKind::Identifier(word) if word == "var" => DeclarationKind::Var,
                 TokenKind::Identifier(word) if word == "const" => DeclarationKind::Const,
                 _ => DeclarationKind::Let,
             };
             let target = self.parse_binding_target()?;
+            if kind != DeclarationKind::Var {
+                self.check_lexical_target(&target, decl_start)?;
+            }
             if self.is_word("of")? || self.is_word("in")? {
                 let left = ForHead::Declaration { kind, target };
-                return self.parse_for_in_of(left, is_await);
+                return self.parse_for_in_of(left, is_await, decl_start);
             }
             let mut declarators = vec![Declarator {
                 target,
                 init: if self.eat_punct("=")? {
                     Some(self.parse_assignment(false)?)
                 } else {
+                    if kind == DeclarationKind::Const {
+                        return Err(self.error_here("a const declaration needs an initializer"));
+                    }
                     None
                 },
             }];
@@ -1148,10 +1230,33 @@ impl<'a> Parser<'a> {
             Some(ForInit::Declaration { kind, declarators })
         } else {
             let start = self.offset()?;
+            let start_pos = self.position;
+            let bare_async = !is_await
+                && matches!(self.peek_kind()?, TokenKind::Identifier(ref w) if w == "async")
+                && self.is_word_at(1, "of")?
+                && (self.peek_at(1)?.newline_before
+                    || !matches!(self.peek_at(2)?.kind, TokenKind::Punct("=>")));
+            if bare_async {
+                return Err(
+                    self.error_here("the left-hand side of a for-of loop may not be 'async'")
+                );
+            }
             let expression = self.parse_expression(false)?;
             if self.is_word("of")? || self.is_word("in")? {
-                let target = self.to_pattern(expression, start)?;
-                return self.parse_for_in_of(ForHead::Target(target), is_await);
+                if matches!(expression, Expr::Object(_) | Expr::Array(_))
+                    && matches!(
+                        self.tokens.get(start_pos).map(|t| &t.kind),
+                        Some(TokenKind::Punct("("))
+                    )
+                {
+                    return Err(ScriptError {
+                        offset: start,
+                        message: "invalid assignment target".to_string(),
+                        name: "SyntaxError".to_string(),
+                    });
+                }
+                let target = self.to_pattern(expression, start, false)?;
+                return self.parse_for_in_of(ForHead::Target(target), is_await, start);
             }
             Some(ForInit::Expression(expression))
         };
@@ -1168,7 +1273,20 @@ impl<'a> Parser<'a> {
             Some(self.parse_expression(true)?)
         };
         self.expect_punct(")")?;
+        let body_start = self.offset()?;
         let body = Box::new(self.parse_statement()?);
+        if let Some(ForInit::Declaration {
+            kind,
+            ref declarators,
+        }) = init
+            && kind != DeclarationKind::Var
+        {
+            let mut names = Vec::new();
+            for declarator in declarators {
+                bound_names(&declarator.target, &mut names);
+            }
+            self.check_for_lexical(&names, &body, body_start)?;
+        }
         let statement = Stmt::For {
             init,
             test,
@@ -1181,11 +1299,31 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_for_in_of(&mut self, left: ForHead, is_await: bool) -> Result<Stmt, ScriptError> {
-        if self.eat_word("of")? {
-            let right = self.parse_assignment(true)?;
-            self.expect_punct(")")?;
-            let body = Box::new(self.parse_statement()?);
+    fn parse_for_in_of(
+        &mut self,
+        left: ForHead,
+        is_await: bool,
+        head_offset: usize,
+    ) -> Result<Stmt, ScriptError> {
+        let is_of = self.eat_word("of")?;
+        if !is_of {
+            self.expect_word("in")?;
+        }
+        let right = if is_of {
+            self.parse_assignment(true)?
+        } else {
+            self.parse_expression(true)?
+        };
+        self.expect_punct(")")?;
+        let body = Box::new(self.parse_statement()?);
+        if let ForHead::Declaration { kind, ref target } = left
+            && kind != DeclarationKind::Var
+        {
+            let mut names = Vec::new();
+            bound_names(target, &mut names);
+            self.check_for_lexical(&names, &body, head_offset)?;
+        }
+        if is_of {
             Ok(Stmt::ForOf {
                 left,
                 right,
@@ -1193,10 +1331,6 @@ impl<'a> Parser<'a> {
                 is_await,
             })
         } else {
-            self.expect_word("in")?;
-            let right = self.parse_expression(true)?;
-            self.expect_punct(")")?;
-            let body = Box::new(self.parse_statement()?);
             Ok(Stmt::ForIn { left, right, body })
         }
     }
@@ -1367,7 +1501,12 @@ impl<'a> Parser<'a> {
     }
 
     // reinterprets an expression as an assignment target, for destructuring assignment
-    fn to_pattern(&self, expression: Expr, offset: usize) -> Result<Pattern, ScriptError> {
+    fn to_pattern(
+        &self,
+        expression: Expr,
+        offset: usize,
+        allow_default: bool,
+    ) -> Result<Pattern, ScriptError> {
         let invalid = || ScriptError {
             offset,
             message: "invalid assignment target".to_string(),
@@ -1394,7 +1533,7 @@ impl<'a> Parser<'a> {
                 operator: AssignOperator::Assign,
                 target,
                 value,
-            } => Pattern::Default {
+            } if allow_default => Pattern::Default {
                 target,
                 default: value,
             },
@@ -1406,10 +1545,10 @@ impl<'a> Parser<'a> {
                     match element {
                         ArrayElement::Hole => patterns.push(None),
                         ArrayElement::Item(item) => {
-                            patterns.push(Some(self.to_pattern(item, offset)?))
+                            patterns.push(Some(self.to_pattern(item, offset, true)?))
                         }
                         ArrayElement::Spread(item) if index + 1 == count => {
-                            rest = Some(Box::new(self.to_pattern(item, offset)?));
+                            rest = Some(Box::new(self.to_pattern(item, offset, false)?));
                         }
                         ArrayElement::Spread(_) => return Err(invalid()),
                     }
@@ -1426,12 +1565,12 @@ impl<'a> Parser<'a> {
                 for (index, property) in properties.into_iter().enumerate() {
                     match property {
                         ObjectProperty::Value(key, value) => {
-                            patterns.push((key, self.to_pattern(value, offset)?));
+                            patterns.push((key, self.to_pattern(value, offset, true)?));
                         }
                         ObjectProperty::Prototype(value) => {
                             patterns.push((
                                 PropertyKey::Static("__proto__".into()),
-                                self.to_pattern(value, offset)?,
+                                self.to_pattern(value, offset, true)?,
                             ));
                         }
                         ObjectProperty::CoverInit(name, default) => {
@@ -1447,7 +1586,7 @@ impl<'a> Parser<'a> {
                             ));
                         }
                         ObjectProperty::Spread(value) if index + 1 == count => {
-                            rest = Some(Box::new(self.to_pattern(value, offset)?));
+                            rest = Some(Box::new(self.to_pattern(value, offset, false)?));
                         }
                         _ => return Err(invalid()),
                     }
@@ -1483,6 +1622,7 @@ impl<'a> Parser<'a> {
             return self.parse_yield(allow_in);
         }
         let start = self.offset()?;
+        let start_pos = self.position;
         let left = self.parse_conditional(allow_in)?;
         let operator = match self.peek_kind()? {
             TokenKind::Punct(punct) => assign_operator(punct),
@@ -1492,7 +1632,29 @@ impl<'a> Parser<'a> {
             return Ok(left);
         };
         let target = if operator == AssignOperator::Assign {
-            self.to_pattern(left, start)?
+            let parenthesized = matches!(
+                self.tokens.get(start_pos).map(|t| &t.kind),
+                Some(TokenKind::Punct("("))
+            );
+            if parenthesized && matches!(left, Expr::Object(_) | Expr::Array(_)) {
+                return Err(ScriptError {
+                    offset: start,
+                    message: "invalid assignment target".to_string(),
+                    name: "SyntaxError".to_string(),
+                });
+            }
+            if parenthesized && let Expr::Identifier(ref name) = left {
+                if self.context.strict && (&**name == "eval" || &**name == "arguments") {
+                    return Err(ScriptError {
+                        offset: start,
+                        message: "invalid assignment target".to_string(),
+                        name: "SyntaxError".to_string(),
+                    });
+                }
+                Pattern::Expression(Box::new(left))
+            } else {
+                self.to_pattern(left, start, false)?
+            }
         } else {
             match left {
                 Expr::Identifier(_)
@@ -1505,7 +1667,7 @@ impl<'a> Parser<'a> {
                 | Expr::PrivateMember {
                     optional: false, ..
                 }
-                | Expr::SuperMember(_) => self.to_pattern(left, start)?,
+                | Expr::SuperMember(_) => self.to_pattern(left, start, false)?,
                 _ => {
                     return Err(ScriptError {
                         offset: start,
@@ -1527,6 +1689,9 @@ impl<'a> Parser<'a> {
     fn parse_yield(&mut self, allow_in: bool) -> Result<Expr, ScriptError> {
         if self.context.in_class_field {
             return Err(self.error_here("yield is not valid in a class field"));
+        }
+        if self.context.disallow_yield_expr {
+            return Err(self.error_here("yield expression is not valid in formal parameters"));
         }
         self.advance()?;
         if self.newline_before_current()? {
@@ -1606,6 +1771,8 @@ impl<'a> Parser<'a> {
             self.advance()?;
             self.context.in_async = true;
         }
+        self.context.disallow_yield_expr = self.context.in_generator;
+        self.context.disallow_await_expr = self.context.in_async;
         let attempt = self.parse_formal_parameters();
         let arrow_follows = match &attempt {
             Ok(_) => self.is_punct("=>")? && !self.newline_before_current()?,
@@ -1634,9 +1801,13 @@ impl<'a> Parser<'a> {
         outer_eval: Option<EvalContext>,
     ) -> Result<Expr, ScriptError> {
         let saved = self.context;
+        let saved_labels = std::mem::take(&mut self.labels);
         self.context.in_async = is_async;
         self.context.in_static_block = false;
+        self.context.in_class_field = false;
         self.context.in_generator = false;
+        self.context.disallow_yield_expr = false;
+        self.context.disallow_await_expr = false;
         self.context.in_function = true;
         let body = if self.eat_punct("{")? {
             let (body, strict, has_use_strict) = self.parse_body_with_directives(false)?;
@@ -1659,6 +1830,7 @@ impl<'a> Parser<'a> {
         };
         let strict = self.context.strict;
         self.context = saved;
+        self.labels = saved_labels;
         let eval_context = std::mem::replace(&mut self.eval_context, outer_eval);
         Ok(Expr::Function(Rc::new(FunctionNode {
             name: None,
@@ -1709,6 +1881,9 @@ impl<'a> Parser<'a> {
 
     fn parse_binary(&mut self, minimum: Precedence, allow_in: bool) -> Result<Expr, ScriptError> {
         let mut left = if let TokenKind::PrivateName(name) = self.peek_kind()? {
+            if !allow_in || minimum.rank() >= Precedence::Relational.rank() {
+                return Err(self.error_here("unexpected private identifier"));
+            }
             // "#field in object" checks for a private name
             self.advance()?;
             self.expect_word("in")?;
@@ -1720,6 +1895,8 @@ impl<'a> Parser<'a> {
         } else {
             self.parse_unary()?
         };
+        let mut has_and_or = false;
+        let mut has_coalesce = false;
         loop {
             let kind = self.peek_kind()?;
             let Some((precedence, operator)) = binary_operator(&kind, allow_in) else {
@@ -1730,6 +1907,17 @@ impl<'a> Parser<'a> {
                 if !(precedence == Precedence::Exponent && minimum == Precedence::Exponent) {
                     return Ok(left);
                 }
+            }
+            if (precedence == Precedence::Coalesce && has_and_or)
+                || (matches!(precedence, Precedence::LogicalOr | Precedence::LogicalAnd)
+                    && (has_coalesce || minimum == Precedence::Coalesce))
+            {
+                return Err(self.error_here("cannot mix ?? with && or || without parentheses"));
+            }
+            if precedence == Precedence::Coalesce {
+                has_coalesce = true;
+            } else if matches!(precedence, Precedence::LogicalOr | Precedence::LogicalAnd) {
+                has_and_or = true;
             }
             self.advance()?;
             let next_minimum = if precedence == Precedence::Exponent {
@@ -1768,6 +1956,11 @@ impl<'a> Parser<'a> {
             {
                 if self.context.in_class_field {
                     return Err(self.error_here("await is not valid in a class field"));
+                }
+                if self.context.disallow_await_expr {
+                    return Err(
+                        self.error_here("await expression is not valid in formal parameters")
+                    );
                 }
                 self.advance()?;
                 let argument = self.parse_unary()?;
@@ -1811,8 +2004,17 @@ impl<'a> Parser<'a> {
 
     fn check_update_target(&self, target: Expr, offset: usize) -> Result<Expr, ScriptError> {
         match target {
-            Expr::Identifier(_)
-            | Expr::Member {
+            Expr::Identifier(ref name) => {
+                if self.context.strict && (&**name == "eval" || &**name == "arguments") {
+                    return Err(ScriptError {
+                        offset,
+                        message: "invalid update target in strict mode".to_string(),
+                        name: "SyntaxError".to_string(),
+                    });
+                }
+                Ok(target)
+            }
+            Expr::Member {
                 optional: false, ..
             }
             | Expr::Index {
@@ -2051,12 +2253,23 @@ impl<'a> Parser<'a> {
 
     fn parse_import_expression(&mut self) -> Result<Expr, ScriptError> {
         self.advance()?;
+        let mut source_phase = false;
         if self.eat_punct(".")? {
-            self.expect_word("meta")?;
-            if !self.context.module {
-                return Err(self.error_here("import.meta is only valid in a module"));
+            if self.is_word("meta")? {
+                self.advance()?;
+                if !self.context.module {
+                    return Err(self.error_here("import.meta is only valid in a module"));
+                }
+                return Ok(Expr::ImportMeta);
             }
-            return Ok(Expr::ImportMeta);
+            if self.is_word("source")? {
+                self.advance()?;
+                source_phase = true;
+            } else if self.is_word("defer")? {
+                self.advance()?;
+            } else {
+                return Err(self.error_here("expected meta, source, or defer after import."));
+            }
         }
         self.expect_punct("(")?;
         let specifier = Box::new(self.parse_assignment(true)?);
@@ -2068,7 +2281,11 @@ impl<'a> Parser<'a> {
             None
         };
         self.expect_punct(")")?;
-        Ok(Expr::DynamicImport { specifier, options })
+        Ok(Expr::DynamicImport {
+            specifier,
+            options,
+            source_phase,
+        })
     }
 
     fn parse_tagged_template(&mut self, tag: Expr) -> Result<Expr, ScriptError> {
@@ -2222,6 +2439,9 @@ impl<'a> Parser<'a> {
                     Err(self.error_here(format!("unexpected keyword {word}")))
                 }
                 _ => {
+                    if self.context.disallow_arguments && word == "arguments" {
+                        return Err(self.error_here("arguments is not valid here"));
+                    }
                     self.advance()?;
                     Ok(Expr::Identifier(word.into()))
                 }
@@ -2229,6 +2449,9 @@ impl<'a> Parser<'a> {
             TokenKind::EscapedIdentifier(word) => {
                 if self.is_reserved(&word) {
                     return Err(self.error_here(format!("unexpected escaped keyword {word}")));
+                }
+                if self.context.disallow_arguments && word == "arguments" {
+                    return Err(self.error_here("arguments is not valid here"));
                 }
                 self.advance()?;
                 Ok(Expr::Identifier(word.into()))
@@ -2362,6 +2585,9 @@ impl<'a> Parser<'a> {
                 if let Some(name) = shorthand_name
                     && matches!(self.peek_punct_at(1)?, Some("," | "}" | "="))
                 {
+                    if self.context.disallow_arguments && name == "arguments" {
+                        return Err(self.error_here("arguments is not valid here"));
+                    }
                     self.advance()?;
                     let name: Name = name.into();
                     if self.eat_punct("=")? {
@@ -2468,13 +2694,17 @@ impl<'a> Parser<'a> {
         super_call: bool,
     ) -> Result<Rc<FunctionNode>, ScriptError> {
         let saved = self.context;
+        let saved_labels = std::mem::take(&mut self.labels);
         let outer_eval = self.eval_context.take();
         self.context.in_async = is_async;
         self.context.in_static_block = false;
         self.context.in_generator = is_generator;
+        self.context.disallow_yield_expr = is_generator;
+        self.context.disallow_await_expr = is_async;
         self.context.in_function = true;
         self.context.allow_new_target = true;
         self.context.in_class_field = false;
+        self.context.disallow_arguments = false;
         if kind != FunctionKind::Normal {
             self.context.allow_super_member = true;
         } else {
@@ -2483,6 +2713,8 @@ impl<'a> Parser<'a> {
         }
         self.context.allow_super_call = super_call;
         let (params, rest) = self.parse_formal_parameters()?;
+        self.context.disallow_yield_expr = false;
+        self.context.disallow_await_expr = false;
         self.expect_punct("{")?;
         let (body, strict, has_use_strict) = self.parse_body_with_directives(false)?;
         self.expect_punct("}")?;
@@ -2497,6 +2729,7 @@ impl<'a> Parser<'a> {
         )?;
         let body = with_using(body);
         self.context = saved;
+        self.labels = saved_labels;
         let eval_context = std::mem::replace(&mut self.eval_context, outer_eval);
         Ok(Rc::new(FunctionNode {
             name,
@@ -2626,6 +2859,7 @@ impl<'a> Parser<'a> {
                     continue;
                 }
             }
+            let method_start = self.offset()?;
             let (is_async, is_generator, accessor) = self.parse_method_prefix()?;
             let key = self.parse_property_key(true)?;
             if self.is_punct("(")? {
@@ -2641,7 +2875,7 @@ impl<'a> Parser<'a> {
                         FunctionKind::ClassConstructor
                     };
                     let mut function = self.parse_method(
-                        member_start,
+                        method_start,
                         &key,
                         kind,
                         false,
@@ -2660,7 +2894,7 @@ impl<'a> Parser<'a> {
                     _ => FunctionKind::Method,
                 };
                 let function =
-                    self.parse_method(member_start, &key, kind, is_async, is_generator, false)?;
+                    self.parse_method(method_start, &key, kind, is_async, is_generator, false)?;
                 members.push(ClassMember {
                     key,
                     is_static,
@@ -2679,8 +2913,10 @@ impl<'a> Parser<'a> {
             // a field, whose initializer runs as a method on the instance or the class
             let function = if self.eat_punct("=")? {
                 let saved_field = self.context;
+                let saved_labels = std::mem::take(&mut self.labels);
                 let outer_eval = self.eval_context.take();
                 self.context.in_class_field = true;
+                self.context.disallow_arguments = true;
                 self.context.in_function = true;
                 self.context.allow_new_target = true;
                 self.context.allow_super_member = true;
@@ -2691,6 +2927,7 @@ impl<'a> Parser<'a> {
                 let value_start = self.offset()?;
                 let value = self.parse_assignment(true)?;
                 self.context = saved_field;
+                self.labels = saved_labels;
                 let eval_context = std::mem::replace(&mut self.eval_context, outer_eval);
                 Some(Rc::new(FunctionNode {
                     name: Self::key_name(&key),
@@ -2715,14 +2952,61 @@ impl<'a> Parser<'a> {
                 function,
             });
         }
+        self.check_private_members(&members, start)?;
         self.context = saved;
+        let source = (start, self.previous_end);
+        if let Some(ref mut ctor) = constructor {
+            Rc::make_mut(ctor).source = source;
+        }
         Ok(Rc::new(ClassNode {
             name,
             superclass,
             constructor,
             members,
-            source: (start, self.previous_end),
+            source,
         }))
+    }
+
+    fn check_private_members(
+        &self,
+        members: &[ClassMember],
+        offset: usize,
+    ) -> Result<(), ScriptError> {
+        // track (is_static, bitmask: 1=getter, 2=setter, 4=other)
+        let mut seen: HashMap<&str, (bool, u8)> = HashMap::default();
+        for member in members {
+            let PropertyKey::Private(name) = &member.key else {
+                continue;
+            };
+            if &**name == "constructor" {
+                return Err(ScriptError {
+                    offset,
+                    message: "class may not have private field named #constructor".to_string(),
+                    name: "SyntaxError".to_string(),
+                });
+            }
+            let bit = match member.kind {
+                ClassMemberKind::Getter => 1u8,
+                ClassMemberKind::Setter => 2u8,
+                _ => 4u8,
+            };
+            if let Some((prev_static, prev_bits)) = seen.get_mut(&**name) {
+                if *prev_static != member.is_static
+                    || (*prev_bits & bit) != 0
+                    || (*prev_bits | bit) >= 4
+                {
+                    return Err(ScriptError {
+                        offset,
+                        message: format!("identifier '#{name}' has already been declared"),
+                        name: "SyntaxError".to_string(),
+                    });
+                }
+                *prev_bits |= bit;
+            } else {
+                seen.insert(name, (member.is_static, bit));
+            }
+        }
+        Ok(())
     }
 
     fn parse_class_body_function(
@@ -2731,18 +3015,21 @@ impl<'a> Parser<'a> {
         _is_static: bool,
     ) -> Result<Rc<FunctionNode>, ScriptError> {
         let saved = self.context;
+        let saved_labels = std::mem::take(&mut self.labels);
         let outer_eval = self.eval_context.take();
-        self.context.in_function = true;
+        self.context.in_function = false;
         self.context.allow_new_target = true;
         self.context.in_async = false;
         self.context.in_generator = false;
         self.context.allow_super_member = true;
         self.context.allow_super_call = false;
         self.context.in_class_field = true;
+        self.context.disallow_arguments = true;
         self.context.in_static_block = true;
         self.expect_punct("{")?;
         let body = self.parse_block_body()?;
         self.context = saved;
+        self.labels = saved_labels;
         let eval_context = std::mem::replace(&mut self.eval_context, outer_eval);
         Ok(Rc::new(FunctionNode {
             name: Some("static".into()),
@@ -2797,6 +3084,46 @@ impl<'a> Parser<'a> {
         let mut bindings = Vec::new();
         if self.is_binding_identifier()? {
             let local = self.parse_declared_identifier()?;
+            if &*local == "source" && self.is_binding_identifier()? {
+                if self.is_word("from")? {
+                    self.advance()?;
+                    if let TokenKind::String(_) = self.peek_kind()? {
+                        bindings.push(ImportBinding::Named {
+                            imported: "default".into(),
+                            local,
+                        });
+                        let specifier = self.parse_module_specifier()?;
+                        self.consume_semicolon()?;
+                        return Ok(ImportDeclaration {
+                            specifier,
+                            bindings,
+                        });
+                    }
+                    bindings.push(ImportBinding::Named {
+                        imported: "default".into(),
+                        local: "from".into(),
+                    });
+                    self.expect_word("from")?;
+                    let specifier = self.parse_module_specifier()?;
+                    self.consume_semicolon()?;
+                    return Ok(ImportDeclaration {
+                        specifier,
+                        bindings,
+                    });
+                }
+                let source_local = self.parse_declared_identifier()?;
+                bindings.push(ImportBinding::Named {
+                    imported: "default".into(),
+                    local: source_local,
+                });
+                self.expect_word("from")?;
+                let specifier = self.parse_module_specifier()?;
+                self.consume_semicolon()?;
+                return Ok(ImportDeclaration {
+                    specifier,
+                    bindings,
+                });
+            }
             bindings.push(ImportBinding::Named {
                 imported: "default".into(),
                 local,
@@ -3297,7 +3624,9 @@ fn validate_expression(expr: &Expr) -> Result<(), ScriptError> {
             }
             Ok(())
         }
-        Expr::DynamicImport { specifier, options } => {
+        Expr::DynamicImport {
+            specifier, options, ..
+        } => {
             validate_expression(specifier)?;
             if let Some(opt) = options {
                 validate_expression(opt)?;
@@ -3405,7 +3734,7 @@ mod tests {
             } if matches!(**inner, Expr::Binary { operator: BinaryOperator::Exponent, .. })
         ));
         assert!(matches!(
-            expression("a ?? b || c"),
+            expression("a ?? (b || c)"),
             Expr::Logical {
                 operator: LogicalOperator::Nullish,
                 ..
@@ -3628,5 +3957,36 @@ mod tests {
         assert!(parse_script("({ a = 1 } = {})").is_ok());
         assert!(parse_script("({ __proto__: null, ['__proto__']: 1 })").is_ok());
         assert!(parse_script("if (true) function f() {}").is_ok());
+        // coalesce chaining, assignment target type, strict update, labelled functions, for lexical
+        fails("a ?? b || c");
+        fails("a || b ?? c");
+        fails("a ?? b && c");
+        fails("a && b ?? c");
+        assert!(parse_script("(a ?? b) || c; a ?? (b && c);").is_ok());
+        fails("({}) = 1;");
+        fails("() => ({}) = 1;");
+        fails("(x = y) = 1;");
+        fails("'use strict'; eval++;");
+        fails("'use strict'; --arguments;");
+        fails("function* g(a = yield) {}");
+        fails("async function* g(a = await 1) {}");
+        fails("function* g() { (a = yield) => {}; }");
+        fails("async () => { (a = await/r/g) => {}; };");
+        fails("class C { #x; m() { #x in #x in this; } }");
+        fails("class C { #x; m() { for (#x in this;;) break; } }");
+        fails("class C { static get #x() {} set #x(v) {} }");
+        fails("class C { static { return; } }");
+        fails("class C { static { x: x: 0; } }");
+        fails("class C { static { (class { [argument\\u0073]() {} }); } }");
+        fails("for (;;) a: function f() {}");
+        fails("if (true) a: function f() {}");
+        fails("while (false) a: function f() {}");
+        fails("for (let a of []) { var a; }");
+        fails("for (const [a, a] of []) {}");
+        fails("for (let let of []) {}");
+        fails("for (async of []) ;");
+        fails("let\nlet;");
+        fails("const\nlet = 1;");
+        assert!(parse_script("a: function f() {}").is_ok());
     }
 }

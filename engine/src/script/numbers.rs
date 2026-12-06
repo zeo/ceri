@@ -687,8 +687,7 @@ impl ScriptRuntime {
                 } else {
                     numbers
                         .iter()
-                        .map(|value| value * value)
-                        .sum::<f64>()
+                        .fold(0.0, |acc, value| acc + value * value)
                         .sqrt()
                 }
             }
@@ -747,7 +746,6 @@ impl ScriptRuntime {
     ) -> Result<Value, ScriptError> {
         let text = match format {
             NumberFormat::Locale => to_locale(number),
-            _ if !number.is_finite() => number_to_string(number),
             NumberFormat::Fixed => {
                 let digits = self.coerce_number(argument)?;
                 let digits = if digits.is_nan() { 0.0 } else { digits.trunc() };
@@ -756,7 +754,7 @@ impl ScriptRuntime {
                         self.range_error("toFixed() digits argument must be between 0 and 100")
                     );
                 }
-                if number.abs() >= 1e21 {
+                if !number.is_finite() || number.abs() >= 1e21 {
                     number_to_string(number)
                 } else {
                     to_fixed(number, digits as usize)
@@ -767,16 +765,25 @@ impl ScriptRuntime {
                     Value::Undefined => None,
                     value => {
                         let digits = self.coerce_number(value)?;
-                        let digits = if digits.is_nan() { 0.0 } else { digits.trunc() };
-                        if !(0.0..=100.0).contains(&digits) {
-                            return Err(self.range_error(
-                                "toExponential() argument must be between 0 and 100",
-                            ));
-                        }
-                        Some(digits as usize)
+                        Some(if digits.is_nan() { 0.0 } else { digits.trunc() })
                     }
                 };
-                to_exponential(number, digits)
+                if !number.is_finite() {
+                    number_to_string(number)
+                } else {
+                    let digits = match digits {
+                        Some(digits) => {
+                            if !(0.0..=100.0).contains(&digits) {
+                                return Err(self.range_error(
+                                    "toExponential() argument must be between 0 and 100",
+                                ));
+                            }
+                            Some(digits as usize)
+                        }
+                        None => None,
+                    };
+                    to_exponential(number, digits)
+                }
             }
             NumberFormat::Precision => match argument {
                 Value::Undefined => number_to_string(number),
@@ -787,12 +794,15 @@ impl ScriptRuntime {
                     } else {
                         precision.trunc()
                     };
-                    if !(1.0..=100.0).contains(&precision) {
-                        return Err(
-                            self.range_error("toPrecision() argument must be between 1 and 100")
-                        );
+                    if !number.is_finite() {
+                        number_to_string(number)
+                    } else {
+                        if !(1.0..=100.0).contains(&precision) {
+                            return Err(self
+                                .range_error("toPrecision() argument must be between 1 and 100"));
+                        }
+                        to_precision(number, precision as usize)
                     }
-                    to_precision(number, precision as usize)
                 }
             },
         };

@@ -133,6 +133,11 @@ impl ScriptRuntime {
     pub(super) fn is_array(&mut self, value: &Value) -> Result<bool, ScriptError> {
         let proxy = match value {
             Value::Array(_) => return Ok(true),
+            Value::Object(object)
+                if ObjectHandle::ptr_eq(object, &self.intrinsics.array_prototype) =>
+            {
+                return Ok(true);
+            }
             Value::Object(object) => proxy_of(object),
             _ => None,
         };
@@ -423,6 +428,22 @@ impl ScriptRuntime {
                         return self.proxy_set_bool(&inner, key, value, receiver);
                     }
                     match self.ordinary_set(object.clone(), key, value, receiver, true) {
+                        Ok(()) => Ok(true),
+                        Err(error) => {
+                            let thrown = self.take_thrown(error);
+                            let is_type_error = matches!(&thrown, Value::Object(obj) if obj.borrow().prototype_or(&self.intrinsics).is_some_and(|proto| ObjectHandle::ptr_eq(&proto, &self.intrinsics.type_error_prototype)));
+                            if is_type_error {
+                                Ok(false)
+                            } else {
+                                Err(self.throw_value(thrown))
+                            }
+                        }
+                    }
+                }
+                Value::Array(array) if !matches!(receiver, Value::Array(other) if ArrayHandle::ptr_eq(array, other)) =>
+                {
+                    let wrapper = self.array_prototype_wrapper(array);
+                    match self.ordinary_set(wrapper, key, value, receiver, true) {
                         Ok(()) => Ok(true),
                         Err(error) => {
                             let thrown = self.take_thrown(error);
@@ -795,6 +816,7 @@ impl ScriptRuntime {
                 )? {
                     Value::Object(prototype) => Some(prototype),
                     Value::Array(array) => Some(self.array_prototype_wrapper(&array)),
+                    Value::TypedArray(array) => Some(self.typed_prototype_wrapper(&array)),
                     Value::Null => None,
                     _ => {
                         return Err(self.type_error(
@@ -927,6 +949,16 @@ impl ScriptRuntime {
                 };
                 match &first {
                     Value::Object(object) => self.ordinary_get(object.clone(), &key, &receiver),
+                    Value::TypedArray(array) => {
+                        if let Some(number) = super::typed::canonical_numeric_index(&key) {
+                            let borrowed = array.borrow();
+                            Ok(super::typed::valid_index(&borrowed, number)
+                                .and_then(|index| super::typed::read_element(&borrowed, index))
+                                .unwrap_or(Value::Undefined))
+                        } else {
+                            self.ordinary_get(super::typed_object(array), &key, &receiver)
+                        }
+                    }
                     other => self.get_property(other, &key),
                 }
             }
@@ -945,9 +977,19 @@ impl ScriptRuntime {
                         self.proxy_set_bool(&proxy, &key, value, &receiver)?,
                     ));
                 }
+                if let Value::TypedArray(array) = &first {
+                    return Ok(Value::Bool(
+                        self.typed_set_with_receiver(array, &key, value, &receiver)?,
+                    ));
+                }
                 let outcome = match &first {
                     Value::Object(object) => {
                         self.ordinary_set(object.clone(), &key, value, &receiver, true)
+                    }
+                    Value::Array(array) if !matches!(&receiver, Value::Array(other) if ArrayHandle::ptr_eq(array, other)) =>
+                    {
+                        let wrapper = self.array_prototype_wrapper(array);
+                        self.ordinary_set(wrapper, &key, value, &receiver, true)
                     }
                     other => self.set_property(other, &key, value, true),
                 };
@@ -988,6 +1030,7 @@ impl ScriptRuntime {
                 let prototype = match argument(&arguments, 1) {
                     Value::Object(prototype) => Some(prototype),
                     Value::Array(array) => Some(self.array_prototype_wrapper(&array)),
+                    Value::TypedArray(array) => Some(self.typed_prototype_wrapper(&array)),
                     Value::Null => None,
                     _ => {
                         return Err(
@@ -997,6 +1040,16 @@ impl ScriptRuntime {
                 };
                 if let Value::Array(array) = &first {
                     return Ok(Value::Bool(self.set_array_prototype(array, prototype)));
+                }
+                if let Value::TypedArray(array) = &first {
+                    let object = super::typed_object(array);
+                    return match self.set_object_prototype(&object, prototype) {
+                        Ok(()) => Ok(Value::Bool(true)),
+                        Err(_) => {
+                            self.pending_exception = None;
+                            Ok(Value::Bool(false))
+                        }
+                    };
                 }
                 let target = self.wrapper_object(&first).map(Value::Object);
                 let Value::Object(object) = target.as_ref().unwrap_or(&first) else {

@@ -235,7 +235,7 @@ fn year_text(year: f64) -> String {
     if year >= 0.0 {
         format!("{:04}", year as i64)
     } else {
-        format!("-{:06}", (-year) as i64)
+        format!("-{:04}", (-year) as i64)
     }
 }
 
@@ -641,7 +641,10 @@ impl ScriptRuntime {
                     return Ok(Value::String(self.date_string(time_clip(now)).into()));
                 };
                 let prototype = match &new_target {
-                    Value::Object(_) => Some(self.prototype_from_constructor(&new_target)?),
+                    Value::Object(_) => Some(self.prototype_from_constructor_or(
+                        &new_target,
+                        &self.intrinsics.date_prototype.clone(),
+                    )?),
                     _ => None,
                 };
                 let time = match arguments.len() {

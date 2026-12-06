@@ -165,6 +165,22 @@ pub(super) struct DataViewRange {
     pub(super) tracking: bool,
 }
 
+#[derive(Clone)]
+pub(super) struct MappedArguments {
+    pub(super) scope: super::vm::ScopeRef,
+    pub(super) slots: Vec<Option<u16>>,
+}
+
+impl MappedArguments {
+    pub(super) fn slot_for(&self, key: &str) -> Option<(usize, u16)> {
+        let index = array_index(key)? as usize;
+        self.slots
+            .get(index)
+            .and_then(|slot| *slot)
+            .map(|slot| (index, slot))
+    }
+}
+
 // the internal kind of an object, which decides how it is called, printed and compared
 #[derive(Clone, Default)]
 pub(super) enum ObjectClass {
@@ -173,9 +189,10 @@ pub(super) enum ObjectClass {
     Function(Rc<super::vm::Closure>),
     // boxed with the rest of the rare kinds kept small, as every object carries its class
     Bound(Box<BoundFunction>),
-    Arguments,
+    Arguments(Option<Box<MappedArguments>>),
     // what JSON.rawJSON makes, which JSON.stringify writes out as its text
     RawJson,
+    ModuleNamespace,
     Locale(Rc<super::locale::LocaleTag>),
     DisplayNames(Rc<super::displaynames::DisplayOptions>),
     DurationFormat(Rc<super::durationformat::DurationOptions>),
@@ -248,6 +265,8 @@ pub(super) enum ObjectClass {
     TypedArray(super::typed::ElementKind),
     // wrapper allowing an array value to act as an ordinary object prototype
     ArrayProto(super::ArrayHandle),
+    // wrapper allowing a typed array value to act as an ordinary object prototype
+    TypedArrayProto(super::TypedArrayHandle),
     // what an iterator helper such as map or take hands back
     IteratorHelper(Rc<RefCell<super::iterator_helpers::HelperState>>),
 }
@@ -1074,7 +1093,10 @@ fn class_jit_flags(class: &ObjectClass) -> u8 {
     match class {
         ObjectClass::Ordinary => JIT_FLAG_ORDINARY,
         ObjectClass::Proxy(_) => JIT_FLAG_PROXY | JIT_FLAG_NO_PROTO_IC,
-        ObjectClass::String(_) | ObjectClass::ArrayProto(_) => JIT_FLAG_NO_PROTO_IC,
+        ObjectClass::String(_)
+        | ObjectClass::ArrayProto(_)
+        | ObjectClass::TypedArrayProto(_)
+        | ObjectClass::Arguments(Some(_)) => JIT_FLAG_NO_PROTO_IC,
         _ => 0,
     }
 }
@@ -1118,7 +1140,11 @@ pub(super) fn array_index(key: &str) -> Option<u32> {
     if key == "0" {
         return Some(0);
     }
-    if key.starts_with('0') || key.is_empty() || key.len() > 10 {
+    if key.is_empty()
+        || key.len() > 10
+        || !key.as_bytes()[0].is_ascii_digit()
+        || key.starts_with('0')
+    {
         return None;
     }
     key.parse::<u32>().ok().filter(|index| *index != u32::MAX)
@@ -1253,7 +1279,10 @@ impl JsObject {
     pub(super) fn own_data_or_missing(&self, heap: &super::heap::Heap, key: &str) -> Option<Value> {
         if matches!(
             self.class,
-            ObjectClass::Proxy(_) | ObjectClass::String(_) | ObjectClass::ArrayProto(_)
+            ObjectClass::Proxy(_)
+                | ObjectClass::String(_)
+                | ObjectClass::ArrayProto(_)
+                | ObjectClass::TypedArrayProto(_)
         ) {
             return None;
         }
@@ -1523,7 +1552,7 @@ impl JsObject {
     pub(super) fn ic_get_fast(&self, heap: &super::heap::Heap, ic: &PropIc) -> Option<IcGetHit> {
         if matches!(
             self.class,
-            ObjectClass::Proxy(_) | ObjectClass::ArrayProto(_)
+            ObjectClass::Proxy(_) | ObjectClass::ArrayProto(_) | ObjectClass::TypedArrayProto(_)
         ) {
             return None;
         }
@@ -1776,7 +1805,10 @@ impl JsObject {
                     && !borrowed.orphan
                     && !matches!(
                         borrowed.class,
-                        ObjectClass::Proxy(_) | ObjectClass::String(_) | ObjectClass::ArrayProto(_)
+                        ObjectClass::Proxy(_)
+                            | ObjectClass::String(_)
+                            | ObjectClass::ArrayProto(_)
+                            | ObjectClass::TypedArrayProto(_)
                     )
                     && guard.shape.matches(Rc::as_ptr(&borrowed.shape))
             }
@@ -1802,7 +1834,10 @@ impl JsObject {
             if borrowed.orphan
                 || matches!(
                     borrowed.class,
-                    ObjectClass::Proxy(_) | ObjectClass::String(_) | ObjectClass::ArrayProto(_)
+                    ObjectClass::Proxy(_)
+                        | ObjectClass::String(_)
+                        | ObjectClass::ArrayProto(_)
+                        | ObjectClass::TypedArrayProto(_)
                 )
                 || !shape.matches(Rc::as_ptr(&borrowed.shape))
             {
@@ -1829,7 +1864,7 @@ impl JsObject {
         let holder = unsafe { heap.object_ref(holder)? };
         if matches!(
             holder.class,
-            ObjectClass::Proxy(_) | ObjectClass::ArrayProto(_)
+            ObjectClass::Proxy(_) | ObjectClass::ArrayProto(_) | ObjectClass::TypedArrayProto(_)
         ) || !shape.matches(Rc::as_ptr(&holder.shape))
         {
             return None;
@@ -1847,7 +1882,7 @@ impl JsObject {
         let holder = unsafe { heap.object_ref(holder)? };
         if matches!(
             holder.class,
-            ObjectClass::Proxy(_) | ObjectClass::ArrayProto(_)
+            ObjectClass::Proxy(_) | ObjectClass::ArrayProto(_) | ObjectClass::TypedArrayProto(_)
         ) || !shape.matches(Rc::as_ptr(&holder.shape))
         {
             return None;
@@ -1878,7 +1913,10 @@ impl JsObject {
             let borrowed = unsafe { heap.object_ref(cursor)? };
             if matches!(
                 borrowed.class,
-                ObjectClass::Proxy(_) | ObjectClass::String(_) | ObjectClass::ArrayProto(_)
+                ObjectClass::Proxy(_)
+                    | ObjectClass::String(_)
+                    | ObjectClass::ArrayProto(_)
+                    | ObjectClass::TypedArrayProto(_)
             ) || !shape.matches(Rc::as_ptr(&borrowed.shape))
             {
                 return None;
@@ -1899,7 +1937,9 @@ impl JsObject {
         if self.shape.own
             || matches!(
                 self.class,
-                ObjectClass::Proxy(_) | ObjectClass::ArrayProto(_)
+                ObjectClass::Proxy(_)
+                    | ObjectClass::ArrayProto(_)
+                    | ObjectClass::TypedArrayProto(_)
             )
         {
             return;
@@ -1961,7 +2001,10 @@ impl JsObject {
             if object.shape.own
                 || matches!(
                     object.class,
-                    ObjectClass::Proxy(_) | ObjectClass::String(_) | ObjectClass::ArrayProto(_)
+                    ObjectClass::Proxy(_)
+                        | ObjectClass::String(_)
+                        | ObjectClass::ArrayProto(_)
+                        | ObjectClass::TypedArrayProto(_)
                 )
             {
                 return;
@@ -2099,6 +2142,7 @@ impl JsObject {
                             ObjectClass::Proxy(_)
                                 | ObjectClass::String(_)
                                 | ObjectClass::ArrayProto(_)
+                                | ObjectClass::TypedArrayProto(_)
                         )
                         && !borrowed.contains_key(key))
                     .then(|| {
@@ -2233,6 +2277,17 @@ impl JsObject {
                 None => Some(intrinsics.array_prototype.clone()),
                 Some(prototype) => prototype.clone(),
             };
+        }
+        if let ObjectClass::TypedArrayProto(array) = &self.class {
+            let borrowed = array.borrow();
+            if let Some(object) = &borrowed.object {
+                return object.borrow().prototype_or(intrinsics);
+            }
+            let index = super::typed::ELEMENT_KINDS
+                .iter()
+                .position(|(candidate, _)| *candidate == borrowed.kind)
+                .unwrap_or(0);
+            return Some(intrinsics.typed_prototypes[index].clone());
         }
         match &self.prototype {
             Some(prototype) => Some(prototype.clone()),
@@ -2502,7 +2557,30 @@ impl JsObject {
         self.prototype.as_ref()
     }
 
+    pub(super) fn disable_ic(&mut self) {
+        let _ = self.own_shape();
+    }
+
     pub(super) fn freeze(&mut self, writable: bool) {
+        if !writable && let ObjectClass::Arguments(Some(mapped)) = &mut self.class {
+            let synced: Vec<(usize, Value)> = {
+                let scope = mapped.scope.borrow();
+                mapped
+                    .slots
+                    .iter_mut()
+                    .enumerate()
+                    .filter_map(|(idx, entry)| {
+                        let slot = entry.take()?;
+                        Some((idx, scope.slots[slot as usize].clone()))
+                    })
+                    .collect()
+            };
+            for (idx, value) in synced {
+                if let Some(Slot::Data(slot)) = self.slot_mut(&idx.to_string()) {
+                    *slot = value;
+                }
+            }
+        }
         self.extensible = false;
         if !self.shape.attrs.is_empty() {
             let shape = self.own_shape();

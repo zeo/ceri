@@ -340,9 +340,10 @@ impl<'a> Lexer<'a> {
                 self.bump();
             }
             let digits = &self.source[digits_start..self.position];
-            if self.bump() != Some('}') || digits.is_empty() {
+            if self.peek_char() != Some('}') || digits.is_empty() {
                 return Err(self.error(start, "invalid unicode escape"));
             }
+            self.bump();
             let value = u32::from_str_radix(digits, 16)
                 .ok()
                 .filter(|value| *value <= 0x10ffff)
@@ -623,7 +624,11 @@ impl<'a> Lexer<'a> {
                         Err(_) => cooked = None,
                     }
                     raw.push('\\');
-                    raw.push_str(&self.source[escape_start..self.position].replace("\r\n", "\n"));
+                    raw.push_str(
+                        &self.source[escape_start..self.position]
+                            .replace("\r\n", "\n")
+                            .replace('\r', "\n"),
+                    );
                 }
                 '\r' => {
                     if self.peek_char() == Some('\n') {

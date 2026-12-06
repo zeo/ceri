@@ -285,6 +285,11 @@ impl ScriptRuntime {
             }
             M::SetFromBase64 | M::SetFromHex => {
                 let array = self.this_uint8(&this)?;
+                if self.is_immutable_buffer(&array.borrow().buffer) {
+                    return Err(self.type_error(
+                        "Cannot modify a typed array backed by an immutable ArrayBuffer",
+                    ));
+                }
                 let text = self.text_argument(first)?;
                 let decoding = match method {
                     M::SetFromBase64 => Some(self.base64_options(options, true)?),

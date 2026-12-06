@@ -496,6 +496,124 @@ fn identity(value: &Value) -> Option<usize> {
     }
 }
 
+enum ParseRecord {
+    Primitive(Value, String),
+    Array(Value, Vec<ParseRecord>),
+    Object(Value, Vec<(String, ParseRecord)>),
+}
+
+impl ParseRecord {
+    fn value(&self) -> &Value {
+        match self {
+            Self::Primitive(value, _) | Self::Array(value, _) | Self::Object(value, _) => value,
+        }
+    }
+}
+
+fn parse_with_records(
+    source: &str,
+    heap: Option<&Heap>,
+    object_proto: Option<&ObjectHandle>,
+) -> Result<(Value, ParseRecord), String> {
+    let mut parser = JsonParser {
+        bytes: source.as_bytes(),
+        source,
+        position: 0,
+        heap,
+        object_proto,
+        root_shape: Shape::root(),
+    };
+    parser.skip_whitespace();
+    let (value, record) = parser.value_with_record(0)?;
+    parser.skip_whitespace();
+    if parser.position < parser.bytes.len() {
+        return Err(parser.unexpected());
+    }
+    Ok((value, record))
+}
+
+impl<'a> JsonParser<'a> {
+    fn value_with_record(&mut self, depth: usize) -> Result<(Value, ParseRecord), String> {
+        if depth > MAX_DEPTH {
+            return Err("JSON nesting exceeds the depth limit".to_string());
+        }
+        match self.bytes.get(self.position) {
+            Some(b'{') => {
+                self.position += 1;
+                self.skip_whitespace();
+                let mut entries: Vec<(String, ParseRecord)> = Vec::new();
+                let mut object =
+                    JsObject::with_prototype(self.object_proto.cloned(), ObjectClass::Ordinary);
+                if self.bytes.get(self.position) == Some(&b'}') {
+                    self.position += 1;
+                    let val = self.alloc_object(object);
+                    return Ok((val.clone(), ParseRecord::Object(val, entries)));
+                }
+                loop {
+                    self.skip_whitespace();
+                    if self.bytes.get(self.position) != Some(&b'"') {
+                        return Err(self.unexpected());
+                    }
+                    let key = self.scan_str()?.into_owned();
+                    self.skip_whitespace();
+                    self.expect(b':')?;
+                    self.skip_whitespace();
+                    let (val, rec) = self.value_with_record(depth + 1)?;
+                    object.insert(key.clone(), val);
+                    if let Some((_, existing)) = entries.iter_mut().find(|(k, _)| *k == key) {
+                        *existing = rec;
+                    } else {
+                        entries.push((key, rec));
+                    }
+                    self.skip_whitespace();
+                    match self.bytes.get(self.position) {
+                        Some(b',') => self.position += 1,
+                        Some(b'}') => {
+                            self.position += 1;
+                            let val = self.alloc_object(object);
+                            return Ok((val.clone(), ParseRecord::Object(val, entries)));
+                        }
+                        _ => return Err(self.unexpected()),
+                    }
+                }
+            }
+            Some(b'[') => {
+                self.position += 1;
+                let mut values = Vec::new();
+                let mut records = Vec::new();
+                self.skip_whitespace();
+                if self.bytes.get(self.position) == Some(&b']') {
+                    self.position += 1;
+                    let val = self.alloc_array(values);
+                    return Ok((val.clone(), ParseRecord::Array(val, records)));
+                }
+                loop {
+                    self.skip_whitespace();
+                    let (val, rec) = self.value_with_record(depth + 1)?;
+                    values.push(val);
+                    records.push(rec);
+                    self.skip_whitespace();
+                    match self.bytes.get(self.position) {
+                        Some(b',') => self.position += 1,
+                        Some(b']') => {
+                            self.position += 1;
+                            let val = self.alloc_array(values);
+                            return Ok((val.clone(), ParseRecord::Array(val, records)));
+                        }
+                        _ => return Err(self.unexpected()),
+                    }
+                }
+            }
+            _ => {
+                let start = self.position;
+                let value = self.value(depth)?;
+                let raw = self.source[start..self.position].to_string();
+                Ok((value.clone(), ParseRecord::Primitive(value, raw)))
+            }
+        }
+    }
+}
+
 impl ScriptRuntime {
     pub(super) fn parse_json_str(&mut self, source: &str) -> Result<Value, ScriptError> {
         let _heap = super::heap::enter(self.heap_id);
@@ -507,22 +625,28 @@ impl ScriptRuntime {
     pub(super) fn json_parse(&mut self, text: Value, reviver: Value) -> Result<Value, ScriptError> {
         let _heap = super::heap::enter(self.heap_id);
         let heap = unsafe { &*super::heap::heap_ptr(self.heap_id) };
-        let parsed = match text {
-            Value::String(text) => {
-                parse_with(&text, Some(heap), Some(&self.intrinsics.object_prototype))
-            }
-            other => {
-                let text = self.coerce_string(other)?;
-                parse_with(&text, Some(heap), Some(&self.intrinsics.object_prototype))
-            }
-        };
-        let value = parsed.map_err(|message| self.throw_error("SyntaxError", message))?;
         if !is_callable(&reviver) {
-            return Ok(value);
+            let parsed = match text {
+                Value::String(text) => {
+                    parse_with(&text, Some(heap), Some(&self.intrinsics.object_prototype))
+                }
+                other => {
+                    let text = self.coerce_string(other)?;
+                    parse_with(&text, Some(heap), Some(&self.intrinsics.object_prototype))
+                }
+            };
+            return parsed.map_err(|message| self.throw_error("SyntaxError", message));
         }
+        let source = match text {
+            Value::String(text) => text.to_string(),
+            other => self.coerce_string(other)?,
+        };
+        let (value, record) =
+            parse_with_records(&source, Some(heap), Some(&self.intrinsics.object_prototype))
+                .map_err(|message| self.throw_error("SyntaxError", message))?;
         let root = self.new_plain_object();
         root.borrow_mut().insert(String::new(), value);
-        self.internalize(Value::Object(root), String::new(), &reviver)
+        self.internalize(Value::Object(root), String::new(), &reviver, Some(&record))
     }
 
     fn internalize(
@@ -530,14 +654,21 @@ impl ScriptRuntime {
         holder: Value,
         key: String,
         reviver: &Value,
+        record: Option<&ParseRecord>,
     ) -> Result<Value, ScriptError> {
         let value = self.get_property(&holder, &key)?;
+        let matched = record.filter(|rec| super::operations::same_value(&value, rec.value()));
+        let context = self.new_plain_object();
         match &value {
             Value::Array(_) => {
                 let length = self.array_like_length(&value)?;
                 for index in 0..length {
                     let name = index.to_string();
-                    let element = self.internalize(value.clone(), name.clone(), reviver)?;
+                    let child = matched.and_then(|rec| match rec {
+                        ParseRecord::Array(_, items) => items.get(index as usize),
+                        _ => None,
+                    });
+                    let element = self.internalize(value.clone(), name.clone(), reviver, child)?;
                     if matches!(element, Value::Undefined) {
                         self.delete_property(&value, &name, false)?;
                     } else if self
@@ -553,7 +684,11 @@ impl ScriptRuntime {
                 let length = self.array_like_length(&value)?;
                 for index in 0..length {
                     let name = index.to_string();
-                    let element = self.internalize(value.clone(), name.clone(), reviver)?;
+                    let child = matched.and_then(|rec| match rec {
+                        ParseRecord::Array(_, items) => items.get(index as usize),
+                        _ => None,
+                    });
+                    let element = self.internalize(value.clone(), name.clone(), reviver, child)?;
                     if matches!(element, Value::Undefined) {
                         self.delete_property(&value, &name, false)?;
                     } else if let Value::Object(obj) = &value
@@ -582,7 +717,13 @@ impl ScriptRuntime {
                     .filter(|key| !is_symbol_key(key))
                     .collect();
                 for name in keys {
-                    let element = self.internalize(value.clone(), name.clone(), reviver)?;
+                    let child = matched.and_then(|rec| match rec {
+                        ParseRecord::Object(_, entries) => {
+                            entries.iter().find(|(k, _)| *k == name).map(|(_, r)| r)
+                        }
+                        _ => None,
+                    });
+                    let element = self.internalize(value.clone(), name.clone(), reviver, child)?;
                     if matches!(element, Value::Undefined) {
                         self.delete_property(&value, &name, false)?;
                     } else if let Value::Object(obj) = &value
@@ -603,12 +744,19 @@ impl ScriptRuntime {
                     }
                 }
             }
-            _ => {}
+            _ => {
+                if let Some(ParseRecord::Primitive(_, raw)) = matched {
+                    context.borrow_mut().define(
+                        "source".to_string(),
+                        super::object::Property::data(Value::String(raw.clone().into())),
+                    );
+                }
+            }
         }
         self.call_function(
             reviver.clone(),
             holder,
-            vec![Value::String(key.into()), value],
+            vec![Value::String(key.into()), value, Value::Object(context)],
         )
     }
 

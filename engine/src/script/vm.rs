@@ -319,6 +319,8 @@ pub(super) struct AsyncFunctionData {
     pub(super) promise: PromiseHandle,
     // set when the function is an async generator waiting on an await
     pub(super) generator: Option<Rc<RefCell<AsyncGeneratorData>>>,
+    // true when awaiting the value passed to AsyncGenerator.prototype.return
+    pub(super) await_return: bool,
 }
 
 #[derive(Clone)]
@@ -372,6 +374,8 @@ pub(super) struct FrameExtra {
     delegate_mode: ResumeMode,
     // the mode of the last async yield* call, which decides how its result unpacks
     delegate_last: ResumeMode,
+    // whether the next yield suspends with a raw iterator result object from sync yield*
+    yield_raw: bool,
     // operand values saved across generator/async suspension or initial non-simple args
     saved_stack: Vec<Value>,
     // arguments awaiting placement into registers on frame entry
@@ -389,6 +393,7 @@ impl Default for FrameExtra {
             resume: None,
             delegate_mode: ResumeMode::Next,
             delegate_last: ResumeMode::Next,
+            yield_raw: false,
             saved_stack: Vec::new(),
             init_args: Vec::new(),
         }
@@ -405,6 +410,7 @@ impl FrameExtra {
             && self.resume.is_none()
             && self.delegate_mode == ResumeMode::Next
             && self.delegate_last == ResumeMode::Next
+            && !self.yield_raw
             && self.saved_stack.is_empty()
             && self.init_args.is_empty()
     }
@@ -452,7 +458,7 @@ impl Frame {
     }
 
     #[inline(always)]
-    fn is_eval(&self) -> bool {
+    pub(super) fn is_eval(&self) -> bool {
         self.flags & FLAG_EVAL != 0
     }
 
@@ -505,7 +511,7 @@ impl Frame {
             .is_some_and(|slice| slice.iter().any(|handler| handler.catch != NO_TARGET))
     }
 
-    fn function_value(&self, vm_stack: &[Value]) -> Value {
+    pub(super) fn function_value(&self, vm_stack: &[Value]) -> Value {
         if self.callee_on_stack() {
             vm_stack[self.reg_base - 1].clone()
         } else {
@@ -592,6 +598,13 @@ fn truncate_stack(stack: &mut Vec<Value>, new_len: usize) {
             }
         }
     }
+}
+
+enum EndFinallyOutcome {
+    Continue,
+    Jump,
+    Reload,
+    Return(RunResult),
 }
 
 #[inline(always)]
@@ -694,12 +707,11 @@ pub(super) enum FastNativeCall {
 pub(super) enum RunResult {
     Return(Value),
     Yield(Value, Box<Frame>),
+    YieldRaw(Value, Box<Frame>),
     Await(Value, Box<Frame>),
 }
 
 pub(super) const MAX_FRAMES: usize = 10_000;
-// the parent constructor of a derived class, in a slot scripts cannot name
-const SUPER_KEY: &str = "\u{10ffff}#super";
 const MAX_NESTED_RUNS: usize = 400;
 // the native stack the runs nested in one another may take from where the outermost
 // began: a native callback re-enters run through tens of kilobytes of frames, a
@@ -738,7 +750,7 @@ impl ScriptRuntime {
         code: Rc<Code>,
         scope: ScopeRef,
     ) -> Result<Value, ScriptError> {
-        let frame = Frame::new(
+        let mut frame = Frame::new(
             code,
             None,
             Some(scope),
@@ -747,6 +759,7 @@ impl ScriptRuntime {
             Value::Undefined,
             Vec::new(),
         );
+        frame.flags |= FLAG_EVAL | FLAG_OWNS_SCOPE;
         match self.run(frame)? {
             RunResult::Return(value) => Ok(value),
             _ => Err(runtime_error("top-level script code cannot suspend")),
@@ -784,6 +797,7 @@ impl ScriptRuntime {
                     frame: Some(frame),
                     promise: promise.clone(),
                     generator: None,
+                    await_return: false,
                 }));
                 self.await_then_resume(value, state)?;
                 let root_base = self.temp_roots.len();
@@ -793,7 +807,9 @@ impl ScriptRuntime {
                 drained?;
                 Ok(Value::Promise(promise))
             }
-            RunResult::Yield(..) => Err(runtime_error("modules cannot yield")),
+            RunResult::Yield(..) | RunResult::YieldRaw(..) => {
+                Err(runtime_error("modules cannot yield"))
+            }
         }
     }
 
@@ -1273,7 +1289,8 @@ impl ScriptRuntime {
                             frame
                         } else {
                             match self.run(frame)? {
-                                RunResult::Yield(_, suspended) => *suspended,
+                                RunResult::Yield(_, suspended)
+                                | RunResult::YieldRaw(_, suspended) => *suspended,
                                 RunResult::Return(_) | RunResult::Await(..) => {
                                     return Err(runtime_error(
                                         "generator parameter setup did not suspend",
@@ -1526,7 +1543,33 @@ impl ScriptRuntime {
         match self.get_property(new_target, "prototype")? {
             Value::Object(prototype) => Ok(prototype),
             Value::Array(array) => Ok(self.array_prototype_wrapper(&array)),
-            _ => Ok(default.clone()),
+            Value::TypedArray(array) => Ok(self.typed_prototype_wrapper(&array)),
+            _ => {
+                self.check_function_realm(new_target)?;
+                Ok(default.clone())
+            }
+        }
+    }
+
+    fn check_function_realm(&mut self, value: &Value) -> Result<(), ScriptError> {
+        let mut current = value.clone();
+        loop {
+            let Value::Object(object) = current else {
+                return Ok(());
+            };
+            let class = object.borrow().class.clone();
+            match class {
+                ObjectClass::Bound(bound) => current = bound.target,
+                ObjectClass::Proxy(proxy) => match proxy.target.borrow().clone() {
+                    Some(target) => current = target,
+                    None => {
+                        return Err(self.type_error(
+                            "Cannot perform 'GetFunctionRealm' on a proxy that has been revoked",
+                        ));
+                    }
+                },
+                _ => return Ok(()),
+            }
         }
     }
 
@@ -1559,6 +1602,11 @@ impl ScriptRuntime {
                     None => Value::Undefined,
                 };
                 if field.private {
+                    if !object.borrow().extensible {
+                        return Err(
+                            self.type_error("Cannot add private member to non-extensible object")
+                        );
+                    }
                     if object.borrow().contains_key(&field.key) {
                         return Err(self.type_error("private field is already defined"));
                     }
@@ -1570,6 +1618,11 @@ impl ScriptRuntime {
                 }
             }
             FieldKind::Method(method) => {
+                if field.private && !object.borrow().extensible {
+                    return Err(
+                        self.type_error("Cannot add private member to non-extensible object")
+                    );
+                }
                 object.borrow_mut().define(
                     field.key.clone(),
                     Property {
@@ -1581,10 +1634,20 @@ impl ScriptRuntime {
                 );
             }
             FieldKind::Getter(getter) => {
-                self.merge_accessor(object, &field.key, Some(getter.clone()), None, false)
+                if field.private && !object.borrow().extensible {
+                    return Err(
+                        self.type_error("Cannot add private member to non-extensible object")
+                    );
+                }
+                self.merge_accessor(object, &field.key, Some(getter.clone()), None, false)?;
             }
             FieldKind::Setter(setter) => {
-                self.merge_accessor(object, &field.key, None, Some(setter.clone()), false)
+                if field.private && !object.borrow().extensible {
+                    return Err(
+                        self.type_error("Cannot add private member to non-extensible object")
+                    );
+                }
+                self.merge_accessor(object, &field.key, None, Some(setter.clone()), false)?;
             }
             FieldKind::StaticBlock(block) => {
                 self.call_function(block.clone(), target.clone(), Vec::new())?;
@@ -1600,9 +1663,15 @@ impl ScriptRuntime {
         getter: Option<Value>,
         setter: Option<Value>,
         enumerable: bool,
-    ) {
-        let mut object = object.borrow_mut();
-        let (mut get, mut set) = match object.property(key).map(|property| property.slot) {
+    ) -> Result<(), ScriptError> {
+        let mut obj = object.borrow_mut();
+        if let Some(existing) = obj.property(key)
+            && !existing.configurable
+        {
+            drop(obj);
+            return Err(self.type_error(format!("Cannot redefine property: {key}")));
+        }
+        let (mut get, mut set) = match obj.property(key).map(|property| property.slot) {
             Some(Slot::Accessor(accessors)) => (accessors.get.clone(), accessors.set.clone()),
             _ => (None, None),
         };
@@ -1612,7 +1681,7 @@ impl ScriptRuntime {
         if setter.is_some() {
             set = setter;
         }
-        object.define(
+        obj.define(
             key.to_string(),
             Property {
                 slot: Slot::accessor(get, set),
@@ -1621,6 +1690,7 @@ impl ScriptRuntime {
                 configurable: true,
             },
         );
+        Ok(())
     }
 
     fn new_scope(&mut self, layout: Rc<Layout>, parent: Option<ScopeRef>) -> ScopeRef {
@@ -1664,6 +1734,9 @@ impl ScriptRuntime {
             closure.scope.clone()
         };
         let scope = self.new_scope(code.layout.clone(), parent);
+        if let Some(slot) = code.ctor_slot {
+            scope.borrow_mut().slots[slot as usize] = function.clone();
+        }
         let simple = code.simple_params;
         let moves = !code.reads_arguments;
         let mut frame = Frame::new(
@@ -2185,7 +2258,9 @@ impl ScriptRuntime {
         if super::operations::is_primitive(&unscopables) {
             return Ok(true);
         }
-        Ok(!self.get_property(&unscopables, key)?.truthy())
+        Ok(!super::operations::is_truthy(
+            &self.get_property(&unscopables, key)?,
+        ))
     }
 
     // a compiled binding's value, which throws in its dead zone
@@ -2297,6 +2372,13 @@ impl ScriptRuntime {
         let scope = self.frames[top].scope.clone();
         Ok(match self.shadowing(scope, &key, depth)? {
             Some(Shadow::With(object)) => {
+                let still_exists = self.has_property(&object, &key)?;
+                if !still_exists {
+                    if self.frames[top].code.strict {
+                        return Err(self.reference_error(format!("{key} is not defined")));
+                    }
+                    return Ok((object, Value::Undefined));
+                }
                 let value = self.get_property(&object, &key)?;
                 (object, value)
             }
@@ -2685,6 +2767,7 @@ impl ScriptRuntime {
                         HotNative::Bound
                     }
                     ObjectClass::Native(native) => match native.as_ref() {
+                        Native::ArrayIsArray => HotNative::ArrayIsArray,
                         Native::String(m) if count <= 4 => HotNative::String(*m),
                         Native::Array(super::arrays::ArrayMethod::Push) if method => {
                             HotNative::ArrayPush
@@ -2879,7 +2962,9 @@ impl ScriptRuntime {
                     match unsafe { self.vm_stack.get_unchecked(arg_start) } {
                         Value::Array(_) => Ok(true),
                         Value::Object(obj) => {
-                            if unsafe { heap.object_ref(obj) }
+                            if ObjectHandle::ptr_eq(obj, &self.intrinsics.array_prototype) {
+                                Ok(true)
+                            } else if unsafe { heap.object_ref(obj) }
                                 .is_some_and(|o| !matches!(o.class, ObjectClass::Proxy(_)))
                             {
                                 Ok(false)
@@ -3331,6 +3416,7 @@ impl ScriptRuntime {
         object: &Value,
         key: &Value,
         value: Value,
+        protos_clean: bool,
     ) -> Result<(), Value> {
         match (object, key) {
             (Value::Array(array), Value::Number(number))
@@ -3345,11 +3431,14 @@ impl ScriptRuntime {
                 }
                 let len = data.values.len();
                 if idx < len {
+                    if !protos_clean && matches!(data.values[idx], Value::Uninitialized) {
+                        return Err(value);
+                    }
                     let old = std::mem::replace(&mut data.values[idx], value);
                     old.fast_drop();
                     return Ok(());
                 }
-                if idx == len && len < MAX_RUNTIME_ARRAY_LENGTH {
+                if protos_clean && idx == len && len < MAX_RUNTIME_ARRAY_LENGTH {
                     if len < 2 && data.values.capacity() <= len {
                         data.values.reserve_exact(1);
                     }
@@ -3451,55 +3540,19 @@ impl ScriptRuntime {
             ))]
             if try_jit {
                 try_jit = false;
-                loop {
-                    let code_ref = unsafe { &*code };
-                    let jit_opt = if let Some(cached) = code_ref.jit_code.get() {
-                        cached.as_ref()
-                    } else {
-                        let hits = code_ref.jit_hits.get().wrapping_add(1);
-                        code_ref.jit_hits.set(hits);
-                        if hits >= super::jit::JIT_THRESHOLD {
-                            let compiled = super::jit::compile(unsafe { &*heap_ptr }, code_ref);
-                            let _ = code_ref.jit_code.set(compiled);
-                            code_ref.jit_code.get().and_then(Option::as_ref)
-                        } else {
-                            None
-                        }
-                    };
-                    let Some(jit) = jit_opt else {
-                        break;
-                    };
-                    let Some(target) = jit.try_target(pc) else {
-                        break;
-                    };
-                    // keep Rc<Code> (and its executable JitCode buffer) alive even if Op::Return
-                    // pops the last frame referencing this Code before the JIT epilogue runs
-                    let _keep_code = unsafe { self.frames.get_unchecked(top) }.code.clone();
-                    match super::jit::run_jit_frame(
-                        self,
-                        jit,
-                        target,
-                        heap_ptr,
-                        top,
-                        frame_floor,
-                        sampling,
-                        &mut safepoint_at,
-                    ) {
-                        super::jit::JitOutcome::FrameChanged => {
-                            top = self.frames.len() - 1;
-                            let frame = unsafe { self.frames.get_unchecked(top) };
-                            code = Rc::as_ptr(&frame.code);
-                            ops_ptr = unsafe { (&*code).ops.as_ptr() };
-                            pc = frame.pc;
-                            reg_base = frame.reg_base;
-                            block_start = pc;
-                            reserve_headroom(&mut self.vm_stack, unsafe {
-                                (&*code).max_pushes as usize
-                            });
-                        }
-                        super::jit::JitOutcome::Done(result) => return Ok(result),
-                        super::jit::JitOutcome::Error(error) => return Err(error),
-                    }
+                if let Some(result) = self.run_fast_try_jit(
+                    heap_ptr,
+                    &mut top,
+                    &mut code,
+                    &mut ops_ptr,
+                    &mut pc,
+                    &mut reg_base,
+                    &mut block_start,
+                    frame_floor,
+                    sampling,
+                    &mut safepoint_at,
+                )? {
+                    return Ok(result);
                 }
             }
             // safety: self.frames[top] owns Rc<Code> until frames changes, at which point we reload
@@ -3555,1519 +3608,9 @@ impl ScriptRuntime {
                     let length = self.vm_stack.len();
                     self.vm_stack.swap(length - 1, length - 2);
                 }
-                Op::GetReg { reg, name } => {
-                    let value = unsafe { self.vm_stack.get_unchecked(reg_base + reg as usize) };
-                    if matches!(value, Value::Uninitialized) {
-                        unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
-                        let name = unsafe { (&*code).names[name as usize].clone() };
-                        return Err(self.reference_error(format!(
-                            "cannot access {name} before initialization"
-                        )));
-                    }
-                    let copy = value.clone();
-                    unsafe { push_unchecked(&mut self.vm_stack, copy) };
-                }
-                Op::SetReg { reg, name } => {
-                    let slot_index = reg_base + reg as usize;
-                    if matches!(
-                        unsafe { self.vm_stack.get_unchecked(slot_index) },
-                        Value::Uninitialized
-                    ) {
-                        unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
-                        let name = unsafe { (&*code).names[name as usize].clone() };
-                        return Err(self.reference_error(format!(
-                            "cannot access {name} before initialization"
-                        )));
-                    }
-                    let len = self.vm_stack.len();
-                    let value = if len > 0 {
-                        unsafe { self.vm_stack.get_unchecked(len - 1).clone() }
-                    } else {
-                        Value::Undefined
-                    };
-                    let old = std::mem::replace(
-                        unsafe { self.vm_stack.get_unchecked_mut(slot_index) },
-                        value,
-                    );
-                    old.fast_drop();
-                }
-                Op::SetRegPop { reg } => {
-                    let slot_index = reg_base + reg as usize;
-                    if matches!(
-                        unsafe { self.vm_stack.get_unchecked(slot_index) },
-                        Value::Uninitialized
-                    ) {
-                        unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
-                        let name = unsafe { (&*code).layout.names[reg as usize].clone() };
-                        return Err(self.reference_error(format!(
-                            "cannot access {name} before initialization"
-                        )));
-                    }
-                    let value = pop_fast(&mut self.vm_stack);
-                    let old = std::mem::replace(
-                        unsafe { self.vm_stack.get_unchecked_mut(slot_index) },
-                        value,
-                    );
-                    old.fast_drop();
-                }
-                Op::InitReg(reg) => {
-                    let value = pop_fast(&mut self.vm_stack);
-                    let old = std::mem::replace(
-                        unsafe { self.vm_stack.get_unchecked_mut(reg_base + reg as usize) },
-                        value,
-                    );
-                    old.fast_drop();
-                }
-                Op::UpdateReg {
-                    reg,
-                    name,
-                    increment,
-                    prefix,
-                } => {
-                    let slot_index = reg_base + reg as usize;
-                    if let Value::Number(slot) =
-                        unsafe { self.vm_stack.get_unchecked_mut(slot_index) }
-                    {
-                        let old = *slot;
-                        let new = if increment { old + 1.0 } else { old - 1.0 };
-                        *slot = new;
-                        unsafe {
-                            push_unchecked(
-                                &mut self.vm_stack,
-                                Value::Number(if prefix { new } else { old }),
-                            );
-                        }
-                    } else {
-                        unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
-                        self.update_reg_slow(top, reg, name, increment, prefix)?;
-                        reserve_headroom(&mut self.vm_stack, unsafe {
-                            (&*code).max_pushes as usize
-                        });
-                    }
-                }
-                Op::UpdateRegPop { reg, increment } => {
-                    let slot_index = reg_base + reg as usize;
-                    if let Value::Number(slot) =
-                        unsafe { self.vm_stack.get_unchecked_mut(slot_index) }
-                    {
-                        *slot = if increment { *slot + 1.0 } else { *slot - 1.0 };
-                    } else {
-                        unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
-                        let name = unsafe { (&*code).layout.names[reg as usize].clone() };
-                        self.update_reg_slow_named(top, reg, &name, increment, false)?;
-                        pop_fast(&mut self.vm_stack).fast_drop();
-                        reserve_headroom(&mut self.vm_stack, unsafe {
-                            (&*code).max_pushes as usize
-                        });
-                    }
-                }
-                Op::UninitRegs { index, count } => {
-                    let start = reg_base + index as usize;
-                    let end = start + count as usize;
-                    for slot in &mut self.vm_stack[start..end] {
-                        let old = std::mem::replace(slot, Value::Uninitialized);
-                        old.fast_drop();
-                    }
-                }
-                Op::GetLocal { depth, index, name } => {
-                    let fast = unsafe {
-                        self.frames
-                            .get_unchecked(top)
-                            .scope
-                            .as_ref()
-                            .and_then(|start| (&*heap_ptr).scope_at_ref(start, depth))
-                            .and_then(|scope| match scope.slots.get(index as usize) {
-                                Some(Value::Binding(cell) | Value::ConstBinding(cell)) => {
-                                    let inner = cell.borrow();
-                                    (!matches!(*inner, Value::Uninitialized)).then(|| inner.clone())
-                                }
-                                Some(Value::Uninitialized) | None => None,
-                                Some(value) => Some(value.clone()),
-                            })
-                    };
-                    match fast {
-                        Some(value) => unsafe { push_unchecked(&mut self.vm_stack, value) },
-                        None => {
-                            unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
-                            let value = self.read_local(top, depth, index, name)?;
-                            unsafe { push_unchecked(&mut self.vm_stack, value) };
-                        }
-                    }
-                }
-                Op::SetLocal { depth, index, name } => {
-                    let len = self.vm_stack.len();
-                    let old_value = unsafe {
-                        self.frames
-                            .get_unchecked(top)
-                            .scope
-                            .as_ref()
-                            .and_then(|start| (&*heap_ptr).scope_at_mut(start, depth))
-                            .and_then(|scope| match scope.slots.get_mut(index as usize) {
-                                Some(
-                                    Value::Binding(_)
-                                    | Value::ConstBinding(_)
-                                    | Value::Uninitialized,
-                                )
-                                | None => None,
-                                Some(slot) => {
-                                    let value = if len > 0 {
-                                        self.vm_stack.get_unchecked(len - 1).clone()
-                                    } else {
-                                        Value::Undefined
-                                    };
-                                    Some(std::mem::replace(slot, value))
-                                }
-                            })
-                    };
-                    if let Some(old) = old_value {
-                        old.fast_drop();
-                    } else {
-                        unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
-                        let value = self.vm_stack.last().cloned().unwrap_or(Value::Undefined);
-                        self.write_local(top, depth, index, name, value)?;
-                    }
-                }
-                Op::SetLocalPop { depth, index } => {
-                    let value = pop_fast(&mut self.vm_stack);
-                    let written = unsafe {
-                        self.frames
-                            .get_unchecked(top)
-                            .scope
-                            .as_ref()
-                            .and_then(|start| (&*heap_ptr).scope_at_mut(start, depth))
-                            .and_then(|scope| match scope.slots.get_mut(index as usize) {
-                                Some(
-                                    Value::Binding(_)
-                                    | Value::ConstBinding(_)
-                                    | Value::Uninitialized,
-                                )
-                                | None => None,
-                                Some(slot) => Some(slot),
-                            })
-                    };
-                    if let Some(slot) = written {
-                        let old = std::mem::replace(slot, value);
-                        old.fast_drop();
-                    } else {
-                        unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
-                        let name = self.local_layout_name(top, depth, index);
-                        self.write_local_named(top, depth, index, &name, value)?;
-                    }
-                }
-                Op::InitLocal { depth, index } => {
-                    let value = pop_fast(&mut self.vm_stack);
-                    let fast = unsafe {
-                        self.frames
-                            .get_unchecked(top)
-                            .scope
-                            .as_ref()
-                            .and_then(|start| (&*heap_ptr).scope_at_mut(start, depth))
-                    };
-                    if let Some(scope) = fast {
-                        match &scope.slots[index as usize] {
-                            Value::Binding(cell) | Value::ConstBinding(cell) => {
-                                let old = std::mem::replace(&mut *cell.borrow_mut(), value);
-                                old.fast_drop();
-                            }
-                            _ => {
-                                let old =
-                                    std::mem::replace(&mut scope.slots[index as usize], value);
-                                old.fast_drop();
-                            }
-                        }
-                    } else {
-                        let scope_ref = Self::scope_at(&self.frames[top], depth);
-                        let mut scope = scope_ref.borrow_mut();
-                        match &scope.slots[index as usize] {
-                            Value::Binding(cell) | Value::ConstBinding(cell) => {
-                                let old = std::mem::replace(&mut *cell.borrow_mut(), value);
-                                old.fast_drop();
-                            }
-                            _ => {
-                                let old =
-                                    std::mem::replace(&mut scope.slots[index as usize], value);
-                                old.fast_drop();
-                            }
-                        }
-                    }
-                }
-                Op::UpdateLocal {
-                    depth,
-                    index,
-                    name,
-                    increment,
-                    prefix,
-                } => {
-                    let fast = unsafe {
-                        self.frames
-                            .get_unchecked(top)
-                            .scope
-                            .as_ref()
-                            .and_then(|start| (&*heap_ptr).scope_at_mut(start, depth))
-                            .and_then(|scope| {
-                                let Value::Number(slot) = scope.slots.get_mut(index as usize)?
-                                else {
-                                    return None;
-                                };
-                                let old = *slot;
-                                let new = if increment { old + 1.0 } else { old - 1.0 };
-                                *slot = new;
-                                Some(Value::Number(if prefix { new } else { old }))
-                            })
-                    };
-                    match fast {
-                        Some(value) => unsafe { push_unchecked(&mut self.vm_stack, value) },
-                        None => {
-                            unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
-                            self.update_local_slow(top, depth, index, name, increment, prefix)?;
-                            reserve_headroom(&mut self.vm_stack, unsafe {
-                                (&*code).max_pushes as usize
-                            });
-                        }
-                    }
-                }
-                Op::UpdateLocalPop {
-                    depth,
-                    index,
-                    increment,
-                } => {
-                    let fast = unsafe {
-                        self.frames
-                            .get_unchecked(top)
-                            .scope
-                            .as_ref()
-                            .and_then(|start| (&*heap_ptr).scope_at_mut(start, depth))
-                            .is_some_and(|scope| {
-                                if let Some(Value::Number(slot)) =
-                                    scope.slots.get_mut(index as usize)
-                                {
-                                    *slot = if increment { *slot + 1.0 } else { *slot - 1.0 };
-                                    true
-                                } else {
-                                    false
-                                }
-                            })
-                    };
-                    if !fast {
-                        unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
-                        let name = self.local_layout_name(top, depth, index);
-                        self.update_local_slow_named(top, depth, index, &name, increment, false)?;
-                        pop_fast(&mut self.vm_stack).fast_drop();
-                        reserve_headroom(&mut self.vm_stack, unsafe {
-                            (&*code).max_pushes as usize
-                        });
-                    }
-                }
-                Op::GetGlobal(name) => {
-                    let key: &str = unsafe { (&*code).names.get_unchecked(name as usize) };
-                    let fast = {
-                        let global = self.global.borrow();
-                        if global.accessors.is_empty() || !global.accessors.contains_key(key) {
-                            match global.values.get(key) {
-                                Some(Value::Uninitialized) | None => None,
-                                Some(value) => Some(value.resolve()),
-                            }
-                        } else {
-                            None
-                        }
-                    };
-                    match fast {
-                        Some(value) => unsafe { push_unchecked(&mut self.vm_stack, value) },
-                        None => {
-                            unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
-                            let key = unsafe { (&*code).names[name as usize].clone() };
-                            let value = self.get_global(&key)?;
-                            reserve_headroom(&mut self.vm_stack, unsafe {
-                                (&*code).max_pushes as usize
-                            });
-                            unsafe { push_unchecked(&mut self.vm_stack, value) };
-                        }
-                    }
-                }
-                Op::PushScope(block) => {
-                    let layout = unsafe { (&*code).blocks.get_unchecked(block as usize).clone() };
-                    let frame = unsafe { self.frames.get_unchecked_mut(top) };
-                    let parent = frame.scope.clone();
-                    let heap = unsafe { &*heap_ptr };
-                    let slots = heap.alloc_scope_slots(layout.names.len(), true);
-                    let scope = heap.alloc_scope_fast(Scope {
-                        slots,
-                        parent,
-                        layout,
-                        extra: Grown::default(),
-                    });
-                    frame.scope = Some(scope);
-                    frame.scopes += 1;
-                }
-                Op::PushVarScope(block) => {
-                    let layout = unsafe { (&*code).blocks.get_unchecked(block as usize).clone() };
-                    let frame = unsafe { self.frames.get_unchecked_mut(top) };
-                    let parent = frame.scope.clone();
-                    let heap = unsafe { &*heap_ptr };
-                    let slots = heap.alloc_scope_slots(layout.names.len(), false);
-                    let scope = heap.alloc_scope_fast(Scope {
-                        slots,
-                        parent,
-                        layout,
-                        extra: Grown::default(),
-                    });
-                    frame.scope = Some(scope);
-                    frame.scopes += 1;
-                }
-                Op::PopScope => {
-                    let frame = unsafe { self.frames.get_unchecked_mut(top) };
-                    if frame.scopes > 0 {
-                        let depth = frame.scopes;
-                        let popped = frame.scope.take();
-                        let parent = popped.as_ref().and_then(|scope| {
-                            unsafe { (&*heap_ptr).scope_at_ref(scope, 0) }
-                                .map(|s| s.parent.clone())
-                                .unwrap_or_else(|| scope.borrow().parent.clone())
-                        });
-                        if depth >= frame.escaped_scopes
-                            && let Some(scope) = popped
-                        {
-                            unsafe { &*heap_ptr }.free_scope_fast(scope);
-                        }
-                        frame.scope = parent;
-                        frame.scopes -= 1;
-                        if frame.escaped_scopes > frame.scopes + 1 {
-                            frame.escaped_scopes = frame.scopes + 1;
-                        }
-                    }
-                }
-                Op::CloneScope => {
-                    let frame = unsafe { self.frames.get_unchecked_mut(top) };
-                    let depth = frame.scopes;
-                    let current = frame.scope.take().expect("a scope to copy");
-                    let heap = unsafe { &*heap_ptr };
-                    let cloned = if let Some(scope) = unsafe { heap.scope_at_ref(&current, 0) } {
-                        Scope {
-                            slots: heap.clone_scope_slots(&scope.slots),
-                            parent: scope.parent.clone(),
-                            layout: scope.layout.clone(),
-                            extra: scope.extra.clone(),
-                        }
-                    } else {
-                        let scope = current.borrow();
-                        Scope {
-                            slots: heap.clone_scope_slots(&scope.slots),
-                            parent: scope.parent.clone(),
-                            layout: scope.layout.clone(),
-                            extra: scope.extra.clone(),
-                        }
-                    };
-                    if depth > 0 && depth >= frame.escaped_scopes {
-                        heap.free_scope_fast(current);
-                    }
-                    if frame.escaped_scopes > depth {
-                        frame.escaped_scopes = depth;
-                    }
-                    frame.scope = Some(heap.alloc_scope_fast(cloned));
-                }
-                Op::This => {
-                    let frame = unsafe { self.frames.get_unchecked(top) };
-                    if matches!(frame.this, Value::Uninitialized) {
-                        unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
-                        return Err(self
-                            .reference_error("must call super constructor before accessing this"));
-                    }
-                    let this = frame.this.clone();
-                    unsafe { push_unchecked(&mut self.vm_stack, this) };
-                }
-                Op::Not => {
-                    let value = pop_fast(&mut self.vm_stack);
-                    let result = !value.truthy();
-                    value.fast_drop();
-                    unsafe { push_unchecked(&mut self.vm_stack, Value::Bool(result)) };
-                }
-                Op::TypeOf => {
-                    let value = pop_fast(&mut self.vm_stack);
-                    let kind = self.type_of(&value);
-                    value.fast_drop();
-                    unsafe { push_unchecked(&mut self.vm_stack, Value::String(type_name(kind))) };
-                }
-                Op::ToIndexKey => {
-                    let len = self.vm_stack.len();
-                    if len >= 2
-                        && matches!(
-                            self.vm_stack[len - 2],
-                            Value::Undefined | Value::Null | Value::Uninitialized
-                        )
-                    {
-                        unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
-                        return Err(self.type_error("cannot read properties of null or undefined"));
-                    }
-                    let keep = match self.vm_stack.last() {
-                        Some(Value::String(_)) => true,
-                        Some(Value::Number(number)) => {
-                            *number >= 0.0 && number.fract() == 0.0 && *number < 4_294_967_295.0
-                        }
-                        _ => false,
-                    };
-                    if !keep {
-                        unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
-                        let value = pop_fast(&mut self.vm_stack);
-                        let key = self.coerce_key(value)?;
-                        reserve_headroom(&mut self.vm_stack, unsafe {
-                            (&*code).max_pushes as usize
-                        });
-                        unsafe { push_unchecked(&mut self.vm_stack, Value::String(key.into())) };
-                    }
-                }
-                Op::Binary(operator) => {
-                    let len = self.vm_stack.len();
-                    if len >= 2 {
-                        let left_ref = unsafe { self.vm_stack.get_unchecked(len - 2) };
-                        let right_ref = unsafe { self.vm_stack.get_unchecked(len - 1) };
-                        if let (Value::Number(left), Value::Number(right)) = (left_ref, right_ref)
-                            && let Some(value) =
-                                super::operations::number_binary(operator, *left, *right)
-                        {
-                            // safety: both operands are numbers with no drop glue
-                            unsafe {
-                                self.vm_stack.as_mut_ptr().add(len - 2).write(value);
-                                self.vm_stack.set_len(len - 1);
-                            }
-                            continue;
-                        }
-                        if matches!(
-                            operator,
-                            super::ast::BinaryOperator::StrictEqual
-                                | super::ast::BinaryOperator::StrictNotEqual
-                        ) {
-                            let equal = values_equal(left_ref, right_ref);
-                            let right = pop_fast(&mut self.vm_stack);
-                            let left = pop_fast(&mut self.vm_stack);
-                            right.fast_drop();
-                            left.fast_drop();
-                            let result = equal
-                                == matches!(operator, super::ast::BinaryOperator::StrictEqual);
-                            unsafe { push_unchecked(&mut self.vm_stack, Value::Bool(result)) };
-                            continue;
-                        }
-                    }
-                    unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
-                    let right = pop_fast(&mut self.vm_stack);
-                    let left = pop_fast(&mut self.vm_stack);
-                    let value = self.binary(operator, left, right)?;
-                    reserve_headroom(&mut self.vm_stack, unsafe { (&*code).max_pushes as usize });
-                    unsafe { push_unchecked(&mut self.vm_stack, value) };
-                }
-                Op::BinaryRegs {
-                    left,
-                    right,
-                    op: operator,
-                } => {
-                    let left_ref = unsafe { self.vm_stack.get_unchecked(reg_base + left as usize) };
-                    if matches!(left_ref, Value::Uninitialized) {
-                        unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
-                        let name = unsafe { (&*code).layout.names[left as usize].clone() };
-                        return Err(self.reference_error(format!(
-                            "cannot access {name} before initialization"
-                        )));
-                    }
-                    let right_ref =
-                        unsafe { self.vm_stack.get_unchecked(reg_base + right as usize) };
-                    if matches!(right_ref, Value::Uninitialized) {
-                        unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
-                        let name = unsafe { (&*code).layout.names[right as usize].clone() };
-                        return Err(self.reference_error(format!(
-                            "cannot access {name} before initialization"
-                        )));
-                    }
-                    if let (Value::Number(l), Value::Number(r)) = (left_ref, right_ref)
-                        && let Some(value) = super::operations::number_binary(operator, *l, *r)
-                    {
-                        unsafe { push_unchecked(&mut self.vm_stack, value) };
-                        continue;
-                    }
-                    if matches!(
-                        operator,
-                        super::ast::BinaryOperator::StrictEqual
-                            | super::ast::BinaryOperator::StrictNotEqual
-                    ) {
-                        let equal = values_equal(left_ref, right_ref);
-                        let result =
-                            equal == matches!(operator, super::ast::BinaryOperator::StrictEqual);
-                        unsafe { push_unchecked(&mut self.vm_stack, Value::Bool(result)) };
-                        continue;
-                    }
-                    let l = left_ref.clone();
-                    let r = right_ref.clone();
-                    unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
-                    let value = self.binary(operator, l, r)?;
-                    reserve_headroom(&mut self.vm_stack, unsafe { (&*code).max_pushes as usize });
-                    unsafe { push_unchecked(&mut self.vm_stack, value) };
-                }
-                Op::Jump(target) => {
-                    let target = target as usize;
-                    if target <= op_pc {
-                        self.steps += (op_pc + 1).saturating_sub(block_start).max(1) as u64;
-                        if self.steps >= safepoint_at {
-                            safepoint_at = self.hit_safepoint(sampling, target)?;
-                        }
-                        reserve_headroom(&mut self.vm_stack, unsafe {
-                            (&*code).max_pushes as usize
-                        });
-                        #[cfg(all(
-                            target_arch = "x86_64",
-                            any(target_os = "windows", target_os = "linux")
-                        ))]
-                        {
-                            try_jit = true;
-                        }
-                    }
-                    pc = target;
-                    block_start = pc;
-                }
-                Op::JumpIfFalse(target) | Op::JumpIfTrue(target) => {
-                    let value = pop_fast(&mut self.vm_stack);
-                    let test = match &value {
-                        Value::Bool(test) => *test,
-                        other => other.truthy(),
-                    };
-                    value.fast_drop();
-                    if test == matches!(op, Op::JumpIfTrue(_)) {
-                        let target = target as usize;
-                        if target <= op_pc {
-                            self.steps += (op_pc + 1).saturating_sub(block_start).max(1) as u64;
-                            if self.steps >= safepoint_at {
-                                safepoint_at = self.hit_safepoint(sampling, target)?;
-                            }
-                            reserve_headroom(&mut self.vm_stack, unsafe {
-                                (&*code).max_pushes as usize
-                            });
-                        }
-                        pc = target;
-                        block_start = pc;
-                    }
-                }
-                Op::JumpIfRegFalse { reg, target } | Op::JumpIfRegTrue { reg, target } => {
-                    let value = unsafe { self.vm_stack.get_unchecked(reg_base + reg as usize) };
-                    if matches!(value, Value::Uninitialized) {
-                        unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
-                        let name = unsafe { (&*code).layout.names[reg as usize].clone() };
-                        return Err(self.reference_error(format!(
-                            "cannot access {name} before initialization"
-                        )));
-                    }
-                    let test = match value {
-                        Value::Bool(test) => *test,
-                        other => other.truthy(),
-                    };
-                    if test == matches!(op, Op::JumpIfRegTrue { .. }) {
-                        let target = target as usize;
-                        if target <= op_pc {
-                            self.steps += (op_pc + 1).saturating_sub(block_start).max(1) as u64;
-                            if self.steps >= safepoint_at {
-                                safepoint_at = self.hit_safepoint(sampling, target)?;
-                            }
-                            reserve_headroom(&mut self.vm_stack, unsafe {
-                                (&*code).max_pushes as usize
-                            });
-                        }
-                        pc = target;
-                        block_start = pc;
-                    }
-                }
-                Op::JumpIfNotCompare {
-                    op: operator,
-                    target,
-                } => {
-                    let len = self.vm_stack.len();
-                    let passed = if len >= 2 {
-                        let left_ref = unsafe { self.vm_stack.get_unchecked(len - 2) };
-                        let right_ref = unsafe { self.vm_stack.get_unchecked(len - 1) };
-                        if let Some(passed) = fast_compare(operator, left_ref, right_ref) {
-                            let right = pop_fast(&mut self.vm_stack);
-                            let left = pop_fast(&mut self.vm_stack);
-                            right.fast_drop();
-                            left.fast_drop();
-                            passed
-                        } else {
-                            unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
-                            let right = pop_fast(&mut self.vm_stack);
-                            let left = pop_fast(&mut self.vm_stack);
-                            let result = self.binary(operator, left, right)?;
-                            let truthy = result.truthy();
-                            result.fast_drop();
-                            reserve_headroom(&mut self.vm_stack, unsafe {
-                                (&*code).max_pushes as usize
-                            });
-                            truthy
-                        }
-                    } else {
-                        false
-                    };
-                    if !passed {
-                        let target = target as usize;
-                        if target <= op_pc {
-                            self.steps += (op_pc + 1).saturating_sub(block_start).max(1) as u64;
-                            if self.steps >= safepoint_at {
-                                safepoint_at = self.hit_safepoint(sampling, target)?;
-                            }
-                            reserve_headroom(&mut self.vm_stack, unsafe {
-                                (&*code).max_pushes as usize
-                            });
-                        }
-                        pc = target;
-                        block_start = pc;
-                    }
-                }
-                Op::JumpIfNotCompareRegs {
-                    left,
-                    right,
-                    op: operator,
-                    target,
-                } => {
-                    let left_ref = unsafe { self.vm_stack.get_unchecked(reg_base + left as usize) };
-                    if matches!(left_ref, Value::Uninitialized) {
-                        unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
-                        let name = unsafe { (&*code).layout.names[left as usize].clone() };
-                        return Err(self.reference_error(format!(
-                            "cannot access {name} before initialization"
-                        )));
-                    }
-                    let right_ref =
-                        unsafe { self.vm_stack.get_unchecked(reg_base + right as usize) };
-                    if matches!(right_ref, Value::Uninitialized) {
-                        unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
-                        let name = unsafe { (&*code).layout.names[right as usize].clone() };
-                        return Err(self.reference_error(format!(
-                            "cannot access {name} before initialization"
-                        )));
-                    }
-                    let passed = match fast_compare(operator, left_ref, right_ref) {
-                        Some(passed) => passed,
-                        None => {
-                            let l = left_ref.clone();
-                            let r = right_ref.clone();
-                            unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
-                            let result = self.binary(operator, l, r)?;
-                            let truthy = result.truthy();
-                            result.fast_drop();
-                            reserve_headroom(&mut self.vm_stack, unsafe {
-                                (&*code).max_pushes as usize
-                            });
-                            truthy
-                        }
-                    };
-                    if !passed {
-                        let target = target as usize;
-                        if target <= op_pc {
-                            self.steps += (op_pc + 1).saturating_sub(block_start).max(1) as u64;
-                            if self.steps >= safepoint_at {
-                                safepoint_at = self.hit_safepoint(sampling, target)?;
-                            }
-                            reserve_headroom(&mut self.vm_stack, unsafe {
-                                (&*code).max_pushes as usize
-                            });
-                        }
-                        pc = target;
-                        block_start = pc;
-                    }
-                }
-                Op::JumpIfFalseKeep(target) | Op::JumpIfTrueKeep(target) => {
-                    let test = match self.vm_stack.last() {
-                        Some(Value::Bool(test)) => *test,
-                        Some(other) => other.truthy(),
-                        None => false,
-                    };
-                    if test == matches!(op, Op::JumpIfTrueKeep(_)) {
-                        let target = target as usize;
-                        if target <= op_pc {
-                            self.steps += (op_pc + 1).saturating_sub(block_start).max(1) as u64;
-                            if self.steps >= safepoint_at {
-                                safepoint_at = self.hit_safepoint(sampling, target)?;
-                            }
-                            reserve_headroom(&mut self.vm_stack, unsafe {
-                                (&*code).max_pushes as usize
-                            });
-                        }
-                        pc = target;
-                        block_start = pc;
-                    }
-                }
-                Op::JumpIfNotNullishKeep(target) => {
-                    if !matches!(
-                        self.vm_stack.last(),
-                        Some(Value::Undefined | Value::Null) | None
-                    ) {
-                        let target = target as usize;
-                        if target <= op_pc {
-                            reserve_headroom(&mut self.vm_stack, unsafe {
-                                (&*code).max_pushes as usize
-                            });
-                        }
-                        pc = target;
-                        block_start = pc;
-                    }
-                }
-                Op::JumpIfNotUndefined(target) => {
-                    if !matches!(self.vm_stack.last(), Some(Value::Undefined) | None) {
-                        let target = target as usize;
-                        if target <= op_pc {
-                            reserve_headroom(&mut self.vm_stack, unsafe {
-                                (&*code).max_pushes as usize
-                            });
-                        }
-                        pc = target;
-                        block_start = pc;
-                    }
-                }
-                Op::NewObject => {
-                    let object = unsafe { &*heap_ptr }.alloc_object_fast(JsObject::with_prototype(
-                        Some(self.intrinsics.object_prototype.clone()),
-                        ObjectClass::Ordinary,
-                    ));
-                    unsafe { push_unchecked(&mut self.vm_stack, Value::Object(object)) };
-                }
-                Op::MakeObject(template) => {
-                    let (keys, cell) =
-                        unsafe { (&*code).object_shapes.get_unchecked(template as usize) };
-                    let shape = cell
-                        .get_or_init(|| {
-                            let names: Vec<&str> = keys.iter().map(|name| &**name).collect();
-                            super::object::Shape::from_keys(&names)
-                        })
-                        .clone();
-                    let count = shape.len();
-                    let start = self.vm_stack.len() - count;
-                    let mut slots = Vec::with_capacity(count);
-                    // safety: moving count live Values off the tail of vm_stack into slots
-                    unsafe {
-                        let src = self.vm_stack.as_ptr().add(start);
-                        for i in 0..count {
-                            slots.push(Slot::Data(std::ptr::read(src.add(i))));
-                        }
-                        self.vm_stack.set_len(start);
-                    }
-                    let object = unsafe { &*heap_ptr }.alloc_object_fast(JsObject::from_shape(
-                        shape,
-                        slots,
-                        Some(self.intrinsics.object_prototype.clone()),
-                    ));
-                    unsafe { push_unchecked(&mut self.vm_stack, Value::Object(object)) };
-                }
-                Op::NewArray => {
-                    let array = unsafe { &*heap_ptr }.alloc_array_fast(ArrayData::default());
-                    unsafe { push_unchecked(&mut self.vm_stack, Value::Array(array)) };
-                }
-                Op::MakeArray(count) => {
-                    let count = count as usize;
-                    let values = if count == 0 {
-                        Vec::new()
-                    } else {
-                        let start = self.vm_stack.len() - count;
-                        self.vm_stack.split_off(start)
-                    };
-                    let array = unsafe { &*heap_ptr }.alloc_array_fast(ArrayData::from(values));
-                    unsafe { push_unchecked(&mut self.vm_stack, Value::Array(array)) };
-                }
-                Op::ArrayPush => {
-                    let value = pop_fast(&mut self.vm_stack);
-                    if let Some(Value::Array(array)) = self.vm_stack.last() {
-                        if let Some(data) = unsafe { (&*heap_ptr).array_mut(array) } {
-                            data.values.push(value);
-                        } else {
-                            array.borrow_mut().push(value);
-                        }
-                    } else {
-                        value.fast_drop();
-                    }
-                }
-                Op::DefineField(name) => {
-                    let value = pop_fast(&mut self.vm_stack);
-                    if let Some(Value::Object(object)) = self.vm_stack.last() {
-                        let key: &str = unsafe { (&*code).names.get_unchecked(name as usize) };
-                        if let Some(target) = unsafe { (&*heap_ptr).object_mut(object) } {
-                            target.define_key(key, Property::data(value));
-                        } else {
-                            object.borrow_mut().define_key(key, Property::data(value));
-                        }
-                    } else {
-                        value.fast_drop();
-                    }
-                }
-                Op::Closure(index) => {
-                    let child = unsafe { (&*code).children.get_unchecked(index as usize).clone() };
-                    let frame = unsafe { self.frames.get_unchecked_mut(top) };
-                    let scope = if child.captures_nothing {
-                        None
-                    } else {
-                        frame.mark_scopes_escaped();
-                        frame.scope.clone()
-                    };
-                    let home = if child.kind == FunctionKind::Arrow {
-                        frame.closure.as_ref().and_then(|closure| closure.home())
-                    } else {
-                        None
-                    };
-                    let lexical_this = child.uses_lexical_this.then(|| frame.this.clone());
-                    let closure = Rc::new(Closure::new(child, scope));
-                    if let Some(home) = home {
-                        closure.set_home_object(home);
-                    }
-                    if let Some(this) = lexical_this {
-                        closure.set_lexical_this(this);
-                    }
-                    let function = self.function_object(closure);
-                    unsafe { push_unchecked(&mut self.vm_stack, function) };
-                }
-                Op::GetProp { name, ic } => {
-                    use super::object::IcGetHit;
-                    let cache = unsafe { (&*code).ics.get_unchecked(ic as usize) };
-                    let hit = self
-                        .vm_stack
-                        .last()
-                        .and_then(|recv| self.ic_get_value(unsafe { &*heap_ptr }, recv, cache));
-                    match hit {
-                        Some(IcGetHit::Value(value)) => {
-                            let len = self.vm_stack.len();
-                            let old = std::mem::replace(
-                                unsafe { self.vm_stack.get_unchecked_mut(len - 1) },
-                                value,
-                            );
-                            old.fast_drop();
-                        }
-                        Some(IcGetHit::Missing) => {
-                            let len = self.vm_stack.len();
-                            let old = std::mem::replace(
-                                unsafe { self.vm_stack.get_unchecked_mut(len - 1) },
-                                Value::Undefined,
-                            );
-                            old.fast_drop();
-                        }
-                        Some(IcGetHit::Getter(getter)) => {
-                            // push getter before safepoint so GC traces it on vm_stack
-                            unsafe { push_unchecked(&mut self.vm_stack, getter) };
-                            self.steps += (op_pc + 1).saturating_sub(block_start).max(1) as u64;
-                            if self.steps >= safepoint_at {
-                                safepoint_at = self.hit_safepoint(sampling, op_pc)?;
-                            }
-                            unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
-                            if self.call_ic_getter(unsafe { &*heap_ptr })? {
-                                reload_frame!();
-                            } else {
-                                reserve_headroom(&mut self.vm_stack, unsafe {
-                                    (&*code).max_pushes as usize
-                                });
-                            }
-                        }
-                        None => {
-                            unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
-                            if self.get_prop_slow(name, ic)? {
-                                reload_frame!();
-                            } else {
-                                reserve_headroom(&mut self.vm_stack, unsafe {
-                                    (&*code).max_pushes as usize
-                                });
-                            }
-                        }
-                    }
-                }
-                Op::GetRegProp { reg, name, ic } => {
-                    use super::object::IcGetHit;
-                    let receiver = unsafe { self.vm_stack.get_unchecked(reg_base + reg as usize) };
-                    if matches!(receiver, Value::Uninitialized) {
-                        unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
-                        let name = unsafe { (&*code).layout.names[reg as usize].clone() };
-                        return Err(self.reference_error(format!(
-                            "cannot access {name} before initialization"
-                        )));
-                    }
-                    let cache = unsafe { (&*code).ics.get_unchecked(ic as usize) };
-                    match self.ic_get_value(unsafe { &*heap_ptr }, receiver, cache) {
-                        Some(IcGetHit::Value(value)) => unsafe {
-                            push_unchecked(&mut self.vm_stack, value);
-                        },
-                        Some(IcGetHit::Missing) => unsafe {
-                            push_unchecked(&mut self.vm_stack, Value::Undefined);
-                        },
-                        Some(IcGetHit::Getter(getter)) => {
-                            let recv = receiver.clone();
-                            unsafe {
-                                push_unchecked(&mut self.vm_stack, recv);
-                                push_unchecked(&mut self.vm_stack, getter);
-                            }
-                            self.steps += (op_pc + 1).saturating_sub(block_start).max(1) as u64;
-                            if self.steps >= safepoint_at {
-                                safepoint_at = self.hit_safepoint(sampling, op_pc)?;
-                            }
-                            unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
-                            if self.call_ic_getter(unsafe { &*heap_ptr })? {
-                                reload_frame!();
-                            } else {
-                                reserve_headroom(&mut self.vm_stack, unsafe {
-                                    (&*code).max_pushes as usize
-                                });
-                            }
-                        }
-                        None => {
-                            let recv = receiver.clone();
-                            unsafe { push_unchecked(&mut self.vm_stack, recv) };
-                            unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
-                            if self.get_prop_slow(name, ic)? {
-                                reload_frame!();
-                            } else {
-                                reserve_headroom(&mut self.vm_stack, unsafe {
-                                    (&*code).max_pushes as usize
-                                });
-                            }
-                        }
-                    }
-                }
-                Op::GetLocalProp {
-                    depth,
-                    index,
-                    name,
-                    ic,
-                } => {
-                    use super::object::IcGetHit;
-                    let cache = unsafe { (&*code).ics.get_unchecked(ic as usize) };
-                    let probe = unsafe {
-                        let heap = &*heap_ptr;
-                        self.frames
-                            .get_unchecked(top)
-                            .scope
-                            .as_ref()
-                            .and_then(|start| heap.scope_at_ref(start, depth))
-                            .and_then(|scope| match scope.slots.get(index as usize) {
-                                Some(Value::Binding(cell) | Value::ConstBinding(cell)) => {
-                                    let inner = cell.borrow();
-                                    if matches!(*inner, Value::Uninitialized) {
-                                        return None;
-                                    }
-                                    match self.ic_get_value(heap, &inner, cache) {
-                                        Some(IcGetHit::Value(v)) => Some(Ok(IcGetHit::Value(v))),
-                                        Some(IcGetHit::Missing) => Some(Ok(IcGetHit::Missing)),
-                                        Some(IcGetHit::Getter(g)) => {
-                                            Some(Err((inner.clone(), Some(g))))
-                                        }
-                                        None => Some(Err((inner.clone(), None))),
-                                    }
-                                }
-                                Some(Value::Uninitialized) | None => None,
-                                Some(receiver) => match self.ic_get_value(heap, receiver, cache) {
-                                    Some(IcGetHit::Value(v)) => Some(Ok(IcGetHit::Value(v))),
-                                    Some(IcGetHit::Missing) => Some(Ok(IcGetHit::Missing)),
-                                    Some(IcGetHit::Getter(g)) => {
-                                        Some(Err((receiver.clone(), Some(g))))
-                                    }
-                                    None => Some(Err((receiver.clone(), None))),
-                                },
-                            })
-                    };
-                    match probe {
-                        Some(Ok(IcGetHit::Value(value))) => unsafe {
-                            push_unchecked(&mut self.vm_stack, value);
-                        },
-                        Some(Ok(IcGetHit::Missing)) => unsafe {
-                            push_unchecked(&mut self.vm_stack, Value::Undefined);
-                        },
-                        Some(Err((recv, Some(getter)))) => {
-                            unsafe {
-                                push_unchecked(&mut self.vm_stack, recv);
-                                push_unchecked(&mut self.vm_stack, getter);
-                            }
-                            self.steps += (op_pc + 1).saturating_sub(block_start).max(1) as u64;
-                            if self.steps >= safepoint_at {
-                                safepoint_at = self.hit_safepoint(sampling, op_pc)?;
-                            }
-                            unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
-                            if self.call_ic_getter(unsafe { &*heap_ptr })? {
-                                reload_frame!();
-                            } else {
-                                reserve_headroom(&mut self.vm_stack, unsafe {
-                                    (&*code).max_pushes as usize
-                                });
-                            }
-                        }
-                        Some(Err((recv, None))) => {
-                            unsafe { push_unchecked(&mut self.vm_stack, recv) };
-                            unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
-                            if self.get_prop_slow(name, ic)? {
-                                reload_frame!();
-                            } else {
-                                reserve_headroom(&mut self.vm_stack, unsafe {
-                                    (&*code).max_pushes as usize
-                                });
-                            }
-                        }
-                        Some(Ok(IcGetHit::Getter(_))) => unreachable!(),
-                        None => {
-                            unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
-                            let key = self.local_layout_name(top, depth, index);
-                            let recv = self.read_local_named(top, depth, index, &key)?;
-                            self.vm_stack.push(recv);
-                            if self.get_prop_slow(name, ic)? {
-                                reload_frame!();
-                            } else {
-                                reserve_headroom(&mut self.vm_stack, unsafe {
-                                    (&*code).max_pushes as usize
-                                });
-                            }
-                        }
-                    }
-                }
-                Op::GetRegMethod { reg, name, ic } => {
-                    use super::object::IcGetHit;
-                    let receiver = unsafe { self.vm_stack.get_unchecked(reg_base + reg as usize) };
-                    if matches!(receiver, Value::Uninitialized) {
-                        unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
-                        let name = unsafe { (&*code).layout.names[reg as usize].clone() };
-                        return Err(self.reference_error(format!(
-                            "cannot access {name} before initialization"
-                        )));
-                    }
-                    let recv = receiver.clone();
-                    let cache = unsafe { (&*code).ics.get_unchecked(ic as usize) };
-                    match self.ic_get_value(unsafe { &*heap_ptr }, &recv, cache) {
-                        Some(IcGetHit::Value(value)) => unsafe {
-                            push_unchecked(&mut self.vm_stack, recv);
-                            push_unchecked(&mut self.vm_stack, value);
-                        },
-                        Some(IcGetHit::Missing) => unsafe {
-                            push_unchecked(&mut self.vm_stack, recv);
-                            push_unchecked(&mut self.vm_stack, Value::Undefined);
-                        },
-                        Some(IcGetHit::Getter(getter)) => {
-                            let recv2 = recv.clone();
-                            unsafe {
-                                push_unchecked(&mut self.vm_stack, recv);
-                                push_unchecked(&mut self.vm_stack, recv2);
-                                push_unchecked(&mut self.vm_stack, getter);
-                            }
-                            self.steps += (op_pc + 1).saturating_sub(block_start).max(1) as u64;
-                            if self.steps >= safepoint_at {
-                                safepoint_at = self.hit_safepoint(sampling, op_pc)?;
-                            }
-                            unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
-                            if self.call_ic_getter(unsafe { &*heap_ptr })? {
-                                reload_frame!();
-                            } else {
-                                reserve_headroom(&mut self.vm_stack, unsafe {
-                                    (&*code).max_pushes as usize
-                                });
-                            }
-                        }
-                        None => {
-                            let recv2 = recv.clone();
-                            unsafe {
-                                push_unchecked(&mut self.vm_stack, recv);
-                                push_unchecked(&mut self.vm_stack, recv2);
-                            }
-                            unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
-                            if self.get_prop_slow(name, ic)? {
-                                reload_frame!();
-                            } else {
-                                reserve_headroom(&mut self.vm_stack, unsafe {
-                                    (&*code).max_pushes as usize
-                                });
-                            }
-                        }
-                    }
-                }
-                Op::GetLocalMethod {
-                    depth,
-                    index,
-                    name,
-                    ic,
-                } => {
-                    use super::object::IcGetHit;
-                    let cache = unsafe { (&*code).ics.get_unchecked(ic as usize) };
-                    let recv = unsafe {
-                        self.frames
-                            .get_unchecked(top)
-                            .scope
-                            .as_ref()
-                            .and_then(|start| (&*heap_ptr).scope_at_ref(start, depth))
-                            .and_then(|scope| match scope.slots.get(index as usize) {
-                                Some(Value::Binding(cell) | Value::ConstBinding(cell)) => {
-                                    let inner = cell.borrow();
-                                    (!matches!(*inner, Value::Uninitialized)).then(|| inner.clone())
-                                }
-                                Some(Value::Uninitialized) | None => None,
-                                Some(value) => Some(value.clone()),
-                            })
-                    };
-                    let recv = match recv {
-                        Some(value) => value,
-                        None => {
-                            unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
-                            let key = self.local_layout_name(top, depth, index);
-                            self.read_local_named(top, depth, index, &key)?
-                        }
-                    };
-                    match self.ic_get_value(unsafe { &*heap_ptr }, &recv, cache) {
-                        Some(IcGetHit::Value(value)) => unsafe {
-                            push_unchecked(&mut self.vm_stack, recv);
-                            push_unchecked(&mut self.vm_stack, value);
-                        },
-                        Some(IcGetHit::Missing) => unsafe {
-                            push_unchecked(&mut self.vm_stack, recv);
-                            push_unchecked(&mut self.vm_stack, Value::Undefined);
-                        },
-                        Some(IcGetHit::Getter(getter)) => {
-                            let recv2 = recv.clone();
-                            unsafe {
-                                push_unchecked(&mut self.vm_stack, recv);
-                                push_unchecked(&mut self.vm_stack, recv2);
-                                push_unchecked(&mut self.vm_stack, getter);
-                            }
-                            self.steps += (op_pc + 1).saturating_sub(block_start).max(1) as u64;
-                            if self.steps >= safepoint_at {
-                                safepoint_at = self.hit_safepoint(sampling, op_pc)?;
-                            }
-                            unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
-                            if self.call_ic_getter(unsafe { &*heap_ptr })? {
-                                reload_frame!();
-                            } else {
-                                reserve_headroom(&mut self.vm_stack, unsafe {
-                                    (&*code).max_pushes as usize
-                                });
-                            }
-                        }
-                        None => {
-                            let recv2 = recv.clone();
-                            unsafe {
-                                push_unchecked(&mut self.vm_stack, recv);
-                                push_unchecked(&mut self.vm_stack, recv2);
-                            }
-                            unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
-                            if self.get_prop_slow(name, ic)? {
-                                reload_frame!();
-                            } else {
-                                reserve_headroom(&mut self.vm_stack, unsafe {
-                                    (&*code).max_pushes as usize
-                                });
-                            }
-                        }
-                    }
-                }
-                Op::SetProp { name, ic } => {
-                    let len = self.vm_stack.len();
-                    let cache = unsafe { (&*code).ics.get_unchecked(ic as usize) };
-                    let hit = len >= 2
-                        && match unsafe { self.vm_stack.get_unchecked(len - 2) } {
-                            Value::Object(handle) => {
-                                let value = unsafe { self.vm_stack.get_unchecked(len - 1).clone() };
-                                unsafe { (&*heap_ptr).object_mut(handle) }.is_some_and(|target| {
-                                    target
-                                        .ic_set_fast(handle, unsafe { &*heap_ptr }, cache, value)
-                                        .is_ok()
-                                })
-                            }
-                            _ => false,
-                        };
-                    if hit {
-                        let value = pop_fast(&mut self.vm_stack);
-                        let old = std::mem::replace(
-                            unsafe { self.vm_stack.get_unchecked_mut(len - 2) },
-                            value,
-                        );
-                        old.fast_drop();
-                    } else {
-                        unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
-                        self.set_prop_slow(name, ic)?;
-                        reserve_headroom(&mut self.vm_stack, unsafe {
-                            (&*code).max_pushes as usize
-                        });
-                    }
-                }
-                Op::SetPropPop { name, ic } => {
-                    let value = pop_fast(&mut self.vm_stack);
-                    let object = pop_fast(&mut self.vm_stack);
-                    let cache = unsafe { (&*code).ics.get_unchecked(ic as usize) };
-                    let missed = match &object {
-                        Value::Object(handle) => {
-                            let heap = unsafe { &*heap_ptr };
-                            match unsafe { heap.object_mut(handle) } {
-                                Some(target) => target.ic_set_fast(handle, heap, cache, value),
-                                None => Err(value),
-                            }
-                        }
-                        _ => Err(value),
-                    };
-                    if let Err(value) = missed {
-                        unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
-                        self.set_prop_slow_with(object, value, name, ic, false)?;
-                        reserve_headroom(&mut self.vm_stack, unsafe {
-                            (&*code).max_pushes as usize
-                        });
-                    } else {
-                        object.fast_drop();
-                    }
-                }
-                Op::GetIndex => {
-                    let len = self.vm_stack.len();
-                    if len >= 2
-                        && let Some(value) = Self::try_fast_get_index(
-                            unsafe { &*heap_ptr },
-                            unsafe { self.vm_stack.get_unchecked(len - 2) },
-                            unsafe { self.vm_stack.get_unchecked(len - 1) },
-                        )
-                    {
-                        let key = pop_fast(&mut self.vm_stack);
-                        key.fast_drop();
-                        let old = std::mem::replace(
-                            unsafe { self.vm_stack.get_unchecked_mut(len - 2) },
-                            value,
-                        );
-                        old.fast_drop();
-                    } else {
-                        unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
-                        let key = pop_fast(&mut self.vm_stack);
-                        let object = pop_fast(&mut self.vm_stack);
-                        match self.get_index_tail(&object, key)? {
-                            super::operations::GetOutcome::Value(value) => {
-                                reserve_headroom(&mut self.vm_stack, unsafe {
-                                    (&*code).max_pushes as usize
-                                });
-                                unsafe { push_unchecked(&mut self.vm_stack, value) };
-                            }
-                            super::operations::GetOutcome::Call {
-                                callee,
-                                this,
-                                arguments,
-                            } => {
-                                self.call_in_loop(callee, this, arguments)?;
-                                reload_frame!();
-                            }
-                        }
-                    }
-                }
-                Op::GetRegIndex { array, index } => {
-                    let arr_ref = unsafe { self.vm_stack.get_unchecked(reg_base + array as usize) };
-                    if matches!(arr_ref, Value::Uninitialized) {
-                        unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
-                        let name = unsafe { (&*code).layout.names[array as usize].clone() };
-                        return Err(self.reference_error(format!(
-                            "cannot access {name} before initialization"
-                        )));
-                    }
-                    let idx_ref = unsafe { self.vm_stack.get_unchecked(reg_base + index as usize) };
-                    if matches!(idx_ref, Value::Uninitialized) {
-                        unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
-                        let name = unsafe { (&*code).layout.names[index as usize].clone() };
-                        return Err(self.reference_error(format!(
-                            "cannot access {name} before initialization"
-                        )));
-                    }
-                    if let Some(value) =
-                        Self::try_fast_get_index(unsafe { &*heap_ptr }, arr_ref, idx_ref)
-                    {
-                        unsafe { push_unchecked(&mut self.vm_stack, value) };
-                    } else {
-                        let object = arr_ref.clone();
-                        let key = idx_ref.clone();
-                        unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
-                        match self.get_index_tail(&object, key)? {
-                            super::operations::GetOutcome::Value(value) => {
-                                reserve_headroom(&mut self.vm_stack, unsafe {
-                                    (&*code).max_pushes as usize
-                                });
-                                unsafe { push_unchecked(&mut self.vm_stack, value) };
-                            }
-                            super::operations::GetOutcome::Call {
-                                callee,
-                                this,
-                                arguments,
-                            } => {
-                                self.call_in_loop(callee, this, arguments)?;
-                                reload_frame!();
-                            }
-                        }
-                    }
-                }
-                Op::SetIndex => {
-                    let len = self.vm_stack.len();
-                    let hit = len >= 3 && {
-                        let value = unsafe { self.vm_stack.get_unchecked(len - 1).clone() };
-                        Self::try_fast_set_index(
-                            unsafe { &*heap_ptr },
-                            unsafe { self.vm_stack.get_unchecked(len - 3) },
-                            unsafe { self.vm_stack.get_unchecked(len - 2) },
-                            value,
-                        )
-                        .is_ok()
-                    };
-                    if hit {
-                        let value = pop_fast(&mut self.vm_stack);
-                        let key = pop_fast(&mut self.vm_stack);
-                        key.fast_drop();
-                        let old = std::mem::replace(
-                            unsafe { self.vm_stack.get_unchecked_mut(len - 3) },
-                            value,
-                        );
-                        old.fast_drop();
-                    } else {
-                        unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
-                        let value = pop_fast(&mut self.vm_stack);
-                        let key = pop_fast(&mut self.vm_stack);
-                        let object = pop_fast(&mut self.vm_stack);
-                        let strict = unsafe { (&*code).strict };
-                        self.set_index(&object, key, value.clone(), strict)?;
-                        object.fast_drop();
-                        reserve_headroom(&mut self.vm_stack, unsafe {
-                            (&*code).max_pushes as usize
-                        });
-                        unsafe { push_unchecked(&mut self.vm_stack, value) };
-                    }
-                }
-                Op::SetIndexPop => {
-                    let value = pop_fast(&mut self.vm_stack);
-                    let key = pop_fast(&mut self.vm_stack);
-                    let object = pop_fast(&mut self.vm_stack);
-                    match Self::try_fast_set_index(unsafe { &*heap_ptr }, &object, &key, value) {
-                        Ok(()) => {
-                            key.fast_drop();
-                            object.fast_drop();
-                        }
-                        Err(value) => {
-                            unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
-                            let strict = unsafe { (&*code).strict };
-                            self.set_index(&object, key, value, strict)?;
-                            object.fast_drop();
-                            reserve_headroom(&mut self.vm_stack, unsafe {
-                                (&*code).max_pushes as usize
-                            });
-                        }
-                    }
-                }
-                Op::Call(count) | Op::CallMethod(count) => {
-                    self.steps += (op_pc + 1).saturating_sub(block_start).max(1) as u64;
-                    if self.steps >= safepoint_at {
-                        safepoint_at = self.hit_safepoint(sampling, op_pc)?;
-                    }
-                    unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
-                    let method = matches!(op, Op::CallMethod(_));
-                    let heap = unsafe { &*heap_ptr };
-                    if self.call_plain(heap, count as usize, method) {
-                        reload_frame!();
-                    } else {
-                        match self.call_fast_native(heap, count as usize, method)? {
-                            FastNativeCall::Done => {
-                                reserve_headroom(&mut self.vm_stack, unsafe {
-                                    (&*code).max_pushes as usize
-                                });
-                            }
-                            FastNativeCall::FramePushed => {
-                                reload_frame!();
-                            }
-                            FastNativeCall::FallbackMethod(new_count) => {
-                                let arguments = self.pop_arguments(new_count);
-                                let callee = pop_fast(&mut self.vm_stack);
-                                let this = pop_fast(&mut self.vm_stack);
-                                self.call_in_loop(callee, this, arguments)?;
-                                reload_frame!();
-                            }
-                            FastNativeCall::NotHandled => {
-                                let arguments = self.pop_arguments(count as usize);
-                                let callee = pop_fast(&mut self.vm_stack);
-                                let this = if method {
-                                    pop_fast(&mut self.vm_stack)
-                                } else {
-                                    Value::Undefined
-                                };
-                                self.call_in_loop(callee, this, arguments)?;
-                                reload_frame!();
-                            }
-                        }
-                    }
-                }
                 Op::GlobalThis => unsafe {
                     push_unchecked(&mut self.vm_stack, Value::Window);
                 },
-                Op::RequireCoercible => {
-                    if matches!(
-                        self.vm_stack.last(),
-                        Some(Value::Undefined | Value::Null) | None
-                    ) {
-                        unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
-                        return Err(self.type_error("cannot destructure null or undefined"));
-                    }
-                }
-                Op::Uninitialize { index, count } => {
-                    if let Some(scope_ref) =
-                        unsafe { self.frames.get_unchecked(top) }.scope.as_ref()
-                    {
-                        if let Some(scope) = unsafe { (&*heap_ptr).scope_at_mut(scope_ref, 0) } {
-                            let end = (index as usize + count as usize).min(scope.slots.len());
-                            for slot in &mut scope.slots[index as usize..end] {
-                                let old = std::mem::replace(slot, Value::Uninitialized);
-                                old.fast_drop();
-                            }
-                        } else {
-                            let mut scope = scope_ref.borrow_mut();
-                            let end = (index as usize + count as usize).min(scope.slots.len());
-                            for slot in &mut scope.slots[index as usize..end] {
-                                let old = std::mem::replace(slot, Value::Uninitialized);
-                                old.fast_drop();
-                            }
-                        }
-                    }
-                }
-                Op::Negate => {
-                    if let Some(Value::Number(number)) = self.vm_stack.last_mut() {
-                        *number = -*number;
-                    } else {
-                        unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
-                        let value = pop_fast(&mut self.vm_stack);
-                        let result = self.negate_numeric(value)?;
-                        reserve_headroom(&mut self.vm_stack, unsafe {
-                            (&*code).max_pushes as usize
-                        });
-                        unsafe { push_unchecked(&mut self.vm_stack, result) };
-                    }
-                }
-                Op::Plus => {
-                    if !matches!(self.vm_stack.last(), Some(Value::Number(_))) {
-                        unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
-                        let value = pop_fast(&mut self.vm_stack);
-                        let number = self.coerce_number(value)?;
-                        reserve_headroom(&mut self.vm_stack, unsafe {
-                            (&*code).max_pushes as usize
-                        });
-                        unsafe { push_unchecked(&mut self.vm_stack, Value::Number(number)) };
-                    }
-                }
-                Op::Increment | Op::Decrement => {
-                    let delta = if matches!(op, Op::Increment) {
-                        1.0
-                    } else {
-                        -1.0
-                    };
-                    if let Some(Value::Number(number)) = self.vm_stack.last_mut() {
-                        *number += delta;
-                    } else {
-                        unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
-                        let value = pop_fast(&mut self.vm_stack);
-                        let delta_i = if matches!(op, Op::Increment) { 1 } else { -1 };
-                        let result = match self.coerce_numeric(value)? {
-                            Value::BigInt(value) => Value::BigInt(Rc::new(
-                                value.add(&super::bigint::BigInt::from_i64(delta_i)),
-                            )),
-                            numeric => Value::Number(self.coerce_number(numeric)? + delta),
-                        };
-                        reserve_headroom(&mut self.vm_stack, unsafe {
-                            (&*code).max_pushes as usize
-                        });
-                        unsafe { push_unchecked(&mut self.vm_stack, result) };
-                    }
-                }
-                Op::ToPropertyKey => {
-                    if !matches!(self.vm_stack.last(), Some(Value::String(_))) {
-                        unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
-                        let value = pop_fast(&mut self.vm_stack);
-                        let key = self.coerce_key(value)?;
-                        reserve_headroom(&mut self.vm_stack, unsafe {
-                            (&*code).max_pushes as usize
-                        });
-                        unsafe { push_unchecked(&mut self.vm_stack, Value::String(key.into())) };
-                    }
-                }
                 Op::TemplateConcat(1) if matches!(self.vm_stack.last(), Some(Value::String(_))) => {
                 }
                 Op::ChainStart => {
@@ -5079,25 +3622,6 @@ impl ScriptRuntime {
                     let base = unsafe { self.frames.get_unchecked(top) }.chain_base as usize;
                     if self.vm_chains.len() > base {
                         self.vm_chains.pop();
-                    }
-                }
-                Op::JumpIfNullishChain(target) => {
-                    if matches!(
-                        self.vm_stack.last(),
-                        Some(Value::Undefined | Value::Null) | None
-                    ) {
-                        let frame = unsafe { self.frames.get_unchecked(top) };
-                        let stack_base = frame.stack_base;
-                        let chain_base = frame.chain_base as usize;
-                        let mark = if self.vm_chains.len() > chain_base {
-                            stack_base + self.vm_chains.pop().expect("checked above")
-                        } else {
-                            self.vm_stack.len()
-                        };
-                        truncate_stack(&mut self.vm_stack, mark);
-                        unsafe { push_unchecked(&mut self.vm_stack, Value::Undefined) };
-                        pc = target as usize;
-                        block_start = pc;
                     }
                 }
                 Op::PushHandler { catch, finally } => {
@@ -5123,296 +3647,173 @@ impl ScriptRuntime {
                 Op::CompletionNormal => {
                     self.vm_pending.push(Pending::Normal);
                 }
-                Op::EndFinally => {
-                    let pending_base =
-                        unsafe { self.frames.get_unchecked(top) }.pending_base as usize;
-                    let pending = if self.vm_pending.len() > pending_base {
-                        self.vm_pending.pop().expect("checked above")
-                    } else {
-                        Pending::Normal
-                    };
-                    match pending {
-                        Pending::Normal => {}
-                        Pending::Throw(value) => {
-                            unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
-                            return Err(self.throw_value(value));
-                        }
-                        Pending::Return(value) => {
-                            unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
-                            if let Some(result) = self.do_return(frame_floor, value)? {
-                                return Ok(result);
-                            }
-                            reload_frame!();
-                        }
-                        Pending::Jump {
-                            target,
-                            handlers,
-                            scopes,
-                        } => {
-                            self.do_exit(target, handlers, scopes);
-                            pc = unsafe { self.frames.get_unchecked(top) }.pc;
-                            block_start = pc;
-                        }
-                    }
+                Op::PushScope(block) => {
+                    self.run_fast_push_scope(unsafe { &*heap_ptr }, top, code, block, true);
                 }
-                Op::Exit {
-                    target,
-                    handlers,
-                    scopes,
-                } => {
-                    self.do_exit(target, handlers, scopes);
-                    pc = unsafe { self.frames.get_unchecked(top) }.pc;
-                    if pc <= op_pc {
-                        self.steps += (op_pc + 1).saturating_sub(block_start).max(1) as u64;
-                        if self.steps >= safepoint_at {
-                            safepoint_at = self.hit_safepoint(sampling, pc)?;
-                        }
-                        reserve_headroom(&mut self.vm_stack, unsafe {
-                            (&*code).max_pushes as usize
-                        });
-                    }
-                    block_start = pc;
+                Op::PushVarScope(block) => {
+                    self.run_fast_push_scope(unsafe { &*heap_ptr }, top, code, block, false);
                 }
-                Op::ArgumentsIterator => {
-                    let len = self.vm_stack.len();
-                    let slot = unsafe { self.vm_stack.get_unchecked_mut(len - 1) };
-                    let Value::Array(array) = slot.clone() else {
-                        unreachable!("arguments arrive as an array");
-                    };
-                    let iter_slot = self.vm_iters.len() as u32;
-                    self.vm_iters.push((array, 0));
-                    *slot = Value::ArrayIter(iter_slot);
+                Op::PopScope => {
+                    self.run_fast_pop_scope(unsafe { &*heap_ptr }, top);
                 }
-                Op::GetIterator(callsite) => {
-                    let fast = if let Some(Value::Array(array)) = self.vm_stack.last() {
-                        let heap = unsafe { &*heap_ptr };
-                        let plain_array =
-                            unsafe { heap.array_ref(array) }.is_some_and(|a| a.extra.is_none());
-                        let proto_ok = plain_array
-                            && unsafe { heap.object_ref(&self.intrinsics.array_prototype) }
-                                .is_some_and(|p| {
-                                    p.array_iterator_intact(&self.intrinsics.array_values)
-                                });
-                        proto_ok.then(|| array.clone())
-                    } else {
-                        None
-                    };
-                    if let Some(array) = fast {
-                        let len = self.vm_stack.len();
-                        let iter_slot = self.vm_iters.len() as u32;
-                        self.vm_iters.push((array, 0));
-                        unsafe {
-                            *self.vm_stack.get_unchecked_mut(len - 1) = Value::ArrayIter(iter_slot);
-                        }
-                    } else {
-                        unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
-                        let value = pop_fast(&mut self.vm_stack);
-                        self.iterable_callsite = callsite.map(|index| {
-                            Callsite::Source(unsafe {
-                                (&*code).names.get_unchecked(index as usize).clone()
-                            })
-                        });
-                        let iterator = self.get_iterator(value);
-                        self.iterable_callsite = None;
-                        let iterator = iterator?;
-                        reserve_headroom(&mut self.vm_stack, unsafe {
-                            (&*code).max_pushes as usize
-                        });
-                        unsafe { push_unchecked(&mut self.vm_stack, iterator) };
-                    }
+                Op::CloneScope => {
+                    self.run_fast_clone_scope(unsafe { &*heap_ptr }, top);
                 }
-                Op::IterValue => {
-                    let len = self.vm_stack.len();
-                    let fast = if len > 0
-                        && let Value::ArrayIter(iter_slot) =
-                            unsafe { self.vm_stack.get_unchecked(len - 1) }
-                    {
-                        let (array, index) =
-                            unsafe { self.vm_iters.get_unchecked_mut(*iter_slot as usize) };
-                        if *index == u32::MAX {
-                            Some(Value::Undefined)
-                        } else if let Some(data) = unsafe { (&*heap_ptr).array_ref(array) } {
-                            let idx = *index as usize;
-                            if let Some(val) = data.values.get(idx) {
-                                *index = (idx + 1) as u32;
-                                Some(val.clone().filled())
-                            } else {
-                                *index = u32::MAX;
-                                Some(Value::Undefined)
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
-                    if let Some(value) = fast {
-                        unsafe { push_unchecked(&mut self.vm_stack, value) };
-                    } else {
-                        unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
-                        let iterator = self.vm_stack.last().cloned().unwrap_or(Value::Undefined);
-                        let value = self.iterator_step(&iterator)?.unwrap_or(Value::Undefined);
-                        reserve_headroom(&mut self.vm_stack, unsafe {
-                            (&*code).max_pushes as usize
-                        });
-                        unsafe { push_unchecked(&mut self.vm_stack, value) };
-                    }
+                Op::MakeObject(template) => {
+                    self.run_fast_make_object(unsafe { &*heap_ptr }, code, template);
                 }
-                Op::IterStep(target) => {
-                    let len = self.vm_stack.len();
-                    let fast = if len > 0
-                        && let Value::ArrayIter(iter_slot) =
-                            unsafe { self.vm_stack.get_unchecked(len - 1) }
-                    {
-                        let (array, index) =
-                            unsafe { self.vm_iters.get_unchecked_mut(*iter_slot as usize) };
-                        if *index == u32::MAX {
-                            Some(None)
-                        } else if let Some(data) = unsafe { (&*heap_ptr).array_ref(array) } {
-                            let idx = *index as usize;
-                            if let Some(val) = data.values.get(idx) {
-                                *index = (idx + 1) as u32;
-                                Some(Some(val.clone().filled()))
-                            } else {
-                                *index = u32::MAX;
-                                Some(None)
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
-                    match fast {
-                        Some(Some(value)) => unsafe { push_unchecked(&mut self.vm_stack, value) },
-                        Some(None) => {
-                            let target = target as usize;
-                            if target <= op_pc {
-                                self.steps += (op_pc + 1).saturating_sub(block_start).max(1) as u64;
-                                if self.steps >= safepoint_at {
-                                    safepoint_at = self.hit_safepoint(sampling, target)?;
-                                }
-                                reserve_headroom(&mut self.vm_stack, unsafe {
-                                    (&*code).max_pushes as usize
-                                });
-                            }
-                            pc = target;
-                            block_start = pc;
-                        }
-                        None => {
-                            unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
-                            let iterator =
-                                self.vm_stack.last().cloned().unwrap_or(Value::Undefined);
-                            match self.iterator_step(&iterator)? {
-                                Some(value) => {
-                                    reserve_headroom(&mut self.vm_stack, unsafe {
-                                        (&*code).max_pushes as usize
-                                    });
-                                    unsafe { push_unchecked(&mut self.vm_stack, value) };
-                                }
-                                None => {
-                                    pc = target as usize;
-                                    block_start = pc;
-                                }
-                            }
-                        }
-                    }
+                Op::MakeArray(count) => {
+                    self.run_fast_make_array(unsafe { &*heap_ptr }, count as usize);
+                }
+                Op::Closure(index) => {
+                    self.run_fast_closure(top, code, index);
+                }
+                Op::Uninitialize { index, count } => {
+                    self.run_fast_uninitialize(unsafe { &*heap_ptr }, top, index, count);
                 }
                 Op::IterRest => {
-                    let len = self.vm_stack.len();
-                    let fast = if len > 0
-                        && let Value::ArrayIter(iter_slot) =
-                            unsafe { self.vm_stack.get_unchecked(len - 1) }
-                    {
-                        let (array, index) =
-                            unsafe { self.vm_iters.get_unchecked_mut(*iter_slot as usize) };
-                        if *index == u32::MAX {
-                            Some(Vec::new())
-                        } else if let Some(data) = unsafe { (&*heap_ptr).array_ref(array) } {
-                            let idx = *index as usize;
-                            *index = u32::MAX;
-                            if idx < data.values.len() {
-                                Some(
-                                    data.values[idx..]
-                                        .iter()
-                                        .map(|v| v.clone().filled())
-                                        .collect(),
-                                )
-                            } else {
-                                Some(Vec::new())
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
-                    if let Some(rest) = fast {
-                        let array = unsafe { &*heap_ptr }.alloc_array_fast(ArrayData::from(rest));
-                        unsafe { push_unchecked(&mut self.vm_stack, Value::Array(array)) };
-                    } else {
-                        unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
-                        let iterator = self.vm_stack.last().cloned().unwrap_or(Value::Undefined);
-                        let mut rest = Vec::new();
-                        while let Some(value) = self.iterator_step(&iterator)? {
-                            rest.push(value);
-                        }
-                        reserve_headroom(&mut self.vm_stack, unsafe {
-                            (&*code).max_pushes as usize
-                        });
-                        unsafe { push_unchecked(&mut self.vm_stack, Self::new_array(rest)) };
+                    self.run_fast_iter_rest(unsafe { &*heap_ptr }, top, pc)?;
+                    reserve_headroom(&mut self.vm_stack, unsafe { (&*code).max_pushes as usize });
+                }
+                Op::EndFinally => match self.run_fast_end_finally(top, pc, frame_floor)? {
+                    EndFinallyOutcome::Continue => {}
+                    EndFinallyOutcome::Jump => {
+                        pc = unsafe { self.frames.get_unchecked(top) }.pc;
+                        block_start = pc;
+                    }
+                    EndFinallyOutcome::Reload => {
+                        reload_frame!();
+                    }
+                    EndFinallyOutcome::Return(result) => return Ok(result),
+                },
+                Op::GetReg { .. }
+                | Op::SetReg { .. }
+                | Op::SetRegPop { .. }
+                | Op::InitReg(_)
+                | Op::UpdateReg { .. }
+                | Op::UpdateRegPop { .. }
+                | Op::UninitRegs { .. }
+                | Op::GetLocal { .. }
+                | Op::SetLocal { .. }
+                | Op::SetLocalPop { .. }
+                | Op::InitLocal { .. }
+                | Op::UpdateLocal { .. }
+                | Op::UpdateLocalPop { .. }
+                | Op::GetGlobal(_)
+                | Op::This => {
+                    self.run_fast_local_reg_op(heap_ptr, top, code, reg_base, pc, op)?;
+                }
+                Op::Not
+                | Op::TypeOf
+                | Op::ToIndexKey
+                | Op::Binary(_)
+                | Op::BinaryRegs { .. }
+                | Op::NewObject
+                | Op::NewArray
+                | Op::ArrayPush
+                | Op::DefineField(_)
+                | Op::RequireCoercible
+                | Op::Negate
+                | Op::Plus
+                | Op::Increment
+                | Op::Decrement
+                | Op::ToPropertyKey => {
+                    self.run_fast_arith_unary_op(heap_ptr, top, code, reg_base, pc, op)?;
+                }
+                Op::Jump(_)
+                | Op::JumpIfFalse(_)
+                | Op::JumpIfTrue(_)
+                | Op::JumpIfRegFalse { .. }
+                | Op::JumpIfRegTrue { .. }
+                | Op::JumpIfNotCompare { .. }
+                | Op::JumpIfNotCompareRegs { .. }
+                | Op::JumpIfFalseKeep(_)
+                | Op::JumpIfTrueKeep(_)
+                | Op::JumpIfNotNullishKeep(_)
+                | Op::JumpIfNotUndefined(_)
+                | Op::JumpIfNullishChain(_)
+                | Op::Exit { .. } => {
+                    let _enter_jit = self.run_fast_jump_op(
+                        top,
+                        code,
+                        reg_base,
+                        op_pc,
+                        &mut pc,
+                        &mut block_start,
+                        sampling,
+                        &mut safepoint_at,
+                        op,
+                    )?;
+                    #[cfg(all(
+                        target_arch = "x86_64",
+                        any(target_os = "windows", target_os = "linux")
+                    ))]
+                    if _enter_jit {
+                        try_jit = true;
                     }
                 }
-                Op::IterClose => {
-                    let value = pop_fast(&mut self.vm_stack);
-                    if let Value::ArrayIter(iter_slot) = value {
-                        let slot = iter_slot as usize;
-                        if slot < self.vm_iters.len() {
-                            self.vm_iters.truncate(slot);
-                        }
-                    } else {
-                        unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
-                        self.iterator_close(&value)?;
-                        value.fast_drop();
-                        reserve_headroom(&mut self.vm_stack, unsafe {
-                            (&*code).max_pushes as usize
-                        });
+                Op::GetProp { .. }
+                | Op::GetRegProp { .. }
+                | Op::GetLocalProp { .. }
+                | Op::GetRegMethod { .. }
+                | Op::GetLocalMethod { .. }
+                | Op::SetProp { .. }
+                | Op::SetPropPop { .. }
+                | Op::GetIndex
+                | Op::GetRegIndex { .. }
+                | Op::SetIndex
+                | Op::SetIndexPop => {
+                    if self.run_fast_prop_ic_op(
+                        heap_ptr,
+                        top,
+                        code,
+                        reg_base,
+                        pc,
+                        op_pc,
+                        block_start,
+                        sampling,
+                        &mut safepoint_at,
+                        op,
+                    )? {
+                        reload_frame!();
+                    }
+                }
+                Op::ArgumentsIterator
+                | Op::GetIterator(_)
+                | Op::IterValue
+                | Op::IterStep(_)
+                | Op::IterClose => {
+                    self.run_fast_iter_op(
+                        heap_ptr,
+                        top,
+                        code,
+                        op_pc,
+                        &mut pc,
+                        &mut block_start,
+                        sampling,
+                        &mut safepoint_at,
+                        op,
+                    )?;
+                }
+                Op::Call(count) | Op::CallMethod(count) => {
+                    if self.run_fast_call_op(
+                        heap_ptr,
+                        top,
+                        code,
+                        pc,
+                        op_pc,
+                        block_start,
+                        sampling,
+                        &mut safepoint_at,
+                        count as usize,
+                        matches!(op, Op::CallMethod(_)),
+                    )? {
+                        reload_frame!();
                     }
                 }
                 Op::Return => {
-                    let value = pop_fast(&mut self.vm_stack);
-                    let frame = unsafe { self.frames.get_unchecked(top) };
-                    if self.vm_handlers.len() == frame.handler_base as usize && !frame.construct() {
-                        let mut finished = self.frames.pop().expect("a frame is running");
-                        truncate_stack(&mut self.vm_stack, finished.return_base);
-                        if self.vm_chains.len() > finished.chain_base as usize {
-                            self.vm_chains.truncate(finished.chain_base as usize);
-                        }
-                        if self.vm_pending.len() > finished.pending_base as usize {
-                            self.vm_pending.truncate(finished.pending_base as usize);
-                        }
-                        if self.vm_iters.len() > finished.iter_base as usize {
-                            self.vm_iters.truncate(finished.iter_base as usize);
-                        }
-                        if finished.scopes > 0 {
-                            Self::restore_scopes_fast(unsafe { &*heap_ptr }, &mut finished, 0);
-                        }
-                        if (finished.flags & FLAG_OWNS_SCOPE) != 0
-                            && finished.escaped_scopes == 0
-                            && let Some(scope) = finished.scope.take()
-                        {
-                            unsafe { &*heap_ptr }.free_scope_fast(scope);
-                        }
-                        let _ = finished.fast_drop_keep_unique_code();
-                        if self.frames.len() == frame_floor {
-                            return Ok(RunResult::Return(value));
-                        }
-                        self.vm_stack.push(value);
-                    } else {
-                        unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
-                        if let Some(result) = self.do_return(frame_floor, value)? {
-                            return Ok(result);
-                        }
+                    if let Some(result) = self.run_fast_return_op(heap_ptr, top, pc, frame_floor)? {
+                        return Ok(result);
                     }
                     reload_frame!();
                 }
@@ -5425,6 +3826,2142 @@ impl ScriptRuntime {
                 }
             }
         }
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(target_os = "windows", target_os = "linux")
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn run_fast_try_jit(
+        &mut self,
+        heap_ptr: *const super::heap::Heap,
+        top: &mut usize,
+        code: &mut *const Code,
+        ops_ptr: &mut *const Op,
+        pc: &mut usize,
+        reg_base: &mut usize,
+        block_start: &mut usize,
+        frame_floor: usize,
+        sampling: bool,
+        safepoint_at: &mut u64,
+    ) -> Result<Option<RunResult>, ScriptError> {
+        loop {
+            let code_ref = unsafe { &**code };
+            let jit_opt = if let Some(cached) = code_ref.jit_code.get() {
+                cached.as_ref()
+            } else {
+                let hits = code_ref.jit_hits.get().wrapping_add(1);
+                code_ref.jit_hits.set(hits);
+                if hits >= super::jit::JIT_THRESHOLD {
+                    let compiled = super::jit::compile(unsafe { &*heap_ptr }, code_ref);
+                    let _ = code_ref.jit_code.set(compiled);
+                    code_ref.jit_code.get().and_then(Option::as_ref)
+                } else {
+                    None
+                }
+            };
+            let Some(jit) = jit_opt else {
+                return Ok(None);
+            };
+            let Some(target) = jit.try_target(*pc) else {
+                return Ok(None);
+            };
+            // keep Rc<Code> (and its executable JitCode buffer) alive even if Op::Return
+            // pops the last frame referencing this Code before the JIT epilogue runs
+            let _keep_code = unsafe { self.frames.get_unchecked(*top) }.code.clone();
+            match super::jit::run_jit_frame(
+                self,
+                jit,
+                target,
+                heap_ptr,
+                *top,
+                frame_floor,
+                sampling,
+                safepoint_at,
+            ) {
+                super::jit::JitOutcome::FrameChanged => {
+                    *top = self.frames.len() - 1;
+                    let frame = unsafe { self.frames.get_unchecked(*top) };
+                    *code = Rc::as_ptr(&frame.code);
+                    *ops_ptr = unsafe { (&**code).ops.as_ptr() };
+                    *pc = frame.pc;
+                    *reg_base = frame.reg_base;
+                    *block_start = *pc;
+                    reserve_headroom(&mut self.vm_stack, unsafe { (&**code).max_pushes as usize });
+                }
+                super::jit::JitOutcome::Done(result) => return Ok(Some(result)),
+                super::jit::JitOutcome::Error(error) => return Err(error),
+            }
+        }
+    }
+
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn run_fast_local_reg_op(
+        &mut self,
+        heap_ptr: *const super::heap::Heap,
+        top: usize,
+        code: *const Code,
+        reg_base: usize,
+        pc: usize,
+        op: Op,
+    ) -> Result<(), ScriptError> {
+        match op {
+            Op::GetReg { reg, name } => {
+                let value = unsafe { self.vm_stack.get_unchecked(reg_base + reg as usize) };
+                if matches!(value, Value::Uninitialized) {
+                    unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
+                    return Err(self.tdz_name_error(top, name));
+                }
+                let copy = value.clone();
+                unsafe { push_unchecked(&mut self.vm_stack, copy) };
+            }
+            Op::SetReg { reg, name } => {
+                let slot_index = reg_base + reg as usize;
+                if matches!(
+                    unsafe { self.vm_stack.get_unchecked(slot_index) },
+                    Value::Uninitialized
+                ) {
+                    unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
+                    return Err(self.tdz_name_error(top, name));
+                }
+                let len = self.vm_stack.len();
+                let value = if len > 0 {
+                    unsafe { self.vm_stack.get_unchecked(len - 1).clone() }
+                } else {
+                    Value::Undefined
+                };
+                let old = std::mem::replace(
+                    unsafe { self.vm_stack.get_unchecked_mut(slot_index) },
+                    value,
+                );
+                old.fast_drop();
+            }
+            Op::SetRegPop { reg } => {
+                let slot_index = reg_base + reg as usize;
+                if matches!(
+                    unsafe { self.vm_stack.get_unchecked(slot_index) },
+                    Value::Uninitialized
+                ) {
+                    unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
+                    return Err(self.tdz_reg_error(top, reg));
+                }
+                let value = pop_fast(&mut self.vm_stack);
+                let old = std::mem::replace(
+                    unsafe { self.vm_stack.get_unchecked_mut(slot_index) },
+                    value,
+                );
+                old.fast_drop();
+            }
+            Op::InitReg(reg) => {
+                let value = pop_fast(&mut self.vm_stack);
+                let old = std::mem::replace(
+                    unsafe { self.vm_stack.get_unchecked_mut(reg_base + reg as usize) },
+                    value,
+                );
+                old.fast_drop();
+            }
+            Op::UpdateReg {
+                reg,
+                name,
+                increment,
+                prefix,
+            } => {
+                let slot_index = reg_base + reg as usize;
+                if let Value::Number(slot) = unsafe { self.vm_stack.get_unchecked_mut(slot_index) }
+                {
+                    let old = *slot;
+                    let new = if increment { old + 1.0 } else { old - 1.0 };
+                    *slot = new;
+                    unsafe {
+                        push_unchecked(
+                            &mut self.vm_stack,
+                            Value::Number(if prefix { new } else { old }),
+                        );
+                    }
+                } else {
+                    unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
+                    self.update_reg_slow(top, reg, name, increment, prefix)?;
+                    reserve_headroom(&mut self.vm_stack, unsafe { (&*code).max_pushes as usize });
+                }
+            }
+            Op::UpdateRegPop { reg, increment } => {
+                let slot_index = reg_base + reg as usize;
+                if let Value::Number(slot) = unsafe { self.vm_stack.get_unchecked_mut(slot_index) }
+                {
+                    *slot = if increment { *slot + 1.0 } else { *slot - 1.0 };
+                } else {
+                    unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
+                    self.run_fast_update_reg_pop_slow(top, reg, increment)?;
+                    reserve_headroom(&mut self.vm_stack, unsafe { (&*code).max_pushes as usize });
+                }
+            }
+            Op::UninitRegs { index, count } => {
+                let start = reg_base + index as usize;
+                let end = start + count as usize;
+                for slot in &mut self.vm_stack[start..end] {
+                    let old = std::mem::replace(slot, Value::Uninitialized);
+                    old.fast_drop();
+                }
+            }
+            Op::GetLocal { depth, index, name } => {
+                let fast = unsafe {
+                    self.frames
+                        .get_unchecked(top)
+                        .scope
+                        .as_ref()
+                        .and_then(|start| (&*heap_ptr).scope_at_ref(start, depth))
+                        .and_then(|scope| match scope.slots.get(index as usize) {
+                            Some(Value::Binding(cell) | Value::ConstBinding(cell)) => {
+                                let inner = cell.borrow();
+                                (!matches!(*inner, Value::Uninitialized)).then(|| inner.clone())
+                            }
+                            Some(Value::Uninitialized) | None => None,
+                            Some(value) => Some(value.clone()),
+                        })
+                };
+                match fast {
+                    Some(value) => unsafe { push_unchecked(&mut self.vm_stack, value) },
+                    None => {
+                        unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
+                        let value = self.read_local(top, depth, index, name)?;
+                        unsafe { push_unchecked(&mut self.vm_stack, value) };
+                    }
+                }
+            }
+            Op::SetLocal { depth, index, name } => {
+                let len = self.vm_stack.len();
+                let old_value = unsafe {
+                    self.frames
+                        .get_unchecked(top)
+                        .scope
+                        .as_ref()
+                        .and_then(|start| (&*heap_ptr).scope_at_mut(start, depth))
+                        .and_then(|scope| match scope.slots.get_mut(index as usize) {
+                            Some(
+                                Value::Binding(_) | Value::ConstBinding(_) | Value::Uninitialized,
+                            )
+                            | None => None,
+                            Some(slot) => {
+                                let value = if len > 0 {
+                                    self.vm_stack.get_unchecked(len - 1).clone()
+                                } else {
+                                    Value::Undefined
+                                };
+                                Some(std::mem::replace(slot, value))
+                            }
+                        })
+                };
+                if let Some(old) = old_value {
+                    old.fast_drop();
+                } else {
+                    unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
+                    let value = self.vm_stack.last().cloned().unwrap_or(Value::Undefined);
+                    self.write_local(top, depth, index, name, value)?;
+                }
+            }
+            Op::SetLocalPop { depth, index } => {
+                let value = pop_fast(&mut self.vm_stack);
+                let written = unsafe {
+                    self.frames
+                        .get_unchecked(top)
+                        .scope
+                        .as_ref()
+                        .and_then(|start| (&*heap_ptr).scope_at_mut(start, depth))
+                        .and_then(|scope| match scope.slots.get_mut(index as usize) {
+                            Some(
+                                Value::Binding(_) | Value::ConstBinding(_) | Value::Uninitialized,
+                            )
+                            | None => None,
+                            Some(slot) => Some(slot),
+                        })
+                };
+                if let Some(slot) = written {
+                    let old = std::mem::replace(slot, value);
+                    old.fast_drop();
+                } else {
+                    unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
+                    self.run_fast_set_local_pop_slow(top, depth, index, value)?;
+                }
+            }
+            Op::InitLocal { depth, index } => {
+                let value = pop_fast(&mut self.vm_stack);
+                let fast = unsafe {
+                    self.frames
+                        .get_unchecked(top)
+                        .scope
+                        .as_ref()
+                        .and_then(|start| (&*heap_ptr).scope_at_mut(start, depth))
+                };
+                if let Some(scope) = fast {
+                    match &scope.slots[index as usize] {
+                        Value::Binding(cell) | Value::ConstBinding(cell) => {
+                            let old = std::mem::replace(&mut *cell.borrow_mut(), value);
+                            old.fast_drop();
+                        }
+                        _ => {
+                            let old = std::mem::replace(&mut scope.slots[index as usize], value);
+                            old.fast_drop();
+                        }
+                    }
+                } else {
+                    self.run_fast_init_local_slow(top, depth, index, value);
+                }
+            }
+            Op::UpdateLocal {
+                depth,
+                index,
+                name,
+                increment,
+                prefix,
+            } => {
+                let fast = unsafe {
+                    self.frames
+                        .get_unchecked(top)
+                        .scope
+                        .as_ref()
+                        .and_then(|start| (&*heap_ptr).scope_at_mut(start, depth))
+                        .and_then(|scope| {
+                            let Value::Number(slot) = scope.slots.get_mut(index as usize)? else {
+                                return None;
+                            };
+                            let old = *slot;
+                            let new = if increment { old + 1.0 } else { old - 1.0 };
+                            *slot = new;
+                            Some(Value::Number(if prefix { new } else { old }))
+                        })
+                };
+                match fast {
+                    Some(value) => unsafe { push_unchecked(&mut self.vm_stack, value) },
+                    None => {
+                        unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
+                        self.update_local_slow(top, depth, index, name, increment, prefix)?;
+                        reserve_headroom(&mut self.vm_stack, unsafe {
+                            (&*code).max_pushes as usize
+                        });
+                    }
+                }
+            }
+            Op::UpdateLocalPop {
+                depth,
+                index,
+                increment,
+            } => {
+                let fast = unsafe {
+                    self.frames
+                        .get_unchecked(top)
+                        .scope
+                        .as_ref()
+                        .and_then(|start| (&*heap_ptr).scope_at_mut(start, depth))
+                        .is_some_and(|scope| {
+                            if let Some(Value::Number(slot)) = scope.slots.get_mut(index as usize) {
+                                *slot = if increment { *slot + 1.0 } else { *slot - 1.0 };
+                                true
+                            } else {
+                                false
+                            }
+                        })
+                };
+                if !fast {
+                    unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
+                    self.run_fast_update_local_pop_slow(top, depth, index, increment)?;
+                    reserve_headroom(&mut self.vm_stack, unsafe { (&*code).max_pushes as usize });
+                }
+            }
+            Op::GetGlobal(name) => {
+                let key: &str = unsafe { (&*code).names.get_unchecked(name as usize) };
+                let fast = {
+                    let global = self.global.borrow();
+                    if global.lexicals.is_empty() || !global.lexicals.contains(key) {
+                        if let Some(value) = global.values.get(key) {
+                            (!matches!(value, Value::Uninitialized)).then(|| value.resolve())
+                        } else if let Some(prop) = global.accessors.get(key) {
+                            match &prop.slot {
+                                Slot::Data(value) => Some(value.resolve()),
+                                Slot::Accessor(_) => None,
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                };
+                match fast {
+                    Some(value) => unsafe { push_unchecked(&mut self.vm_stack, value) },
+                    None => {
+                        unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
+                        self.run_fast_get_global_slow(top, name)?;
+                        reserve_headroom(&mut self.vm_stack, unsafe {
+                            (&*code).max_pushes as usize
+                        });
+                    }
+                }
+            }
+            Op::This => {
+                let frame = unsafe { self.frames.get_unchecked(top) };
+                if matches!(frame.this, Value::Uninitialized) {
+                    unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
+                    return Err(self.run_fast_super_this_error());
+                }
+                let this = frame.this.clone();
+                unsafe { push_unchecked(&mut self.vm_stack, this) };
+            }
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
+
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn run_fast_arith_unary_op(
+        &mut self,
+        heap_ptr: *const super::heap::Heap,
+        top: usize,
+        code: *const Code,
+        reg_base: usize,
+        pc: usize,
+        op: Op,
+    ) -> Result<(), ScriptError> {
+        match op {
+            Op::Not => {
+                let value = pop_fast(&mut self.vm_stack);
+                let result = !super::operations::is_truthy(&value);
+                value.fast_drop();
+                unsafe { push_unchecked(&mut self.vm_stack, Value::Bool(result)) };
+            }
+            Op::TypeOf => {
+                let value = pop_fast(&mut self.vm_stack);
+                let kind = self.type_of(&value);
+                value.fast_drop();
+                unsafe { push_unchecked(&mut self.vm_stack, Value::String(type_name(kind))) };
+            }
+            Op::ToIndexKey => {
+                let len = self.vm_stack.len();
+                if len >= 2
+                    && matches!(
+                        self.vm_stack[len - 2],
+                        Value::Undefined | Value::Null | Value::Uninitialized
+                    )
+                {
+                    unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
+                    return Err(self.run_fast_nullish_index_error());
+                }
+                let keep = match self.vm_stack.last() {
+                    Some(Value::String(_)) => true,
+                    Some(Value::Number(number)) => {
+                        *number >= 0.0 && number.fract() == 0.0 && *number < 4_294_967_295.0
+                    }
+                    _ => false,
+                };
+                if !keep {
+                    unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
+                    self.run_fast_coerce_key_slow()?;
+                    reserve_headroom(&mut self.vm_stack, unsafe { (&*code).max_pushes as usize });
+                }
+            }
+            Op::Binary(operator) => {
+                let len = self.vm_stack.len();
+                if len >= 2 {
+                    let left_ref = unsafe { self.vm_stack.get_unchecked(len - 2) };
+                    let right_ref = unsafe { self.vm_stack.get_unchecked(len - 1) };
+                    if let (Value::Number(left), Value::Number(right)) = (left_ref, right_ref)
+                        && let Some(value) =
+                            super::operations::number_binary(operator, *left, *right)
+                    {
+                        // safety: both operands are numbers with no drop glue
+                        unsafe {
+                            self.vm_stack.as_mut_ptr().add(len - 2).write(value);
+                            self.vm_stack.set_len(len - 1);
+                        }
+                        return Ok(());
+                    }
+                    if matches!(
+                        operator,
+                        super::ast::BinaryOperator::StrictEqual
+                            | super::ast::BinaryOperator::StrictNotEqual
+                    ) {
+                        let equal = values_equal(left_ref, right_ref);
+                        let right = pop_fast(&mut self.vm_stack);
+                        let left = pop_fast(&mut self.vm_stack);
+                        right.fast_drop();
+                        left.fast_drop();
+                        let result =
+                            equal == matches!(operator, super::ast::BinaryOperator::StrictEqual);
+                        unsafe { push_unchecked(&mut self.vm_stack, Value::Bool(result)) };
+                        return Ok(());
+                    }
+                }
+                unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
+                let right = pop_fast(&mut self.vm_stack);
+                let left = pop_fast(&mut self.vm_stack);
+                let value = self.binary(operator, left, right)?;
+                reserve_headroom(&mut self.vm_stack, unsafe { (&*code).max_pushes as usize });
+                unsafe { push_unchecked(&mut self.vm_stack, value) };
+            }
+            Op::BinaryRegs {
+                left,
+                right,
+                op: operator,
+            } => {
+                let left_ref = unsafe { self.vm_stack.get_unchecked(reg_base + left as usize) };
+                if matches!(left_ref, Value::Uninitialized) {
+                    unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
+                    return Err(self.tdz_reg_error(top, left));
+                }
+                let right_ref = unsafe { self.vm_stack.get_unchecked(reg_base + right as usize) };
+                if matches!(right_ref, Value::Uninitialized) {
+                    unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
+                    return Err(self.tdz_reg_error(top, right));
+                }
+                if let (Value::Number(l), Value::Number(r)) = (left_ref, right_ref)
+                    && let Some(value) = super::operations::number_binary(operator, *l, *r)
+                {
+                    unsafe { push_unchecked(&mut self.vm_stack, value) };
+                    return Ok(());
+                }
+                if matches!(
+                    operator,
+                    super::ast::BinaryOperator::StrictEqual
+                        | super::ast::BinaryOperator::StrictNotEqual
+                ) {
+                    let equal = values_equal(left_ref, right_ref);
+                    let result =
+                        equal == matches!(operator, super::ast::BinaryOperator::StrictEqual);
+                    unsafe { push_unchecked(&mut self.vm_stack, Value::Bool(result)) };
+                    return Ok(());
+                }
+                let l = left_ref.clone();
+                let r = right_ref.clone();
+                unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
+                let value = self.binary(operator, l, r)?;
+                reserve_headroom(&mut self.vm_stack, unsafe { (&*code).max_pushes as usize });
+                unsafe { push_unchecked(&mut self.vm_stack, value) };
+            }
+            Op::NewObject => {
+                let object = unsafe { &*heap_ptr }.alloc_object_fast(JsObject::with_prototype(
+                    Some(self.intrinsics.object_prototype.clone()),
+                    ObjectClass::Ordinary,
+                ));
+                unsafe { push_unchecked(&mut self.vm_stack, Value::Object(object)) };
+            }
+            Op::NewArray => {
+                let array = unsafe { &*heap_ptr }.alloc_array_fast(ArrayData::default());
+                unsafe { push_unchecked(&mut self.vm_stack, Value::Array(array)) };
+            }
+            Op::ArrayPush => {
+                let value = pop_fast(&mut self.vm_stack);
+                if let Some(Value::Array(array)) = self.vm_stack.last() {
+                    if let Some(data) = unsafe { (&*heap_ptr).array_mut(array) } {
+                        data.values.push(value);
+                    } else {
+                        array.borrow_mut().push(value);
+                    }
+                } else {
+                    value.fast_drop();
+                }
+            }
+            Op::DefineField(name) => {
+                let value = pop_fast(&mut self.vm_stack);
+                if let Some(Value::Object(object)) = self.vm_stack.last() {
+                    let key: &str = unsafe { (&*code).names.get_unchecked(name as usize) };
+                    if let Some(target) = unsafe { (&*heap_ptr).object_mut(object) } {
+                        target.define_key(key, Property::data(value));
+                    } else {
+                        object.borrow_mut().define_key(key, Property::data(value));
+                    }
+                } else {
+                    value.fast_drop();
+                }
+            }
+            Op::RequireCoercible => {
+                if matches!(
+                    self.vm_stack.last(),
+                    Some(Value::Undefined | Value::Null) | None
+                ) {
+                    unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
+                    return Err(self.run_fast_destructure_nullish_error());
+                }
+            }
+            Op::Negate => {
+                if let Some(Value::Number(number)) = self.vm_stack.last_mut() {
+                    *number = -*number;
+                } else {
+                    unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
+                    let value = pop_fast(&mut self.vm_stack);
+                    let result = self.negate_numeric(value)?;
+                    reserve_headroom(&mut self.vm_stack, unsafe { (&*code).max_pushes as usize });
+                    unsafe { push_unchecked(&mut self.vm_stack, result) };
+                }
+            }
+            Op::Plus => {
+                if !matches!(self.vm_stack.last(), Some(Value::Number(_))) {
+                    unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
+                    let value = pop_fast(&mut self.vm_stack);
+                    let number = self.coerce_number(value)?;
+                    reserve_headroom(&mut self.vm_stack, unsafe { (&*code).max_pushes as usize });
+                    unsafe { push_unchecked(&mut self.vm_stack, Value::Number(number)) };
+                }
+            }
+            Op::Increment | Op::Decrement => {
+                let delta = if matches!(op, Op::Increment) {
+                    1.0
+                } else {
+                    -1.0
+                };
+                if let Some(Value::Number(number)) = self.vm_stack.last_mut() {
+                    *number += delta;
+                } else {
+                    unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
+                    self.run_fast_step_numeric_slow(matches!(op, Op::Increment))?;
+                    reserve_headroom(&mut self.vm_stack, unsafe { (&*code).max_pushes as usize });
+                }
+            }
+            Op::ToPropertyKey => {
+                if !matches!(self.vm_stack.last(), Some(Value::String(_))) {
+                    unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
+                    self.run_fast_coerce_key_slow()?;
+                    reserve_headroom(&mut self.vm_stack, unsafe { (&*code).max_pushes as usize });
+                }
+            }
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn run_fast_jump_op(
+        &mut self,
+        top: usize,
+        code: *const Code,
+        reg_base: usize,
+        op_pc: usize,
+        pc: &mut usize,
+        block_start: &mut usize,
+        sampling: bool,
+        safepoint_at: &mut u64,
+        op: Op,
+    ) -> Result<bool, ScriptError> {
+        match op {
+            Op::Jump(target) => {
+                let target = target as usize;
+                let mut enter_jit = false;
+                if target <= op_pc {
+                    self.steps += (op_pc + 1).saturating_sub(*block_start).max(1) as u64;
+                    if self.steps >= *safepoint_at {
+                        *safepoint_at = self.hit_safepoint(sampling, target)?;
+                    }
+                    reserve_headroom(&mut self.vm_stack, unsafe { (&*code).max_pushes as usize });
+                    enter_jit = true;
+                }
+                *pc = target;
+                *block_start = *pc;
+                return Ok(enter_jit);
+            }
+            Op::JumpIfFalse(target) | Op::JumpIfTrue(target) => {
+                let value = pop_fast(&mut self.vm_stack);
+                let test = match &value {
+                    Value::Bool(test) => *test,
+                    other => super::operations::is_truthy(other),
+                };
+                value.fast_drop();
+                if test == matches!(op, Op::JumpIfTrue(_)) {
+                    let target = target as usize;
+                    if target <= op_pc {
+                        self.steps += (op_pc + 1).saturating_sub(*block_start).max(1) as u64;
+                        if self.steps >= *safepoint_at {
+                            *safepoint_at = self.hit_safepoint(sampling, target)?;
+                        }
+                        reserve_headroom(&mut self.vm_stack, unsafe {
+                            (&*code).max_pushes as usize
+                        });
+                    }
+                    *pc = target;
+                    *block_start = *pc;
+                }
+            }
+            Op::JumpIfRegFalse { reg, target } | Op::JumpIfRegTrue { reg, target } => {
+                let value = unsafe { self.vm_stack.get_unchecked(reg_base + reg as usize) };
+                if matches!(value, Value::Uninitialized) {
+                    unsafe { self.frames.get_unchecked_mut(top) }.pc = *pc;
+                    return Err(self.tdz_reg_error(top, reg));
+                }
+                let test = match value {
+                    Value::Bool(test) => *test,
+                    other => super::operations::is_truthy(other),
+                };
+                if test == matches!(op, Op::JumpIfRegTrue { .. }) {
+                    let target = target as usize;
+                    if target <= op_pc {
+                        self.steps += (op_pc + 1).saturating_sub(*block_start).max(1) as u64;
+                        if self.steps >= *safepoint_at {
+                            *safepoint_at = self.hit_safepoint(sampling, target)?;
+                        }
+                        reserve_headroom(&mut self.vm_stack, unsafe {
+                            (&*code).max_pushes as usize
+                        });
+                    }
+                    *pc = target;
+                    *block_start = *pc;
+                }
+            }
+            Op::JumpIfNotCompare {
+                op: operator,
+                target,
+            } => {
+                let len = self.vm_stack.len();
+                let passed = if len >= 2 {
+                    let left_ref = unsafe { self.vm_stack.get_unchecked(len - 2) };
+                    let right_ref = unsafe { self.vm_stack.get_unchecked(len - 1) };
+                    if let Some(passed) = fast_compare(operator, left_ref, right_ref) {
+                        let right = pop_fast(&mut self.vm_stack);
+                        let left = pop_fast(&mut self.vm_stack);
+                        right.fast_drop();
+                        left.fast_drop();
+                        passed
+                    } else {
+                        unsafe { self.frames.get_unchecked_mut(top) }.pc = *pc;
+                        let truthy = self.run_fast_compare_slow(operator)?;
+                        reserve_headroom(&mut self.vm_stack, unsafe {
+                            (&*code).max_pushes as usize
+                        });
+                        truthy
+                    }
+                } else {
+                    false
+                };
+                if !passed {
+                    let target = target as usize;
+                    if target <= op_pc {
+                        self.steps += (op_pc + 1).saturating_sub(*block_start).max(1) as u64;
+                        if self.steps >= *safepoint_at {
+                            *safepoint_at = self.hit_safepoint(sampling, target)?;
+                        }
+                        reserve_headroom(&mut self.vm_stack, unsafe {
+                            (&*code).max_pushes as usize
+                        });
+                    }
+                    *pc = target;
+                    *block_start = *pc;
+                }
+            }
+            Op::JumpIfNotCompareRegs {
+                left,
+                right,
+                op: operator,
+                target,
+            } => {
+                let left_ref = unsafe { self.vm_stack.get_unchecked(reg_base + left as usize) };
+                if matches!(left_ref, Value::Uninitialized) {
+                    unsafe { self.frames.get_unchecked_mut(top) }.pc = *pc;
+                    return Err(self.tdz_reg_error(top, left));
+                }
+                let right_ref = unsafe { self.vm_stack.get_unchecked(reg_base + right as usize) };
+                if matches!(right_ref, Value::Uninitialized) {
+                    unsafe { self.frames.get_unchecked_mut(top) }.pc = *pc;
+                    return Err(self.tdz_reg_error(top, right));
+                }
+                let passed = match fast_compare(operator, left_ref, right_ref) {
+                    Some(passed) => passed,
+                    None => {
+                        let l = left_ref.clone();
+                        let r = right_ref.clone();
+                        unsafe { self.frames.get_unchecked_mut(top) }.pc = *pc;
+                        let truthy = self.run_fast_compare_values_slow(operator, l, r)?;
+                        reserve_headroom(&mut self.vm_stack, unsafe {
+                            (&*code).max_pushes as usize
+                        });
+                        truthy
+                    }
+                };
+                if !passed {
+                    let target = target as usize;
+                    if target <= op_pc {
+                        self.steps += (op_pc + 1).saturating_sub(*block_start).max(1) as u64;
+                        if self.steps >= *safepoint_at {
+                            *safepoint_at = self.hit_safepoint(sampling, target)?;
+                        }
+                        reserve_headroom(&mut self.vm_stack, unsafe {
+                            (&*code).max_pushes as usize
+                        });
+                    }
+                    *pc = target;
+                    *block_start = *pc;
+                }
+            }
+            Op::JumpIfFalseKeep(target) | Op::JumpIfTrueKeep(target) => {
+                let test = match self.vm_stack.last() {
+                    Some(Value::Bool(test)) => *test,
+                    Some(other) => super::operations::is_truthy(other),
+                    None => false,
+                };
+                if test == matches!(op, Op::JumpIfTrueKeep(_)) {
+                    let target = target as usize;
+                    if target <= op_pc {
+                        self.steps += (op_pc + 1).saturating_sub(*block_start).max(1) as u64;
+                        if self.steps >= *safepoint_at {
+                            *safepoint_at = self.hit_safepoint(sampling, target)?;
+                        }
+                        reserve_headroom(&mut self.vm_stack, unsafe {
+                            (&*code).max_pushes as usize
+                        });
+                    }
+                    *pc = target;
+                    *block_start = *pc;
+                }
+            }
+            Op::JumpIfNotNullishKeep(target) => {
+                if !matches!(
+                    self.vm_stack.last(),
+                    Some(Value::Undefined | Value::Null) | None
+                ) {
+                    let target = target as usize;
+                    if target <= op_pc {
+                        reserve_headroom(&mut self.vm_stack, unsafe {
+                            (&*code).max_pushes as usize
+                        });
+                    }
+                    *pc = target;
+                    *block_start = *pc;
+                }
+            }
+            Op::JumpIfNotUndefined(target) => {
+                if !matches!(self.vm_stack.last(), Some(Value::Undefined) | None) {
+                    let target = target as usize;
+                    if target <= op_pc {
+                        reserve_headroom(&mut self.vm_stack, unsafe {
+                            (&*code).max_pushes as usize
+                        });
+                    }
+                    *pc = target;
+                    *block_start = *pc;
+                }
+            }
+            Op::JumpIfNullishChain(target) => {
+                if matches!(
+                    self.vm_stack.last(),
+                    Some(Value::Undefined | Value::Null) | None
+                ) {
+                    self.run_fast_nullish_chain(top);
+                    *pc = target as usize;
+                    *block_start = *pc;
+                }
+            }
+            Op::Exit {
+                target,
+                handlers,
+                scopes,
+            } => {
+                self.do_exit(target, handlers, scopes);
+                *pc = unsafe { self.frames.get_unchecked(top) }.pc;
+                if *pc <= op_pc {
+                    self.steps += (op_pc + 1).saturating_sub(*block_start).max(1) as u64;
+                    if self.steps >= *safepoint_at {
+                        *safepoint_at = self.hit_safepoint(sampling, *pc)?;
+                    }
+                    reserve_headroom(&mut self.vm_stack, unsafe { (&*code).max_pushes as usize });
+                }
+                *block_start = *pc;
+            }
+            _ => unreachable!(),
+        }
+        Ok(false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn run_fast_prop_ic_op(
+        &mut self,
+        heap_ptr: *const super::heap::Heap,
+        top: usize,
+        code: *const Code,
+        reg_base: usize,
+        pc: usize,
+        op_pc: usize,
+        block_start: usize,
+        sampling: bool,
+        safepoint_at: &mut u64,
+        op: Op,
+    ) -> Result<bool, ScriptError> {
+        use super::object::IcGetHit;
+        match op {
+            Op::GetProp { name, ic } => {
+                let cache = unsafe { (&*code).ics.get_unchecked(ic as usize) };
+                let hit = self
+                    .vm_stack
+                    .last()
+                    .and_then(|recv| self.ic_get_value(unsafe { &*heap_ptr }, recv, cache));
+                match hit {
+                    Some(IcGetHit::Value(value)) => {
+                        let len = self.vm_stack.len();
+                        let old = std::mem::replace(
+                            unsafe { self.vm_stack.get_unchecked_mut(len - 1) },
+                            value,
+                        );
+                        old.fast_drop();
+                    }
+                    Some(IcGetHit::Missing) => {
+                        let len = self.vm_stack.len();
+                        let old = std::mem::replace(
+                            unsafe { self.vm_stack.get_unchecked_mut(len - 1) },
+                            Value::Undefined,
+                        );
+                        old.fast_drop();
+                    }
+                    Some(IcGetHit::Getter(getter)) => {
+                        if self.run_fast_ic_getter_slow(
+                            unsafe { &*heap_ptr },
+                            top,
+                            pc,
+                            op_pc,
+                            block_start,
+                            sampling,
+                            safepoint_at,
+                            getter,
+                        )? {
+                            return Ok(true);
+                        }
+                        reserve_headroom(&mut self.vm_stack, unsafe {
+                            (&*code).max_pushes as usize
+                        });
+                    }
+                    None => {
+                        unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
+                        if self.get_prop_slow(name, ic)? {
+                            return Ok(true);
+                        }
+                        reserve_headroom(&mut self.vm_stack, unsafe {
+                            (&*code).max_pushes as usize
+                        });
+                    }
+                }
+            }
+            Op::GetRegProp { reg, name, ic } => {
+                let receiver = unsafe { self.vm_stack.get_unchecked(reg_base + reg as usize) };
+                if matches!(receiver, Value::Uninitialized) {
+                    unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
+                    return Err(self.tdz_reg_error(top, reg));
+                }
+                let cache = unsafe { (&*code).ics.get_unchecked(ic as usize) };
+                match self.ic_get_value(unsafe { &*heap_ptr }, receiver, cache) {
+                    Some(IcGetHit::Value(value)) => unsafe {
+                        push_unchecked(&mut self.vm_stack, value);
+                    },
+                    Some(IcGetHit::Missing) => unsafe {
+                        push_unchecked(&mut self.vm_stack, Value::Undefined);
+                    },
+                    Some(IcGetHit::Getter(getter)) => {
+                        let recv = receiver.clone();
+                        unsafe { push_unchecked(&mut self.vm_stack, recv) };
+                        if self.run_fast_ic_getter_slow(
+                            unsafe { &*heap_ptr },
+                            top,
+                            pc,
+                            op_pc,
+                            block_start,
+                            sampling,
+                            safepoint_at,
+                            getter,
+                        )? {
+                            return Ok(true);
+                        }
+                        reserve_headroom(&mut self.vm_stack, unsafe {
+                            (&*code).max_pushes as usize
+                        });
+                    }
+                    None => {
+                        let recv = receiver.clone();
+                        unsafe { push_unchecked(&mut self.vm_stack, recv) };
+                        unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
+                        if self.get_prop_slow(name, ic)? {
+                            return Ok(true);
+                        }
+                        reserve_headroom(&mut self.vm_stack, unsafe {
+                            (&*code).max_pushes as usize
+                        });
+                    }
+                }
+            }
+            Op::GetLocalProp {
+                depth,
+                index,
+                name,
+                ic,
+            } => {
+                let cache = unsafe { (&*code).ics.get_unchecked(ic as usize) };
+                let probe = unsafe {
+                    let heap = &*heap_ptr;
+                    self.frames
+                        .get_unchecked(top)
+                        .scope
+                        .as_ref()
+                        .and_then(|start| heap.scope_at_ref(start, depth))
+                        .and_then(|scope| match scope.slots.get(index as usize) {
+                            Some(Value::Binding(cell) | Value::ConstBinding(cell)) => {
+                                let inner = cell.borrow();
+                                if matches!(*inner, Value::Uninitialized) {
+                                    return None;
+                                }
+                                match self.ic_get_value(heap, &inner, cache) {
+                                    Some(IcGetHit::Value(v)) => Some(Ok(IcGetHit::Value(v))),
+                                    Some(IcGetHit::Missing) => Some(Ok(IcGetHit::Missing)),
+                                    Some(IcGetHit::Getter(g)) => {
+                                        Some(Err((inner.clone(), Some(g))))
+                                    }
+                                    None => Some(Err((inner.clone(), None))),
+                                }
+                            }
+                            Some(Value::Uninitialized) | None => None,
+                            Some(receiver) => match self.ic_get_value(heap, receiver, cache) {
+                                Some(IcGetHit::Value(v)) => Some(Ok(IcGetHit::Value(v))),
+                                Some(IcGetHit::Missing) => Some(Ok(IcGetHit::Missing)),
+                                Some(IcGetHit::Getter(g)) => Some(Err((receiver.clone(), Some(g)))),
+                                None => Some(Err((receiver.clone(), None))),
+                            },
+                        })
+                };
+                match probe {
+                    Some(Ok(IcGetHit::Value(value))) => unsafe {
+                        push_unchecked(&mut self.vm_stack, value);
+                    },
+                    Some(Ok(IcGetHit::Missing)) => unsafe {
+                        push_unchecked(&mut self.vm_stack, Value::Undefined);
+                    },
+                    Some(Err((recv, Some(getter)))) => {
+                        unsafe { push_unchecked(&mut self.vm_stack, recv) };
+                        if self.run_fast_ic_getter_slow(
+                            unsafe { &*heap_ptr },
+                            top,
+                            pc,
+                            op_pc,
+                            block_start,
+                            sampling,
+                            safepoint_at,
+                            getter,
+                        )? {
+                            return Ok(true);
+                        }
+                        reserve_headroom(&mut self.vm_stack, unsafe {
+                            (&*code).max_pushes as usize
+                        });
+                    }
+                    Some(Err((recv, None))) => {
+                        unsafe { push_unchecked(&mut self.vm_stack, recv) };
+                        unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
+                        if self.get_prop_slow(name, ic)? {
+                            return Ok(true);
+                        }
+                        reserve_headroom(&mut self.vm_stack, unsafe {
+                            (&*code).max_pushes as usize
+                        });
+                    }
+                    Some(Ok(IcGetHit::Getter(_))) => unreachable!(),
+                    None => {
+                        unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
+                        if self.run_fast_get_local_prop_slow(top, depth, index, name, ic)? {
+                            return Ok(true);
+                        }
+                        reserve_headroom(&mut self.vm_stack, unsafe {
+                            (&*code).max_pushes as usize
+                        });
+                    }
+                }
+            }
+            Op::GetRegMethod { reg, name, ic } => {
+                let receiver = unsafe { self.vm_stack.get_unchecked(reg_base + reg as usize) };
+                if matches!(receiver, Value::Uninitialized) {
+                    unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
+                    return Err(self.tdz_reg_error(top, reg));
+                }
+                let recv = receiver.clone();
+                let cache = unsafe { (&*code).ics.get_unchecked(ic as usize) };
+                match self.ic_get_value(unsafe { &*heap_ptr }, &recv, cache) {
+                    Some(IcGetHit::Value(value)) => unsafe {
+                        push_unchecked(&mut self.vm_stack, recv);
+                        push_unchecked(&mut self.vm_stack, value);
+                    },
+                    Some(IcGetHit::Missing) => unsafe {
+                        push_unchecked(&mut self.vm_stack, recv);
+                        push_unchecked(&mut self.vm_stack, Value::Undefined);
+                    },
+                    Some(IcGetHit::Getter(getter)) => {
+                        let recv2 = recv.clone();
+                        unsafe {
+                            push_unchecked(&mut self.vm_stack, recv);
+                            push_unchecked(&mut self.vm_stack, recv2);
+                        }
+                        if self.run_fast_ic_getter_slow(
+                            unsafe { &*heap_ptr },
+                            top,
+                            pc,
+                            op_pc,
+                            block_start,
+                            sampling,
+                            safepoint_at,
+                            getter,
+                        )? {
+                            return Ok(true);
+                        }
+                        reserve_headroom(&mut self.vm_stack, unsafe {
+                            (&*code).max_pushes as usize
+                        });
+                    }
+                    None => {
+                        let recv2 = recv.clone();
+                        unsafe {
+                            push_unchecked(&mut self.vm_stack, recv);
+                            push_unchecked(&mut self.vm_stack, recv2);
+                        }
+                        unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
+                        if self.get_prop_slow(name, ic)? {
+                            return Ok(true);
+                        }
+                        reserve_headroom(&mut self.vm_stack, unsafe {
+                            (&*code).max_pushes as usize
+                        });
+                    }
+                }
+            }
+            Op::GetLocalMethod {
+                depth,
+                index,
+                name,
+                ic,
+            } => {
+                let cache = unsafe { (&*code).ics.get_unchecked(ic as usize) };
+                let recv = unsafe {
+                    self.frames
+                        .get_unchecked(top)
+                        .scope
+                        .as_ref()
+                        .and_then(|start| (&*heap_ptr).scope_at_ref(start, depth))
+                        .and_then(|scope| match scope.slots.get(index as usize) {
+                            Some(Value::Binding(cell) | Value::ConstBinding(cell)) => {
+                                let inner = cell.borrow();
+                                (!matches!(*inner, Value::Uninitialized)).then(|| inner.clone())
+                            }
+                            Some(Value::Uninitialized) | None => None,
+                            Some(value) => Some(value.clone()),
+                        })
+                };
+                let recv = match recv {
+                    Some(value) => value,
+                    None => {
+                        unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
+                        self.run_fast_read_local_layout_slow(top, depth, index)?
+                    }
+                };
+                match self.ic_get_value(unsafe { &*heap_ptr }, &recv, cache) {
+                    Some(IcGetHit::Value(value)) => unsafe {
+                        push_unchecked(&mut self.vm_stack, recv);
+                        push_unchecked(&mut self.vm_stack, value);
+                    },
+                    Some(IcGetHit::Missing) => unsafe {
+                        push_unchecked(&mut self.vm_stack, recv);
+                        push_unchecked(&mut self.vm_stack, Value::Undefined);
+                    },
+                    Some(IcGetHit::Getter(getter)) => {
+                        let recv2 = recv.clone();
+                        unsafe {
+                            push_unchecked(&mut self.vm_stack, recv);
+                            push_unchecked(&mut self.vm_stack, recv2);
+                        }
+                        if self.run_fast_ic_getter_slow(
+                            unsafe { &*heap_ptr },
+                            top,
+                            pc,
+                            op_pc,
+                            block_start,
+                            sampling,
+                            safepoint_at,
+                            getter,
+                        )? {
+                            return Ok(true);
+                        }
+                        reserve_headroom(&mut self.vm_stack, unsafe {
+                            (&*code).max_pushes as usize
+                        });
+                    }
+                    None => {
+                        let recv2 = recv.clone();
+                        unsafe {
+                            push_unchecked(&mut self.vm_stack, recv);
+                            push_unchecked(&mut self.vm_stack, recv2);
+                        }
+                        unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
+                        if self.get_prop_slow(name, ic)? {
+                            return Ok(true);
+                        }
+                        reserve_headroom(&mut self.vm_stack, unsafe {
+                            (&*code).max_pushes as usize
+                        });
+                    }
+                }
+            }
+            Op::SetProp { name, ic } => {
+                let len = self.vm_stack.len();
+                let cache = unsafe { (&*code).ics.get_unchecked(ic as usize) };
+                let hit = len >= 2
+                    && match unsafe { self.vm_stack.get_unchecked(len - 2) } {
+                        Value::Object(handle) => {
+                            let value = unsafe { self.vm_stack.get_unchecked(len - 1).clone() };
+                            unsafe { (&*heap_ptr).object_mut(handle) }.is_some_and(|target| {
+                                target
+                                    .ic_set_fast(handle, unsafe { &*heap_ptr }, cache, value)
+                                    .is_ok()
+                            })
+                        }
+                        _ => false,
+                    };
+                if hit {
+                    let value = pop_fast(&mut self.vm_stack);
+                    let old = std::mem::replace(
+                        unsafe { self.vm_stack.get_unchecked_mut(len - 2) },
+                        value,
+                    );
+                    old.fast_drop();
+                } else {
+                    unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
+                    self.set_prop_slow(name, ic)?;
+                    reserve_headroom(&mut self.vm_stack, unsafe { (&*code).max_pushes as usize });
+                }
+            }
+            Op::SetPropPop { name, ic } => {
+                let value = pop_fast(&mut self.vm_stack);
+                let object = pop_fast(&mut self.vm_stack);
+                let cache = unsafe { (&*code).ics.get_unchecked(ic as usize) };
+                let missed = match &object {
+                    Value::Object(handle) => {
+                        let heap = unsafe { &*heap_ptr };
+                        match unsafe { heap.object_mut(handle) } {
+                            Some(target) => target.ic_set_fast(handle, heap, cache, value),
+                            None => Err(value),
+                        }
+                    }
+                    _ => Err(value),
+                };
+                if let Err(value) = missed {
+                    unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
+                    self.set_prop_slow_with(object, value, name, ic, false)?;
+                    reserve_headroom(&mut self.vm_stack, unsafe { (&*code).max_pushes as usize });
+                } else {
+                    object.fast_drop();
+                }
+            }
+            Op::GetIndex => {
+                let len = self.vm_stack.len();
+                if len >= 2
+                    && let Some(value) = Self::try_fast_get_index(
+                        unsafe { &*heap_ptr },
+                        unsafe { self.vm_stack.get_unchecked(len - 2) },
+                        unsafe { self.vm_stack.get_unchecked(len - 1) },
+                    )
+                {
+                    let key = pop_fast(&mut self.vm_stack);
+                    key.fast_drop();
+                    let old = std::mem::replace(
+                        unsafe { self.vm_stack.get_unchecked_mut(len - 2) },
+                        value,
+                    );
+                    old.fast_drop();
+                } else {
+                    unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
+                    let key = pop_fast(&mut self.vm_stack);
+                    let object = pop_fast(&mut self.vm_stack);
+                    if self.run_fast_get_index_slow(object, key)? {
+                        return Ok(true);
+                    }
+                    reserve_headroom(&mut self.vm_stack, unsafe { (&*code).max_pushes as usize });
+                }
+            }
+            Op::GetRegIndex { array, index } => {
+                let arr_ref = unsafe { self.vm_stack.get_unchecked(reg_base + array as usize) };
+                if matches!(arr_ref, Value::Uninitialized) {
+                    unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
+                    return Err(self.tdz_reg_error(top, array));
+                }
+                let idx_ref = unsafe { self.vm_stack.get_unchecked(reg_base + index as usize) };
+                if matches!(idx_ref, Value::Uninitialized) {
+                    unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
+                    return Err(self.tdz_reg_error(top, index));
+                }
+                if let Some(value) =
+                    Self::try_fast_get_index(unsafe { &*heap_ptr }, arr_ref, idx_ref)
+                {
+                    unsafe { push_unchecked(&mut self.vm_stack, value) };
+                } else {
+                    let object = arr_ref.clone();
+                    let key = idx_ref.clone();
+                    unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
+                    if self.run_fast_get_index_slow(object, key)? {
+                        return Ok(true);
+                    }
+                    reserve_headroom(&mut self.vm_stack, unsafe { (&*code).max_pushes as usize });
+                }
+            }
+            Op::SetIndex => {
+                let len = self.vm_stack.len();
+                let hit = len >= 3 && {
+                    let value = unsafe { self.vm_stack.get_unchecked(len - 1).clone() };
+                    Self::try_fast_set_index(
+                        unsafe { &*heap_ptr },
+                        unsafe { self.vm_stack.get_unchecked(len - 3) },
+                        unsafe { self.vm_stack.get_unchecked(len - 2) },
+                        value,
+                        self.array_protos_clean(unsafe { &*heap_ptr }),
+                    )
+                    .is_ok()
+                };
+                if hit {
+                    let value = pop_fast(&mut self.vm_stack);
+                    let key = pop_fast(&mut self.vm_stack);
+                    key.fast_drop();
+                    let old = std::mem::replace(
+                        unsafe { self.vm_stack.get_unchecked_mut(len - 3) },
+                        value,
+                    );
+                    old.fast_drop();
+                } else {
+                    unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
+                    self.run_fast_set_index_slow(unsafe { (&*code).strict })?;
+                    reserve_headroom(&mut self.vm_stack, unsafe { (&*code).max_pushes as usize });
+                }
+            }
+            Op::SetIndexPop => {
+                let value = pop_fast(&mut self.vm_stack);
+                let key = pop_fast(&mut self.vm_stack);
+                let object = pop_fast(&mut self.vm_stack);
+                match Self::try_fast_set_index(
+                    unsafe { &*heap_ptr },
+                    &object,
+                    &key,
+                    value,
+                    self.array_protos_clean(unsafe { &*heap_ptr }),
+                ) {
+                    Ok(()) => {
+                        key.fast_drop();
+                        object.fast_drop();
+                    }
+                    Err(value) => {
+                        unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
+                        self.run_fast_set_index_pop_slow(object, key, value, unsafe {
+                            (&*code).strict
+                        })?;
+                        reserve_headroom(&mut self.vm_stack, unsafe {
+                            (&*code).max_pushes as usize
+                        });
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+        Ok(false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn run_fast_iter_op(
+        &mut self,
+        heap_ptr: *const super::heap::Heap,
+        top: usize,
+        code: *const Code,
+        op_pc: usize,
+        pc: &mut usize,
+        block_start: &mut usize,
+        sampling: bool,
+        safepoint_at: &mut u64,
+        op: Op,
+    ) -> Result<(), ScriptError> {
+        match op {
+            Op::ArgumentsIterator => {
+                let len = self.vm_stack.len();
+                let slot = unsafe { self.vm_stack.get_unchecked_mut(len - 1) };
+                let Value::Array(array) = slot.clone() else {
+                    unreachable!("arguments arrive as an array");
+                };
+                let iter_slot = self.vm_iters.len() as u32;
+                self.vm_iters.push((array, 0));
+                *slot = Value::ArrayIter(iter_slot);
+            }
+            Op::GetIterator(callsite) => {
+                let fast = if let Some(Value::Array(array)) = self.vm_stack.last() {
+                    let heap = unsafe { &*heap_ptr };
+                    let plain_array =
+                        unsafe { heap.array_ref(array) }.is_some_and(|a| a.extra.is_none());
+                    let proto_ok = plain_array
+                        && unsafe { heap.object_ref(&self.intrinsics.array_prototype) }
+                            .is_some_and(|p| {
+                                p.array_iterator_intact(&self.intrinsics.array_values)
+                            });
+                    proto_ok.then(|| array.clone())
+                } else {
+                    None
+                };
+                if let Some(array) = fast {
+                    let len = self.vm_stack.len();
+                    let iter_slot = self.vm_iters.len() as u32;
+                    self.vm_iters.push((array, 0));
+                    unsafe {
+                        *self.vm_stack.get_unchecked_mut(len - 1) = Value::ArrayIter(iter_slot);
+                    }
+                } else {
+                    unsafe { self.frames.get_unchecked_mut(top) }.pc = *pc;
+                    self.run_fast_get_iterator_slow(top, callsite)?;
+                    reserve_headroom(&mut self.vm_stack, unsafe { (&*code).max_pushes as usize });
+                }
+            }
+            Op::IterValue => {
+                let len = self.vm_stack.len();
+                let fast = if len > 0
+                    && let Value::ArrayIter(iter_slot) =
+                        unsafe { self.vm_stack.get_unchecked(len - 1) }
+                {
+                    let (array, index) =
+                        unsafe { self.vm_iters.get_unchecked_mut(*iter_slot as usize) };
+                    if *index == u32::MAX {
+                        Some(Value::Undefined)
+                    } else if let Some(data) = unsafe { (&*heap_ptr).array_ref(array) } {
+                        let idx = *index as usize;
+                        if let Some(val) = data.values.get(idx) {
+                            *index = (idx + 1) as u32;
+                            Some(val.clone().filled())
+                        } else {
+                            *index = u32::MAX;
+                            Some(Value::Undefined)
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(value) = fast {
+                    unsafe { push_unchecked(&mut self.vm_stack, value) };
+                } else {
+                    unsafe { self.frames.get_unchecked_mut(top) }.pc = *pc;
+                    self.run_fast_iter_value_slow()?;
+                    reserve_headroom(&mut self.vm_stack, unsafe { (&*code).max_pushes as usize });
+                }
+            }
+            Op::IterStep(target) => {
+                let len = self.vm_stack.len();
+                let fast = if len > 0
+                    && let Value::ArrayIter(iter_slot) =
+                        unsafe { self.vm_stack.get_unchecked(len - 1) }
+                {
+                    let (array, index) =
+                        unsafe { self.vm_iters.get_unchecked_mut(*iter_slot as usize) };
+                    if *index == u32::MAX {
+                        Some(None)
+                    } else if let Some(data) = unsafe { (&*heap_ptr).array_ref(array) } {
+                        let idx = *index as usize;
+                        if let Some(val) = data.values.get(idx) {
+                            *index = (idx + 1) as u32;
+                            Some(Some(val.clone().filled()))
+                        } else {
+                            *index = u32::MAX;
+                            Some(None)
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                match fast {
+                    Some(Some(value)) => unsafe { push_unchecked(&mut self.vm_stack, value) },
+                    Some(None) => {
+                        let target = target as usize;
+                        if target <= op_pc {
+                            self.steps += (op_pc + 1).saturating_sub(*block_start).max(1) as u64;
+                            if self.steps >= *safepoint_at {
+                                *safepoint_at = self.hit_safepoint(sampling, target)?;
+                            }
+                            reserve_headroom(&mut self.vm_stack, unsafe {
+                                (&*code).max_pushes as usize
+                            });
+                        }
+                        *pc = target;
+                        *block_start = *pc;
+                    }
+                    None => {
+                        unsafe { self.frames.get_unchecked_mut(top) }.pc = *pc;
+                        if self.run_fast_iter_step_slow()? {
+                            reserve_headroom(&mut self.vm_stack, unsafe {
+                                (&*code).max_pushes as usize
+                            });
+                        } else {
+                            *pc = target as usize;
+                            *block_start = *pc;
+                        }
+                    }
+                }
+            }
+            Op::IterClose => {
+                let value = pop_fast(&mut self.vm_stack);
+                if let Value::ArrayIter(iter_slot) = value {
+                    let slot = iter_slot as usize;
+                    if slot < self.vm_iters.len() {
+                        self.vm_iters.truncate(slot);
+                    }
+                } else {
+                    unsafe { self.frames.get_unchecked_mut(top) }.pc = *pc;
+                    self.iterator_close(&value)?;
+                    value.fast_drop();
+                    reserve_headroom(&mut self.vm_stack, unsafe { (&*code).max_pushes as usize });
+                }
+            }
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn run_fast_call_op(
+        &mut self,
+        heap_ptr: *const super::heap::Heap,
+        top: usize,
+        code: *const Code,
+        pc: usize,
+        op_pc: usize,
+        block_start: usize,
+        sampling: bool,
+        safepoint_at: &mut u64,
+        count: usize,
+        method: bool,
+    ) -> Result<bool, ScriptError> {
+        self.steps += (op_pc + 1).saturating_sub(block_start).max(1) as u64;
+        if self.steps >= *safepoint_at {
+            *safepoint_at = self.hit_safepoint(sampling, op_pc)?;
+        }
+        unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
+        let heap = unsafe { &*heap_ptr };
+        if self.call_plain(heap, count, method) {
+            return Ok(true);
+        }
+        match self.call_fast_native(heap, count, method)? {
+            FastNativeCall::Done => {
+                reserve_headroom(&mut self.vm_stack, unsafe { (&*code).max_pushes as usize });
+                Ok(false)
+            }
+            FastNativeCall::FramePushed => Ok(true),
+            FastNativeCall::FallbackMethod(new_count) => {
+                self.run_fast_call_fallback(new_count, true)?;
+                Ok(true)
+            }
+            FastNativeCall::NotHandled => {
+                self.run_fast_call_fallback(count, method)?;
+                Ok(true)
+            }
+        }
+    }
+
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn run_fast_return_op(
+        &mut self,
+        heap_ptr: *const super::heap::Heap,
+        top: usize,
+        pc: usize,
+        frame_floor: usize,
+    ) -> Result<Option<RunResult>, ScriptError> {
+        let value = pop_fast(&mut self.vm_stack);
+        let frame = unsafe { self.frames.get_unchecked(top) };
+        if self.vm_handlers.len() == frame.handler_base as usize && !frame.construct() {
+            let mut finished = self.frames.pop().expect("a frame is running");
+            truncate_stack(&mut self.vm_stack, finished.return_base);
+            if self.vm_chains.len() > finished.chain_base as usize {
+                self.vm_chains.truncate(finished.chain_base as usize);
+            }
+            if self.vm_pending.len() > finished.pending_base as usize {
+                self.vm_pending.truncate(finished.pending_base as usize);
+            }
+            if self.vm_iters.len() > finished.iter_base as usize {
+                self.vm_iters.truncate(finished.iter_base as usize);
+            }
+            if finished.scopes > 0 {
+                Self::restore_scopes_fast(unsafe { &*heap_ptr }, &mut finished, 0);
+            }
+            if (finished.flags & FLAG_OWNS_SCOPE) != 0
+                && finished.escaped_scopes == 0
+                && let Some(scope) = finished.scope.take()
+            {
+                unsafe { &*heap_ptr }.free_scope_fast(scope);
+            }
+            let _ = finished.fast_drop_keep_unique_code();
+            if self.frames.len() == frame_floor {
+                return Ok(Some(RunResult::Return(value)));
+            }
+            self.vm_stack.push(value);
+            return Ok(None);
+        }
+        unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
+        self.do_return(frame_floor, value)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn run_fast_update_reg_pop_slow(
+        &mut self,
+        top: usize,
+        reg: u16,
+        increment: bool,
+    ) -> Result<(), ScriptError> {
+        let name = self.frames[top].code.layout.names[reg as usize].clone();
+        self.update_reg_slow_named(top, reg, &name, increment, false)?;
+        pop_fast(&mut self.vm_stack).fast_drop();
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn run_fast_set_local_pop_slow(
+        &mut self,
+        top: usize,
+        depth: u16,
+        index: u16,
+        value: Value,
+    ) -> Result<(), ScriptError> {
+        let name = self.local_layout_name(top, depth, index);
+        self.write_local_named(top, depth, index, &name, value)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn run_fast_init_local_slow(&mut self, top: usize, depth: u16, index: u16, value: Value) {
+        let scope_ref = Self::scope_at(&self.frames[top], depth);
+        let mut scope = scope_ref.borrow_mut();
+        match &scope.slots[index as usize] {
+            Value::Binding(cell) | Value::ConstBinding(cell) => {
+                let old = std::mem::replace(&mut *cell.borrow_mut(), value);
+                old.fast_drop();
+            }
+            _ => {
+                let old = std::mem::replace(&mut scope.slots[index as usize], value);
+                old.fast_drop();
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn run_fast_update_local_pop_slow(
+        &mut self,
+        top: usize,
+        depth: u16,
+        index: u16,
+        increment: bool,
+    ) -> Result<(), ScriptError> {
+        let name = self.local_layout_name(top, depth, index);
+        self.update_local_slow_named(top, depth, index, &name, increment, false)?;
+        pop_fast(&mut self.vm_stack).fast_drop();
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn run_fast_get_global_slow(&mut self, top: usize, name: u32) -> Result<(), ScriptError> {
+        let key = self.frames[top].code.names[name as usize].clone();
+        let value = self.get_global(&key)?;
+        self.vm_stack.push(value);
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn run_fast_push_scope(
+        &mut self,
+        heap: &super::heap::Heap,
+        top: usize,
+        code: *const Code,
+        block: u16,
+        tdz: bool,
+    ) {
+        let layout = unsafe { (&*code).blocks.get_unchecked(block as usize).clone() };
+        let frame = unsafe { self.frames.get_unchecked_mut(top) };
+        let parent = frame.scope.clone();
+        let slots = heap.alloc_scope_slots(layout.names.len(), tdz);
+        let scope = heap.alloc_scope_fast(Scope {
+            slots,
+            parent,
+            layout,
+            extra: Grown::default(),
+        });
+        frame.scope = Some(scope);
+        frame.scopes += 1;
+    }
+
+    #[inline(never)]
+    fn run_fast_pop_scope(&mut self, heap: &super::heap::Heap, top: usize) {
+        let frame = unsafe { self.frames.get_unchecked_mut(top) };
+        if frame.scopes > 0 {
+            let depth = frame.scopes;
+            let popped = frame.scope.take();
+            let parent = popped.as_ref().and_then(|scope| {
+                unsafe { heap.scope_at_ref(scope, 0) }
+                    .map(|s| s.parent.clone())
+                    .unwrap_or_else(|| scope.borrow().parent.clone())
+            });
+            if depth >= frame.escaped_scopes
+                && let Some(scope) = popped
+            {
+                heap.free_scope_fast(scope);
+            }
+            frame.scope = parent;
+            frame.scopes -= 1;
+            if frame.escaped_scopes > frame.scopes + 1 {
+                frame.escaped_scopes = frame.scopes + 1;
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn run_fast_clone_scope(&mut self, heap: &super::heap::Heap, top: usize) {
+        let frame = unsafe { self.frames.get_unchecked_mut(top) };
+        let depth = frame.scopes;
+        let current = frame.scope.take().expect("a scope to copy");
+        let cloned = if let Some(scope) = unsafe { heap.scope_at_ref(&current, 0) } {
+            Scope {
+                slots: heap.clone_scope_slots(&scope.slots),
+                parent: scope.parent.clone(),
+                layout: scope.layout.clone(),
+                extra: scope.extra.clone(),
+            }
+        } else {
+            let scope = current.borrow();
+            Scope {
+                slots: heap.clone_scope_slots(&scope.slots),
+                parent: scope.parent.clone(),
+                layout: scope.layout.clone(),
+                extra: scope.extra.clone(),
+            }
+        };
+        if depth > 0 && depth >= frame.escaped_scopes {
+            heap.free_scope_fast(current);
+        }
+        if frame.escaped_scopes > depth {
+            frame.escaped_scopes = depth;
+        }
+        frame.scope = Some(heap.alloc_scope_fast(cloned));
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn run_fast_super_this_error(&mut self) -> ScriptError {
+        self.reference_error("must call super constructor before accessing this")
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn run_fast_nullish_index_error(&mut self) -> ScriptError {
+        self.type_error("cannot read properties of null or undefined")
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn run_fast_destructure_nullish_error(&mut self) -> ScriptError {
+        self.type_error("cannot destructure null or undefined")
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn run_fast_coerce_key_slow(&mut self) -> Result<(), ScriptError> {
+        let value = pop_fast(&mut self.vm_stack);
+        let key = self.coerce_key(value)?;
+        self.vm_stack.push(Value::String(key.into()));
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn run_fast_compare_slow(
+        &mut self,
+        operator: super::ast::BinaryOperator,
+    ) -> Result<bool, ScriptError> {
+        let right = pop_fast(&mut self.vm_stack);
+        let left = pop_fast(&mut self.vm_stack);
+        self.run_fast_compare_values_slow(operator, left, right)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn run_fast_compare_values_slow(
+        &mut self,
+        operator: super::ast::BinaryOperator,
+        left: Value,
+        right: Value,
+    ) -> Result<bool, ScriptError> {
+        let result = self.binary(operator, left, right)?;
+        let truthy = super::operations::is_truthy(&result);
+        result.fast_drop();
+        Ok(truthy)
+    }
+
+    #[inline(never)]
+    fn run_fast_make_object(&mut self, heap: &super::heap::Heap, code: *const Code, template: u32) {
+        let (keys, cell) = unsafe { (&*code).object_shapes.get_unchecked(template as usize) };
+        let shape = cell
+            .get_or_init(|| {
+                let names: Vec<&str> = keys.iter().map(|name| &**name).collect();
+                super::object::Shape::from_keys(&names)
+            })
+            .clone();
+        let count = shape.len();
+        let start = self.vm_stack.len() - count;
+        let mut slots = Vec::with_capacity(count);
+        // safety: moving count live Values off the tail of vm_stack into slots
+        unsafe {
+            let src = self.vm_stack.as_ptr().add(start);
+            for i in 0..count {
+                slots.push(Slot::Data(std::ptr::read(src.add(i))));
+            }
+            self.vm_stack.set_len(start);
+        }
+        let object = heap.alloc_object_fast(JsObject::from_shape(
+            shape,
+            slots,
+            Some(self.intrinsics.object_prototype.clone()),
+        ));
+        self.vm_stack.push(Value::Object(object));
+    }
+
+    #[inline(never)]
+    fn run_fast_make_array(&mut self, heap: &super::heap::Heap, count: usize) {
+        let values = if count == 0 {
+            Vec::new()
+        } else {
+            let start = self.vm_stack.len() - count;
+            self.vm_stack.split_off(start)
+        };
+        let array = heap.alloc_array_fast(ArrayData::from(values));
+        self.vm_stack.push(Value::Array(array));
+    }
+
+    #[inline(never)]
+    fn run_fast_closure(&mut self, top: usize, code: *const Code, index: u32) {
+        let child = unsafe { (&*code).children.get_unchecked(index as usize).clone() };
+        let frame = unsafe { self.frames.get_unchecked_mut(top) };
+        let scope = if child.captures_nothing {
+            None
+        } else {
+            frame.mark_scopes_escaped();
+            frame.scope.clone()
+        };
+        let home = if child.kind == FunctionKind::Arrow {
+            frame.closure.as_ref().and_then(|closure| closure.home())
+        } else {
+            None
+        };
+        let lexical_this = child.uses_lexical_this.then(|| frame.this.clone());
+        let closure = Rc::new(Closure::new(child, scope));
+        if let Some(home) = home {
+            closure.set_home_object(home);
+        }
+        if let Some(this) = lexical_this {
+            closure.set_lexical_this(this);
+        }
+        let function = self.function_object(closure);
+        self.vm_stack.push(function);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[cold]
+    #[inline(never)]
+    fn run_fast_ic_getter_slow(
+        &mut self,
+        heap: &super::heap::Heap,
+        top: usize,
+        pc: usize,
+        op_pc: usize,
+        block_start: usize,
+        sampling: bool,
+        safepoint_at: &mut u64,
+        getter: Value,
+    ) -> Result<bool, ScriptError> {
+        // push getter before safepoint so GC traces it on vm_stack
+        self.vm_stack.push(getter);
+        self.steps += (op_pc + 1).saturating_sub(block_start).max(1) as u64;
+        if self.steps >= *safepoint_at {
+            *safepoint_at = self.hit_safepoint(sampling, op_pc)?;
+        }
+        unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
+        self.call_ic_getter(heap)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn run_fast_get_local_prop_slow(
+        &mut self,
+        top: usize,
+        depth: u16,
+        index: u16,
+        name: u32,
+        ic: u32,
+    ) -> Result<bool, ScriptError> {
+        let key = self.local_layout_name(top, depth, index);
+        let recv = self.read_local_named(top, depth, index, &key)?;
+        self.vm_stack.push(recv);
+        self.get_prop_slow(name, ic)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn run_fast_read_local_layout_slow(
+        &mut self,
+        top: usize,
+        depth: u16,
+        index: u16,
+    ) -> Result<Value, ScriptError> {
+        let key = self.local_layout_name(top, depth, index);
+        self.read_local_named(top, depth, index, &key)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn run_fast_get_index_slow(&mut self, object: Value, key: Value) -> Result<bool, ScriptError> {
+        match self.get_index_tail(&object, key)? {
+            super::operations::GetOutcome::Value(value) => {
+                self.vm_stack.push(value);
+                Ok(false)
+            }
+            super::operations::GetOutcome::Call {
+                callee,
+                this,
+                arguments,
+            } => {
+                self.call_in_loop(callee, this, arguments)?;
+                Ok(true)
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn run_fast_set_index_slow(&mut self, strict: bool) -> Result<(), ScriptError> {
+        let value = pop_fast(&mut self.vm_stack);
+        let key = pop_fast(&mut self.vm_stack);
+        let object = pop_fast(&mut self.vm_stack);
+        self.set_index(&object, key, value.clone(), strict)?;
+        object.fast_drop();
+        self.vm_stack.push(value);
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn run_fast_set_index_pop_slow(
+        &mut self,
+        object: Value,
+        key: Value,
+        value: Value,
+        strict: bool,
+    ) -> Result<(), ScriptError> {
+        self.set_index(&object, key, value, strict)?;
+        object.fast_drop();
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn run_fast_call_fallback(&mut self, count: usize, method: bool) -> Result<(), ScriptError> {
+        let arguments = self.pop_arguments(count);
+        let callee = pop_fast(&mut self.vm_stack);
+        let this = if method {
+            pop_fast(&mut self.vm_stack)
+        } else {
+            Value::Undefined
+        };
+        self.call_in_loop(callee, this, arguments)?;
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn run_fast_uninitialize(
+        &mut self,
+        heap: &super::heap::Heap,
+        top: usize,
+        index: u16,
+        count: u16,
+    ) {
+        if let Some(scope_ref) = unsafe { self.frames.get_unchecked(top) }.scope.as_ref() {
+            if let Some(scope) = unsafe { heap.scope_at_mut(scope_ref, 0) } {
+                let end = (index as usize + count as usize).min(scope.slots.len());
+                for slot in &mut scope.slots[index as usize..end] {
+                    let old = std::mem::replace(slot, Value::Uninitialized);
+                    old.fast_drop();
+                }
+            } else {
+                let mut scope = scope_ref.borrow_mut();
+                let end = (index as usize + count as usize).min(scope.slots.len());
+                for slot in &mut scope.slots[index as usize..end] {
+                    let old = std::mem::replace(slot, Value::Uninitialized);
+                    old.fast_drop();
+                }
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn run_fast_step_numeric_slow(&mut self, increment: bool) -> Result<(), ScriptError> {
+        let value = pop_fast(&mut self.vm_stack);
+        let delta = if increment { 1.0 } else { -1.0 };
+        let delta_i = if increment { 1 } else { -1 };
+        let result = match self.coerce_numeric(value)? {
+            Value::BigInt(value) => Value::BigInt(Rc::new(
+                value.add(&super::bigint::BigInt::from_i64(delta_i)),
+            )),
+            numeric => Value::Number(self.coerce_number(numeric)? + delta),
+        };
+        self.vm_stack.push(result);
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn run_fast_nullish_chain(&mut self, top: usize) {
+        let frame = unsafe { self.frames.get_unchecked(top) };
+        let stack_base = frame.stack_base;
+        let chain_base = frame.chain_base as usize;
+        let mark = if self.vm_chains.len() > chain_base {
+            stack_base + self.vm_chains.pop().expect("checked above")
+        } else {
+            self.vm_stack.len()
+        };
+        truncate_stack(&mut self.vm_stack, mark);
+        self.vm_stack.push(Value::Undefined);
+    }
+
+    #[inline(never)]
+    fn run_fast_end_finally(
+        &mut self,
+        top: usize,
+        pc: usize,
+        frame_floor: usize,
+    ) -> Result<EndFinallyOutcome, ScriptError> {
+        let pending_base = unsafe { self.frames.get_unchecked(top) }.pending_base as usize;
+        let pending = if self.vm_pending.len() > pending_base {
+            self.vm_pending.pop().expect("checked above")
+        } else {
+            Pending::Normal
+        };
+        match pending {
+            Pending::Normal => Ok(EndFinallyOutcome::Continue),
+            Pending::Throw(value) => {
+                unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
+                Err(self.throw_value(value))
+            }
+            Pending::Return(value) => {
+                unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
+                if let Some(result) = self.do_return(frame_floor, value)? {
+                    return Ok(EndFinallyOutcome::Return(result));
+                }
+                Ok(EndFinallyOutcome::Reload)
+            }
+            Pending::Jump {
+                target,
+                handlers,
+                scopes,
+            } => {
+                self.do_exit(target, handlers, scopes);
+                Ok(EndFinallyOutcome::Jump)
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn run_fast_get_iterator_slow(
+        &mut self,
+        top: usize,
+        callsite: Option<u32>,
+    ) -> Result<(), ScriptError> {
+        let value = pop_fast(&mut self.vm_stack);
+        self.iterable_callsite = callsite
+            .map(|index| Callsite::Source(self.frames[top].code.names[index as usize].clone()));
+        let iterator = self.get_iterator(value);
+        self.iterable_callsite = None;
+        let iterator = iterator?;
+        self.vm_stack.push(iterator);
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn run_fast_iter_value_slow(&mut self) -> Result<(), ScriptError> {
+        let iterator = self.vm_stack.last().cloned().unwrap_or(Value::Undefined);
+        let value = self.iterator_step(&iterator)?.unwrap_or(Value::Undefined);
+        self.vm_stack.push(value);
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn run_fast_iter_step_slow(&mut self) -> Result<bool, ScriptError> {
+        let iterator = self.vm_stack.last().cloned().unwrap_or(Value::Undefined);
+        match self.iterator_step(&iterator)? {
+            Some(value) => {
+                self.vm_stack.push(value);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    #[inline(never)]
+    fn run_fast_iter_rest(
+        &mut self,
+        heap: &super::heap::Heap,
+        top: usize,
+        pc: usize,
+    ) -> Result<(), ScriptError> {
+        let len = self.vm_stack.len();
+        let fast = if len > 0
+            && let Value::ArrayIter(iter_slot) = unsafe { self.vm_stack.get_unchecked(len - 1) }
+        {
+            let (array, index) = unsafe { self.vm_iters.get_unchecked_mut(*iter_slot as usize) };
+            if *index == u32::MAX {
+                Some(Vec::new())
+            } else if let Some(data) = unsafe { heap.array_ref(array) } {
+                let idx = *index as usize;
+                *index = u32::MAX;
+                if idx < data.values.len() {
+                    Some(
+                        data.values[idx..]
+                            .iter()
+                            .map(|v| v.clone().filled())
+                            .collect(),
+                    )
+                } else {
+                    Some(Vec::new())
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(rest) = fast {
+            let array = heap.alloc_array_fast(ArrayData::from(rest));
+            self.vm_stack.push(Value::Array(array));
+        } else {
+            unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
+            let iterator = self.vm_stack.last().cloned().unwrap_or(Value::Undefined);
+            let mut rest = Vec::new();
+            while let Some(value) = self.iterator_step(&iterator)? {
+                rest.push(value);
+            }
+            self.vm_stack.push(Self::new_array(rest));
+        }
+        Ok(())
     }
 
     #[cfg(all(
@@ -5580,7 +6117,7 @@ impl ScriptRuntime {
         key: &Value,
         value: Value,
     ) -> Result<(), Value> {
-        Self::try_fast_set_index(heap, object, key, value)
+        Self::try_fast_set_index(heap, object, key, value, false)
     }
 
     #[cfg(all(
@@ -5738,10 +6275,16 @@ impl ScriptRuntime {
     #[inline]
     pub(super) fn jit_get_global_fast(&self, key: &str) -> Option<Value> {
         let global = self.global.borrow();
-        if global.accessors.is_empty() || !global.accessors.contains_key(key) {
-            match global.values.get(key) {
-                Some(Value::Uninitialized) | None => None,
-                Some(value) => Some(value.resolve()),
+        if global.lexicals.is_empty() || !global.lexicals.contains(key) {
+            if let Some(value) = global.values.get(key) {
+                (!matches!(value, Value::Uninitialized)).then(|| value.resolve())
+            } else if let Some(prop) = global.accessors.get(key) {
+                match &prop.slot {
+                    Slot::Data(value) => Some(value.resolve()),
+                    Slot::Accessor(_) => None,
+                }
+            } else {
+                None
             }
         } else {
             None
@@ -6287,6 +6830,7 @@ impl ScriptRuntime {
         any(target_os = "windows", target_os = "linux")
     ))]
     #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
     pub(super) fn jit_exec_op(
         &mut self,
         heap: &super::heap::Heap,
@@ -6301,6 +6845,106 @@ impl ScriptRuntime {
         let reg_base = unsafe { self.frames.get_unchecked(top) }.reg_base;
         let code_ptr: *const Code = Rc::as_ptr(&unsafe { self.frames.get_unchecked(top) }.code);
         match op {
+            Op::UpdateReg { .. }
+            | Op::UpdateRegPop { .. }
+            | Op::UninitRegs { .. }
+            | Op::GetLocal { .. }
+            | Op::SetLocal { .. }
+            | Op::SetLocalPop { .. }
+            | Op::InitLocal { .. }
+            | Op::UpdateLocal { .. }
+            | Op::UpdateLocalPop { .. }
+            | Op::GetLocalProp { .. }
+            | Op::GetLocalMethod { .. }
+            | Op::GetGlobal(_)
+            | Op::This
+            | Op::PushScope(_)
+            | Op::PushVarScope(_)
+            | Op::PopScope
+            | Op::CloneScope
+            | Op::Uninitialize { .. } => {
+                self.jit_exec_local_scope_op(
+                    heap,
+                    top,
+                    reg_base,
+                    code_ptr,
+                    op,
+                    op_pc,
+                    next_pc,
+                    safepoint_at,
+                    sampling,
+                )?;
+                Ok(None)
+            }
+            Op::TypeOf
+            | Op::ToPropertyKey
+            | Op::ToIndexKey
+            | Op::Negate
+            | Op::Plus
+            | Op::Increment
+            | Op::Decrement
+            | Op::Binary(_)
+            | Op::BinaryRegs { .. }
+            | Op::JumpIfNotCompare { .. }
+            | Op::JumpIfNotCompareRegs { .. } => {
+                self.jit_exec_expr_op(top, reg_base, op, op_pc, safepoint_at, sampling)?;
+                Ok(None)
+            }
+            Op::NewObject
+            | Op::MakeObject(_)
+            | Op::NewArray
+            | Op::MakeArray(_)
+            | Op::ArrayPush
+            | Op::DefineField(_)
+            | Op::Closure(_)
+            | Op::GetIndex
+            | Op::GetRegIndex { .. }
+            | Op::SetIndex
+            | Op::SetIndexPop => {
+                self.jit_exec_object_index_op(heap, top, reg_base, code_ptr, op)?;
+                Ok(None)
+            }
+            Op::ArgumentsIterator
+            | Op::GetIterator(_)
+            | Op::IterValue
+            | Op::IterStep(_)
+            | Op::IterRest
+            | Op::IterClose
+            | Op::JumpIfNullishChain(_)
+            | Op::EndFinally
+            | Op::Exit { .. } => self.jit_exec_iter_control_op(
+                heap,
+                top,
+                code_ptr,
+                op,
+                op_pc,
+                frame_floor,
+                safepoint_at,
+                sampling,
+            ),
+            other => self.step_op(other, frame_floor),
+        }
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(target_os = "windows", target_os = "linux")
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn jit_exec_local_scope_op(
+        &mut self,
+        heap: &super::heap::Heap,
+        top: usize,
+        reg_base: usize,
+        code_ptr: *const Code,
+        op: Op,
+        op_pc: usize,
+        next_pc: usize,
+        safepoint_at: &mut u64,
+        sampling: bool,
+    ) -> Result<(), ScriptError> {
+        match op {
             Op::UpdateReg {
                 reg,
                 name,
@@ -6308,13 +6952,11 @@ impl ScriptRuntime {
                 prefix,
             } => {
                 self.update_reg_slow(top, reg, name, increment, prefix)?;
-                Ok(None)
             }
             Op::UpdateRegPop { reg, increment } => {
                 let name = unsafe { (&*code_ptr).layout.names[reg as usize].clone() };
                 self.update_reg_slow_named(top, reg, &name, increment, false)?;
                 pop_fast(&mut self.vm_stack).fast_drop();
-                Ok(None)
             }
             Op::UninitRegs { index, count } => {
                 let start = reg_base + index as usize;
@@ -6323,7 +6965,6 @@ impl ScriptRuntime {
                     let old = std::mem::replace(slot, Value::Uninitialized);
                     old.fast_drop();
                 }
-                Ok(None)
             }
             Op::GetLocal { depth, index, name } => {
                 let fast = unsafe {
@@ -6346,7 +6987,6 @@ impl ScriptRuntime {
                     None => self.read_local(top, depth, index, name)?,
                 };
                 self.vm_stack.push(value);
-                Ok(None)
             }
             Op::SetLocal { depth, index, name } => {
                 let value = self.vm_stack.last().cloned().unwrap_or(Value::Undefined);
@@ -6370,7 +7010,6 @@ impl ScriptRuntime {
                 } else {
                     self.write_local(top, depth, index, name, value)?;
                 }
-                Ok(None)
             }
             Op::SetLocalPop { depth, index } => {
                 let value = pop_fast(&mut self.vm_stack);
@@ -6395,7 +7034,6 @@ impl ScriptRuntime {
                     let name = self.local_layout_name(top, depth, index);
                     self.write_local_named(top, depth, index, &name, value)?;
                 }
-                Ok(None)
             }
             Op::InitLocal { depth, index } => {
                 let value = pop_fast(&mut self.vm_stack);
@@ -6430,7 +7068,6 @@ impl ScriptRuntime {
                         }
                     }
                 }
-                Ok(None)
             }
             Op::UpdateLocal {
                 depth,
@@ -6459,7 +7096,6 @@ impl ScriptRuntime {
                     Some(v) => self.vm_stack.push(v),
                     None => self.update_local_slow(top, depth, index, name, increment, prefix)?,
                 }
-                Ok(None)
             }
             Op::UpdateLocalPop {
                 depth,
@@ -6486,7 +7122,6 @@ impl ScriptRuntime {
                     self.update_local_slow_named(top, depth, index, &name, increment, false)?;
                     pop_fast(&mut self.vm_stack).fast_drop();
                 }
-                Ok(None)
             }
             Op::GetLocalProp { name, ic, .. } => {
                 let cache = unsafe { (&*code_ptr).ics.get_unchecked(ic as usize) };
@@ -6502,7 +7137,6 @@ impl ScriptRuntime {
                     safepoint_at,
                     sampling,
                 )?;
-                Ok(None)
             }
             Op::GetLocalMethod { name, ic, .. } => {
                 let cache = unsafe { (&*code_ptr).ics.get_unchecked(ic as usize) };
@@ -6518,16 +7152,21 @@ impl ScriptRuntime {
                     safepoint_at,
                     sampling,
                 )?;
-                Ok(None)
             }
             Op::GetGlobal(name) => {
                 let key: &str = unsafe { (&*code_ptr).names.get_unchecked(name as usize) };
                 let fast = {
                     let global = self.global.borrow();
-                    if global.accessors.is_empty() || !global.accessors.contains_key(key) {
-                        match global.values.get(key) {
-                            Some(Value::Uninitialized) | None => None,
-                            Some(v) => Some(v.resolve()),
+                    if global.lexicals.is_empty() || !global.lexicals.contains(key) {
+                        if let Some(value) = global.values.get(key) {
+                            (!matches!(value, Value::Uninitialized)).then(|| value.resolve())
+                        } else if let Some(prop) = global.accessors.get(key) {
+                            match &prop.slot {
+                                Slot::Data(value) => Some(value.resolve()),
+                                Slot::Accessor(_) => None,
+                            }
+                        } else {
+                            None
                         }
                     } else {
                         None
@@ -6541,7 +7180,6 @@ impl ScriptRuntime {
                     }
                 };
                 self.vm_stack.push(value);
-                Ok(None)
             }
             Op::This => {
                 let frame = unsafe { self.frames.get_unchecked(top) };
@@ -6552,20 +7190,89 @@ impl ScriptRuntime {
                 }
                 let this = frame.this.clone();
                 self.vm_stack.push(this);
-                Ok(None)
             }
+            Op::PushScope(block) => {
+                let layout = unsafe { (&*code_ptr).blocks.get_unchecked(block as usize).clone() };
+                let frame = unsafe { self.frames.get_unchecked_mut(top) };
+                let parent = frame.scope.clone();
+                let slots = heap.alloc_scope_slots(layout.names.len(), true);
+                let scope = heap.alloc_scope_fast(Scope {
+                    slots,
+                    parent,
+                    layout,
+                    extra: Grown::default(),
+                });
+                frame.scope = Some(scope);
+                frame.scopes += 1;
+            }
+            Op::PushVarScope(block) => {
+                let layout = unsafe { (&*code_ptr).blocks.get_unchecked(block as usize).clone() };
+                let frame = unsafe { self.frames.get_unchecked_mut(top) };
+                let parent = frame.scope.clone();
+                let slots = heap.alloc_scope_slots(layout.names.len(), false);
+                let scope = heap.alloc_scope_fast(Scope {
+                    slots,
+                    parent,
+                    layout,
+                    extra: Grown::default(),
+                });
+                frame.scope = Some(scope);
+                frame.scopes += 1;
+            }
+            Op::PopScope => {
+                self.jit_pop_scope(heap, top);
+            }
+            Op::CloneScope => {
+                let _ = self.jit_clone_scope(heap, top);
+            }
+            Op::Uninitialize { index, count } => {
+                if let Some(scope_ref) = unsafe { self.frames.get_unchecked(top) }.scope.as_ref() {
+                    if let Some(scope) = unsafe { heap.scope_at_mut(scope_ref, 0) } {
+                        let end = (index as usize + count as usize).min(scope.slots.len());
+                        for slot in &mut scope.slots[index as usize..end] {
+                            let old = std::mem::replace(slot, Value::Uninitialized);
+                            old.fast_drop();
+                        }
+                    } else {
+                        let mut scope = scope_ref.borrow_mut();
+                        let end = (index as usize + count as usize).min(scope.slots.len());
+                        for slot in &mut scope.slots[index as usize..end] {
+                            let old = std::mem::replace(slot, Value::Uninitialized);
+                            old.fast_drop();
+                        }
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(target_os = "windows", target_os = "linux")
+    ))]
+    #[inline(never)]
+    fn jit_exec_expr_op(
+        &mut self,
+        top: usize,
+        reg_base: usize,
+        op: Op,
+        op_pc: usize,
+        safepoint_at: &mut u64,
+        sampling: bool,
+    ) -> Result<(), ScriptError> {
+        match op {
             Op::TypeOf => {
                 let value = pop_fast(&mut self.vm_stack);
                 let kind = self.type_of(&value);
                 value.fast_drop();
                 self.vm_stack.push(Value::String(type_name(kind)));
-                Ok(None)
             }
             Op::ToPropertyKey => {
                 let value = pop_fast(&mut self.vm_stack);
                 let key = self.coerce_key(value)?;
                 self.vm_stack.push(Value::String(key.into()));
-                Ok(None)
             }
             Op::ToIndexKey => {
                 let len = self.vm_stack.len();
@@ -6580,19 +7287,16 @@ impl ScriptRuntime {
                 let value = pop_fast(&mut self.vm_stack);
                 let key = self.coerce_key(value)?;
                 self.vm_stack.push(Value::String(key.into()));
-                Ok(None)
             }
             Op::Negate => {
                 let value = pop_fast(&mut self.vm_stack);
                 let result = self.negate_numeric(value)?;
                 self.vm_stack.push(result);
-                Ok(None)
             }
             Op::Plus => {
                 let value = pop_fast(&mut self.vm_stack);
                 let number = self.coerce_number(value)?;
                 self.vm_stack.push(Value::Number(number));
-                Ok(None)
             }
             Op::Increment | Op::Decrement => {
                 let value = pop_fast(&mut self.vm_stack);
@@ -6609,14 +7313,12 @@ impl ScriptRuntime {
                     numeric => Value::Number(self.coerce_number(numeric)? + delta),
                 };
                 self.vm_stack.push(result);
-                Ok(None)
             }
             Op::Binary(operator) => {
                 let right = pop_fast(&mut self.vm_stack);
                 let left = pop_fast(&mut self.vm_stack);
                 let result = self.binary(operator, left, right)?;
                 self.vm_stack.push(result);
-                Ok(None)
             }
             Op::BinaryRegs {
                 left,
@@ -6625,23 +7327,16 @@ impl ScriptRuntime {
             } => {
                 let left_ref = unsafe { self.vm_stack.get_unchecked(reg_base + left as usize) };
                 if matches!(left_ref, Value::Uninitialized) {
-                    let name = unsafe { (&*code_ptr).layout.names[left as usize].clone() };
-                    return Err(
-                        self.reference_error(format!("cannot access {name} before initialization"))
-                    );
+                    return Err(self.tdz_reg_error(top, left));
                 }
                 let right_ref = unsafe { self.vm_stack.get_unchecked(reg_base + right as usize) };
                 if matches!(right_ref, Value::Uninitialized) {
-                    let name = unsafe { (&*code_ptr).layout.names[right as usize].clone() };
-                    return Err(
-                        self.reference_error(format!("cannot access {name} before initialization"))
-                    );
+                    return Err(self.tdz_reg_error(top, right));
                 }
                 let l = left_ref.clone();
                 let r = right_ref.clone();
                 let result = self.binary(operator, l, r)?;
                 self.vm_stack.push(result);
-                Ok(None)
             }
             Op::JumpIfNotCompare {
                 op: operator,
@@ -6650,7 +7345,7 @@ impl ScriptRuntime {
                 let right = pop_fast(&mut self.vm_stack);
                 let left = pop_fast(&mut self.vm_stack);
                 let result = self.binary(operator, left, right)?;
-                let passed = result.truthy();
+                let passed = super::operations::is_truthy(&result);
                 result.fast_drop();
                 if !passed {
                     let target = target as usize;
@@ -6662,7 +7357,6 @@ impl ScriptRuntime {
                     }
                     unsafe { self.frames.get_unchecked_mut(top) }.pc = target;
                 }
-                Ok(None)
             }
             Op::JumpIfNotCompareRegs {
                 left,
@@ -6672,22 +7366,16 @@ impl ScriptRuntime {
             } => {
                 let left_ref = unsafe { self.vm_stack.get_unchecked(reg_base + left as usize) };
                 if matches!(left_ref, Value::Uninitialized) {
-                    let name = unsafe { (&*code_ptr).layout.names[left as usize].clone() };
-                    return Err(
-                        self.reference_error(format!("cannot access {name} before initialization"))
-                    );
+                    return Err(self.tdz_reg_error(top, left));
                 }
                 let right_ref = unsafe { self.vm_stack.get_unchecked(reg_base + right as usize) };
                 if matches!(right_ref, Value::Uninitialized) {
-                    let name = unsafe { (&*code_ptr).layout.names[right as usize].clone() };
-                    return Err(
-                        self.reference_error(format!("cannot access {name} before initialization"))
-                    );
+                    return Err(self.tdz_reg_error(top, right));
                 }
                 let l = left_ref.clone();
                 let r = right_ref.clone();
                 let result = self.binary(operator, l, r)?;
-                let passed = result.truthy();
+                let passed = super::operations::is_truthy(&result);
                 result.fast_drop();
                 if !passed {
                     let target = target as usize;
@@ -6699,15 +7387,32 @@ impl ScriptRuntime {
                     }
                     unsafe { self.frames.get_unchecked_mut(top) }.pc = target;
                 }
-                Ok(None)
             }
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(target_os = "windows", target_os = "linux")
+    ))]
+    #[inline(never)]
+    fn jit_exec_object_index_op(
+        &mut self,
+        heap: &super::heap::Heap,
+        top: usize,
+        reg_base: usize,
+        code_ptr: *const Code,
+        op: Op,
+    ) -> Result<(), ScriptError> {
+        match op {
             Op::NewObject => {
                 let object = heap.alloc_object_fast(JsObject::with_prototype(
                     Some(self.intrinsics.object_prototype.clone()),
                     ObjectClass::Ordinary,
                 ));
                 self.vm_stack.push(Value::Object(object));
-                Ok(None)
             }
             Op::MakeObject(template) => {
                 let (keys, cell) =
@@ -6734,12 +7439,10 @@ impl ScriptRuntime {
                     Some(self.intrinsics.object_prototype.clone()),
                 ));
                 self.vm_stack.push(Value::Object(object));
-                Ok(None)
             }
             Op::NewArray => {
                 let array = heap.alloc_array_fast(ArrayData::default());
                 self.vm_stack.push(Value::Array(array));
-                Ok(None)
             }
             Op::MakeArray(count) => {
                 let count = count as usize;
@@ -6751,7 +7454,6 @@ impl ScriptRuntime {
                 };
                 let array = heap.alloc_array_fast(ArrayData::from(values));
                 self.vm_stack.push(Value::Array(array));
-                Ok(None)
             }
             Op::ArrayPush => {
                 let value = pop_fast(&mut self.vm_stack);
@@ -6764,7 +7466,6 @@ impl ScriptRuntime {
                 } else {
                     value.fast_drop();
                 }
-                Ok(None)
             }
             Op::DefineField(name) => {
                 let value = pop_fast(&mut self.vm_stack);
@@ -6778,7 +7479,6 @@ impl ScriptRuntime {
                 } else {
                     value.fast_drop();
                 }
-                Ok(None)
             }
             Op::Closure(index) => {
                 let child = unsafe { (&*code_ptr).children.get_unchecked(index as usize).clone() };
@@ -6804,7 +7504,6 @@ impl ScriptRuntime {
                 }
                 let function = self.function_object(closure);
                 self.vm_stack.push(function);
-                Ok(None)
             }
             Op::GetIndex => {
                 let len = self.vm_stack.len();
@@ -6836,22 +7535,15 @@ impl ScriptRuntime {
                         }
                     }
                 }
-                Ok(None)
             }
             Op::GetRegIndex { array, index } => {
                 let arr_ref = unsafe { self.vm_stack.get_unchecked(reg_base + array as usize) };
                 if matches!(arr_ref, Value::Uninitialized) {
-                    let name = unsafe { (&*code_ptr).layout.names[array as usize].clone() };
-                    return Err(
-                        self.reference_error(format!("cannot access {name} before initialization"))
-                    );
+                    return Err(self.tdz_reg_error(top, array));
                 }
                 let idx_ref = unsafe { self.vm_stack.get_unchecked(reg_base + index as usize) };
                 if matches!(idx_ref, Value::Uninitialized) {
-                    let name = unsafe { (&*code_ptr).layout.names[index as usize].clone() };
-                    return Err(
-                        self.reference_error(format!("cannot access {name} before initialization"))
-                    );
+                    return Err(self.tdz_reg_error(top, index));
                 }
                 if let Some(value) = Self::try_fast_get_index(heap, arr_ref, idx_ref) {
                     self.vm_stack.push(value);
@@ -6869,7 +7561,6 @@ impl ScriptRuntime {
                         }
                     }
                 }
-                Ok(None)
             }
             Op::SetIndex => {
                 let len = self.vm_stack.len();
@@ -6880,6 +7571,7 @@ impl ScriptRuntime {
                         unsafe { self.vm_stack.get_unchecked(len - 3) },
                         unsafe { self.vm_stack.get_unchecked(len - 2) },
                         value,
+                        self.array_protos_clean(heap),
                     )
                     .is_ok()
                 };
@@ -6901,13 +7593,18 @@ impl ScriptRuntime {
                     object.fast_drop();
                     self.vm_stack.push(value);
                 }
-                Ok(None)
             }
             Op::SetIndexPop => {
                 let value = pop_fast(&mut self.vm_stack);
                 let key = pop_fast(&mut self.vm_stack);
                 let object = pop_fast(&mut self.vm_stack);
-                match Self::try_fast_set_index(heap, &object, &key, value) {
+                match Self::try_fast_set_index(
+                    heap,
+                    &object,
+                    &key,
+                    value,
+                    self.array_protos_clean(heap),
+                ) {
                     Ok(()) => {
                         key.fast_drop();
                         object.fast_drop();
@@ -6918,46 +7615,30 @@ impl ScriptRuntime {
                         object.fast_drop();
                     }
                 }
-                Ok(None)
             }
-            Op::PushScope(block) => {
-                let layout = unsafe { (&*code_ptr).blocks.get_unchecked(block as usize).clone() };
-                let frame = unsafe { self.frames.get_unchecked_mut(top) };
-                let parent = frame.scope.clone();
-                let slots = heap.alloc_scope_slots(layout.names.len(), true);
-                let scope = heap.alloc_scope_fast(Scope {
-                    slots,
-                    parent,
-                    layout,
-                    extra: Grown::default(),
-                });
-                frame.scope = Some(scope);
-                frame.scopes += 1;
-                Ok(None)
-            }
-            Op::PushVarScope(block) => {
-                let layout = unsafe { (&*code_ptr).blocks.get_unchecked(block as usize).clone() };
-                let frame = unsafe { self.frames.get_unchecked_mut(top) };
-                let parent = frame.scope.clone();
-                let slots = heap.alloc_scope_slots(layout.names.len(), false);
-                let scope = heap.alloc_scope_fast(Scope {
-                    slots,
-                    parent,
-                    layout,
-                    extra: Grown::default(),
-                });
-                frame.scope = Some(scope);
-                frame.scopes += 1;
-                Ok(None)
-            }
-            Op::PopScope => {
-                self.jit_pop_scope(heap, top);
-                Ok(None)
-            }
-            Op::CloneScope => {
-                let _ = self.jit_clone_scope(heap, top);
-                Ok(None)
-            }
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(target_os = "windows", target_os = "linux")
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn jit_exec_iter_control_op(
+        &mut self,
+        heap: &super::heap::Heap,
+        top: usize,
+        code_ptr: *const Code,
+        op: Op,
+        op_pc: usize,
+        frame_floor: usize,
+        safepoint_at: &mut u64,
+        sampling: bool,
+    ) -> Result<Option<RunResult>, ScriptError> {
+        match op {
             Op::ArgumentsIterator => {
                 let len = self.vm_stack.len();
                 let slot = unsafe { self.vm_stack.get_unchecked_mut(len - 1) };
@@ -7141,25 +7822,6 @@ impl ScriptRuntime {
                 }
                 Ok(None)
             }
-            Op::Uninitialize { index, count } => {
-                if let Some(scope_ref) = unsafe { self.frames.get_unchecked(top) }.scope.as_ref() {
-                    if let Some(scope) = unsafe { heap.scope_at_mut(scope_ref, 0) } {
-                        let end = (index as usize + count as usize).min(scope.slots.len());
-                        for slot in &mut scope.slots[index as usize..end] {
-                            let old = std::mem::replace(slot, Value::Uninitialized);
-                            old.fast_drop();
-                        }
-                    } else {
-                        let mut scope = scope_ref.borrow_mut();
-                        let end = (index as usize + count as usize).min(scope.slots.len());
-                        for slot in &mut scope.slots[index as usize..end] {
-                            let old = std::mem::replace(slot, Value::Uninitialized);
-                            old.fast_drop();
-                        }
-                    }
-                }
-                Ok(None)
-            }
             Op::JumpIfNullishChain(target) => {
                 if matches!(
                     self.vm_stack.last(),
@@ -7215,7 +7877,7 @@ impl ScriptRuntime {
                 }
                 Ok(None)
             }
-            other => self.step_op(other, frame_floor),
+            _ => unreachable!(),
         }
     }
 
@@ -7414,16 +8076,248 @@ impl ScriptRuntime {
         Ok(())
     }
 
+    #[cold]
+    #[inline(never)]
+    fn tdz_name_error(&mut self, top: usize, name: u32) -> ScriptError {
+        let name = self.frames[top].code.names[name as usize].clone();
+        self.reference_error(format!("cannot access {name} before initialization"))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn tdz_reg_error(&mut self, top: usize, reg: u16) -> ScriptError {
+        let name = self.frames[top].code.layout.names[reg as usize].clone();
+        self.reference_error(format!("cannot access {name} before initialization"))
+    }
+
     // executes one opcode on the top frame; Some ends this run with a result
+    #[inline(never)]
     fn step_op(&mut self, op: Op, frame_floor: usize) -> Result<Option<RunResult>, ScriptError> {
         let top = self.frames.len() - 1;
         match op {
-            Op::Nop => {}
+            Op::Nop | Op::Debugger => {}
             Op::Undefined => self.vm_stack.push(Value::Undefined),
             Op::Null => self.vm_stack.push(Value::Null),
             Op::True => self.vm_stack.push(Value::Bool(true)),
             Op::False => self.vm_stack.push(Value::Bool(false)),
             Op::Number(value) => self.vm_stack.push(Value::Number(value)),
+            Op::Pop => {
+                if let Some(value) = self.vm_stack.pop() {
+                    value.fast_drop();
+                }
+            }
+            Op::Dup => {
+                let value = self.vm_stack.last().cloned().unwrap_or(Value::Undefined);
+                self.vm_stack.push(value);
+            }
+            Op::Swap => {
+                let length = self.vm_stack.len();
+                self.vm_stack.swap(length - 1, length - 2);
+            }
+            Op::GlobalThis => self.vm_stack.push(Value::Window),
+            Op::Uninitialized => self.vm_stack.push(Value::Uninitialized),
+            Op::Jump(target) => self.frames[top].pc = target as usize,
+            Op::ChainStart => {
+                let offset = self.vm_stack.len() - self.frames[top].stack_base;
+                self.vm_chains.push(offset);
+            }
+            Op::ChainEnd => {
+                let chain_base = self.frames[top].chain_base as usize;
+                if self.vm_chains.len() > chain_base {
+                    self.vm_chains.pop();
+                }
+            }
+            Op::PopHandler => {
+                let base = self.frames[top].handler_base as usize;
+                if self.vm_handlers.len() > base {
+                    self.vm_handlers.pop();
+                }
+            }
+            Op::CompletionNormal => self.vm_pending.push(Pending::Normal),
+
+            Op::BigInt(_)
+            | Op::String(_)
+            | Op::Regex { .. }
+            | Op::TemplateObject(_)
+            | Op::Dup2
+            | Op::Dup3
+            | Op::RotateUp4
+            | Op::RotateDown5
+            | Op::RotateDown3
+            | Op::RotateDown4
+            | Op::RotateUp3
+            | Op::RequireCoercible
+            | Op::CopyRest => self.step_literal_stack_op(top, op)?,
+
+            Op::GetReg { .. }
+            | Op::SetReg { .. }
+            | Op::InitReg(_)
+            | Op::UpdateReg { .. }
+            | Op::UninitRegs { .. }
+            | Op::GetLocal { .. }
+            | Op::SetLocal { .. }
+            | Op::UpdateLocal { .. }
+            | Op::InitLocal { .. }
+            | Op::GetGlobal(_)
+            | Op::DeclareLexical(_)
+            | Op::TypeofGlobal(_)
+            | Op::SetGlobal(_)
+            | Op::InitGlobal(_)
+            | Op::InitGlobalConst(_)
+            | Op::DeclareGlobal(_)
+            | Op::DeleteGlobal(_) => self.step_local_global_op(top, op)?,
+
+            Op::GetName { .. }
+            | Op::CalleeName { .. }
+            | Op::TypeofName { .. }
+            | Op::SetName { .. }
+            | Op::ResolveBinding { .. }
+            | Op::ResolveTarget { .. }
+            | Op::PutBinding { .. }
+            | Op::DeleteName { .. } => self.step_name_op(top, op)?,
+
+            Op::PushScope(_)
+            | Op::PushVarScope(_)
+            | Op::Uninitialize { .. }
+            | Op::PopScope
+            | Op::CloneScope
+            | Op::This
+            | Op::NewTarget
+            | Op::Home
+            | Op::ImportMeta
+            | Op::InitThisSlot(_)
+            | Op::InitNewTargetSlot(_)
+            | Op::InitHomeSlot(_)
+            | Op::InitArgumentsSlot(_) => self.step_scope_env_op(top, op)?,
+
+            Op::NewObject
+            | Op::MakeObject(_)
+            | Op::NewArray
+            | Op::MakeArray(_)
+            | Op::ArrayPush
+            | Op::ArrayHole
+            | Op::ArraySpread(_)
+            | Op::ArgumentSpread(_)
+            | Op::DefineField(_)
+            | Op::DefineComputed(_)
+            | Op::DefineAccessor { .. }
+            | Op::ObjectSpread
+            | Op::SetPrototype => self.step_object_array_op(top, op)?,
+
+            Op::GetProp { .. }
+            | Op::GetIndex
+            | Op::SetProp { .. }
+            | Op::SetIndex
+            | Op::WithHas(_)
+            | Op::WithGet(_)
+            | Op::DeleteProp(_)
+            | Op::DeleteIndex
+            | Op::SuperBase
+            | Op::DeleteSuper
+            | Op::GetSuper(_)
+            | Op::GetSuperIndex
+            | Op::SetSuper(_)
+            | Op::SetSuperIndex
+            | Op::GetPrivate
+            | Op::SetPrivate
+            | Op::HasPrivate
+            | Op::NewPrivateName(_) => self.step_property_op(top, op)?,
+
+            Op::Call(_)
+            | Op::CallMethod(_)
+            | Op::CallEval(_)
+            | Op::CallEvalSpread
+            | Op::CallSpread
+            | Op::CallMethodSpread
+            | Op::TailCallMethod(_)
+            | Op::TailCallMethodSpread
+            | Op::TailCallEval(_)
+            | Op::TailCallEvalSpread
+            | Op::New(_)
+            | Op::NewSpread
+            | Op::SuperCall(_)
+            | Op::SuperCallSpread => return self.step_call_op(op, frame_floor),
+
+            Op::Closure(_)
+            | Op::Class { .. }
+            | Op::DefineMethod { .. }
+            | Op::DefineLiteralMethod { .. }
+            | Op::AddField { .. }
+            | Op::RunStaticInit => self.step_class_closure_op(top, op)?,
+
+            Op::Binary(_)
+            | Op::Negate
+            | Op::Plus
+            | Op::ToNumeric
+            | Op::Not
+            | Op::BitNot
+            | Op::TypeOf
+            | Op::ToIndexKey
+            | Op::ToPropertyKey
+            | Op::Increment
+            | Op::Decrement
+            | Op::TemplateConcat(_)
+            | Op::JumpIfFalse(_)
+            | Op::JumpIfTrue(_)
+            | Op::JumpIfFalseKeep(_)
+            | Op::JumpIfTrueKeep(_)
+            | Op::JumpIfNotNullishKeep(_)
+            | Op::JumpIfNotUndefined(_)
+            | Op::JumpIfNullishChain(_) => self.step_expr_jump_op(top, op)?,
+
+            Op::GetIterator(_)
+            | Op::Disposal(_)
+            | Op::ArgumentsIterator
+            | Op::GetAsyncIterator
+            | Op::IterValue
+            | Op::IterRest
+            | Op::IterClose
+            | Op::IterClosePending
+            | Op::IterStep(_)
+            | Op::AsyncIterNext
+            | Op::IterResultUnpack(_)
+            | Op::ForInPrepare
+            | Op::ForInNext(_)
+            | Op::Throw
+            | Op::ThrowConstAssign(_)
+            | Op::PushHandler { .. }
+            | Op::EndFinally
+            | Op::Exit { .. }
+            | Op::Return => return self.step_iter_control_op(top, op, frame_floor),
+
+            Op::Yield
+            | Op::YieldDelegating
+            | Op::SuspendGenerator
+            | Op::DelegateCall
+            | Op::DelegateUnpack(_)
+            | Op::DelegateStep(_)
+            | Op::Await
+            | Op::DynamicImport(_) => return self.step_suspend_op(top, op, frame_floor),
+
+            Op::GetRegProp { .. }
+            | Op::GetLocalProp { .. }
+            | Op::GetRegMethod { .. }
+            | Op::GetLocalMethod { .. }
+            | Op::SetRegPop { .. }
+            | Op::SetLocalPop { .. }
+            | Op::SetPropPop { .. }
+            | Op::SetIndexPop
+            | Op::UpdateRegPop { .. }
+            | Op::UpdateLocalPop { .. }
+            | Op::JumpIfRegFalse { .. }
+            | Op::JumpIfRegTrue { .. }
+            | Op::JumpIfNotCompare { .. }
+            | Op::JumpIfNotCompareRegs { .. }
+            | Op::BinaryRegs { .. }
+            | Op::GetRegIndex { .. }
+            | Op::SplitRegexPop { .. } => self.step_fused_op(top, op)?,
+        }
+        Ok(None)
+    }
+
+    #[inline(never)]
+    fn step_literal_stack_op(&mut self, top: usize, op: Op) -> Result<(), ScriptError> {
+        match op {
             Op::BigInt(index) => {
                 let value =
                     super::bigint::BigInt::parse(&self.frames[top].code.names[index as usize])
@@ -7444,15 +8338,6 @@ impl ScriptRuntime {
             Op::TemplateObject(index) => {
                 let code = self.frames[top].code.clone();
                 let value = self.template_object(&code, index as usize);
-                self.vm_stack.push(value);
-            }
-            Op::Pop => {
-                if let Some(value) = self.vm_stack.pop() {
-                    value.fast_drop();
-                }
-            }
-            Op::Dup => {
-                let value = self.vm_stack.last().cloned().unwrap_or(Value::Undefined);
                 self.vm_stack.push(value);
             }
             Op::Dup2 => {
@@ -7480,10 +8365,6 @@ impl ScriptRuntime {
                 let value = self.pop();
                 let length = self.vm_stack.len();
                 self.vm_stack.insert(length - 4, value);
-            }
-            Op::Swap => {
-                let length = self.vm_stack.len();
-                self.vm_stack.swap(length - 1, length - 2);
             }
             Op::RotateDown3 => {
                 let value = self.pop();
@@ -7523,24 +8404,26 @@ impl ScriptRuntime {
                 }
                 self.vm_stack.push(Value::Object(copy));
             }
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn step_local_global_op(&mut self, top: usize, op: Op) -> Result<(), ScriptError> {
+        match op {
             Op::GetReg { reg, name } => {
                 let slot_index = self.frames[top].reg_base + reg as usize;
                 let value = self.vm_stack[slot_index].clone();
                 if matches!(value, Value::Uninitialized) {
-                    let name = self.frames[top].code.names[name as usize].clone();
-                    return Err(
-                        self.reference_error(format!("cannot access {name} before initialization"))
-                    );
+                    return Err(self.tdz_name_error(top, name));
                 }
                 self.vm_stack.push(value);
             }
             Op::SetReg { reg, name } => {
                 let slot_index = self.frames[top].reg_base + reg as usize;
                 if matches!(self.vm_stack[slot_index], Value::Uninitialized) {
-                    let name = self.frames[top].code.names[name as usize].clone();
-                    return Err(
-                        self.reference_error(format!("cannot access {name} before initialization"))
-                    );
+                    return Err(self.tdz_name_error(top, name));
                 }
                 let value = self.vm_stack.last().cloned().unwrap_or(Value::Undefined);
                 let old = std::mem::replace(&mut self.vm_stack[slot_index], value);
@@ -7599,13 +8482,58 @@ impl ScriptRuntime {
                 let value = self.get_global(&name)?;
                 self.vm_stack.push(value);
             }
+            Op::DeclareLexical(name) => {
+                self.declare_global_lexical(top, name)?;
+            }
+            Op::TypeofGlobal(name) => {
+                let name = self.frames[top].code.names[name as usize].clone();
+                let value = self.typeof_global_value(&name)?;
+                let kind = self.type_of(&value);
+                self.vm_stack.push(Value::String(type_name(kind)));
+            }
+            Op::SetGlobal(name) => {
+                let name = self.frames[top].code.names[name as usize].clone();
+                let value = self.vm_stack.last().cloned().unwrap_or(Value::Undefined);
+                let strict = self.frames[top].code.strict;
+                self.set_global(&name, value, strict)?;
+            }
+            Op::InitGlobal(name) => {
+                let value = self.vm_stack.last().cloned().unwrap_or(Value::Undefined);
+                self.init_global_binding(top, name, value)?;
+            }
+            Op::InitGlobalConst(name) => {
+                let name = self.frames[top].code.names[name as usize].clone();
+                let value = self.vm_stack.last().cloned().unwrap_or(Value::Undefined);
+                let key = super::operations::global_lexical_key(&name);
+                self.global
+                    .borrow_mut()
+                    .values
+                    .insert(key, Value::ConstBinding(Rc::new(RefCell::new(value))));
+            }
+            Op::DeclareGlobal(name) => {
+                self.declare_global_var(top, name);
+            }
+            Op::DeleteGlobal(name) => {
+                let name = self.frames[top].code.names[name as usize].clone();
+                let deleted = if self.global.borrow().lexicals.contains(&*name) {
+                    false
+                } else {
+                    self.delete_property(&Value::Window, &name, false)?
+                };
+                self.vm_stack.push(Value::Bool(deleted));
+            }
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn step_name_op(&mut self, top: usize, op: Op) -> Result<(), ScriptError> {
+        match op {
             Op::GetName { name, depth, index } => {
                 let (_, value) = self.read_name(top, name, depth, index)?;
                 if matches!(value, Value::Uninitialized) {
-                    let name = self.frames[top].code.names[name as usize].clone();
-                    return Err(
-                        self.reference_error(format!("cannot access {name} before initialization"))
-                    );
+                    return Err(self.tdz_name_error(top, name));
                 }
                 self.vm_stack.push(value);
             }
@@ -7618,12 +8546,19 @@ impl ScriptRuntime {
                 let key = self.frames[top].code.names[name as usize].clone();
                 let scope = self.frames[top].scope.clone();
                 let value = match self.shadowing(scope, &key, depth)? {
-                    Some(Shadow::With(object)) => self.get_property(&object, &key)?,
+                    Some(Shadow::With(object)) => {
+                        let still_exists = self.has_property(&object, &key)?;
+                        if !still_exists {
+                            if self.frames[top].code.strict {
+                                return Err(self.reference_error(format!("{key} is not defined")));
+                            }
+                            Value::Undefined
+                        } else {
+                            self.get_property(&object, &key)?
+                        }
+                    }
                     Some(Shadow::Grown(scope, index)) => scope.borrow().slots[index].clone(),
-                    None if depth == GLOBAL => match self.get_global_accessor(&key) {
-                        Some(value) => value?,
-                        None => self.lookup_global(&key).unwrap_or(Value::Undefined),
-                    },
+                    None if depth == GLOBAL => self.typeof_global_value(&key)?,
                     None => self.read_local(top, depth, index, name)?,
                 };
                 let kind = self.type_of(&value);
@@ -7641,7 +8576,11 @@ impl ScriptRuntime {
                 let scope = self.frames[top].scope.clone();
                 match self.shadowing(scope, &key, depth)? {
                     Some(Shadow::With(object)) => {
-                        self.set_property(&object, &key, value, strict)?
+                        let still_exists = self.has_property(&object, &key)?;
+                        if !still_exists && strict {
+                            return Err(self.reference_error(format!("{key} is not defined")));
+                        }
+                        self.set_property(&object, &key, value, strict)?;
                     }
                     Some(Shadow::Grown(scope, index)) => scope.borrow_mut().slots[index] = value,
                     None if depth == GLOBAL => self.set_global(&key, value, strict)?,
@@ -7667,7 +8606,15 @@ impl ScriptRuntime {
                 let scope = self.frames[top].scope.clone();
                 let (binding_ref, value) = match self.shadowing_loc(scope, &key, depth)? {
                     Some(ShadowLoc::With(object)) => {
-                        let value = self.get_property(&object, &key)?;
+                        let still_exists = self.has_property(&object, &key)?;
+                        let value = if !still_exists {
+                            if self.frames[top].code.strict {
+                                return Err(self.reference_error(format!("{key} is not defined")));
+                            }
+                            Value::Undefined
+                        } else {
+                            self.get_property(&object, &key)?
+                        };
                         (object, value)
                     }
                     Some(ShadowLoc::Grown(level, slot)) => {
@@ -7675,9 +8622,7 @@ impl ScriptRuntime {
                             scope.slots[slot as usize].clone()
                         });
                         if matches!(value, Value::Uninitialized) {
-                            return Err(self.reference_error(format!(
-                                "cannot access {key} before initialization"
-                            )));
+                            return Err(self.tdz_name_error(top, name));
                         }
                         let packed = (((slot as u32) << 16) | (level as u32)) as f64;
                         (
@@ -7688,15 +8633,17 @@ impl ScriptRuntime {
                     None => {
                         let value = self.read_fallback(top, name, depth, index)?;
                         if matches!(value, Value::Uninitialized) {
-                            return Err(self.reference_error(format!(
-                                "cannot access {key} before initialization"
-                            )));
+                            return Err(self.tdz_name_error(top, name));
                         }
                         (Value::Undefined, value)
                     }
                 };
                 self.vm_stack.push(binding_ref);
                 self.vm_stack.push(value);
+            }
+            Op::ResolveTarget { name, depth, index } => {
+                let binding_ref = self.resolve_target(top, name, depth, index)?;
+                self.vm_stack.push(binding_ref);
             }
             Op::PutBinding {
                 name,
@@ -7709,6 +8656,9 @@ impl ScriptRuntime {
                 let binding_ref = self.pop();
                 let strict = self.frames[top].code.strict;
                 match binding_ref {
+                    Value::Null => {
+                        return Err(self.reference_error(format!("{key} is not defined")));
+                    }
                     Value::Undefined => {
                         if depth == GLOBAL {
                             self.set_global(&key, value.clone(), strict)?;
@@ -7740,7 +8690,8 @@ impl ScriptRuntime {
                         scope.borrow_mut().slots[slot] = value.clone();
                     }
                     object => {
-                        if strict && !self.has_property(&object, &key)? {
+                        let still_exists = self.has_property(&object, &key)?;
+                        if !still_exists && strict {
                             return Err(self.reference_error(format!("{key} is not defined")));
                         }
                         self.set_property(&object, &key, value.clone(), strict)?;
@@ -7762,67 +8713,25 @@ impl ScriptRuntime {
                         scope.slots[index] = Value::Undefined;
                         true
                     }
-                    None if depth == GLOBAL => self.delete_property(&Value::Window, &key, false)?,
+                    None if depth == GLOBAL => {
+                        if self.global.borrow().lexicals.contains(&*key) {
+                            false
+                        } else {
+                            self.delete_property(&Value::Window, &key, false)?
+                        }
+                    }
                     None => false,
                 };
                 self.vm_stack.push(Value::Bool(deleted));
             }
-            Op::DeclareLexical(name) => {
-                let name = self.frames[top].code.names[name as usize].to_string();
-                self.global.borrow_mut().lexicals.insert(name);
-            }
-            Op::TypeofGlobal(name) => {
-                let name = self.frames[top].code.names[name as usize].clone();
-                let value = match self.get_global_accessor(&name) {
-                    Some(value) => value?,
-                    None => self.lookup_global(&name).unwrap_or(Value::Undefined),
-                };
-                let kind = self.type_of(&value);
-                self.vm_stack.push(Value::String(type_name(kind)));
-            }
-            Op::SetGlobal(name) | Op::InitGlobal(name) => {
-                let name = self.frames[top].code.names[name as usize].clone();
-                let value = self.vm_stack.last().cloned().unwrap_or(Value::Undefined);
-                let strict = self.frames[top].code.strict;
-                let initialize = matches!(op, Op::InitGlobal(_));
-                // a function declaration replaces a configurable property outright, as
-                // CreateGlobalFunctionBinding defines it
-                if initialize {
-                    let mut global = self.global.borrow_mut();
-                    if global
-                        .accessors
-                        .get(&*name)
-                        .is_some_and(|property| property.configurable)
-                    {
-                        global.accessors.remove(&*name);
-                    }
-                }
-                self.set_global(&name, value, strict && !initialize)?;
-            }
-            Op::InitGlobalConst(name) => {
-                let name = self.frames[top].code.names[name as usize].to_string();
-                let value = self.vm_stack.last().cloned().unwrap_or(Value::Undefined);
-                self.global
-                    .borrow_mut()
-                    .values
-                    .insert(name, Value::ConstBinding(Rc::new(RefCell::new(value))));
-            }
-            Op::DeclareGlobal(name) => {
-                let name = self.frames[top].code.names[name as usize].clone();
-                if self.lookup_global(&name).is_none()
-                    && !self.global.borrow().accessors.contains_key(&*name)
-                {
-                    self.global
-                        .borrow_mut()
-                        .values
-                        .insert(name.to_string(), Value::Undefined);
-                }
-            }
-            Op::DeleteGlobal(name) => {
-                let name = self.frames[top].code.names[name as usize].clone();
-                let deleted = self.delete_property(&Value::Window, &name, false)?;
-                self.vm_stack.push(Value::Bool(deleted));
-            }
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn step_scope_env_op(&mut self, top: usize, op: Op) -> Result<(), ScriptError> {
+        match op {
             Op::PushScope(block) => {
                 let layout = self.frames[top].code.blocks[block as usize].clone();
                 let parent = self.frames[top].scope.clone();
@@ -7856,7 +8765,6 @@ impl ScriptRuntime {
                 let target = self.frames[top].scopes.saturating_sub(1);
                 Self::restore_scopes(&mut self.frames[top], target);
             }
-            Op::Debugger => {}
             Op::CloneScope => {
                 let frame = &mut self.frames[top];
                 let depth = frame.scopes;
@@ -7889,7 +8797,6 @@ impl ScriptRuntime {
                 let this = self.frames[top].this.clone();
                 self.vm_stack.push(this);
             }
-            Op::GlobalThis => self.vm_stack.push(Value::Window),
             Op::NewTarget => {
                 let target = self.frames[top].new_target_value();
                 self.vm_stack.push(target);
@@ -7946,9 +8853,47 @@ impl ScriptRuntime {
                     .as_ref()
                     .map(|extra| extra.arguments.clone())
                     .unwrap_or_default();
-                let object = self.arguments_object(arguments);
-                Self::scope_at(&self.frames[top], 0).borrow_mut().slots[slot as usize] = object;
+                let code = self.frames[top].code.clone();
+                let is_mapped = !code.strict && code.simple_params;
+                let callee = is_mapped.then(|| self.frames[top].function_value(&self.vm_stack));
+                let scope = Self::scope_at(&self.frames[top], 0);
+                let mapped = if is_mapped && !code.param_slots.is_empty() && !arguments.is_empty() {
+                    let count = arguments.len().min(code.param_slots.len());
+                    let mut slots = vec![None; count];
+                    let mut seen: Vec<u16> = Vec::with_capacity(code.param_slots.len());
+                    for (pos, param_slot) in code.param_slots.iter().enumerate().rev() {
+                        if let Some(param_slot) = *param_slot
+                            && !seen.contains(&param_slot)
+                        {
+                            seen.push(param_slot);
+                            if pos < count {
+                                slots[pos] = Some(param_slot);
+                            }
+                        }
+                    }
+                    if slots.iter().any(Option::is_some) {
+                        self.frames[top].escaped_scopes = self.frames[top].escaped_scopes.max(1);
+                        Some(super::object::MappedArguments {
+                            scope: scope.clone(),
+                            slots,
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let object = self.arguments_object(arguments, callee, mapped);
+                scope.borrow_mut().slots[slot as usize] = object;
             }
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn step_object_array_op(&mut self, top: usize, op: Op) -> Result<(), ScriptError> {
+        match op {
             Op::NewObject => {
                 let object = self.new_plain_object();
                 self.vm_stack.push(Value::Object(object));
@@ -8024,9 +8969,12 @@ impl ScriptRuntime {
                     );
                 }
             }
-            Op::DefineComputed => {
+            Op::DefineComputed(named) => {
                 let value = self.pop();
                 let key = self.pop().property_key();
+                if named {
+                    Self::set_function_name(&value, &key, None);
+                }
                 if let Some(Value::Object(object)) = self.vm_stack.last() {
                     object.borrow_mut().define(key, Property::data(value));
                 }
@@ -8046,10 +8994,11 @@ impl ScriptRuntime {
                     return Err(runtime_error("accessor target is not an object"));
                 };
                 Self::set_home(&function, &object);
+                Self::set_function_name(&function, &key, Some(if getter { "get" } else { "set" }));
                 if getter {
-                    self.merge_accessor(&object, &key, Some(function), None, true);
+                    self.merge_accessor(&object, &key, Some(function), None, true)?;
                 } else {
-                    self.merge_accessor(&object, &key, None, Some(function), true);
+                    self.merge_accessor(&object, &key, None, Some(function), true)?;
                 }
             }
             Op::ObjectSpread => {
@@ -8074,6 +9023,14 @@ impl ScriptRuntime {
                     }
                 }
             }
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn step_property_op(&mut self, top: usize, op: Op) -> Result<(), ScriptError> {
+        match op {
             Op::GetProp { name, ic } => {
                 self.get_prop_slow(name, ic)?;
             }
@@ -8109,6 +9066,19 @@ impl ScriptRuntime {
                 self.vm_stack.push(object);
                 self.vm_stack.push(Value::Bool(has));
             }
+            Op::WithGet(name) => {
+                let object = self.pop();
+                let key = self.frames[top].code.names[name as usize].clone();
+                let value = if !self.has_property(&object, &key)? {
+                    if self.frames[top].code.strict {
+                        return Err(self.reference_error(format!("{key} is not defined")));
+                    }
+                    Value::Undefined
+                } else {
+                    self.get_property(&object, &key)?
+                };
+                self.vm_stack.push(value);
+            }
             Op::DeleteProp(name) => {
                 let object = self.pop();
                 let key = self.frames[top].code.names[name as usize].clone();
@@ -8124,35 +9094,54 @@ impl ScriptRuntime {
                 let deleted = self.delete_property(&object, &key, strict)?;
                 self.vm_stack.push(Value::Bool(deleted));
             }
-            Op::GetSuper(name) => {
+            Op::SuperBase => {
                 let home = self.pop();
+                let base = self.super_base(&home)?;
+                self.vm_stack.push(base);
+            }
+            Op::DeleteSuper => {
+                return Err(self.reference_error("Unsupported reference to 'super'"));
+            }
+            Op::GetSuper(name) => {
+                let Value::Object(base) = self.pop() else {
+                    return Err(self.type_error("Cannot read properties of null"));
+                };
                 let this = self.vm_stack.last().cloned().unwrap_or(Value::Undefined);
                 let key = self.frames[top].code.names[name as usize].clone();
-                let value = self.get_super(&home, &this, &key)?;
+                let value = self.ordinary_get(base, &key, &this)?;
                 self.vm_stack.push(value);
             }
             Op::GetSuperIndex => {
                 let key = self.pop();
-                let home = self.pop();
+                let Value::Object(base) = self.pop() else {
+                    return Err(self.type_error("Cannot read properties of null"));
+                };
                 let this = self.vm_stack.last().cloned().unwrap_or(Value::Undefined);
                 let key = self.coerce_key(key)?;
-                let value = self.get_super(&home, &this, &key)?;
+                let value = self.ordinary_get(base, &key, &this)?;
                 self.vm_stack.push(value);
             }
             Op::SetSuper(name) => {
                 let value = self.pop();
-                let _home = self.pop();
+                let Value::Object(base) = self.pop() else {
+                    return Err(self.type_error("Cannot set properties of null"));
+                };
                 let this = self.pop();
+                let strict = self.frames[top].code.strict;
                 let key = self.frames[top].code.names[name as usize].clone();
-                self.set_property(&this, &key, value.clone(), true)?;
+                self.ordinary_set(base, &key, value.clone(), &this, strict)?;
                 self.vm_stack.push(value);
             }
             Op::SetSuperIndex => {
                 let value = self.pop();
                 let key = self.pop();
-                let _home = self.pop();
+                let Value::Object(base) = self.pop() else {
+                    return Err(self.type_error("Cannot set properties of null"));
+                };
                 let this = self.pop();
-                self.set_index(&this, key, value.clone(), true)?;
+                let strict = self.frames[top].code.strict;
+                let key = self.coerce_key(key)?;
+                self.ordinary_set(base, &key, value.clone(), &this, strict)?;
                 self.vm_stack.push(value);
             }
             Op::GetPrivate => {
@@ -8185,6 +9174,18 @@ impl ScriptRuntime {
                 );
                 self.vm_stack.push(Value::String(key.into()));
             }
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn step_call_op(
+        &mut self,
+        op: Op,
+        frame_floor: usize,
+    ) -> Result<Option<RunResult>, ScriptError> {
+        match op {
             Op::Call(count) | Op::CallMethod(count) => {
                 let method = matches!(op, Op::CallMethod(_));
                 let heap = unsafe { &*super::heap::heap_ptr(self.heap_id) };
@@ -8194,6 +9195,7 @@ impl ScriptRuntime {
                     let this = if method { self.pop() } else { Value::Undefined };
                     self.call_in_loop(callee, this, arguments)?;
                 }
+                Ok(None)
             }
             Op::CallEval(_) | Op::CallEvalSpread => {
                 let arguments = match op {
@@ -8215,13 +9217,13 @@ impl ScriptRuntime {
                 if !direct {
                     return self.call_in_loop(callee, this, arguments);
                 }
-                return match arguments.into_iter().next() {
+                match arguments.into_iter().next() {
                     Some(Value::String(source)) => self.direct_eval(&source),
                     first => {
                         self.vm_stack.push(first.unwrap_or(Value::Undefined));
                         Ok(None)
                     }
-                };
+                }
             }
             Op::CallSpread | Op::CallMethodSpread => {
                 let list = self.pop();
@@ -8237,12 +9239,16 @@ impl ScriptRuntime {
                     }
                     _ => Vec::new(),
                 };
-                return self.call_in_loop(callee, this, arguments);
+                self.call_in_loop(callee, this, arguments)
             }
+            Op::TailCallMethod(_)
+            | Op::TailCallMethodSpread
+            | Op::TailCallEval(_)
+            | Op::TailCallEvalSpread => self.step_tail_call(op, frame_floor),
             Op::New(count) => {
                 let arguments = self.pop_arguments(count as usize);
                 let callee = self.pop();
-                return self.construct_in_loop(callee, arguments, None);
+                self.construct_in_loop(callee, arguments, None)
             }
             Op::NewSpread => {
                 let list = self.pop();
@@ -8253,11 +9259,11 @@ impl ScriptRuntime {
                     }
                     _ => Vec::new(),
                 };
-                return self.construct_in_loop(callee, arguments, None);
+                self.construct_in_loop(callee, arguments, None)
             }
             Op::SuperCall(count) => {
                 let arguments = self.pop_arguments(count as usize);
-                return self.super_call(frame_floor, arguments);
+                self.super_call(frame_floor, arguments)
             }
             Op::SuperCallSpread => {
                 let list = self.pop();
@@ -8267,8 +9273,15 @@ impl ScriptRuntime {
                     }
                     _ => Vec::new(),
                 };
-                return self.super_call(frame_floor, arguments);
+                self.super_call(frame_floor, arguments)
             }
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline(never)]
+    fn step_class_closure_op(&mut self, top: usize, op: Op) -> Result<(), ScriptError> {
+        match op {
             Op::Closure(index) => {
                 let code = self.frames[top].code.children[index as usize].clone();
                 let scope = if code.captures_nothing {
@@ -8281,12 +9294,20 @@ impl ScriptRuntime {
                     .closure
                     .as_ref()
                     .and_then(|closure| closure.home());
+                let lexical_this = code
+                    .uses_lexical_this
+                    .then(|| self.frames[top].this.clone());
                 let function = self.new_closure(code.clone(), scope);
                 // arrows and nested methods keep the home object of where they were made
-                if code.kind == FunctionKind::Arrow
-                    && let (Some(home), Some(closure)) = (home, Self::closure_of(&function))
-                {
-                    closure.set_home_object(home);
+                if let Some(closure) = Self::closure_of(&function) {
+                    if code.kind == FunctionKind::Arrow
+                        && let Some(home) = home
+                    {
+                        closure.set_home_object(home);
+                    }
+                    if let Some(this) = lexical_this {
+                        closure.set_lexical_this(this);
+                    }
                 }
                 self.vm_stack.push(function);
             }
@@ -8340,6 +9361,7 @@ impl ScriptRuntime {
                     return Err(runtime_error("method target is not an object"));
                 };
                 Self::set_home(&function, &object);
+                Self::set_function_name(&function, &key, None);
                 object.borrow_mut().define(key, Property::data(function));
             }
             Op::AddField {
@@ -8391,6 +9413,14 @@ impl ScriptRuntime {
                     }
                 }
             }
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn step_expr_jump_op(&mut self, top: usize, op: Op) -> Result<(), ScriptError> {
+        match op {
             Op::Binary(operator) => {
                 let right = self.pop();
                 let left = self.pop();
@@ -8414,7 +9444,7 @@ impl ScriptRuntime {
             }
             Op::Not => {
                 let value = self.pop();
-                let result = !value.truthy();
+                let result = !super::operations::is_truthy(&value);
                 value.fast_drop();
                 self.vm_stack.push(Value::Bool(result));
             }
@@ -8478,7 +9508,7 @@ impl ScriptRuntime {
             }
             Op::TemplateConcat(count) => {
                 if count == 1 && matches!(self.vm_stack.last(), Some(Value::String(_))) {
-                    return Ok(None);
+                    return Ok(());
                 }
                 let parts = self.pop_arguments(count as usize);
                 let mut text = String::new();
@@ -8493,12 +9523,11 @@ impl ScriptRuntime {
                 }
                 self.vm_stack.push(Value::String(text.into()));
             }
-            Op::Jump(target) => self.frames[top].pc = target as usize,
             Op::JumpIfFalse(target) => {
                 let value = self.pop();
                 let test = match &value {
                     Value::Bool(test) => *test,
-                    other => other.truthy(),
+                    other => super::operations::is_truthy(other),
                 };
                 value.fast_drop();
                 if !test {
@@ -8509,7 +9538,7 @@ impl ScriptRuntime {
                 let value = self.pop();
                 let test = match &value {
                     Value::Bool(test) => *test,
-                    other => other.truthy(),
+                    other => super::operations::is_truthy(other),
                 };
                 value.fast_drop();
                 if test {
@@ -8517,12 +9546,20 @@ impl ScriptRuntime {
                 }
             }
             Op::JumpIfFalseKeep(target) => {
-                if !self.vm_stack.last().is_some_and(Value::truthy) {
+                if !self
+                    .vm_stack
+                    .last()
+                    .is_some_and(super::operations::is_truthy)
+                {
                     self.frames[top].pc = target as usize;
                 }
             }
             Op::JumpIfTrueKeep(target) => {
-                if self.vm_stack.last().is_some_and(Value::truthy) {
+                if self
+                    .vm_stack
+                    .last()
+                    .is_some_and(super::operations::is_truthy)
+                {
                     self.frames[top].pc = target as usize;
                 }
             }
@@ -8538,10 +9575,6 @@ impl ScriptRuntime {
                 if !matches!(self.vm_stack.last(), Some(Value::Undefined) | None) {
                     self.frames[top].pc = target as usize;
                 }
-            }
-            Op::ChainStart => {
-                let offset = self.vm_stack.len() - self.frames[top].stack_base;
-                self.vm_chains.push(offset);
             }
             Op::JumpIfNullishChain(target) => {
                 if matches!(
@@ -8560,12 +9593,19 @@ impl ScriptRuntime {
                     self.frames[top].pc = target as usize;
                 }
             }
-            Op::ChainEnd => {
-                let chain_base = self.frames[top].chain_base as usize;
-                if self.vm_chains.len() > chain_base {
-                    self.vm_chains.pop();
-                }
-            }
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn step_iter_control_op(
+        &mut self,
+        top: usize,
+        op: Op,
+        frame_floor: usize,
+    ) -> Result<Option<RunResult>, ScriptError> {
+        match op {
             Op::GetIterator(callsite) => {
                 let value = self.pop();
                 self.iterable_callsite = callsite.map(|index| {
@@ -8665,6 +9705,10 @@ impl ScriptRuntime {
                     self.iterator_close(&iterator)?;
                 }
             }
+            Op::IterClosePending => {
+                let iterator = self.pop();
+                self.close_iterator_pending(top, iterator)?;
+            }
             Op::IterStep(target) => {
                 if let Some(&Value::ArrayIter(iter_slot)) = self.vm_stack.last() {
                     let (array, index) = &mut self.vm_iters[iter_slot as usize];
@@ -8705,7 +9749,7 @@ impl ScriptRuntime {
                 if !matches!(result, Value::Object(_)) {
                     return Err(self.type_error("iterator result is not an object"));
                 }
-                let done = self.get_property(&result, "done")?.truthy();
+                let done = super::operations::is_truthy(&self.get_property(&result, "done")?);
                 if done {
                     self.frames[top].pc = target as usize;
                 } else {
@@ -8752,15 +9796,6 @@ impl ScriptRuntime {
                     iters,
                 });
             }
-            Op::PopHandler => {
-                let base = self.frames[top].handler_base as usize;
-                if self.vm_handlers.len() > base {
-                    self.vm_handlers.pop();
-                }
-            }
-            Op::CompletionNormal => {
-                self.vm_pending.push(Pending::Normal);
-            }
             Op::EndFinally => {
                 let base = self.frames[top].pending_base as usize;
                 let pending = if self.vm_pending.len() > base {
@@ -8788,6 +9823,19 @@ impl ScriptRuntime {
                 let value = self.pop();
                 return self.do_return(frame_floor, value);
             }
+            _ => unreachable!(),
+        }
+        Ok(None)
+    }
+
+    #[inline(never)]
+    fn step_suspend_op(
+        &mut self,
+        top: usize,
+        op: Op,
+        frame_floor: usize,
+    ) -> Result<Option<RunResult>, ScriptError> {
+        match op {
             Op::Yield | Op::YieldDelegating => {
                 let resume = self.frames[top]
                     .extra
@@ -8809,13 +9857,15 @@ impl ScriptRuntime {
                     return Ok(None);
                 }
                 let value = self.pop();
+                let raw = self.frames[top]
+                    .extra
+                    .as_mut()
+                    .is_some_and(|extra| std::mem::take(&mut extra.yield_raw));
                 // the yield runs again on resume to receive the sent value
                 self.frames[top].pc -= 1;
-                return self.suspend_frame(frame_floor, value);
+                self.suspend_frame(frame_floor, value, raw)
             }
-            Op::SuspendGenerator => {
-                return self.suspend_frame(frame_floor, Value::Uninitialized);
-            }
+            Op::SuspendGenerator => self.suspend_frame(frame_floor, Value::Uninitialized, false),
             Op::DelegateCall => {
                 let sent = self.pop();
                 if let Some(Value::ArrayIter(iter_slot)) = self.vm_stack.last() {
@@ -8841,13 +9891,14 @@ impl ScriptRuntime {
                 extra.delegate_last = mode;
                 let promise = self.delegate_call(&iterator, mode, sent)?;
                 self.vm_stack.push(promise);
+                Ok(None)
             }
             Op::DelegateUnpack(target) => {
                 let result = self.pop();
                 if super::operations::is_primitive(&result) {
                     return Err(self.type_error("iterator result is not an object"));
                 }
-                let done = self.get_property(&result, "done")?.truthy();
+                let done = super::operations::is_truthy(&self.get_property(&result, "done")?);
                 let value = self.get_property(&result, "value")?;
                 if done {
                     self.pop().fast_drop();
@@ -8863,6 +9914,7 @@ impl ScriptRuntime {
                 } else {
                     self.vm_stack.push(value);
                 }
+                Ok(None)
             }
             Op::DelegateStep(target) => {
                 let sent = self.pop();
@@ -8893,6 +9945,10 @@ impl ScriptRuntime {
                 let result = self.delegate_resume(&iterator, mode, sent)?;
                 match result {
                     DelegateResult::Yielded(value) => self.vm_stack.push(value),
+                    DelegateResult::YieldRaw(result) => {
+                        self.frames[top].extra_mut().yield_raw = true;
+                        self.vm_stack.push(result);
+                    }
                     DelegateResult::Done(value) => {
                         self.pop().fast_drop();
                         self.vm_stack.push(value);
@@ -8903,6 +9959,7 @@ impl ScriptRuntime {
                         return self.do_return(frame_floor, value);
                     }
                 }
+                Ok(None)
             }
             Op::Await => {
                 let resume = self.frames[top]
@@ -8949,9 +10006,9 @@ impl ScriptRuntime {
                 extra.handlers = handlers;
                 extra.chains = chains;
                 extra.pending = pending;
-                return Ok(Some(RunResult::Await(value, Box::new(frame))));
+                Ok(Some(RunResult::Await(value, Box::new(frame))))
             }
-            Op::DynamicImport => {
+            Op::DynamicImport(source_phase) => {
                 let options = self.pop();
                 let specifier = self.pop();
                 let url = self.frames[top]
@@ -8960,17 +10017,22 @@ impl ScriptRuntime {
                     .get()
                     .map(|url| (**url).clone())
                     .or_else(|| self.base_url.clone());
-                let promise = self.dynamic_import_promise(url, specifier, options);
+                let promise = self.dynamic_import_promise(url, specifier, options, source_phase);
                 self.vm_stack.push(promise);
+                Ok(None)
             }
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline(never)]
+    fn step_fused_op(&mut self, top: usize, op: Op) -> Result<(), ScriptError> {
+        match op {
             Op::GetRegProp { reg, name, ic } => {
                 let slot_index = self.frames[top].reg_base + reg as usize;
                 let recv = self.vm_stack[slot_index].clone();
                 if matches!(recv, Value::Uninitialized) {
-                    let key = self.frames[top].code.layout.names[reg as usize].clone();
-                    return Err(
-                        self.reference_error(format!("cannot access {key} before initialization"))
-                    );
+                    return Err(self.tdz_reg_error(top, reg));
                 }
                 self.vm_stack.push(recv);
                 self.get_prop_slow(name, ic)?;
@@ -8990,10 +10052,7 @@ impl ScriptRuntime {
                 let slot_index = self.frames[top].reg_base + reg as usize;
                 let recv = self.vm_stack[slot_index].clone();
                 if matches!(recv, Value::Uninitialized) {
-                    let key = self.frames[top].code.layout.names[reg as usize].clone();
-                    return Err(
-                        self.reference_error(format!("cannot access {key} before initialization"))
-                    );
+                    return Err(self.tdz_reg_error(top, reg));
                 }
                 self.vm_stack.push(recv.clone());
                 self.vm_stack.push(recv);
@@ -9014,10 +10073,7 @@ impl ScriptRuntime {
             Op::SetRegPop { reg } => {
                 let slot_index = self.frames[top].reg_base + reg as usize;
                 if matches!(self.vm_stack[slot_index], Value::Uninitialized) {
-                    let key = self.frames[top].code.layout.names[reg as usize].clone();
-                    return Err(
-                        self.reference_error(format!("cannot access {key} before initialization"))
-                    );
+                    return Err(self.tdz_reg_error(top, reg));
                 }
                 let value = self.pop();
                 let old = std::mem::replace(&mut self.vm_stack[slot_index], value);
@@ -9058,12 +10114,9 @@ impl ScriptRuntime {
                 let slot_index = self.frames[top].reg_base + reg as usize;
                 let value = self.vm_stack[slot_index].clone();
                 if matches!(value, Value::Uninitialized) {
-                    let key = self.frames[top].code.layout.names[reg as usize].clone();
-                    return Err(
-                        self.reference_error(format!("cannot access {key} before initialization"))
-                    );
+                    return Err(self.tdz_reg_error(top, reg));
                 }
-                let test = value.truthy();
+                let test = super::operations::is_truthy(&value);
                 value.fast_drop();
                 if test == matches!(op, Op::JumpIfRegTrue { .. }) {
                     self.frames[top].pc = target as usize;
@@ -9075,7 +10128,7 @@ impl ScriptRuntime {
             } => {
                 let right = self.pop();
                 let left = self.pop();
-                let passed = self.binary(operator, left, right)?.truthy();
+                let passed = super::operations::is_truthy(&self.binary(operator, left, right)?);
                 if !passed {
                     self.frames[top].pc = target as usize;
                 }
@@ -9089,19 +10142,13 @@ impl ScriptRuntime {
                 let base = self.frames[top].reg_base;
                 let l = self.vm_stack[base + left as usize].clone();
                 if matches!(l, Value::Uninitialized) {
-                    let key = self.frames[top].code.layout.names[left as usize].clone();
-                    return Err(
-                        self.reference_error(format!("cannot access {key} before initialization"))
-                    );
+                    return Err(self.tdz_reg_error(top, left));
                 }
                 let r = self.vm_stack[base + right as usize].clone();
                 if matches!(r, Value::Uninitialized) {
-                    let key = self.frames[top].code.layout.names[right as usize].clone();
-                    return Err(
-                        self.reference_error(format!("cannot access {key} before initialization"))
-                    );
+                    return Err(self.tdz_reg_error(top, right));
                 }
-                let passed = self.binary(operator, l, r)?.truthy();
+                let passed = super::operations::is_truthy(&self.binary(operator, l, r)?);
                 if !passed {
                     self.frames[top].pc = target as usize;
                 }
@@ -9114,17 +10161,11 @@ impl ScriptRuntime {
                 let base = self.frames[top].reg_base;
                 let l = self.vm_stack[base + left as usize].clone();
                 if matches!(l, Value::Uninitialized) {
-                    let key = self.frames[top].code.layout.names[left as usize].clone();
-                    return Err(
-                        self.reference_error(format!("cannot access {key} before initialization"))
-                    );
+                    return Err(self.tdz_reg_error(top, left));
                 }
                 let r = self.vm_stack[base + right as usize].clone();
                 if matches!(r, Value::Uninitialized) {
-                    let key = self.frames[top].code.layout.names[right as usize].clone();
-                    return Err(
-                        self.reference_error(format!("cannot access {key} before initialization"))
-                    );
+                    return Err(self.tdz_reg_error(top, right));
                 }
                 let value = self.binary(operator, l, r)?;
                 self.vm_stack.push(value);
@@ -9133,17 +10174,11 @@ impl ScriptRuntime {
                 let base = self.frames[top].reg_base;
                 let object = self.vm_stack[base + array as usize].clone();
                 if matches!(object, Value::Uninitialized) {
-                    let key = self.frames[top].code.layout.names[array as usize].clone();
-                    return Err(
-                        self.reference_error(format!("cannot access {key} before initialization"))
-                    );
+                    return Err(self.tdz_reg_error(top, array));
                 }
                 let key = self.vm_stack[base + index as usize].clone();
                 if matches!(key, Value::Uninitialized) {
-                    let name = self.frames[top].code.layout.names[index as usize].clone();
-                    return Err(
-                        self.reference_error(format!("cannot access {name} before initialization"))
-                    );
+                    return Err(self.tdz_reg_error(top, index));
                 }
                 match self.get_index_tail(&object, key)? {
                     super::operations::GetOutcome::Value(value) => self.vm_stack.push(value),
@@ -9184,14 +10219,44 @@ impl ScriptRuntime {
                     self.vm_stack.push(res);
                 }
             }
+            _ => unreachable!(),
         }
-        Ok(None)
+        Ok(())
     }
 
     fn set_home(function: &Value, home: &ObjectHandle) {
         if let Some(closure) = Self::closure_of(function) {
             closure.set_home_object(home.clone());
         }
+    }
+
+    fn set_function_name(function: &Value, key: &str, prefix: Option<&str>) {
+        let Value::Object(object) = function else {
+            return;
+        };
+        let display = if super::object::is_symbol_key(key) {
+            match super::operations::symbol_description(key) {
+                Some(desc) => format!("[{desc}]"),
+                None => String::new(),
+            }
+        } else if let Some(rest) = key.strip_prefix(PRIVATE_PREFIX) {
+            format!("#{}", rest.split_once(':').map_or(rest, |(_, name)| name))
+        } else {
+            key.to_string()
+        };
+        let name = match prefix {
+            Some(prefix) => format!("{prefix} {display}"),
+            None => display,
+        };
+        object.borrow_mut().define(
+            "name".to_string(),
+            Property {
+                slot: Slot::Data(Value::String(name.into())),
+                enumerable: false,
+                writable: false,
+                configurable: true,
+            },
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -9204,13 +10269,32 @@ impl ScriptRuntime {
         function: Value,
         is_static: bool,
     ) -> Result<(), ScriptError> {
+        if is_static
+            && matches!(kind, compiler::METHOD | compiler::GETTER | compiler::SETTER)
+            && key == "prototype"
+        {
+            return Err(self.type_error("Classes may not have a static property named 'prototype'"));
+        }
         match kind {
             compiler::METHOD => {
-                target.borrow_mut().define(key, Property::hidden(function));
+                Self::set_function_name(&function, &key, None);
+                self.define_own(target, key, Property::hidden(function))?;
             }
-            compiler::GETTER => self.merge_accessor(target, &key, Some(function), None, false),
-            compiler::SETTER => self.merge_accessor(target, &key, None, Some(function), false),
+            compiler::GETTER => {
+                Self::set_function_name(&function, &key, Some("get"));
+                self.merge_accessor(target, &key, Some(function), None, false)?;
+            }
+            compiler::SETTER => {
+                Self::set_function_name(&function, &key, Some("set"));
+                self.merge_accessor(target, &key, None, Some(function), false)?;
+            }
             _ => {
+                let prefix = match kind {
+                    compiler::PRIVATE_GETTER => Some("get"),
+                    compiler::PRIVATE_SETTER => Some("set"),
+                    _ => None,
+                };
+                Self::set_function_name(&function, &key, prefix);
                 // private methods and accessors are installed on each instance, or on the class
                 let field_kind = match kind {
                     compiler::PRIVATE_GETTER => FieldKind::Getter(function),
@@ -9293,48 +10377,204 @@ impl ScriptRuntime {
         if let Some(closure) = Self::closure_of(&constructor) {
             closure.set_home_object(prototype.clone());
         }
-        if let Some(superclass) = superclass.filter(|value| !matches!(value, Value::Null)) {
-            constructor_object
-                .borrow_mut()
-                .define(SUPER_KEY.to_string(), Property::hidden(superclass));
-        }
         Ok((constructor, Value::Object(prototype)))
     }
 
-    // super(...) in a derived constructor: construct the parent with this frame's new.target
+    // super(...) in a derived constructor or inner arrow: construct the parent with new.target
     fn super_call(
         &mut self,
         frame_floor: usize,
         arguments: Vec<Value>,
     ) -> Result<Option<RunResult>, ScriptError> {
         let top = self.frames.len() - 1;
-        let function = self.frames[top].function_value(&self.vm_stack);
-        let new_target = self.frames[top].new_target_value();
+        let is_direct = self.frames[top].code.kind == FunctionKind::DerivedConstructor;
+        let (function, new_target, ctor_scope, this_slot) = if is_direct {
+            let function = self.frames[top].function_value(&self.vm_stack);
+            let new_target = self.frames[top].new_target_value();
+            let this_slot = match self.frames[top].code.ops.first() {
+                Some(Op::InitThisSlot(slot)) => Some(*slot as usize),
+                _ => None,
+            };
+            let scope =
+                this_slot.map(|_| Self::scope_at(&self.frames[top], self.frames[top].scopes));
+            (function, new_target, scope, this_slot)
+        } else {
+            let mut found = None;
+            let mut cursor = self.frames[top].scope.clone();
+            while let Some(scope) = cursor {
+                let next = {
+                    let borrowed = scope.borrow();
+                    if let Some(ctor_pos) = borrowed
+                        .layout
+                        .names
+                        .iter()
+                        .position(|name| &**name == "%ctor")
+                    {
+                        let function = borrowed.slots[ctor_pos].clone();
+                        let new_target = borrowed
+                            .layout
+                            .names
+                            .iter()
+                            .position(|name| &**name == "%newtarget")
+                            .map(|pos| borrowed.slots[pos].clone())
+                            .unwrap_or(Value::Undefined);
+                        let this_slot = borrowed
+                            .layout
+                            .names
+                            .iter()
+                            .position(|name| &**name == "%this");
+                        found = Some((function, new_target, Some(scope.clone()), this_slot));
+                        break;
+                    }
+                    borrowed.parent.clone()
+                };
+                cursor = next;
+            }
+            match found {
+                Some(state) => state,
+                None => {
+                    let function = self.frames[top].function_value(&self.vm_stack);
+                    let new_target = self.frames[top].new_target_value();
+                    (function, new_target, None, None)
+                }
+            }
+        };
         let parent = match &function {
             Value::Object(object) => object
                 .borrow()
-                .property(SUPER_KEY)
-                .and_then(|property| property.value().cloned()),
+                .prototype_or(&self.intrinsics)
+                .map(Value::Object),
             _ => None,
         };
-        let Some(parent) = parent else {
+        let Some(parent) = parent.filter(Self::is_constructor) else {
             return Err(self.type_error("super constructor is unavailable"));
         };
-        if !matches!(self.frames[top].this, Value::Uninitialized) {
+        let this = self.construct(parent, arguments, Some(new_target))?;
+        let already_bound = if let (Some(scope), Some(slot)) = (&ctor_scope, this_slot) {
+            !matches!(scope.borrow().slots[slot], Value::Uninitialized)
+        } else {
+            !matches!(self.frames[top].this, Value::Uninitialized)
+        };
+        if already_bound {
             return Err(self.reference_error("super constructor may only be called once"));
         }
-        let this = self.construct(parent, arguments, Some(new_target))?;
-        for frame in self.frames[frame_floor..].iter_mut().rev() {
-            frame.this = this.clone();
-            if !frame.is_eval() {
-                break;
+        if let (Some(scope), Some(slot)) = (&ctor_scope, this_slot) {
+            scope.borrow_mut().slots[slot] = this.clone();
+            for frame in self.frames.iter_mut().rev() {
+                if frame.scope.is_some() {
+                    let root = Self::scope_at(frame, frame.scopes);
+                    if &root == scope {
+                        frame.this = this.clone();
+                    }
+                }
             }
         }
-        if let Some(closure) = self.frames.last().and_then(|frame| frame.closure.clone()) {
+        if is_direct || self.frames[top].is_eval() {
+            for frame in self.frames[frame_floor..].iter_mut().rev() {
+                frame.this = this.clone();
+                if !frame.is_eval() {
+                    break;
+                }
+            }
+        }
+        if let Some(closure) = Self::closure_of(&function) {
             self.initialize_fields(&closure, &this)?;
         }
         self.vm_stack.push(this);
         Ok(None)
+    }
+
+    #[inline(never)]
+    fn step_tail_call(
+        &mut self,
+        op: Op,
+        frame_floor: usize,
+    ) -> Result<Option<RunResult>, ScriptError> {
+        self.steps += 1;
+        // run safepoint while this, callee and arguments are still rooted on vm_stack
+        if (self.steps & 1023) == 0 {
+            let pc = self.frames.last().map_or(0, |frame| frame.pc);
+            self.hit_safepoint(false, pc)?;
+        }
+        let arguments = match op {
+            Op::TailCallMethod(count) | Op::TailCallEval(count) => {
+                self.pop_arguments(count as usize)
+            }
+            Op::TailCallMethodSpread | Op::TailCallEvalSpread => match self.pop() {
+                Value::Array(array) => array.borrow().iter().cloned().map(Value::filled).collect(),
+                _ => Vec::new(),
+            },
+            _ => unreachable!("non-tail-call op"),
+        };
+        let callee = self.pop();
+        let this = self.pop();
+        if matches!(op, Op::TailCallEval(_) | Op::TailCallEvalSpread) {
+            let direct = matches!(
+                callee.resolve(),
+                Value::Object(ref object)
+                    if matches!(object.borrow().class, ObjectClass::Native(ref native) if matches!(**native, Native::Eval))
+            );
+            if direct {
+                return match arguments.into_iter().next() {
+                    Some(Value::String(source)) => self.direct_eval(&source),
+                    first => {
+                        self.vm_stack.push(first.unwrap_or(Value::Undefined));
+                        Ok(None)
+                    }
+                };
+            }
+        }
+        let top = self.frames.len() - 1;
+        let eligible = {
+            let frame = &self.frames[top];
+            !frame.construct()
+                && !frame.is_eval()
+                && (frame.flags & FLAG_CALLBACK_REUSE) == 0
+                && self.vm_handlers.len() == frame.handler_base as usize
+        };
+        if !eligible {
+            return self.call_in_loop(callee, this, arguments);
+        }
+        let mut finished = self.frames.pop().expect("a frame is running");
+        let saved_return_target = finished.return_target;
+        truncate_stack(&mut self.vm_stack, finished.return_base);
+        if self.vm_chains.len() > finished.chain_base as usize {
+            self.vm_chains.truncate(finished.chain_base as usize);
+        }
+        if self.vm_pending.len() > finished.pending_base as usize {
+            self.vm_pending.truncate(finished.pending_base as usize);
+        }
+        if self.vm_iters.len() > finished.iter_base as usize {
+            self.vm_iters.truncate(finished.iter_base as usize);
+        }
+        let heap = unsafe { &*super::heap::heap_ptr(self.heap_id) };
+        if finished.scopes > 0 {
+            Self::restore_scopes_fast(heap, &mut finished, 0);
+        }
+        if (finished.flags & FLAG_OWNS_SCOPE) != 0
+            && finished.escaped_scopes == 0
+            && let Some(scope) = finished.scope.take()
+        {
+            heap.free_scope_fast(scope);
+        }
+        let _ = finished.fast_drop_keep_unique_code();
+        match self.prepare_call(callee, this, arguments, None)? {
+            Prepared::Done(value) => {
+                if self.frames.len() == frame_floor {
+                    return Ok(Some(RunResult::Return(value)));
+                }
+                self.vm_stack.push(value);
+                Ok(None)
+            }
+            Prepared::Frame(mut frame) => {
+                if self.frames.len() >= MAX_FRAMES {
+                    return Err(self.range_error("Maximum call stack size exceeded"));
+                }
+                frame.return_target = saved_return_target;
+                self.push_frame(frame);
+                Ok(None)
+            }
+        }
     }
 
     fn call_in_loop(
@@ -9374,12 +10614,193 @@ impl ScriptRuntime {
         Ok(None)
     }
 
+    #[inline(never)]
+    fn resolve_target(
+        &mut self,
+        top: usize,
+        name: u32,
+        depth: u16,
+        _index: u16,
+    ) -> Result<Value, ScriptError> {
+        let key = self.frames[top].code.names[name as usize].clone();
+        let scope = self.frames[top].scope.clone();
+        match self.shadowing_loc(scope, &key, depth)? {
+            Some(ShadowLoc::With(object)) => Ok(object),
+            Some(ShadowLoc::Grown(level, slot)) => {
+                let packed = (((slot as u32) << 16) | (level as u32)) as f64;
+                Ok(Value::Binding(Rc::new(RefCell::new(Value::Number(packed)))))
+            }
+            None => {
+                if depth == GLOBAL && self.frames[top].code.strict && !self.has_global_binding(&key)
+                {
+                    Ok(Value::Null)
+                } else {
+                    Ok(Value::Undefined)
+                }
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn typeof_global_value(&mut self, name: &str) -> Result<Value, ScriptError> {
+        let is_lex = {
+            let global = self.global.borrow();
+            !global.lexicals.is_empty() && global.lexicals.contains(name)
+        };
+        if is_lex {
+            let key = super::operations::global_lexical_key(name);
+            let found = self.global.borrow().values.get(&key).cloned();
+            return match found {
+                Some(Value::Uninitialized) | None => {
+                    Err(self
+                        .reference_error(format!("Cannot access '{name}' before initialization")))
+                }
+                Some(value) => Ok(value.resolve()),
+            };
+        }
+        match self.get_global_accessor(name) {
+            Some(value) => value,
+            None => Ok(self.lookup_global(name).unwrap_or(Value::Undefined)),
+        }
+    }
+
+    #[inline(never)]
+    fn declare_global_lexical(&mut self, top: usize, name: u32) -> Result<(), ScriptError> {
+        let name = self.frames[top].code.names[name as usize].to_string();
+        let restricted = self
+            .global
+            .borrow()
+            .accessors
+            .get(&name)
+            .is_some_and(|property| !property.configurable);
+        if restricted {
+            return Err(self.throw_error(
+                "SyntaxError",
+                format!("identifier '{name}' has already been declared"),
+            ));
+        }
+        let key = super::operations::global_lexical_key(&name);
+        let mut global = self.global.borrow_mut();
+        global.lexicals.insert(name);
+        global.values.insert(key, Value::Uninitialized);
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn init_global_binding(
+        &mut self,
+        top: usize,
+        name: u32,
+        value: Value,
+    ) -> Result<(), ScriptError> {
+        let name = self.frames[top].code.names[name as usize].clone();
+        let is_lex = self.global.borrow().lexicals.contains(&*name);
+        if is_lex {
+            let key = super::operations::global_lexical_key(&name);
+            self.global.borrow_mut().values.insert(key, value);
+            return Ok(());
+        }
+        let is_eval = self.frames[top].is_eval();
+        let mut global = self.global.borrow_mut();
+        let non_configurable = global
+            .accessors
+            .get(&*name)
+            .is_some_and(|property| !property.configurable);
+        if non_configurable {
+            if let Some(property) = global.accessors.get_mut(&*name) {
+                property.slot = Slot::Data(value);
+            }
+        } else {
+            global.values.remove(&*name);
+            global.accessors.remove(&*name);
+            global.hidden.remove(&*name);
+            if is_eval {
+                global.values.insert(name.to_string(), value);
+            } else {
+                global.accessors.insert(
+                    name.to_string(),
+                    Property {
+                        slot: Slot::Data(value),
+                        enumerable: true,
+                        writable: true,
+                        configurable: false,
+                    },
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn declare_global_var(&mut self, top: usize, name: u32) {
+        let name = self.frames[top].code.names[name as usize].clone();
+        let has_own = {
+            let global = self.global.borrow();
+            global.values.contains_key(&*name) || global.accessors.contains_key(&*name)
+        } || self.member(Value::Window, &name).is_ok();
+        if has_own {
+            return;
+        }
+        let is_eval = self.frames[top].is_eval();
+        let mut global = self.global.borrow_mut();
+        if is_eval {
+            global.values.insert(name.to_string(), Value::Undefined);
+        } else {
+            global.accessors.insert(
+                name.to_string(),
+                Property {
+                    slot: Slot::Data(Value::Undefined),
+                    enumerable: true,
+                    writable: true,
+                    configurable: false,
+                },
+            );
+        }
+    }
+
+    #[inline(never)]
+    fn close_iterator_abrupt(&mut self, iterator: Value) {
+        if let Value::ArrayIter(iter_slot) = iterator {
+            let slot = iter_slot as usize;
+            if slot < self.vm_iters.len() {
+                self.vm_iters.truncate(slot);
+            }
+            return;
+        }
+        let saved = self.pending_exception.take();
+        if self.iterator_close(&iterator).is_err() {
+            self.pending_exception = None;
+        }
+        self.pending_exception = saved;
+    }
+
+    #[inline(never)]
+    fn close_iterator_pending(&mut self, top: usize, iterator: Value) -> Result<(), ScriptError> {
+        let pending_base = self.frames[top].pending_base as usize;
+        let is_throw = self.vm_pending.len() > pending_base
+            && matches!(self.vm_pending.last(), Some(Pending::Throw(_)));
+        if is_throw {
+            self.close_iterator_abrupt(iterator);
+            return Ok(());
+        }
+        if let Value::ArrayIter(iter_slot) = iterator {
+            let slot = iter_slot as usize;
+            if slot < self.vm_iters.len() {
+                self.vm_iters.truncate(slot);
+            }
+        } else {
+            self.iterator_close(&iterator)?;
+        }
+        Ok(())
+    }
+
     // ---- generators ----
 
     fn suspend_frame(
         &mut self,
         frame_floor: usize,
         value: Value,
+        raw: bool,
     ) -> Result<Option<RunResult>, ScriptError> {
         if self.frames.len() != frame_floor + 1 {
             return Err(runtime_error("yield outside a resumable frame"));
@@ -9411,7 +10832,12 @@ impl ScriptRuntime {
         extra.handlers = handlers;
         extra.chains = chains;
         extra.pending = pending;
-        Ok(Some(RunResult::Yield(value, Box::new(frame))))
+        let frame = Box::new(frame);
+        Ok(Some(if raw {
+            RunResult::YieldRaw(value, frame)
+        } else {
+            RunResult::Yield(value, frame)
+        }))
     }
 
     fn make_generator(
@@ -9504,6 +10930,10 @@ impl ScriptRuntime {
                 *state.borrow_mut() = GeneratorState::Suspended(frame);
                 Ok(self.iterator_result(value, false))
             }
+            Ok(RunResult::YieldRaw(result, frame)) => {
+                *state.borrow_mut() = GeneratorState::Suspended(frame);
+                Ok(result)
+            }
             Ok(RunResult::Return(value)) => {
                 *state.borrow_mut() = GeneratorState::Completed;
                 Ok(self.iterator_result(value, true))
@@ -9527,6 +10957,7 @@ impl ScriptRuntime {
             frame: Some(Box::new(frame)),
             promise: promise.clone(),
             generator: None,
+            await_return: false,
         }));
         self.async_step(&state, None)?;
         Ok(Value::Promise(promise))
@@ -9555,9 +10986,12 @@ impl ScriptRuntime {
             }
             Ok(RunResult::Await(value, frame)) => {
                 state.borrow_mut().frame = Some(frame);
-                self.await_then_resume(value, state.clone())?;
+                if let Err(error) = self.await_then_resume(value, state.clone()) {
+                    let reason = self.take_thrown(error);
+                    self.async_step(state, Some((ResumeMode::Throw, reason)))?;
+                }
             }
-            Ok(RunResult::Yield(..)) => {
+            Ok(RunResult::Yield(..) | RunResult::YieldRaw(..)) => {
                 self.settle_promise(
                     &promise,
                     PromiseOutcome::Rejected(Value::String(
@@ -9579,7 +11013,10 @@ impl ScriptRuntime {
         value: Value,
         state: Rc<RefCell<AsyncFunctionData>>,
     ) -> Result<(), ScriptError> {
-        let promise = self.promise_resolve(value)?;
+        let promise = match self.promise_resolve_intrinsic(value)? {
+            Value::Promise(promise) => promise,
+            other => self.fulfilled_promise(other),
+        };
         let fulfilled = Value::builtin(Builtin::native(Native::AsyncResume(
             AsyncResumeHandle(state.clone()),
             false,
@@ -9663,7 +11100,28 @@ impl ScriptRuntime {
                 value: Value::Undefined,
                 promise: request.promise.clone(),
             });
-            let resume = if started {
+            let resume = if started && request.mode == ResumeMode::Return {
+                // await the return value before resuming the suspended async generator
+                data.borrow_mut().awaiting = true;
+                let promise = new_promise(PromiseOutcome::Pending);
+                let state = Rc::new(RefCell::new(AsyncFunctionData {
+                    frame: Some(frame),
+                    promise,
+                    generator: Some(data.clone()),
+                    await_return: true,
+                }));
+                if let Err(error) = self.await_then_resume(request.value, state.clone()) {
+                    let reason = self.take_thrown(error);
+                    data.borrow_mut().awaiting = false;
+                    if let Some(frame) = state.borrow_mut().frame.take() {
+                        self.async_generator_run(data, *frame, Some((ResumeMode::Throw, reason)))?;
+                    }
+                }
+                if data.borrow().awaiting {
+                    return Ok(());
+                }
+                continue;
+            } else if started {
                 Some((request.mode, request.value))
             } else if request.mode != ResumeMode::Next {
                 data.borrow_mut().queue.pop_front();
@@ -9706,6 +11164,12 @@ impl ScriptRuntime {
                     self.settle_promise(&request.promise, PromiseOutcome::Fulfilled(result));
                 }
             }
+            Ok(RunResult::YieldRaw(result, frame)) => {
+                data.borrow_mut().state = GeneratorState::Suspended(frame);
+                if let Some(request) = request {
+                    self.settle_promise(&request.promise, PromiseOutcome::Fulfilled(result));
+                }
+            }
             Ok(RunResult::Return(value)) => {
                 data.borrow_mut().state = GeneratorState::Completed;
                 if let Some(request) = request {
@@ -9724,8 +11188,15 @@ impl ScriptRuntime {
                     frame: Some(frame),
                     promise,
                     generator: Some(data.clone()),
+                    await_return: false,
                 }));
-                self.await_then_resume(value, state)?;
+                if let Err(error) = self.await_then_resume(value, state.clone()) {
+                    let reason = self.take_thrown(error);
+                    data.borrow_mut().awaiting = false;
+                    if let Some(frame) = state.borrow_mut().frame.take() {
+                        self.async_generator_run(data, *frame, Some((ResumeMode::Throw, reason)))?;
+                    }
+                }
             }
             Err(error) => {
                 data.borrow_mut().state = GeneratorState::Completed;
@@ -9747,6 +11218,8 @@ impl ScriptRuntime {
     ) -> Result<(), ScriptError> {
         let mode = if rejected {
             ResumeMode::Throw
+        } else if state.borrow().await_return {
+            ResumeMode::Return
         } else {
             ResumeMode::Next
         };
@@ -9775,6 +11248,7 @@ pub(super) enum Prepared {
 
 pub(super) enum DelegateResult {
     Yielded(Value),
+    YieldRaw(Value),
     Done(Value),
     Returned(Value),
 }
@@ -9905,5 +11379,73 @@ fn parameter_tdz_sync_generators_compound_assign_and_restricted_props() {
         Some(
             "ReferenceError|7|RangeError|false|false|9|false|5|true|SyntaxError|ok|TypeError|false|15|ReferenceError|true|true||TypeError"
         )
+    );
+}
+
+#[test]
+fn strict_tail_calls_run_without_growing_the_stack() {
+    let document =
+        crate::dom::Document::parse(r#"<p id="out"></p>"#).expect("document should parse");
+    let document = Rc::new(RefCell::new(document));
+    let mut runtime = ScriptRuntime::new(document.clone());
+    runtime
+        .execute(
+            r#"
+            function makeNonEval() {
+                var eval = function(n) {
+                    "use strict";
+                    return n === 0 && "done" || eval(n - 1);
+                };
+                return eval;
+            }
+            var nonEval = makeNonEval();
+            "#,
+        )
+        .expect("setup should run");
+    runtime
+        .execute(
+            r#"
+            "use strict";
+            function down(n, acc) {
+                if (n === 0) return acc;
+                return down(n - 1, acc + 1);
+            }
+            const arrowDown = (n, acc) => n === 0 ? acc : arrowDown(n - 1, acc + 1);
+            const obj = {
+                step(n) {
+                    return n <= 0 ? "ok" : (0, this.step(n - 1));
+                }
+            };
+            function tag(parts, n) {
+                return n <= 0 ? parts[0] : tag`hit${n - 1}`;
+            }
+            function tryFin(n) {
+                if (n === 0) return 42;
+                try { throw 1; } catch (_) {} finally { return tryFin(n - 1); }
+            }
+            function nullish(n) {
+                return (n === 0 ? "zero" : null) ?? nullish(n - 1);
+            }
+            function spreadDown(...args) {
+                if (args[0] === 0) return args[1];
+                return spreadDown(...[args[0] - 1, args[1] + 1]);
+            }
+            document.getElementById("out").textContent = [
+                down(15000, 0),
+                arrowDown(15000, 0),
+                obj.step(15000),
+                tag`hit${15000}`,
+                tryFin(15000),
+                nonEval(15000),
+                nullish(15000),
+                spreadDown(15000, 0),
+            ].join("|");
+            "#,
+        )
+        .expect("script should run");
+    let out = document.borrow().find_element_by_id("out").unwrap();
+    assert_eq!(
+        document.borrow().element_text_content(out).as_deref(),
+        Some("15000|15000|ok|hit|42|done|zero|15000")
     );
 }

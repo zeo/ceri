@@ -328,14 +328,23 @@ impl ScriptRuntime {
             return String::new();
         };
         let mut current = Some(object.clone());
+        let mut ctor_name = None;
         while let Some(object) = current {
             let object = object.borrow();
             if let Some(Value::String(name)) = object.get("name") {
                 return name.to_string();
             }
+            if ctor_name.is_none()
+                && let Some(Value::Object(ctor)) = object.get("constructor")
+                && let Some(Value::String(name)) = ctor.borrow().get("name")
+                && !name.is_empty()
+                && &**name != "Object"
+            {
+                ctor_name = Some(name.to_string());
+            }
             current = object.prototype_or(&self.intrinsics);
         }
-        String::new()
+        ctor_name.unwrap_or_default()
     }
 
     pub(super) fn throw_value(&mut self, value: Value) -> ScriptError {
@@ -386,6 +395,10 @@ impl ScriptRuntime {
     ) -> Result<Value, ScriptError> {
         match &value {
             Value::Object(_)
+            | Value::Array(_)
+            | Value::Window
+            | Value::TypedArray(_)
+            | Value::Bytes(_)
             | Value::Element(_)
             | Value::Document
             | Value::Event(_)
@@ -428,10 +441,6 @@ impl ScriptRuntime {
             Value::Binding(cell) | Value::ConstBinding(cell) => {
                 let inner = cell.borrow().clone();
                 self.coerce_primitive(inner, hint)
-            }
-            Value::Array(array) => {
-                let array = array.clone();
-                Ok(Value::String(self.join_array(&array, ",")?.into()))
             }
             Value::Error(error) => Ok(Value::String(if error.message.is_empty() {
                 error.name.as_str().into()
@@ -867,13 +876,13 @@ impl ScriptRuntime {
             (_, Value::Bool(value)) => {
                 return self.loose_equals(left, Value::Number(if *value { 1.0 } else { 0.0 }));
             }
-            (Value::Number(_) | Value::String(_) | Value::Symbol(_), other)
+            (Value::Number(_) | Value::String(_) | Value::Symbol(_) | Value::BigInt(_), other)
                 if !is_primitive(other) =>
             {
                 let primitive = self.coerce_primitive(right, Hint::Default)?;
                 return self.loose_equals(left, primitive);
             }
-            (other, Value::Number(_) | Value::String(_) | Value::Symbol(_))
+            (other, Value::Number(_) | Value::String(_) | Value::Symbol(_) | Value::BigInt(_))
                 if !is_primitive(other) =>
             {
                 let primitive = self.coerce_primitive(left, Hint::Default)?;
@@ -954,28 +963,44 @@ impl ScriptRuntime {
         ))
     }
 
+    pub(super) fn typed_prototype_wrapper(&self, array: &TypedArrayHandle) -> ObjectHandle {
+        new_object(JsObject::with_prototype(
+            None,
+            ObjectClass::TypedArrayProto(array.clone()),
+        ))
+    }
+
     pub(super) fn prototype_value(prototype: Option<ObjectHandle>) -> Value {
         let Some(object) = prototype else {
             return Value::Null;
         };
-        let array = match &object.borrow().class {
-            ObjectClass::ArrayProto(array) => Some(array.clone()),
+        let unwrapped = match &object.borrow().class {
+            ObjectClass::ArrayProto(array) => Some(Value::Array(array.clone())),
+            ObjectClass::TypedArrayProto(array) => Some(Value::TypedArray(array.clone())),
             _ => None,
         };
-        match array {
-            Some(array) => Value::Array(array),
-            None => Value::Object(object),
-        }
+        unwrapped.unwrap_or(Value::Object(object))
     }
 
     pub(super) fn prototypes_equal(a: &ObjectHandle, b: &ObjectHandle) -> bool {
         if ObjectHandle::ptr_eq(a, b) {
             return true;
         }
-        matches!(
-            (&a.borrow().class, &b.borrow().class),
-            (ObjectClass::ArrayProto(x), ObjectClass::ArrayProto(y)) if ArrayHandle::ptr_eq(x, y)
-        )
+        match (&a.borrow().class, &b.borrow().class) {
+            (ObjectClass::ArrayProto(x), ObjectClass::ArrayProto(y)) => ArrayHandle::ptr_eq(x, y),
+            (ObjectClass::TypedArrayProto(x), ObjectClass::TypedArrayProto(y)) => Rc::ptr_eq(x, y),
+            (ObjectClass::TypedArrayProto(ta), _) => ta
+                .borrow()
+                .object
+                .as_ref()
+                .is_some_and(|obj| ObjectHandle::ptr_eq(obj, b)),
+            (_, ObjectClass::TypedArrayProto(ta)) => ta
+                .borrow()
+                .object
+                .as_ref()
+                .is_some_and(|obj| ObjectHandle::ptr_eq(obj, a)),
+            _ => false,
+        }
     }
 
     pub(super) fn parse_array_length(&mut self, value: Value) -> Result<u32, ScriptError> {
@@ -1120,7 +1145,7 @@ impl ScriptRuntime {
             }
             Value::Bytes(bytes) => match self.existing_buffer_object(bytes) {
                 Some(object) => return object.borrow().prototype_or(&self.intrinsics),
-                None => intrinsics.array_buffer_prototype.clone(),
+                None => self.default_buffer_prototype(bytes),
             },
             Value::Navigator => intrinsics.hosts["Navigator"].clone(),
             Value::History(_) => intrinsics.hosts["History"].clone(),
@@ -1149,7 +1174,7 @@ impl ScriptRuntime {
             Value::Bytes(bytes) => {
                 let object = self
                     .existing_buffer_object(bytes)
-                    .unwrap_or_else(|| self.intrinsics.array_buffer_prototype.clone());
+                    .unwrap_or_else(|| self.default_buffer_prototype(bytes));
                 self.ordinary_get(object, key, value)
             }
             Value::Undefined | Value::Null | Value::Uninitialized => Err(self.type_error(format!(
@@ -1208,13 +1233,16 @@ impl ScriptRuntime {
     #[inline]
     pub(super) fn array_protos_clean(&self, heap: &super::heap::Heap) -> bool {
         let ap_ok = unsafe { heap.object_ref(&self.intrinsics.array_prototype) }.is_some_and(|o| {
-            o.shape_id() == self.intrinsics.array_proto_shape || o.has_no_indexed_keys()
+            (o.shape_id() == self.intrinsics.array_proto_shape || o.has_no_indexed_keys())
+                && o.own_prototype()
+                    .is_some_and(|p| ObjectHandle::ptr_eq(p, &self.intrinsics.object_prototype))
         });
         if !ap_ok {
             return false;
         }
         unsafe { heap.object_ref(&self.intrinsics.object_prototype) }.is_some_and(|o| {
-            o.shape_id() == self.intrinsics.object_proto_shape || o.has_no_indexed_keys()
+            (o.shape_id() == self.intrinsics.object_proto_shape || o.has_no_indexed_keys())
+                && o.own_prototype().is_none()
         })
     }
 
@@ -1256,6 +1284,9 @@ impl ScriptRuntime {
     }
 
     fn window_get(&mut self, key: &str) -> Result<Value, ScriptError> {
+        if key.starts_with(GLOBAL_LEXICAL_PREFIX) {
+            return Ok(Value::Undefined);
+        }
         if let Some(value) = self.get_global_accessor(key) {
             return value;
         }
@@ -1304,7 +1335,7 @@ impl ScriptRuntime {
             Value::Bytes(bytes) => {
                 let object = self
                     .existing_buffer_object(bytes)
-                    .unwrap_or_else(|| self.intrinsics.array_buffer_prototype.clone());
+                    .unwrap_or_else(|| self.default_buffer_prototype(bytes));
                 self.ordinary_get_tail(object, key, value)
             }
             Value::Binding(cell) | Value::ConstBinding(cell) => {
@@ -1381,6 +1412,28 @@ impl ScriptRuntime {
                     } else {
                         Found::Next(borrowed.prototype_or(&self.intrinsics))
                     }
+                } else if let ObjectClass::TypedArrayProto(array) = &borrowed.class {
+                    if let Some(number) = super::typed::canonical_numeric_index(key) {
+                        let ta_borrowed = array.borrow();
+                        let value = super::typed::valid_index(&ta_borrowed, number)
+                            .and_then(|index| super::typed::read_element(&ta_borrowed, index))
+                            .unwrap_or(Value::Undefined);
+                        Found::Data(value)
+                    } else if let Some(obj) = array.borrow().object.clone() {
+                        match obj.borrow().property(key) {
+                            Some(property) => match property.slot {
+                                Slot::Data(value) => Found::Data(value.resolve()),
+                                Slot::Accessor(accessors) => Found::Getter(accessors.get.clone()),
+                            },
+                            None => Found::Next(borrowed.prototype_or(&self.intrinsics)),
+                        }
+                    } else {
+                        Found::Next(borrowed.prototype_or(&self.intrinsics))
+                    }
+                } else if let ObjectClass::Arguments(Some(mapped)) = &borrowed.class
+                    && let Some((_, slot)) = mapped.slot_for(key)
+                {
+                    Found::Data(mapped.scope.borrow().slots[slot as usize].clone())
                 } else {
                     match borrowed.property(key) {
                         Some(property) => match property.slot {
@@ -1401,7 +1454,12 @@ impl ScriptRuntime {
                         && is_throw_type_error(&getter)
                         && is_sloppy_normal_function(receiver)
                     {
-                        return Ok(GetOutcome::Value(Value::Null));
+                        let value = if key == "caller" {
+                            self.sloppy_caller_of(receiver)
+                        } else {
+                            Value::Null
+                        };
+                        return Ok(GetOutcome::Value(value));
                     }
                     return Ok(GetOutcome::Call {
                         callee: getter,
@@ -1446,12 +1504,19 @@ impl ScriptRuntime {
                 let inner = cell.borrow().clone();
                 self.set_property(&inner, key, value, strict)
             }
-            Value::Window => self.window_set(key, value),
+            Value::Window => self.window_set(key, value, strict),
             Value::Bool(_)
             | Value::Number(_)
             | Value::String(_)
             | Value::Symbol(_)
             | Value::BigInt(_) => {
+                let own_readonly = matches!(target, Value::String(text)
+                    if key == "length"
+                        || array_index(key)
+                            .is_some_and(|i| (i as usize) < super::strings::utf16_length(text)));
+                if !own_readonly && let Some(proto) = self.prototype_of(target) {
+                    return self.ordinary_set(proto, key, value, target, strict);
+                }
                 if strict {
                     return Err(self.type_error(format!(
                         "Cannot create property '{}' on {} '{}'",
@@ -1464,6 +1529,14 @@ impl ScriptRuntime {
             }
             Value::TypedArray(array) => {
                 if let Some(number) = super::typed::canonical_numeric_index(key) {
+                    if self.is_immutable_buffer(&array.borrow().buffer) {
+                        if strict {
+                            return Err(self.type_error(
+                                "Cannot assign to read only property of an immutable typed array",
+                            ));
+                        }
+                        return Ok(());
+                    }
                     let kind = array.borrow().kind;
                     let converted = self.typed_element_value(kind, value)?;
                     let borrowed = array.borrow();
@@ -1544,6 +1617,20 @@ impl ScriptRuntime {
         while let Some(proto) = current {
             if let Some(proxy) = super::reflect::proxy_of(&proto) {
                 self.proxy_set(&proxy, key, value.clone(), receiver, strict)?;
+                return Ok(true);
+            }
+            let typed_proto = match &proto.borrow().class {
+                ObjectClass::TypedArrayProto(ta) => Some(ta.clone()),
+                _ => None,
+            };
+            if let Some(ta) = typed_proto {
+                let ok = self.typed_set_with_receiver(&ta, key, value.clone(), receiver)?;
+                if !ok && strict {
+                    return Err(self.type_error(format!(
+                        "Cannot assign to read only property '{}' of object",
+                        display_key(key)
+                    )));
+                }
                 return Ok(true);
             }
             enum Found {
@@ -1657,13 +1744,16 @@ impl ScriptRuntime {
         Ok(true)
     }
 
-    fn window_set(&mut self, key: &str, value: Value) -> Result<(), ScriptError> {
+    fn window_set(&mut self, key: &str, value: Value, strict: bool) -> Result<(), ScriptError> {
+        if key.starts_with(GLOBAL_LEXICAL_PREFIX) {
+            return Ok(());
+        }
         let host_property = key == "location"
             || (self.worker_sender.is_some() && matches!(key, "onmessage" | "onerror"));
         if host_property {
             return self.assign_member(Value::Window, key, value);
         }
-        self.set_global(key, value, false)
+        self.set_global_property(key, value, strict, true)
     }
 
     pub(super) fn ordinary_set(
@@ -1687,7 +1777,9 @@ impl ScriptRuntime {
             }
             let found = {
                 let borrowed = current.borrow();
-                if let ObjectClass::ArrayProto(array) = &borrowed.class {
+                if matches!(borrowed.class, ObjectClass::ModuleNamespace) {
+                    Found::ReadOnly
+                } else if let ObjectClass::ArrayProto(array) = &borrowed.class {
                     let array_borrowed = array.borrow();
                     if let Some(property) = array_borrowed.own(key) {
                         match &property.slot {
@@ -1721,6 +1813,43 @@ impl ScriptRuntime {
                     } else {
                         Found::Next(borrowed.prototype_or(&self.intrinsics))
                     }
+                } else if let ObjectClass::TypedArrayProto(array) = &borrowed.class {
+                    if super::typed::canonical_numeric_index(key).is_some() {
+                        let array = array.clone();
+                        drop(borrowed);
+                        let ok = self.typed_set_with_receiver(&array, key, value, receiver)?;
+                        if !ok && strict {
+                            return Err(self.type_error(format!(
+                                "Cannot assign to property '{}' of {}",
+                                display_key(key),
+                                receiver_label(receiver)
+                            )));
+                        }
+                        return Ok(());
+                    }
+                    if let Some(obj) = array.borrow().object.clone() {
+                        match obj.borrow().property(key) {
+                            Some(property) => match property.slot {
+                                Slot::Accessor(accessors) => Found::Accessor(accessors.set.clone()),
+                                Slot::Data(_) if !property.writable => Found::ReadOnly,
+                                Slot::Data(_) => Found::Writable,
+                            },
+                            None => Found::Next(borrowed.prototype_or(&self.intrinsics)),
+                        }
+                    } else {
+                        Found::Next(borrowed.prototype_or(&self.intrinsics))
+                    }
+                } else if let ObjectClass::Arguments(Some(mapped)) = &borrowed.class
+                    && matches!(receiver, Value::Object(r) if ObjectHandle::ptr_eq(&current, r))
+                    && let Some((_, slot)) = mapped.slot_for(key)
+                {
+                    let scope = mapped.scope.clone();
+                    drop(borrowed);
+                    scope.borrow_mut().slots[slot as usize] = value.clone();
+                    if let Some(Slot::Data(existing)) = current.borrow_mut().slot_mut(key) {
+                        *existing = value;
+                    }
+                    return Ok(());
                 } else {
                     match borrowed.property(key) {
                         Some(property) => match property.slot {
@@ -1775,15 +1904,26 @@ impl ScriptRuntime {
                 Found::Next(None) => break,
             }
         }
-        let receiver_object = match receiver {
+        let receiver_handle = match receiver {
             Value::Object(object) => object.clone(),
             Value::TypedArray(array) => super::typed_object(array),
+            other if is_primitive(other) => {
+                if strict {
+                    return Err(self.type_error(format!(
+                        "Cannot create property '{}' on {} '{}'",
+                        display_key(key),
+                        value_typeof(other),
+                        other.string_value()
+                    )));
+                }
+                return Ok(());
+            }
             other => match self.wrapper_object(other) {
                 Some(object) => object,
                 None => return self.set_property(receiver, key, value, strict),
             },
         };
-        let receiver_object = &receiver_object;
+        let receiver_object = &receiver_handle;
         // a proxy receiver takes the write through its defineProperty path
         if let Some(proxy) = super::reflect::proxy_of(receiver_object) {
             let existing = self.proxy_own_property(&proxy, key)?;
@@ -1803,12 +1943,35 @@ impl ScriptRuntime {
             return Ok(());
         }
         let mut receiver_object = receiver_object.borrow_mut();
-        if let Some(slot) = receiver_object.slot_mut(key) {
-            if let Slot::Data(existing) = slot {
-                match existing {
-                    Value::Binding(cell) => *cell.borrow_mut() = value,
-                    _ => *existing = value,
+        if let Some(prop) = receiver_object.property(key) {
+            if matches!(prop.slot, Slot::Accessor(_)) || !prop.writable {
+                drop(receiver_object);
+                if strict {
+                    return Err(self.type_error(format!(
+                        "Cannot assign to read only property '{}' of {}",
+                        display_key(key),
+                        receiver_label(receiver)
+                    )));
                 }
+                return Ok(());
+            }
+            let mapped_target = if let ObjectClass::Arguments(Some(mapped)) = &receiver_object.class
+            {
+                mapped
+                    .slot_for(key)
+                    .map(|(_, slot)| (mapped.scope.clone(), slot))
+            } else {
+                None
+            };
+            if let Some(Slot::Data(existing)) = receiver_object.slot_mut(key) {
+                match existing {
+                    Value::Binding(cell) => *cell.borrow_mut() = value.clone(),
+                    _ => *existing = value.clone(),
+                }
+            }
+            drop(receiver_object);
+            if let Some((scope, slot)) = mapped_target {
+                scope.borrow_mut().slots[slot as usize] = value;
             }
             return Ok(());
         }
@@ -1823,7 +1986,101 @@ impl ScriptRuntime {
             return Ok(());
         }
         receiver_object.define(key.to_string(), Property::data(value));
+        drop(receiver_object);
+        if ObjectHandle::ptr_eq(&receiver_handle, &self.intrinsics.array_prototype) {
+            self.sync_array_prototype_length(key);
+        }
         Ok(())
+    }
+
+    // integer-indexed exotic [[Set]] with arbitrary receiver
+    pub(super) fn typed_set_with_receiver(
+        &mut self,
+        array: &TypedArrayHandle,
+        key: &str,
+        value: Value,
+        receiver: &Value,
+    ) -> Result<bool, ScriptError> {
+        if let Some(number) = super::typed::canonical_numeric_index(key) {
+            let same = matches!(receiver, Value::TypedArray(other) if Rc::ptr_eq(array, other));
+            if same {
+                if self.is_immutable_buffer(&array.borrow().buffer) {
+                    return Ok(false);
+                }
+                let kind = array.borrow().kind;
+                let converted = self.typed_element_value(kind, value)?;
+                let borrowed = array.borrow();
+                if let Some(index) = super::typed::valid_index(&borrowed, number) {
+                    super::typed::write_element(&borrowed, index, &converted);
+                }
+                return Ok(true);
+            }
+            if super::typed::valid_index(&array.borrow(), number).is_none() {
+                return Ok(true);
+            }
+            if self.is_immutable_buffer(&array.borrow().buffer) {
+                return Ok(false);
+            }
+            if is_primitive(receiver) {
+                return Ok(false);
+            }
+            let existing = self.own_property_of(receiver, key)?;
+            let create = match existing {
+                Some(prop) => {
+                    if matches!(prop.slot, Slot::Accessor(_)) || !prop.writable {
+                        return Ok(false);
+                    }
+                    false
+                }
+                None => true,
+            };
+            if let Value::Object(obj) = receiver
+                && let Some(proxy) = super::reflect::proxy_of(obj)
+            {
+                let mut entries = vec![("value".to_string(), value)];
+                if create {
+                    for attr in ["writable", "enumerable", "configurable"] {
+                        entries.push((attr.to_string(), Value::Bool(true)));
+                    }
+                }
+                let descriptor = self.object_from_entries(entries);
+                return self.proxy_define(&proxy, key, &descriptor);
+            }
+            let present = if create {
+                [true, true, true, true, false, false]
+            } else {
+                [false, false, true, false, false, false]
+            };
+            return match self.apply_property_descriptor(
+                receiver,
+                key.to_string(),
+                Property::data(value),
+                present,
+            ) {
+                Ok(()) => Ok(true),
+                Err(error) => {
+                    let thrown = self.take_thrown(error);
+                    let is_type_error = matches!(&thrown, Value::Object(object) if object.borrow().prototype_or(&self.intrinsics).is_some_and(|prototype| ObjectHandle::ptr_eq(&prototype, &self.intrinsics.type_error_prototype)));
+                    if is_type_error {
+                        Ok(false)
+                    } else {
+                        Err(self.throw_value(thrown))
+                    }
+                }
+            };
+        }
+        match self.ordinary_set(super::typed_object(array), key, value, receiver, true) {
+            Ok(()) => Ok(true),
+            Err(error) => {
+                let thrown = self.take_thrown(error);
+                let is_type_error = matches!(&thrown, Value::Object(object) if object.borrow().prototype_or(&self.intrinsics).is_some_and(|prototype| ObjectHandle::ptr_eq(&prototype, &self.intrinsics.type_error_prototype)));
+                if is_type_error {
+                    Ok(false)
+                } else {
+                    Err(self.throw_value(thrown))
+                }
+            }
+        }
     }
 
     pub(super) fn get_index(&mut self, object: &Value, key: Value) -> Result<Value, ScriptError> {
@@ -1922,7 +2179,7 @@ impl ScriptRuntime {
             && number.fract() == 0.0
         {
             match object {
-                Value::Array(array) => {
+                Value::Array(array) if number < 4_294_967_295.0 => {
                     let index = runtime_array_index(&Value::Number(number))?;
                     // an index only needs the named-property path when the array has some
                     if !array.borrow().properties().is_empty()
@@ -1935,6 +2192,30 @@ impl ScriptRuntime {
                     {
                         return Ok(());
                     }
+                    let custom_proto = array
+                        .borrow()
+                        .extra
+                        .as_ref()
+                        .is_some_and(|extra| extra.prototype.is_some());
+                    let dirty_protos = custom_proto
+                        || !self
+                            .array_protos_clean(unsafe { &*super::heap::heap_ptr(self.heap_id) });
+                    if dirty_protos {
+                        let present = array
+                            .borrow()
+                            .get(index)
+                            .is_some_and(|v| !matches!(v, Value::Uninitialized));
+                        if !present
+                            && self.array_inherited_set(
+                                object,
+                                &index.to_string(),
+                                &value,
+                                strict,
+                            )?
+                        {
+                            return Ok(());
+                        }
+                    }
                     if let Some(refusal) = array_write_refusal(array, index) {
                         return if strict {
                             Err(self.type_error(refusal))
@@ -1944,7 +2225,17 @@ impl ScriptRuntime {
                     }
                     return set_array_element(array, index, value);
                 }
-                Value::TypedArray(array) => return self.typed_set(array, number as usize, value),
+                Value::TypedArray(array) => {
+                    if self.is_immutable_buffer(&array.borrow().buffer) {
+                        if strict {
+                            return Err(self.type_error(
+                                "Cannot assign to read only property of an immutable typed array",
+                            ));
+                        }
+                        return Ok(());
+                    }
+                    return self.typed_set(array, number as usize, value);
+                }
                 _ => {}
             }
         }
@@ -2003,7 +2294,13 @@ impl ScriptRuntime {
                 match configurable {
                     None => Ok(true),
                     Some(true) => {
-                        object.borrow_mut().remove(key);
+                        let mut borrowed = object.borrow_mut();
+                        borrowed.remove(key);
+                        if let ObjectClass::Arguments(Some(mapped)) = &mut borrowed.class
+                            && let Some((idx, _)) = mapped.slot_for(key)
+                        {
+                            mapped.slots[idx] = None;
+                        }
                         Ok(true)
                     }
                     Some(false) if strict => Err(self.type_error(format!(
@@ -2069,6 +2366,9 @@ impl ScriptRuntime {
                 Ok(true)
             }
             Value::Window => {
+                if key.starts_with(GLOBAL_LEXICAL_PREFIX) {
+                    return Ok(true);
+                }
                 let mut global = self.global.borrow_mut();
                 if global
                     .accessors
@@ -2113,6 +2413,21 @@ impl ScriptRuntime {
                         current = borrowed.prototype_or(&self.intrinsics);
                         continue;
                     }
+                    if let ObjectClass::TypedArrayProto(array) = &borrowed.class {
+                        if let Some(number) = super::typed::canonical_numeric_index(key) {
+                            return Ok(super::typed::valid_index(&array.borrow(), number).is_some());
+                        }
+                        if array
+                            .borrow()
+                            .object
+                            .as_ref()
+                            .is_some_and(|obj| obj.borrow().contains_key(key))
+                        {
+                            return Ok(true);
+                        }
+                        current = borrowed.prototype_or(&self.intrinsics);
+                        continue;
+                    }
                     if borrowed.contains_key(key) || exotic_own(&borrowed, key).is_some() {
                         return Ok(true);
                     }
@@ -2138,11 +2453,20 @@ impl ScriptRuntime {
                         .borrow()
                         .get(index as usize)
                         .is_some_and(|value| !matches!(value, Value::Uninitialized));
-                    return Ok(own || self.inherits(target, key));
+                    if own {
+                        return Ok(true);
+                    }
+                    return match self.prototype_of(target) {
+                        Some(proto) => self.has_property(&Value::Object(proto), key),
+                        None => Ok(false),
+                    };
                 }
                 self.host_has(target, key)
             }
             Value::Window => {
+                if key.starts_with(GLOBAL_LEXICAL_PREFIX) {
+                    return Ok(false);
+                }
                 let own = {
                     let global = self.global.borrow();
                     global.values.contains_key(key) || global.accessors.contains_key(key)
@@ -2173,6 +2497,18 @@ impl ScriptRuntime {
                 {
                     return true;
                 }
+            } else if let ObjectClass::TypedArrayProto(array) = &borrowed.class {
+                if let Some(number) = super::typed::canonical_numeric_index(key) {
+                    return super::typed::valid_index(&array.borrow(), number).is_some();
+                }
+                if array
+                    .borrow()
+                    .object
+                    .as_ref()
+                    .is_some_and(|obj| obj.borrow().contains_key(key))
+                {
+                    return true;
+                }
             } else if borrowed.contains_key(key) {
                 return true;
             }
@@ -2199,20 +2535,14 @@ impl ScriptRuntime {
         }
     }
 
-    pub(super) fn get_super(
-        &mut self,
-        home: &Value,
-        this: &Value,
-        key: &str,
-    ) -> Result<Value, ScriptError> {
+    pub(super) fn super_base(&mut self, home: &Value) -> Result<Value, ScriptError> {
         let Value::Object(home) = home else {
             return Err(self.reference_error("'super' keyword unexpected here"));
         };
-        let prototype = home.borrow().prototype_or(&self.intrinsics);
-        match prototype {
-            Some(prototype) => self.ordinary_get(prototype, key, this),
-            None => Ok(Value::Undefined),
-        }
+        Ok(match home.borrow().prototype_or(&self.intrinsics) {
+            Some(proto) => Value::Object(proto),
+            None => Value::Null,
+        })
     }
 
     pub(super) fn get_private(&mut self, object: &Value, key: &str) -> Result<Value, ScriptError> {
@@ -2327,7 +2657,7 @@ impl ScriptRuntime {
         &mut self,
         source: &Value,
     ) -> Result<Vec<(String, Value)>, ScriptError> {
-        self.enumerable_own_properties(source, true)
+        self.enumerable_own_properties(source, true, true)
     }
 
     // keys alone are read without calling getters, as Object.keys does
@@ -2335,9 +2665,14 @@ impl ScriptRuntime {
         &mut self,
         source: &Value,
         with_values: bool,
+        include_symbols: bool,
     ) -> Result<Vec<(String, Value)>, ScriptError> {
         if let Some(object) = self.wrapper_object(source) {
-            return self.enumerable_own_properties(&Value::Object(object), with_values);
+            return self.enumerable_own_properties(
+                &Value::Object(object),
+                with_values,
+                include_symbols,
+            );
         }
         match source {
             Value::Object(object) if super::reflect::proxy_of(object).is_some() => {
@@ -2345,6 +2680,9 @@ impl ScriptRuntime {
                 let keys = self.proxy_own_keys(&proxy)?;
                 let mut entries = Vec::new();
                 for key in keys {
+                    if !include_symbols && super::object::is_symbol_key(&key) {
+                        continue;
+                    }
                     let enumerable = self
                         .proxy_own_property(&proxy, &key)?
                         .is_some_and(|property| property.enumerable);
@@ -2368,7 +2706,7 @@ impl ScriptRuntime {
                             (0..super::strings::utf16_length(text)).map(|index| index.to_string()),
                         );
                     }
-                    borrowed.collect_enumerable_keys(true, &mut keys);
+                    borrowed.collect_enumerable_keys(include_symbols, &mut keys);
                     keys
                 };
                 if keys.len() > MAX_RUNTIME_OBJECT_PROPERTIES {
@@ -2390,8 +2728,13 @@ impl ScriptRuntime {
             // an array with named properties or set-apart elements answers through its keys
             // and descriptors; a plain list of elements takes the quick path below
             Value::Array(array) if !array.borrow().properties().is_empty() => {
+                let keys = if include_symbols {
+                    self.all_own_property_keys(source)?
+                } else {
+                    self.own_property_keys(source, false)?
+                };
                 let mut entries = Vec::new();
-                for key in self.own_property_keys(source, false)? {
+                for key in keys {
                     if !self
                         .own_property_of(source, &key)?
                         .is_some_and(|property| property.enumerable)
@@ -2408,8 +2751,13 @@ impl ScriptRuntime {
                 Ok(entries)
             }
             Value::Window => {
+                let keys = if include_symbols {
+                    self.all_own_property_keys(source)?
+                } else {
+                    self.own_property_keys(source, false)?
+                };
                 let mut entries = Vec::new();
-                for key in self.own_property_keys(source, false)? {
+                for key in keys {
                     if !self
                         .own_property_of(source, &key)?
                         .is_some_and(|property| property.enumerable)
@@ -2440,7 +2788,11 @@ impl ScriptRuntime {
                 };
                 if array.borrow().object.is_some() {
                     let object = Value::Object(super::typed_object(array));
-                    entries.extend(self.enumerable_own_properties(&object, with_values)?);
+                    entries.extend(self.enumerable_own_properties(
+                        &object,
+                        with_values,
+                        include_symbols,
+                    )?);
                 }
                 Ok(entries)
             }
@@ -2454,7 +2806,7 @@ impl ScriptRuntime {
         value: &Value,
     ) -> Result<Vec<String>, ScriptError> {
         Ok(self
-            .enumerable_own_properties(value, false)?
+            .enumerable_own_properties(value, false, false)?
             .into_iter()
             .map(|(key, _)| key)
             .filter(|key| !super::object::is_symbol_key(key))
@@ -2482,7 +2834,9 @@ impl ScriptRuntime {
                     if borrowed.has_enumerable()
                         || matches!(
                             borrowed.class,
-                            ObjectClass::String(_) | ObjectClass::ArrayProto(_)
+                            ObjectClass::String(_)
+                                | ObjectClass::ArrayProto(_)
+                                | ObjectClass::TypedArrayProto(_)
                         )
                     {
                         proto_has_enumerable = true;
@@ -2508,6 +2862,45 @@ impl ScriptRuntime {
                     let borrowed = object.borrow();
                     if let ObjectClass::ArrayProto(array) = &borrowed.class {
                         Self::collect_array_for_in_keys(array, &mut seen, &mut keys);
+                        current = borrowed.prototype_or(&self.intrinsics);
+                        continue;
+                    }
+                    if let ObjectClass::TypedArrayProto(array) = &borrowed.class {
+                        Self::collect_typed_for_in_keys(array, &mut seen, &mut keys);
+                        current = borrowed.prototype_or(&self.intrinsics);
+                        continue;
+                    }
+                    if let ObjectClass::String(text) = &borrowed.class {
+                        for index in 0..super::strings::utf16_length(text) {
+                            let key = index.to_string();
+                            if seen.insert(key.clone()) {
+                                keys.push(key);
+                            }
+                        }
+                    }
+                    borrowed.visit_for_in_keys(|key, enumerable| {
+                        if seen.insert(key.to_string()) && enumerable {
+                            keys.push(key.to_string());
+                        }
+                    });
+                    current = borrowed.prototype_or(&self.intrinsics);
+                }
+                Ok(keys)
+            }
+            Value::TypedArray(array) => {
+                let mut seen = HashSet::default();
+                let mut keys = Vec::new();
+                Self::collect_typed_for_in_keys(array, &mut seen, &mut keys);
+                let mut current = self.prototype_of(value);
+                while let Some(object) = current {
+                    let borrowed = object.borrow();
+                    if let ObjectClass::ArrayProto(proto_array) = &borrowed.class {
+                        Self::collect_array_for_in_keys(proto_array, &mut seen, &mut keys);
+                        current = borrowed.prototype_or(&self.intrinsics);
+                        continue;
+                    }
+                    if let ObjectClass::TypedArrayProto(proto_array) = &borrowed.class {
+                        Self::collect_typed_for_in_keys(proto_array, &mut seen, &mut keys);
                         current = borrowed.prototype_or(&self.intrinsics);
                         continue;
                     }
@@ -2540,6 +2933,11 @@ impl ScriptRuntime {
                         current = borrowed.prototype_or(&self.intrinsics);
                         continue;
                     }
+                    if let ObjectClass::TypedArrayProto(proto_array) = &borrowed.class {
+                        Self::collect_typed_for_in_keys(proto_array, &mut seen, &mut keys);
+                        current = borrowed.prototype_or(&self.intrinsics);
+                        continue;
+                    }
                     if let ObjectClass::String(text) = &borrowed.class {
                         for index in 0..super::strings::utf16_length(text) {
                             let key = index.to_string();
@@ -2557,11 +2955,55 @@ impl ScriptRuntime {
                 }
                 Ok(keys)
             }
+            Value::Window => {
+                let mut seen = HashSet::default();
+                let mut keys = Vec::new();
+                for key in self.own_enumerable_keys(value)? {
+                    if seen.insert(key.clone()) {
+                        keys.push(key);
+                    }
+                }
+                for key in self.own_property_keys(value, false)? {
+                    seen.insert(key);
+                }
+                let mut current = self.prototype_of(value);
+                while let Some(object) = current {
+                    let borrowed = object.borrow();
+                    borrowed.visit_for_in_keys(|key, enumerable| {
+                        if seen.insert(key.to_string()) && enumerable {
+                            keys.push(key.to_string());
+                        }
+                    });
+                    current = borrowed.prototype_or(&self.intrinsics);
+                }
+                Ok(keys)
+            }
             Value::Undefined | Value::Null => Ok(Vec::new()),
             other => Ok(enumerable_object_properties(other.clone())?
                 .into_iter()
                 .map(|(key, _)| key)
                 .collect()),
+        }
+    }
+
+    fn collect_typed_for_in_keys(
+        array: &TypedArrayHandle,
+        seen: &mut HashSet<String>,
+        keys: &mut Vec<String>,
+    ) {
+        let count = super::typed::element_count(&array.borrow());
+        for index in 0..count {
+            let key = index.to_string();
+            if seen.insert(key.clone()) {
+                keys.push(key);
+            }
+        }
+        if let Some(object) = array.borrow().object.clone() {
+            object.borrow().visit_for_in_keys(|key, enumerable| {
+                if seen.insert(key.to_string()) && enumerable {
+                    keys.push(key.to_string());
+                }
+            });
         }
     }
 
@@ -2631,11 +3073,45 @@ impl ScriptRuntime {
         }
     }
 
-    pub(super) fn arguments_object(&mut self, arguments: Vec<Value>) -> Value {
+    fn sloppy_caller_of(&self, receiver: &Value) -> Value {
+        let Value::Object(target) = receiver else {
+            return Value::Null;
+        };
+        let mut found = false;
+        for frame in self.frames.iter().rev() {
+            if frame.is_eval() {
+                continue;
+            }
+            let func = frame.function_value(&self.vm_stack);
+            if !found {
+                if matches!(func, Value::Object(ref obj) if ObjectHandle::ptr_eq(obj, target)) {
+                    found = true;
+                }
+            } else {
+                return if is_sloppy_normal_function(&func) {
+                    func
+                } else {
+                    Value::Null
+                };
+            }
+        }
+        Value::Null
+    }
+
+    pub(super) fn arguments_object(
+        &mut self,
+        arguments: Vec<Value>,
+        callee: Option<Value>,
+        mapped: Option<super::object::MappedArguments>,
+    ) -> Value {
+        let has_mapping = mapped.is_some();
         let mut object = JsObject::with_prototype(
             Some(self.intrinsics.object_prototype.clone()),
-            ObjectClass::Arguments,
+            ObjectClass::Arguments(mapped.map(Box::new)),
         );
+        if has_mapping {
+            object.disable_ic();
+        }
         let length = arguments.len();
         for (index, value) in arguments.into_iter().enumerate() {
             object.define(index.to_string(), Property::data(value));
@@ -2648,6 +3124,21 @@ impl ScriptRuntime {
             "@@iterator".to_string(),
             Property::hidden(self.intrinsics.array_values.clone()),
         );
+        match callee {
+            Some(callee) => object.define("callee".to_string(), Property::hidden(callee)),
+            None => object.define(
+                "callee".to_string(),
+                Property {
+                    slot: Slot::accessor(
+                        Some(self.intrinsics.throw_type_error.clone()),
+                        Some(self.intrinsics.throw_type_error.clone()),
+                    ),
+                    enumerable: false,
+                    writable: false,
+                    configurable: false,
+                },
+            ),
+        }
         Value::Object(new_object(object))
     }
 
@@ -2673,8 +3164,22 @@ impl ScriptRuntime {
             .collect();
         let strings = Self::new_array(cooked);
         let raw = Self::new_array(raw);
+        if let Value::Array(raw_array) = &raw {
+            raw_array.borrow_mut().extra_mut().integrity = super::Integrity::Frozen;
+        }
         if let Value::Array(array) = &strings {
-            self.set_array_expando(array, "raw", raw);
+            let mut borrowed = array.borrow_mut();
+            let extra = borrowed.extra_mut();
+            extra.properties.push((
+                "raw".to_string(),
+                Property {
+                    slot: Slot::Data(raw),
+                    enumerable: false,
+                    writable: false,
+                    configurable: false,
+                },
+            ));
+            extra.integrity = super::Integrity::Frozen;
         }
         self.template_cache
             .insert(key, (code.clone(), strings.clone()));
@@ -2686,14 +3191,62 @@ impl ScriptRuntime {
         base_url: Option<AppUrl>,
         specifier: Value,
         options: Value,
+        source_phase: bool,
     ) -> Value {
-        let outcome = match base_url {
-            None => Err(runtime_error("dynamic import requires a document URL")),
-            Some(base_url) => {
-                let attributes = Some(&options).filter(|value| !matches!(value, Value::Undefined));
-                self.dynamic_import(base_url, &specifier, attributes)
+        let outcome = (|| -> Result<ModuleNamespace, ScriptError> {
+            let specifier_str = self.coerce_string(specifier)?;
+            let mut type_attribute: Option<Value> = None;
+            if !matches!(options, Value::Undefined) {
+                if is_primitive(&options) {
+                    return Err(self.type_error("import options must be an object"));
+                }
+                let with_val = self.get_property(&options, "with")?;
+                if !matches!(with_val, Value::Undefined) {
+                    if is_primitive(&with_val) {
+                        return Err(self.type_error("import attributes must be an object"));
+                    }
+                    let keys = self.all_own_property_keys(&with_val)?;
+                    for key in keys {
+                        if super::object::is_symbol_key(&key) {
+                            continue;
+                        }
+                        if let Some(prop) = self.own_property_of(&with_val, &key)?
+                            && prop.enumerable
+                        {
+                            let val = self.get_property(&with_val, &key)?;
+                            if !matches!(val, Value::String(_)) {
+                                return Err(
+                                    self.type_error("import attribute value must be a string")
+                                );
+                            }
+                            if key == "type" {
+                                type_attribute = Some(val);
+                            }
+                        }
+                    }
+                }
             }
-        };
+            match base_url {
+                None => Err(runtime_error("dynamic import requires a document URL")),
+                Some(base_url) => {
+                    let specifier_val = Value::String(specifier_str.into());
+                    let normalized = type_attribute.map(|kind| {
+                        let with_obj = self.object_from_entries(vec![("type".to_string(), kind)]);
+                        self.object_from_entries(vec![("with".to_string(), with_obj)])
+                    });
+                    let namespace =
+                        self.dynamic_import(base_url, &specifier_val, normalized.as_ref())?;
+                    if source_phase {
+                        // source text modules have no source phase representation
+                        return Err(self.throw_error(
+                            "SyntaxError",
+                            "source text modules do not have a source phase representation",
+                        ));
+                    }
+                    Ok(namespace)
+                }
+            }
+        })();
         Value::Promise(match outcome {
             Ok(namespace) => {
                 let namespace = self.namespace_object(&namespace);
@@ -2707,7 +3260,7 @@ impl ScriptRuntime {
     }
 
     pub(super) fn namespace_object(&self, namespace: &ModuleNamespace) -> Value {
-        let mut object = JsObject::with_prototype(None, ObjectClass::Ordinary);
+        let mut object = JsObject::with_prototype(None, ObjectClass::ModuleNamespace);
         for (name, value) in &namespace.values {
             object.define(
                 name.clone(),
@@ -2733,6 +3286,19 @@ impl ScriptRuntime {
     }
 
     // ---- globals ----
+
+    pub(super) fn has_global_binding(&self, name: &str) -> bool {
+        {
+            let global = self.global.borrow();
+            if global.lexicals.contains(name)
+                || global.values.contains_key(name)
+                || global.accessors.contains_key(name)
+            {
+                return true;
+            }
+        }
+        self.lookup_global(name).is_some()
+    }
 
     pub(super) fn lookup_global(&self, name: &str) -> Option<Value> {
         if let Some(value) = self.global.borrow().values.get(name) {
@@ -2768,6 +3334,21 @@ impl ScriptRuntime {
     }
 
     pub(super) fn get_global(&mut self, name: &str) -> Result<Value, ScriptError> {
+        let is_lex = {
+            let global = self.global.borrow();
+            !global.lexicals.is_empty() && global.lexicals.contains(name)
+        };
+        if is_lex {
+            let key = global_lexical_key(name);
+            let found = self.global.borrow().values.get(&key).cloned();
+            return match found {
+                Some(Value::Uninitialized) | None => {
+                    Err(self
+                        .reference_error(format!("Cannot access '{name}' before initialization")))
+                }
+                Some(value) => Ok(value.resolve()),
+            };
+        }
         if let Some(value) = self.get_global_accessor(name) {
             return value;
         }
@@ -2785,6 +3366,41 @@ impl ScriptRuntime {
         name: &str,
         value: Value,
         strict: bool,
+    ) -> Result<(), ScriptError> {
+        let is_lex = {
+            let global = self.global.borrow();
+            !global.lexicals.is_empty() && global.lexicals.contains(name)
+        };
+        if is_lex {
+            let key = global_lexical_key(name);
+            let existing = self.global.borrow().values.get(&key).cloned();
+            return match existing {
+                Some(Value::Uninitialized) | None => {
+                    Err(self
+                        .reference_error(format!("Cannot access '{name}' before initialization")))
+                }
+                Some(Value::ConstBinding(_)) => {
+                    Err(self.type_error(format!("Assignment to constant variable '{name}'")))
+                }
+                Some(Value::Binding(cell)) => {
+                    *cell.borrow_mut() = value;
+                    Ok(())
+                }
+                Some(_) => {
+                    self.global.borrow_mut().values.insert(key, value);
+                    Ok(())
+                }
+            };
+        }
+        self.set_global_property(name, value, strict, false)
+    }
+
+    fn set_global_property(
+        &mut self,
+        name: &str,
+        value: Value,
+        strict: bool,
+        allow_create: bool,
     ) -> Result<(), ScriptError> {
         if name == "location" {
             self.request_location_navigation(value.string_value(), false);
@@ -2821,6 +3437,9 @@ impl ScriptRuntime {
         }
         let existing = self.global.borrow().values.get(name).cloned();
         match existing {
+            Some(Value::Uninitialized) => {
+                Err(self.reference_error(format!("Cannot access '{name}' before initialization")))
+            }
             Some(Value::Binding(cell)) => {
                 *cell.borrow_mut() = value;
                 Ok(())
@@ -2835,7 +3454,7 @@ impl ScriptRuntime {
                     .insert(name.to_string(), value);
                 Ok(())
             }
-            None if strict && self.member(Value::Window, name).is_err() => {
+            None if strict && !allow_create && self.member(Value::Window, name).is_err() => {
                 Err(self.reference_error(format!("{name} is not defined")))
             }
             None => {
@@ -2874,7 +3493,13 @@ impl ScriptRuntime {
                 array: array.clone(),
                 index: 0,
             }),
-            Value::Array(_) | Value::Object(_) => {
+            Value::Array(_)
+            | Value::Object(_)
+            | Value::TypedArray(_)
+            | Value::Bool(_)
+            | Value::Number(_)
+            | Value::Symbol(_)
+            | Value::BigInt(_) => {
                 let method = self.get_property(&value, "@@iterator")?;
                 if !is_callable(&method) {
                     return Err(self.not_iterable(callsite, &value));
@@ -2927,7 +3552,7 @@ impl ScriptRuntime {
     }
 
     pub(super) fn get_async_iterator(&mut self, value: Value) -> Result<Value, ScriptError> {
-        if matches!(value, Value::Object(_)) {
+        if !matches!(value, Value::Undefined | Value::Null) {
             let method = self.get_property(&value, "@@asyncIterator")?;
             if !matches!(method, Value::Undefined | Value::Null) {
                 if !is_callable(&method) {
@@ -3022,14 +3647,27 @@ impl ScriptRuntime {
                 _ => None,
             }
         };
-        match stepped {
-            Some(Value::Promise(promise)) => {
-                let wrap = Value::builtin(Builtin::native(Native::IterResultWrap(false)));
-                self.promise_then(promise, Some(&wrap), None)
+        let (done, value) = match stepped {
+            Some(value) => (false, value),
+            None => (true, Value::Undefined),
+        };
+        let value_wrapper = match self.promise_resolve_intrinsic(value) {
+            Ok(Value::Promise(promise)) => promise,
+            Ok(other) => self.fulfilled_promise(other),
+            Err(error) => {
+                let reason = self.take_thrown(error);
+                if !done {
+                    let saved = self.pending_exception.take();
+                    if self.iterator_close(iterator).is_err() {
+                        self.pending_exception = None;
+                    }
+                    self.pending_exception = saved;
+                }
+                return Ok(Value::Promise(self.rejected_promise_value(reason)));
             }
-            Some(value) => Ok(self.iterator_result(value, false)),
-            None => Ok(self.iterator_result(Value::Undefined, true)),
-        }
+        };
+        let wrap = Value::builtin(Builtin::native(Native::IterResultWrap(done)));
+        self.promise_then(value_wrapper, Some(&wrap), None)
     }
 
     // one step of a synchronous yield*, forwarding next, throw or return to the inner iterator
@@ -3080,13 +3718,30 @@ impl ScriptRuntime {
         if is_primitive(&result) {
             return Err(self.type_error("iterator result is not an object"));
         }
-        let done = self.get_property(&result, "done")?.truthy();
+        let done = is_truthy(&self.get_property(&result, "done")?);
+        if !done {
+            return Ok(DelegateResult::YieldRaw(result));
+        }
         let value = self.get_property(&result, "value")?;
-        Ok(match (done, mode) {
-            (false, _) => DelegateResult::Yielded(value),
-            (true, ResumeMode::Return) => DelegateResult::Returned(value),
-            (true, _) => DelegateResult::Done(value),
+        Ok(match mode {
+            ResumeMode::Return => DelegateResult::Returned(value),
+            _ => DelegateResult::Done(value),
         })
+    }
+
+    fn wrap_iter_result_promise(&mut self, value: Value, done: bool) -> Result<Value, ScriptError> {
+        let promise = self.promise_resolve(value)?;
+        let wrap = Value::builtin(Builtin::native(Native::IterResultWrap(done)));
+        self.promise_then(promise, Some(&wrap), None)
+    }
+
+    fn async_from_sync_continuation(&mut self, result: Value) -> Result<Value, ScriptError> {
+        if is_primitive(&result) {
+            return Err(self.type_error("iterator result is not an object"));
+        }
+        let done = is_truthy(&self.get_property(&result, "done")?);
+        let value = self.get_property(&result, "value")?;
+        self.wrap_iter_result_promise(value, done)
     }
 
     // the async form of a yield* step: calls the method and leaves its promise to be awaited
@@ -3099,36 +3754,49 @@ impl ScriptRuntime {
         let Value::VmIterator(state) = iterator else {
             return Err(self.type_error("yield* needs an async iterator"));
         };
-        let object = match &*state.borrow() {
-            VmIterator::Object { iterator, next } => Some((iterator.clone(), next.clone())),
-            _ => None,
+        let (object, from_sync) = match &*state.borrow() {
+            VmIterator::Object { iterator, next } => {
+                (Some((iterator.clone(), next.clone())), false)
+            }
+            VmIterator::AsyncFromSync(inner) => match &**inner {
+                VmIterator::Object { iterator, next } => {
+                    (Some((iterator.clone(), next.clone())), true)
+                }
+                _ => (None, true),
+            },
+            _ => (None, false),
         };
         let Some((target, next)) = object else {
             return match mode {
                 ResumeMode::Next => self.async_iterator_next(iterator),
-                ResumeMode::Return => Ok(self.iterator_result(sent, true)),
+                ResumeMode::Return => self.wrap_iter_result_promise(sent, true),
                 ResumeMode::Throw => {
                     Err(self.type_error("The iterator does not provide a 'throw' method"))
                 }
             };
         };
-        match mode {
-            ResumeMode::Next => self.call_function(next, target, vec![sent]),
+        let result = match mode {
+            ResumeMode::Next => self.call_function(next, target, vec![sent])?,
             ResumeMode::Throw => {
                 let method = self.get_property(&target, "throw")?;
                 if matches!(method, Value::Undefined | Value::Null) {
                     self.iterator_close(iterator)?;
                     return Err(self.type_error("The iterator does not provide a 'throw' method"));
                 }
-                self.call_function(method, target, vec![sent])
+                self.call_function(method, target, vec![sent])?
             }
             ResumeMode::Return => {
                 let method = self.get_property(&target, "return")?;
                 if matches!(method, Value::Undefined | Value::Null) {
-                    return Ok(self.iterator_result(sent, true));
+                    return self.wrap_iter_result_promise(sent, true);
                 }
-                self.call_function(method, target, vec![sent])
+                self.call_function(method, target, vec![sent])?
             }
+        };
+        if from_sync {
+            self.async_from_sync_continuation(result)
+        } else {
+            Ok(result)
         }
     }
 
@@ -3156,7 +3824,10 @@ impl ScriptRuntime {
     // whether an array still iterates through the built-in values(), so its elements can be
     // read directly instead of through a replaced Symbol.iterator
     pub(super) fn iterates_plainly(&mut self, value: &Value) -> Result<bool, ScriptError> {
-        if !matches!(value, Value::Array(_)) {
+        let Value::Array(array) = value else {
+            return Ok(false);
+        };
+        if !array.borrow().properties().is_empty() {
             return Ok(false);
         }
         let method = self.get_property(value, "@@iterator")?;
@@ -3244,15 +3915,35 @@ fn step_state(
         }
     };
     let (iterator, next) = object;
-    let result = runtime.call_function(next, iterator, Vec::new())?;
+    let result = match runtime.call_function(next, iterator, Vec::new()) {
+        Ok(result) => result,
+        Err(error) => {
+            *state.borrow_mut() = VmIterator::Done;
+            return Err(error);
+        }
+    };
     if is_primitive(&result) {
+        *state.borrow_mut() = VmIterator::Done;
         return Err(runtime.type_error("iterator result is not an object"));
     }
-    if runtime.get_property(&result, "done")?.truthy() {
+    let done = match runtime.get_property(&result, "done") {
+        Ok(value) => is_truthy(&value),
+        Err(error) => {
+            *state.borrow_mut() = VmIterator::Done;
+            return Err(error);
+        }
+    };
+    if done {
         *state.borrow_mut() = VmIterator::Done;
         return Ok(None);
     }
-    runtime.get_property(&result, "value").map(Some)
+    match runtime.get_property(&result, "value") {
+        Ok(value) => Ok(Some(value)),
+        Err(error) => {
+            *state.borrow_mut() = VmIterator::Done;
+            Err(error)
+        }
+    }
 }
 
 // own properties computed from an object's internal slot rather than stored
@@ -3277,6 +3968,20 @@ fn receiver_label(value: &Value) -> String {
         },
         Value::Array(_) => "array".to_string(),
         other => other.string_value(),
+    }
+}
+
+pub(super) const GLOBAL_LEXICAL_PREFIX: &str = "\0lex:";
+
+pub(super) fn global_lexical_key(name: &str) -> String {
+    format!("{GLOBAL_LEXICAL_PREFIX}{name}")
+}
+
+#[inline(always)]
+pub(super) fn is_truthy(value: &Value) -> bool {
+    match value {
+        Value::BigInt(number) => !number.is_zero(),
+        other => other.truthy(),
     }
 }
 

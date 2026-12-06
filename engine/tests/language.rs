@@ -1,4 +1,4 @@
-use ceri_engine::{Document, ScriptRuntime};
+use ceri_engine::{APP_ORIGIN, AppUrl, Document, ResourceBundle, ScriptRuntime};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -2656,4 +2656,337 @@ fn documents_import_and_adopt_nodes() {
             "NotSupportedError\nNotSupportedError\ntrue",
         ),
     ]);
+}
+
+#[test]
+fn with_proxy_and_binding_resolution_follow_the_specification() {
+    check(&[
+        (
+            "strict with read throws when deleted during unscopables lookup",
+            r#"
+            const obj = {
+              x: 1,
+              get [Symbol.unscopables]() {
+                delete obj.x;
+                return {};
+              }
+            };
+            const fn = Function("obj", "with (obj) { return (function () { 'use strict'; return x; })(); }");
+            try {
+              fn(obj);
+              console.log("no throw");
+            } catch (e) {
+              console.log(e instanceof ReferenceError);
+            }
+            "#,
+            "true",
+        ),
+        (
+            "with proxy get binding checks has twice before reading",
+            r#"
+            const log = [];
+            const target = { x: 42 };
+            const proxy = new Proxy(target, {
+              has(t, k) { log.push("has:" + String(k)); return k in t; },
+              get(t, k, r) { log.push("get:" + String(k)); return Reflect.get(t, k, r); }
+            });
+            function read() { with (proxy) { return x; } }
+            console.log(read());
+            console.log(log.join(","));
+            "#,
+            "42\nhas:x,get:Symbol(Symbol.unscopables),has:x,get:x",
+        ),
+        (
+            "var inside with resolves binding before evaluating initializer",
+            r#"
+            var x = "outer";
+            const env = { x: "inner" };
+            with (env) {
+              var x = (delete env.x, "value");
+            }
+            console.log(env.x, x);
+            "#,
+            "value outer",
+        ),
+    ]);
+}
+
+#[test]
+fn eval_super_primitive_and_global_descriptors_follow_the_specification() {
+    check(&[
+        (
+            "indirect eval creates configurable global var and function bindings",
+            r#"
+            (0, eval)("var indirectVar = 1; function indirectFn() { return 2; }");
+            const d1 = Object.getOwnPropertyDescriptor(globalThis, "indirectVar");
+            const d2 = Object.getOwnPropertyDescriptor(globalThis, "indirectFn");
+            console.log(d1.configurable, d2.configurable, delete globalThis.indirectVar, delete globalThis.indirectFn);
+            "#,
+            "true true true true",
+        ),
+        (
+            "super property assignment evaluates rhs before throwing on null home prototype",
+            r#"
+            const log = [];
+            const obj = {
+              __proto__: null,
+              run() {
+                super.x = (log.push("rhs"), 7);
+              }
+            };
+            try {
+              obj.run();
+            } catch (e) {
+              console.log(e instanceof TypeError, log.join(","));
+            }
+            "#,
+            "true rhs",
+        ),
+        (
+            "primitive set walks prototype proxy",
+            r#"
+            let seen = "";
+            const p = new Proxy({}, {
+              set(t, k, v, r) {
+                seen = String(k) + ":" + v + ":" + typeof r;
+                return true;
+              }
+            });
+            Object.setPrototypeOf(Number.prototype, p);
+            try {
+              (1).missingProp = 9;
+              console.log(seen);
+            } finally {
+              Object.setPrototypeOf(Number.prototype, Object.prototype);
+            }
+            "#,
+            "missingProp:9:number",
+        ),
+        (
+            "defineProperties merges existing global property descriptors",
+            r#"
+            Object.defineProperty(globalThis, "gDescTest", { value: 1, writable: true, enumerable: true, configurable: true });
+            Object.defineProperties(globalThis, { gDescTest: { enumerable: false } });
+            const d = Object.getOwnPropertyDescriptor(globalThis, "gDescTest");
+            console.log(d.value, d.writable, d.enumerable, d.configurable);
+            delete globalThis.gDescTest;
+            "#,
+            "1 true false true",
+        ),
+        (
+            "proxy set on array preserves receiver on prototype setter",
+            r#"
+            let gotReceiver = false;
+            const arr = [];
+            const proto = { set tag(v) { gotReceiver = (this === proxy); } };
+            Object.setPrototypeOf(arr, proto);
+            const proxy = new Proxy(arr, {});
+            proxy.tag = 1;
+            console.log(gotReceiver);
+            "#,
+            "true",
+        ),
+    ]);
+}
+
+#[test]
+fn using_destructuring_and_completion_values_follow_the_specification() {
+    check(&[
+        (
+            "using preserves eval completion value and skips empty async disposal tick",
+            r#"
+            const v = eval("1; { using x = null; 2; }");
+            const ticks = [];
+            (async () => {
+              {
+                if (true) { ticks.push("before-skip"); } else { await using unused = null; }
+              }
+              ticks.push("after-empty");
+              { await using empty = undefined; }
+              ticks.push("after-await-nullish");
+            })();
+            Promise.resolve().then(() => ticks.push("microtask"));
+            setTimeout(() => console.log(v, ticks.join(",")), 0);
+            "#,
+            "2 before-skip,after-empty,microtask,after-await-nullish",
+        ),
+        (
+            "try finally break preserves completion value",
+            r#"
+            console.log(eval("1; L: try { 2; break L; } finally { 3; }"));
+            console.log(eval("1; L: try { 2; } finally { break L; }"));
+            "#,
+            "2\nundefined",
+        ),
+        (
+            "destructuring evaluates target reference before reading source",
+            r#"
+            const log = [];
+            const target = {};
+            const source = { get a() { log.push("get-a"); return 1; } };
+            ({ a: target[(log.push("key-obj"), "k")] } = source);
+            const iter = {
+              [Symbol.iterator]() { return this; },
+              next() { log.push("next"); return { value: 2, done: false }; },
+              return() { log.push("close"); return { done: true }; }
+            };
+            [target[(log.push("key-arr"), "m")]] = iter;
+            console.log(target.k, target.m, log.join(","));
+            "#,
+            "1 2 key-obj,get-a,key-arr,next,close",
+        ),
+        (
+            "for-in array element assignment invokes Array.prototype setter",
+            r#"
+            let called = "";
+            Object.defineProperty(Array.prototype, "0", {
+              set(v) { called = v; },
+              configurable: true,
+            });
+            try {
+              const out = [];
+              for (out[0] in { first: 1 }) {}
+              console.log(called, out.length);
+            } finally {
+              delete Array.prototype[0];
+            }
+            "#,
+            "first 0",
+        ),
+    ]);
+}
+
+#[test]
+fn regexp_surrogates_and_unicode_properties_follow_the_specification() {
+    check(&[
+        (
+            "non-unicode astral surrogate patterns and classes compile and match",
+            r#"
+            console.log(/𠮷/.test("𠮷"), /[𠮷]/.test("𠮷"), /[𠮷]/u.test("𠮷"));
+            "#,
+            "true true true",
+        ),
+        (
+            "unicode script han property works under u and v flags",
+            r#"
+            console.log(/\p{Script=Han}/u.test("漢"), /\p{sc=Han}/v.test("字"), /\p{scx=Han}/v.test("a"));
+            "#,
+            "true true false",
+        ),
+    ]);
+}
+
+#[test]
+fn async_generators_and_for_await_of_follow_the_specification() {
+    check(&[
+        (
+            "async generator return unwraps thenables and implicit return skips extra tick",
+            r#"
+            const log = [];
+            async function* gen() {
+              yield 1;
+            }
+            (async () => {
+              const g = gen();
+              log.push((await g.next()).value);
+              const res = await g.return({ then(resolve) { log.push("then"); resolve(99); } });
+              log.push(res.done, res.value);
+              console.log(log.join(","));
+            })();
+            "#,
+            "1,then,true,99",
+        ),
+        (
+            "for-await-of closes sync iterator on async generator destructuring return",
+            r#"
+            let closed = 0;
+            const iter = {
+              [Symbol.iterator]() { return this; },
+              next() { return { value: 1, done: false }; },
+              return() { closed++; return { done: true }; }
+            };
+            async function* ag([x]) {
+              yield x;
+            }
+            (async () => {
+              const g = ag(iter);
+              await g.return("stop");
+              console.log(closed);
+            })();
+            "#,
+            "1",
+        ),
+        (
+            "detached array buffer rejects dataview and typedarray access",
+            r#"
+            const ab = new ArrayBuffer(8);
+            const dv = new DataView(ab);
+            const ta = new Uint8Array(ab);
+            const moved = ab.transfer(0);
+            let dvThrew = false;
+            try { dv.getUint8(0); } catch (e) { dvThrew = e instanceof TypeError; }
+            console.log(ab.detached, ab.byteLength, ta.length, moved.byteLength, dvThrew);
+            "#,
+            "true 0 0 0 true",
+        ),
+    ]);
+}
+
+#[test]
+fn module_namespace_exotic_operations_follow_the_specification() {
+    let document = Document::parse("<p id='status'></p>").expect("document");
+    let mut bundle = ResourceBundle::default();
+    let origin = AppUrl::parse(&format!("{APP_ORIGIN}/entry.mjs")).expect("entry url");
+    bundle
+        .insert(
+            "/mod.mjs",
+            "application/javascript",
+            b"export const x = 1; export let y = 2;".to_vec(),
+        )
+        .expect("insert module");
+    let mut runtime =
+        ScriptRuntime::with_resources(Rc::new(RefCell::new(document)), bundle, origin);
+    runtime
+        .execute(
+            r#"
+            (async () => {
+              const ns = await import("./mod.mjs", { with: {} });
+              const setOk = Reflect.set(ns, "x", 9);
+              const sameOk = Reflect.defineProperty(ns, "x", { value: 1, writable: true, enumerable: true, configurable: false });
+              const diffOk = Reflect.defineProperty(ns, "x", { value: 9 });
+              const symOk = Reflect.defineProperty(ns, Symbol.toStringTag, { value: "Module" });
+              let srcErr = "";
+              try { await import.source("./mod.mjs"); } catch (e) { srcErr = e.name; }
+              console.log(ns.x, ns.y, setOk, sameOk, diffOk, symOk, srcErr);
+            })();
+            "#,
+        )
+        .expect("dynamic import executes");
+    runtime.advance_time(1000).expect("microtasks drain");
+    assert_eq!(
+        runtime.logs().join("\n"),
+        "1 2 false true false true SyntaxError"
+    );
+}
+
+#[test]
+fn iterator_helpers_chain_deeply_without_stack_overflow() {
+    // runs on a 1 MiB stack to guard against debug stack-frame blowups in vm and call_native
+    let handle = std::thread::Builder::new()
+        .stack_size(1024 * 1024)
+        .spawn(|| {
+            let output = run(r#"
+                let iter = [1, 2, 3, 4, 5, 6].values();
+                for (let i = 0; i < 8; i++) {
+                  iter = iter.map((x) => x + 1).filter((x) => x > 0);
+                }
+                console.log(iter.take(3).toArray().join(","));
+            "#)
+            .expect("deep iterator helper chain should succeed");
+            assert_eq!(output, "9,10,11");
+        })
+        .expect("spawn test thread");
+    handle
+        .join()
+        .expect("thread finished without stack overflow");
 }

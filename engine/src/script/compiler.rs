@@ -157,7 +157,7 @@ pub(super) enum Op {
     // a spread call argument, with the name its source prints as
     ArgumentSpread(u32),
     DefineField(u32),
-    DefineComputed,
+    DefineComputed(bool),
     DefineAccessor {
         getter: bool,
         computed: bool,
@@ -179,6 +179,10 @@ pub(super) enum Op {
     DeleteIndex,
     // [object] -> [object has]: whether a with object answers for the name
     WithHas(u32),
+    // [object] -> [value]: GetBindingValue on a with object
+    WithGet(u32),
+    SuperBase,
+    DeleteSuper,
     GetSuper(u32),
     GetSuperIndex,
     SetSuper(u32),
@@ -195,6 +199,10 @@ pub(super) enum Op {
     // otherwise a plain call
     CallEval(u16),
     CallEvalSpread,
+    TailCallMethod(u16),
+    TailCallMethodSpread,
+    TailCallEval(u16),
+    TailCallEvalSpread,
     New(u16),
     NewSpread,
     SuperCall(u16),
@@ -259,6 +267,7 @@ pub(super) enum Op {
     IterValue,
     IterRest,
     IterClose,
+    IterClosePending,
     IterStep(u32),
     AsyncIterNext,
     IterResultUnpack(u32),
@@ -285,6 +294,14 @@ pub(super) enum Op {
         depth: u16,
         index: u16,
     },
+    // resolves an assignment target binding before rhs evaluation: [] -> [binding_ref]
+    ResolveTarget {
+        name: u32,
+        depth: u16,
+        index: u16,
+    },
+    // pushes Value::Uninitialized to place a function-local lexical binding in its tdz
+    Uninitialized,
     // writes to a binding captured by resolve binding: [binding_ref, value] -> [value]
     PutBinding {
         name: u32,
@@ -302,7 +319,7 @@ pub(super) enum Op {
     // async yield*: [iterator result] -> [iterator value], or the final value at the target
     DelegateUnpack(u32),
     Await,
-    DynamicImport,
+    DynamicImport(bool),
     // fused superinstructions emitted by the post-compile peephole pass
     GetRegProp {
         reg: u16,
@@ -426,6 +443,8 @@ pub(super) struct Code {
     pub(super) simple_params: bool,
     // whether the function makes an arguments object, which reads the call's arguments again
     pub(super) reads_arguments: bool,
+    // slot storing the active derived constructor for inner arrow super() calls
+    pub(super) ctor_slot: Option<u16>,
     // what a direct eval this code makes may use
     pub(super) eval_context: EvalContext,
     // per-site polymorphic inline caches for GetProp and SetProp
@@ -656,6 +675,7 @@ struct FunctionState {
     arguments_slot: Option<u16>,
     new_target_slot: Option<u16>,
     home_slot: Option<u16>,
+    ctor_slot: Option<u16>,
     temps: u16,
     // the slot console and eval scripts keep their statements' completion value in
     completion: Option<Name>,
@@ -670,6 +690,8 @@ struct FunctionState {
     pending_labels: Vec<Name>,
     // async generators await yielded and returned values
     async_generator: bool,
+    // strict non-async non-generator non-constructor functions allow proper tail calls
+    tail_eligible: bool,
     // derived constructors initialize this via super(), so inner arrows must read a mutable slot
     is_derived_constructor: bool,
     // arrow captures lexical this directly on its Closure from the enclosing frame
@@ -702,14 +724,19 @@ impl FunctionState {
                 Op::Class { .. }
                 | Op::CallEval(_)
                 | Op::CallEvalSpread
+                | Op::TailCallEval(_)
+                | Op::TailCallEvalSpread
                 | Op::CloneScope
                 | Op::GetName { .. }
                 | Op::SetName { .. }
                 | Op::ResolveBinding { .. }
+                | Op::ResolveTarget { .. }
                 | Op::PutBinding { .. }
                 | Op::DeleteName { .. }
                 | Op::TypeofName { .. }
-                | Op::CalleeName { .. } => {
+                | Op::CalleeName { .. }
+                | Op::SuperCall(_)
+                | Op::SuperCallSpread => {
                     captures = true;
                     break;
                 }
@@ -795,6 +822,7 @@ impl FunctionState {
             arguments_slot: None,
             new_target_slot: None,
             home_slot: None,
+            ctor_slot: None,
             temps: 0,
             completion: None,
             var_target: None,
@@ -803,6 +831,7 @@ impl FunctionState {
             strict,
             pending_labels: Vec::new(),
             async_generator: false,
+            tail_eligible: false,
             is_derived_constructor: false,
             uses_lexical_this: false,
             overflowed: false,
@@ -1400,6 +1429,12 @@ impl Compiler {
             );
             return Ok(declarations);
         }
+        if !eval_code {
+            for (name, _) in &lexicals {
+                let index = self.name(name);
+                self.emit(Op::DeclareLexical(index));
+            }
+        }
         if self.state().eval_target.is_none() {
             for name in vars {
                 let index = self.name(name);
@@ -1408,10 +1443,6 @@ impl Compiler {
         }
         if eval_code {
             return Ok(lexicals);
-        }
-        for (name, _) in &lexicals {
-            let index = self.name(name);
-            self.emit(Op::DeclareLexical(index));
         }
         Ok(Vec::new())
     }
@@ -1724,12 +1755,17 @@ impl Compiler {
                     Op::GetName { .. }
                     | Op::SetName { .. }
                     | Op::ResolveBinding { .. }
+                    | Op::ResolveTarget { .. }
                     | Op::PutBinding { .. }
                     | Op::TypeofName { .. }
                     | Op::DeleteName { .. }
                     | Op::CalleeName { .. }
                     | Op::CallEval(_)
                     | Op::CallEvalSpread
+                    | Op::TailCallEval(_)
+                    | Op::TailCallEvalSpread
+                    | Op::SuperCall(_)
+                    | Op::SuperCallSpread
                     | Op::Class { .. } => {
                         captures_nothing = false;
                         break;
@@ -1747,7 +1783,8 @@ impl Compiler {
             && state.arguments_slot.is_none()
             && state.this_slot.is_none()
             && state.new_target_slot.is_none()
-            && state.home_slot.is_none();
+            && state.home_slot.is_none()
+            && state.ctor_slot.is_none();
         if uses_regs {
             for op in &ops {
                 let forbids = match op {
@@ -1758,13 +1795,18 @@ impl Compiler {
                     | Op::Class { .. }
                     | Op::CallEval(_)
                     | Op::CallEvalSpread
+                    | Op::TailCallEval(_)
+                    | Op::TailCallEvalSpread
                     | Op::GetName { .. }
                     | Op::SetName { .. }
                     | Op::ResolveBinding { .. }
+                    | Op::ResolveTarget { .. }
                     | Op::PutBinding { .. }
                     | Op::TypeofName { .. }
                     | Op::DeleteName { .. }
                     | Op::CalleeName { .. }
+                    | Op::SuperCall(_)
+                    | Op::SuperCallSpread
                     | Op::InitThisSlot(_)
                     | Op::InitArgumentsSlot(_)
                     | Op::InitNewTargetSlot(_)
@@ -1960,6 +2002,7 @@ impl Compiler {
             self_scope,
             simple_params,
             reads_arguments: state.arguments_slot.is_some(),
+            ctor_slot: state.ctor_slot,
             eval_context: EvalContext::default(),
             ics,
             split_regex_cache,
@@ -2135,7 +2178,7 @@ impl Compiler {
             return self.compile_get_name_direct(name);
         }
         let ends = self.compile_with_lookups(name, &objects, |compiler, index| {
-            compiler.emit(Op::GetProp { name: index, ic: 0 });
+            compiler.emit(Op::WithGet(index));
         })?;
         self.compile_get_name_direct(name)?;
         for end in ends {
@@ -2285,6 +2328,7 @@ impl Compiler {
             Lexical::Arguments => "%arguments",
             Lexical::NewTarget => "%newtarget",
             Lexical::Home => "%home",
+            Lexical::Ctor => "%ctor",
         }
         .into();
         let state = &mut self.functions[owner];
@@ -2295,6 +2339,7 @@ impl Compiler {
             Lexical::Arguments => state.arguments_slot = Some(slot),
             Lexical::NewTarget => state.new_target_slot = Some(slot),
             Lexical::Home => state.home_slot = Some(slot),
+            Lexical::Ctor => state.ctor_slot = Some(slot),
         }
         self.resolve(&name).map(|(depth, index, _)| (depth, index))
     }
@@ -2380,6 +2425,10 @@ impl Compiler {
         }
         for (name, kind) in lexical_declarations(body) {
             self.declare(&name, kind);
+            if let Some((depth, index, _)) = self.resolve(&name) {
+                self.emit(Op::Uninitialized);
+                self.emit(Op::InitLocal { depth, index });
+            }
         }
         for function in &functions {
             let name = function.name.clone().expect("declarations are named");
@@ -2487,7 +2536,9 @@ impl Compiler {
                 | Stmt::ForIn { .. }
                 | Stmt::ForOf { .. }
                 | Stmt::Switch { .. }
-                | Stmt::Try { .. }
+        ) || matches!(
+            statement,
+            Stmt::Try { finalizer, .. } if !is_using_finalizer(finalizer.as_deref())
         ) {
             self.clear_completion()?;
         }
@@ -2499,7 +2550,9 @@ impl Compiler {
             }
             Stmt::Expression(expression) => {
                 self.compile_expression(expression)?;
-                if let Some(slot) = self.state().completion.clone() {
+                if !is_disposal_end_expr(expression)
+                    && let Some(slot) = self.state().completion.clone()
+                {
                     self.compile_set_name(&slot, true)?;
                 }
                 self.emit(Op::Pop);
@@ -2518,6 +2571,27 @@ impl Compiler {
                 for declarator in declarators {
                     match &declarator.init {
                         Some(init) => {
+                            if *kind == DeclarationKind::Var
+                                && let Pattern::Identifier(name) = &declarator.target
+                                && (self.shadowable(name) || !self.with_objects(name).is_empty())
+                            {
+                                let (depth, index, binding_kind) = self.fallback(name);
+                                let name_idx = self.name(name);
+                                self.emit(Op::ResolveTarget {
+                                    name: name_idx,
+                                    depth,
+                                    index,
+                                });
+                                self.compile_named_expression(init, &declarator.target)?;
+                                self.emit(Op::PutBinding {
+                                    name: name_idx,
+                                    depth,
+                                    index,
+                                    kind: binding_kind,
+                                });
+                                self.emit(Op::Pop);
+                                continue;
+                            }
                             self.compile_named_expression(init, &declarator.target)?;
                             // v8 finds the source of a destructured initializer only when the
                             // error's position is where it starts, as with a name or a literal
@@ -2647,13 +2721,21 @@ impl Compiler {
                 }
             }
             Stmt::Return(argument) => {
+                let tail = self.state().tail_eligible
+                    && self.state().handler_depth == 0
+                    && self
+                        .state()
+                        .targets
+                        .iter()
+                        .all(|t| t.iterator != Some(true));
                 match argument {
+                    Some(argument) if tail => self.compile_tail_expression(argument)?,
                     Some(argument) => self.compile_expression(argument)?,
                     None => {
                         self.emit(Op::Undefined);
                     }
                 }
-                if self.state().async_generator {
+                if self.state().async_generator && argument.is_some() {
                     self.emit(Op::Await);
                 }
                 self.emit(Op::Return);
@@ -2800,6 +2882,8 @@ impl Compiler {
             None => {}
         }
         self.push_target(labels, TargetKind::Loop);
+        // the first iteration runs in its own copy so closures in the initializer stay isolated
+        let init_clone = lexical.then(|| self.emit(Op::CloneScope));
         let start = self.here();
         let exit = match test {
             Some(test) => {
@@ -2833,7 +2917,11 @@ impl Compiler {
                             break;
                         }
                     }
-                    Op::Class { .. } | Op::CallEval(_) | Op::CallEvalSpread => {
+                    Op::Class { .. }
+                    | Op::CallEval(_)
+                    | Op::CallEvalSpread
+                    | Op::TailCallEval(_)
+                    | Op::TailCallEvalSpread => {
                         captures = true;
                         break;
                     }
@@ -2842,6 +2930,9 @@ impl Compiler {
             }
             if !captures {
                 state.ops[clone] = Op::Nop;
+                if let Some(init_clone) = init_clone {
+                    state.ops[init_clone] = Op::Nop;
+                }
             }
         }
         self.emit(Op::Jump(start));
@@ -2882,6 +2973,23 @@ impl Compiler {
         }
     }
 
+    fn for_head_tdz(left: &ForHead) -> Vec<(Name, BindingKind)> {
+        let ForHead::Declaration { kind, target } = left else {
+            return Vec::new();
+        };
+        if *kind == DeclarationKind::Var {
+            return Vec::new();
+        }
+        let binding = if *kind == DeclarationKind::Const {
+            BindingKind::Const
+        } else {
+            BindingKind::Let
+        };
+        let mut names = Vec::new();
+        bound_names(target, &mut names);
+        names.into_iter().map(|name| (name, binding)).collect()
+    }
+
     fn compile_for_in(
         &mut self,
         labels: Vec<Name>,
@@ -2889,7 +2997,12 @@ impl Compiler {
         right: &Expr,
         body: &Stmt,
     ) -> Result<(), ScriptError> {
+        let tdz = Self::for_head_tdz(left);
+        let tdz_pushed = !tdz.is_empty() && self.push_block_scope(&tdz);
         self.compile_expression(right)?;
+        if tdz_pushed {
+            self.pop_block_scope();
+        }
         self.emit(Op::ForInPrepare);
         self.push_target(labels, TargetKind::Loop);
         self.mark_iterator(false);
@@ -2917,6 +3030,7 @@ impl Compiler {
         let normal_exit = self.emit(Op::Jump(0));
         let break_landing = self.here();
         if close {
+            self.emit(Op::PopHandler);
             self.emit(Op::IterClose);
         } else {
             self.emit(Op::Pop);
@@ -2934,7 +3048,12 @@ impl Compiler {
         }
         for (at, label, is_continue) in target.outward {
             self.patch_here(at);
-            self.emit(if close { Op::IterClose } else { Op::Pop });
+            if close {
+                self.emit(Op::PopHandler);
+                self.emit(Op::IterClose);
+            } else {
+                self.emit(Op::Pop);
+            }
             self.compile_exit(label.as_ref(), is_continue)?;
         }
         Ok(())
@@ -2948,15 +3067,42 @@ impl Compiler {
         body: &Stmt,
         is_await: bool,
     ) -> Result<(), ScriptError> {
+        let mut tdz = Self::for_head_tdz(left);
+        if let ForHead::Declaration {
+            target: Pattern::Identifier(name),
+            ..
+        } = left
+            && &**name == "%usingvalue"
+            && let Stmt::Block(stmts) = body
+            && let Some(Stmt::Try { block, .. }) = stmts.get(1)
+            && let Some(Stmt::Declaration { declarators, .. }) = block.first()
+        {
+            for declarator in declarators {
+                let mut names = Vec::new();
+                bound_names(&declarator.target, &mut names);
+                for bound in names {
+                    tdz.push((bound, BindingKind::Const));
+                }
+            }
+        }
+        let tdz_pushed = !tdz.is_empty() && self.push_block_scope(&tdz);
         self.compile_expression(right)?;
+        if tdz_pushed {
+            self.pop_block_scope();
+        }
         let op = if is_await {
             Op::GetAsyncIterator
         } else {
             Op::GetIterator(Some(self.iterable_callsite(right)))
         };
         self.emit(op);
+        let item_temp = self.alloc_temp();
         self.push_target(labels, TargetKind::Loop);
         self.mark_iterator(true);
+        // breaks and continues from the body unwind down to the active iterator close handler
+        if let Some(target) = self.state().targets.last_mut() {
+            target.handlers += 1;
+        }
         let start = self.here();
         let exit = if is_await {
             self.emit(Op::AsyncIterNext);
@@ -2965,27 +3111,29 @@ impl Compiler {
         } else {
             self.emit(Op::IterStep(0))
         };
-        // a throw from the body closes the iterator before it propagates
+        self.compile_set_name(&item_temp, true)?;
+        self.emit(Op::Pop);
+        // a throw or return from head binding or body closes the iterator
         let handler = self.emit(Op::PushHandler {
-            catch: NO_TARGET - 1,
-            finally: NO_TARGET,
+            catch: NO_TARGET,
+            finally: 0,
         });
         self.state().handler_depth += 1;
-        // a continue lands after the per-iteration scope is popped
+        self.compile_get_name(&item_temp)?;
         let pushed = self.compile_for_head_binding(left)?;
         self.compile_statement(body)?;
         if pushed {
             self.pop_block_scope();
         }
+        // a continue lands after the per-iteration scope is popped, then pops the close handler
+        let continue_at = self.here();
         self.emit(Op::PopHandler);
         self.state().handler_depth -= 1;
-        let continue_at = self.here();
         self.emit(Op::Jump(start));
-        // catch: [iterator, error] -> close the iterator, then rethrow
+        // finally: reached on throw or return with the iterator on top of the stack
         self.patch_here(handler);
-        self.emit(Op::Swap);
-        self.emit(Op::IterClose);
-        self.emit(Op::Throw);
+        self.emit(Op::IterClosePending);
+        self.emit(Op::EndFinally);
         self.patch_here(exit);
         self.close_loop_with_iterator(continue_at, true)
     }
@@ -3105,13 +3253,19 @@ impl Compiler {
             self.state().handler_depth -= 1;
             self.emit(Op::CompletionNormal);
             self.patch_here(at);
-            // a finally block that completes normally keeps the value the try gave
-            let kept = match self.state().completion.clone() {
+            // a finally block that completes normally keeps the value the try gave; an abrupt
+            // exit from finally uses the finally block's own completion (starting at undefined)
+            let synthetic_using = is_using_finalizer(Some(finalizer));
+            let kept = match (!synthetic_using)
+                .then(|| self.state().completion.clone())
+                .flatten()
+            {
                 Some(slot) => {
                     let kept = self.alloc_temp();
                     self.compile_get_name(&slot)?;
                     self.compile_set_name(&kept, true)?;
                     self.emit(Op::Pop);
+                    self.clear_completion()?;
                     Some((slot, kept))
                 }
                 None => None,
@@ -3187,18 +3341,23 @@ impl Compiler {
                         self.emit(Op::RotateUp3);
                         self.emit(Op::SetPrivate);
                     }
+                    Expr::Identifier(name) => {
+                        self.compile_set_name(name, false)?;
+                    }
                     Expr::SuperMember(PropertyKey::Static(name)) => {
                         self.compile_lexical(Lexical::This, Op::This);
                         self.compile_super_home();
+                        self.emit(Op::SuperBase);
                         self.emit(Op::RotateUp3);
                         let name = self.name(name);
                         self.emit(Op::SetSuper(name));
                     }
                     Expr::SuperMember(PropertyKey::Computed(key)) => {
                         self.compile_lexical(Lexical::This, Op::This);
-                        self.compile_super_home();
                         self.compile_expression(key)?;
-                        self.emit(Op::ToPropertyKey);
+                        self.compile_super_home();
+                        self.emit(Op::SuperBase);
+                        self.emit(Op::Swap);
                         self.emit(Op::RotateUp4);
                         self.emit(Op::SetSuperIndex);
                     }
@@ -3240,8 +3399,13 @@ impl Compiler {
                                 self.emit(Op::ArrayPush);
                                 self.emit(Op::Pop);
                             }
+                            let prepared = self.prepare_pattern_target(value, declaration)?;
                             let name = self.name(name);
                             self.emit(Op::GetProp { name, ic: 0 });
+                            match prepared {
+                                Some(prepared) => self.compile_prepared_store(value, prepared)?,
+                                None => self.compile_pattern(value, declaration)?,
+                            }
                         }
                         PropertyKey::Computed(expression) => {
                             self.compile_expression(expression)?;
@@ -3253,37 +3417,282 @@ impl Compiler {
                                 self.emit(Op::ArrayPush);
                                 self.emit(Op::Pop);
                             }
+                            let prepared = self.prepare_pattern_target(value, declaration)?;
                             self.emit(Op::GetIndex);
+                            match prepared {
+                                Some(prepared) => self.compile_prepared_store(value, prepared)?,
+                                None => self.compile_pattern(value, declaration)?,
+                            }
                         }
                         PropertyKey::Private(_) => return Err(error("invalid pattern key")),
                     }
-                    self.compile_pattern(value, declaration)?;
                 }
                 if let (Some(rest), Some(keys)) = (rest, keys) {
+                    let prepared = self.prepare_pattern_target(rest, declaration)?;
                     self.compile_get_name(&source)?;
                     self.compile_get_name(&keys)?;
                     self.emit(Op::CopyRest);
-                    self.compile_pattern(rest, declaration)?;
+                    match prepared {
+                        Some(prepared) => self.compile_prepared_store(rest, prepared)?,
+                        None => self.compile_pattern(rest, declaration)?,
+                    }
                 }
             }
             Pattern::Array { elements, rest } => {
                 self.emit(Op::GetIterator(callsite));
+                let handler = self.emit(Op::PushHandler {
+                    catch: NO_TARGET,
+                    finally: 0,
+                });
+                self.state().handler_depth += 1;
                 for element in elements {
-                    self.emit(Op::IterValue);
                     match element {
-                        Some(element) => self.compile_pattern(element, declaration)?,
+                        Some(element) => {
+                            let prepared = self.prepare_pattern_target(element, declaration)?;
+                            self.emit(Op::IterValue);
+                            match prepared {
+                                Some(prepared) => self.compile_prepared_store(element, prepared)?,
+                                None => self.compile_pattern(element, declaration)?,
+                            }
+                        }
                         None => {
+                            self.emit(Op::IterValue);
                             self.emit(Op::Pop);
                         }
                     }
                 }
                 if let Some(rest) = rest {
+                    let prepared = self.prepare_pattern_target(rest, declaration)?;
                     self.emit(Op::IterRest);
-                    self.compile_pattern(rest, declaration)?;
+                    match prepared {
+                        Some(prepared) => self.compile_prepared_store(rest, prepared)?,
+                        None => self.compile_pattern(rest, declaration)?,
+                    }
                 }
+                self.emit(Op::PopHandler);
+                self.state().handler_depth -= 1;
                 self.emit(Op::IterClose);
+                let done = self.emit(Op::Jump(0));
+                self.patch_here(handler);
+                self.emit(Op::IterClosePending);
+                self.emit(Op::EndFinally);
+                self.patch_here(done);
             }
         }
+        Ok(())
+    }
+
+    fn prepare_pattern_target(
+        &mut self,
+        pattern: &Pattern,
+        declaration: Option<DeclarationKind>,
+    ) -> Result<Option<PreparedTarget>, ScriptError> {
+        let inner = match pattern {
+            Pattern::Default { target, .. } => target.as_ref(),
+            other => other,
+        };
+        match inner {
+            Pattern::Identifier(name)
+                if matches!(declaration, None | Some(DeclarationKind::Var))
+                    && (self.shadowable(name)
+                        || !self.with_objects(name).is_empty()
+                        || (declaration.is_none()
+                            && self.state().strict
+                            && self.resolve(name).is_none())) =>
+            {
+                let (depth, index, kind) = self.fallback(name);
+                let name_idx = self.name(name);
+                self.emit(Op::ResolveTarget {
+                    name: name_idx,
+                    depth,
+                    index,
+                });
+                let ref_temp = self.alloc_temp();
+                self.compile_set_name(&ref_temp, true)?;
+                self.emit(Op::Pop);
+                Ok(Some(PreparedTarget::Binding {
+                    ref_temp,
+                    name: name_idx,
+                    depth,
+                    index,
+                    kind,
+                }))
+            }
+            Pattern::Expression(target) => match target.as_ref() {
+                Expr::Member {
+                    object, property, ..
+                } => {
+                    self.compile_expression(object)?;
+                    let obj_temp = self.alloc_temp();
+                    self.compile_set_name(&obj_temp, true)?;
+                    self.emit(Op::Pop);
+                    let prop = self.name(property);
+                    Ok(Some(PreparedTarget::Member {
+                        object: obj_temp,
+                        property: prop,
+                    }))
+                }
+                Expr::Index { object, index, .. } => {
+                    self.compile_expression(object)?;
+                    let obj_temp = self.alloc_temp();
+                    self.compile_set_name(&obj_temp, true)?;
+                    self.emit(Op::Pop);
+                    self.compile_expression(index)?;
+                    let key_temp = self.alloc_temp();
+                    self.compile_set_name(&key_temp, true)?;
+                    self.emit(Op::Pop);
+                    Ok(Some(PreparedTarget::Index {
+                        object: obj_temp,
+                        key: key_temp,
+                    }))
+                }
+                Expr::PrivateMember { object, name, .. } => {
+                    self.compile_expression(object)?;
+                    let obj_temp = self.alloc_temp();
+                    self.compile_set_name(&obj_temp, true)?;
+                    self.emit(Op::Pop);
+                    self.compile_private_key(name)?;
+                    let key_temp = self.alloc_temp();
+                    self.compile_set_name(&key_temp, true)?;
+                    self.emit(Op::Pop);
+                    Ok(Some(PreparedTarget::Private {
+                        object: obj_temp,
+                        key: key_temp,
+                    }))
+                }
+                Expr::Identifier(name)
+                    if self.shadowable(name)
+                        || !self.with_objects(name).is_empty()
+                        || (self.state().strict && self.resolve(name).is_none()) =>
+                {
+                    let (depth, index, kind) = self.fallback(name);
+                    let name_idx = self.name(name);
+                    self.emit(Op::ResolveTarget {
+                        name: name_idx,
+                        depth,
+                        index,
+                    });
+                    let ref_temp = self.alloc_temp();
+                    self.compile_set_name(&ref_temp, true)?;
+                    self.emit(Op::Pop);
+                    Ok(Some(PreparedTarget::Binding {
+                        ref_temp,
+                        name: name_idx,
+                        depth,
+                        index,
+                        kind,
+                    }))
+                }
+                Expr::SuperMember(PropertyKey::Static(name)) => {
+                    self.compile_lexical(Lexical::This, Op::This);
+                    let this_temp = self.alloc_temp();
+                    self.compile_set_name(&this_temp, true)?;
+                    self.emit(Op::Pop);
+                    self.compile_super_home();
+                    self.emit(Op::SuperBase);
+                    let base_temp = self.alloc_temp();
+                    self.compile_set_name(&base_temp, true)?;
+                    self.emit(Op::Pop);
+                    let prop = self.name(name);
+                    Ok(Some(PreparedTarget::SuperStatic {
+                        this: this_temp,
+                        base: base_temp,
+                        property: prop,
+                    }))
+                }
+                Expr::SuperMember(PropertyKey::Computed(key)) => {
+                    self.compile_lexical(Lexical::This, Op::This);
+                    let this_temp = self.alloc_temp();
+                    self.compile_set_name(&this_temp, true)?;
+                    self.emit(Op::Pop);
+                    self.compile_expression(key)?;
+                    let key_temp = self.alloc_temp();
+                    self.compile_set_name(&key_temp, true)?;
+                    self.emit(Op::Pop);
+                    self.compile_super_home();
+                    self.emit(Op::SuperBase);
+                    let base_temp = self.alloc_temp();
+                    self.compile_set_name(&base_temp, true)?;
+                    self.emit(Op::Pop);
+                    Ok(Some(PreparedTarget::SuperComputed {
+                        this: this_temp,
+                        base: base_temp,
+                        key: key_temp,
+                    }))
+                }
+                _ => Ok(None),
+            },
+            _ => Ok(None),
+        }
+    }
+
+    fn compile_prepared_store(
+        &mut self,
+        pattern: &Pattern,
+        prepared: PreparedTarget,
+    ) -> Result<(), ScriptError> {
+        if let Pattern::Default { target, default } = pattern {
+            let skip = self.emit(Op::JumpIfNotUndefined(0));
+            self.emit(Op::Pop);
+            self.compile_named_expression(default, target)?;
+            self.patch_here(skip);
+        }
+        match prepared {
+            PreparedTarget::Binding {
+                ref_temp,
+                name,
+                depth,
+                index,
+                kind,
+            } => {
+                self.compile_get_name(&ref_temp)?;
+                self.emit(Op::Swap);
+                self.emit(Op::PutBinding {
+                    name,
+                    depth,
+                    index,
+                    kind,
+                });
+            }
+            PreparedTarget::Member { object, property } => {
+                self.compile_get_name(&object)?;
+                self.emit(Op::Swap);
+                self.emit(Op::SetProp {
+                    name: property,
+                    ic: 0,
+                });
+            }
+            PreparedTarget::Index { object, key } => {
+                self.compile_get_name(&object)?;
+                self.compile_get_name(&key)?;
+                self.emit(Op::RotateUp3);
+                self.emit(Op::SetIndex);
+            }
+            PreparedTarget::Private { object, key } => {
+                self.compile_get_name(&object)?;
+                self.compile_get_name(&key)?;
+                self.emit(Op::RotateUp3);
+                self.emit(Op::SetPrivate);
+            }
+            PreparedTarget::SuperStatic {
+                this,
+                base,
+                property,
+            } => {
+                self.compile_get_name(&this)?;
+                self.compile_get_name(&base)?;
+                self.emit(Op::RotateUp3);
+                self.emit(Op::SetSuper(property));
+            }
+            PreparedTarget::SuperComputed { this, base, key } => {
+                self.compile_get_name(&this)?;
+                self.compile_get_name(&base)?;
+                self.compile_get_name(&key)?;
+                self.emit(Op::RotateUp4);
+                self.emit(Op::SetSuperIndex);
+            }
+        }
+        self.emit(Op::Pop);
         Ok(())
     }
 
@@ -3364,7 +3773,15 @@ impl Compiler {
     ) -> Result<Rc<Code>, ScriptError> {
         let is_arrow = function.kind == FunctionKind::Arrow;
         let parent_strict = self.functions.last().is_some_and(|state| state.strict);
-        let mut state = FunctionState::new(is_arrow, false, function.strict || parent_strict);
+        let effective_strict = function.strict || parent_strict;
+        let mut state = FunctionState::new(is_arrow, false, effective_strict);
+        state.tail_eligible = effective_strict
+            && !function.is_generator
+            && !function.is_async
+            && !matches!(
+                function.kind,
+                FunctionKind::ClassConstructor | FunctionKind::DerivedConstructor
+            );
         state.async_generator = function.is_async && function.is_generator;
         state.is_derived_constructor = function.kind == FunctionKind::DerivedConstructor;
         let mut self_scope = None;
@@ -3893,14 +4310,18 @@ impl Compiler {
             }
             Expr::SuperMember(key) => {
                 self.compile_lexical(Lexical::This, Op::This);
-                self.compile_super_home();
                 match key {
                     PropertyKey::Static(name) => {
+                        self.compile_super_home();
+                        self.emit(Op::SuperBase);
                         let name = self.name(name);
                         self.emit(Op::GetSuper(name));
                     }
                     PropertyKey::Computed(expression) => {
                         self.compile_expression(expression)?;
+                        self.compile_super_home();
+                        self.emit(Op::SuperBase);
+                        self.emit(Op::Swap);
                         self.emit(Op::GetSuperIndex);
                     }
                     PropertyKey::Private(_) => return Err(error("invalid super property")),
@@ -3910,6 +4331,12 @@ impl Compiler {
                 self.emit(Op::Pop);
             }
             Expr::SuperCall(arguments) => {
+                // ensure inner arrow super() captures the enclosing derived constructor state
+                if self.in_arrow() {
+                    self.lexical_slot(Lexical::This);
+                    self.lexical_slot(Lexical::NewTarget);
+                    self.lexical_slot(Lexical::Ctor);
+                }
                 // a default constructor hands its arguments on as they are, past any
                 // replaced array iterator
                 if let [Argument::Spread(list @ Expr::Identifier(name))] = arguments.as_slice()
@@ -3930,13 +4357,6 @@ impl Compiler {
                         }
                     }
                     self.emit(Op::SuperCall(arguments.len() as u16));
-                }
-                // super() inside an arrow also initializes the enclosing constructor's this
-                if self.in_arrow()
-                    && let Some((depth, index)) = self.lexical_slot(Lexical::This)
-                {
-                    let name = self.name("this");
-                    self.emit(Op::SetLocal { depth, index, name });
                 }
             }
             Expr::OptionalChain(inner) => {
@@ -3991,7 +4411,16 @@ impl Compiler {
             }
             Expr::Await(argument) => {
                 self.compile_expression(argument)?;
-                self.emit(Op::Await);
+                if matches!(argument.as_ref(), Expr::Disposal(Disposal::End { .. }, _)) {
+                    // skip awaiting when an async using scope had no evaluated resources
+                    let do_await = self.emit(Op::JumpIfNotUndefined(0));
+                    let done = self.emit(Op::Jump(0));
+                    self.patch_here(do_await);
+                    self.emit(Op::Await);
+                    self.patch_here(done);
+                } else {
+                    self.emit(Op::Await);
+                }
             }
             Expr::Disposal(step, arguments) => {
                 for argument in arguments {
@@ -3999,7 +4428,11 @@ impl Compiler {
                 }
                 self.emit(Op::Disposal(*step));
             }
-            Expr::DynamicImport { specifier, options } => {
+            Expr::DynamicImport {
+                specifier,
+                options,
+                source_phase,
+            } => {
                 self.compile_expression(specifier)?;
                 match options {
                     Some(options) => self.compile_expression(options)?,
@@ -4007,7 +4440,7 @@ impl Compiler {
                         self.emit(Op::Undefined);
                     }
                 }
-                self.emit(Op::DynamicImport);
+                self.emit(Op::DynamicImport(*source_phase));
             }
         }
         Ok(())
@@ -4075,14 +4508,18 @@ impl Compiler {
             }
             Expr::SuperMember(key) => {
                 self.compile_lexical(Lexical::This, Op::This);
-                self.compile_super_home();
                 match key {
                     PropertyKey::Static(name) => {
+                        self.compile_super_home();
+                        self.emit(Op::SuperBase);
                         let name = self.name(name);
                         self.emit(Op::GetSuper(name));
                     }
                     PropertyKey::Computed(expression) => {
                         self.compile_expression(expression)?;
+                        self.compile_super_home();
+                        self.emit(Op::SuperBase);
+                        self.emit(Op::Swap);
                         self.emit(Op::GetSuperIndex);
                     }
                     PropertyKey::Private(_) => return Err(error("invalid super property")),
@@ -4116,7 +4553,7 @@ impl Compiler {
                 let objects = self.with_objects(name);
                 let ends = self.compile_with_lookups(name, &objects, |compiler, index| {
                     compiler.emit(Op::Dup);
-                    compiler.emit(Op::GetProp { name: index, ic: 0 });
+                    compiler.emit(Op::WithGet(index));
                 })?;
                 self.emit(Op::Undefined);
                 self.compile_get_name_direct(name)?;
@@ -4128,6 +4565,111 @@ impl Compiler {
                 self.emit(Op::Undefined);
                 self.compile_expression(callee)?;
             }
+        }
+        Ok(())
+    }
+
+    fn compile_tail_expression(&mut self, expression: &Expr) -> Result<(), ScriptError> {
+        match expression {
+            Expr::Sequence(expressions) if !expressions.is_empty() => {
+                let last = expressions.len() - 1;
+                for item in &expressions[..last] {
+                    self.compile_expression(item)?;
+                    self.emit(Op::Pop);
+                }
+                self.compile_tail_expression(&expressions[last])
+            }
+            Expr::Logical {
+                operator,
+                left,
+                right,
+            } => {
+                self.compile_expression(left)?;
+                let jump = self.emit(match operator {
+                    LogicalOperator::And => Op::JumpIfFalseKeep(0),
+                    LogicalOperator::Or => Op::JumpIfTrueKeep(0),
+                    LogicalOperator::Nullish => Op::JumpIfNotNullishKeep(0),
+                });
+                self.emit(Op::Pop);
+                self.compile_tail_expression(right)?;
+                self.patch_here(jump);
+                Ok(())
+            }
+            Expr::Conditional {
+                test,
+                consequent,
+                alternate,
+            } => {
+                self.compile_expression(test)?;
+                let otherwise = self.emit(Op::JumpIfFalse(0));
+                self.compile_tail_expression(consequent)?;
+                let end = self.emit(Op::Jump(0));
+                self.patch_here(otherwise);
+                self.compile_tail_expression(alternate)?;
+                self.patch_here(end);
+                Ok(())
+            }
+            Expr::Call {
+                callee,
+                arguments,
+                optional: false,
+            } => {
+                let direct_eval =
+                    matches!(callee.as_ref(), Expr::Identifier(name) if &**name == "eval");
+                self.compile_callee(callee)?;
+                self.compile_tail_call_arguments(arguments, direct_eval)
+            }
+            Expr::TaggedTemplate {
+                tag,
+                cooked,
+                raw,
+                expressions,
+            } => {
+                self.compile_callee(tag)?;
+                let state = self.state();
+                let index = state.templates.len() as u32;
+                state.templates.push(TemplateSite {
+                    cooked: cooked.clone(),
+                    raw: raw.clone(),
+                });
+                self.emit(Op::TemplateObject(index));
+                for expression in expressions {
+                    self.compile_expression(expression)?;
+                }
+                self.emit(Op::TailCallMethod(expressions.len() as u16 + 1));
+                Ok(())
+            }
+            other => self.compile_expression(other),
+        }
+    }
+
+    fn compile_tail_call_arguments(
+        &mut self,
+        arguments: &[Argument],
+        direct_eval: bool,
+    ) -> Result<(), ScriptError> {
+        if arguments
+            .iter()
+            .any(|argument| matches!(argument, Argument::Spread(_)))
+        {
+            self.compile_spread_arguments(arguments)?;
+            self.emit(if direct_eval {
+                Op::TailCallEvalSpread
+            } else {
+                Op::TailCallMethodSpread
+            });
+        } else {
+            for argument in arguments {
+                if let Argument::Value(value) = argument {
+                    self.compile_expression(value)?;
+                }
+            }
+            let count = arguments.len() as u16;
+            self.emit(if direct_eval {
+                Op::TailCallEval(count)
+            } else {
+                Op::TailCallMethod(count)
+            });
         }
         Ok(())
     }
@@ -4226,7 +4768,9 @@ impl Compiler {
                         self.compile_expression(expression)?;
                         self.emit(Op::ToPropertyKey);
                         self.compile_expression(value)?;
-                        self.emit(Op::DefineComputed);
+                        let named = matches!(value, Expr::Function(f) if f.name.is_none())
+                            || matches!(value, Expr::Class(c) if c.name.is_none());
+                        self.emit(Op::DefineComputed(named));
                     }
                     PropertyKey::Private(_) => return Err(error("invalid object key")),
                 },
@@ -4292,7 +4836,7 @@ impl Compiler {
                 {
                     let objects = self.with_objects(name);
                     let ends = self.compile_with_lookups(name, &objects, |compiler, index| {
-                        compiler.emit(Op::GetProp { name: index, ic: 0 });
+                        compiler.emit(Op::WithGet(index));
                         compiler.emit(Op::TypeOf);
                     })?;
                     if self.resolve(name).is_none() {
@@ -4328,6 +4872,15 @@ impl Compiler {
                     self.compile_expression(object)?;
                     self.compile_expression(index)?;
                     self.emit(Op::DeleteIndex);
+                }
+                Expr::SuperMember(key) => {
+                    self.compile_lexical(Lexical::This, Op::This);
+                    self.emit(Op::Pop);
+                    if let PropertyKey::Computed(expr) = key {
+                        self.compile_expression(expr)?;
+                        self.emit(Op::Pop);
+                    }
+                    self.emit(Op::DeleteSuper);
                 }
                 Expr::OptionalChain(inner) => {
                     self.emit(Op::ChainStart);
@@ -4452,22 +5005,26 @@ impl Compiler {
             }
             Expr::SuperMember(key) => {
                 self.compile_lexical(Lexical::This, Op::This);
-                self.compile_super_home();
                 match key {
                     PropertyKey::Static(name) => {
+                        self.compile_super_home();
+                        self.emit(Op::SuperBase);
                         let name = self.name(name);
-                        // [this home] -> [this home this home] -> [this home this value]
+                        // [this base] -> [this base this base] -> [this base this value]
                         self.emit(Op::Dup2);
                         self.emit(Op::GetSuper(name));
-                        // -> [this home value]
+                        // -> [this base value]
                         self.emit(Op::Swap);
                         self.emit(Op::Pop);
                         RefKind::Super(name)
                     }
                     PropertyKey::Computed(key) => {
                         self.compile_expression(key)?;
+                        self.compile_super_home();
+                        self.emit(Op::SuperBase);
+                        self.emit(Op::Swap);
                         self.emit(Op::ToPropertyKey);
-                        // [this home key] -> [this home key this value] -> [this home key value]
+                        // [this base key] -> [this base key this value] -> [this base key value]
                         self.emit(Op::Dup3);
                         self.emit(Op::GetSuperIndex);
                         self.emit(Op::Swap);
@@ -4526,10 +5083,54 @@ impl Compiler {
         match operator {
             AssignOperator::Assign => match target {
                 Pattern::Identifier(name) => {
-                    self.compile_named_expression(value, target)?;
-                    self.compile_set_name(name, false)?;
+                    if self.shadowable(name)
+                        || !self.with_objects(name).is_empty()
+                        || (self.state().strict && self.resolve(name).is_none())
+                    {
+                        let (depth, index, kind) = self.fallback(name);
+                        let name_idx = self.name(name);
+                        self.emit(Op::ResolveTarget {
+                            name: name_idx,
+                            depth,
+                            index,
+                        });
+                        self.compile_named_expression(value, target)?;
+                        self.emit(Op::PutBinding {
+                            name: name_idx,
+                            depth,
+                            index,
+                            kind,
+                        });
+                    } else {
+                        self.compile_named_expression(value, target)?;
+                        self.compile_set_name(name, false)?;
+                    }
                 }
                 Pattern::Expression(expression) => match expression.as_ref() {
+                    Expr::Identifier(name) => {
+                        if self.shadowable(name)
+                            || !self.with_objects(name).is_empty()
+                            || (self.state().strict && self.resolve(name).is_none())
+                        {
+                            let (depth, index, kind) = self.fallback(name);
+                            let name_idx = self.name(name);
+                            self.emit(Op::ResolveTarget {
+                                name: name_idx,
+                                depth,
+                                index,
+                            });
+                            self.compile_expression(value)?;
+                            self.emit(Op::PutBinding {
+                                name: name_idx,
+                                depth,
+                                index,
+                                kind,
+                            });
+                        } else {
+                            self.compile_expression(value)?;
+                            self.compile_set_name(name, false)?;
+                        }
+                    }
                     Expr::Member {
                         object, property, ..
                     } => {
@@ -4541,7 +5142,6 @@ impl Compiler {
                     Expr::Index { object, index, .. } => {
                         self.compile_expression(object)?;
                         self.compile_expression(index)?;
-                        self.emit(Op::ToIndexKey);
                         self.compile_expression(value)?;
                         self.emit(Op::SetIndex);
                     }
@@ -4550,6 +5150,23 @@ impl Compiler {
                         self.compile_private_key(name)?;
                         self.compile_expression(value)?;
                         self.emit(Op::SetPrivate);
+                    }
+                    Expr::SuperMember(PropertyKey::Static(name)) => {
+                        self.compile_lexical(Lexical::This, Op::This);
+                        self.compile_super_home();
+                        self.emit(Op::SuperBase);
+                        self.compile_expression(value)?;
+                        let name = self.name(name);
+                        self.emit(Op::SetSuper(name));
+                    }
+                    Expr::SuperMember(PropertyKey::Computed(key)) => {
+                        self.compile_lexical(Lexical::This, Op::This);
+                        self.compile_expression(key)?;
+                        self.compile_super_home();
+                        self.emit(Op::SuperBase);
+                        self.emit(Op::Swap);
+                        self.compile_expression(value)?;
+                        self.emit(Op::SetSuperIndex);
                     }
                     _ => {
                         self.compile_expression(value)?;
@@ -4719,6 +5336,7 @@ enum Lexical {
     Arguments,
     NewTarget,
     Home,
+    Ctor,
 }
 
 enum RefKind {
@@ -5038,7 +5656,9 @@ fn walk_expression(expression: &Expr, visit: &mut dyn FnMut(&Expr)) {
             argument: Some(argument),
             ..
         } => children.push(argument),
-        Expr::DynamicImport { specifier, options } => {
+        Expr::DynamicImport {
+            specifier, options, ..
+        } => {
             children.push(specifier);
             if let Some(options) = options {
                 children.push(options);
@@ -5159,13 +5779,18 @@ fn captures_scope_at(code: &Code, target_depth: u16) -> bool {
             | Op::Class { .. }
             | Op::CallEval(_)
             | Op::CallEvalSpread
+            | Op::TailCallEval(_)
+            | Op::TailCallEvalSpread
             | Op::GetName { .. }
             | Op::SetName { .. }
             | Op::ResolveBinding { .. }
+            | Op::ResolveTarget { .. }
             | Op::PutBinding { .. }
             | Op::TypeofName { .. }
             | Op::DeleteName { .. }
-            | Op::CalleeName { .. } => return true,
+            | Op::CalleeName { .. }
+            | Op::SuperCall(_)
+            | Op::SuperCallSpread => return true,
             Op::GetLocal { depth, .. }
             | Op::SetLocal { depth, .. }
             | Op::InitLocal { depth, .. }
@@ -5476,6 +6101,8 @@ fn op_max_push(op: Op) -> u32 {
         | Op::GetRegProp { .. }
         | Op::GetLocalProp { .. } => 2,
         Op::Undefined
+        | Op::Uninitialized
+        | Op::ResolveTarget { .. }
         | Op::Null
         | Op::True
         | Op::False
@@ -5504,6 +6131,7 @@ fn op_max_push(op: Op) -> u32 {
         | Op::NewArray
         | Op::MakeArray(0)
         | Op::GetProp { .. }
+        | Op::WithGet(_)
         | Op::GetRegIndex { .. }
         | Op::BinaryRegs { .. }
         | Op::SplitRegexPop { .. }
@@ -5532,4 +6160,51 @@ fn compute_max_pushes(ops: &[Op]) -> u32 {
         total = total.saturating_add(op_max_push(op));
     }
     total
+}
+
+enum PreparedTarget {
+    Binding {
+        ref_temp: Name,
+        name: u32,
+        depth: u16,
+        index: u16,
+        kind: BindingKind,
+    },
+    Member {
+        object: Name,
+        property: u32,
+    },
+    Index {
+        object: Name,
+        key: Name,
+    },
+    Private {
+        object: Name,
+        key: Name,
+    },
+    SuperStatic {
+        this: Name,
+        base: Name,
+        property: u32,
+    },
+    SuperComputed {
+        this: Name,
+        base: Name,
+        key: Name,
+    },
+}
+
+fn is_disposal_end_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Disposal(Disposal::End { .. }, _) => true,
+        Expr::Await(inner) => matches!(inner.as_ref(), Expr::Disposal(Disposal::End { .. }, _)),
+        _ => false,
+    }
+}
+
+fn is_using_finalizer(finalizer: Option<&[Stmt]>) -> bool {
+    matches!(
+        finalizer,
+        Some([Stmt::Expression(expr)]) if is_disposal_end_expr(expr)
+    )
 }

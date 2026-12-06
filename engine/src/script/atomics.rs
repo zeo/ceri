@@ -148,6 +148,15 @@ impl ScriptRuntime {
             AtomicsOp::Notify | AtomicsOp::Wait | AtomicsOp::WaitAsync
         );
         let array = self.atomic_array(&argument(0), waitable)?;
+        if !matches!(
+            op,
+            AtomicsOp::Load | AtomicsOp::Notify | AtomicsOp::Wait | AtomicsOp::WaitAsync
+        ) && self.is_immutable_buffer(&array.borrow().buffer)
+        {
+            return Err(self.type_error(
+                "Atomics operations cannot modify a typed array backed by an immutable ArrayBuffer",
+            ));
+        }
         let index = self.atomic_index(&array, argument(1))?;
         let kind = array.borrow().kind;
         match op {

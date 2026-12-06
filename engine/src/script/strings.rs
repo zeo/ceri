@@ -1014,13 +1014,22 @@ impl ScriptRuntime {
                 };
                 Value::String(format!("<{tag}{attribute}>{text}</{tag}>").into())
             }
-            M::Iterator => Value::Iterator(Rc::new(RefCell::new(IteratorData {
-                values: text
+            M::Iterator => {
+                let chars: Vec<Value> = text
                     .chars()
                     .map(|character| Value::String(character.to_string().into()))
-                    .collect(),
-                index: 0,
-            }))),
+                    .collect();
+                let iteration = super::object::ArrayIteration {
+                    target: Self::new_array(chars),
+                    index: 0,
+                    kind: super::object::ArrayIterationKind::Values,
+                    done: false,
+                };
+                Value::Object(super::new_object(super::object::JsObject::with_prototype(
+                    Some(self.intrinsics.string_iterator_prototype.clone()),
+                    super::object::ObjectClass::ArrayIterator(Rc::new(RefCell::new(iteration))),
+                )))
+            }
         })
     }
 
