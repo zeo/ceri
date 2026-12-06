@@ -2,9 +2,11 @@
 // screenshots of what it would show, and the accessibility tree
 
 use super::{
-    AccessibilitySnapshot, EngineHost, InputEvent, InputResult, KeyModifiers, PointerButton, Press,
-    Toggle,
+    AccessibilitySnapshot, EmulatedMetrics, EngineHost, InputEvent, InputResult, KeyModifiers,
+    PointerButton, Press, PrintOptions, Toggle, pdf,
 };
+use crate::layout::Size;
+use crate::navigation::TouchEventPoint;
 use crate::png::encode_png;
 use crate::script::{base64, frame_id};
 use serde_json::{Value as Json, json};
@@ -12,6 +14,7 @@ use serde_json::{Value as Json, json};
 type Failure = (i64, String);
 
 const MAX_SHOT_SIDE: usize = 16_384;
+const TOUCH_TAP_SLOP_PX: f32 = 10.0;
 
 pub(super) struct AutomationReply {
     pub(super) id: u64,
@@ -36,7 +39,15 @@ impl EngineHost {
         let method = message["method"].as_str()?;
         if !method.starts_with("Input.")
             && !method.starts_with("Accessibility.")
-            && !matches!(method, "Page.captureScreenshot" | "Page.getLayoutMetrics")
+            && !matches!(
+                method,
+                "Page.captureScreenshot"
+                    | "Page.getLayoutMetrics"
+                    | "Page.printToPDF"
+                    | "Emulation.setDeviceMetricsOverride"
+                    | "Emulation.clearDeviceMetricsOverride"
+                    | "Emulation.setTouchEmulationEnabled"
+            )
         {
             return None;
         }
@@ -49,6 +60,12 @@ impl EngineHost {
         let (answer, input) = match method {
             "Page.captureScreenshot" => (self.screenshot(params), None),
             "Page.getLayoutMetrics" => (self.layout_metrics(), None),
+            "Page.printToPDF" => (self.print_to_pdf(params), None),
+            "Emulation.setDeviceMetricsOverride" => {
+                (self.set_device_metrics_override(params), None)
+            }
+            "Emulation.clearDeviceMetricsOverride" => (self.clear_device_metrics_override(), None),
+            "Emulation.setTouchEmulationEnabled" => (validate_touch_emulation(params), None),
             "Accessibility.enable" | "Accessibility.disable" => (Ok(json!({})), None),
             "Accessibility.getFullAXTree" => (self.ax_full_tree(params), None),
             "Accessibility.getRootAXNode" => (self.ax_root_node(params), None),
@@ -57,6 +74,7 @@ impl EngineHost {
             "Accessibility.queryAXTree" => (self.ax_query_tree(params), None),
             "Input.dispatchMouseEvent" => finish_input(self.mouse(params)),
             "Input.dispatchKeyEvent" => finish_input(self.key(params)),
+            "Input.dispatchTouchEvent" => finish_input(self.touch(params)),
             "Input.insertText" => {
                 let text = params["text"].as_str().unwrap_or_default().to_string();
                 finish_input(self.deliver(InputEvent::TextInput { text }))
@@ -459,6 +477,535 @@ impl EngineHost {
         };
         Ok(json!({ "data": base64(&encoded) }))
     }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn print_to_pdf(&mut self, params: &Json) -> Result<Json, Failure> {
+        let opt_f64 = |key: &str, default: f64| -> Result<f64, Failure> {
+            match params.get(key) {
+                None | Some(Json::Null) => Ok(default),
+                Some(v) => v
+                    .as_f64()
+                    .filter(|n| n.is_finite())
+                    .ok_or((-32602, format!("Invalid parameters: {key}"))),
+            }
+        };
+        let opt_bool = |key: &str, default: bool| -> Result<bool, Failure> {
+            match params.get(key) {
+                None | Some(Json::Null) => Ok(default),
+                Some(v) => v
+                    .as_bool()
+                    .ok_or((-32602, format!("Invalid parameters: {key}"))),
+            }
+        };
+        let landscape = opt_bool("landscape", false)?;
+        let print_background = opt_bool("printBackground", false)?;
+        let scale = opt_f64("scale", 1.0)?;
+        if !(0.1..=2.0).contains(&scale) {
+            return Err((
+                -32602,
+                "Invalid parameters: scale must be between 0.1 and 2".to_string(),
+            ));
+        }
+        let paper_width_in = opt_f64("paperWidth", 8.5)?;
+        let paper_height_in = opt_f64("paperHeight", 11.0)?;
+        let margin_top_in = opt_f64("marginTop", 0.4)?;
+        let margin_bottom_in = opt_f64("marginBottom", 0.4)?;
+        let margin_left_in = opt_f64("marginLeft", 0.4)?;
+        let margin_right_in = opt_f64("marginRight", 0.4)?;
+        let page_ranges = match params.get("pageRanges") {
+            None | Some(Json::Null) => "",
+            Some(v) => v
+                .as_str()
+                .ok_or((-32602, "Invalid parameters: pageRanges".to_string()))?,
+        };
+
+        let options = PrintOptions {
+            paper_width_pt: (paper_width_in * 72.0) as f32,
+            paper_height_pt: (paper_height_in * 72.0) as f32,
+            margins_pt: [
+                (margin_top_in * 72.0) as f32,
+                (margin_right_in * 72.0) as f32,
+                (margin_bottom_in * 72.0) as f32,
+                (margin_left_in * 72.0) as f32,
+            ],
+            landscape,
+            scale: scale as f32,
+            print_background,
+            ..PrintOptions::letter()
+        };
+        options.validate().map_err(|error| (-32602, error))?;
+        let mut doc = self
+            .render_print_pages(options)
+            .map_err(|error| (-32000, error))?;
+        if !page_ranges.trim().is_empty() {
+            let indices = parse_page_ranges(page_ranges, doc.pages.len())?;
+            doc.pages = indices
+                .into_iter()
+                .map(|idx| doc.pages[idx].clone())
+                .collect();
+        }
+        let bytes = pdf::encode_pdf(&doc).map_err(|error| (-32000, error))?;
+        Ok(json!({ "data": base64(&bytes) }))
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn set_device_metrics_override(&mut self, params: &Json) -> Result<Json, Failure> {
+        let req_nonneg = |key: &str, max: f64| -> Result<f64, Failure> {
+            params
+                .get(key)
+                .and_then(Json::as_f64)
+                .filter(|&v| v.is_finite() && v >= 0.0 && v <= max)
+                .ok_or((-32602, format!("Invalid parameters: {key}")))
+        };
+        let width = req_nonneg("width", 10_000_000.0)?;
+        let height = req_nonneg("height", 10_000_000.0)?;
+        let dsf = req_nonneg("deviceScaleFactor", 16.0)?;
+        let mobile = match params.get("mobile") {
+            None | Some(Json::Null) => false,
+            Some(v) => v
+                .as_bool()
+                .ok_or((-32602, "Invalid parameters: mobile".to_string()))?,
+        };
+        let screen_w = params
+            .get("screenWidth")
+            .and_then(Json::as_f64)
+            .filter(|&v| v.is_finite() && v > 0.0 && v <= 10_000_000.0)
+            .map(|v| v as f32);
+        let screen_h = params
+            .get("screenHeight")
+            .and_then(Json::as_f64)
+            .filter(|&v| v.is_finite() && v > 0.0 && v <= 10_000_000.0)
+            .map(|v| v as f32);
+
+        if width == 0.0 && height == 0.0 && dsf == 0.0 && screen_w.is_none() && screen_h.is_none() {
+            return self.clear_device_metrics_override();
+        }
+
+        let orig = *self.emulated_metrics.get_or_insert(EmulatedMetrics {
+            viewport: self.viewport,
+            scale: self.scale,
+            display: self.browser.display(),
+        });
+        let target_viewport = Size {
+            width: if width > 0.0 {
+                width as f32
+            } else {
+                orig.viewport.width
+            },
+            height: if height > 0.0 {
+                height as f32
+            } else {
+                orig.viewport.height
+            },
+        };
+        let target_scale = if dsf > 0.0 { dsf as f32 } else { orig.scale };
+
+        self.deliver(InputEvent::ScaleChanged(target_scale))?;
+        self.deliver(InputEvent::Resize(target_viewport))?;
+        let display_size = match (screen_w, screen_h) {
+            (Some(sw), Some(sh)) => Some((sw, sh)),
+            (Some(sw), None) => Some((sw, target_viewport.height)),
+            (None, Some(sh)) => Some((target_viewport.width, sh)),
+            (None, None) if mobile => Some((target_viewport.width, target_viewport.height)),
+            (None, None) => None,
+        };
+        if let Some((sw, sh)) = display_size {
+            self.deliver(InputEvent::Display {
+                size: (sw, sh),
+                available: [0.0, 0.0, sw, sh],
+            })?;
+        }
+        Ok(json!({}))
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn clear_device_metrics_override(&mut self) -> Result<Json, Failure> {
+        if let Some(orig) = self.emulated_metrics.take() {
+            self.deliver(InputEvent::ScaleChanged(orig.scale))?;
+            self.deliver(InputEvent::Resize(orig.viewport))?;
+            if let Some((size, available)) = orig.display {
+                self.deliver(InputEvent::Display { size, available })?;
+            } else {
+                self.browser.clear_display();
+            }
+        }
+        Ok(json!({}))
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn touch(&mut self, params: &Json) -> Result<InputResult, Failure> {
+        let kind = params["type"].as_str().unwrap_or_default();
+        let dom_event = match kind {
+            "touchStart" => "touchstart",
+            "touchMove" => "touchmove",
+            "touchEnd" => "touchend",
+            "touchCancel" => "touchcancel",
+            _ => return Err((-32602, "Invalid parameters: type".to_string())),
+        };
+        let raw_points = params["touchPoints"]
+            .as_array()
+            .ok_or((-32602, "Invalid parameters: touchPoints".to_string()))?;
+        if matches!(kind, "touchStart" | "touchMove") && raw_points.is_empty() {
+            return Err((
+                -32602,
+                format!("Invalid parameters: {kind} requires at least one touch point"),
+            ));
+        }
+        let mut parsed = Vec::with_capacity(raw_points.len());
+        for (idx, point) in raw_points.iter().enumerate() {
+            let x = number(&point["x"])?;
+            let y = number(&point["y"])?;
+            if !x.is_finite() || !y.is_finite() {
+                return Err((
+                    -32602,
+                    "Invalid parameters: touch point coordinates".to_string(),
+                ));
+            }
+            let identifier = point["id"]
+                .as_i64()
+                .or_else(|| json_u64(&point["id"]).map(|v| v as i64))
+                .unwrap_or(idx as i64);
+            let radius_x = point["radiusX"]
+                .as_f64()
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .unwrap_or(1.0) as f32;
+            let radius_y = point["radiusY"]
+                .as_f64()
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .unwrap_or(1.0) as f32;
+            let rotation_angle = point["rotationAngle"]
+                .as_f64()
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.0) as f32;
+            let force = point["force"]
+                .as_f64()
+                .filter(|v| v.is_finite())
+                .unwrap_or(0.0) as f32;
+            parsed.push((identifier, x, y, radius_x, radius_y, rotation_angle, force));
+        }
+
+        let modifiers = decode_modifiers(params);
+        let previous_modifiers = self.browser.pointer_modifiers();
+        self.browser.set_pointer_modifiers(modifiers);
+        let outcome = (|| -> Result<InputResult, Failure> {
+            let mut result = InputResult::default();
+            match kind {
+                "touchStart" => {
+                    let mut changed = Vec::with_capacity(parsed.len());
+                    for (id, x, y, rx, ry, rot, force) in parsed {
+                        let Some(target) = self
+                            .browser
+                            .hit_test_element(self.viewport, x, y)
+                            .map_err(|error| (-32000, error.to_string()))?
+                        else {
+                            continue;
+                        };
+                        let pt = TouchEventPoint {
+                            identifier: id,
+                            target,
+                            client_x: x,
+                            client_y: y,
+                            radius_x: rx,
+                            radius_y: ry,
+                            rotation_angle: rot,
+                            force,
+                        };
+                        if let Some(existing) =
+                            self.active_touches.iter_mut().find(|t| t.identifier == id)
+                        {
+                            *existing = pt.clone();
+                        } else {
+                            self.active_touches.push(pt.clone());
+                        }
+                        changed.push(pt);
+                    }
+                    if let Some(first) = changed.first() {
+                        let (dispatched, prevented) = self
+                            .browser
+                            .dispatch_touch_event(
+                                first.target,
+                                dom_event,
+                                &self.active_touches,
+                                &changed,
+                                modifiers,
+                            )
+                            .map_err(|error| (-32000, error.to_string()))?;
+                        result.handled |= dispatched;
+                        result.frame_requested |= dispatched;
+                        if prevented {
+                            self.touch_prevented = true;
+                            self.touch_tap_start = None;
+                        } else if self.active_touches.len() == 1 {
+                            self.touch_prevented = false;
+                            self.touch_tap_start =
+                                Some((first.identifier, first.client_x, first.client_y));
+                            let down = self.deliver(InputEvent::PointerDown {
+                                x: first.client_x,
+                                y: first.client_y,
+                                button: PointerButton::Primary,
+                            })?;
+                            result = merge_input(result, down);
+                        } else {
+                            self.touch_tap_start = None;
+                        }
+                    }
+                }
+                "touchMove" => {
+                    let mut changed = Vec::with_capacity(parsed.len());
+                    for (id, x, y, rx, ry, rot, force) in parsed {
+                        if let Some(existing) =
+                            self.active_touches.iter_mut().find(|t| t.identifier == id)
+                        {
+                            existing.client_x = x;
+                            existing.client_y = y;
+                            existing.radius_x = rx;
+                            existing.radius_y = ry;
+                            existing.rotation_angle = rot;
+                            existing.force = force;
+                            changed.push(existing.clone());
+                        } else if let Some(target) = self
+                            .browser
+                            .hit_test_element(self.viewport, x, y)
+                            .map_err(|error| (-32000, error.to_string()))?
+                        {
+                            let pt = TouchEventPoint {
+                                identifier: id,
+                                target,
+                                client_x: x,
+                                client_y: y,
+                                radius_x: rx,
+                                radius_y: ry,
+                                rotation_angle: rot,
+                                force,
+                            };
+                            self.active_touches.push(pt.clone());
+                            changed.push(pt);
+                        }
+                    }
+                    if let Some(first) = changed.first() {
+                        let (dispatched, prevented) = self
+                            .browser
+                            .dispatch_touch_event(
+                                first.target,
+                                dom_event,
+                                &self.active_touches,
+                                &changed,
+                                modifiers,
+                            )
+                            .map_err(|error| (-32000, error.to_string()))?;
+                        result.handled |= dispatched;
+                        result.frame_requested |= dispatched;
+                        if prevented {
+                            self.touch_prevented = true;
+                        }
+                        if let Some((tap_id, sx, sy)) = self.touch_tap_start
+                            && tap_id == first.identifier
+                            && (first.client_x - sx).hypot(first.client_y - sy) > TOUCH_TAP_SLOP_PX
+                        {
+                            self.touch_tap_start = None;
+                        }
+                        if !self.touch_prevented && self.active_touches.len() == 1 {
+                            let moved = self.deliver(InputEvent::PointerMove {
+                                x: first.client_x,
+                                y: first.client_y,
+                            })?;
+                            result = merge_input(result, moved);
+                        }
+                    }
+                }
+                "touchEnd" | "touchCancel" => {
+                    let mut changed = Vec::new();
+                    if parsed.is_empty() {
+                        changed = std::mem::take(&mut self.active_touches);
+                    } else if !self.active_touches.is_empty() {
+                        let incoming_ids: Vec<i64> = parsed.iter().map(|p| p.0).collect();
+                        let any_absent = self
+                            .active_touches
+                            .iter()
+                            .any(|t| !incoming_ids.contains(&t.identifier));
+                        if any_absent {
+                            // cdp convention: touchPoints carries the remaining active touches
+                            let mut remaining = Vec::new();
+                            for mut t in std::mem::take(&mut self.active_touches) {
+                                if let Some(&(_, x, y, rx, ry, rot, force)) =
+                                    parsed.iter().find(|p| p.0 == t.identifier)
+                                {
+                                    t.client_x = x;
+                                    t.client_y = y;
+                                    t.radius_x = rx;
+                                    t.radius_y = ry;
+                                    t.rotation_angle = rot;
+                                    t.force = force;
+                                    remaining.push(t);
+                                } else {
+                                    changed.push(t);
+                                }
+                            }
+                            self.active_touches = remaining;
+                        } else {
+                            // client passed the ending touch point(s) directly
+                            let mut remaining = Vec::new();
+                            for mut t in std::mem::take(&mut self.active_touches) {
+                                if let Some(&(_, x, y, rx, ry, rot, force)) =
+                                    parsed.iter().find(|p| p.0 == t.identifier)
+                                {
+                                    t.client_x = x;
+                                    t.client_y = y;
+                                    t.radius_x = rx;
+                                    t.radius_y = ry;
+                                    t.rotation_angle = rot;
+                                    t.force = force;
+                                    changed.push(t);
+                                } else {
+                                    remaining.push(t);
+                                }
+                            }
+                            self.active_touches = remaining;
+                        }
+                    } else {
+                        for (id, x, y, rx, ry, rot, force) in parsed {
+                            if let Some(target) = self
+                                .browser
+                                .hit_test_element(self.viewport, x, y)
+                                .map_err(|error| (-32000, error.to_string()))?
+                            {
+                                changed.push(TouchEventPoint {
+                                    identifier: id,
+                                    target,
+                                    client_x: x,
+                                    client_y: y,
+                                    radius_x: rx,
+                                    radius_y: ry,
+                                    rotation_angle: rot,
+                                    force,
+                                });
+                            }
+                        }
+                    }
+
+                    if let Some(first) = changed.first() {
+                        let (dispatched, prevented) = self
+                            .browser
+                            .dispatch_touch_event(
+                                first.target,
+                                dom_event,
+                                &self.active_touches,
+                                &changed,
+                                modifiers,
+                            )
+                            .map_err(|error| (-32000, error.to_string()))?;
+                        result.handled |= dispatched;
+                        result.frame_requested |= dispatched;
+                        if kind == "touchEnd" && self.active_touches.is_empty() {
+                            let tap = self.touch_tap_start.take();
+                            let was_prevented = self.touch_prevented || prevented;
+                            self.touch_prevented = false;
+                            if !was_prevented && changed.len() == 1 {
+                                let up = self.deliver(InputEvent::PointerUp {
+                                    x: first.client_x,
+                                    y: first.client_y,
+                                    button: PointerButton::Primary,
+                                })?;
+                                result = merge_input(result, up);
+                                if let Some((tap_id, sx, sy)) = tap
+                                    && tap_id == first.identifier
+                                    && (first.client_x - sx).hypot(first.client_y - sy)
+                                        <= TOUCH_TAP_SLOP_PX
+                                {
+                                    let click = self.deliver(InputEvent::Click {
+                                        x: first.client_x,
+                                        y: first.client_y,
+                                    })?;
+                                    result = merge_input(result, click);
+                                }
+                            }
+                        } else if kind == "touchCancel" && self.active_touches.is_empty() {
+                            self.touch_tap_start = None;
+                            self.touch_prevented = false;
+                        }
+                    } else if self.active_touches.is_empty() {
+                        self.touch_tap_start = None;
+                        self.touch_prevented = false;
+                    }
+                }
+                _ => {}
+            }
+            Ok(result)
+        })();
+        self.browser.set_pointer_modifiers(previous_modifiers);
+        outcome
+    }
+}
+
+fn validate_touch_emulation(params: &Json) -> Result<Json, Failure> {
+    if params.get("enabled").and_then(Json::as_bool).is_none() {
+        return Err((-32602, "Invalid parameters: enabled".to_string()));
+    }
+    Ok(json!({}))
+}
+
+fn parse_page_ranges(spec: &str, total: usize) -> Result<Vec<usize>, Failure> {
+    if total == 0 {
+        return Err((-32000, "Document has zero pages".to_string()));
+    }
+    let mut selected = vec![false; total];
+    for part in spec.split(',') {
+        let token = part.trim();
+        if token.is_empty() {
+            return Err((-32602, "Page range syntax error".to_string()));
+        }
+        if let Some((a, b)) = token.split_once('-') {
+            if b.contains('-') {
+                return Err((-32602, "Page range syntax error".to_string()));
+            }
+            let a = a.trim();
+            let b = b.trim();
+            let start = if a.is_empty() {
+                1usize
+            } else {
+                a.parse::<usize>()
+                    .ok()
+                    .filter(|&n| n >= 1)
+                    .ok_or((-32602, "Page range syntax error".to_string()))?
+            };
+            let end = if b.is_empty() {
+                total
+            } else {
+                b.parse::<usize>()
+                    .ok()
+                    .filter(|&n| n >= 1)
+                    .ok_or((-32602, "Page range syntax error".to_string()))?
+            };
+            if start > end {
+                return Err((-32602, "Page range syntax error".to_string()));
+            }
+            if start > total {
+                return Err((-32602, "Page range exceeds page count".to_string()));
+            }
+            for page in start..=end.min(total) {
+                selected[page - 1] = true;
+            }
+        } else {
+            let page = token
+                .parse::<usize>()
+                .ok()
+                .filter(|&n| n >= 1)
+                .ok_or((-32602, "Page range syntax error".to_string()))?;
+            if page > total {
+                return Err((-32602, "Page range exceeds page count".to_string()));
+            }
+            selected[page - 1] = true;
+        }
+    }
+    let indices: Vec<usize> = selected
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, keep)| keep.then_some(i))
+        .collect();
+    if indices.is_empty() {
+        return Err((-32602, "Page range selected no pages".to_string()));
+    }
+    Ok(indices)
 }
 
 fn json_u64(value: &Json) -> Option<u64> {

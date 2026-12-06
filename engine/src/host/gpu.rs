@@ -98,6 +98,7 @@ impl GpuBufferUsage {
     pub const VERTEX: Self = Self(1 << 5);
     pub const UNIFORM: Self = Self(1 << 6);
     pub const STORAGE: Self = Self(1 << 7);
+    pub const INDIRECT: Self = Self(1 << 8);
 
     pub const fn bits(self) -> u32 {
         self.0
@@ -315,6 +316,7 @@ pub struct GpuTextureDescriptor {
     pub format: GpuTextureFormat,
     pub usage: GpuTextureUsage,
     pub dimension: GpuTextureDimension,
+    pub sample_count: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -324,6 +326,7 @@ pub struct GpuTexture {
     height: u32,
     format: GpuTextureFormat,
     usage: GpuTextureUsage,
+    sample_count: u32,
 }
 
 impl GpuTexture {
@@ -345,6 +348,10 @@ impl GpuTexture {
 
     pub const fn usage(self) -> GpuTextureUsage {
         self.usage
+    }
+
+    pub const fn sample_count(self) -> u32 {
+        self.sample_count
     }
 }
 
@@ -396,6 +403,7 @@ pub enum GpuBindingResource {
         size: Option<u64>,
     },
     Texture(GpuTexture),
+    StorageTexture(GpuTexture),
     Sampler(GpuSampler),
 }
 
@@ -465,6 +473,7 @@ pub enum GpuStoreOp {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GpuRenderPassColorAttachment {
     pub texture: GpuTexture,
+    pub resolve_target: Option<GpuTexture>,
     pub load_op: GpuLoadOp,
     pub store_op: GpuStoreOp,
 }
@@ -479,6 +488,7 @@ pub struct GpuRenderPipelineDescriptor {
     pub topology: GpuPrimitiveTopology,
     pub blend: GpuBlendState,
     pub depth_stencil: Option<GpuDepthStencilState>,
+    pub sample_count: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -496,6 +506,12 @@ enum GpuCommand {
         pipeline: GpuComputePipeline,
         bind_groups: Vec<(u32, GpuBindGroup)>,
         workgroups: [u32; 3],
+    },
+    ComputeDispatchIndirect {
+        pipeline: GpuComputePipeline,
+        bind_groups: Vec<(u32, GpuBindGroup)>,
+        indirect_buffer: GpuBuffer,
+        indirect_offset: u64,
     },
     RenderPass {
         attachment: GpuRenderPassColorAttachment,
@@ -531,6 +547,14 @@ enum RenderDrawKind {
         index_count: u32,
         first_index: u32,
         base_vertex: i32,
+    },
+    Indirect {
+        buffer: GpuBuffer,
+        offset: u64,
+    },
+    IndexedIndirect {
+        buffer: GpuBuffer,
+        offset: u64,
     },
 }
 
@@ -661,6 +685,23 @@ impl GpuComputePass<'_> {
             });
         }
     }
+
+    pub fn dispatch_workgroups_indirect(
+        &mut self,
+        indirect_buffer: GpuBuffer,
+        indirect_offset: u64,
+    ) {
+        if let Some(pipeline) = self.pipeline {
+            self.encoder
+                .commands
+                .push(GpuCommand::ComputeDispatchIndirect {
+                    pipeline,
+                    bind_groups: self.bind_groups.clone(),
+                    indirect_buffer,
+                    indirect_offset,
+                });
+        }
+    }
 }
 
 pub struct GpuRenderPass<'a> {
@@ -743,6 +784,40 @@ impl GpuRenderPass<'_> {
             });
         }
     }
+
+    pub fn draw_indirect(&mut self, indirect_buffer: GpuBuffer, indirect_offset: u64) {
+        if let Some(pipeline) = self.pipeline {
+            self.ops.push(RenderDrawOp {
+                pipeline,
+                bind_groups: self.bind_groups.clone(),
+                vertex_buffer: self.vertex_buffer,
+                index_buffer: None,
+                viewport: self.viewport,
+                scissor: self.scissor,
+                draw: RenderDrawKind::Indirect {
+                    buffer: indirect_buffer,
+                    offset: indirect_offset,
+                },
+            });
+        }
+    }
+
+    pub fn draw_indexed_indirect(&mut self, indirect_buffer: GpuBuffer, indirect_offset: u64) {
+        if let Some(pipeline) = self.pipeline {
+            self.ops.push(RenderDrawOp {
+                pipeline,
+                bind_groups: self.bind_groups.clone(),
+                vertex_buffer: self.vertex_buffer,
+                index_buffer: self.index_buffer,
+                viewport: self.viewport,
+                scissor: self.scissor,
+                draw: RenderDrawKind::IndexedIndirect {
+                    buffer: indirect_buffer,
+                    offset: indirect_offset,
+                },
+            });
+        }
+    }
 }
 
 impl Drop for GpuRenderPass<'_> {
@@ -763,6 +838,7 @@ mod wgsl {
     pub(super) const MAX_SRV_SLOTS: u32 = 16;
     const MAX_STRUCT_FIELDS: usize = 64;
     const MAX_WGSL_LOOP_STEPS: usize = 1_000_000;
+    const MAX_WORKGROUP_STORAGE_BYTES: usize = 16 * 1024;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(super) enum ScalarType {
@@ -776,6 +852,7 @@ mod wgsl {
         F32,
         Bool,
         Vec2,
+        UVec2,
         Vec3,
         Vec4,
     }
@@ -802,6 +879,15 @@ mod wgsl {
         StorageReadWrite(ScalarType),
         UniformVec4(ScalarType),
         UniformStruct(StructDef),
+        Texture2dF32,
+        StorageTexture2dRgba8Write,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(super) struct WorkgroupVar {
+        pub(super) name: String,
+        pub(super) elem: ScalarType,
+        pub(super) len: u32,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -861,6 +947,7 @@ mod wgsl {
         Dot,
         Length,
         Vec2,
+        Vec2u,
         Vec3,
         Vec4,
     }
@@ -886,6 +973,7 @@ mod wgsl {
                 "dot" => Self::Dot,
                 "length" => Self::Length,
                 "vec2" => Self::Vec2,
+                "vec2u" => Self::Vec2u,
                 "vec3" => Self::Vec3,
                 "vec4" => Self::Vec4,
                 _ => return None,
@@ -905,7 +993,7 @@ mod wgsl {
                 | Self::Length => (1, 1),
                 Self::Min | Self::Max | Self::Step | Self::Pow | Self::Dot => (2, 2),
                 Self::Clamp | Self::Mix | Self::Smoothstep => (3, 3),
-                Self::Vec2 => (1, 2),
+                Self::Vec2 | Self::Vec2u => (1, 2),
                 Self::Vec3 => (1, 3),
                 Self::Vec4 => (1, 4),
             }
@@ -927,6 +1015,12 @@ mod wgsl {
             index: Box<Expr>,
         },
         ArrayLength(String),
+        TextureDimensions(String),
+        TextureLoad {
+            texture: String,
+            coords: Box<Expr>,
+            level: Box<Expr>,
+        },
         Cast {
             ty: ScalarType,
             expr: Box<Expr>,
@@ -950,6 +1044,13 @@ mod wgsl {
     pub(super) struct StoreIndexStmt {
         pub(super) array: String,
         pub(super) index: Expr,
+        pub(super) value: Expr,
+    }
+
+    #[derive(Clone, Debug, PartialEq)]
+    pub(super) struct TextureStoreStmt {
+        pub(super) texture: String,
+        pub(super) coords: Expr,
         pub(super) value: Expr,
     }
 
@@ -986,6 +1087,8 @@ mod wgsl {
             value: Expr,
         },
         StoreIndex(Box<StoreIndexStmt>),
+        TextureStore(Box<TextureStoreStmt>),
+        WorkgroupBarrier,
         If(Box<IfStmt>),
         While(Box<WhileStmt>),
         For(Box<ForStmt>),
@@ -998,7 +1101,11 @@ mod wgsl {
     pub(super) struct ComputeKernel {
         pub(super) entry_point: String,
         pub(super) workgroup_size: [u32; 3],
-        pub(super) gid_param: String,
+        pub(super) gid_param: Option<String>,
+        pub(super) lid_param: Option<String>,
+        pub(super) lidx_param: Option<String>,
+        pub(super) wid_param: Option<String>,
+        pub(super) workgroup_vars: Vec<WorkgroupVar>,
         pub(super) bindings: Vec<BindingDecl>,
         pub(super) body: Vec<Stmt>,
     }
@@ -1397,22 +1504,24 @@ mod wgsl {
                 "u32" => Ok(LocalType::U32),
                 "f32" => Ok(LocalType::F32),
                 "bool" => Ok(LocalType::Bool),
+                "vec2u" => Ok(LocalType::UVec2),
                 ty @ ("vec2" | "vec3" | "vec4") => {
+                    let mut elem = ScalarType::F32;
                     if matches!(self.peek(), Some(Token::LAngle)) {
                         self.next();
-                        let elem = self.parse_scalar()?;
+                        elem = self.parse_scalar()?;
                         self.expect(&Token::RAngle)?;
-                        if elem != ScalarType::F32 {
-                            return Err(
-                                "wgsl vector local annotations support f32 only".to_string()
-                            );
+                    }
+                    match (ty, elem) {
+                        ("vec2", ScalarType::U32) => Ok(LocalType::UVec2),
+                        ("vec2", ScalarType::F32) => Ok(LocalType::Vec2),
+                        ("vec3", ScalarType::F32) => Ok(LocalType::Vec3),
+                        ("vec4", ScalarType::F32) => Ok(LocalType::Vec4),
+                        _ => {
+                            Err("wgsl vector local annotations support f32 or vec2<u32>"
+                                .to_string())
                         }
                     }
-                    Ok(match ty {
-                        "vec2" => LocalType::Vec2,
-                        "vec3" => LocalType::Vec3,
-                        _ => LocalType::Vec4,
-                    })
                 }
                 other => Err(format!("unsupported wgsl local type '{other}'")),
             }
@@ -1465,99 +1574,211 @@ mod wgsl {
             group: Option<u32>,
             binding: Option<u32>,
             structs: &[StructDef],
-        ) -> Result<BindingDecl, String> {
-            let g = group.ok_or("wgsl binding missing @group")?;
-            let b = binding.ok_or("wgsl binding missing @binding")?;
+            workgroup_vars: &mut Vec<WorkgroupVar>,
+            bindings: &mut Vec<BindingDecl>,
+        ) -> Result<(), String> {
+            if matches!(self.peek(), Some(Token::LAngle)) {
+                self.next();
+                let space = self.expect_ident()?;
+                let mut read_write = false;
+                if matches!(self.peek(), Some(Token::Comma)) {
+                    self.next();
+                    let access = self.expect_ident()?;
+                    read_write = access == "read_write";
+                }
+                self.expect(&Token::RAngle)?;
+                let name = self.expect_ident()?;
+                self.expect(&Token::Colon)?;
+                if space == "workgroup" {
+                    let container = self.expect_ident()?;
+                    if container != "array" {
+                        return Err(format!(
+                            "unsupported wgsl var<workgroup> container '{container}'"
+                        ));
+                    }
+                    self.expect(&Token::LAngle)?;
+                    let elem = self.parse_scalar()?;
+                    self.expect(&Token::Comma)?;
+                    let len = self.expect_u32()?;
+                    self.expect(&Token::RAngle)?;
+                    self.expect(&Token::Semi)?;
+                    if len == 0 {
+                        return Err(format!("wgsl workgroup array '{name}' length must be >= 1"));
+                    }
+                    if workgroup_vars.iter().any(|w| w.name == name) {
+                        return Err(format!("duplicate wgsl workgroup variable '{name}'"));
+                    }
+                    let used_bytes = workgroup_vars
+                        .iter()
+                        .try_fold(0usize, |acc, w| {
+                            acc.checked_add((w.len as usize).checked_mul(4)?)
+                        })
+                        .and_then(|acc| acc.checked_add((len as usize).checked_mul(4)?))
+                        .ok_or_else(|| "wgsl workgroup storage size overflow".to_string())?;
+                    if used_bytes > MAX_WORKGROUP_STORAGE_BYTES {
+                        return Err(format!(
+                            "wgsl workgroup storage {used_bytes} bytes exceeds {MAX_WORKGROUP_STORAGE_BYTES} byte limit"
+                        ));
+                    }
+                    workgroup_vars.push(WorkgroupVar { name, elem, len });
+                    return Ok(());
+                }
+                let g = group.ok_or("wgsl binding missing @group")?;
+                let b = binding.ok_or("wgsl binding missing @binding")?;
+                if g >= 4 {
+                    return Err(format!("wgsl @group({g}) exceeds limit 4"));
+                }
+                if b >= MAX_SRV_SLOTS {
+                    return Err(format!("wgsl @binding({b}) exceeds limit {MAX_SRV_SLOTS}"));
+                }
+                let container = self.expect_ident()?;
+                let kind = if matches!(self.peek(), Some(Token::LAngle)) {
+                    self.next();
+                    let elem = self.parse_scalar()?;
+                    self.expect(&Token::RAngle)?;
+                    match (space.as_str(), container.as_str(), read_write) {
+                        ("storage", "array", false) => BindingKind::StorageRead(elem),
+                        ("storage", "array", true) => BindingKind::StorageReadWrite(elem),
+                        ("uniform", "vec4", _) => BindingKind::UniformVec4(elem),
+                        _ => {
+                            return Err(format!(
+                                "unsupported wgsl binding var<{space}> : {container}"
+                            ));
+                        }
+                    }
+                } else if space == "uniform" {
+                    let def = structs
+                        .iter()
+                        .find(|s| s.name == container)
+                        .cloned()
+                        .ok_or_else(|| format!("unknown wgsl uniform struct '{container}'"))?;
+                    BindingKind::UniformStruct(def)
+                } else {
+                    return Err(format!(
+                        "unsupported wgsl binding var<{space}> : {container}"
+                    ));
+                };
+                self.expect(&Token::Semi)?;
+                match &kind {
+                    BindingKind::StorageReadWrite(_) if b >= MAX_UAV_SLOTS => {
+                        return Err(format!(
+                            "wgsl read_write storage binding {b} exceeds limit {MAX_UAV_SLOTS}"
+                        ));
+                    }
+                    BindingKind::UniformVec4(_) | BindingKind::UniformStruct(_)
+                        if b >= MAX_CB_SLOTS =>
+                    {
+                        return Err(format!(
+                            "wgsl uniform binding {b} exceeds limit {MAX_CB_SLOTS}"
+                        ));
+                    }
+                    _ => {}
+                }
+                bindings.push(BindingDecl {
+                    group: g,
+                    binding: b,
+                    name,
+                    kind,
+                });
+                return Ok(());
+            }
+
+            // handle-space texture bindings: `var name: texture_2d<f32>;` / `texture_storage_2d<rgba8unorm, write>;`
+            let g = group.ok_or("wgsl texture binding missing @group")?;
+            let b = binding.ok_or("wgsl texture binding missing @binding")?;
             if g >= 4 {
                 return Err(format!("wgsl @group({g}) exceeds limit 4"));
             }
-            if b >= MAX_SRV_SLOTS {
-                return Err(format!("wgsl @binding({b}) exceeds limit {MAX_SRV_SLOTS}"));
-            }
-            self.expect(&Token::LAngle)?;
-            let space = self.expect_ident()?;
-            let mut read_write = false;
-            if matches!(self.peek(), Some(Token::Comma)) {
-                self.next();
-                let access = self.expect_ident()?;
-                read_write = access == "read_write";
-            }
-            self.expect(&Token::RAngle)?;
             let name = self.expect_ident()?;
             self.expect(&Token::Colon)?;
             let container = self.expect_ident()?;
-            let kind = if matches!(self.peek(), Some(Token::LAngle)) {
-                self.next();
-                let elem = self.parse_scalar()?;
-                self.expect(&Token::RAngle)?;
-                match (space.as_str(), container.as_str(), read_write) {
-                    ("storage", "array", false) => BindingKind::StorageRead(elem),
-                    ("storage", "array", true) => BindingKind::StorageReadWrite(elem),
-                    ("uniform", "vec4", _) => BindingKind::UniformVec4(elem),
-                    _ => {
+            let kind = match container.as_str() {
+                "texture_2d" => {
+                    self.expect(&Token::LAngle)?;
+                    let elem = self.parse_scalar()?;
+                    self.expect(&Token::RAngle)?;
+                    if elem != ScalarType::F32 {
+                        return Err("wgsl texture_2d supports f32 only".to_string());
+                    }
+                    if b >= MAX_SRV_SLOTS {
                         return Err(format!(
-                            "unsupported wgsl binding var<{space}> : {container}"
+                            "wgsl texture binding {b} exceeds limit {MAX_SRV_SLOTS}"
                         ));
                     }
+                    BindingKind::Texture2dF32
                 }
-            } else if space == "uniform" {
-                let def = structs
-                    .iter()
-                    .find(|s| s.name == container)
-                    .cloned()
-                    .ok_or_else(|| format!("unknown wgsl uniform struct '{container}'"))?;
-                BindingKind::UniformStruct(def)
-            } else {
-                return Err(format!(
-                    "unsupported wgsl binding var<{space}> : {container}"
-                ));
+                "texture_storage_2d" => {
+                    self.expect(&Token::LAngle)?;
+                    let fmt = self.expect_ident()?;
+                    self.expect(&Token::Comma)?;
+                    let access = self.expect_ident()?;
+                    self.expect(&Token::RAngle)?;
+                    if fmt != "rgba8unorm" || access != "write" {
+                        return Err(format!(
+                            "wgsl texture_storage_2d<{fmt}, {access}> unsupported (expected rgba8unorm, write)"
+                        ));
+                    }
+                    if b >= MAX_UAV_SLOTS {
+                        return Err(format!(
+                            "wgsl storage texture binding {b} exceeds limit {MAX_UAV_SLOTS}"
+                        ));
+                    }
+                    BindingKind::StorageTexture2dRgba8Write
+                }
+                other => {
+                    return Err(format!("unsupported wgsl handle binding type '{other}'"));
+                }
             };
             self.expect(&Token::Semi)?;
-            match &kind {
-                BindingKind::StorageReadWrite(_) if b >= MAX_UAV_SLOTS => {
-                    return Err(format!(
-                        "wgsl read_write storage binding {b} exceeds limit {MAX_UAV_SLOTS}"
-                    ));
-                }
-                BindingKind::UniformVec4(_) | BindingKind::UniformStruct(_)
-                    if b >= MAX_CB_SLOTS =>
-                {
-                    return Err(format!(
-                        "wgsl uniform binding {b} exceeds limit {MAX_CB_SLOTS}"
-                    ));
-                }
-                _ => {}
-            }
-            Ok(BindingDecl {
+            bindings.push(BindingDecl {
                 group: g,
                 binding: b,
                 name,
                 kind,
-            })
+            });
+            Ok(())
         }
 
         #[cfg_attr(debug_assertions, inline(never))]
         fn parse_compute_fn(
             &mut self,
             workgroup_size: [u32; 3],
+            workgroup_vars: &[WorkgroupVar],
             bindings: &[BindingDecl],
         ) -> Result<ComputeKernel, String> {
             let entry_point = self.expect_ident()?;
             self.expect(&Token::LParen)?;
-            let mut gid_param = "global_id".to_string();
+            let mut gid_param: Option<String> = None;
+            let mut lid_param: Option<String> = None;
+            let mut lidx_param: Option<String> = None;
+            let mut wid_param: Option<String> = None;
             while !matches!(self.peek(), Some(Token::RParen) | None) {
+                let mut builtin_name: Option<String> = None;
                 while matches!(self.peek(), Some(Token::At)) {
                     self.next();
-                    let _ = self.expect_ident()?;
-                    if matches!(self.peek(), Some(Token::LParen)) {
+                    let attr = self.expect_ident()?;
+                    if attr == "builtin" && matches!(self.peek(), Some(Token::LParen)) {
+                        self.next();
+                        builtin_name = Some(self.expect_ident()?);
+                        self.expect(&Token::RParen)?;
+                    } else if matches!(self.peek(), Some(Token::LParen)) {
                         self.skip_balanced(Token::LParen, Token::RParen)?;
                     }
                 }
-                gid_param = self.expect_ident()?;
+                let param = self.expect_ident()?;
                 self.expect(&Token::Colon)?;
                 let _ty = self.expect_ident()?;
                 if matches!(self.peek(), Some(Token::LAngle)) {
                     self.skip_balanced(Token::LAngle, Token::RAngle)?;
+                }
+                match builtin_name.as_deref() {
+                    Some("global_invocation_id") | None => gid_param = Some(param),
+                    Some("local_invocation_id") => lid_param = Some(param),
+                    Some("local_invocation_index") => lidx_param = Some(param),
+                    Some("workgroup_id") => wid_param = Some(param),
+                    Some(other) => {
+                        return Err(format!("unsupported wgsl compute @builtin({other})"));
+                    }
                 }
                 if matches!(self.peek(), Some(Token::Comma)) {
                     self.next();
@@ -1569,6 +1790,10 @@ mod wgsl {
                 entry_point,
                 workgroup_size,
                 gid_param,
+                lid_param,
+                lidx_param,
+                wid_param,
+                workgroup_vars: workgroup_vars.to_vec(),
                 bindings: bindings.to_vec(),
                 body,
             })
@@ -1630,6 +1855,7 @@ mod wgsl {
 
         fn parse_module(mut self) -> Result<ParsedModule, String> {
             let mut structs = Vec::new();
+            let mut workgroup_vars = Vec::new();
             let mut bindings = Vec::new();
             let mut compute: Option<ComputeKernel> = None;
             let mut vertex_entry: Option<String> = None;
@@ -1689,10 +1915,20 @@ mod wgsl {
                         structs.push(self.parse_struct_decl()?);
                     }
                     "var" => {
-                        bindings.push(self.parse_var_decl(group, binding, &structs)?);
+                        self.parse_var_decl(
+                            group,
+                            binding,
+                            &structs,
+                            &mut workgroup_vars,
+                            &mut bindings,
+                        )?;
                     }
                     "fn" if is_compute => {
-                        compute = Some(self.parse_compute_fn(workgroup_size, &bindings)?);
+                        compute = Some(self.parse_compute_fn(
+                            workgroup_size,
+                            &workgroup_vars,
+                            &bindings,
+                        )?);
                     }
                     "fn" if is_vertex => {
                         let entry = self.expect_ident()?;
@@ -2000,6 +2236,29 @@ mod wgsl {
                     self.expect(&Token::Semi)?;
                     Ok(Stmt::Continue)
                 }
+                Some(Token::Ident(ref kw)) if kw == "workgroupBarrier" => {
+                    self.next();
+                    self.expect(&Token::LParen)?;
+                    self.expect(&Token::RParen)?;
+                    self.expect(&Token::Semi)?;
+                    Ok(Stmt::WorkgroupBarrier)
+                }
+                Some(Token::Ident(ref kw)) if kw == "textureStore" => {
+                    self.next();
+                    self.expect(&Token::LParen)?;
+                    let texture = self.expect_ident()?;
+                    self.expect(&Token::Comma)?;
+                    let coords = self.parse_expr()?;
+                    self.expect(&Token::Comma)?;
+                    let value = self.parse_expr()?;
+                    self.expect(&Token::RParen)?;
+                    self.expect(&Token::Semi)?;
+                    Ok(Stmt::TextureStore(Box::new(TextureStoreStmt {
+                        texture,
+                        coords,
+                        value,
+                    })))
+                }
                 Some(Token::Ident(ref kw)) if kw == "if" => self.parse_if_stmt(),
                 Some(Token::Ident(ref kw)) if kw == "while" => self.parse_while_stmt(),
                 Some(Token::Ident(ref kw)) if kw == "for" => self.parse_for_stmt(),
@@ -2235,7 +2494,35 @@ mod wgsl {
                         let target = self.expect_ident()?;
                         self.expect(&Token::RParen)?;
                         Expr::ArrayLength(target)
-                    } else if (name == "u32" || name == "f32")
+                    } else if name == "textureDimensions"
+                        && matches!(self.peek(), Some(Token::LParen))
+                    {
+                        self.next();
+                        let target = self.expect_ident()?;
+                        if matches!(self.peek(), Some(Token::Comma)) {
+                            self.next();
+                            let _ = self.parse_expr()?;
+                        }
+                        self.expect(&Token::RParen)?;
+                        Expr::TextureDimensions(target)
+                    } else if name == "textureLoad" && matches!(self.peek(), Some(Token::LParen)) {
+                        self.next();
+                        let texture = self.expect_ident()?;
+                        self.expect(&Token::Comma)?;
+                        let coords = self.parse_expr()?;
+                        let level = if matches!(self.peek(), Some(Token::Comma)) {
+                            self.next();
+                            self.parse_expr()?
+                        } else {
+                            Expr::U32(0)
+                        };
+                        self.expect(&Token::RParen)?;
+                        Expr::TextureLoad {
+                            texture,
+                            coords: Box::new(coords),
+                            level: Box::new(level),
+                        }
+                    } else if (name == "u32" || name == "f32" || name == "i32")
                         && matches!(self.peek(), Some(Token::LParen))
                     {
                         self.next();
@@ -2250,7 +2537,7 @@ mod wgsl {
                             ty,
                             expr: Box::new(inner),
                         }
-                    } else if let Some(func) = BuiltinFn::parse(&name)
+                    } else if let Some(mut func) = BuiltinFn::parse(&name)
                         && (matches!(self.peek(), Some(Token::LParen))
                             || (matches!(
                                 func,
@@ -2258,7 +2545,12 @@ mod wgsl {
                             ) && matches!(self.peek(), Some(Token::LAngle))))
                     {
                         if matches!(self.peek(), Some(Token::LAngle)) {
-                            self.skip_balanced(Token::LAngle, Token::RAngle)?;
+                            self.next();
+                            let elem = self.parse_scalar()?;
+                            self.expect(&Token::RAngle)?;
+                            if func == BuiltinFn::Vec2 && elem == ScalarType::U32 {
+                                func = BuiltinFn::Vec2u;
+                            }
                         }
                         let args = self.parse_call_args()?;
                         let (min_a, max_a) = func.arg_range();
@@ -2345,6 +2637,19 @@ mod wgsl {
                 out.push_str("};\n");
             }
         }
+        for wvar in &kernel.workgroup_vars {
+            let hlsl_ty = if wvar.elem == ScalarType::F32 {
+                "float"
+            } else {
+                "uint"
+            };
+            let _ = writeln!(
+                out,
+                "groupshared {hlsl_ty} {}[{}];",
+                hlsl_ident(&wvar.name),
+                wvar.len
+            );
+        }
         for decl in &kernel.bindings {
             let ident = hlsl_ident(&decl.name);
             match &decl.kind {
@@ -2415,7 +2720,46 @@ mod wgsl {
                         hlsl_ident(&def.name)
                     );
                 }
+                BindingKind::Texture2dF32 => {
+                    if decl.binding >= MAX_SRV_SLOTS {
+                        return Err(format!(
+                            "texture binding {} exceeds d3d11 srv slot limit {MAX_SRV_SLOTS}",
+                            decl.binding
+                        ));
+                    }
+                    let _ = writeln!(
+                        out,
+                        "Texture2D<float4> {ident} : register(t{});",
+                        decl.binding
+                    );
+                }
+                BindingKind::StorageTexture2dRgba8Write => {
+                    if decl.binding >= MAX_UAV_SLOTS {
+                        return Err(format!(
+                            "storage texture binding {} exceeds d3d11 uav slot limit {MAX_UAV_SLOTS}",
+                            decl.binding
+                        ));
+                    }
+                    let _ = writeln!(
+                        out,
+                        "RWTexture2D<unorm float4> {ident} : register(u{});",
+                        decl.binding
+                    );
+                }
             }
+        }
+        let mut sig_params: Vec<String> = Vec::new();
+        if let Some(p) = &kernel.gid_param {
+            sig_params.push(format!("uint3 {} : SV_DispatchThreadID", hlsl_ident(p)));
+        }
+        if let Some(p) = &kernel.lid_param {
+            sig_params.push(format!("uint3 {} : SV_GroupThreadID", hlsl_ident(p)));
+        }
+        if let Some(p) = &kernel.lidx_param {
+            sig_params.push(format!("uint {} : SV_GroupIndex", hlsl_ident(p)));
+        }
+        if let Some(p) = &kernel.wid_param {
+            sig_params.push(format!("uint3 {} : SV_GroupID", hlsl_ident(p)));
         }
         let _ = writeln!(
             out,
@@ -2424,26 +2768,40 @@ mod wgsl {
         );
         let _ = writeln!(
             out,
-            "void {}(uint3 {} : SV_DispatchThreadID) {{",
+            "void {}({}) {{",
             kernel.entry_point,
-            hlsl_ident(&kernel.gid_param)
+            sig_params.join(", ")
         );
         for decl in &kernel.bindings {
-            if matches!(
-                decl.kind,
-                BindingKind::StorageRead(_) | BindingKind::StorageReadWrite(_)
-            ) {
-                let ident = hlsl_ident(&decl.name);
-                let _ = writeln!(
-                    out,
-                    "    uint _len_{}; {ident}.GetDimensions(_len_{}); _len_{} /= 4u;",
-                    decl.name, decl.name, decl.name
-                );
+            let ident = hlsl_ident(&decl.name);
+            match decl.kind {
+                BindingKind::StorageRead(_) | BindingKind::StorageReadWrite(_) => {
+                    let _ = writeln!(
+                        out,
+                        "    uint _len_{}; {ident}.GetDimensions(_len_{}); _len_{} /= 4u;",
+                        decl.name, decl.name, decl.name
+                    );
+                }
+                BindingKind::Texture2dF32 | BindingKind::StorageTexture2dRgba8Write => {
+                    let _ = writeln!(
+                        out,
+                        "    uint2 _dim_{}; {ident}.GetDimensions(_dim_{}.x, _dim_{}.y);",
+                        decl.name, decl.name, decl.name
+                    );
+                }
+                _ => {}
             }
         }
         let mut locals = std::collections::HashMap::new();
         for stmt in &kernel.body {
-            emit_stmt(stmt, &kernel.bindings, &mut locals, &mut out, 1)?;
+            emit_stmt(
+                stmt,
+                &kernel.bindings,
+                &kernel.workgroup_vars,
+                &mut locals,
+                &mut out,
+                1,
+            )?;
         }
         out.push_str("}\n");
         Ok(out)
@@ -2458,8 +2816,15 @@ mod wgsl {
                 BindingKind::StorageRead(t)
                 | BindingKind::StorageReadWrite(t)
                 | BindingKind::UniformVec4(t) => Some(*t),
-                BindingKind::UniformStruct(_) => None,
+                BindingKind::UniformStruct(_)
+                | BindingKind::Texture2dF32
+                | BindingKind::StorageTexture2dRgba8Write => None,
             })
+    }
+
+    #[cfg(target_os = "windows")]
+    fn workgroup_var<'a>(vars: &'a [WorkgroupVar], name: &str) -> Option<&'a WorkgroupVar> {
+        vars.iter().find(|v| v.name == name)
     }
 
     #[cfg(target_os = "windows")]
@@ -2482,11 +2847,14 @@ mod wgsl {
     fn infer_expr_type(
         expr: &Expr,
         bindings: &[BindingDecl],
+        workgroup_vars: &[WorkgroupVar],
         locals: &std::collections::HashMap<String, LocalType>,
     ) -> LocalType {
         match expr {
             Expr::F32(_) => LocalType::F32,
             Expr::U32(_) | Expr::ArrayLength(_) => LocalType::U32,
+            Expr::TextureDimensions(_) => LocalType::UVec2,
+            Expr::TextureLoad { .. } => LocalType::Vec4,
             Expr::Bool(_) => LocalType::Bool,
             Expr::Ident(n) => locals.get(n).copied().unwrap_or(LocalType::U32),
             Expr::Field { base, field } => {
@@ -2501,30 +2869,44 @@ mod wgsl {
                     if let Some(local_ty) = locals.get(name) {
                         return match local_ty {
                             LocalType::Vec2 | LocalType::Vec3 | LocalType::Vec4 => LocalType::F32,
+                            LocalType::UVec2 => LocalType::U32,
                             other => *other,
                         };
                     }
                     LocalType::U32
                 } else {
-                    LocalType::F32
+                    match infer_expr_type(base, bindings, workgroup_vars, locals) {
+                        LocalType::UVec2 => LocalType::U32,
+                        _ => LocalType::F32,
+                    }
                 }
             }
-            Expr::Index { array, .. } => match binding_scalar(bindings, array) {
-                Some(ScalarType::F32) => LocalType::F32,
-                _ => LocalType::U32,
-            },
+            Expr::Index { array, .. } => {
+                if let Some(wv) = workgroup_var(workgroup_vars, array) {
+                    return if wv.elem == ScalarType::F32 {
+                        LocalType::F32
+                    } else {
+                        LocalType::U32
+                    };
+                }
+                match binding_scalar(bindings, array) {
+                    Some(ScalarType::F32) => LocalType::F32,
+                    _ => LocalType::U32,
+                }
+            }
             Expr::Cast { ty, .. } => match ty {
                 ScalarType::F32 => LocalType::F32,
                 ScalarType::U32 => LocalType::U32,
             },
             Expr::Call { func, args } => match func {
                 BuiltinFn::Vec2 => LocalType::Vec2,
+                BuiltinFn::Vec2u => LocalType::UVec2,
                 BuiltinFn::Vec3 => LocalType::Vec3,
                 BuiltinFn::Vec4 => LocalType::Vec4,
                 BuiltinFn::Dot | BuiltinFn::Length => LocalType::F32,
                 BuiltinFn::Abs | BuiltinFn::Min | BuiltinFn::Max | BuiltinFn::Clamp => args
                     .first()
-                    .map(|a| infer_expr_type(a, bindings, locals))
+                    .map(|a| infer_expr_type(a, bindings, workgroup_vars, locals))
                     .unwrap_or(LocalType::F32),
                 BuiltinFn::Sqrt
                 | BuiltinFn::Sin
@@ -2536,16 +2918,17 @@ mod wgsl {
                 | BuiltinFn::Mix
                 | BuiltinFn::Step
                 | BuiltinFn::Smoothstep
-                | BuiltinFn::Pow => {
-                    match args.first().map(|a| infer_expr_type(a, bindings, locals)) {
-                        Some(v @ (LocalType::Vec2 | LocalType::Vec3 | LocalType::Vec4)) => v,
-                        _ => LocalType::F32,
-                    }
-                }
+                | BuiltinFn::Pow => match args
+                    .first()
+                    .map(|a| infer_expr_type(a, bindings, workgroup_vars, locals))
+                {
+                    Some(v @ (LocalType::Vec2 | LocalType::Vec3 | LocalType::Vec4)) => v,
+                    _ => LocalType::F32,
+                },
             },
             Expr::Unary { op, expr } => match op {
                 UnaryOp::Not => LocalType::Bool,
-                _ => infer_expr_type(expr, bindings, locals),
+                _ => infer_expr_type(expr, bindings, workgroup_vars, locals),
             },
             Expr::Binary { op, lhs, rhs } => match op {
                 BinaryOp::Lt
@@ -2557,12 +2940,13 @@ mod wgsl {
                 | BinaryOp::And
                 | BinaryOp::Or => LocalType::Bool,
                 _ => {
-                    let lt = infer_expr_type(lhs, bindings, locals);
-                    let rt = infer_expr_type(rhs, bindings, locals);
+                    let lt = infer_expr_type(lhs, bindings, workgroup_vars, locals);
+                    let rt = infer_expr_type(rhs, bindings, workgroup_vars, locals);
                     match (lt, rt) {
                         (LocalType::Vec4, _) | (_, LocalType::Vec4) => LocalType::Vec4,
                         (LocalType::Vec3, _) | (_, LocalType::Vec3) => LocalType::Vec3,
                         (LocalType::Vec2, _) | (_, LocalType::Vec2) => LocalType::Vec2,
+                        (LocalType::UVec2, _) | (_, LocalType::UVec2) => LocalType::UVec2,
                         (LocalType::F32, _) | (_, LocalType::F32) => LocalType::F32,
                         _ => LocalType::U32,
                     }
@@ -2578,13 +2962,18 @@ mod wgsl {
             LocalType::F32 => "float",
             LocalType::Bool => "bool",
             LocalType::Vec2 => "float2",
+            LocalType::UVec2 => "uint2",
             LocalType::Vec3 => "float3",
             LocalType::Vec4 => "float4",
         }
     }
 
     #[cfg(target_os = "windows")]
-    fn emit_expr(expr: &Expr, bindings: &[BindingDecl]) -> Result<String, String> {
+    fn emit_expr(
+        expr: &Expr,
+        bindings: &[BindingDecl],
+        workgroup_vars: &[WorkgroupVar],
+    ) -> Result<String, String> {
         Ok(match expr {
             Expr::U32(v) => format!("{v}u"),
             Expr::F32(v) => {
@@ -2608,19 +2997,42 @@ mod wgsl {
                     };
                     format!("{}.{f}", hlsl_ident(name))
                 }
-                other => format!("({}).{field}", emit_expr(other, bindings)?),
+                other => format!("({}).{field}", emit_expr(other, bindings, workgroup_vars)?),
             },
             Expr::ArrayLength(name) => format!("_len_{name}"),
+            Expr::TextureDimensions(name) => format!("_dim_{name}"),
+            Expr::TextureLoad {
+                texture,
+                coords,
+                level,
+            } => {
+                let c = emit_expr(coords, bindings, workgroup_vars)?;
+                let l = emit_expr(level, bindings, workgroup_vars)?;
+                let ident = hlsl_ident(texture);
+                format!("{ident}.Load(int3((int)(({c}).x), (int)(({c}).y), (int)({l})))")
+            }
             Expr::Index { array, index } => {
-                let idx = emit_expr(index, bindings)?;
+                let idx = emit_expr(index, bindings, workgroup_vars)?;
                 let ident = hlsl_ident(array);
-                match binding_scalar(bindings, array) {
-                    Some(ScalarType::F32) => format!("asfloat({ident}.Load(({idx}) * 4u))"),
-                    _ => format!("{ident}.Load(({idx}) * 4u)"),
+                if let Some(wv) = workgroup_var(workgroup_vars, array) {
+                    let zero = if wv.elem == ScalarType::F32 {
+                        "0.0f"
+                    } else {
+                        "0u"
+                    };
+                    format!(
+                        "(((uint)({idx}) < {}u) ? {ident}[(uint)({idx})] : {zero})",
+                        wv.len
+                    )
+                } else {
+                    match binding_scalar(bindings, array) {
+                        Some(ScalarType::F32) => format!("asfloat({ident}.Load(({idx}) * 4u))"),
+                        _ => format!("{ident}.Load(({idx}) * 4u)"),
+                    }
                 }
             }
             Expr::Cast { ty, expr } => {
-                let inner = emit_expr(expr, bindings)?;
+                let inner = emit_expr(expr, bindings, workgroup_vars)?;
                 match ty {
                     ScalarType::U32 => format!("((uint)({inner}))"),
                     ScalarType::F32 => format!("((float)({inner}))"),
@@ -2629,13 +3041,16 @@ mod wgsl {
             Expr::Call { func, args } => {
                 let mut parts = Vec::with_capacity(args.len());
                 for a in args {
-                    parts.push(emit_expr(a, bindings)?);
+                    parts.push(emit_expr(a, bindings, workgroup_vars)?);
                 }
-                if matches!(func, BuiltinFn::Vec2 | BuiltinFn::Vec3 | BuiltinFn::Vec4)
-                    && parts.len() == 1
+                if matches!(
+                    func,
+                    BuiltinFn::Vec2 | BuiltinFn::Vec2u | BuiltinFn::Vec3 | BuiltinFn::Vec4
+                ) && parts.len() == 1
                 {
                     let ty = match func {
                         BuiltinFn::Vec2 => "float2",
+                        BuiltinFn::Vec2u => "uint2",
                         BuiltinFn::Vec3 => "float3",
                         _ => "float4",
                     };
@@ -2660,6 +3075,7 @@ mod wgsl {
                         BuiltinFn::Dot => "dot",
                         BuiltinFn::Length => "length",
                         BuiltinFn::Vec2 => "float2",
+                        BuiltinFn::Vec2u => "uint2",
                         BuiltinFn::Vec3 => "float3",
                         BuiltinFn::Vec4 => "float4",
                     };
@@ -2667,7 +3083,7 @@ mod wgsl {
                 }
             }
             Expr::Unary { op, expr } => {
-                let inner = emit_expr(expr, bindings)?;
+                let inner = emit_expr(expr, bindings, workgroup_vars)?;
                 let sym = match op {
                     UnaryOp::Neg => "-",
                     UnaryOp::Not => "!",
@@ -2676,8 +3092,8 @@ mod wgsl {
                 format!("({sym}({inner}))")
             }
             Expr::Binary { op, lhs, rhs } => {
-                let l = emit_expr(lhs, bindings)?;
-                let r = emit_expr(rhs, bindings)?;
+                let l = emit_expr(lhs, bindings, workgroup_vars)?;
+                let r = emit_expr(rhs, bindings, workgroup_vars)?;
                 let sym = match op {
                     BinaryOp::Add => "+",
                     BinaryOp::Sub => "-",
@@ -2704,10 +3120,14 @@ mod wgsl {
     }
 
     #[cfg(target_os = "windows")]
-    fn emit_for_update(stmt: &Stmt, bindings: &[BindingDecl]) -> Result<String, String> {
+    fn emit_for_update(
+        stmt: &Stmt,
+        bindings: &[BindingDecl],
+        workgroup_vars: &[WorkgroupVar],
+    ) -> Result<String, String> {
         match stmt {
             Stmt::AssignVar { name, value } => {
-                let rhs = emit_expr(value, bindings)?;
+                let rhs = emit_expr(value, bindings, workgroup_vars)?;
                 Ok(format!("{} = {rhs}", hlsl_ident(name)))
             }
             _ => Err("wgsl for-loop update must be a variable assignment".to_string()),
@@ -2718,6 +3138,7 @@ mod wgsl {
     fn emit_stmt(
         stmt: &Stmt,
         bindings: &[BindingDecl],
+        workgroup_vars: &[WorkgroupVar],
         locals: &mut std::collections::HashMap<String, LocalType>,
         out: &mut String,
         indent: usize,
@@ -2726,38 +3147,72 @@ mod wgsl {
         let pad = "    ".repeat(indent);
         match stmt {
             Stmt::Let { name, ty, value } => {
-                let inferred = ty.unwrap_or_else(|| infer_expr_type(value, bindings, locals));
-                let rhs = emit_expr(value, bindings)?;
+                let inferred =
+                    ty.unwrap_or_else(|| infer_expr_type(value, bindings, workgroup_vars, locals));
+                let rhs = emit_expr(value, bindings, workgroup_vars)?;
                 locals.insert(name.clone(), inferred);
                 let hlsl_ty = hlsl_type_name(inferred);
                 let _ = writeln!(out, "{pad}{hlsl_ty} {} = {rhs};", hlsl_ident(name));
             }
             Stmt::AssignVar { name, value } => {
-                let rhs = emit_expr(value, bindings)?;
+                let rhs = emit_expr(value, bindings, workgroup_vars)?;
                 let _ = writeln!(out, "{pad}{} = {rhs};", hlsl_ident(name));
             }
             Stmt::StoreIndex(store) => {
-                let idx = emit_expr(&store.index, bindings)?;
-                let rhs = emit_expr(&store.value, bindings)?;
+                let idx = emit_expr(&store.index, bindings, workgroup_vars)?;
+                let rhs = emit_expr(&store.value, bindings, workgroup_vars)?;
                 let ident = hlsl_ident(&store.array);
-                match binding_scalar(bindings, &store.array) {
-                    Some(ScalarType::F32) => {
-                        let _ = writeln!(
-                            out,
-                            "{pad}{ident}.Store(({idx}) * 4u, asuint((float)({rhs})));"
-                        );
-                    }
-                    _ => {
-                        let _ = writeln!(out, "{pad}{ident}.Store(({idx}) * 4u, (uint)({rhs}));");
+                if let Some(wv) = workgroup_var(workgroup_vars, &store.array) {
+                    let cast = if wv.elem == ScalarType::F32 {
+                        "float"
+                    } else {
+                        "uint"
+                    };
+                    let _ = writeln!(
+                        out,
+                        "{pad}if ((uint)({idx}) < {}u) {{ {ident}[(uint)({idx})] = ({cast})({rhs}); }}",
+                        wv.len
+                    );
+                } else {
+                    match binding_scalar(bindings, &store.array) {
+                        Some(ScalarType::F32) => {
+                            let _ = writeln!(
+                                out,
+                                "{pad}{ident}.Store(({idx}) * 4u, asuint((float)({rhs})));"
+                            );
+                        }
+                        _ => {
+                            let _ =
+                                writeln!(out, "{pad}{ident}.Store(({idx}) * 4u, (uint)({rhs}));");
+                        }
                     }
                 }
             }
+            Stmt::TextureStore(store) => {
+                let c = emit_expr(&store.coords, bindings, workgroup_vars)?;
+                let val = emit_expr(&store.value, bindings, workgroup_vars)?;
+                let ident = hlsl_ident(&store.texture);
+                let _ = writeln!(
+                    out,
+                    "{pad}{ident}[uint2((uint)(({c}).x), (uint)(({c}).y))] = ({val});"
+                );
+            }
+            Stmt::WorkgroupBarrier => {
+                let _ = writeln!(out, "{pad}GroupMemoryBarrierWithGroupSync();");
+            }
             Stmt::If(if_stmt) => {
-                let c = emit_expr(&if_stmt.cond, bindings)?;
+                let c = emit_expr(&if_stmt.cond, bindings, workgroup_vars)?;
                 let _ = writeln!(out, "{pad}if ({c}) {{");
                 let mut then_locals = locals.clone();
                 for s in &if_stmt.then_body {
-                    emit_stmt(s, bindings, &mut then_locals, out, indent + 1)?;
+                    emit_stmt(
+                        s,
+                        bindings,
+                        workgroup_vars,
+                        &mut then_locals,
+                        out,
+                        indent + 1,
+                    )?;
                 }
                 if if_stmt.else_body.is_empty() {
                     let _ = writeln!(out, "{pad}}}");
@@ -2765,17 +3220,31 @@ mod wgsl {
                     let _ = writeln!(out, "{pad}}} else {{");
                     let mut else_locals = locals.clone();
                     for s in &if_stmt.else_body {
-                        emit_stmt(s, bindings, &mut else_locals, out, indent + 1)?;
+                        emit_stmt(
+                            s,
+                            bindings,
+                            workgroup_vars,
+                            &mut else_locals,
+                            out,
+                            indent + 1,
+                        )?;
                     }
                     let _ = writeln!(out, "{pad}}}");
                 }
             }
             Stmt::While(while_stmt) => {
-                let c = emit_expr(&while_stmt.cond, bindings)?;
+                let c = emit_expr(&while_stmt.cond, bindings, workgroup_vars)?;
                 let _ = writeln!(out, "{pad}while ({c}) {{");
                 let mut body_locals = locals.clone();
                 for s in &while_stmt.body {
-                    emit_stmt(s, bindings, &mut body_locals, out, indent + 1)?;
+                    emit_stmt(
+                        s,
+                        bindings,
+                        workgroup_vars,
+                        &mut body_locals,
+                        out,
+                        indent + 1,
+                    )?;
                 }
                 let _ = writeln!(out, "{pad}}}");
             }
@@ -2783,21 +3252,35 @@ mod wgsl {
                 let _ = writeln!(out, "{pad}{{");
                 let mut loop_locals = locals.clone();
                 if let Some(init) = &for_stmt.init {
-                    emit_stmt(init, bindings, &mut loop_locals, out, indent + 1)?;
+                    emit_stmt(
+                        init,
+                        bindings,
+                        workgroup_vars,
+                        &mut loop_locals,
+                        out,
+                        indent + 1,
+                    )?;
                 }
                 let cond = match &for_stmt.cond {
-                    Some(c) => emit_expr(c, bindings)?,
+                    Some(c) => emit_expr(c, bindings, workgroup_vars)?,
                     None => "true".to_string(),
                 };
                 let update = match &for_stmt.update {
-                    Some(u) => emit_for_update(u, bindings)?,
+                    Some(u) => emit_for_update(u, bindings, workgroup_vars)?,
                     None => String::new(),
                 };
                 let inner_pad = "    ".repeat(indent + 1);
                 let _ = writeln!(out, "{inner_pad}for (; {cond}; {update}) {{");
                 let mut body_locals = loop_locals.clone();
                 for s in &for_stmt.body {
-                    emit_stmt(s, bindings, &mut body_locals, out, indent + 2)?;
+                    emit_stmt(
+                        s,
+                        bindings,
+                        workgroup_vars,
+                        &mut body_locals,
+                        out,
+                        indent + 2,
+                    )?;
                 }
                 let _ = writeln!(out, "{inner_pad}}}");
                 let _ = writeln!(out, "{pad}}}");
@@ -2821,6 +3304,7 @@ mod wgsl {
         F32(f32),
         Bool(bool),
         Vec2([f32; 2]),
+        UVec2([u32; 2]),
         Vec3([f32; 3]),
         Vec4([f32; 4]),
     }
@@ -2832,6 +3316,7 @@ mod wgsl {
                 Self::F32(v) => v as u32,
                 Self::Bool(b) => u32::from(b),
                 Self::Vec2(v) => v[0] as u32,
+                Self::UVec2(v) => v[0],
                 Self::Vec3(v) => v[0] as u32,
                 Self::Vec4(v) => v[0] as u32,
             }
@@ -2843,6 +3328,7 @@ mod wgsl {
                 Self::F32(v) => v,
                 Self::Bool(b) => f32::from(u8::from(b)),
                 Self::Vec2(v) => v[0],
+                Self::UVec2(v) => v[0] as f32,
                 Self::Vec3(v) => v[0],
                 Self::Vec4(v) => v[0],
             }
@@ -2854,8 +3340,24 @@ mod wgsl {
                 Self::U32(v) => v != 0,
                 Self::F32(v) => v != 0.0,
                 Self::Vec2(v) => v[0] != 0.0,
+                Self::UVec2(v) => v[0] != 0,
                 Self::Vec3(v) => v[0] != 0.0,
                 Self::Vec4(v) => v[0] != 0.0,
+            }
+        }
+
+        fn as_uvec2(self) -> Result<[u32; 2], String> {
+            match self {
+                Self::UVec2(v) => Ok(v),
+                Self::Vec2(v) => Ok([v[0] as u32, v[1] as u32]),
+                _ => Err("expected vec2 texture coordinates in wgsl".to_string()),
+            }
+        }
+
+        fn as_vec4(self) -> Result<[f32; 4], String> {
+            match self {
+                Self::Vec4(v) => Ok(v),
+                _ => Err("expected vec4<f32> value for textureStore".to_string()),
             }
         }
 
@@ -2957,16 +3459,11 @@ mod wgsl {
         }
 
         fn is_vec(self) -> bool {
-            matches!(self, Self::Vec2(_) | Self::Vec3(_) | Self::Vec4(_))
+            matches!(
+                self,
+                Self::Vec2(_) | Self::UVec2(_) | Self::Vec3(_) | Self::Vec4(_)
+            )
         }
-    }
-
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Flow {
-        Next,
-        Break,
-        Continue,
-        Return,
     }
 
     pub(super) struct BoundBufferSlice<'a> {
@@ -2974,27 +3471,392 @@ mod wgsl {
         pub(super) kind: BindingKind,
     }
 
-    pub(super) fn eval_compute_invocation(
-        kernel: &ComputeKernel,
+    pub(super) struct BoundTextureSlice<'a> {
+        pub(super) width: u32,
+        pub(super) height: u32,
+        pub(super) format: super::GpuTextureFormat,
+        pub(super) writable: bool,
+        pub(super) pixels: &'a mut [u8],
+    }
+
+    struct InvocationIds {
         gid: [u32; 3],
+        lid: [u32; 3],
+        lidx: u32,
+        wid: [u32; 3],
+    }
+
+    type WorkgroupMem = std::collections::HashMap<String, (ScalarType, Vec<u32>)>;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ForPhase {
+        Init,
+        Cond,
+        Update,
+    }
+
+    enum ExecFrame<'a> {
+        Block { stmts: &'a [Stmt], pc: usize },
+        While { stmt: &'a WhileStmt },
+        For { stmt: &'a ForStmt, phase: ForPhase },
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum StepStop {
+        Barrier,
+        Done,
+    }
+
+    struct InvState<'a> {
+        ids: InvocationIds,
+        locals: std::collections::HashMap<String, Value>,
+        frames: Vec<ExecFrame<'a>>,
+        steps: usize,
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub(super) fn eval_compute_workgroup(
+        kernel: &ComputeKernel,
+        wid: [u32; 3],
         buffers: &mut std::collections::HashMap<String, BoundBufferSlice<'_>>,
+        textures: &mut std::collections::HashMap<String, BoundTextureSlice<'_>>,
     ) -> Result<(), String> {
-        let mut locals = std::collections::HashMap::new();
-        let mut steps = 0usize;
-        for stmt in &kernel.body {
-            if eval_stmt(
-                stmt,
-                &kernel.gid_param,
-                gid,
-                buffers,
-                &mut locals,
-                &mut steps,
-            )? == Flow::Return
-            {
-                break;
+        let [wx, wy, wz] = kernel.workgroup_size;
+        let inv_count = (wx as usize)
+            .saturating_mul(wy as usize)
+            .saturating_mul(wz as usize);
+        let mut wg_mem: WorkgroupMem = std::collections::HashMap::new();
+        for wv in &kernel.workgroup_vars {
+            wg_mem.insert(wv.name.clone(), (wv.elem, vec![0u32; wv.len as usize]));
+        }
+        let mut states: Vec<InvState<'_>> = Vec::with_capacity(inv_count);
+        for lz in 0..wz {
+            for ly in 0..wy {
+                for lx in 0..wx {
+                    let lidx = lz * wy * wx + ly * wx + lx;
+                    let gid = [
+                        wid[0].saturating_mul(wx).saturating_add(lx),
+                        wid[1].saturating_mul(wy).saturating_add(ly),
+                        wid[2].saturating_mul(wz).saturating_add(lz),
+                    ];
+                    states.push(InvState {
+                        ids: InvocationIds {
+                            gid,
+                            lid: [lx, ly, lz],
+                            lidx,
+                            wid,
+                        },
+                        locals: std::collections::HashMap::new(),
+                        frames: vec![ExecFrame::Block {
+                            stmts: &kernel.body,
+                            pc: 0,
+                        }],
+                        steps: 0,
+                    });
+                }
             }
         }
-        Ok(())
+        loop {
+            let mut barriers = 0usize;
+            let mut dones = 0usize;
+            for inv in &mut states {
+                match step_invocation(kernel, inv, buffers, textures, &mut wg_mem)? {
+                    StepStop::Barrier => barriers += 1,
+                    StepStop::Done => dones += 1,
+                }
+            }
+            if dones == inv_count {
+                return Ok(());
+            }
+            if barriers != inv_count {
+                return Err(
+                    "wgsl workgroupBarrier() reached in non-uniform control flow".to_string(),
+                );
+            }
+        }
+    }
+
+    fn exec_simple_stmt(
+        stmt: &Stmt,
+        kernel: &ComputeKernel,
+        inv: &mut InvState<'_>,
+        buffers: &mut std::collections::HashMap<String, BoundBufferSlice<'_>>,
+        textures: &mut std::collections::HashMap<String, BoundTextureSlice<'_>>,
+        wg_mem: &mut WorkgroupMem,
+    ) -> Result<(), String> {
+        match stmt {
+            Stmt::Let { name, ty, value } => {
+                let mut v = eval_expr(
+                    value,
+                    kernel,
+                    &inv.ids,
+                    buffers,
+                    textures,
+                    wg_mem,
+                    &inv.locals,
+                )?;
+                match ty {
+                    Some(LocalType::F32) => v = Value::F32(v.as_f32()),
+                    Some(LocalType::U32) => v = Value::U32(v.as_u32()),
+                    Some(LocalType::Bool) => v = Value::Bool(v.as_bool()),
+                    Some(LocalType::UVec2) => v = Value::UVec2(v.as_uvec2()?),
+                    _ => {}
+                }
+                inv.locals.insert(name.clone(), v);
+                Ok(())
+            }
+            Stmt::AssignVar { name, value } => {
+                let v = eval_expr(
+                    value,
+                    kernel,
+                    &inv.ids,
+                    buffers,
+                    textures,
+                    wg_mem,
+                    &inv.locals,
+                )?;
+                inv.locals.insert(name.clone(), v);
+                Ok(())
+            }
+            Stmt::StoreIndex(store) => {
+                let idx = eval_expr(
+                    &store.index,
+                    kernel,
+                    &inv.ids,
+                    buffers,
+                    textures,
+                    wg_mem,
+                    &inv.locals,
+                )?
+                .as_u32() as usize;
+                let v = eval_expr(
+                    &store.value,
+                    kernel,
+                    &inv.ids,
+                    buffers,
+                    textures,
+                    wg_mem,
+                    &inv.locals,
+                )?;
+                if let Some((elem, words)) = wg_mem.get_mut(&store.array) {
+                    if let Some(slot) = words.get_mut(idx) {
+                        *slot = match elem {
+                            ScalarType::F32 => v.as_f32().to_bits(),
+                            ScalarType::U32 => v.as_u32(),
+                        };
+                    }
+                    return Ok(());
+                }
+                let buf = buffers
+                    .get_mut(&store.array)
+                    .ok_or_else(|| format!("unknown wgsl storage buffer '{}'", store.array))?;
+                let raw = match buf.kind {
+                    BindingKind::StorageReadWrite(ScalarType::F32) => v.as_f32().to_bits(),
+                    BindingKind::StorageReadWrite(ScalarType::U32) => v.as_u32(),
+                    _ => return Err(format!("wgsl buffer '{}' is not read_write", store.array)),
+                };
+                write_word(buf.bytes, idx, raw);
+                Ok(())
+            }
+            Stmt::TextureStore(store) => {
+                let coords = eval_expr(
+                    &store.coords,
+                    kernel,
+                    &inv.ids,
+                    buffers,
+                    textures,
+                    wg_mem,
+                    &inv.locals,
+                )?
+                .as_uvec2()?;
+                let rgba = eval_expr(
+                    &store.value,
+                    kernel,
+                    &inv.ids,
+                    buffers,
+                    textures,
+                    wg_mem,
+                    &inv.locals,
+                )?
+                .as_vec4()?;
+                let tex = textures
+                    .get_mut(&store.texture)
+                    .ok_or_else(|| format!("unknown wgsl storage texture '{}'", store.texture))?;
+                if !tex.writable {
+                    return Err(format!("wgsl texture '{}' is not writable", store.texture));
+                }
+                if coords[0] < tex.width && coords[1] < tex.height {
+                    let at = ((coords[1] as usize) * (tex.width as usize) + coords[0] as usize) * 4;
+                    if at + 4 <= tex.pixels.len() {
+                        let q = |c: f32| (c.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                        tex.pixels[at..at + 4].copy_from_slice(&[
+                            q(rgba[0]),
+                            q(rgba[1]),
+                            q(rgba[2]),
+                            q(rgba[3]),
+                        ]);
+                    }
+                }
+                Ok(())
+            }
+            _ => Err("unexpected compound statement in wgsl simple context".to_string()),
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn step_invocation<'a>(
+        kernel: &'a ComputeKernel,
+        inv: &mut InvState<'a>,
+        buffers: &mut std::collections::HashMap<String, BoundBufferSlice<'_>>,
+        textures: &mut std::collections::HashMap<String, BoundTextureSlice<'_>>,
+        wg_mem: &mut WorkgroupMem,
+    ) -> Result<StepStop, String> {
+        loop {
+            let Some(frame) = inv.frames.last_mut() else {
+                return Ok(StepStop::Done);
+            };
+            match frame {
+                ExecFrame::Block { stmts, pc } => {
+                    if *pc >= stmts.len() {
+                        inv.frames.pop();
+                        continue;
+                    }
+                    let stmt = &stmts[*pc];
+                    *pc += 1;
+                    match stmt {
+                        Stmt::Let { .. }
+                        | Stmt::AssignVar { .. }
+                        | Stmt::StoreIndex(_)
+                        | Stmt::TextureStore(_) => {
+                            exec_simple_stmt(stmt, kernel, inv, buffers, textures, wg_mem)?;
+                        }
+                        Stmt::WorkgroupBarrier => return Ok(StepStop::Barrier),
+                        Stmt::If(if_stmt) => {
+                            let cond = eval_expr(
+                                &if_stmt.cond,
+                                kernel,
+                                &inv.ids,
+                                buffers,
+                                textures,
+                                wg_mem,
+                                &inv.locals,
+                            )?
+                            .as_bool();
+                            let branch = if cond {
+                                &if_stmt.then_body
+                            } else {
+                                &if_stmt.else_body
+                            };
+                            if !branch.is_empty() {
+                                inv.frames.push(ExecFrame::Block {
+                                    stmts: branch,
+                                    pc: 0,
+                                });
+                            }
+                        }
+                        Stmt::While(while_stmt) => {
+                            inv.frames.push(ExecFrame::While { stmt: while_stmt });
+                        }
+                        Stmt::For(for_stmt) => {
+                            inv.frames.push(ExecFrame::For {
+                                stmt: for_stmt,
+                                phase: ForPhase::Init,
+                            });
+                        }
+                        Stmt::Break => {
+                            while let Some(top) = inv.frames.pop() {
+                                if matches!(top, ExecFrame::While { .. } | ExecFrame::For { .. }) {
+                                    break;
+                                }
+                            }
+                        }
+                        Stmt::Continue => {
+                            while let Some(top) = inv.frames.last() {
+                                if matches!(top, ExecFrame::While { .. } | ExecFrame::For { .. }) {
+                                    break;
+                                }
+                                inv.frames.pop();
+                            }
+                        }
+                        Stmt::Return => {
+                            inv.frames.clear();
+                            return Ok(StepStop::Done);
+                        }
+                    }
+                }
+                ExecFrame::While { stmt } => {
+                    let stmt = *stmt;
+                    let cond = eval_expr(
+                        &stmt.cond,
+                        kernel,
+                        &inv.ids,
+                        buffers,
+                        textures,
+                        wg_mem,
+                        &inv.locals,
+                    )?
+                    .as_bool();
+                    if !cond {
+                        inv.frames.pop();
+                        continue;
+                    }
+                    inv.steps += 1;
+                    if inv.steps > MAX_WGSL_LOOP_STEPS {
+                        return Err("wgsl loop iteration limit exceeded".to_string());
+                    }
+                    inv.frames.push(ExecFrame::Block {
+                        stmts: &stmt.body,
+                        pc: 0,
+                    });
+                }
+                ExecFrame::For { stmt, phase } => {
+                    let stmt = *stmt;
+                    let cur_phase = *phase;
+                    match cur_phase {
+                        ForPhase::Init => {
+                            *phase = ForPhase::Cond;
+                            if let Some(init) = &stmt.init {
+                                exec_simple_stmt(init, kernel, inv, buffers, textures, wg_mem)?;
+                            }
+                        }
+                        ForPhase::Cond => {
+                            let cond_ok = match &stmt.cond {
+                                Some(c) => eval_expr(
+                                    c,
+                                    kernel,
+                                    &inv.ids,
+                                    buffers,
+                                    textures,
+                                    wg_mem,
+                                    &inv.locals,
+                                )?
+                                .as_bool(),
+                                None => true,
+                            };
+                            if !cond_ok {
+                                inv.frames.pop();
+                                continue;
+                            }
+                            inv.steps += 1;
+                            if inv.steps > MAX_WGSL_LOOP_STEPS {
+                                return Err("wgsl loop iteration limit exceeded".to_string());
+                            }
+                            *phase = ForPhase::Update;
+                            inv.frames.push(ExecFrame::Block {
+                                stmts: &stmt.body,
+                                pc: 0,
+                            });
+                        }
+                        ForPhase::Update => {
+                            *phase = ForPhase::Cond;
+                            if let Some(update) = &stmt.update {
+                                exec_simple_stmt(update, kernel, inv, buffers, textures, wg_mem)?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn read_word(bytes: &[u8], idx: usize) -> u32 {
@@ -3026,6 +3888,13 @@ mod wgsl {
             "w" | "a" => 3,
             _ => return Err(format!("unsupported wgsl vector field '.{field}'")),
         };
+        if let Value::UVec2(a) = v {
+            return a
+                .get(idx)
+                .copied()
+                .map(Value::U32)
+                .ok_or_else(|| format!("vector field '.{field}' out of bounds"));
+        }
         let slice: &[f32] = match &v {
             Value::Vec2(a) => a,
             Value::Vec3(a) => a,
@@ -3082,6 +3951,14 @@ mod wgsl {
             BuiltinFn::Vec2 => {
                 let c = flatten_vec(2)?;
                 Ok(Value::Vec2([c[0], c[1]]))
+            }
+            BuiltinFn::Vec2u => {
+                if vals.len() == 1 {
+                    let s = vals[0].as_u32();
+                    Ok(Value::UVec2([s, s]))
+                } else {
+                    Ok(Value::UVec2([vals[0].as_u32(), vals[1].as_u32()]))
+                }
             }
             BuiltinFn::Vec3 => {
                 let c = flatten_vec(3)?;
@@ -3157,27 +4034,43 @@ mod wgsl {
 
     fn eval_expr(
         expr: &Expr,
-        gid_name: &str,
-        gid: [u32; 3],
+        kernel: &ComputeKernel,
+        ids: &InvocationIds,
         buffers: &std::collections::HashMap<String, BoundBufferSlice<'_>>,
+        textures: &std::collections::HashMap<String, BoundTextureSlice<'_>>,
+        wg_mem: &WorkgroupMem,
         locals: &std::collections::HashMap<String, Value>,
     ) -> Result<Value, String> {
         Ok(match expr {
             Expr::U32(v) => Value::U32(*v),
             Expr::F32(v) => Value::F32(*v),
             Expr::Bool(b) => Value::Bool(*b),
-            Expr::Ident(n) => locals
-                .get(n)
-                .copied()
-                .ok_or_else(|| format!("undefined wgsl variable '{n}'"))?,
+            Expr::Ident(n) => {
+                if kernel.lidx_param.as_deref() == Some(n.as_str()) {
+                    return Ok(Value::U32(ids.lidx));
+                }
+                locals
+                    .get(n)
+                    .copied()
+                    .ok_or_else(|| format!("undefined wgsl variable '{n}'"))?
+            }
             Expr::Field { base, field } => {
                 if let Expr::Ident(base_name) = base.as_ref() {
-                    if base_name == gid_name {
+                    let builtin_vec = if kernel.gid_param.as_deref() == Some(base_name.as_str()) {
+                        Some(ids.gid)
+                    } else if kernel.lid_param.as_deref() == Some(base_name.as_str()) {
+                        Some(ids.lid)
+                    } else if kernel.wid_param.as_deref() == Some(base_name.as_str()) {
+                        Some(ids.wid)
+                    } else {
+                        None
+                    };
+                    if let Some(vec3) = builtin_vec {
                         let v = match field.as_str() {
-                            "x" => gid[0],
-                            "y" => gid[1],
-                            "z" => gid[2],
-                            _ => return Err(format!("unsupported global_id field '.{field}'")),
+                            "x" => vec3[0],
+                            "y" => vec3[1],
+                            "z" => vec3[2],
+                            _ => return Err(format!("unsupported builtin vec3 field '.{field}'")),
                         };
                         return Ok(Value::U32(v));
                     }
@@ -3219,7 +4112,7 @@ mod wgsl {
                         };
                     }
                 }
-                let v = eval_expr(base, gid_name, gid, buffers, locals)?;
+                let v = eval_expr(base, kernel, ids, buffers, textures, wg_mem, locals)?;
                 vec_lane(v, field)?
             }
             Expr::ArrayLength(name) => {
@@ -3229,8 +4122,58 @@ mod wgsl {
                     .ok_or_else(|| format!("unknown wgsl buffer '{name}'"))?;
                 Value::U32(len)
             }
+            Expr::TextureDimensions(name) => {
+                let tex = textures
+                    .get(name)
+                    .ok_or_else(|| format!("unknown wgsl texture '{name}'"))?;
+                Value::UVec2([tex.width, tex.height])
+            }
+            Expr::TextureLoad {
+                texture,
+                coords,
+                level,
+            } => {
+                let c = eval_expr(coords, kernel, ids, buffers, textures, wg_mem, locals)?
+                    .as_uvec2()?;
+                let lvl =
+                    eval_expr(level, kernel, ids, buffers, textures, wg_mem, locals)?.as_u32();
+                let tex = textures
+                    .get(texture)
+                    .ok_or_else(|| format!("unknown wgsl texture '{texture}'"))?;
+                if lvl != 0 || c[0] >= tex.width || c[1] >= tex.height {
+                    return Ok(Value::Vec4([0.0, 0.0, 0.0, 0.0]));
+                }
+                let at = ((c[1] as usize) * (tex.width as usize) + c[0] as usize) * 4;
+                if at + 4 > tex.pixels.len() {
+                    return Ok(Value::Vec4([0.0, 0.0, 0.0, 0.0]));
+                }
+                let p = &tex.pixels[at..at + 4];
+                let rgba = match tex.format {
+                    super::GpuTextureFormat::Bgra8Unorm => [
+                        f32::from(p[2]) / 255.0,
+                        f32::from(p[1]) / 255.0,
+                        f32::from(p[0]) / 255.0,
+                        f32::from(p[3]) / 255.0,
+                    ],
+                    _ => [
+                        f32::from(p[0]) / 255.0,
+                        f32::from(p[1]) / 255.0,
+                        f32::from(p[2]) / 255.0,
+                        f32::from(p[3]) / 255.0,
+                    ],
+                };
+                Value::Vec4(rgba)
+            }
             Expr::Index { array, index } => {
-                let idx = eval_expr(index, gid_name, gid, buffers, locals)?.as_u32() as usize;
+                let idx = eval_expr(index, kernel, ids, buffers, textures, wg_mem, locals)?.as_u32()
+                    as usize;
+                if let Some((elem, words)) = wg_mem.get(array) {
+                    let raw = words.get(idx).copied().unwrap_or(0);
+                    return Ok(match elem {
+                        ScalarType::F32 => Value::F32(f32::from_bits(raw)),
+                        ScalarType::U32 => Value::U32(raw),
+                    });
+                }
                 let buf = buffers
                     .get(array)
                     .ok_or_else(|| format!("unknown wgsl buffer '{array}'"))?;
@@ -3244,7 +4187,7 @@ mod wgsl {
                 }
             }
             Expr::Cast { ty, expr } => {
-                let v = eval_expr(expr, gid_name, gid, buffers, locals)?;
+                let v = eval_expr(expr, kernel, ids, buffers, textures, wg_mem, locals)?;
                 match ty {
                     ScalarType::U32 => Value::U32(v.as_u32()),
                     ScalarType::F32 => Value::F32(v.as_f32()),
@@ -3253,12 +4196,14 @@ mod wgsl {
             Expr::Call { func, args } => {
                 let mut vals = Vec::with_capacity(args.len());
                 for a in args {
-                    vals.push(eval_expr(a, gid_name, gid, buffers, locals)?);
+                    vals.push(eval_expr(
+                        a, kernel, ids, buffers, textures, wg_mem, locals,
+                    )?);
                 }
                 eval_builtin(*func, &vals)?
             }
             Expr::Unary { op, expr } => {
-                let v = eval_expr(expr, gid_name, gid, buffers, locals)?;
+                let v = eval_expr(expr, kernel, ids, buffers, textures, wg_mem, locals)?;
                 match op {
                     UnaryOp::Neg => match v {
                         Value::F32(f) => Value::F32(-f),
@@ -3270,8 +4215,8 @@ mod wgsl {
                 }
             }
             Expr::Binary { op, lhs, rhs } => {
-                let l = eval_expr(lhs, gid_name, gid, buffers, locals)?;
-                let r = eval_expr(rhs, gid_name, gid, buffers, locals)?;
+                let l = eval_expr(lhs, kernel, ids, buffers, textures, wg_mem, locals)?;
+                let r = eval_expr(rhs, kernel, ids, buffers, textures, wg_mem, locals)?;
                 if l.is_vec() || r.is_vec() {
                     return match op {
                         BinaryOp::Add => Value::zip2_f32(l, r, |a, b| a + b),
@@ -3315,125 +4260,6 @@ mod wgsl {
                 }
             }
         })
-    }
-
-    fn eval_stmt(
-        stmt: &Stmt,
-        gid_name: &str,
-        gid: [u32; 3],
-        buffers: &mut std::collections::HashMap<String, BoundBufferSlice<'_>>,
-        locals: &mut std::collections::HashMap<String, Value>,
-        steps: &mut usize,
-    ) -> Result<Flow, String> {
-        match stmt {
-            Stmt::Let { name, ty, value } => {
-                let mut v = eval_expr(value, gid_name, gid, buffers, locals)?;
-                if let Some(LocalType::F32) = ty {
-                    v = Value::F32(v.as_f32());
-                } else if let Some(LocalType::U32) = ty {
-                    v = Value::U32(v.as_u32());
-                } else if let Some(LocalType::Bool) = ty {
-                    v = Value::Bool(v.as_bool());
-                }
-                locals.insert(name.clone(), v);
-                Ok(Flow::Next)
-            }
-            Stmt::AssignVar { name, value } => {
-                let v = eval_expr(value, gid_name, gid, buffers, locals)?;
-                locals.insert(name.clone(), v);
-                Ok(Flow::Next)
-            }
-            Stmt::StoreIndex(store) => {
-                let idx =
-                    eval_expr(&store.index, gid_name, gid, buffers, locals)?.as_u32() as usize;
-                let v = eval_expr(&store.value, gid_name, gid, buffers, locals)?;
-                let buf = buffers
-                    .get_mut(&store.array)
-                    .ok_or_else(|| format!("unknown wgsl storage buffer '{}'", store.array))?;
-                let raw = match buf.kind {
-                    BindingKind::StorageReadWrite(ScalarType::F32) => v.as_f32().to_bits(),
-                    BindingKind::StorageReadWrite(ScalarType::U32) => v.as_u32(),
-                    _ => return Err(format!("wgsl buffer '{}' is not read_write", store.array)),
-                };
-                write_word(buf.bytes, idx, raw);
-                Ok(Flow::Next)
-            }
-            Stmt::If(if_stmt) => {
-                let branch = if eval_expr(&if_stmt.cond, gid_name, gid, buffers, locals)?.as_bool()
-                {
-                    &if_stmt.then_body
-                } else {
-                    &if_stmt.else_body
-                };
-                for s in branch {
-                    let flow = eval_stmt(s, gid_name, gid, buffers, locals, steps)?;
-                    if flow != Flow::Next {
-                        return Ok(flow);
-                    }
-                }
-                Ok(Flow::Next)
-            }
-            Stmt::While(while_stmt) => {
-                while eval_expr(&while_stmt.cond, gid_name, gid, buffers, locals)?.as_bool() {
-                    *steps += 1;
-                    if *steps > MAX_WGSL_LOOP_STEPS {
-                        return Err("wgsl loop iteration limit exceeded".to_string());
-                    }
-                    let mut flow = Flow::Next;
-                    for s in &while_stmt.body {
-                        flow = eval_stmt(s, gid_name, gid, buffers, locals, steps)?;
-                        if flow != Flow::Next {
-                            break;
-                        }
-                    }
-                    match flow {
-                        Flow::Next | Flow::Continue => {}
-                        Flow::Break => break,
-                        Flow::Return => return Ok(Flow::Return),
-                    }
-                }
-                Ok(Flow::Next)
-            }
-            Stmt::For(for_stmt) => {
-                if let Some(init) = &for_stmt.init {
-                    let flow = eval_stmt(init, gid_name, gid, buffers, locals, steps)?;
-                    if flow != Flow::Next {
-                        return Ok(flow);
-                    }
-                }
-                loop {
-                    if let Some(cond) = &for_stmt.cond
-                        && !eval_expr(cond, gid_name, gid, buffers, locals)?.as_bool()
-                    {
-                        break;
-                    }
-                    *steps += 1;
-                    if *steps > MAX_WGSL_LOOP_STEPS {
-                        return Err("wgsl loop iteration limit exceeded".to_string());
-                    }
-                    let mut flow = Flow::Next;
-                    for s in &for_stmt.body {
-                        flow = eval_stmt(s, gid_name, gid, buffers, locals, steps)?;
-                        if flow != Flow::Next {
-                            break;
-                        }
-                    }
-                    match flow {
-                        Flow::Next | Flow::Continue => {
-                            if let Some(update) = &for_stmt.update {
-                                let _ = eval_stmt(update, gid_name, gid, buffers, locals, steps)?;
-                            }
-                        }
-                        Flow::Break => break,
-                        Flow::Return => return Ok(Flow::Return),
-                    }
-                }
-                Ok(Flow::Next)
-            }
-            Stmt::Break => Ok(Flow::Break),
-            Stmt::Continue => Ok(Flow::Continue),
-            Stmt::Return => Ok(Flow::Return),
-        }
     }
 }
 
@@ -3500,6 +4326,7 @@ mod software {
         height: u32,
         format: GpuTextureFormat,
         usage: GpuTextureUsage,
+        sample_count: u32,
         data: Vec<u8>,
     }
 
@@ -3528,6 +4355,7 @@ mod software {
         kind: SwRenderKind,
         blend: GpuBlendState,
         depth_stencil: Option<GpuDepthStencilState>,
+        sample_count: u32,
     }
 
     #[derive(Default)]
@@ -3610,17 +4438,28 @@ mod software {
         }
     }
 
-    fn test_and_write_depth(
+    // exact d3d11 standard 4x multisample offsets relative to pixel center
+    const MSAA4_OFFSETS: [(f32, f32); 4] = [
+        (-0.125, -0.375),
+        (0.375, -0.125),
+        (-0.375, 0.125),
+        (0.125, 0.375),
+    ];
+
+    fn test_and_write_depth_sample(
         depth_tex: Option<&mut SwTexture>,
         state: Option<GpuDepthStencilState>,
         x: u32,
         y: u32,
+        sample: u32,
         z: f32,
     ) -> bool {
         let (Some(dtex), Some(ds)) = (depth_tex, state) else {
             return true;
         };
-        let idx = ((y as usize) * (dtex.width as usize) + (x as usize)) * 4;
+        let sc = dtex.sample_count as usize;
+        let idx =
+            (((y as usize) * (dtex.width as usize) + (x as usize)) * sc + sample as usize) * 4;
         if idx + 4 > dtex.data.len() {
             return false;
         }
@@ -3635,8 +4474,16 @@ mod software {
         true
     }
 
-    fn write_texel(tex: &mut SwTexture, x: u32, y: u32, src: [f32; 4], blend: GpuBlendState) {
-        let idx = ((y * tex.width + x) * 4) as usize;
+    fn write_texel_sample(
+        tex: &mut SwTexture,
+        x: u32,
+        y: u32,
+        sample: u32,
+        src: [f32; 4],
+        blend: GpuBlendState,
+    ) {
+        let sc = tex.sample_count as usize;
+        let idx = (((y as usize) * (tex.width as usize) + (x as usize)) * sc + sample as usize) * 4;
         if idx + 4 > tex.data.len() {
             return;
         }
@@ -3649,6 +4496,26 @@ mod software {
         };
         let encoded = encode_rgba_pixel(tex.format, final_color);
         tex.data[idx..idx + 4].copy_from_slice(&encoded);
+    }
+
+    fn resolve_msaa_texture(src: &SwTexture, dst: &mut SwTexture) {
+        let sc = src.sample_count as usize;
+        let pixels = (src.width as usize) * (src.height as usize);
+        let half = sc / 2;
+        for px in 0..pixels {
+            let mut sums = [0usize; 4];
+            let base = px * sc * 4;
+            for s in 0..sc {
+                let off = base + s * 4;
+                for (c, sum) in sums.iter_mut().enumerate() {
+                    *sum += src.data[off + c] as usize;
+                }
+            }
+            let out_off = px * 4;
+            for (c, &sum) in sums.iter().enumerate() {
+                dst.data[out_off + c] = ((sum + half) / sc) as u8;
+            }
+        }
     }
 
     fn wrap_texel_index(i: i32, dim: u32, mode: GpuAddressMode) -> u32 {
@@ -3780,6 +4647,7 @@ mod software {
         fn create_texture(&mut self, id: u64, desc: &GpuTextureDescriptor) -> Result<(), String> {
             let len = (desc.width as usize)
                 .checked_mul(desc.height as usize)
+                .and_then(|px| px.checked_mul(desc.sample_count as usize))
                 .and_then(|px| px.checked_mul(desc.format.bytes_per_pixel() as usize))
                 .ok_or_else(|| "gpu texture byte size overflow".to_string())?;
             let mut data = vec![0u8; len];
@@ -3796,6 +4664,7 @@ mod software {
                     height: desc.height,
                     format: desc.format,
                     usage: desc.usage,
+                    sample_count: desc.sample_count,
                     data,
                 },
             );
@@ -3818,6 +4687,9 @@ mod software {
                 .ok_or_else(|| format!("unknown gpu texture {id}"))?;
             if tex.format.is_depth() {
                 return Err("cannot write_texture directly to a depth texture".to_string());
+            }
+            if tex.sample_count != 1 {
+                return Err("cannot write_texture directly to a multisampled texture".to_string());
             }
             let row_bytes = (tex.width as usize)
                 .checked_mul(tex.format.bytes_per_pixel() as usize)
@@ -3852,6 +4724,9 @@ mod software {
                 .ok_or_else(|| format!("unknown gpu texture {id}"))?;
             if tex.format.is_depth() {
                 return Err("cannot read_texture directly from a depth texture".to_string());
+            }
+            if tex.sample_count != 1 {
+                return Err("cannot read_texture directly from a multisampled texture".to_string());
             }
             if !tex.usage.contains(GpuTextureUsage::COPY_SRC) {
                 return Err("gpu texture missing COPY_SRC usage for readback".to_string());
@@ -3958,6 +4833,7 @@ mod software {
                     kind,
                     blend: desc.blend,
                     depth_stencil: desc.depth_stencil,
+                    sample_count: desc.sample_count,
                 },
             );
             Ok(())
@@ -3976,6 +4852,24 @@ mod software {
                         workgroups,
                     } => {
                         self.submit_compute(*pipeline, bound, *workgroups, bind_groups)?;
+                    }
+                    GpuCommand::ComputeDispatchIndirect {
+                        pipeline,
+                        bind_groups: bound,
+                        indirect_buffer,
+                        indirect_offset,
+                    } => {
+                        let workgroups =
+                            self.read_indirect_u32::<3>(*indirect_buffer, *indirect_offset)?;
+                        let max_wg = GpuLimits::default().max_compute_workgroups_per_dimension;
+                        if workgroups.iter().any(|&w| w > max_wg) {
+                            return Err(format!(
+                                "indirect dispatch workgroups {workgroups:?} exceed limit {max_wg}"
+                            ));
+                        }
+                        if workgroups[0] > 0 && workgroups[1] > 0 && workgroups[2] > 0 {
+                            self.submit_compute(*pipeline, bound, workgroups, bind_groups)?;
+                        }
                     }
                     GpuCommand::RenderPass {
                         attachment,
@@ -4042,6 +4936,42 @@ mod software {
     }
 
     impl SoftwareBackend {
+        fn read_indirect_u32<const N: usize>(
+            &self,
+            buffer: GpuBuffer,
+            offset: u64,
+        ) -> Result<[u32; N], String> {
+            if !buffer.usage().contains(GpuBufferUsage::INDIRECT) {
+                return Err("indirect buffer missing INDIRECT usage".to_string());
+            }
+            if !offset.is_multiple_of(4) {
+                return Err(format!("indirect offset {offset} must be 4-byte aligned"));
+            }
+            let buf = self
+                .buffers
+                .get(&buffer.id())
+                .ok_or_else(|| format!("unknown indirect buffer {}", buffer.id()))?;
+            let start = usize::try_from(offset)
+                .map_err(|_| "indirect buffer offset overflow".to_string())?;
+            let byte_len = N * 4;
+            let end = start
+                .checked_add(byte_len)
+                .filter(|&e| e <= buf.data.len())
+                .ok_or_else(|| {
+                    format!(
+                        "indirect buffer range {start}..+{byte_len} exceeds buffer size {}",
+                        buf.data.len()
+                    )
+                })?;
+            let mut out = [0u32; N];
+            for (i, slot) in out.iter_mut().enumerate() {
+                let s = start + i * 4;
+                *slot = u32::from_le_bytes(buf.data[s..s + 4].try_into().unwrap());
+            }
+            let _ = end;
+            Ok(out)
+        }
+
         #[cfg_attr(debug_assertions, inline(never))]
         fn submit_compute(
             &mut self,
@@ -4056,8 +4986,18 @@ mod software {
                 .ok_or_else(|| format!("unknown compute pipeline {}", pipeline.id()))?
                 .kernel
                 .clone();
+            struct OwnedComputeTex {
+                name: String,
+                tex_id: u64,
+                width: u32,
+                height: u32,
+                format: GpuTextureFormat,
+                writable: bool,
+                pixels: Vec<u8>,
+            }
             let mut owned_slices: Vec<(String, u64, usize, usize, wgsl::BindingKind, Vec<u8>)> =
                 Vec::new();
+            let mut owned_textures: Vec<OwnedComputeTex> = Vec::new();
             for decl in &kernel.bindings {
                 let group_id = bound
                     .iter()
@@ -4073,42 +5013,106 @@ mod software {
                     .ok_or_else(|| {
                         format!("missing binding {} in group {}", decl.binding, decl.group)
                     })?;
-                let GpuBindingResource::Buffer {
-                    buffer,
-                    offset,
-                    size,
-                } = entry.resource
-                else {
-                    return Err("compute binding expects a buffer resource".to_string());
-                };
-                let buf = self
-                    .buffers
-                    .get(&buffer.id())
-                    .ok_or_else(|| format!("unknown bound buffer {}", buffer.id()))?;
-                let start = usize::try_from(offset)
-                    .map_err(|_| "compute buffer binding offset overflow".to_string())?;
-                if start > buf.data.len() {
-                    return Err("compute buffer binding offset exceeds buffer size".to_string());
+                match &decl.kind {
+                    wgsl::BindingKind::Texture2dF32 => {
+                        let GpuBindingResource::Texture(tex_handle) = entry.resource else {
+                            return Err(
+                                "compute texture_2d binding expects Texture resource".to_string()
+                            );
+                        };
+                        let tex = self
+                            .textures
+                            .get(&tex_handle.id())
+                            .ok_or_else(|| format!("unknown bound texture {}", tex_handle.id()))?;
+                        if !tex.usage.contains(GpuTextureUsage::TEXTURE_BINDING)
+                            || tex.sample_count != 1
+                            || tex.format.is_depth()
+                        {
+                            return Err(
+                                "compute texture_2d requires non-MSAA color texture with TEXTURE_BINDING"
+                                    .to_string(),
+                            );
+                        }
+                        owned_textures.push(OwnedComputeTex {
+                            name: decl.name.clone(),
+                            tex_id: tex_handle.id(),
+                            width: tex.width,
+                            height: tex.height,
+                            format: tex.format,
+                            writable: false,
+                            pixels: tex.data.clone(),
+                        });
+                    }
+                    wgsl::BindingKind::StorageTexture2dRgba8Write => {
+                        let GpuBindingResource::StorageTexture(tex_handle) = entry.resource else {
+                            return Err(
+                                "compute texture_storage_2d binding expects StorageTexture resource"
+                                    .to_string(),
+                            );
+                        };
+                        let tex = self.textures.get(&tex_handle.id()).ok_or_else(|| {
+                            format!("unknown bound storage texture {}", tex_handle.id())
+                        })?;
+                        if !tex.usage.contains(GpuTextureUsage::STORAGE_BINDING)
+                            || tex.sample_count != 1
+                            || tex.format != GpuTextureFormat::Rgba8Unorm
+                        {
+                            return Err(
+                                "compute storage texture requires non-MSAA Rgba8Unorm texture with STORAGE_BINDING"
+                                    .to_string(),
+                            );
+                        }
+                        owned_textures.push(OwnedComputeTex {
+                            name: decl.name.clone(),
+                            tex_id: tex_handle.id(),
+                            width: tex.width,
+                            height: tex.height,
+                            format: tex.format,
+                            writable: true,
+                            pixels: tex.data.clone(),
+                        });
+                    }
+                    _ => {
+                        let GpuBindingResource::Buffer {
+                            buffer,
+                            offset,
+                            size,
+                        } = entry.resource
+                        else {
+                            return Err("compute binding expects a buffer resource".to_string());
+                        };
+                        let buf = self
+                            .buffers
+                            .get(&buffer.id())
+                            .ok_or_else(|| format!("unknown bound buffer {}", buffer.id()))?;
+                        let start = usize::try_from(offset)
+                            .map_err(|_| "compute buffer binding offset overflow".to_string())?;
+                        if start > buf.data.len() {
+                            return Err(
+                                "compute buffer binding offset exceeds buffer size".to_string()
+                            );
+                        }
+                        let len = match size {
+                            Some(s) => usize::try_from(s)
+                                .map_err(|_| "compute buffer binding size overflow".to_string())?,
+                            None => buf.data.len() - start,
+                        };
+                        let end = start
+                            .checked_add(len)
+                            .filter(|&e| e <= buf.data.len())
+                            .ok_or_else(|| {
+                                "compute buffer binding range exceeds buffer size".to_string()
+                            })?;
+                        owned_slices.push((
+                            decl.name.clone(),
+                            buffer.id(),
+                            start,
+                            end,
+                            decl.kind.clone(),
+                            buf.data[start..end].to_vec(),
+                        ));
+                    }
                 }
-                let len = match size {
-                    Some(s) => usize::try_from(s)
-                        .map_err(|_| "compute buffer binding size overflow".to_string())?,
-                    None => buf.data.len() - start,
-                };
-                let end = start
-                    .checked_add(len)
-                    .filter(|&e| e <= buf.data.len())
-                    .ok_or_else(|| {
-                        "compute buffer binding range exceeds buffer size".to_string()
-                    })?;
-                owned_slices.push((
-                    decl.name.clone(),
-                    buffer.id(),
-                    start,
-                    end,
-                    decl.kind.clone(),
-                    buf.data[start..end].to_vec(),
-                ));
             }
             let total_x = workgroups[0].saturating_mul(kernel.workgroup_size[0]);
             let total_y = workgroups[1].saturating_mul(kernel.workgroup_size[1]);
@@ -4133,10 +5137,28 @@ mod software {
                         },
                     );
                 }
-                for gz in 0..total_z {
-                    for gy in 0..total_y {
-                        for gx in 0..total_x {
-                            wgsl::eval_compute_invocation(&kernel, [gx, gy, gz], &mut map)?;
+                let mut tex_map: HashMap<String, wgsl::BoundTextureSlice<'_>> = HashMap::new();
+                for owned in &mut owned_textures {
+                    tex_map.insert(
+                        owned.name.clone(),
+                        wgsl::BoundTextureSlice {
+                            width: owned.width,
+                            height: owned.height,
+                            format: owned.format,
+                            writable: owned.writable,
+                            pixels: owned.pixels.as_mut_slice(),
+                        },
+                    );
+                }
+                for wz in 0..workgroups[2] {
+                    for wy in 0..workgroups[1] {
+                        for wx in 0..workgroups[0] {
+                            wgsl::eval_compute_workgroup(
+                                &kernel,
+                                [wx, wy, wz],
+                                &mut map,
+                                &mut tex_map,
+                            )?;
                         }
                     }
                 }
@@ -4146,6 +5168,13 @@ mod software {
                     && let Some(buf) = self.buffers.get_mut(&buf_id)
                 {
                     buf.data[start..end].copy_from_slice(&data);
+                }
+            }
+            for owned in owned_textures {
+                if owned.writable
+                    && let Some(tex) = self.textures.get_mut(&owned.tex_id)
+                {
+                    tex.data.copy_from_slice(&owned.pixels);
                 }
             }
             Ok(())
@@ -4171,6 +5200,11 @@ mod software {
                     .ok_or_else(|| format!("unknown copy source texture {}", src.id()))?;
                 if tex.format.is_depth() {
                     return Err("cannot copy_texture_to_buffer from a depth texture".to_string());
+                }
+                if tex.sample_count != 1 {
+                    return Err(
+                        "cannot copy_texture_to_buffer from a multisampled texture".to_string()
+                    );
                 }
                 let rb = (tex.width as usize)
                     .checked_mul(tex.format.bytes_per_pixel() as usize)
@@ -4231,32 +5265,84 @@ mod software {
                 self.textures.insert(target_id, target);
                 return Err("render target texture missing RENDER_ATTACHMENT usage".to_string());
             }
+            let mut resolve_slot: Option<(u64, SwTexture)> = None;
+            if let Some(res_handle) = attachment.resolve_target {
+                if target.sample_count <= 1 {
+                    self.textures.insert(target_id, target);
+                    return Err(
+                        "resolve_target requires a multisampled color attachment".to_string()
+                    );
+                }
+                let r_id = res_handle.id();
+                if r_id == target_id {
+                    self.textures.insert(target_id, target);
+                    return Err("resolve_target cannot alias color attachment".to_string());
+                }
+                let Some(rtex) = self.textures.remove(&r_id) else {
+                    self.textures.insert(target_id, target);
+                    return Err(format!("unknown resolve target texture {r_id}"));
+                };
+                if rtex.format.is_depth()
+                    || rtex.sample_count != 1
+                    || rtex.width != target.width
+                    || rtex.height != target.height
+                    || rtex.format != target.format
+                    || !rtex.usage.contains(GpuTextureUsage::RENDER_ATTACHMENT)
+                {
+                    self.textures.insert(target_id, target);
+                    self.textures.insert(r_id, rtex);
+                    return Err(
+                        "resolve_target must be a single-sampled RENDER_ATTACHMENT matching color dimensions and format"
+                            .to_string(),
+                    );
+                }
+                resolve_slot = Some((r_id, rtex));
+            }
             let mut depth_slot: Option<(u64, SwTexture)> = None;
             if let Some(ds_att) = depth_stencil {
                 let d_id = ds_att.texture.id();
-                if d_id == target_id {
+                let aliases_resolve = resolve_slot.as_ref().is_some_and(|(r_id, _)| *r_id == d_id);
+                if d_id == target_id || aliases_resolve {
                     self.textures.insert(target_id, target);
-                    return Err("depth attachment cannot alias color attachment".to_string());
+                    if let Some((r_id, rtex)) = resolve_slot {
+                        self.textures.insert(r_id, rtex);
+                    }
+                    return Err(
+                        "depth attachment cannot alias color or resolve attachment".to_string()
+                    );
                 }
                 let Some(mut dtex) = self.textures.remove(&d_id) else {
                     self.textures.insert(target_id, target);
+                    if let Some((r_id, rtex)) = resolve_slot {
+                        self.textures.insert(r_id, rtex);
+                    }
                     return Err(format!("unknown depth texture {d_id}"));
                 };
                 if !dtex.format.is_depth()
                     || !dtex.usage.contains(GpuTextureUsage::RENDER_ATTACHMENT)
                 {
                     self.textures.insert(target_id, target);
+                    if let Some((r_id, rtex)) = resolve_slot {
+                        self.textures.insert(r_id, rtex);
+                    }
                     self.textures.insert(d_id, dtex);
                     return Err(
                         "depth attachment requires depth format and RENDER_ATTACHMENT usage"
                             .to_string(),
                     );
                 }
-                if dtex.width != target.width || dtex.height != target.height {
+                if dtex.width != target.width
+                    || dtex.height != target.height
+                    || dtex.sample_count != target.sample_count
+                {
                     self.textures.insert(target_id, target);
+                    if let Some((r_id, rtex)) = resolve_slot {
+                        self.textures.insert(r_id, rtex);
+                    }
                     self.textures.insert(d_id, dtex);
                     return Err(
-                        "depth attachment dimensions must match color attachment".to_string()
+                        "depth attachment dimensions and sample_count must match color attachment"
+                            .to_string(),
                     );
                 }
                 if let GpuDepthLoadOp::Clear(clear_z) = ds_att.depth_load_op {
@@ -4279,7 +5365,15 @@ mod software {
                 ops,
                 bind_groups,
             );
+            if res.is_ok()
+                && let Some((_, ref mut rtex)) = resolve_slot
+            {
+                resolve_msaa_texture(&target, rtex);
+            }
             self.textures.insert(target_id, target);
+            if let Some((r_id, rtex)) = resolve_slot {
+                self.textures.insert(r_id, rtex);
+            }
             if let Some((d_id, dtex)) = depth_slot {
                 self.textures.insert(d_id, dtex);
             }
@@ -4300,6 +5394,12 @@ mod software {
                     .render_pipelines
                     .get(&op.pipeline.id())
                     .ok_or_else(|| format!("unknown render pipeline {}", op.pipeline.id()))?;
+                if pipe.sample_count != target.sample_count {
+                    return Err(format!(
+                        "render pipeline sample_count {} does not match color attachment {}",
+                        pipe.sample_count, target.sample_count
+                    ));
+                }
                 if let Some(ds) = pipe.depth_stencil {
                     let Some(dt) = depth_tex.as_deref() else {
                         return Err(
@@ -4329,6 +5429,21 @@ mod software {
                         color,
                         uniform_binding,
                     } => {
+                        let skip = match op.draw {
+                            RenderDrawKind::Indirect { buffer, offset } => {
+                                let [vc, ic, _, _] = self.read_indirect_u32::<4>(buffer, offset)?;
+                                vc == 0 || ic == 0
+                            }
+                            RenderDrawKind::IndexedIndirect { buffer, offset } => {
+                                let [idc, ic, _, _, _] =
+                                    self.read_indirect_u32::<5>(buffer, offset)?;
+                                idc == 0 || ic == 0
+                            }
+                            _ => false,
+                        };
+                        if skip {
+                            continue;
+                        }
                         let resolved = if let Some((grp, bind)) = uniform_binding {
                             self.read_uniform_vec4(&op.bind_groups, bind_groups, *grp, *bind)?
                         } else {
@@ -4340,14 +5455,17 @@ mod software {
                         let y1 = ((vy + vh).ceil().max(0.0) as u32).min(max_y);
                         for y in y0..y1 {
                             for x in x0..x1 {
-                                if test_and_write_depth(
-                                    depth_tex.as_deref_mut(),
-                                    pipe.depth_stencil,
-                                    x,
-                                    y,
-                                    0.0,
-                                ) {
-                                    write_texel(target, x, y, resolved, pipe.blend);
+                                for s in 0..target.sample_count {
+                                    if test_and_write_depth_sample(
+                                        depth_tex.as_deref_mut(),
+                                        pipe.depth_stencil,
+                                        x,
+                                        y,
+                                        s,
+                                        0.0,
+                                    ) {
+                                        write_texel_sample(target, x, y, s, resolved, pipe.blend);
+                                    }
                                 }
                             }
                         }
@@ -4356,6 +5474,21 @@ mod software {
                         top_left,
                         bottom_right,
                     } => {
+                        let skip = match op.draw {
+                            RenderDrawKind::Indirect { buffer, offset } => {
+                                let [vc, ic, _, _] = self.read_indirect_u32::<4>(buffer, offset)?;
+                                vc == 0 || ic == 0
+                            }
+                            RenderDrawKind::IndexedIndirect { buffer, offset } => {
+                                let [idc, ic, _, _, _] =
+                                    self.read_indirect_u32::<5>(buffer, offset)?;
+                                idc == 0 || ic == 0
+                            }
+                            _ => false,
+                        };
+                        if skip {
+                            continue;
+                        }
                         let x0 = (vx.max(0.0).floor() as u32).max(min_x).min(max_x);
                         let y0 = (vy.max(0.0).floor() as u32).max(min_y).min(max_y);
                         let x1 = ((vx + vw).ceil().max(0.0) as u32).min(max_x);
@@ -4379,14 +5512,17 @@ mod software {
                                     top_left[2] + (bottom_right[2] - top_left[2]) * t,
                                     top_left[3] + (bottom_right[3] - top_left[3]) * t,
                                 ];
-                                if test_and_write_depth(
-                                    depth_tex.as_deref_mut(),
-                                    pipe.depth_stencil,
-                                    x,
-                                    y,
-                                    0.0,
-                                ) {
-                                    write_texel(target, x, y, c, pipe.blend);
+                                for s in 0..target.sample_count {
+                                    if test_and_write_depth_sample(
+                                        depth_tex.as_deref_mut(),
+                                        pipe.depth_stencil,
+                                        x,
+                                        y,
+                                        s,
+                                        0.0,
+                                    ) {
+                                        write_texel_sample(target, x, y, s, c, pipe.blend);
+                                    }
                                 }
                             }
                         }
@@ -4462,7 +5598,58 @@ mod software {
             let [vx, vy, vw, vh] = viewport;
             let [min_x, min_y, max_x, max_y] = bounds;
 
-            let indices: Option<(Vec<u32>, i32)> = match op.draw {
+            let (resolved_draw, instance_count) = match op.draw {
+                RenderDrawKind::NonIndexed {
+                    vertex_count,
+                    first_vertex,
+                } => (
+                    RenderDrawKind::NonIndexed {
+                        vertex_count,
+                        first_vertex,
+                    },
+                    1u32,
+                ),
+                RenderDrawKind::Indexed {
+                    index_count,
+                    first_index,
+                    base_vertex,
+                } => (
+                    RenderDrawKind::Indexed {
+                        index_count,
+                        first_index,
+                        base_vertex,
+                    },
+                    1u32,
+                ),
+                RenderDrawKind::Indirect { buffer, offset } => {
+                    let [vertex_count, instance_count, first_vertex, _] =
+                        self.read_indirect_u32::<4>(buffer, offset)?;
+                    (
+                        RenderDrawKind::NonIndexed {
+                            vertex_count,
+                            first_vertex,
+                        },
+                        instance_count,
+                    )
+                }
+                RenderDrawKind::IndexedIndirect { buffer, offset } => {
+                    let [index_count, instance_count, first_index, base_vertex_u32, _] =
+                        self.read_indirect_u32::<5>(buffer, offset)?;
+                    (
+                        RenderDrawKind::Indexed {
+                            index_count,
+                            first_index,
+                            base_vertex: base_vertex_u32 as i32,
+                        },
+                        instance_count,
+                    )
+                }
+            };
+            if instance_count == 0 {
+                return Ok(());
+            }
+
+            let indices: Option<(Vec<u32>, i32)> = match resolved_draw {
                 RenderDrawKind::NonIndexed { .. } => None,
                 RenderDrawKind::Indexed {
                     index_count,
@@ -4509,6 +5696,7 @@ mod software {
                     }
                     Some((out, base_vertex))
                 }
+                _ => None,
             };
 
             let read_vert = |idx: u32| -> Option<([f32; 3], [f32; 4])> {
@@ -4527,7 +5715,7 @@ mod software {
                 }
             };
 
-            let tri_count = match (&indices, op.draw) {
+            let tri_count = match (&indices, resolved_draw) {
                 (Some((list, _)), _) => list.len() / 3,
                 (None, RenderDrawKind::NonIndexed { vertex_count, .. }) => {
                     (vertex_count / 3) as usize
@@ -4535,84 +5723,103 @@ mod software {
                 _ => 0,
             };
 
-            for tri in 0..tri_count {
-                let v_indices = match (&indices, op.draw) {
-                    (Some((list, base_v)), _) => {
-                        let resolve =
-                            |raw: u32| u32::try_from(i64::from(raw) + i64::from(*base_v)).ok();
-                        match (
-                            resolve(list[tri * 3]),
-                            resolve(list[tri * 3 + 1]),
-                            resolve(list[tri * 3 + 2]),
-                        ) {
-                            (Some(a), Some(b), Some(c)) => [a, b, c],
-                            _ => continue,
-                        }
-                    }
-                    (None, RenderDrawKind::NonIndexed { first_vertex, .. }) => {
-                        let Some(i0) = (tri as u32)
-                            .checked_mul(3)
-                            .and_then(|o| first_vertex.checked_add(o))
-                        else {
-                            break;
-                        };
-                        let (Some(i1), Some(i2)) = (i0.checked_add(1), i0.checked_add(2)) else {
-                            break;
-                        };
-                        [i0, i1, i2]
-                    }
-                    _ => break,
-                };
-                let (Some((p0, c0)), Some((p1, c1)), Some((p2, c2))) = (
-                    read_vert(v_indices[0]),
-                    read_vert(v_indices[1]),
-                    read_vert(v_indices[2]),
-                ) else {
-                    continue;
-                };
-                let edge = |a: [f32; 3], b: [f32; 3], p: [f32; 2]| -> f32 {
-                    (p[0] - a[0]) * (b[1] - a[1]) - (p[1] - a[1]) * (b[0] - a[0])
-                };
-                let area = edge(p0, p1, [p2[0], p2[1]]);
-                if area.abs() < 1e-6 {
-                    continue;
-                }
-                let inv = 1.0 / area;
-                let x0 = (p0[0].min(p1[0]).min(p2[0]).floor().max(0.0) as u32)
-                    .max(min_x)
-                    .min(max_x);
-                let y0 = (p0[1].min(p1[1]).min(p2[1]).floor().max(0.0) as u32)
-                    .max(min_y)
-                    .min(max_y);
-                let x1 = (p0[0].max(p1[0]).max(p2[0]).ceil().max(0.0) as u32).min(max_x);
-                let y1 = (p0[1].max(p1[1]).max(p2[1]).ceil().max(0.0) as u32).min(max_y);
-                for y in y0..y1 {
-                    for x in x0..x1 {
-                        let p = [x as f32 + 0.5, y as f32 + 0.5];
-                        let w0 = edge(p1, p2, p) * inv;
-                        let w1 = edge(p2, p0, p) * inv;
-                        let w2 = edge(p0, p1, p) * inv;
-                        if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
-                            let z = w0 * p0[2] + w1 * p1[2] + w2 * p2[2];
-                            if !(0.0..=1.0).contains(&z) {
-                                continue;
-                            }
-                            if !test_and_write_depth(
-                                depth_tex.as_deref_mut(),
-                                pipe.depth_stencil,
-                                x,
-                                y,
-                                z,
+            let sample_offsets: &[(f32, f32)] = if target.sample_count == 4 {
+                &MSAA4_OFFSETS
+            } else {
+                &[(0.0, 0.0)]
+            };
+
+            for _ in 0..instance_count.min(65_536) {
+                for tri in 0..tri_count {
+                    let v_indices = match (&indices, resolved_draw) {
+                        (Some((list, base_v)), _) => {
+                            let resolve =
+                                |raw: u32| u32::try_from(i64::from(raw) + i64::from(*base_v)).ok();
+                            match (
+                                resolve(list[tri * 3]),
+                                resolve(list[tri * 3 + 1]),
+                                resolve(list[tri * 3 + 2]),
                             ) {
-                                continue;
+                                (Some(a), Some(b), Some(c)) => [a, b, c],
+                                _ => continue,
                             }
-                            let color = [
-                                w0 * c0[0] + w1 * c1[0] + w2 * c2[0],
-                                w0 * c0[1] + w1 * c1[1] + w2 * c2[1],
-                                w0 * c0[2] + w1 * c1[2] + w2 * c2[2],
-                                w0 * c0[3] + w1 * c1[3] + w2 * c2[3],
-                            ];
-                            write_texel(target, x, y, color, pipe.blend);
+                        }
+                        (None, RenderDrawKind::NonIndexed { first_vertex, .. }) => {
+                            let Some(i0) = (tri as u32)
+                                .checked_mul(3)
+                                .and_then(|o| first_vertex.checked_add(o))
+                            else {
+                                break;
+                            };
+                            let (Some(i1), Some(i2)) = (i0.checked_add(1), i0.checked_add(2))
+                            else {
+                                break;
+                            };
+                            [i0, i1, i2]
+                        }
+                        _ => break,
+                    };
+                    let (Some((p0, c0)), Some((p1, c1)), Some((p2, c2))) = (
+                        read_vert(v_indices[0]),
+                        read_vert(v_indices[1]),
+                        read_vert(v_indices[2]),
+                    ) else {
+                        continue;
+                    };
+                    let edge = |a: [f32; 3], b: [f32; 3], p: [f32; 2]| -> f32 {
+                        (p[0] - a[0]) * (b[1] - a[1]) - (p[1] - a[1]) * (b[0] - a[0])
+                    };
+                    let area = edge(p0, p1, [p2[0], p2[1]]);
+                    if area.abs() < 1e-6 {
+                        continue;
+                    }
+                    let inv = 1.0 / area;
+                    let x0 = (p0[0].min(p1[0]).min(p2[0]).floor().max(0.0) as u32)
+                        .max(min_x)
+                        .min(max_x);
+                    let y0 = (p0[1].min(p1[1]).min(p2[1]).floor().max(0.0) as u32)
+                        .max(min_y)
+                        .min(max_y);
+                    let x1 = (p0[0].max(p1[0]).max(p2[0]).ceil().max(0.0) as u32).min(max_x);
+                    let y1 = (p0[1].max(p1[1]).max(p2[1]).ceil().max(0.0) as u32).min(max_y);
+                    for y in y0..y1 {
+                        for x in x0..x1 {
+                            for (s_idx, &(ox, oy)) in sample_offsets.iter().enumerate() {
+                                let p = [x as f32 + 0.5 + ox, y as f32 + 0.5 + oy];
+                                let w0 = edge(p1, p2, p) * inv;
+                                let w1 = edge(p2, p0, p) * inv;
+                                let w2 = edge(p0, p1, p) * inv;
+                                if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
+                                    let z = w0 * p0[2] + w1 * p1[2] + w2 * p2[2];
+                                    if !(0.0..=1.0).contains(&z) {
+                                        continue;
+                                    }
+                                    if !test_and_write_depth_sample(
+                                        depth_tex.as_deref_mut(),
+                                        pipe.depth_stencil,
+                                        x,
+                                        y,
+                                        s_idx as u32,
+                                        z,
+                                    ) {
+                                        continue;
+                                    }
+                                    let color = [
+                                        w0 * c0[0] + w1 * c1[0] + w2 * c2[0],
+                                        w0 * c0[1] + w1 * c1[1] + w2 * c2[1],
+                                        w0 * c0[2] + w1 * c1[2] + w2 * c2[2],
+                                        w0 * c0[3] + w1 * c1[3] + w2 * c2[3],
+                                    ];
+                                    write_texel_sample(
+                                        target,
+                                        x,
+                                        y,
+                                        s_idx as u32,
+                                        color,
+                                        pipe.blend,
+                                    );
+                                }
+                            }
                         }
                     }
                 }
@@ -4634,6 +5841,20 @@ mod software {
             uv_scale: [f32; 2],
             uv_offset: [f32; 2],
         ) -> Result<(), String> {
+            let skip = match op.draw {
+                RenderDrawKind::Indirect { buffer, offset } => {
+                    let [vc, ic, _, _] = self.read_indirect_u32::<4>(buffer, offset)?;
+                    vc == 0 || ic == 0
+                }
+                RenderDrawKind::IndexedIndirect { buffer, offset } => {
+                    let [idc, ic, _, _, _] = self.read_indirect_u32::<5>(buffer, offset)?;
+                    idc == 0 || ic == 0
+                }
+                _ => false,
+            };
+            if skip {
+                return Ok(());
+            }
             let group_id = op
                 .bind_groups
                 .iter()
@@ -4685,10 +5906,18 @@ mod software {
                         0.0
                     };
                     let u = raw_u * uv_scale[0] + uv_offset[0];
-                    if test_and_write_depth(depth_tex.as_deref_mut(), pipe.depth_stencil, x, y, 0.0)
-                    {
-                        let c = sample_texture(src_tex, sampler, u, v);
-                        write_texel(target, x, y, c, pipe.blend);
+                    let c = sample_texture(src_tex, sampler, u, v);
+                    for s in 0..target.sample_count {
+                        if test_and_write_depth_sample(
+                            depth_tex.as_deref_mut(),
+                            pipe.depth_stencil,
+                            x,
+                            y,
+                            s,
+                            0.0,
+                        ) {
+                            write_texel_sample(target, x, y, s, c, pipe.blend);
+                        }
                     }
                 }
             }
@@ -4761,16 +5990,20 @@ mod d3d11 {
         D3D11_COMPARISON_GREATER_EQUAL, D3D11_COMPARISON_LESS, D3D11_COMPARISON_LESS_EQUAL,
         D3D11_COMPARISON_NEVER, D3D11_COMPARISON_NOT_EQUAL, D3D11_CPU_ACCESS_READ,
         D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG, D3D11_CULL_NONE,
-        D3D11_DEPTH_STENCIL_DESC, D3D11_DEPTH_WRITE_MASK_ALL, D3D11_DEPTH_WRITE_MASK_ZERO,
+        D3D11_DEPTH_STENCIL_DESC, D3D11_DEPTH_STENCIL_VIEW_DESC, D3D11_DEPTH_STENCIL_VIEW_DESC_0,
+        D3D11_DEPTH_WRITE_MASK_ALL, D3D11_DEPTH_WRITE_MASK_ZERO, D3D11_DSV_DIMENSION_TEXTURE2DMS,
         D3D11_FILL_SOLID, D3D11_FILTER_MIN_LINEAR_MAG_MIP_POINT,
         D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT, D3D11_FILTER_MIN_MAG_MIP_POINT,
         D3D11_FILTER_MIN_POINT_MAG_LINEAR_MIP_POINT, D3D11_INPUT_ELEMENT_DESC,
         D3D11_INPUT_PER_VERTEX_DATA, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
-        D3D11_RASTERIZER_DESC, D3D11_RENDER_TARGET_BLEND_DESC,
-        D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS, D3D11_SAMPLER_DESC, D3D11_SDK_VERSION,
-        D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC_0, D3D11_TEX2D_SRV,
-        D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE_ADDRESS_MIRROR, D3D11_TEXTURE_ADDRESS_MODE,
-        D3D11_TEXTURE_ADDRESS_WRAP, D3D11_TEXTURE2D_DESC, D3D11_UAV_DIMENSION_BUFFER,
+        D3D11_RASTERIZER_DESC, D3D11_RENDER_TARGET_BLEND_DESC, D3D11_RENDER_TARGET_VIEW_DESC,
+        D3D11_RENDER_TARGET_VIEW_DESC_0, D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS,
+        D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS, D3D11_RTV_DIMENSION_TEXTURE2DMS, D3D11_SAMPLER_DESC,
+        D3D11_SDK_VERSION, D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC_0,
+        D3D11_STANDARD_MULTISAMPLE_PATTERN, D3D11_TEX2D_SRV, D3D11_TEX2D_UAV, D3D11_TEX2DMS_DSV,
+        D3D11_TEX2DMS_RTV, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE_ADDRESS_MIRROR,
+        D3D11_TEXTURE_ADDRESS_MODE, D3D11_TEXTURE_ADDRESS_WRAP, D3D11_TEXTURE2D_DESC,
+        D3D11_UAV_DIMENSION_BUFFER, D3D11_UAV_DIMENSION_TEXTURE2D,
         D3D11_UNORDERED_ACCESS_VIEW_DESC, D3D11_UNORDERED_ACCESS_VIEW_DESC_0, D3D11_USAGE_DEFAULT,
         D3D11_USAGE_STAGING, D3D11_VIEWPORT, ID3D11BlendState, ID3D11Buffer, ID3D11ComputeShader,
         ID3D11DepthStencilState, ID3D11DepthStencilView, ID3D11Device, ID3D11DeviceContext,
@@ -4990,9 +6223,11 @@ mod d3d11 {
         height: u32,
         format: GpuTextureFormat,
         usage: GpuTextureUsage,
+        sample_count: u32,
         rtv: Option<ID3D11RenderTargetView>,
         dsv: Option<ID3D11DepthStencilView>,
         srv: Option<ID3D11ShaderResourceView>,
+        uav: Option<ID3D11UnorderedAccessView>,
     }
 
     struct D3dComputePipeline {
@@ -5008,6 +6243,7 @@ mod d3d11 {
         blend: ID3D11BlendState,
         depth_stencil: Option<ID3D11DepthStencilState>,
         depth_format: Option<GpuTextureFormat>,
+        sample_count: u32,
         uniform_binding: Option<(u32, u32)>,
         uses_texture: bool,
     }
@@ -5016,6 +6252,7 @@ mod d3d11 {
         device: ID3D11Device,
         context: ID3D11DeviceContext,
         rasterizer: ID3D11RasterizerState,
+        rasterizer_msaa: ID3D11RasterizerState,
         sampler: ID3D11SamplerState,
         buffers: HashMap<u64, D3dBuffer>,
         textures: HashMap<u64, D3dTexture>,
@@ -5043,6 +6280,21 @@ mod d3d11 {
                 .map_err(|e| format!("CreateRasterizerState failed: {e}"))?;
             let rasterizer = rasterizer.ok_or("CreateRasterizerState returned none")?;
 
+            let rs_msaa_desc = D3D11_RASTERIZER_DESC {
+                FillMode: D3D11_FILL_SOLID,
+                CullMode: D3D11_CULL_NONE,
+                ScissorEnable: true.into(),
+                DepthClipEnable: true.into(),
+                MultisampleEnable: true.into(),
+                ..Default::default()
+            };
+            let mut rasterizer_msaa = None;
+            // safety: creates multisampled rasterizer state for msaa render targets
+            unsafe { device.CreateRasterizerState(&rs_msaa_desc, Some(&mut rasterizer_msaa)) }
+                .map_err(|e| format!("CreateRasterizerState msaa failed: {e}"))?;
+            let rasterizer_msaa =
+                rasterizer_msaa.ok_or("CreateRasterizerState msaa returned none")?;
+
             let samp_desc = D3D11_SAMPLER_DESC {
                 Filter: D3D11_FILTER_MIN_MAG_MIP_POINT,
                 AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
@@ -5062,6 +6314,7 @@ mod d3d11 {
                 device,
                 context,
                 rasterizer,
+                rasterizer_msaa,
                 sampler,
                 buffers: HashMap::new(),
                 textures: HashMap::new(),
@@ -5164,14 +6417,15 @@ mod d3d11 {
             offset: u64,
             size: Option<u64>,
         ) -> Result<ID3D11Buffer, String> {
-            let (logical_size, is_storage, byte_width) = {
+            let (logical_size, needs_shadow_cb, byte_width) = {
                 let buf = self
                     .buffers
                     .get(&buf_id)
                     .ok_or_else(|| format!("unknown uniform buffer {buf_id}"))?;
                 (
                     buf.logical_size,
-                    buf.usage.contains(GpuBufferUsage::STORAGE),
+                    buf.usage.contains(GpuBufferUsage::STORAGE)
+                        || buf.usage.contains(GpuBufferUsage::INDIRECT),
                     buf.byte_width,
                 )
             };
@@ -5183,7 +6437,7 @@ mod d3d11 {
                 .checked_add(len)
                 .filter(|&e| e <= logical_size)
                 .ok_or_else(|| "uniform buffer binding range exceeds buffer size".to_string())?;
-            if offset == 0 && !is_storage && (size.is_none() || end == logical_size) {
+            if offset == 0 && !needs_shadow_cb && (size.is_none() || end == logical_size) {
                 return Ok(self.buffers.get(&buf_id).unwrap().resource.clone());
             }
             let raw_len = u32::try_from(len.max(16))
@@ -5409,12 +6663,19 @@ mod d3d11 {
             let is_uniform = desc.usage.contains(GpuBufferUsage::UNIFORM);
             let is_vertex = desc.usage.contains(GpuBufferUsage::VERTEX);
             let is_index = desc.usage.contains(GpuBufferUsage::INDEX);
+            let is_indirect = desc.usage.contains(GpuBufferUsage::INDIRECT);
             let staging_only = desc.usage.contains(GpuBufferUsage::MAP_READ)
                 && !is_storage
                 && !is_uniform
                 && !is_vertex
-                && !is_index;
-            let is_pure_cb = is_uniform && !is_storage;
+                && !is_index
+                && !is_indirect;
+            let is_pure_cb = is_uniform && !is_storage && !is_indirect;
+            let indirect_misc = if is_indirect {
+                D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS.0 as u32
+            } else {
+                0u32
+            };
 
             let byte_width = if is_pure_cb {
                 raw_len.div_ceil(16) * 16
@@ -5434,7 +6695,7 @@ mod d3d11 {
                     D3D11_USAGE_DEFAULT,
                     (D3D11_BIND_UNORDERED_ACCESS.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
                     0u32,
-                    D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS.0 as u32,
+                    (D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS.0 as u32) | indirect_misc,
                 )
             } else if is_pure_cb {
                 (
@@ -5451,11 +6712,11 @@ mod d3d11 {
                 if is_index {
                     flags |= D3D11_BIND_INDEX_BUFFER.0 as u32;
                 }
-                if flags == 0 {
+                if flags == 0 && !is_indirect {
                     // default copyable gpu buffer needs at least one bind flag on d3d11
                     flags = D3D11_BIND_SHADER_RESOURCE.0 as u32;
                 }
-                (D3D11_USAGE_DEFAULT, flags, 0u32, 0u32)
+                (D3D11_USAGE_DEFAULT, flags, 0u32, indirect_misc)
             };
 
             let buf_desc = D3D11_BUFFER_DESC {
@@ -5683,6 +6944,23 @@ mod d3d11 {
                     bind_flags = D3D11_BIND_SHADER_RESOURCE.0 as u32;
                 }
             }
+            let quality = if desc.sample_count > 1 {
+                // safety: queries device multisample support before requesting standard pattern
+                let levels = unsafe {
+                    self.device
+                        .CheckMultisampleQualityLevels(fmt, desc.sample_count)
+                }
+                .map_err(|e| format!("CheckMultisampleQualityLevels failed: {e}"))?;
+                if levels == 0 {
+                    return Err(format!(
+                        "d3d11 format {:?} does not support sample_count {}",
+                        desc.format, desc.sample_count
+                    ));
+                }
+                D3D11_STANDARD_MULTISAMPLE_PATTERN.0 as u32
+            } else {
+                0
+            };
             let tex_desc = D3D11_TEXTURE2D_DESC {
                 Width: desc.width,
                 Height: desc.height,
@@ -5690,8 +6968,8 @@ mod d3d11 {
                 ArraySize: 1,
                 Format: fmt,
                 SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
+                    Count: desc.sample_count,
+                    Quality: quality,
                 },
                 Usage: D3D11_USAGE_DEFAULT,
                 BindFlags: bind_flags,
@@ -5708,10 +6986,23 @@ mod d3d11 {
 
             let dsv = if is_depth {
                 let mut dsv_out = None;
+                let dsv_desc = (desc.sample_count > 1).then_some(D3D11_DEPTH_STENCIL_VIEW_DESC {
+                    Format: fmt,
+                    ViewDimension: D3D11_DSV_DIMENSION_TEXTURE2DMS,
+                    Flags: 0,
+                    Anonymous: D3D11_DEPTH_STENCIL_VIEW_DESC_0 {
+                        Texture2DMS: D3D11_TEX2DMS_DSV {
+                            UnusedField_NothingToDefine: 0,
+                        },
+                    },
+                });
                 // safety: depth texture created with depth_stencil bind flag
                 unsafe {
-                    self.device
-                        .CreateDepthStencilView(&resource, None, Some(&mut dsv_out))
+                    self.device.CreateDepthStencilView(
+                        &resource,
+                        dsv_desc.as_ref().map(|d| d as *const _),
+                        Some(&mut dsv_out),
+                    )
                 }
                 .map_err(|e| format!("d3d11 CreateDepthStencilView failed: {e}"))?;
                 dsv_out
@@ -5720,17 +7011,32 @@ mod d3d11 {
             };
             let rtv = if !is_depth && desc.usage.contains(GpuTextureUsage::RENDER_ATTACHMENT) {
                 let mut rtv_out = None;
+                let rtv_desc = (desc.sample_count > 1).then_some(D3D11_RENDER_TARGET_VIEW_DESC {
+                    Format: fmt,
+                    ViewDimension: D3D11_RTV_DIMENSION_TEXTURE2DMS,
+                    Anonymous: D3D11_RENDER_TARGET_VIEW_DESC_0 {
+                        Texture2DMS: D3D11_TEX2DMS_RTV {
+                            UnusedField_NothingToDefine: 0,
+                        },
+                    },
+                });
                 // safety: texture created with render_target bind flag
                 unsafe {
-                    self.device
-                        .CreateRenderTargetView(&resource, None, Some(&mut rtv_out))
+                    self.device.CreateRenderTargetView(
+                        &resource,
+                        rtv_desc.as_ref().map(|d| d as *const _),
+                        Some(&mut rtv_out),
+                    )
                 }
                 .map_err(|e| format!("d3d11 CreateRenderTargetView failed: {e}"))?;
                 rtv_out
             } else {
                 None
             };
-            let srv = if !is_depth && desc.usage.contains(GpuTextureUsage::TEXTURE_BINDING) {
+            let srv = if !is_depth
+                && desc.sample_count == 1
+                && desc.usage.contains(GpuTextureUsage::TEXTURE_BINDING)
+            {
                 let srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
                     Format: fmt,
                     ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2D,
@@ -5755,6 +7061,31 @@ mod d3d11 {
             } else {
                 None
             };
+            let uav = if !is_depth
+                && desc.sample_count == 1
+                && desc.usage.contains(GpuTextureUsage::STORAGE_BINDING)
+            {
+                let uav_desc = D3D11_UNORDERED_ACCESS_VIEW_DESC {
+                    Format: fmt,
+                    ViewDimension: D3D11_UAV_DIMENSION_TEXTURE2D,
+                    Anonymous: D3D11_UNORDERED_ACCESS_VIEW_DESC_0 {
+                        Texture2D: D3D11_TEX2D_UAV { MipSlice: 0 },
+                    },
+                };
+                let mut uav_out = None;
+                // safety: texture created with unordered_access bind flag
+                unsafe {
+                    self.device.CreateUnorderedAccessView(
+                        &resource,
+                        Some(&uav_desc),
+                        Some(&mut uav_out),
+                    )
+                }
+                .map_err(|e| format!("d3d11 CreateTexture2D UAV failed: {e}"))?;
+                uav_out
+            } else {
+                None
+            };
             self.textures.insert(
                 id,
                 D3dTexture {
@@ -5763,9 +7094,11 @@ mod d3d11 {
                     height: desc.height,
                     format: desc.format,
                     usage: desc.usage,
+                    sample_count: desc.sample_count,
                     rtv,
                     dsv,
                     srv,
+                    uav,
                 },
             );
             Ok(())
@@ -5787,6 +7120,9 @@ mod d3d11 {
                 .ok_or_else(|| format!("unknown gpu texture {id}"))?;
             if tex.format.is_depth() {
                 return Err("cannot write_texture directly to a depth texture".to_string());
+            }
+            if tex.sample_count != 1 {
+                return Err("cannot write_texture directly to a multisampled texture".to_string());
             }
             let row_bytes = tex
                 .width
@@ -5828,6 +7164,9 @@ mod d3d11 {
                 .ok_or_else(|| format!("unknown gpu texture {id}"))?;
             if tex.format.is_depth() {
                 return Err("cannot read_texture directly from a depth texture".to_string());
+            }
+            if tex.sample_count != 1 {
+                return Err("cannot read_texture directly from a multisampled texture".to_string());
             }
             if !tex.usage.contains(GpuTextureUsage::COPY_SRC) {
                 return Err("gpu texture missing COPY_SRC usage for readback".to_string());
@@ -6192,6 +7531,7 @@ float4 ps_main(VSOut i) : SV_Target0 { return src_tex.Sample(src_samp, i.uv); }
                     blend,
                     depth_stencil,
                     depth_format: desc.depth_stencil.map(|ds| ds.format),
+                    sample_count: desc.sample_count,
                     uniform_binding,
                     uses_texture,
                 },
@@ -6211,7 +7551,25 @@ float4 ps_main(VSOut i) : SV_Target0 { return src_tex.Sample(src_samp, i.uv); }
                         bind_groups: bound,
                         workgroups,
                     } => {
-                        self.submit_compute(*pipeline, bound, *workgroups, bind_groups)?;
+                        self.submit_compute(
+                            *pipeline,
+                            bound,
+                            ComputeDispatch::Direct(*workgroups),
+                            bind_groups,
+                        )?;
+                    }
+                    GpuCommand::ComputeDispatchIndirect {
+                        pipeline,
+                        bind_groups: bound,
+                        indirect_buffer,
+                        indirect_offset,
+                    } => {
+                        self.submit_compute(
+                            *pipeline,
+                            bound,
+                            ComputeDispatch::Indirect(*indirect_buffer, *indirect_offset),
+                            bind_groups,
+                        )?;
                     }
                     GpuCommand::RenderPass {
                         attachment,
@@ -6348,15 +7706,56 @@ float4 ps_main(VSOut i) : SV_Target0 { return src_tex.Sample(src_samp, i.uv); }
         }
     }
 
+    enum ComputeDispatch {
+        Direct([u32; 3]),
+        Indirect(GpuBuffer, u64),
+    }
+
     impl D3d11Backend {
+        fn resolve_indirect_buffer(
+            &self,
+            buffer: GpuBuffer,
+            offset: u64,
+            byte_len: u64,
+        ) -> Result<(ID3D11Buffer, u32), String> {
+            if !buffer.usage().contains(GpuBufferUsage::INDIRECT) {
+                return Err("indirect buffer missing INDIRECT usage".to_string());
+            }
+            if !offset.is_multiple_of(4) {
+                return Err(format!("indirect offset {offset} must be 4-byte aligned"));
+            }
+            let buf = self
+                .buffers
+                .get(&buffer.id())
+                .ok_or_else(|| format!("unknown indirect buffer {}", buffer.id()))?;
+            let end = offset
+                .checked_add(byte_len)
+                .ok_or_else(|| "indirect buffer range overflow".to_string())?;
+            if end > buf.logical_size {
+                return Err(format!(
+                    "indirect buffer range {offset}..{end} exceeds buffer size {}",
+                    buf.logical_size
+                ));
+            }
+            let offset_u32 = u32::try_from(offset)
+                .map_err(|_| "indirect buffer offset overflows u32".to_string())?;
+            Ok((buf.resource.clone(), offset_u32))
+        }
+
         #[cfg_attr(debug_assertions, inline(never))]
         fn submit_compute(
             &mut self,
             pipeline: GpuComputePipeline,
             bound: &[(u32, GpuBindGroup)],
-            workgroups: [u32; 3],
+            dispatch: ComputeDispatch,
             bind_groups: &HashMap<u64, Vec<GpuBindGroupEntry>>,
         ) -> Result<(), String> {
+            let indirect = match dispatch {
+                ComputeDispatch::Direct(_) => None,
+                ComputeDispatch::Indirect(buf, offset) => {
+                    Some(self.resolve_indirect_buffer(buf, offset, 12)?)
+                }
+            };
             let (shader, decls) = {
                 let p = self
                     .compute_pipelines
@@ -6369,25 +7768,66 @@ float4 ps_main(VSOut i) : SV_Target0 { return src_tex.Sample(src_samp, i.uv); }
             let mut cbs: Vec<(u32, Option<ID3D11Buffer>)> = Vec::new();
 
             if decls.is_empty() {
-                // raw hlsl compute shader: bind all group-0 buffers by slot and usage
+                // raw hlsl compute shader: bind all group-0 resources by slot and usage
                 if let Some((_, gid)) = bound.iter().find(|(g, _)| *g == 0)
                     && let Some(entries) = bind_groups.get(&gid.id())
                 {
                     for entry in entries {
-                        if let GpuBindingResource::Buffer {
-                            buffer,
-                            offset,
-                            size,
-                        } = entry.resource
-                        {
-                            let (has_uav, is_uniform) = self
-                                .buffers
-                                .get(&buffer.id())
-                                .map(|b| {
-                                    (b.uav.is_some(), b.usage.contains(GpuBufferUsage::UNIFORM))
-                                })
-                                .ok_or_else(|| format!("unknown bound buffer {}", buffer.id()))?;
-                            if has_uav {
+                        match entry.resource {
+                            GpuBindingResource::Buffer {
+                                buffer,
+                                offset,
+                                size,
+                            } => {
+                                let (has_uav, is_uniform) = self
+                                    .buffers
+                                    .get(&buffer.id())
+                                    .map(|b| {
+                                        (b.uav.is_some(), b.usage.contains(GpuBufferUsage::UNIFORM))
+                                    })
+                                    .ok_or_else(|| {
+                                        format!("unknown bound buffer {}", buffer.id())
+                                    })?;
+                                if has_uav {
+                                    if entry.binding >= wgsl::MAX_UAV_SLOTS {
+                                        return Err(format!(
+                                            "compute uav slot {} exceeds d3d11 limit {}",
+                                            entry.binding,
+                                            wgsl::MAX_UAV_SLOTS
+                                        ));
+                                    }
+                                    let uav = self.buffers.get(&buffer.id()).unwrap().uav.clone();
+                                    uavs.push((entry.binding, uav));
+                                } else if is_uniform {
+                                    if entry.binding >= wgsl::MAX_CB_SLOTS {
+                                        return Err(format!(
+                                            "compute cb slot {} exceeds d3d11 limit {}",
+                                            entry.binding,
+                                            wgsl::MAX_CB_SLOTS
+                                        ));
+                                    }
+                                    let cb = self.resolve_cb(buffer.id(), offset, size)?;
+                                    cbs.push((entry.binding, Some(cb)));
+                                }
+                            }
+                            GpuBindingResource::Texture(tex) => {
+                                if entry.binding >= wgsl::MAX_SRV_SLOTS {
+                                    return Err(format!(
+                                        "compute srv slot {} exceeds d3d11 limit {}",
+                                        entry.binding,
+                                        wgsl::MAX_SRV_SLOTS
+                                    ));
+                                }
+                                let srv = self
+                                    .textures
+                                    .get(&tex.id())
+                                    .and_then(|t| t.srv.clone())
+                                    .ok_or_else(|| {
+                                        "bound texture missing TEXTURE_BINDING srv".to_string()
+                                    })?;
+                                srvs.push((entry.binding, Some(srv)));
+                            }
+                            GpuBindingResource::StorageTexture(tex) => {
                                 if entry.binding >= wgsl::MAX_UAV_SLOTS {
                                     return Err(format!(
                                         "compute uav slot {} exceeds d3d11 limit {}",
@@ -6395,19 +7835,17 @@ float4 ps_main(VSOut i) : SV_Target0 { return src_tex.Sample(src_samp, i.uv); }
                                         wgsl::MAX_UAV_SLOTS
                                     ));
                                 }
-                                let uav = self.buffers.get(&buffer.id()).unwrap().uav.clone();
-                                uavs.push((entry.binding, uav));
-                            } else if is_uniform {
-                                if entry.binding >= wgsl::MAX_CB_SLOTS {
-                                    return Err(format!(
-                                        "compute cb slot {} exceeds d3d11 limit {}",
-                                        entry.binding,
-                                        wgsl::MAX_CB_SLOTS
-                                    ));
-                                }
-                                let cb = self.resolve_cb(buffer.id(), offset, size)?;
-                                cbs.push((entry.binding, Some(cb)));
+                                let uav = self
+                                    .textures
+                                    .get(&tex.id())
+                                    .and_then(|t| t.uav.clone())
+                                    .ok_or_else(|| {
+                                        "bound storage texture missing STORAGE_BINDING uav"
+                                            .to_string()
+                                    })?;
+                                uavs.push((entry.binding, Some(uav)));
                             }
+                            GpuBindingResource::Sampler(_) => {}
                         }
                     }
                 }
@@ -6427,16 +7865,8 @@ float4 ps_main(VSOut i) : SV_Target0 { return src_tex.Sample(src_samp, i.uv); }
                         .ok_or_else(|| {
                             format!("missing binding {} in group {}", decl.binding, decl.group)
                         })?;
-                    let GpuBindingResource::Buffer {
-                        buffer,
-                        offset,
-                        size,
-                    } = entry.resource
-                    else {
-                        return Err("compute binding requires buffer resource".to_string());
-                    };
                     match &decl.kind {
-                        wgsl::BindingKind::StorageRead(_) => {
+                        wgsl::BindingKind::Texture2dF32 => {
                             if decl.binding >= wgsl::MAX_SRV_SLOTS {
                                 return Err(format!(
                                     "compute srv slot {} exceeds d3d11 limit {}",
@@ -6444,14 +7874,23 @@ float4 ps_main(VSOut i) : SV_Target0 { return src_tex.Sample(src_samp, i.uv); }
                                     wgsl::MAX_SRV_SLOTS
                                 ));
                             }
-                            let srv = self
-                                .buffers
-                                .get(&buffer.id())
-                                .and_then(|b| b.srv.clone())
-                                .ok_or_else(|| "storage buffer missing srv".to_string())?;
+                            let GpuBindingResource::Texture(tex_handle) = entry.resource else {
+                                return Err("compute texture_2d binding expects Texture resource"
+                                    .to_string());
+                            };
+                            let tex = self.textures.get(&tex_handle.id()).ok_or_else(|| {
+                                format!("unknown bound texture {}", tex_handle.id())
+                            })?;
+                            if tex.sample_count != 1 || tex.format.is_depth() {
+                                return Err("compute texture_2d requires non-MSAA color texture"
+                                    .to_string());
+                            }
+                            let srv = tex.srv.clone().ok_or_else(|| {
+                                "compute texture_2d missing TEXTURE_BINDING usage".to_string()
+                            })?;
                             srvs.push((decl.binding, Some(srv)));
                         }
-                        wgsl::BindingKind::StorageReadWrite(_) => {
+                        wgsl::BindingKind::StorageTexture2dRgba8Write => {
                             if decl.binding >= wgsl::MAX_UAV_SLOTS {
                                 return Err(format!(
                                     "compute uav slot {} exceeds d3d11 limit {}",
@@ -6459,23 +7898,81 @@ float4 ps_main(VSOut i) : SV_Target0 { return src_tex.Sample(src_samp, i.uv); }
                                     wgsl::MAX_UAV_SLOTS
                                 ));
                             }
-                            let uav = self
-                                .buffers
-                                .get(&buffer.id())
-                                .and_then(|b| b.uav.clone())
-                                .ok_or_else(|| "storage buffer missing uav".to_string())?;
+                            let GpuBindingResource::StorageTexture(tex_handle) = entry.resource
+                            else {
+                                return Err(
+                                    "compute texture_storage_2d binding expects StorageTexture resource"
+                                        .to_string(),
+                                );
+                            };
+                            let tex = self.textures.get(&tex_handle.id()).ok_or_else(|| {
+                                format!("unknown bound storage texture {}", tex_handle.id())
+                            })?;
+                            if tex.sample_count != 1 || tex.format != GpuTextureFormat::Rgba8Unorm {
+                                return Err(
+                                    "compute storage texture requires non-MSAA Rgba8Unorm texture"
+                                        .to_string(),
+                                );
+                            }
+                            let uav = tex.uav.clone().ok_or_else(|| {
+                                "compute storage texture missing STORAGE_BINDING usage".to_string()
+                            })?;
                             uavs.push((decl.binding, Some(uav)));
                         }
-                        wgsl::BindingKind::UniformVec4(_) | wgsl::BindingKind::UniformStruct(_) => {
-                            if decl.binding >= wgsl::MAX_CB_SLOTS {
-                                return Err(format!(
-                                    "compute cb slot {} exceeds d3d11 limit {}",
-                                    decl.binding,
-                                    wgsl::MAX_CB_SLOTS
-                                ));
+                        _ => {
+                            let GpuBindingResource::Buffer {
+                                buffer,
+                                offset,
+                                size,
+                            } = entry.resource
+                            else {
+                                return Err("compute binding requires buffer resource".to_string());
+                            };
+                            match &decl.kind {
+                                wgsl::BindingKind::StorageRead(_) => {
+                                    if decl.binding >= wgsl::MAX_SRV_SLOTS {
+                                        return Err(format!(
+                                            "compute srv slot {} exceeds d3d11 limit {}",
+                                            decl.binding,
+                                            wgsl::MAX_SRV_SLOTS
+                                        ));
+                                    }
+                                    let srv = self
+                                        .buffers
+                                        .get(&buffer.id())
+                                        .and_then(|b| b.srv.clone())
+                                        .ok_or_else(|| "storage buffer missing srv".to_string())?;
+                                    srvs.push((decl.binding, Some(srv)));
+                                }
+                                wgsl::BindingKind::StorageReadWrite(_) => {
+                                    if decl.binding >= wgsl::MAX_UAV_SLOTS {
+                                        return Err(format!(
+                                            "compute uav slot {} exceeds d3d11 limit {}",
+                                            decl.binding,
+                                            wgsl::MAX_UAV_SLOTS
+                                        ));
+                                    }
+                                    let uav = self
+                                        .buffers
+                                        .get(&buffer.id())
+                                        .and_then(|b| b.uav.clone())
+                                        .ok_or_else(|| "storage buffer missing uav".to_string())?;
+                                    uavs.push((decl.binding, Some(uav)));
+                                }
+                                wgsl::BindingKind::UniformVec4(_)
+                                | wgsl::BindingKind::UniformStruct(_) => {
+                                    if decl.binding >= wgsl::MAX_CB_SLOTS {
+                                        return Err(format!(
+                                            "compute cb slot {} exceeds d3d11 limit {}",
+                                            decl.binding,
+                                            wgsl::MAX_CB_SLOTS
+                                        ));
+                                    }
+                                    let cb = self.resolve_cb(buffer.id(), offset, size)?;
+                                    cbs.push((decl.binding, Some(cb)));
+                                }
+                                _ => {}
                             }
-                            let cb = self.resolve_cb(buffer.id(), offset, size)?;
-                            cbs.push((decl.binding, Some(cb)));
                         }
                     }
                 }
@@ -6500,8 +7997,15 @@ float4 ps_main(VSOut i) : SV_Target0 { return src_tex.Sample(src_samp, i.uv); }
                     self.context
                         .CSSetConstantBuffers(*slot, Some(std::slice::from_ref(cb)));
                 }
-                self.context
-                    .Dispatch(workgroups[0], workgroups[1], workgroups[2]);
+                match (dispatch, &indirect) {
+                    (ComputeDispatch::Direct(wg), _) => {
+                        self.context.Dispatch(wg[0], wg[1], wg[2]);
+                    }
+                    (_, Some((ind_buf, offset))) => {
+                        self.context.DispatchIndirect(ind_buf, *offset);
+                    }
+                    _ => {}
+                }
             }
             self.unbind_compute();
             Ok(())
@@ -6527,6 +8031,11 @@ float4 ps_main(VSOut i) : SV_Target0 { return src_tex.Sample(src_samp, i.uv); }
                     .ok_or_else(|| "unknown source texture".to_string())?;
                 if t.format.is_depth() {
                     return Err("cannot copy_texture_to_buffer from a depth texture".to_string());
+                }
+                if t.sample_count != 1 {
+                    return Err(
+                        "cannot copy_texture_to_buffer from a multisampled texture".to_string()
+                    );
                 }
                 let rb = (t.width as usize)
                     .checked_mul(t.format.bytes_per_pixel() as usize)
@@ -6575,7 +8084,7 @@ float4 ps_main(VSOut i) : SV_Target0 { return src_tex.Sample(src_samp, i.uv); }
             ops: &[RenderDrawOp],
             bind_groups: &HashMap<u64, Vec<GpuBindGroupEntry>>,
         ) -> Result<(), String> {
-            let (rtv, tw, th) = {
+            let (rtv, color_res, tw, th, target_fmt, target_sc) = {
                 let tex = self
                     .textures
                     .get(&attachment.texture.id())
@@ -6587,9 +8096,54 @@ float4 ps_main(VSOut i) : SV_Target0 { return src_tex.Sample(src_samp, i.uv); }
                     .rtv
                     .clone()
                     .ok_or_else(|| "texture missing RENDER_ATTACHMENT usage".to_string())?;
-                (rtv, tex.width, tex.height)
+                (
+                    rtv,
+                    tex.resource.clone(),
+                    tex.width,
+                    tex.height,
+                    tex.format,
+                    tex.sample_count,
+                )
+            };
+            let resolve_res = if let Some(res_handle) = attachment.resolve_target {
+                if target_sc <= 1 {
+                    return Err(
+                        "resolve_target requires a multisampled color attachment".to_string()
+                    );
+                }
+                if res_handle.id() == attachment.texture.id() {
+                    return Err("resolve_target cannot alias color attachment".to_string());
+                }
+                let rtex = self
+                    .textures
+                    .get(&res_handle.id())
+                    .ok_or_else(|| format!("unknown resolve target texture {}", res_handle.id()))?;
+                if rtex.format.is_depth()
+                    || rtex.sample_count != 1
+                    || rtex.width != tw
+                    || rtex.height != th
+                    || rtex.format != target_fmt
+                    || !rtex.usage.contains(GpuTextureUsage::RENDER_ATTACHMENT)
+                {
+                    return Err(
+                        "resolve_target must be a single-sampled RENDER_ATTACHMENT matching color dimensions and format"
+                            .to_string(),
+                    );
+                }
+                Some(rtex.resource.clone())
+            } else {
+                None
             };
             let dsv_info = if let Some(ds_att) = depth_stencil {
+                if ds_att.texture.id() == attachment.texture.id()
+                    || attachment
+                        .resolve_target
+                        .is_some_and(|r| r.id() == ds_att.texture.id())
+                {
+                    return Err(
+                        "depth attachment cannot alias color or resolve attachment".to_string()
+                    );
+                }
                 let dtex = self
                     .textures
                     .get(&ds_att.texture.id())
@@ -6602,9 +8156,10 @@ float4 ps_main(VSOut i) : SV_Target0 { return src_tex.Sample(src_samp, i.uv); }
                             .to_string(),
                     );
                 }
-                if dtex.width != tw || dtex.height != th {
+                if dtex.width != tw || dtex.height != th || dtex.sample_count != target_sc {
                     return Err(
-                        "depth attachment dimensions must match color attachment".to_string()
+                        "depth attachment dimensions and sample_count must match color attachment"
+                            .to_string(),
                     );
                 }
                 let dsv = dtex
@@ -6616,11 +8171,16 @@ float4 ps_main(VSOut i) : SV_Target0 { return src_tex.Sample(src_samp, i.uv); }
                 None
             };
             let dsv_ref = dsv_info.as_ref().map(|(dsv, _, _)| dsv);
+            let rs = if target_sc > 1 {
+                &self.rasterizer_msaa
+            } else {
+                &self.rasterizer
+            };
             // safety: binds render target, optional dsv, and rasterizer for this pass
             unsafe {
                 self.context
                     .OMSetRenderTargets(Some(&[Some(rtv.clone())]), dsv_ref);
-                self.context.RSSetState(&self.rasterizer);
+                self.context.RSSetState(rs);
                 if let GpuLoadOp::Clear(rgba) = attachment.load_op {
                     self.context.ClearRenderTargetView(&rtv, &rgba);
                 }
@@ -6643,6 +8203,7 @@ float4 ps_main(VSOut i) : SV_Target0 { return src_tex.Sample(src_samp, i.uv); }
                         blend,
                         ds_state,
                         ds_fmt,
+                        pipe_sc,
                         uniform_binding,
                         uses_texture,
                     ) = {
@@ -6658,10 +8219,16 @@ float4 ps_main(VSOut i) : SV_Target0 { return src_tex.Sample(src_samp, i.uv); }
                             p.blend.clone(),
                             p.depth_stencil.clone(),
                             p.depth_format,
+                            p.sample_count,
                             p.uniform_binding,
                             p.uses_texture,
                         )
                     };
+                    if pipe_sc != target_sc {
+                        return Err(format!(
+                            "render pipeline sample_count {pipe_sc} does not match color attachment {target_sc}"
+                        ));
+                    }
                     if let Some(expected_fmt) = ds_fmt {
                         let Some((_, actual_fmt, _)) = &dsv_info else {
                             return Err(
@@ -6715,7 +8282,10 @@ float4 ps_main(VSOut i) : SV_Target0 { return src_tex.Sample(src_samp, i.uv); }
                     } else {
                         None
                     };
-                    let ib_binding = if let RenderDrawKind::Indexed { .. } = op.draw {
+                    let ib_binding = if matches!(
+                        op.draw,
+                        RenderDrawKind::Indexed { .. } | RenderDrawKind::IndexedIndirect { .. }
+                    ) {
                         let Some((ib_handle, fmt, ib_offset)) = op.index_buffer else {
                             return Err("draw_indexed requires a bound index buffer".to_string());
                         };
@@ -6748,6 +8318,15 @@ float4 ps_main(VSOut i) : SV_Target0 { return src_tex.Sample(src_samp, i.uv); }
                         Some((ib, dxgi_fmt, offset_u32))
                     } else {
                         None
+                    };
+                    let indirect_binding = match op.draw {
+                        RenderDrawKind::Indirect { buffer, offset } => {
+                            Some(self.resolve_indirect_buffer(buffer, offset, 16)?)
+                        }
+                        RenderDrawKind::IndexedIndirect { buffer, offset } => {
+                            Some(self.resolve_indirect_buffer(buffer, offset, 20)?)
+                        }
+                        _ => None,
                     };
                     let ps_cb = if let Some((grp, bind)) = uniform_binding {
                         if bind >= wgsl::MAX_CB_SLOTS {
@@ -6875,12 +8454,36 @@ float4 ps_main(VSOut i) : SV_Target0 { return src_tex.Sample(src_samp, i.uv); }
                                 self.context
                                     .DrawIndexed(index_count, first_index, base_vertex);
                             }
+                            RenderDrawKind::Indirect { .. } => {
+                                if let Some((ind_buf, offset)) = &indirect_binding {
+                                    self.context.DrawInstancedIndirect(ind_buf, *offset);
+                                }
+                            }
+                            RenderDrawKind::IndexedIndirect { .. } => {
+                                if let Some((ind_buf, offset)) = &indirect_binding {
+                                    self.context.DrawIndexedInstancedIndirect(ind_buf, *offset);
+                                }
+                            }
                         }
                     }
                 }
                 Ok(())
             })();
             self.unbind_render();
+            if draw_res.is_ok()
+                && let Some(dst_res) = resolve_res
+            {
+                // safety: color_res and dst_res are validated matching msaa src and 1x dst textures
+                unsafe {
+                    self.context.ResolveSubresource(
+                        &dst_res,
+                        0,
+                        &color_res,
+                        0,
+                        dxgi_format(target_fmt),
+                    );
+                }
+            }
             draw_res
         }
     }
@@ -7099,6 +8702,34 @@ impl GpuDevice {
         if desc.usage.is_empty() {
             return Err("gpu texture usage must not be empty".to_string());
         }
+        if !matches!(desc.sample_count, 1 | 4) {
+            return Err(format!(
+                "gpu texture sample_count {} must be 1 or 4",
+                desc.sample_count
+            ));
+        }
+        if desc.sample_count > 1 {
+            if !desc.usage.contains(GpuTextureUsage::RENDER_ATTACHMENT) {
+                return Err("multisampled gpu texture requires RENDER_ATTACHMENT usage".to_string());
+            }
+            let forbidden = GpuTextureUsage::STORAGE_BINDING
+                | GpuTextureUsage::COPY_SRC
+                | GpuTextureUsage::COPY_DST
+                | GpuTextureUsage::TEXTURE_BINDING;
+            if desc.usage.0 & forbidden.0 != 0 {
+                return Err(
+                    "multisampled gpu texture only supports RENDER_ATTACHMENT usage".to_string(),
+                );
+            }
+        }
+        if desc.usage.contains(GpuTextureUsage::STORAGE_BINDING)
+            && desc.format != GpuTextureFormat::Rgba8Unorm
+        {
+            return Err(format!(
+                "storage texture binding requires Rgba8Unorm format, got {:?}",
+                desc.format
+            ));
+        }
         let id = state.alloc_id();
         state.backend.create_texture(id, desc)?;
         Ok(GpuTexture {
@@ -7107,6 +8738,7 @@ impl GpuDevice {
             height: desc.height,
             format: desc.format,
             usage: desc.usage,
+            sample_count: desc.sample_count,
         })
     }
 
@@ -7170,28 +8802,51 @@ impl GpuDevice {
                 return Err(format!("duplicate binding {} in bind group", entry.binding));
             }
             seen |= mask;
-            if let GpuBindingResource::Buffer {
-                buffer,
-                offset,
-                size,
-            } = entry.resource
-            {
-                if offset > buffer.size() {
-                    return Err(format!(
-                        "bind group buffer offset {offset} exceeds buffer size {}",
-                        buffer.size()
-                    ));
+            match entry.resource {
+                GpuBindingResource::Buffer {
+                    buffer,
+                    offset,
+                    size,
+                } => {
+                    if offset > buffer.size() {
+                        return Err(format!(
+                            "bind group buffer offset {offset} exceeds buffer size {}",
+                            buffer.size()
+                        ));
+                    }
+                    let len = size.unwrap_or(buffer.size() - offset);
+                    if offset
+                        .checked_add(len)
+                        .is_none_or(|end| end > buffer.size())
+                    {
+                        return Err(format!(
+                            "bind group buffer range {offset}..+{len} exceeds buffer size {}",
+                            buffer.size()
+                        ));
+                    }
                 }
-                let len = size.unwrap_or(buffer.size() - offset);
-                if offset
-                    .checked_add(len)
-                    .is_none_or(|end| end > buffer.size())
-                {
-                    return Err(format!(
-                        "bind group buffer range {offset}..+{len} exceeds buffer size {}",
-                        buffer.size()
-                    ));
+                GpuBindingResource::StorageTexture(tex) => {
+                    if !tex.usage().contains(GpuTextureUsage::STORAGE_BINDING)
+                        || tex.format() != GpuTextureFormat::Rgba8Unorm
+                        || tex.sample_count() != 1
+                    {
+                        return Err(
+                            "bind group StorageTexture requires single-sampled Rgba8Unorm texture with STORAGE_BINDING"
+                                .to_string(),
+                        );
+                    }
                 }
+                GpuBindingResource::Texture(tex) => {
+                    if !tex.usage().contains(GpuTextureUsage::TEXTURE_BINDING)
+                        || tex.sample_count() != 1
+                    {
+                        return Err(
+                            "bind group Texture requires single-sampled texture with TEXTURE_BINDING"
+                                .to_string(),
+                        );
+                    }
+                }
+                GpuBindingResource::Sampler(_) => {}
             }
         }
         let id = state.alloc_id();
@@ -7222,6 +8877,12 @@ impl GpuDevice {
     ) -> Result<GpuRenderPipeline, String> {
         if desc.target_format.is_depth() {
             return Err("render pipeline target_format cannot be a depth format".to_string());
+        }
+        if !matches!(desc.sample_count, 1 | 4) {
+            return Err(format!(
+                "render pipeline sample_count {} must be 1 or 4",
+                desc.sample_count
+            ));
         }
         if let Some(ds) = desc.depth_stencil
             && !ds.format.is_depth()
@@ -7470,6 +9131,7 @@ mod tests {
                 format: GpuTextureFormat::Rgba8Unorm,
                 usage: GpuTextureUsage::RENDER_ATTACHMENT | GpuTextureUsage::COPY_SRC,
                 dimension: GpuTextureDimension::D2,
+                sample_count: 1,
             })
             .expect("render target");
 
@@ -7488,6 +9150,7 @@ mod tests {
                 topology: GpuPrimitiveTopology::TriangleList,
                 blend: GpuBlendState::AlphaBlending,
                 depth_stencil: None,
+                sample_count: 1,
             })
             .expect("render pipeline");
 
@@ -7535,6 +9198,7 @@ mod tests {
                 topology: GpuPrimitiveTopology::TriangleList,
                 blend: GpuBlendState::Replace,
                 depth_stencil: None,
+                sample_count: 1,
             })
             .expect("quad pipeline");
         let tint_buf = device
@@ -7570,6 +9234,7 @@ mod tests {
         {
             let mut pass = encoder.begin_render_pass(GpuRenderPassColorAttachment {
                 texture: target,
+                resolve_target: None,
                 load_op: GpuLoadOp::Clear([0.1, 0.2, 0.4, 1.0]),
                 store_op: GpuStoreOp::Store,
             });
@@ -7640,6 +9305,7 @@ mod tests {
                 format: GpuTextureFormat::Rgba8Unorm,
                 usage: GpuTextureUsage::COPY_DST | GpuTextureUsage::TEXTURE_BINDING,
                 dimension: GpuTextureDimension::D2,
+                sample_count: 1,
             })
             .expect("src tex");
         let dst_tex = device
@@ -7650,6 +9316,7 @@ mod tests {
                 format: GpuTextureFormat::Rgba8Unorm,
                 usage: GpuTextureUsage::RENDER_ATTACHMENT | GpuTextureUsage::COPY_SRC,
                 dimension: GpuTextureDimension::D2,
+                sample_count: 1,
             })
             .expect("dst tex");
         let src_pixels: Vec<u8> = [200u8, 120, 40, 255].repeat(16);
@@ -7669,6 +9336,7 @@ mod tests {
                 topology: GpuPrimitiveTopology::TriangleList,
                 blend: GpuBlendState::Replace,
                 depth_stencil: None,
+                sample_count: 1,
             })
             .expect("textured quad pipeline");
         let bg = device
@@ -7692,6 +9360,7 @@ mod tests {
         {
             let mut pass = encoder.begin_render_pass(GpuRenderPassColorAttachment {
                 texture: dst_tex,
+                resolve_target: None,
                 load_op: GpuLoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
                 store_op: GpuStoreOp::Store,
             });
@@ -7864,6 +9533,7 @@ mod tests {
                 format: GpuTextureFormat::Rgba8Unorm,
                 usage: GpuTextureUsage::COPY_SRC | GpuTextureUsage::RENDER_ATTACHMENT,
                 dimension: GpuTextureDimension::D2,
+                sample_count: 1,
             })
             .expect("tex");
         let small_dst = device
@@ -7998,12 +9668,14 @@ mod tests {
                 topology: GpuPrimitiveTopology::TriangleList,
                 blend: GpuBlendState::Replace,
                 depth_stencil: None,
+                sample_count: 1,
             })
             .expect("pipe");
         let mut enc = device.create_command_encoder();
         {
             let mut pass = enc.begin_render_pass(GpuRenderPassColorAttachment {
                 texture: tex,
+                resolve_target: None,
                 load_op: GpuLoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
                 store_op: GpuStoreOp::Store,
             });
@@ -8216,6 +9888,7 @@ mod tests {
                 format: GpuTextureFormat::Rgba8Unorm,
                 usage: GpuTextureUsage::RENDER_ATTACHMENT | GpuTextureUsage::COPY_SRC,
                 dimension: GpuTextureDimension::D2,
+                sample_count: 1,
             })
             .expect("color");
         let depth = device
@@ -8226,6 +9899,7 @@ mod tests {
                 format: depth_format,
                 usage: GpuTextureUsage::RENDER_ATTACHMENT,
                 dimension: GpuTextureDimension::D2,
+                sample_count: 1,
             })
             .expect("depth");
 
@@ -8248,6 +9922,7 @@ mod tests {
                     depth_write_enabled: true,
                     depth_compare: GpuCompareFunction::Less,
                 }),
+                sample_count: 1,
             })
             .expect("depth pipeline");
 
@@ -8308,6 +9983,7 @@ mod tests {
             let mut pass = enc.begin_render_pass_with_depth(
                 GpuRenderPassColorAttachment {
                     texture: color,
+                    resolve_target: None,
                     load_op: GpuLoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
                     store_op: GpuStoreOp::Store,
                 },
@@ -8356,6 +10032,7 @@ mod tests {
                 format: GpuTextureFormat::Rgba8Unorm,
                 usage: GpuTextureUsage::COPY_DST | GpuTextureUsage::TEXTURE_BINDING,
                 dimension: GpuTextureDimension::D2,
+                sample_count: 1,
             })
             .expect("src2x2");
         let src_px: Vec<u8> = [
@@ -8373,6 +10050,7 @@ mod tests {
                     format: GpuTextureFormat::Rgba8Unorm,
                     usage: GpuTextureUsage::RENDER_ATTACHMENT | GpuTextureUsage::COPY_SRC,
                     dimension: GpuTextureDimension::D2,
+                    sample_count: 1,
                 })
                 .expect("dst");
             let samp = device.create_sampler(&desc).expect("sampler");
@@ -8392,6 +10070,7 @@ mod tests {
                     topology: GpuPrimitiveTopology::TriangleList,
                     blend: GpuBlendState::Replace,
                     depth_stencil: None,
+                    sample_count: 1,
                 })
                 .expect("pipe");
             let bg = device
@@ -8413,6 +10092,7 @@ mod tests {
             {
                 let mut pass = enc.begin_render_pass(GpuRenderPassColorAttachment {
                     texture: dst,
+                    resolve_target: None,
                     load_op: GpuLoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
                     store_op: GpuStoreOp::Store,
                 });
@@ -8557,6 +10237,857 @@ mod tests {
             assert!(
                 w.abs_diff(s) <= 2,
                 "linear sampler byte {idx}: warp={w} sw={s}"
+            );
+        }
+    }
+
+    fn run_storage_texture_and_workgroup_barrier_compute(
+        options: GpuAdapterOptions,
+        expected_backend: GpuBackendKind,
+    ) -> (Vec<u8>, Vec<u32>) {
+        let adapter = HostGpu::request_adapter(&options).expect("adapter");
+        assert_eq!(adapter.info().backend, expected_backend);
+        let (device, queue) = adapter.request_device().expect("device");
+
+        let (w, h) = (8u32, 4u32);
+        let src_tex = device
+            .create_texture(&GpuTextureDescriptor {
+                label: Some("src-tex".to_string()),
+                width: w,
+                height: h,
+                format: GpuTextureFormat::Rgba8Unorm,
+                usage: GpuTextureUsage::COPY_DST | GpuTextureUsage::TEXTURE_BINDING,
+                dimension: GpuTextureDimension::D2,
+                sample_count: 1,
+            })
+            .expect("src_tex");
+        let dst_tex = device
+            .create_texture(&GpuTextureDescriptor {
+                label: Some("dst-storage".to_string()),
+                width: w,
+                height: h,
+                format: GpuTextureFormat::Rgba8Unorm,
+                usage: GpuTextureUsage::STORAGE_BINDING | GpuTextureUsage::COPY_SRC,
+                dimension: GpuTextureDimension::D2,
+                sample_count: 1,
+            })
+            .expect("dst_tex");
+        let mut src_pixels = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let at = ((y * w + x) * 4) as usize;
+                src_pixels[at] = (x * 32) as u8;
+                src_pixels[at + 1] = (y * 64) as u8;
+                src_pixels[at + 2] = ((x + y) * 20) as u8;
+                src_pixels[at + 3] = 255;
+            }
+        }
+        queue
+            .write_texture(src_tex, &src_pixels, w * 4)
+            .expect("write src_tex");
+
+        let out_buf = device
+            .create_buffer(&GpuBufferDescriptor {
+                label: Some("wg-out".to_string()),
+                size: 32 * 4,
+                usage: GpuBufferUsage::STORAGE | GpuBufferUsage::COPY_SRC,
+                mapped_at_creation: false,
+            })
+            .expect("out_buf");
+        let rb_buf = device
+            .create_buffer(&GpuBufferDescriptor {
+                label: Some("wg-rb".to_string()),
+                size: 32 * 4,
+                usage: GpuBufferUsage::COPY_DST | GpuBufferUsage::MAP_READ,
+                mapped_at_creation: false,
+            })
+            .expect("rb_buf");
+
+        let wgsl_src = r#"
+            @group(0) @binding(0) var src_tex: texture_2d<f32>;
+            @group(0) @binding(1) var dst_tex: texture_storage_2d<rgba8unorm, write>;
+            @group(0) @binding(2) var<storage, read_write> summary: array<u32>;
+            var<workgroup> shared_lane: array<u32, 16>;
+
+            @compute @workgroup_size(4, 4, 1)
+            fn main(
+                @builtin(global_invocation_id) gid: vec3<u32>,
+                @builtin(local_invocation_id) lid: vec3<u32>,
+                @builtin(local_invocation_index) lidx: u32,
+                @builtin(workgroup_id) wid: vec3<u32>
+            ) {
+                let dims = textureDimensions(src_tex);
+                let sample = textureLoad(src_tex, vec2<u32>(gid.x, gid.y), 0u);
+                shared_lane[lidx] = gid.x * 10u + gid.y + wid.x * 100u;
+                workgroupBarrier();
+                let peer = shared_lane[15u - lidx];
+                summary[wid.x * 16u + lidx] = peer + dims.x * 1000u + dims.y * 10000u + lid.x;
+                let flipped = vec4<f32>(1.0 - sample.x, sample.y, 1.0 - sample.z, 1.0);
+                textureStore(dst_tex, vec2<u32>(gid.x, gid.y), flipped);
+            }
+        "#;
+        let module = device
+            .create_shader_module(GpuShaderSource::Wgsl(wgsl_src.to_string()))
+            .expect("compile storage-tex/workgroup wgsl");
+        let pipe = device
+            .create_compute_pipeline(&GpuComputePipelineDescriptor {
+                label: Some("storage-wg".to_string()),
+                module,
+                entry_point: "main".to_string(),
+            })
+            .expect("pipe");
+        let bg = device
+            .create_bind_group(&GpuBindGroupDescriptor {
+                label: None,
+                entries: vec![
+                    GpuBindGroupEntry {
+                        binding: 0,
+                        resource: GpuBindingResource::Texture(src_tex),
+                    },
+                    GpuBindGroupEntry {
+                        binding: 1,
+                        resource: GpuBindingResource::StorageTexture(dst_tex),
+                    },
+                    GpuBindGroupEntry {
+                        binding: 2,
+                        resource: GpuBindingResource::Buffer {
+                            buffer: out_buf,
+                            offset: 0,
+                            size: None,
+                        },
+                    },
+                ],
+            })
+            .expect("bg");
+
+        let mut enc = device.create_command_encoder();
+        {
+            let mut pass = enc.begin_compute_pass();
+            pass.set_pipeline(pipe);
+            pass.set_bind_group(0, bg);
+            pass.dispatch_workgroups(2, 1, 1);
+        }
+        enc.copy_buffer_to_buffer(out_buf, 0, rb_buf, 0, 32 * 4);
+        queue
+            .submit(&[enc.finish()])
+            .expect("submit storage-tex/workgroup");
+
+        let dst_pixels = device.read_texture(dst_tex).expect("read dst_tex");
+        let raw_summary = device.read_buffer(rb_buf, 0, 32 * 4).expect("read summary");
+        let summary: Vec<u32> = raw_summary
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| u32::from_le_bytes(c))
+            .collect();
+
+        for y in 0..h {
+            for x in 0..w {
+                let at = ((y * w + x) * 4) as usize;
+                assert_eq!(dst_pixels[at], 255 - src_pixels[at], "r ({x},{y})");
+                assert_eq!(dst_pixels[at + 1], src_pixels[at + 1], "g ({x},{y})");
+                assert_eq!(dst_pixels[at + 2], 255 - src_pixels[at + 2], "b ({x},{y})");
+                assert_eq!(dst_pixels[at + 3], 255, "a ({x},{y})");
+            }
+        }
+        for wx in 0..2u32 {
+            for ly in 0..4u32 {
+                for lx in 0..4u32 {
+                    let lidx = ly * 4 + lx;
+                    let peer_lidx = 15 - lidx;
+                    let peer_lx = peer_lidx % 4;
+                    let peer_ly = peer_lidx / 4;
+                    let peer_gx = wx * 4 + peer_lx;
+                    let expected = (peer_gx * 10 + peer_ly + wx * 100) + w * 1000 + h * 10000 + lx;
+                    assert_eq!(
+                        summary[(wx * 16 + lidx) as usize],
+                        expected,
+                        "workgroup summary mismatch wx={wx} lidx={lidx}"
+                    );
+                }
+            }
+        }
+        (dst_pixels, summary)
+    }
+
+    fn run_gpu_driven_indirect_dispatch_and_draw(
+        options: GpuAdapterOptions,
+        expected_backend: GpuBackendKind,
+    ) -> (Vec<u32>, Vec<u8>) {
+        let adapter = HostGpu::request_adapter(&options).expect("adapter");
+        assert_eq!(adapter.info().backend, expected_backend);
+        let (device, queue) = adapter.request_device().expect("device");
+
+        // compute shader populates indirect dispatch (offset 0), draw (offset 16), indexed draw (offset 32)
+        let args_buf = device
+            .create_buffer(&GpuBufferDescriptor {
+                label: Some("indirect-args".to_string()),
+                size: 64,
+                usage: GpuBufferUsage::STORAGE
+                    | GpuBufferUsage::INDIRECT
+                    | GpuBufferUsage::COPY_SRC,
+                mapped_at_creation: false,
+            })
+            .expect("args_buf");
+        let out_buf = device
+            .create_buffer(&GpuBufferDescriptor {
+                label: Some("ind-compute-out".to_string()),
+                size: 8 * 4,
+                usage: GpuBufferUsage::STORAGE | GpuBufferUsage::COPY_SRC,
+                mapped_at_creation: false,
+            })
+            .expect("out_buf");
+        let rb_buf = device
+            .create_buffer(&GpuBufferDescriptor {
+                label: Some("ind-rb".to_string()),
+                size: 8 * 4,
+                usage: GpuBufferUsage::COPY_DST | GpuBufferUsage::MAP_READ,
+                mapped_at_creation: false,
+            })
+            .expect("rb_buf");
+
+        let write_args_wgsl = r#"
+            @group(0) @binding(0) var<storage, read_write> args: array<u32>;
+            @compute @workgroup_size(1, 1, 1)
+            fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+                // dispatch_workgroups_indirect at byte offset 0: (2, 1, 1)
+                args[0u] = 2u;
+                args[1u] = 1u;
+                args[2u] = 1u;
+                args[3u] = 0u;
+                // draw_indirect at byte offset 16: vertex_count=3, instance_count=1, first_vertex=0, first_instance=0
+                args[4u] = 3u;
+                args[5u] = 1u;
+                args[6u] = 0u;
+                args[7u] = 0u;
+                // draw_indexed_indirect at byte offset 32: index_count=6, instance_count=1, first_index=0, base_vertex=3, first_instance=0
+                args[8u] = 6u;
+                args[9u] = 1u;
+                args[10u] = 0u;
+                args[11u] = 3u;
+                args[12u] = 0u;
+            }
+        "#;
+        let fill_wgsl = r#"
+            @group(0) @binding(0) var<storage, read_write> out: array<u32>;
+            @compute @workgroup_size(4, 1, 1)
+            fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+                out[gid.x] = gid.x * 7u + 3u;
+            }
+        "#;
+        let args_mod = device
+            .create_shader_module(GpuShaderSource::Wgsl(write_args_wgsl.to_string()))
+            .expect("args mod");
+        let args_pipe = device
+            .create_compute_pipeline(&GpuComputePipelineDescriptor {
+                label: None,
+                module: args_mod,
+                entry_point: "main".to_string(),
+            })
+            .expect("args pipe");
+        let fill_mod = device
+            .create_shader_module(GpuShaderSource::Wgsl(fill_wgsl.to_string()))
+            .expect("fill mod");
+        let fill_pipe = device
+            .create_compute_pipeline(&GpuComputePipelineDescriptor {
+                label: None,
+                module: fill_mod,
+                entry_point: "main".to_string(),
+            })
+            .expect("fill pipe");
+        let args_bg = device
+            .create_bind_group(&GpuBindGroupDescriptor {
+                label: None,
+                entries: vec![GpuBindGroupEntry {
+                    binding: 0,
+                    resource: GpuBindingResource::Buffer {
+                        buffer: args_buf,
+                        offset: 0,
+                        size: None,
+                    },
+                }],
+            })
+            .expect("args bg");
+        let fill_bg = device
+            .create_bind_group(&GpuBindGroupDescriptor {
+                label: None,
+                entries: vec![GpuBindGroupEntry {
+                    binding: 0,
+                    resource: GpuBindingResource::Buffer {
+                        buffer: out_buf,
+                        offset: 0,
+                        size: None,
+                    },
+                }],
+            })
+            .expect("fill bg");
+
+        // render geometry: verts 0..3 = left-half green triangle; verts 3..7 = right-half blue quad
+        let verts: [[f32; 6]; 7] = [
+            [-1.0, 1.0, 0.0, 1.0, 0.0, 1.0],
+            [0.0, 1.0, 0.0, 1.0, 0.0, 1.0],
+            [-1.0, -1.0, 0.0, 1.0, 0.0, 1.0],
+            [0.0, 1.0, 0.0, 0.0, 1.0, 1.0],
+            [1.0, 1.0, 0.0, 0.0, 1.0, 1.0],
+            [1.0, -1.0, 0.0, 0.0, 1.0, 1.0],
+            [0.0, -1.0, 0.0, 0.0, 1.0, 1.0],
+        ];
+        let vb_bytes: Vec<u8> = verts
+            .iter()
+            .flatten()
+            .flat_map(|f| f.to_le_bytes())
+            .collect();
+        let vb = device
+            .create_buffer(&GpuBufferDescriptor {
+                label: None,
+                size: vb_bytes.len() as u64,
+                usage: GpuBufferUsage::VERTEX | GpuBufferUsage::COPY_DST,
+                mapped_at_creation: false,
+            })
+            .expect("vb");
+        queue.write_buffer(vb, 0, &vb_bytes).expect("write vb");
+        let ib_bytes: Vec<u8> = [0u16, 1, 2, 0, 2, 3]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let ib = device
+            .create_buffer(&GpuBufferDescriptor {
+                label: None,
+                size: ib_bytes.len() as u64,
+                usage: GpuBufferUsage::INDEX | GpuBufferUsage::COPY_DST,
+                mapped_at_creation: false,
+            })
+            .expect("ib");
+        queue.write_buffer(ib, 0, &ib_bytes).expect("write ib");
+
+        let target = device
+            .create_texture(&GpuTextureDescriptor {
+                label: Some("ind-rt".to_string()),
+                width: 16,
+                height: 16,
+                format: GpuTextureFormat::Rgba8Unorm,
+                usage: GpuTextureUsage::RENDER_ATTACHMENT | GpuTextureUsage::COPY_SRC,
+                dimension: GpuTextureDimension::D2,
+                sample_count: 1,
+            })
+            .expect("target");
+        let r_mod = device
+            .create_shader_module(GpuShaderSource::Render(
+                GpuRenderProgram::VertexColoredTriangles,
+            ))
+            .expect("r_mod");
+        let r_pipe = device
+            .create_render_pipeline(&GpuRenderPipelineDescriptor {
+                label: None,
+                module: r_mod,
+                vertex_entry: "vs_main".to_string(),
+                fragment_entry: "ps_main".to_string(),
+                target_format: GpuTextureFormat::Rgba8Unorm,
+                topology: GpuPrimitiveTopology::TriangleList,
+                blend: GpuBlendState::Replace,
+                depth_stencil: None,
+                sample_count: 1,
+            })
+            .expect("r_pipe");
+
+        let mut enc = device.create_command_encoder();
+        {
+            let mut pass = enc.begin_compute_pass();
+            pass.set_pipeline(args_pipe);
+            pass.set_bind_group(0, args_bg);
+            pass.dispatch_workgroups(1, 1, 1);
+        }
+        {
+            let mut pass = enc.begin_compute_pass();
+            pass.set_pipeline(fill_pipe);
+            pass.set_bind_group(0, fill_bg);
+            pass.dispatch_workgroups_indirect(args_buf, 0);
+        }
+        enc.copy_buffer_to_buffer(out_buf, 0, rb_buf, 0, 8 * 4);
+        {
+            let mut pass = enc.begin_render_pass(GpuRenderPassColorAttachment {
+                texture: target,
+                resolve_target: None,
+                load_op: GpuLoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
+                store_op: GpuStoreOp::Store,
+            });
+            pass.set_pipeline(r_pipe);
+            pass.set_vertex_buffer(vb, 0);
+            pass.set_index_buffer(ib, GpuIndexFormat::Uint16, 0);
+            pass.draw_indirect(args_buf, 16);
+            pass.draw_indexed_indirect(args_buf, 32);
+        }
+        queue.submit(&[enc.finish()]).expect("submit indirect");
+
+        let raw = device.read_buffer(rb_buf, 0, 8 * 4).expect("read ind buf");
+        let words: Vec<u32> = raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| u32::from_le_bytes(c))
+            .collect();
+        for (i, &w) in words.iter().enumerate() {
+            assert_eq!(w, i as u32 * 7 + 3, "indirect compute word {i}");
+        }
+        let rgba = device.read_texture(target).expect("read ind rt");
+        let px = |x: usize, y: usize| -> [u8; 4] {
+            let at = (y * 16 + x) * 4;
+            [rgba[at], rgba[at + 1], rgba[at + 2], rgba[at + 3]]
+        };
+        assert_eq!(px(2, 2), [0, 255, 0, 255]);
+        assert_eq!(px(12, 8), [0, 0, 255, 255]);
+        assert_eq!(px(6, 14), [0, 0, 0, 255]);
+        (words, rgba)
+    }
+
+    fn run_msaa4_resolve_render(
+        options: GpuAdapterOptions,
+        expected_backend: GpuBackendKind,
+    ) -> Vec<u8> {
+        let adapter = HostGpu::request_adapter(&options).expect("adapter");
+        assert_eq!(adapter.info().backend, expected_backend);
+        let (device, queue) = adapter.request_device().expect("device");
+
+        let msaa_color = device
+            .create_texture(&GpuTextureDescriptor {
+                label: Some("msaa-color".to_string()),
+                width: 16,
+                height: 16,
+                format: GpuTextureFormat::Rgba8Unorm,
+                usage: GpuTextureUsage::RENDER_ATTACHMENT,
+                dimension: GpuTextureDimension::D2,
+                sample_count: 4,
+            })
+            .expect("msaa_color");
+        let msaa_depth = device
+            .create_texture(&GpuTextureDescriptor {
+                label: Some("msaa-depth".to_string()),
+                width: 16,
+                height: 16,
+                format: GpuTextureFormat::Depth32Float,
+                usage: GpuTextureUsage::RENDER_ATTACHMENT,
+                dimension: GpuTextureDimension::D2,
+                sample_count: 4,
+            })
+            .expect("msaa_depth");
+        let resolve_tex = device
+            .create_texture(&GpuTextureDescriptor {
+                label: Some("msaa-resolve".to_string()),
+                width: 16,
+                height: 16,
+                format: GpuTextureFormat::Rgba8Unorm,
+                usage: GpuTextureUsage::RENDER_ATTACHMENT | GpuTextureUsage::COPY_SRC,
+                dimension: GpuTextureDimension::D2,
+                sample_count: 1,
+            })
+            .expect("resolve_tex");
+
+        let shader = device
+            .create_shader_module(GpuShaderSource::Render(
+                GpuRenderProgram::VertexColoredTriangles3d,
+            ))
+            .expect("3d shader");
+        let pipe = device
+            .create_render_pipeline(&GpuRenderPipelineDescriptor {
+                label: Some("msaa4-pipe".to_string()),
+                module: shader,
+                vertex_entry: "vs_main".to_string(),
+                fragment_entry: "ps_main".to_string(),
+                target_format: GpuTextureFormat::Rgba8Unorm,
+                topology: GpuPrimitiveTopology::TriangleList,
+                blend: GpuBlendState::Replace,
+                depth_stencil: Some(GpuDepthStencilState {
+                    format: GpuTextureFormat::Depth32Float,
+                    depth_write_enabled: true,
+                    depth_compare: GpuCompareFunction::Less,
+                }),
+                sample_count: 4,
+            })
+            .expect("msaa4 pipe");
+
+        // diagonal red triangle (z=0.5) spanning top-left to bottom-right with a non-45 slope
+        // so edge pixels hit 1/4, 2/4, and 3/4 MSAA coverage, plus an occluded green triangle (z=0.8)
+        let verts: [[f32; 7]; 6] = [
+            [-0.9, 0.9, 0.5, 1.0, 0.0, 0.0, 1.0],
+            [0.65, 0.9, 0.5, 1.0, 0.0, 0.0, 1.0],
+            [-0.9, -0.85, 0.5, 1.0, 0.0, 0.0, 1.0],
+            [-1.0, 1.0, 0.8, 0.0, 1.0, 0.0, 1.0],
+            [1.0, 1.0, 0.8, 0.0, 1.0, 0.0, 1.0],
+            [-1.0, -1.0, 0.8, 0.0, 1.0, 0.0, 1.0],
+        ];
+        let vb_bytes: Vec<u8> = verts
+            .iter()
+            .flatten()
+            .flat_map(|f| f.to_le_bytes())
+            .collect();
+        let vb = device
+            .create_buffer(&GpuBufferDescriptor {
+                label: None,
+                size: vb_bytes.len() as u64,
+                usage: GpuBufferUsage::VERTEX | GpuBufferUsage::COPY_DST,
+                mapped_at_creation: false,
+            })
+            .expect("vb");
+        queue.write_buffer(vb, 0, &vb_bytes).expect("write vb");
+
+        let mut enc = device.create_command_encoder();
+        {
+            let mut pass = enc.begin_render_pass_with_depth(
+                GpuRenderPassColorAttachment {
+                    texture: msaa_color,
+                    resolve_target: Some(resolve_tex),
+                    load_op: GpuLoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
+                    store_op: GpuStoreOp::Store,
+                },
+                Some(GpuRenderPassDepthStencilAttachment {
+                    texture: msaa_depth,
+                    depth_load_op: GpuDepthLoadOp::Clear(1.0),
+                    depth_store_op: GpuStoreOp::Store,
+                }),
+            );
+            pass.set_pipeline(pipe);
+            pass.set_vertex_buffer(vb, 0);
+            pass.draw(3, 0);
+            pass.draw(3, 3);
+        }
+        queue.submit(&[enc.finish()]).expect("submit msaa4");
+
+        let rgba = device.read_texture(resolve_tex).expect("read resolved");
+        let px = |x: usize, y: usize| -> [u8; 4] {
+            let at = (y * 16 + x) * 4;
+            [rgba[at], rgba[at + 1], rgba[at + 2], rgba[at + 3]]
+        };
+        // interior of red triangle beats occluded green
+        assert_eq!(px(3, 3), [255, 0, 0, 255]);
+        // outside diagonal stays clear black
+        assert_eq!(px(14, 14), [0, 0, 0, 255]);
+        // partial-coverage anti-aliased edge pixels exist (intermediate red between 1 and 254)
+        let partial_edge_pixels = (0..16 * 16)
+            .filter(|&i| {
+                let r = rgba[i * 4];
+                r > 0 && r < 255
+            })
+            .count();
+        assert!(
+            partial_edge_pixels >= 4,
+            "expected anti-aliased MSAA edge pixels, found {partial_edge_pixels}"
+        );
+        rgba
+    }
+
+    fn verify_wave16_bounds_and_validation(options: GpuAdapterOptions) {
+        let adapter = HostGpu::request_adapter(&options).expect("adapter");
+        let (device, queue) = adapter.request_device().expect("device");
+
+        // oversized workgroup shared memory (> 16 KiB) rejected at parse time
+        let big_wg = r#"
+            @group(0) @binding(0) var<storage, read_write> out: array<u32>;
+            var<workgroup> huge: array<u32, 4097>;
+            @compute @workgroup_size(1)
+            fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+                huge[0u] = gid.x;
+                out[0u] = huge[0u];
+            }
+        "#;
+        assert!(
+            device
+                .create_shader_module(GpuShaderSource::Wgsl(big_wg.to_string()))
+                .is_err()
+        );
+
+        // invalid sample_count values rejected
+        for bad_sc in [0u32, 2, 8] {
+            assert!(
+                device
+                    .create_texture(&GpuTextureDescriptor {
+                        label: None,
+                        width: 4,
+                        height: 4,
+                        format: GpuTextureFormat::Rgba8Unorm,
+                        usage: GpuTextureUsage::RENDER_ATTACHMENT,
+                        dimension: GpuTextureDimension::D2,
+                        sample_count: bad_sc,
+                    })
+                    .is_err()
+            );
+        }
+
+        // msaa texture with forbidden copy/storage/sampled usages rejected
+        for bad_usage in [
+            GpuTextureUsage::RENDER_ATTACHMENT | GpuTextureUsage::COPY_SRC,
+            GpuTextureUsage::RENDER_ATTACHMENT | GpuTextureUsage::STORAGE_BINDING,
+            GpuTextureUsage::RENDER_ATTACHMENT | GpuTextureUsage::TEXTURE_BINDING,
+        ] {
+            assert!(
+                device
+                    .create_texture(&GpuTextureDescriptor {
+                        label: None,
+                        width: 4,
+                        height: 4,
+                        format: GpuTextureFormat::Rgba8Unorm,
+                        usage: bad_usage,
+                        dimension: GpuTextureDimension::D2,
+                        sample_count: 4,
+                    })
+                    .is_err()
+            );
+        }
+
+        // resolve_target on single-sampled target and pipeline sample_count mismatch rejected
+        let single_rt = device
+            .create_texture(&GpuTextureDescriptor {
+                label: None,
+                width: 4,
+                height: 4,
+                format: GpuTextureFormat::Rgba8Unorm,
+                usage: GpuTextureUsage::RENDER_ATTACHMENT | GpuTextureUsage::COPY_SRC,
+                dimension: GpuTextureDimension::D2,
+                sample_count: 1,
+            })
+            .expect("single_rt");
+        let single_rt2 = device
+            .create_texture(&GpuTextureDescriptor {
+                label: None,
+                width: 4,
+                height: 4,
+                format: GpuTextureFormat::Rgba8Unorm,
+                usage: GpuTextureUsage::RENDER_ATTACHMENT | GpuTextureUsage::COPY_SRC,
+                dimension: GpuTextureDimension::D2,
+                sample_count: 1,
+            })
+            .expect("single_rt2");
+        let msaa_rt = device
+            .create_texture(&GpuTextureDescriptor {
+                label: None,
+                width: 4,
+                height: 4,
+                format: GpuTextureFormat::Rgba8Unorm,
+                usage: GpuTextureUsage::RENDER_ATTACHMENT,
+                dimension: GpuTextureDimension::D2,
+                sample_count: 4,
+            })
+            .expect("msaa_rt");
+        let mut enc = device.create_command_encoder();
+        {
+            let _pass = enc.begin_render_pass(GpuRenderPassColorAttachment {
+                texture: single_rt,
+                resolve_target: Some(single_rt2),
+                load_op: GpuLoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
+                store_op: GpuStoreOp::Store,
+            });
+        }
+        assert!(queue.submit(&[enc.finish()]).is_err());
+
+        let solid_mod = device
+            .create_shader_module(GpuShaderSource::Render(GpuRenderProgram::FullscreenSolid(
+                [1.0, 0.0, 0.0, 1.0],
+            )))
+            .expect("solid mod");
+        let pipe_1x = device
+            .create_render_pipeline(&GpuRenderPipelineDescriptor {
+                label: None,
+                module: solid_mod,
+                vertex_entry: "vs_main".to_string(),
+                fragment_entry: "ps_main".to_string(),
+                target_format: GpuTextureFormat::Rgba8Unorm,
+                topology: GpuPrimitiveTopology::TriangleList,
+                blend: GpuBlendState::Replace,
+                depth_stencil: None,
+                sample_count: 1,
+            })
+            .expect("pipe_1x");
+        let mut enc = device.create_command_encoder();
+        {
+            let mut pass = enc.begin_render_pass(GpuRenderPassColorAttachment {
+                texture: msaa_rt,
+                resolve_target: Some(single_rt),
+                load_op: GpuLoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
+                store_op: GpuStoreOp::Store,
+            });
+            pass.set_pipeline(pipe_1x);
+            pass.draw(3, 0);
+        }
+        assert!(queue.submit(&[enc.finish()]).is_err());
+
+        // indirect dispatch/draw with missing INDIRECT usage, bad alignment, or OOB offset rejected
+        let plain_buf = device
+            .create_buffer(&GpuBufferDescriptor {
+                label: None,
+                size: 32,
+                usage: GpuBufferUsage::STORAGE | GpuBufferUsage::COPY_DST,
+                mapped_at_creation: false,
+            })
+            .expect("plain_buf");
+        let ind_buf = device
+            .create_buffer(&GpuBufferDescriptor {
+                label: None,
+                size: 16,
+                usage: GpuBufferUsage::INDIRECT | GpuBufferUsage::COPY_DST,
+                mapped_at_creation: false,
+            })
+            .expect("ind_buf");
+        let noop_mod = device
+            .create_shader_module(GpuShaderSource::Wgsl(
+                "@group(0) @binding(0) var<storage, read_write> out: array<u32>;\n\
+                 @compute @workgroup_size(1)\n\
+                 fn main(@builtin(global_invocation_id) gid: vec3<u32>) { out[gid.x] = 1u; }"
+                    .to_string(),
+            ))
+            .expect("noop_mod");
+        let noop_pipe = device
+            .create_compute_pipeline(&GpuComputePipelineDescriptor {
+                label: None,
+                module: noop_mod,
+                entry_point: "main".to_string(),
+            })
+            .expect("noop_pipe");
+        let noop_bg = device
+            .create_bind_group(&GpuBindGroupDescriptor {
+                label: None,
+                entries: vec![GpuBindGroupEntry {
+                    binding: 0,
+                    resource: GpuBindingResource::Buffer {
+                        buffer: plain_buf,
+                        offset: 0,
+                        size: None,
+                    },
+                }],
+            })
+            .expect("noop_bg");
+        for (buf, off) in [(plain_buf, 0u64), (ind_buf, 2), (ind_buf, 8)] {
+            let mut enc = device.create_command_encoder();
+            {
+                let mut pass = enc.begin_compute_pass();
+                pass.set_pipeline(noop_pipe);
+                pass.set_bind_group(0, noop_bg);
+                pass.dispatch_workgroups_indirect(buf, off);
+            }
+            assert!(
+                queue.submit(&[enc.finish()]).is_err(),
+                "expected indirect dispatch rejection for offset {off}"
+            );
+        }
+        // storage texture bind group with missing STORAGE_BINDING rejected
+        assert!(
+            device
+                .create_bind_group(&GpuBindGroupDescriptor {
+                    label: None,
+                    entries: vec![GpuBindGroupEntry {
+                        binding: 0,
+                        resource: GpuBindingResource::StorageTexture(single_rt),
+                    }],
+                })
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn software_gpu_runs_storage_textures_workgroup_barriers_indirect_and_msaa4() {
+        verify_wave16_bounds_and_validation(GpuAdapterOptions::software());
+        let _ = run_storage_texture_and_workgroup_barrier_compute(
+            GpuAdapterOptions::software(),
+            GpuBackendKind::Software,
+        );
+        let _ = run_gpu_driven_indirect_dispatch_and_draw(
+            GpuAdapterOptions::software(),
+            GpuBackendKind::Software,
+        );
+        let _ = run_msaa4_resolve_render(GpuAdapterOptions::software(), GpuBackendKind::Software);
+
+        // non-uniform workgroupBarrier() fails cleanly instead of deadlocking
+        let adapter = HostGpu::request_adapter(&GpuAdapterOptions::software()).expect("sw");
+        let (device, queue) = adapter.request_device().expect("sw dev");
+        let bad_barrier = r#"
+            @group(0) @binding(0) var<storage, read_write> out: array<u32>;
+            @compute @workgroup_size(4, 1, 1)
+            fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
+                if (lid.x == 0u) {
+                    workgroupBarrier();
+                }
+                out[lid.x] = lid.x;
+            }
+        "#;
+        let m = device
+            .create_shader_module(GpuShaderSource::Wgsl(bad_barrier.to_string()))
+            .expect("parse");
+        let p = device
+            .create_compute_pipeline(&GpuComputePipelineDescriptor {
+                label: None,
+                module: m,
+                entry_point: "main".to_string(),
+            })
+            .expect("pipe");
+        let b = device
+            .create_buffer(&GpuBufferDescriptor {
+                label: None,
+                size: 16,
+                usage: GpuBufferUsage::STORAGE,
+                mapped_at_creation: false,
+            })
+            .expect("buf");
+        let bg = device
+            .create_bind_group(&GpuBindGroupDescriptor {
+                label: None,
+                entries: vec![GpuBindGroupEntry {
+                    binding: 0,
+                    resource: GpuBindingResource::Buffer {
+                        buffer: b,
+                        offset: 0,
+                        size: None,
+                    },
+                }],
+            })
+            .expect("bg");
+        let mut enc = device.create_command_encoder();
+        {
+            let mut pass = enc.begin_compute_pass();
+            pass.set_pipeline(p);
+            pass.set_bind_group(0, bg);
+            pass.dispatch_workgroups(1, 1, 1);
+        }
+        let err = queue
+            .submit(&[enc.finish()])
+            .expect_err("non-uniform barrier must error");
+        assert!(err.contains("non-uniform"), "unexpected err: {err}");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn d3d11_warp_matches_software_for_storage_textures_workgroup_indirect_and_msaa4() {
+        verify_wave16_bounds_and_validation(GpuAdapterOptions::warp());
+
+        let (w_tex, w_sum) = run_storage_texture_and_workgroup_barrier_compute(
+            GpuAdapterOptions::warp(),
+            GpuBackendKind::D3d11Warp,
+        );
+        let (s_tex, s_sum) = run_storage_texture_and_workgroup_barrier_compute(
+            GpuAdapterOptions::software(),
+            GpuBackendKind::Software,
+        );
+        assert_eq!(w_tex, s_tex, "storage texture compute parity mismatch");
+        assert_eq!(w_sum, s_sum, "workgroup barrier parity mismatch");
+
+        let (w_words, w_rt) = run_gpu_driven_indirect_dispatch_and_draw(
+            GpuAdapterOptions::warp(),
+            GpuBackendKind::D3d11Warp,
+        );
+        let (s_words, s_rt) = run_gpu_driven_indirect_dispatch_and_draw(
+            GpuAdapterOptions::software(),
+            GpuBackendKind::Software,
+        );
+        assert_eq!(w_words, s_words, "indirect compute parity mismatch");
+        assert_eq!(w_rt, s_rt, "indirect draw render parity mismatch");
+
+        let w_msaa = run_msaa4_resolve_render(GpuAdapterOptions::warp(), GpuBackendKind::D3d11Warp);
+        let s_msaa =
+            run_msaa4_resolve_render(GpuAdapterOptions::software(), GpuBackendKind::Software);
+        assert_eq!(w_msaa.len(), s_msaa.len());
+        for i in 0..w_msaa.len() {
+            assert!(
+                w_msaa[i].abs_diff(s_msaa[i]) <= 1,
+                "msaa4 resolve byte {i}: warp={} sw={}",
+                w_msaa[i],
+                s_msaa[i]
             );
         }
     }

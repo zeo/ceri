@@ -26,6 +26,18 @@ use std::sync::Arc;
 
 mod inspector;
 
+#[derive(Clone, Debug)]
+pub(crate) struct TouchEventPoint {
+    pub(crate) identifier: i64,
+    pub(crate) target: NodeId,
+    pub(crate) client_x: f32,
+    pub(crate) client_y: f32,
+    pub(crate) radius_x: f32,
+    pub(crate) radius_y: f32,
+    pub(crate) rotation_angle: f32,
+    pub(crate) force: f32,
+}
+
 // the milliseconds between frames while something animates, until a window says how often
 // its display refreshes
 pub(crate) const FRAME_INTERVAL: u64 = 16;
@@ -1566,6 +1578,18 @@ impl Browser {
         }
     }
 
+    pub fn display(&self) -> Option<((f32, f32), [f32; 4])> {
+        self.display
+    }
+
+    pub(crate) fn clear_display(&mut self) {
+        self.display = None;
+        if let Some(page) = self.page.as_mut() {
+            let (w, h) = (self.viewport.width, self.viewport.height);
+            page.runtime.set_display((w, h), [0.0, 0.0, w, h]);
+        }
+    }
+
     pub fn set_refresh_rate(&mut self, millihertz: u32) {
         self.frame_interval = frame_interval(millihertz);
         if let Some(page) = self.page.as_mut() {
@@ -3021,6 +3045,149 @@ impl Browser {
 
     pub fn cursor(&self) -> crate::css::Cursor {
         self.cursor
+    }
+
+    pub(crate) fn hit_test_element(
+        &mut self,
+        viewport: Size,
+        x: f32,
+        y: f32,
+    ) -> Result<Option<NodeId>, NavigationError> {
+        let hit = self.layout(viewport)?.hit_test(x, y);
+        let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
+        let target = page.runtime.pointer_target(hit).map_err(script_error)?;
+        Ok(target.or_else(|| page.document.borrow().document_element()))
+    }
+
+    // dispatches a w3c-shaped touch event on target, returning (dispatched, default_prevented)
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub(crate) fn dispatch_touch_event(
+        &mut self,
+        target: NodeId,
+        event_type: &str,
+        touches: &[TouchEventPoint],
+        changed_touches: &[TouchEventPoint],
+        modifiers: KeyModifiers,
+    ) -> Result<(bool, bool), NavigationError> {
+        use crate::script::NodeArgument;
+        const DISPATCH_TOUCH_JS: &str = r#"(function(raw) {
+            var data = JSON.parse(raw);
+            var nodes = arguments;
+            var self = this;
+            var makeList = function(items) {
+                var list = [];
+                for (var i = 0; i < items.length; i++) {
+                    var p = items[i];
+                    list.push({
+                        identifier: p.id,
+                        target: nodes[p.t + 1] || self,
+                        clientX: p.cx,
+                        clientY: p.cy,
+                        pageX: p.px,
+                        pageY: p.py,
+                        screenX: p.cx,
+                        screenY: p.cy,
+                        radiusX: p.rx,
+                        radiusY: p.ry,
+                        rotationAngle: p.rot,
+                        force: p.force
+                    });
+                }
+                list.item = function(idx) { return idx >= 0 && idx < this.length ? this[idx] : null; };
+                return list;
+            };
+            var touches = makeList(data.touches);
+            var changed = makeList(data.changed);
+            var targetTouches = [];
+            for (var i = 0; i < touches.length; i++) {
+                if (touches[i].target === self) targetTouches.push(touches[i]);
+            }
+            targetTouches.item = function(idx) { return idx >= 0 && idx < this.length ? this[idx] : null; };
+            var ev = new Event(data.type, { bubbles: true, cancelable: data.cancelable, composed: true });
+            ev.touches = touches;
+            ev.changedTouches = changed;
+            ev.targetTouches = targetTouches;
+            ev.altKey = data.alt;
+            ev.ctrlKey = data.ctrl;
+            ev.metaKey = data.meta;
+            ev.shiftKey = data.shift;
+            self.dispatchEvent(ev);
+            return !!ev.defaultPrevented;
+        })"#;
+
+        let (dispatched, prevented) = {
+            let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
+            let doc_target = {
+                let doc = page.document.borrow();
+                if doc.contains(target) {
+                    Some(target)
+                } else {
+                    doc.document_element()
+                }
+            };
+            let Some(dispatch_node) = doc_target else {
+                return Ok((false, false));
+            };
+            let (scroll_x, scroll_y) = page.runtime.document_scroll_offset();
+            let mut node_list: Vec<NodeId> = Vec::new();
+            let mut intern_node = |id: NodeId| -> usize {
+                let resolved = if page.document.borrow().contains(id) {
+                    id
+                } else {
+                    dispatch_node
+                };
+                if let Some(pos) = node_list.iter().position(|&n| n == resolved) {
+                    pos
+                } else {
+                    node_list.push(resolved);
+                    node_list.len() - 1
+                }
+            };
+            let encode_list = |pts: &[TouchEventPoint], intern: &mut dyn FnMut(NodeId) -> usize| {
+                pts.iter()
+                    .map(|p| {
+                        let t = intern(p.target);
+                        serde_json::json!({
+                            "id": p.identifier,
+                            "t": t,
+                            "cx": p.client_x,
+                            "cy": p.client_y,
+                            "px": p.client_x + scroll_x,
+                            "py": p.client_y + scroll_y,
+                            "rx": p.radius_x,
+                            "ry": p.radius_y,
+                            "rot": p.rotation_angle,
+                            "force": p.force,
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let touches_json = encode_list(touches, &mut intern_node);
+            let changed_json = encode_list(changed_touches, &mut intern_node);
+            let payload = serde_json::json!({
+                "type": event_type,
+                "cancelable": event_type != "touchcancel",
+                "alt": modifiers.alt,
+                "ctrl": modifiers.control,
+                "meta": modifiers.meta,
+                "shift": modifiers.shift,
+                "touches": touches_json,
+                "changed": changed_json,
+            })
+            .to_string();
+            let mut args = Vec::with_capacity(1 + node_list.len());
+            args.push(NodeArgument::Text(payload));
+            for node in node_list {
+                args.push(NodeArgument::Node(Some(node)));
+            }
+            let call = page
+                .runtime
+                .inspector_node_call(dispatch_node, DISPATCH_TOUCH_JS, args)
+                .map_err(NavigationError::Script)?;
+            (true, call.value.as_bool().unwrap_or(false))
+        };
+        let navigated = self.process_pending_navigation()?.is_some();
+        Ok((dispatched || navigated, prevented))
     }
 
     pub fn dispatch_at(

@@ -1786,4 +1786,323 @@ mod tests {
         drop(socket);
         worker.shutdown();
     }
+
+    #[test]
+    fn print_to_pdf_touch_dispatch_and_device_metrics_override_over_cdp() {
+        let _guard = lock(&TEST_LOCK);
+        let address = server_address();
+        let worker = spawn_live_page(
+            r#"<title>CDP Wave 16</title>
+            <style>
+                @page { size: 4in 5in; margin: 0.25in; }
+                @media print { .screen-only { display: none; } .print-banner { background: #1030b0; } }
+                @media (max-width: 390px) { #badge { width: 123px; } }
+                #badge { width: 250px; height: 24px; background: #224466; }
+                #pad { width: 160px; height: 80px; background: #208040; }
+                #cancel-pad { width: 160px; height: 40px; background: #804020; }
+                .page-two { break-before: page; height: 60px; background: #cc2244; }
+            </style>
+            <div id="badge" class="screen-only">Desktop</div>
+            <div id="pad" class="print-banner">Touch Pad</div>
+            <div id="cancel-pad">Prevent Pad</div>
+            <div class="page-two">Second Page</div>
+            <p id="log"></p>
+            <script>
+                const log = document.getElementById("log");
+                const pad = document.getElementById("pad");
+                const cancelPad = document.getElementById("cancel-pad");
+                pad.addEventListener("touchstart", (e) => {
+                    const t = e.changedTouches[0];
+                    log.textContent += `ts:${e.touches.length}:${e.changedTouches.length}:${e.targetTouches.length}:${Math.round(t.clientX)},${Math.round(t.clientY)}:${t.radiusX}:${t.force}:${e.shiftKey?1:0};`;
+                });
+                pad.addEventListener("touchmove", (e) => {
+                    const t = e.changedTouches[0];
+                    log.textContent += `tm:${e.touches.length}:${Math.round(t.clientX)},${Math.round(t.clientY)};`;
+                });
+                pad.addEventListener("touchend", (e) => {
+                    log.textContent += `te:${e.touches.length}:${e.changedTouches.length}:${e.cancelable?1:0};`;
+                });
+                pad.addEventListener("touchcancel", (e) => {
+                    log.textContent += `tc:${e.touches.length}:${e.changedTouches.length}:${e.cancelable?1:0};`;
+                });
+                pad.addEventListener("click", () => {
+                    log.textContent += "click:pad;";
+                });
+                cancelPad.addEventListener("touchstart", (e) => {
+                    e.preventDefault();
+                    log.textContent += "ts:prevent;";
+                });
+                cancelPad.addEventListener("click", () => {
+                    log.textContent += "click:prevent;";
+                });
+            </script>"#,
+        );
+
+        let (_, list) = exchange(
+            address,
+            "GET /json/list HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        );
+        let body: Vec<Json> = serde_json::from_str(list.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let target_id = body
+            .iter()
+            .find(|entry| entry["title"] == "CDP Wave 16")
+            .expect("wave 16 page listed")["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let (mut socket, accepted) = exchange(address, &handshake(&target_id, ""));
+        assert!(accepted.starts_with("HTTP/1.1 101"), "{accepted}");
+
+        let call = |socket: &mut TcpStream, id: u64, method: &str, params: Json| -> Json {
+            send(
+                socket,
+                &json!({ "id": id, "method": method, "params": params }).to_string(),
+            );
+            recv_reply(socket, id, None)
+        };
+
+        // verify Page.printToPDF with @page, @media print, and break-before: page
+        let full_pdf_res = call(
+            &mut socket,
+            1,
+            "Page.printToPDF",
+            json!({ "printBackground": true, "scale": 1.0 }),
+        );
+        let full_b64 = full_pdf_res["result"]["data"]
+            .as_str()
+            .expect("printToPDF data");
+        let full_pdf = crate::image::decode_base64(full_b64).expect("base64 pdf");
+        assert!(full_pdf.starts_with(b"%PDF-1.4\n"), "missing pdf header");
+        assert!(full_pdf.ends_with(b"%%EOF\n"), "missing pdf trailer");
+        let full_pdf_lossy = String::from_utf8_lossy(&full_pdf);
+        assert!(
+            full_pdf_lossy.contains("/Count 2"),
+            "expected 2 paginated pages from break-before: page"
+        );
+        // @page { size: 4in 5in } -> 288 x 360 pt MediaBox
+        assert!(
+            full_pdf_lossy.contains("/MediaBox [0 0 288.0000 360.0000]"),
+            "expected @page MediaBox 288x360 pt"
+        );
+
+        let range_pdf_res = call(
+            &mut socket,
+            2,
+            "Page.printToPDF",
+            json!({ "printBackground": true, "pageRanges": "2" }),
+        );
+        let range_pdf = crate::image::decode_base64(
+            range_pdf_res["result"]["data"].as_str().expect("range pdf"),
+        )
+        .expect("decode range pdf");
+        assert!(
+            String::from_utf8_lossy(&range_pdf).contains("/Count 1"),
+            "pageRanges '2' should yield 1 page"
+        );
+
+        // invalid pageRanges and out-of-range scale return -32602
+        let bad_range = call(
+            &mut socket,
+            3,
+            "Page.printToPDF",
+            json!({ "pageRanges": "9-10" }),
+        );
+        assert_eq!(bad_range["error"]["code"], -32602);
+        let bad_scale = call(&mut socket, 4, "Page.printToPDF", json!({ "scale": 5.0 }));
+        assert_eq!(bad_scale["error"]["code"], -32602);
+
+        // verify Emulation.setDeviceMetricsOverride and clearDeviceMetricsOverride
+        let set_emul = call(
+            &mut socket,
+            5,
+            "Emulation.setDeviceMetricsOverride",
+            json!({
+                "width": 320,
+                "height": 480,
+                "deviceScaleFactor": 2.0,
+                "mobile": true,
+            }),
+        );
+        assert!(set_emul["result"].is_object(), "{set_emul}");
+
+        let emul_state = call(
+            &mut socket,
+            6,
+            "Runtime.evaluate",
+            json!({
+                "expression": "({ w: window.innerWidth, h: window.innerHeight, dpr: window.devicePixelRatio, mq: window.matchMedia('(max-width: 390px)').matches, sw: window.screen.width })",
+                "returnByValue": true,
+            }),
+        );
+        let ev = &emul_state["result"]["result"]["value"];
+        assert_eq!(ev["w"], 320.0);
+        assert_eq!(ev["h"], 480.0);
+        assert_eq!(ev["dpr"], 2.0);
+        assert_eq!(ev["mq"], true);
+        assert_eq!(ev["sw"], 320.0);
+
+        let metrics = call(&mut socket, 7, "Page.getLayoutMetrics", json!({}));
+        assert_eq!(metrics["result"]["cssLayoutViewport"]["clientWidth"], 320.0);
+        assert_eq!(
+            metrics["result"]["cssLayoutViewport"]["clientHeight"],
+            480.0
+        );
+        assert_eq!(metrics["result"]["layoutViewport"]["clientWidth"], 640.0);
+        assert_eq!(metrics["result"]["layoutViewport"]["clientHeight"], 960.0);
+
+        let emul_shot = call(
+            &mut socket,
+            8,
+            "Page.captureScreenshot",
+            json!({ "format": "png" }),
+        );
+        let emul_png =
+            crate::image::decode_base64(emul_shot["result"]["data"].as_str().unwrap()).unwrap();
+        let (shot_w, shot_h, _) = crate::image::decode_rgba(&emul_png).unwrap();
+        assert_eq!((shot_w, shot_h), (640, 960));
+
+        // keep Emulation.setEmulatedMedia routing to inspector.rs untouched
+        let media_emul = call(
+            &mut socket,
+            9,
+            "Emulation.setEmulatedMedia",
+            json!({ "features": [{ "name": "prefers-color-scheme", "value": "dark" }] }),
+        );
+        assert!(media_emul["result"].is_object(), "{media_emul}");
+
+        let cleared = call(
+            &mut socket,
+            10,
+            "Emulation.clearDeviceMetricsOverride",
+            json!({}),
+        );
+        assert!(cleared["result"].is_object(), "{cleared}");
+        let restored = call(
+            &mut socket,
+            11,
+            "Runtime.evaluate",
+            json!({
+                "expression": "({ w: window.innerWidth, h: window.innerHeight, dpr: window.devicePixelRatio, mq: window.matchMedia('(max-width: 390px)').matches })",
+                "returnByValue": true,
+            }),
+        );
+        let rv = &restored["result"]["result"]["value"];
+        assert_eq!(rv["w"], 400.0);
+        assert_eq!(rv["h"], 300.0);
+        assert_eq!(rv["dpr"], 1.0);
+        assert_eq!(rv["mq"], false);
+
+        // verify Input.dispatchTouchEvent for tap, multi-touch, cancel, and preventDefault
+        assert!(
+            call(
+                &mut socket,
+                12,
+                "Emulation.setTouchEmulationEnabled",
+                json!({ "enabled": true }),
+            )["result"]
+                .is_object()
+        );
+        // tap on #pad (y = 24..104, x = 0..160)
+        call(
+            &mut socket,
+            13,
+            "Input.dispatchTouchEvent",
+            json!({
+                "type": "touchStart",
+                "touchPoints": [{ "x": 40, "y": 50, "id": 1, "radiusX": 4, "force": 0.5 }],
+                "modifiers": 8,
+            }),
+        );
+        call(
+            &mut socket,
+            14,
+            "Input.dispatchTouchEvent",
+            json!({
+                "type": "touchMove",
+                "touchPoints": [{ "x": 42, "y": 52, "id": 1, "radiusX": 4, "force": 0.5 }],
+            }),
+        );
+        call(
+            &mut socket,
+            15,
+            "Input.dispatchTouchEvent",
+            json!({ "type": "touchEnd", "touchPoints": [] }),
+        );
+        // 2-finger start then lift 1 finger (passing remaining touch) then touchCancel
+        call(
+            &mut socket,
+            16,
+            "Input.dispatchTouchEvent",
+            json!({
+                "type": "touchStart",
+                "touchPoints": [
+                    { "x": 30, "y": 50, "id": 10 },
+                    { "x": 70, "y": 60, "id": 11 },
+                ],
+            }),
+        );
+        call(
+            &mut socket,
+            17,
+            "Input.dispatchTouchEvent",
+            json!({
+                "type": "touchEnd",
+                "touchPoints": [{ "x": 30, "y": 50, "id": 10 }],
+            }),
+        );
+        call(
+            &mut socket,
+            18,
+            "Input.dispatchTouchEvent",
+            json!({ "type": "touchCancel", "touchPoints": [] }),
+        );
+        // tap on #cancel-pad (y = 104..144) calls preventDefault() -> suppresses synthetic click
+        call(
+            &mut socket,
+            19,
+            "Input.dispatchTouchEvent",
+            json!({
+                "type": "touchStart",
+                "touchPoints": [{ "x": 40, "y": 120, "id": 20 }],
+            }),
+        );
+        call(
+            &mut socket,
+            20,
+            "Input.dispatchTouchEvent",
+            json!({ "type": "touchEnd", "touchPoints": [] }),
+        );
+        // touchStart with empty touchPoints returns -32602
+        let bad_touch = call(
+            &mut socket,
+            21,
+            "Input.dispatchTouchEvent",
+            json!({ "type": "touchStart", "touchPoints": [] }),
+        );
+        assert_eq!(bad_touch["error"]["code"], -32602);
+
+        let touch_log = call(
+            &mut socket,
+            22,
+            "Runtime.evaluate",
+            json!({ "expression": "document.getElementById('log').textContent", "returnByValue": true }),
+        );
+        let text = touch_log["result"]["result"]["value"].as_str().unwrap();
+        assert!(text.contains("ts:1:1:1:40,50:4:0.5:1;"), "{text}");
+        assert!(text.contains("tm:1:42,52;"), "{text}");
+        assert!(text.contains("te:0:1:1;"), "{text}");
+        assert!(text.contains("click:pad;"), "{text}");
+        assert!(text.contains("ts:2:2:2:30,50:"), "{text}");
+        assert!(text.contains("te:1:1:1;"), "{text}");
+        assert!(text.contains("tc:0:1:0;"), "{text}");
+        assert!(text.contains("ts:prevent;"), "{text}");
+        assert!(
+            !text.contains("click:prevent;"),
+            "preventDefault on touchstart must suppress synthetic click: {text}"
+        );
+
+        drop(socket);
+        worker.shutdown();
+    }
 }

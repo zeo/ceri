@@ -386,7 +386,7 @@ pub use host::{
     GpuStoreOp, GpuTexture, GpuTextureDescriptor, GpuTextureDimension, GpuTextureFormat,
     GpuTextureUsage, HostGpu, HostImageDecoder, ImageDecodeOptions, ImageDecoderConfig,
     ImageTrackInfo, InputEvent, InputResult, KeyModifiers, PointerButton, PrintDocument,
-    PrintOptions, PrintPage, PrintProvider, RegionPress, SharedAccessibility, Toggle,
+    PrintOptions, PrintPage, PrintProvider, RegionPress, SharedAccessibility, Toggle, encode_pdf,
 };
 pub use image::{decode_rgba, icon_png, rasterize_icon};
 
@@ -417,13 +417,17 @@ pub use script::{
 };
 pub use sound::{AudioChunk, AudioInfo, AudioReader};
 pub use video::{
-    AudioDecoderConfig, AudioDecoderQueue, AudioDecoderSupport, AudioPacketDecoder,
+    AudioDecoderConfig, AudioDecoderQueue, AudioDecoderSupport, AudioEncoderConfig,
+    AudioEncoderHost, AudioEncoderSupport, AudioPacketDecoder, AudioPacketEncoder,
     AudioSampleFormat, CodecCapabilities, CodecCapabilityDetail, CodecCapabilityMatrix,
     DecodedAudioData, DecodedVideoFrame, DecoderQueueMetrics, DecoderQueueState, EncodedAudioChunk,
-    EncodedChunkKind, EncodedVideoChunk, HardwareAcceleration, MediaBytes, MediaCodec,
-    MediaDecoder, MediaInfo, MediaSource, Nv12SurfaceInfo, VideoColorSpace, VideoDecoderConfig,
-    VideoDecoderQueue, VideoDecoderSupport, VideoFrame, VideoPacketDecoder, VideoReader,
-    VideoSurface, can_play_mime, check_audio_decoder_support, check_video_decoder_support,
+    EncodedAudioPacket, EncodedChunkKind, EncodedVideoChunk, EncodedVideoPacket,
+    EncoderQueueMetrics, EncoderQueueState, HardwareAcceleration, MediaBytes, MediaCodec,
+    MediaDecoder, MediaEncoder, MediaInfo, MediaSource, Nv12SurfaceInfo, VideoColorSpace,
+    VideoDecoderConfig, VideoDecoderQueue, VideoDecoderSupport, VideoEncodeOptions,
+    VideoEncoderConfig, VideoEncoderHost, VideoEncoderSupport, VideoFrame, VideoPacketDecoder,
+    VideoPacketEncoder, VideoReader, VideoSurface, can_play_mime, check_audio_decoder_support,
+    check_audio_encoder_support, check_video_decoder_support, check_video_encoder_support,
 };
 #[cfg(feature = "windowed")]
 pub use window::{

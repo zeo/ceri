@@ -1652,6 +1652,1149 @@ fn fail_audio_decoder_queue(inner: &mut AudioQueueInner, error: String) {
     inner.commands.clear();
 }
 
+const MAX_WEBCODECS_BITRATE: u64 = 1_000_000_000;
+const MAX_WEBCODECS_AUDIO_BITRATE: u64 = 10_000_000;
+const MAX_WEBCODECS_AUDIO_FRAMES: usize = 48_000 * 10;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct VideoEncoderConfig {
+    pub codec: String,
+    pub width: u32,
+    pub height: u32,
+    pub bitrate: Option<u64>,
+    pub framerate: Option<f64>,
+    pub hardware_acceleration: HardwareAcceleration,
+    pub latency_mode_realtime: bool,
+}
+
+impl VideoEncoderConfig {
+    pub fn new(codec: impl Into<String>, width: u32, height: u32) -> Self {
+        Self {
+            codec: codec.into(),
+            width,
+            height,
+            bitrate: None,
+            framerate: None,
+            hardware_acceleration: HardwareAcceleration::NoPreference,
+            latency_mode_realtime: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct VideoEncoderSupport {
+    pub supported: bool,
+    pub codec: Option<MediaCodec>,
+    pub hardware_accelerated: bool,
+    pub config: VideoEncoderConfig,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VideoEncodeOptions {
+    pub key_frame: bool,
+}
+
+#[derive(Clone)]
+pub struct EncodedVideoPacket {
+    pub chunk: EncodedVideoChunk,
+    pub decoder_config: Option<VideoDecoderConfig>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AudioEncoderConfig {
+    pub codec: String,
+    pub sample_rate: u32,
+    pub number_of_channels: u32,
+    pub bitrate: Option<u64>,
+}
+
+impl AudioEncoderConfig {
+    pub fn new(codec: impl Into<String>, sample_rate: u32, number_of_channels: u32) -> Self {
+        Self {
+            codec: codec.into(),
+            sample_rate,
+            number_of_channels,
+            bitrate: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AudioEncoderSupport {
+    pub supported: bool,
+    pub codec: Option<MediaCodec>,
+    pub config: AudioEncoderConfig,
+}
+
+#[derive(Clone)]
+pub struct EncodedAudioPacket {
+    pub chunk: EncodedAudioChunk,
+    pub decoder_config: Option<AudioDecoderConfig>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EncoderQueueState {
+    Unconfigured,
+    Configured,
+    Closed,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EncoderQueueMetrics {
+    pub encode_queue_size: usize,
+    pub output_queue_size: usize,
+    pub encoded_chunks: u64,
+    pub dropped_on_reset: u64,
+    pub hardware_accelerated: bool,
+}
+
+pub trait VideoPacketEncoder: Send {
+    fn encode(
+        &mut self,
+        frame: &VideoFrame,
+        timestamp_us: i64,
+        duration_us: Option<u64>,
+        options: VideoEncodeOptions,
+    ) -> Result<Vec<EncodedVideoPacket>, String>;
+    fn flush(&mut self) -> Result<Vec<EncodedVideoPacket>, String>;
+    fn reset(&mut self) -> Result<(), String>;
+}
+
+pub trait AudioPacketEncoder: Send {
+    fn encode(&mut self, audio: &DecodedAudioData) -> Result<Vec<EncodedAudioPacket>, String>;
+    fn flush(&mut self) -> Result<Vec<EncodedAudioPacket>, String>;
+    fn reset(&mut self) -> Result<(), String>;
+}
+
+pub trait MediaEncoder: Send + Sync {
+    fn encoder_capability_matrix(&self) -> CodecCapabilityMatrix {
+        CodecCapabilityMatrix::default()
+    }
+
+    fn is_video_encoder_config_supported(
+        &self,
+        config: &VideoEncoderConfig,
+    ) -> VideoEncoderSupport {
+        check_video_encoder_support(config, self.encoder_capability_matrix())
+    }
+
+    fn open_video_encoder(
+        &self,
+        _config: &VideoEncoderConfig,
+    ) -> Result<Box<dyn VideoPacketEncoder>, String> {
+        Err("packet video encoding is not supported by this encoder".to_string())
+    }
+
+    fn is_audio_encoder_config_supported(
+        &self,
+        config: &AudioEncoderConfig,
+    ) -> AudioEncoderSupport {
+        check_audio_encoder_support(config, self.encoder_capability_matrix())
+    }
+
+    fn open_audio_encoder(
+        &self,
+        _config: &AudioEncoderConfig,
+    ) -> Result<Box<dyn AudioPacketEncoder>, String> {
+        Err("packet audio encoding is not supported by this encoder".to_string())
+    }
+}
+
+// evaluates a webcodecs video encoder config against probed sw/hw encoder capabilities
+pub fn check_video_encoder_support(
+    config: &VideoEncoderConfig,
+    matrix: CodecCapabilityMatrix,
+) -> VideoEncoderSupport {
+    let trimmed = config.codec.trim().to_string();
+    let normalized = VideoEncoderConfig {
+        codec: trimmed.clone(),
+        width: config.width,
+        height: config.height,
+        bitrate: config.bitrate,
+        framerate: config.framerate,
+        hardware_acceleration: config.hardware_acceleration,
+        latency_mode_realtime: config.latency_mode_realtime,
+    };
+    // yuv420 encoders require positive even frame dimensions within webcodecs bounds
+    let dims_ok = (2..=MAX_WEBCODECS_DIM).contains(&normalized.width)
+        && (2..=MAX_WEBCODECS_DIM).contains(&normalized.height)
+        && normalized.width.is_multiple_of(2)
+        && normalized.height.is_multiple_of(2)
+        && u64::from(normalized.width) * u64::from(normalized.height) <= MAX_WEBCODECS_PIXELS;
+    let bitrate_ok = normalized
+        .bitrate
+        .is_none_or(|bps| (1..=MAX_WEBCODECS_BITRATE).contains(&bps));
+    let fps_ok = normalized
+        .framerate
+        .is_none_or(|fps| fps.is_finite() && fps > 0.0 && fps <= 240.0);
+    let codec = MediaCodec::from_rfc6381(&trimmed).filter(|codec| codec.is_video());
+    let Some(codec) = codec.filter(|_| dims_ok && bitrate_ok && fps_ok) else {
+        return VideoEncoderSupport {
+            supported: false,
+            codec: None,
+            hardware_accelerated: false,
+            config: normalized,
+        };
+    };
+    let detail = matrix.detail(codec);
+    let supported = detail.available();
+    let hardware_accelerated = if !supported {
+        false
+    } else {
+        match normalized.hardware_acceleration {
+            HardwareAcceleration::PreferSoftware => !detail.software && detail.hardware,
+            HardwareAcceleration::PreferHardware | HardwareAcceleration::NoPreference => {
+                detail.hardware
+            }
+        }
+    };
+    VideoEncoderSupport {
+        supported,
+        codec: Some(codec),
+        hardware_accelerated,
+        config: normalized,
+    }
+}
+
+// evaluates a webcodecs audio encoder config against probed encoder capabilities
+pub fn check_audio_encoder_support(
+    config: &AudioEncoderConfig,
+    matrix: CodecCapabilityMatrix,
+) -> AudioEncoderSupport {
+    let trimmed = config.codec.trim().to_string();
+    let normalized = AudioEncoderConfig {
+        codec: trimmed.clone(),
+        sample_rate: config.sample_rate,
+        number_of_channels: config.number_of_channels,
+        bitrate: config.bitrate,
+    };
+    let rate_ok =
+        (MIN_WEBCODECS_AUDIO_RATE..=MAX_WEBCODECS_AUDIO_RATE).contains(&normalized.sample_rate);
+    let channels_ok = (1..=MAX_WEBCODECS_AUDIO_CHANNELS).contains(&normalized.number_of_channels);
+    let bitrate_ok = normalized
+        .bitrate
+        .is_none_or(|bps| (1..=MAX_WEBCODECS_AUDIO_BITRATE).contains(&bps));
+    let codec = MediaCodec::from_rfc6381(&trimmed).filter(|codec| codec.is_audio());
+    let Some(codec) = codec.filter(|_| rate_ok && channels_ok && bitrate_ok) else {
+        return AudioEncoderSupport {
+            supported: false,
+            codec: None,
+            config: normalized,
+        };
+    };
+    let supported = matrix.detail(codec).available();
+    AudioEncoderSupport {
+        supported,
+        codec: Some(codec),
+        config: normalized,
+    }
+}
+
+enum VideoEncoderCommand {
+    Configure {
+        epoch: u64,
+        config: VideoEncoderConfig,
+    },
+    Encode {
+        epoch: u64,
+        frame: VideoFrame,
+        timestamp_us: i64,
+        duration_us: Option<u64>,
+        options: VideoEncodeOptions,
+    },
+    Flush {
+        epoch: u64,
+        token: u64,
+    },
+    Reset,
+}
+
+struct VideoEncoderQueueInner {
+    state: EncoderQueueState,
+    epoch: u64,
+    configured_size: Option<(u32, u32)>,
+    hardware_accelerated: bool,
+    commands: VecDeque<VideoEncoderCommand>,
+    pending_encodes: usize,
+    outputs: VecDeque<EncodedVideoPacket>,
+    next_flush_token: u64,
+    completed_flush: u64,
+    encoded_chunks: u64,
+    dropped_on_reset: u64,
+    error: Option<String>,
+    closed: bool,
+}
+
+impl Default for VideoEncoderQueueInner {
+    fn default() -> Self {
+        Self {
+            state: EncoderQueueState::Unconfigured,
+            epoch: 0,
+            configured_size: None,
+            hardware_accelerated: false,
+            commands: VecDeque::new(),
+            pending_encodes: 0,
+            outputs: VecDeque::new(),
+            next_flush_token: 1,
+            completed_flush: 0,
+            encoded_chunks: 0,
+            dropped_on_reset: 0,
+            error: None,
+            closed: false,
+        }
+    }
+}
+
+struct VideoEncoderQueueShared {
+    inner: Mutex<VideoEncoderQueueInner>,
+    changed: Condvar,
+}
+
+impl VideoEncoderQueueShared {
+    fn lock(&self) -> MutexGuard<'_, VideoEncoderQueueInner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+// webcodecs-ready asynchronous host video-encoder queue with generation-epoch cancellation
+pub struct VideoEncoderHost {
+    encoder: Arc<dyn MediaEncoder>,
+    shared: Arc<VideoEncoderQueueShared>,
+    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl VideoEncoderHost {
+    pub fn new(encoder: Arc<dyn MediaEncoder>, waker: Option<Waker>) -> Self {
+        let shared = Arc::new(VideoEncoderQueueShared {
+            inner: Mutex::default(),
+            changed: Condvar::new(),
+        });
+        let worker_encoder = encoder.clone();
+        let worker_shared = shared.clone();
+        let handle = match std::thread::Builder::new()
+            .name("ceri-webcodecs-venc".into())
+            .spawn(move || run_video_encoder_worker(&*worker_encoder, &worker_shared, &waker))
+        {
+            Ok(handle) => Some(handle),
+            Err(error) => {
+                let mut inner = shared.lock();
+                inner.state = EncoderQueueState::Closed;
+                inner.closed = true;
+                inner.error = Some(error.to_string());
+                None
+            }
+        };
+        Self {
+            encoder,
+            shared,
+            worker: Mutex::new(handle),
+        }
+    }
+
+    pub fn is_config_supported(&self, config: &VideoEncoderConfig) -> VideoEncoderSupport {
+        self.encoder.is_video_encoder_config_supported(config)
+    }
+
+    pub fn state(&self) -> EncoderQueueState {
+        self.shared.lock().state
+    }
+
+    pub fn encode_queue_size(&self) -> usize {
+        self.shared.lock().pending_encodes
+    }
+
+    pub fn metrics(&self) -> EncoderQueueMetrics {
+        let inner = self.shared.lock();
+        EncoderQueueMetrics {
+            encode_queue_size: inner.pending_encodes,
+            output_queue_size: inner.outputs.len(),
+            encoded_chunks: inner.encoded_chunks,
+            dropped_on_reset: inner.dropped_on_reset,
+            hardware_accelerated: inner.hardware_accelerated,
+        }
+    }
+
+    pub fn configure(&self, config: VideoEncoderConfig) -> Result<(), String> {
+        let support = self.encoder.is_video_encoder_config_supported(&config);
+        let mut inner = self.shared.lock();
+        if inner.state == EncoderQueueState::Closed {
+            return Err("video encoder is closed".to_string());
+        }
+        if !support.supported {
+            return Err(format!(
+                "unsupported video encoder config: {}",
+                config.codec
+            ));
+        }
+        inner.state = EncoderQueueState::Configured;
+        inner.configured_size = Some((support.config.width, support.config.height));
+        inner.hardware_accelerated = support.hardware_accelerated;
+        let epoch = inner.epoch;
+        inner.commands.push_back(VideoEncoderCommand::Configure {
+            epoch,
+            config: support.config,
+        });
+        self.shared.changed.notify_all();
+        Ok(())
+    }
+
+    pub fn encode(
+        &self,
+        frame: VideoFrame,
+        timestamp_us: i64,
+        duration_us: Option<u64>,
+        options: VideoEncodeOptions,
+    ) -> Result<(), String> {
+        let expected_bytes = (frame.width as usize)
+            .checked_mul(frame.height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| "video frame byte size overflowed".to_string())?;
+        if frame.width == 0 || frame.height == 0 || frame.bgra.len() != expected_bytes {
+            return Err(format!(
+                "video frame bgra buffer length {} does not match {}x{}x4",
+                frame.bgra.len(),
+                frame.width,
+                frame.height
+            ));
+        }
+        let mut inner = self.shared.lock();
+        if inner.state != EncoderQueueState::Configured {
+            return Err("video encoder must be configured before encode".to_string());
+        }
+        if let Some((w, h)) = inner.configured_size
+            && (frame.width != w || frame.height != h)
+        {
+            return Err(format!(
+                "video frame size {}x{} does not match configured {}x{}",
+                frame.width, frame.height, w, h
+            ));
+        }
+        if inner.pending_encodes >= MAX_WEBCODECS_QUEUE_DEPTH {
+            return Err("video encoder queue is full".to_string());
+        }
+        let epoch = inner.epoch;
+        inner.pending_encodes += 1;
+        inner.commands.push_back(VideoEncoderCommand::Encode {
+            epoch,
+            frame,
+            timestamp_us,
+            duration_us,
+            options,
+        });
+        self.shared.changed.notify_all();
+        Ok(())
+    }
+
+    pub fn flush(&self) -> Result<u64, String> {
+        let mut inner = self.shared.lock();
+        if inner.state != EncoderQueueState::Configured {
+            return Err("video encoder must be configured before flush".to_string());
+        }
+        let token = inner.next_flush_token;
+        inner.next_flush_token = inner.next_flush_token.saturating_add(1);
+        let epoch = inner.epoch;
+        inner
+            .commands
+            .push_back(VideoEncoderCommand::Flush { epoch, token });
+        self.shared.changed.notify_all();
+        Ok(token)
+    }
+
+    pub fn wait_flush(&self, token: u64, timeout: std::time::Duration) -> Result<(), String> {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut inner = self.shared.lock();
+        let start_epoch = inner.epoch;
+        loop {
+            if let Some(error) = &inner.error {
+                return Err(error.clone());
+            }
+            if inner.completed_flush >= token {
+                return Ok(());
+            }
+            if inner.state == EncoderQueueState::Closed {
+                return Err("video encoder closed during flush".to_string());
+            }
+            if inner.epoch != start_epoch {
+                return Err("video encoder was reset during flush".to_string());
+            }
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return Err("video encoder flush timed out".to_string());
+            };
+            let (guard, timed_out) = self
+                .shared
+                .changed
+                .wait_timeout(inner, remaining)
+                .unwrap_or_else(PoisonError::into_inner);
+            inner = guard;
+            if timed_out.timed_out() && inner.completed_flush < token {
+                if let Some(error) = &inner.error {
+                    return Err(error.clone());
+                }
+                return Err("video encoder flush timed out".to_string());
+            }
+        }
+    }
+
+    pub fn reset(&self) -> Result<(), String> {
+        let mut inner = self.shared.lock();
+        if inner.state == EncoderQueueState::Closed {
+            return Err("video encoder is closed".to_string());
+        }
+        inner.epoch = inner.epoch.wrapping_add(1);
+        inner.state = EncoderQueueState::Unconfigured;
+        inner.configured_size = None;
+        inner.dropped_on_reset = inner
+            .dropped_on_reset
+            .saturating_add((inner.pending_encodes + inner.outputs.len()) as u64);
+        inner.pending_encodes = 0;
+        inner.outputs.clear();
+        inner.commands.clear();
+        inner.commands.push_back(VideoEncoderCommand::Reset);
+        self.shared.changed.notify_all();
+        Ok(())
+    }
+
+    pub fn close(&self) {
+        let mut inner = self.shared.lock();
+        inner.epoch = inner.epoch.wrapping_add(1);
+        inner.state = EncoderQueueState::Closed;
+        inner.closed = true;
+        inner.configured_size = None;
+        inner.pending_encodes = 0;
+        inner.outputs.clear();
+        inner.commands.clear();
+        self.shared.changed.notify_all();
+    }
+
+    pub fn take_packet(&self) -> Option<EncodedVideoPacket> {
+        self.shared.lock().outputs.pop_front()
+    }
+
+    pub fn drain_packets(&self) -> Vec<EncodedVideoPacket> {
+        self.shared.lock().outputs.drain(..).collect()
+    }
+
+    pub fn take_error(&self) -> Option<String> {
+        self.shared.lock().error.take()
+    }
+}
+
+impl Drop for VideoEncoderHost {
+    fn drop(&mut self) {
+        self.close();
+        if let Some(handle) = self
+            .worker
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            && handle.thread().id() != std::thread::current().id()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn run_video_encoder_worker(
+    encoder: &dyn MediaEncoder,
+    shared: &VideoEncoderQueueShared,
+    waker: &Option<Waker>,
+) {
+    let wake = || {
+        if let Some(waker) = waker {
+            waker();
+        }
+    };
+    let mut active: Option<Box<dyn VideoPacketEncoder>> = None;
+    loop {
+        let command = {
+            let mut inner = shared.lock();
+            while !inner.closed && inner.commands.is_empty() {
+                inner = shared
+                    .changed
+                    .wait(inner)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+            if inner.closed {
+                return;
+            }
+            inner.commands.pop_front()
+        };
+        let Some(command) = command else {
+            continue;
+        };
+        match command {
+            VideoEncoderCommand::Configure { epoch, config } => {
+                if shared.lock().epoch != epoch {
+                    continue;
+                }
+                let opened = encoder.open_video_encoder(&config);
+                let mut inner = shared.lock();
+                if inner.closed {
+                    return;
+                }
+                if inner.epoch != epoch {
+                    continue;
+                }
+                match opened {
+                    Ok(packet_encoder) => active = Some(packet_encoder),
+                    Err(error) => {
+                        fail_video_encoder_queue(&mut inner, error);
+                        shared.changed.notify_all();
+                        drop(inner);
+                        wake();
+                        return;
+                    }
+                }
+            }
+            VideoEncoderCommand::Encode {
+                epoch,
+                frame,
+                timestamp_us,
+                duration_us,
+                options,
+            } => {
+                if shared.lock().epoch != epoch {
+                    continue;
+                }
+                let encoded = match active.as_mut() {
+                    Some(packet_encoder) => {
+                        packet_encoder.encode(&frame, timestamp_us, duration_us, options)
+                    }
+                    None => Err("video encoder is not configured".to_string()),
+                };
+                let mut inner = shared.lock();
+                if inner.closed {
+                    return;
+                }
+                if inner.epoch != epoch {
+                    if let Ok(packets) = encoded {
+                        inner.dropped_on_reset =
+                            inner.dropped_on_reset.saturating_add(packets.len() as u64);
+                    }
+                    continue;
+                }
+                inner.pending_encodes = inner.pending_encodes.saturating_sub(1);
+                match encoded {
+                    Ok(packets) => {
+                        let produced = packets.len() as u64;
+                        inner.encoded_chunks = inner.encoded_chunks.saturating_add(produced);
+                        inner.outputs.extend(packets);
+                        shared.changed.notify_all();
+                        drop(inner);
+                        if produced > 0 {
+                            wake();
+                        }
+                    }
+                    Err(error) => {
+                        fail_video_encoder_queue(&mut inner, error);
+                        shared.changed.notify_all();
+                        drop(inner);
+                        wake();
+                        return;
+                    }
+                }
+            }
+            VideoEncoderCommand::Flush { epoch, token } => {
+                if shared.lock().epoch != epoch {
+                    continue;
+                }
+                let flushed = match active.as_mut() {
+                    Some(packet_encoder) => packet_encoder.flush(),
+                    None => Ok(Vec::new()),
+                };
+                let mut inner = shared.lock();
+                if inner.closed {
+                    return;
+                }
+                if inner.epoch != epoch {
+                    if let Ok(packets) = flushed {
+                        inner.dropped_on_reset =
+                            inner.dropped_on_reset.saturating_add(packets.len() as u64);
+                    }
+                    continue;
+                }
+                match flushed {
+                    Ok(packets) => {
+                        inner.encoded_chunks =
+                            inner.encoded_chunks.saturating_add(packets.len() as u64);
+                        inner.outputs.extend(packets);
+                        inner.completed_flush = inner.completed_flush.max(token);
+                        shared.changed.notify_all();
+                        drop(inner);
+                        wake();
+                    }
+                    Err(error) => {
+                        fail_video_encoder_queue(&mut inner, error);
+                        shared.changed.notify_all();
+                        drop(inner);
+                        wake();
+                        return;
+                    }
+                }
+            }
+            VideoEncoderCommand::Reset => {
+                if let Some(packet_encoder) = active.as_mut() {
+                    let _ = packet_encoder.reset();
+                }
+                active = None;
+            }
+        }
+    }
+}
+
+fn fail_video_encoder_queue(inner: &mut VideoEncoderQueueInner, error: String) {
+    inner.error = Some(error);
+    inner.state = EncoderQueueState::Closed;
+    inner.closed = true;
+    inner.configured_size = None;
+    inner.pending_encodes = 0;
+    inner.commands.clear();
+}
+
+enum AudioEncoderCommand {
+    Configure {
+        epoch: u64,
+        config: AudioEncoderConfig,
+    },
+    Encode {
+        epoch: u64,
+        audio: DecodedAudioData,
+    },
+    Flush {
+        epoch: u64,
+        token: u64,
+    },
+    Reset,
+}
+
+struct AudioEncoderQueueInner {
+    state: EncoderQueueState,
+    epoch: u64,
+    configured_format: Option<(u32, u32)>,
+    commands: VecDeque<AudioEncoderCommand>,
+    pending_encodes: usize,
+    outputs: VecDeque<EncodedAudioPacket>,
+    next_flush_token: u64,
+    completed_flush: u64,
+    encoded_chunks: u64,
+    dropped_on_reset: u64,
+    error: Option<String>,
+    closed: bool,
+}
+
+impl Default for AudioEncoderQueueInner {
+    fn default() -> Self {
+        Self {
+            state: EncoderQueueState::Unconfigured,
+            epoch: 0,
+            configured_format: None,
+            commands: VecDeque::new(),
+            pending_encodes: 0,
+            outputs: VecDeque::new(),
+            next_flush_token: 1,
+            completed_flush: 0,
+            encoded_chunks: 0,
+            dropped_on_reset: 0,
+            error: None,
+            closed: false,
+        }
+    }
+}
+
+struct AudioEncoderQueueShared {
+    inner: Mutex<AudioEncoderQueueInner>,
+    changed: Condvar,
+}
+
+impl AudioEncoderQueueShared {
+    fn lock(&self) -> MutexGuard<'_, AudioEncoderQueueInner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+// webcodecs-ready asynchronous host audio-encoder queue with generation-epoch cancellation
+pub struct AudioEncoderHost {
+    encoder: Arc<dyn MediaEncoder>,
+    shared: Arc<AudioEncoderQueueShared>,
+    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl AudioEncoderHost {
+    pub fn new(encoder: Arc<dyn MediaEncoder>, waker: Option<Waker>) -> Self {
+        let shared = Arc::new(AudioEncoderQueueShared {
+            inner: Mutex::default(),
+            changed: Condvar::new(),
+        });
+        let worker_encoder = encoder.clone();
+        let worker_shared = shared.clone();
+        let handle = match std::thread::Builder::new()
+            .name("ceri-webcodecs-aenc".into())
+            .spawn(move || run_audio_encoder_worker(&*worker_encoder, &worker_shared, &waker))
+        {
+            Ok(handle) => Some(handle),
+            Err(error) => {
+                let mut inner = shared.lock();
+                inner.state = EncoderQueueState::Closed;
+                inner.closed = true;
+                inner.error = Some(error.to_string());
+                None
+            }
+        };
+        Self {
+            encoder,
+            shared,
+            worker: Mutex::new(handle),
+        }
+    }
+
+    pub fn is_config_supported(&self, config: &AudioEncoderConfig) -> AudioEncoderSupport {
+        self.encoder.is_audio_encoder_config_supported(config)
+    }
+
+    pub fn state(&self) -> EncoderQueueState {
+        self.shared.lock().state
+    }
+
+    pub fn encode_queue_size(&self) -> usize {
+        self.shared.lock().pending_encodes
+    }
+
+    pub fn metrics(&self) -> EncoderQueueMetrics {
+        let inner = self.shared.lock();
+        EncoderQueueMetrics {
+            encode_queue_size: inner.pending_encodes,
+            output_queue_size: inner.outputs.len(),
+            encoded_chunks: inner.encoded_chunks,
+            dropped_on_reset: inner.dropped_on_reset,
+            hardware_accelerated: false,
+        }
+    }
+
+    pub fn configure(&self, config: AudioEncoderConfig) -> Result<(), String> {
+        let support = self.encoder.is_audio_encoder_config_supported(&config);
+        let mut inner = self.shared.lock();
+        if inner.state == EncoderQueueState::Closed {
+            return Err("audio encoder is closed".to_string());
+        }
+        if !support.supported {
+            return Err(format!(
+                "unsupported audio encoder config: {}",
+                config.codec
+            ));
+        }
+        inner.state = EncoderQueueState::Configured;
+        inner.configured_format = Some((
+            support.config.sample_rate,
+            support.config.number_of_channels,
+        ));
+        let epoch = inner.epoch;
+        inner.commands.push_back(AudioEncoderCommand::Configure {
+            epoch,
+            config: support.config,
+        });
+        self.shared.changed.notify_all();
+        Ok(())
+    }
+
+    pub fn encode(&self, audio: DecodedAudioData) -> Result<(), String> {
+        let frames = audio.number_of_frames as usize;
+        let channels = audio.number_of_channels as usize;
+        if frames == 0 || frames > MAX_WEBCODECS_AUDIO_FRAMES || channels == 0 {
+            return Err(format!(
+                "invalid audio frame count {frames} or channels {channels}"
+            ));
+        }
+        let expected_samples = frames
+            .checked_mul(channels)
+            .ok_or_else(|| "audio sample count overflowed".to_string())?;
+        if audio.samples.len() != expected_samples {
+            return Err(format!(
+                "audio sample length {} does not match {frames}x{channels}",
+                audio.samples.len()
+            ));
+        }
+        let mut inner = self.shared.lock();
+        if inner.state != EncoderQueueState::Configured {
+            return Err("audio encoder must be configured before encode".to_string());
+        }
+        if let Some((rate, ch)) = inner.configured_format
+            && (audio.sample_rate != rate || audio.number_of_channels != ch)
+        {
+            return Err(format!(
+                "audio data {} Hz / {} ch does not match configured {} Hz / {} ch",
+                audio.sample_rate, audio.number_of_channels, rate, ch
+            ));
+        }
+        if inner.pending_encodes >= MAX_WEBCODECS_QUEUE_DEPTH {
+            return Err("audio encoder queue is full".to_string());
+        }
+        let epoch = inner.epoch;
+        inner.pending_encodes += 1;
+        inner
+            .commands
+            .push_back(AudioEncoderCommand::Encode { epoch, audio });
+        self.shared.changed.notify_all();
+        Ok(())
+    }
+
+    pub fn flush(&self) -> Result<u64, String> {
+        let mut inner = self.shared.lock();
+        if inner.state != EncoderQueueState::Configured {
+            return Err("audio encoder must be configured before flush".to_string());
+        }
+        let token = inner.next_flush_token;
+        inner.next_flush_token = inner.next_flush_token.saturating_add(1);
+        let epoch = inner.epoch;
+        inner
+            .commands
+            .push_back(AudioEncoderCommand::Flush { epoch, token });
+        self.shared.changed.notify_all();
+        Ok(token)
+    }
+
+    pub fn wait_flush(&self, token: u64, timeout: std::time::Duration) -> Result<(), String> {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut inner = self.shared.lock();
+        let start_epoch = inner.epoch;
+        loop {
+            if let Some(error) = &inner.error {
+                return Err(error.clone());
+            }
+            if inner.completed_flush >= token {
+                return Ok(());
+            }
+            if inner.state == EncoderQueueState::Closed {
+                return Err("audio encoder closed during flush".to_string());
+            }
+            if inner.epoch != start_epoch {
+                return Err("audio encoder was reset during flush".to_string());
+            }
+            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return Err("audio encoder flush timed out".to_string());
+            };
+            let (guard, timed_out) = self
+                .shared
+                .changed
+                .wait_timeout(inner, remaining)
+                .unwrap_or_else(PoisonError::into_inner);
+            inner = guard;
+            if timed_out.timed_out() && inner.completed_flush < token {
+                if let Some(error) = &inner.error {
+                    return Err(error.clone());
+                }
+                return Err("audio encoder flush timed out".to_string());
+            }
+        }
+    }
+
+    pub fn reset(&self) -> Result<(), String> {
+        let mut inner = self.shared.lock();
+        if inner.state == EncoderQueueState::Closed {
+            return Err("audio encoder is closed".to_string());
+        }
+        inner.epoch = inner.epoch.wrapping_add(1);
+        inner.state = EncoderQueueState::Unconfigured;
+        inner.configured_format = None;
+        inner.dropped_on_reset = inner
+            .dropped_on_reset
+            .saturating_add((inner.pending_encodes + inner.outputs.len()) as u64);
+        inner.pending_encodes = 0;
+        inner.outputs.clear();
+        inner.commands.clear();
+        inner.commands.push_back(AudioEncoderCommand::Reset);
+        self.shared.changed.notify_all();
+        Ok(())
+    }
+
+    pub fn close(&self) {
+        let mut inner = self.shared.lock();
+        inner.epoch = inner.epoch.wrapping_add(1);
+        inner.state = EncoderQueueState::Closed;
+        inner.closed = true;
+        inner.configured_format = None;
+        inner.pending_encodes = 0;
+        inner.outputs.clear();
+        inner.commands.clear();
+        self.shared.changed.notify_all();
+    }
+
+    pub fn take_packet(&self) -> Option<EncodedAudioPacket> {
+        self.shared.lock().outputs.pop_front()
+    }
+
+    pub fn drain_packets(&self) -> Vec<EncodedAudioPacket> {
+        self.shared.lock().outputs.drain(..).collect()
+    }
+
+    pub fn take_error(&self) -> Option<String> {
+        self.shared.lock().error.take()
+    }
+}
+
+impl Drop for AudioEncoderHost {
+    fn drop(&mut self) {
+        self.close();
+        if let Some(handle) = self
+            .worker
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            && handle.thread().id() != std::thread::current().id()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn run_audio_encoder_worker(
+    encoder: &dyn MediaEncoder,
+    shared: &AudioEncoderQueueShared,
+    waker: &Option<Waker>,
+) {
+    let wake = || {
+        if let Some(waker) = waker {
+            waker();
+        }
+    };
+    let mut active: Option<Box<dyn AudioPacketEncoder>> = None;
+    loop {
+        let command = {
+            let mut inner = shared.lock();
+            while !inner.closed && inner.commands.is_empty() {
+                inner = shared
+                    .changed
+                    .wait(inner)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+            if inner.closed {
+                return;
+            }
+            inner.commands.pop_front()
+        };
+        let Some(command) = command else {
+            continue;
+        };
+        match command {
+            AudioEncoderCommand::Configure { epoch, config } => {
+                if shared.lock().epoch != epoch {
+                    continue;
+                }
+                let opened = encoder.open_audio_encoder(&config);
+                let mut inner = shared.lock();
+                if inner.closed {
+                    return;
+                }
+                if inner.epoch != epoch {
+                    continue;
+                }
+                match opened {
+                    Ok(packet_encoder) => active = Some(packet_encoder),
+                    Err(error) => {
+                        fail_audio_encoder_queue(&mut inner, error);
+                        shared.changed.notify_all();
+                        drop(inner);
+                        wake();
+                        return;
+                    }
+                }
+            }
+            AudioEncoderCommand::Encode { epoch, audio } => {
+                if shared.lock().epoch != epoch {
+                    continue;
+                }
+                let encoded = match active.as_mut() {
+                    Some(packet_encoder) => packet_encoder.encode(&audio),
+                    None => Err("audio encoder is not configured".to_string()),
+                };
+                let mut inner = shared.lock();
+                if inner.closed {
+                    return;
+                }
+                if inner.epoch != epoch {
+                    if let Ok(packets) = encoded {
+                        inner.dropped_on_reset =
+                            inner.dropped_on_reset.saturating_add(packets.len() as u64);
+                    }
+                    continue;
+                }
+                inner.pending_encodes = inner.pending_encodes.saturating_sub(1);
+                match encoded {
+                    Ok(packets) => {
+                        let produced = packets.len() as u64;
+                        inner.encoded_chunks = inner.encoded_chunks.saturating_add(produced);
+                        inner.outputs.extend(packets);
+                        shared.changed.notify_all();
+                        drop(inner);
+                        if produced > 0 {
+                            wake();
+                        }
+                    }
+                    Err(error) => {
+                        fail_audio_encoder_queue(&mut inner, error);
+                        shared.changed.notify_all();
+                        drop(inner);
+                        wake();
+                        return;
+                    }
+                }
+            }
+            AudioEncoderCommand::Flush { epoch, token } => {
+                if shared.lock().epoch != epoch {
+                    continue;
+                }
+                let flushed = match active.as_mut() {
+                    Some(packet_encoder) => packet_encoder.flush(),
+                    None => Ok(Vec::new()),
+                };
+                let mut inner = shared.lock();
+                if inner.closed {
+                    return;
+                }
+                if inner.epoch != epoch {
+                    if let Ok(packets) = flushed {
+                        inner.dropped_on_reset =
+                            inner.dropped_on_reset.saturating_add(packets.len() as u64);
+                    }
+                    continue;
+                }
+                match flushed {
+                    Ok(packets) => {
+                        inner.encoded_chunks =
+                            inner.encoded_chunks.saturating_add(packets.len() as u64);
+                        inner.outputs.extend(packets);
+                        inner.completed_flush = inner.completed_flush.max(token);
+                        shared.changed.notify_all();
+                        drop(inner);
+                        wake();
+                    }
+                    Err(error) => {
+                        fail_audio_encoder_queue(&mut inner, error);
+                        shared.changed.notify_all();
+                        drop(inner);
+                        wake();
+                        return;
+                    }
+                }
+            }
+            AudioEncoderCommand::Reset => {
+                if let Some(packet_encoder) = active.as_mut() {
+                    let _ = packet_encoder.reset();
+                }
+                active = None;
+            }
+        }
+    }
+}
+
+fn fail_audio_encoder_queue(inner: &mut AudioEncoderQueueInner, error: String) {
+    inner.error = Some(error);
+    inner.state = EncoderQueueState::Closed;
+    inner.closed = true;
+    inner.configured_format = None;
+    inner.pending_encodes = 0;
+    inner.commands.clear();
+}
+
 pub trait VideoReader: Send {
     fn info(&self) -> MediaInfo;
     // moves to the key frame at or before seconds
@@ -2745,5 +3888,324 @@ mod tests {
         assert_eq!(failing.state(), DecoderQueueState::Closed);
         assert!(failing.take_error().is_some_and(|e| e.contains("corrupt")));
         assert!(failing.reset().is_err());
+    }
+
+    struct MockVideoEncoder {
+        matrix: CodecCapabilityMatrix,
+        fail_on_ts: Option<i64>,
+    }
+
+    struct MockVideoPacketEncoder {
+        codec: String,
+        width: u32,
+        height: u32,
+        emitted_config: bool,
+        fail_on_ts: Option<i64>,
+    }
+
+    impl VideoPacketEncoder for MockVideoPacketEncoder {
+        fn encode(
+            &mut self,
+            frame: &VideoFrame,
+            timestamp_us: i64,
+            duration_us: Option<u64>,
+            options: VideoEncodeOptions,
+        ) -> Result<Vec<EncodedVideoPacket>, String> {
+            if self.fail_on_ts == Some(timestamp_us) {
+                return Err("mock video encode failure".to_string());
+            }
+            let kind = if !self.emitted_config || options.key_frame {
+                EncodedChunkKind::Key
+            } else {
+                EncodedChunkKind::Delta
+            };
+            let decoder_config = if !self.emitted_config {
+                self.emitted_config = true;
+                Some(VideoDecoderConfig {
+                    codec: self.codec.clone(),
+                    coded_width: Some(self.width),
+                    coded_height: Some(self.height),
+                    description: None,
+                    hardware_acceleration: HardwareAcceleration::NoPreference,
+                    optimize_for_latency: true,
+                })
+            } else {
+                None
+            };
+            Ok(vec![EncodedVideoPacket {
+                chunk: EncodedVideoChunk {
+                    kind,
+                    timestamp_us,
+                    duration_us,
+                    data: MediaBytes::from(vec![frame.bgra[0], frame.bgra[1], frame.bgra[2], 1]),
+                },
+                decoder_config,
+            }])
+        }
+
+        fn flush(&mut self) -> Result<Vec<EncodedVideoPacket>, String> {
+            Ok(Vec::new())
+        }
+
+        fn reset(&mut self) -> Result<(), String> {
+            self.emitted_config = false;
+            Ok(())
+        }
+    }
+
+    struct MockAudioPacketEncoder {
+        config: AudioEncoderConfig,
+        emitted_config: bool,
+        fail_on_ts: Option<i64>,
+    }
+
+    impl AudioPacketEncoder for MockAudioPacketEncoder {
+        fn encode(&mut self, audio: &DecodedAudioData) -> Result<Vec<EncodedAudioPacket>, String> {
+            if self.fail_on_ts == Some(audio.timestamp_us) {
+                return Err("mock audio encode failure".to_string());
+            }
+            let decoder_config = if !self.emitted_config {
+                self.emitted_config = true;
+                Some(AudioDecoderConfig::new(
+                    self.config.codec.clone(),
+                    self.config.sample_rate,
+                    self.config.number_of_channels,
+                ))
+            } else {
+                None
+            };
+            let peak = audio
+                .samples
+                .iter()
+                .fold(0.0f32, |acc, &s| acc.max(s.abs()));
+            Ok(vec![EncodedAudioPacket {
+                chunk: EncodedAudioChunk {
+                    kind: EncodedChunkKind::Key,
+                    timestamp_us: audio.timestamp_us,
+                    duration_us: Some(audio.duration_us),
+                    data: MediaBytes::from(vec![(peak.clamp(0.0, 1.0) * 255.0) as u8, 0xaa]),
+                },
+                decoder_config,
+            }])
+        }
+
+        fn flush(&mut self) -> Result<Vec<EncodedAudioPacket>, String> {
+            Ok(Vec::new())
+        }
+
+        fn reset(&mut self) -> Result<(), String> {
+            self.emitted_config = false;
+            Ok(())
+        }
+    }
+
+    impl MediaEncoder for MockVideoEncoder {
+        fn encoder_capability_matrix(&self) -> CodecCapabilityMatrix {
+            self.matrix
+        }
+
+        fn open_video_encoder(
+            &self,
+            config: &VideoEncoderConfig,
+        ) -> Result<Box<dyn VideoPacketEncoder>, String> {
+            Ok(Box::new(MockVideoPacketEncoder {
+                codec: config.codec.clone(),
+                width: config.width,
+                height: config.height,
+                emitted_config: false,
+                fail_on_ts: self.fail_on_ts,
+            }))
+        }
+
+        fn open_audio_encoder(
+            &self,
+            config: &AudioEncoderConfig,
+        ) -> Result<Box<dyn AudioPacketEncoder>, String> {
+            Ok(Box::new(MockAudioPacketEncoder {
+                config: config.clone(),
+                emitted_config: false,
+                fail_on_ts: self.fail_on_ts,
+            }))
+        }
+    }
+
+    #[test]
+    fn video_and_audio_encoder_hosts_enforce_state_keyframes_and_epoch_reset() {
+        let matrix = CodecCapabilityMatrix {
+            h264: CodecCapabilityDetail {
+                software: true,
+                hardware: true,
+            },
+            aac: CodecCapabilityDetail {
+                software: true,
+                hardware: false,
+            },
+            opus: CodecCapabilityDetail {
+                software: true,
+                hardware: false,
+            },
+            ..CodecCapabilityMatrix::default()
+        };
+        let host = Arc::new(MockVideoEncoder {
+            matrix,
+            fail_on_ts: None,
+        });
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_clone = wakes.clone();
+        let waker: Waker = Arc::new(move || {
+            wakes_clone.fetch_add(1, Ordering::Relaxed);
+        });
+
+        let video = VideoEncoderHost::new(host.clone(), Some(waker.clone()));
+        assert_eq!(video.state(), EncoderQueueState::Unconfigured);
+        assert!(
+            video
+                .is_config_supported(&VideoEncoderConfig::new("avc1.42e01e", 64, 64))
+                .supported
+        );
+        // odd dimensions are rejected for yuv420 codecs
+        assert!(
+            !video
+                .is_config_supported(&VideoEncoderConfig::new("avc1.42e01e", 63, 64))
+                .supported
+        );
+        assert!(
+            !video
+                .is_config_supported(&VideoEncoderConfig::new("unknown-codec", 64, 64))
+                .supported
+        );
+
+        let make_frame = |w: u32, h: u32, fill: u8| VideoFrame {
+            time: 0.0,
+            width: w,
+            height: h,
+            bgra: vec![fill; (w * h * 4) as usize],
+            surface: None,
+        };
+        assert!(
+            video
+                .encode(
+                    make_frame(16, 16, 10),
+                    0,
+                    Some(33_333),
+                    VideoEncodeOptions::default()
+                )
+                .is_err()
+        );
+        video
+            .configure(VideoEncoderConfig::new("avc1.42e01e", 16, 16))
+            .expect("configure video encoder");
+        assert!(
+            video
+                .encode(
+                    make_frame(32, 16, 10),
+                    0,
+                    Some(33_333),
+                    VideoEncodeOptions::default()
+                )
+                .is_err()
+        );
+        video
+            .encode(
+                make_frame(16, 16, 40),
+                0,
+                Some(33_333),
+                VideoEncodeOptions { key_frame: true },
+            )
+            .expect("encode frame 0");
+        video
+            .encode(
+                make_frame(16, 16, 80),
+                33_333,
+                Some(33_333),
+                VideoEncodeOptions { key_frame: false },
+            )
+            .expect("encode frame 1");
+        video
+            .encode(
+                make_frame(16, 16, 120),
+                66_666,
+                Some(33_333),
+                VideoEncodeOptions { key_frame: true },
+            )
+            .expect("encode frame 2 forced keyframe");
+        let token = video.flush().expect("flush video");
+        video
+            .wait_flush(token, std::time::Duration::from_secs(2))
+            .expect("wait video flush");
+        let packets = video.drain_packets();
+        assert_eq!(packets.len(), 3);
+        assert_eq!(packets[0].chunk.kind, EncodedChunkKind::Key);
+        assert!(packets[0].decoder_config.is_some());
+        assert_eq!(packets[1].chunk.kind, EncodedChunkKind::Delta);
+        assert_eq!(packets[2].chunk.kind, EncodedChunkKind::Key);
+        assert_eq!(video.metrics().encoded_chunks, 3);
+
+        video.reset().expect("reset video encoder");
+        assert_eq!(video.state(), EncoderQueueState::Unconfigured);
+        video.close();
+        assert_eq!(video.state(), EncoderQueueState::Closed);
+        assert!(video.reset().is_err());
+
+        let audio = AudioEncoderHost::new(host, Some(waker));
+        assert!(
+            audio
+                .is_config_supported(&AudioEncoderConfig::new("mp4a.40.2", 48_000, 2))
+                .supported
+        );
+        assert!(
+            audio
+                .is_config_supported(&AudioEncoderConfig::new("opus", 48_000, 2))
+                .supported
+        );
+        assert!(
+            !audio
+                .is_config_supported(&AudioEncoderConfig::new("mp4a.40.2", 100, 2))
+                .supported
+        );
+        audio
+            .configure(AudioEncoderConfig::new("mp4a.40.2", 48_000, 2))
+            .expect("configure audio encoder");
+        // mismatched channel count rejected before enqueue
+        let wrong_ch = DecodedAudioData::from_interleaved(0, 48_000, 1, vec![0.5; 64]);
+        assert!(audio.encode(wrong_ch).is_err());
+        let pcm = DecodedAudioData::from_interleaved(0, 48_000, 2, vec![0.5; 256]);
+        audio.encode(pcm).expect("encode audio chunk");
+        let atoken = audio.flush().expect("flush audio");
+        audio
+            .wait_flush(atoken, std::time::Duration::from_secs(2))
+            .expect("wait audio flush");
+        let apackets = audio.drain_packets();
+        assert_eq!(apackets.len(), 1);
+        assert!(apackets[0].decoder_config.is_some());
+        assert!(wakes.load(Ordering::Relaxed) >= 4);
+
+        // worker error transitions encoder to closed and surfaces through take_error
+        let failing = VideoEncoderHost::new(
+            Arc::new(MockVideoEncoder {
+                matrix,
+                fail_on_ts: Some(33_333),
+            }),
+            None,
+        );
+        failing
+            .configure(VideoEncoderConfig::new("avc1.42e01e", 16, 16))
+            .expect("configure failing encoder");
+        failing
+            .encode(
+                make_frame(16, 16, 1),
+                33_333,
+                Some(33_333),
+                VideoEncodeOptions::default(),
+            )
+            .expect("enqueue failing frame");
+        let ftok = failing.flush().expect("flush failing");
+        assert!(
+            failing
+                .wait_flush(ftok, std::time::Duration::from_secs(2))
+                .is_err()
+        );
+        assert_eq!(failing.state(), EncoderQueueState::Closed);
+        assert!(failing.take_error().is_some_and(|e| e.contains("failure")));
     }
 }

@@ -21,6 +21,7 @@ mod a11y;
 mod automation;
 pub mod gpu;
 pub mod image_decoder;
+pub mod pdf;
 #[cfg(all(target_os = "windows", feature = "windowed"))]
 pub(crate) mod uia;
 
@@ -40,6 +41,7 @@ pub use gpu::{
 pub use image_decoder::{
     DecodedImageFrame, HostImageDecoder, ImageDecodeOptions, ImageDecoderConfig, ImageTrackInfo,
 };
+pub use pdf::encode_pdf;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PointerButton {
@@ -534,6 +536,19 @@ pub struct EngineHost {
     smooth_scroll: Option<SmoothScroll>,
     // bitmask matching w3c mouse event buttons (1=primary, 2=secondary, 4=auxiliary)
     pointer_buttons: u8,
+    // original viewport/scale/display saved before cdp Emulation.setDeviceMetricsOverride
+    emulated_metrics: Option<EmulatedMetrics>,
+    // active touch points tracked across cdp Input.dispatchTouchEvent sequences
+    active_touches: Vec<crate::navigation::TouchEventPoint>,
+    touch_tap_start: Option<(i64, f32, f32)>,
+    touch_prevented: bool,
+}
+
+#[derive(Clone, Copy)]
+struct EmulatedMetrics {
+    viewport: Size,
+    scale: f32,
+    display: Option<((f32, f32), [f32; 4])>,
 }
 
 #[derive(Clone, Copy)]
@@ -1403,6 +1418,10 @@ impl EngineHost {
             planes: false,
             smooth_scroll: None,
             pointer_buttons: 0,
+            emulated_metrics: None,
+            active_touches: Vec::new(),
+            touch_tap_start: None,
+            touch_prevented: false,
         }
     }
 
@@ -1440,6 +1459,9 @@ impl EngineHost {
 
     pub fn navigate(&mut self, url: &str) -> Result<NavigationStatus, NavigationError> {
         self.smooth_scroll = None;
+        self.active_touches.clear();
+        self.touch_tap_start = None;
+        self.touch_prevented = false;
         let status = self.browser.navigate(url)?;
         self.browser.sample_transitions(self.viewport)?;
         self.dirty = true;
@@ -1454,6 +1476,9 @@ impl EngineHost {
 
     pub fn go(&mut self, delta: isize) -> Result<bool, NavigationError> {
         self.smooth_scroll = None;
+        self.active_touches.clear();
+        self.touch_tap_start = None;
+        self.touch_prevented = false;
         let handled = self.browser.go(delta)?;
         self.dirty |= handled;
         Ok(handled)

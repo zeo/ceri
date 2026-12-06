@@ -6352,6 +6352,7 @@ mod tests {
                 format: GpuTextureFormat::Rgba8Unorm,
                 usage: GpuTextureUsage::RENDER_ATTACHMENT | GpuTextureUsage::COPY_SRC,
                 dimension: GpuTextureDimension::D2,
+                sample_count: 1,
             })
             .expect("rt");
         let shader = device
@@ -6369,12 +6370,14 @@ mod tests {
                 topology: GpuPrimitiveTopology::TriangleList,
                 blend: GpuBlendState::Replace,
                 depth_stencil: None,
+                sample_count: 1,
             })
             .expect("pipeline");
         let mut enc = device.create_command_encoder();
         {
             let mut pass = enc.begin_render_pass(GpuRenderPassColorAttachment {
                 texture: rt,
+                resolve_target: None,
                 load_op: GpuLoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
                 store_op: GpuStoreOp::Store,
             });
