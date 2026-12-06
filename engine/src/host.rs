@@ -22,8 +22,7 @@ mod automation;
 #[cfg(all(target_os = "windows", feature = "windowed"))]
 pub(crate) mod uia;
 
-#[cfg(all(target_os = "windows", feature = "windowed"))]
-pub(crate) use a11y::SharedAccessibility;
+pub use a11y::{A11yNode, AccessibilityAction, AccessibilitySnapshot, SharedAccessibility, Toggle};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PointerButton {
@@ -284,17 +283,9 @@ pub(crate) enum EngineWorkerCommand {
     Accessibility {
         request_id: u64,
     },
-    #[cfg_attr(
-        not(all(target_os = "windows", feature = "windowed")),
-        allow(dead_code)
-    )]
     AccessibilitySnapshot {
         reply: SyncSender<Option<Arc<a11y::AccessibilitySnapshot>>>,
     },
-    #[cfg_attr(
-        not(all(target_os = "windows", feature = "windowed")),
-        allow(dead_code)
-    )]
     AccessibilityAction(a11y::AccessibilityAction),
     NavigationFailure {
         request_id: u64,
@@ -316,10 +307,6 @@ pub struct EngineWorker {
     next_request_id: u64,
     // the window's entry in the devtools target list, while devtools are served
     _devtools: Option<crate::devtools::Registration>,
-    #[cfg_attr(
-        not(all(target_os = "windows", feature = "windowed")),
-        allow(dead_code)
-    )]
     accessibility: Arc<a11y::SharedAccessibility>,
 }
 
@@ -505,8 +492,7 @@ impl EngineWorker {
         self.queue(EngineWorkerCommand::Planes)
     }
 
-    #[cfg(all(target_os = "windows", feature = "windowed"))]
-    pub(crate) fn accessibility(&self) -> Arc<SharedAccessibility> {
+    pub fn accessibility(&self) -> Arc<SharedAccessibility> {
         self.accessibility.clone()
     }
 

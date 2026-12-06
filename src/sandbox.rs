@@ -1,7 +1,11 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt;
+use std::fs::File;
 use std::path::PathBuf;
+
+pub const IPC_READ_ENV: &str = "CERI_IPC_READ";
+pub const IPC_WRITE_ENV: &str = "CERI_IPC_WRITE";
 
 // windows job object limit flags from winnt.h
 const JOB_OBJECT_LIMIT_ACTIVE_PROCESS: u32 = 0x0000_0008;
@@ -314,6 +318,7 @@ pub struct RestrictedTokenConfig {
     pub lua_token: bool,
     pub write_restricted: bool,
     pub restrict_to_restricted_code_sid: bool,
+    pub low_integrity: bool,
 }
 
 impl RestrictedTokenConfig {
@@ -324,6 +329,33 @@ impl RestrictedTokenConfig {
             lua_token: true,
             write_restricted: false,
             restrict_to_restricted_code_sid: true,
+            low_integrity: true,
+        }
+    }
+
+    // strips privileges, turns admin sids deny-only, and lowers integrity to low without
+    // requiring a restricted-code acl on the executable path
+    pub const fn low_integrity_worker() -> Self {
+        Self {
+            disable_max_privilege: true,
+            sandbox_inert: false,
+            lua_token: true,
+            write_restricted: false,
+            restrict_to_restricted_code_sid: false,
+            low_integrity: true,
+        }
+    }
+
+    // initial spawn token for two-stage workers that link user32.dll: strips privileges and
+    // admin sids at CreateProcessAsUserW, then lowers to low integrity post-init before page load
+    pub const fn worker_initial_token() -> Self {
+        Self {
+            disable_max_privilege: true,
+            sandbox_inert: false,
+            lua_token: true,
+            write_restricted: false,
+            restrict_to_restricted_code_sid: false,
+            low_integrity: false,
         }
     }
 
@@ -565,10 +597,131 @@ impl SeccompFilter {
     }
 }
 
+// second-stage linux seccomp policy installed by a renderer worker after exec and ipc fd open;
+// denies process spawning, tracing, namespace/mount escapes, and raw network sockets with eperm
+pub fn renderer_seccomp_filter() -> Result<SeccompFilter, SandboxError> {
+    const EPERM: u16 = 1;
+    let arch = SeccompArch::current().ok_or_else(|| {
+        SandboxError::new(
+            "seccomp_arch",
+            "unsupported target architecture for seccomp",
+        )
+    })?;
+    let denied: &[u32] = match arch {
+        SeccompArch::X86_64 => &[
+            41,  // socket
+            42,  // connect
+            43,  // accept
+            49,  // bind
+            50,  // listen
+            57,  // fork
+            58,  // vfork
+            59,  // execve
+            101, // ptrace
+            155, // pivot_root
+            161, // chroot
+            165, // mount
+            166, // umount2
+            167, // swapon
+            168, // swapoff
+            169, // reboot
+            175, // init_module
+            176, // delete_module
+            246, // kexec_load
+            272, // unshare
+            288, // accept4
+            308, // setns
+            313, // finit_module
+            321, // bpf
+            322, // execveat
+        ],
+        SeccompArch::Aarch64 => &[
+            39,  // umount2
+            40,  // mount
+            41,  // pivot_root
+            51,  // chroot
+            97,  // unshare
+            104, // kexec_load
+            105, // init_module
+            106, // delete_module
+            117, // ptrace
+            142, // reboot
+            198, // socket
+            200, // bind
+            201, // listen
+            202, // accept
+            203, // connect
+            221, // execve
+            224, // swapon
+            225, // swapoff
+            242, // accept4
+            268, // setns
+            273, // finit_module
+            280, // bpf
+            281, // execveat
+        ],
+    };
+    let mut filter = SeccompFilter::new(arch, SeccompAction::Allow);
+    for &nr in denied {
+        filter = filter.rule(nr, SeccompAction::Errno(EPERM));
+    }
+    Ok(filter)
+}
+
+// opens the inherited ipc pipe pair passed by SandboxedCommand::ipc_pipes(true)
+pub fn open_inherited_ipc() -> Result<(File, File), SandboxError> {
+    let read_raw = std::env::var(IPC_READ_ENV)
+        .map_err(|_| SandboxError::new("open_ipc", format!("{IPC_READ_ENV} is not set")))?;
+    let write_raw = std::env::var(IPC_WRITE_ENV)
+        .map_err(|_| SandboxError::new("open_ipc", format!("{IPC_WRITE_ENV} is not set")))?;
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::ffi::c_void;
+        use std::os::windows::io::FromRawHandle;
+
+        let parse = |text: &str, name: &str| -> Result<*mut c_void, SandboxError> {
+            let val = text
+                .parse::<usize>()
+                .map_err(|_| SandboxError::new("open_ipc", format!("invalid {name} handle")))?;
+            if val == 0 || val == usize::MAX {
+                return Err(SandboxError::new("open_ipc", format!("null {name} handle")));
+            }
+            Ok(val as *mut c_void)
+        };
+        let r = parse(&read_raw, IPC_READ_ENV)?;
+        let w = parse(&write_raw, IPC_WRITE_ENV)?;
+        // safety: parent explicitly inherited these anonymous pipe handles via handle list
+        Ok(unsafe { (File::from_raw_handle(r), File::from_raw_handle(w)) })
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::fd::FromRawFd;
+
+        let parse = |text: &str, name: &str| -> Result<i32, SandboxError> {
+            let fd = text
+                .parse::<i32>()
+                .map_err(|_| SandboxError::new("open_ipc", format!("invalid {name} fd")))?;
+            if fd < 0 {
+                return Err(SandboxError::new("open_ipc", format!("negative {name} fd")));
+            }
+            Ok(fd)
+        };
+        let r = parse(&read_raw, IPC_READ_ENV)?;
+        let w = parse(&write_raw, IPC_WRITE_ENV)?;
+        // safety: parent cleared fd_cloexec on these anonymous pipe fds exclusively for this child
+        Ok(unsafe { (File::from_raw_fd(r), File::from_raw_fd(w)) })
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct SandboxedCommand {
     program: OsString,
     args: Vec<OsString>,
+    envs: Vec<(OsString, OsString)>,
+    clear_env: bool,
+    ipc_pipes: bool,
     current_dir: Option<PathBuf>,
     job_limits: Option<JobLimits>,
     mitigations: Option<MitigationPolicy>,
@@ -584,6 +737,9 @@ impl SandboxedCommand {
         Self {
             program: program.into(),
             args: Vec::new(),
+            envs: Vec::new(),
+            clear_env: false,
+            ipc_pipes: false,
             current_dir: None,
             job_limits: None,
             mitigations: None,
@@ -608,6 +764,33 @@ impl SandboxedCommand {
         for arg in args {
             self.args.push(arg.into());
         }
+        self
+    }
+
+    pub fn env(&mut self, key: impl Into<OsString>, value: impl Into<OsString>) -> &mut Self {
+        self.envs.push((key.into(), value.into()));
+        self
+    }
+
+    pub fn envs<I, K, V>(&mut self, vars: I) -> &mut Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<OsString>,
+        V: Into<OsString>,
+    {
+        for (key, value) in vars {
+            self.envs.push((key.into(), value.into()));
+        }
+        self
+    }
+
+    pub fn clear_env(&mut self, clear: bool) -> &mut Self {
+        self.clear_env = clear;
+        self
+    }
+
+    pub fn ipc_pipes(&mut self, enabled: bool) -> &mut Self {
+        self.ipc_pipes = enabled;
         self
     }
 
@@ -641,6 +824,8 @@ impl SandboxedCommand {
         self
     }
 
+    // linux resets PR_SET_DUMPABLE to 1 on execve of non-setuid binaries so workers must also
+    // call set_dumpable(false) after exec
     pub fn dumpable(&mut self, dumpable: bool) -> &mut Self {
         self.dumpable = Some(dumpable);
         self
@@ -651,7 +836,48 @@ impl SandboxedCommand {
         self
     }
 
+    fn validate(&self) -> Result<(), SandboxError> {
+        if self.program.is_empty() || os_str_contains_nul(&self.program) {
+            return Err(SandboxError::new(
+                "validate_args",
+                "program path is empty or contains embedded NUL",
+            ));
+        }
+        for arg in &self.args {
+            if os_str_contains_nul(arg) {
+                return Err(SandboxError::new(
+                    "validate_args",
+                    "command argument contains embedded NUL",
+                ));
+            }
+        }
+        if let Some(dir) = &self.current_dir
+            && os_str_contains_nul(dir.as_os_str())
+        {
+            return Err(SandboxError::new(
+                "validate_args",
+                "current_dir contains embedded NUL",
+            ));
+        }
+        for (key, value) in &self.envs {
+            if key.is_empty() || os_str_contains_nul(key) || os_str_contains_eq(key) {
+                return Err(SandboxError::new(
+                    "validate_args",
+                    "environment key is empty or contains NUL or '='",
+                ));
+            }
+            if os_str_contains_nul(value) {
+                return Err(SandboxError::new(
+                    "validate_args",
+                    "environment value contains embedded NUL",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn spawn(&self) -> Result<SandboxedChild, SandboxError> {
+        self.validate()?;
         #[cfg(target_os = "windows")]
         {
             win::spawn_sandboxed(self)
@@ -664,14 +890,54 @@ impl SandboxedCommand {
         {
             let mut cmd = std::process::Command::new(&self.program);
             cmd.args(&self.args);
+            if self.clear_env {
+                cmd.env_clear();
+            }
+            for (k, v) in &self.envs {
+                cmd.env(k, v);
+            }
             if let Some(dir) = &self.current_dir {
                 cmd.current_dir(dir);
             }
             let child = cmd
                 .spawn()
                 .map_err(|error| SandboxError::new("spawn", error.to_string()))?;
-            Ok(SandboxedChild { child })
+            Ok(SandboxedChild { child, ipc: None })
         }
+    }
+}
+
+fn os_str_contains_nul(s: &std::ffi::OsStr) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        s.encode_wide().any(|u| u == 0)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        s.as_bytes().contains(&0)
+    }
+    #[cfg(not(any(target_os = "windows", unix)))]
+    {
+        s.to_string_lossy().contains('\0')
+    }
+}
+
+fn os_str_contains_eq(s: &std::ffi::OsStr) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        s.encode_wide().any(|u| u == b'=' as u16)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        s.as_bytes().contains(&b'=')
+    }
+    #[cfg(not(any(target_os = "windows", unix)))]
+    {
+        s.to_string_lossy().contains('=')
     }
 }
 
@@ -725,12 +991,25 @@ fn build_windows_command_line(program: &std::ffi::OsStr, args: &[OsString]) -> S
 #[cfg(not(any(target_os = "windows", target_os = "linux")))]
 pub struct SandboxedChild {
     child: std::process::Child,
+    ipc: Option<(File, File)>,
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "linux")))]
 impl SandboxedChild {
     pub fn id(&self) -> u32 {
         self.child.id()
+    }
+
+    pub fn take_ipc(&mut self) -> Option<(File, File)> {
+        self.ipc.take()
+    }
+
+    pub fn try_wait(&mut self) -> Result<Option<i32>, SandboxError> {
+        let status = self
+            .child
+            .try_wait()
+            .map_err(|error| SandboxError::new("try_wait", error.to_string()))?;
+        Ok(status.map(|s| s.code().unwrap_or(-1)))
     }
 
     pub fn wait(&mut self) -> Result<i32, SandboxError> {
@@ -753,24 +1032,31 @@ mod win {
     use super::*;
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::FromRawHandle;
     use std::sync::OnceLock;
-    use windows::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, WAIT_OBJECT_0};
+    use windows::Win32::Foundation::{
+        CloseHandle, GetLastError, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation,
+        WAIT_OBJECT_0, WAIT_TIMEOUT,
+    };
     use windows::Win32::Security::{
-        CREATE_RESTRICTED_TOKEN_FLAGS, CreateRestrictedToken, CreateWellKnownSid,
-        IsTokenRestricted, PSID, SID_AND_ATTRIBUTES, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE,
-        TOKEN_QUERY, WinRestrictedCodeSid,
+        CREATE_RESTRICTED_TOKEN_FLAGS, CreateRestrictedToken, CreateWellKnownSid, GetLengthSid,
+        GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, IsTokenRestricted, PSID,
+        SECURITY_ATTRIBUTES, SID_AND_ATTRIBUTES, SetTokenInformation, TOKEN_ADJUST_DEFAULT,
+        TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+        TokenIntegrityLevel, WinLowLabelSid, WinRestrictedCodeSid,
     };
     use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    use windows::Win32::System::Pipes::CreatePipe;
     use windows::Win32::System::Threading::{
-        CREATE_SUSPENDED, CreateProcessAsUserW, CreateProcessW, DETACHED_PROCESS,
-        DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
-        GetExitCodeProcess, GetProcessMitigationPolicy, INFINITE,
+        CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, CreateProcessW,
+        DETACHED_PROCESS, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
+        GetCurrentProcess, GetExitCodeProcess, GetProcessMitigationPolicy, INFINITE,
         InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, OpenProcessToken,
-        PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY, PROCESS_INFORMATION, PROCESS_MITIGATION_POLICY,
-        ProcessChildProcessPolicy, ProcessDynamicCodePolicy, ProcessExtensionPointDisablePolicy,
-        ProcessImageLoadPolicy, ProcessStrictHandleCheckPolicy, ResumeThread, STARTUPINFOEXW,
-        SetProcessMitigationPolicy, TerminateProcess, UpdateProcThreadAttribute,
-        WaitForSingleObject,
+        PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY,
+        PROCESS_INFORMATION, PROCESS_MITIGATION_POLICY, ProcessChildProcessPolicy,
+        ProcessDynamicCodePolicy, ProcessExtensionPointDisablePolicy, ProcessImageLoadPolicy,
+        ProcessStrictHandleCheckPolicy, ResumeThread, STARTUPINFOEXW, SetProcessMitigationPolicy,
+        TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
     };
     use windows::core::{PCWSTR, PWSTR, s, w};
 
@@ -780,6 +1066,130 @@ mod win {
     const JOB_OBJECT_BASIC_UI_RESTRICTIONS_CLASS: i32 = 4;
     const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
     const SECURITY_MAX_SID_SIZE: usize = 68;
+    const SE_GROUP_INTEGRITY: u32 = 0x0000_0020;
+    pub const SECURITY_MANDATORY_LOW_RID: u32 = 0x0000_1000;
+
+    #[repr(C)]
+    struct MandatoryLabelBuf {
+        label: TOKEN_MANDATORY_LABEL,
+        sid: [u32; SECURITY_MAX_SID_SIZE / 4],
+    }
+
+    fn set_token_low_integrity(token: HANDLE) -> Result<(), SandboxError> {
+        let mut buf = MandatoryLabelBuf {
+            label: TOKEN_MANDATORY_LABEL::default(),
+            sid: [0u32; SECURITY_MAX_SID_SIZE / 4],
+        };
+        let mut label_len = size_of_val(&buf.sid) as u32;
+        let psid = PSID(buf.sid.as_mut_ptr().cast());
+        // safety: buf.sid is u32-aligned and sized to SECURITY_MAX_SID_SIZE
+        unsafe { CreateWellKnownSid(WinLowLabelSid, None, Some(psid), &raw mut label_len) }
+            .map_err(|error| {
+                SandboxError::new("CreateWellKnownSid(low_label)", error.to_string())
+            })?;
+        buf.label.Label = SID_AND_ATTRIBUTES {
+            Sid: psid,
+            Attributes: SE_GROUP_INTEGRITY,
+        };
+        // safety: psid was populated by CreateWellKnownSid and sits contiguously inside buf
+        let sid_len = unsafe { GetLengthSid(psid) } as usize;
+        let total_len = (size_of::<TOKEN_MANDATORY_LABEL>() + sid_len) as u32;
+        // safety: buf holds TOKEN_MANDATORY_LABEL followed immediately by sid bytes
+        unsafe {
+            SetTokenInformation(
+                token,
+                TokenIntegrityLevel,
+                (&raw const buf).cast(),
+                total_len,
+            )
+        }
+        .map_err(|error| {
+            SandboxError::new(
+                "SetTokenInformation(TokenIntegrityLevel)",
+                error.to_string(),
+            )
+        })
+    }
+
+    // irreversibly lowers the calling process's primary token to low mandatory integrity (0x1000)
+    pub fn lower_current_process_integrity_to_low() -> Result<(), SandboxError> {
+        let mut raw = HANDLE::default();
+        // safety: current process pseudo-handle is valid and receives a new token handle
+        unsafe {
+            OpenProcessToken(
+                GetCurrentProcess(),
+                TOKEN_ADJUST_DEFAULT | TOKEN_QUERY,
+                &raw mut raw,
+            )
+        }
+        .map_err(|error| SandboxError::new("OpenProcessToken(current)", error.to_string()))?;
+        let token = OwnedHandle(raw);
+        set_token_low_integrity(token.0)?;
+        let rid = query_token_integrity_rid(token.0)?;
+        if rid != SECURITY_MANDATORY_LOW_RID {
+            return Err(SandboxError::new(
+                "SetTokenInformation(TokenIntegrityLevel)",
+                format!(
+                    "expected low integrity rid 0x{SECURITY_MANDATORY_LOW_RID:x}, got 0x{rid:x}"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn query_token_integrity_rid(token: HANDLE) -> Result<u32, SandboxError> {
+        let mut needed = 0u32;
+        // safety: probes required buffer byte length for TokenIntegrityLevel
+        let _ =
+            unsafe { GetTokenInformation(token, TokenIntegrityLevel, None, 0, &raw mut needed) };
+        if needed == 0 {
+            return Err(last_win32_error("GetTokenInformation(TokenIntegrityLevel)"));
+        }
+        let words = (needed as usize).div_ceil(size_of::<u64>());
+        let mut storage = vec![0u64; words];
+        // safety: storage is 8-byte aligned and sized to at least `needed` bytes
+        unsafe {
+            GetTokenInformation(
+                token,
+                TokenIntegrityLevel,
+                Some(storage.as_mut_ptr().cast()),
+                (storage.len() * size_of::<u64>()) as u32,
+                &raw mut needed,
+            )
+        }
+        .map_err(|error| {
+            SandboxError::new(
+                "GetTokenInformation(TokenIntegrityLevel)",
+                error.to_string(),
+            )
+        })?;
+        // safety: kernel wrote a valid TOKEN_MANDATORY_LABEL with SID into storage
+        let sid = unsafe {
+            (*storage.as_ptr().cast::<TOKEN_MANDATORY_LABEL>())
+                .Label
+                .Sid
+        };
+        // safety: sid belongs to the token label buffer which stays live across the queries
+        let count_ptr = unsafe { GetSidSubAuthorityCount(sid) };
+        if count_ptr.is_null() {
+            return Err(last_win32_error("GetSidSubAuthorityCount"));
+        }
+        // safety: count_ptr is non-null and points to the sub-authority count byte
+        let count = unsafe { *count_ptr };
+        if count == 0 {
+            return Err(SandboxError::new(
+                "GetSidSubAuthorityCount",
+                "integrity sid has zero sub-authorities",
+            ));
+        }
+        // safety: final sub-authority in a mandatory label sid holds the integrity rid
+        let rid_ptr = unsafe { GetSidSubAuthority(sid, u32::from(count - 1)) };
+        if rid_ptr.is_null() {
+            return Err(last_win32_error("GetSidSubAuthority"));
+        }
+        // safety: rid_ptr points to the valid u32 sub-authority inside storage
+        Ok(unsafe { *rid_ptr })
+    }
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
@@ -1170,7 +1580,7 @@ mod win {
             unsafe {
                 OpenProcessToken(
                     GetCurrentProcess(),
-                    TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_QUERY,
+                    TOKEN_ASSIGN_PRIMARY | TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ADJUST_DEFAULT,
                     &raw mut raw_token,
                 )
             }
@@ -1211,12 +1621,22 @@ mod win {
             }
             .map_err(|error| SandboxError::new("CreateRestrictedToken", error.to_string()))?;
 
-            Ok(Self { handle: restricted })
+            let token = Self { handle: restricted };
+
+            if config.low_integrity {
+                set_token_low_integrity(token.handle)?;
+            }
+
+            Ok(token)
         }
 
         pub fn is_restricted(&self) -> bool {
             // safety: self.handle is an owned open token handle
             unsafe { IsTokenRestricted(self.handle) }.is_ok()
+        }
+
+        pub fn integrity_rid(&self) -> Result<u32, SandboxError> {
+            query_token_integrity_rid(self.handle)
         }
 
         pub fn raw_handle(&self) -> HANDLE {
@@ -1294,9 +1714,10 @@ mod win {
         pid: u32,
         process: OwnedHandle,
         job: Option<JobObject>,
+        ipc: Option<(File, File)>,
     }
 
-    // safety: process and job handles are thread-safe windows kernel objects
+    // safety: process, job, and file handles are thread-safe windows kernel objects
     unsafe impl Send for SandboxedChild {}
 
     impl SandboxedChild {
@@ -1308,8 +1729,37 @@ mod win {
             self.job.as_ref()
         }
 
+        pub fn take_ipc(&mut self) -> Option<(File, File)> {
+            self.ipc.take()
+        }
+
         pub fn query_mitigations(&self) -> Result<MitigationStatus, SandboxError> {
             query_mitigations_for_handle(self.process.0)
+        }
+
+        pub fn integrity_rid(&self) -> Result<u32, SandboxError> {
+            let mut raw = HANDLE::default();
+            // safety: self.process.0 is an owned process handle with query access
+            unsafe { OpenProcessToken(self.process.0, TOKEN_QUERY, &raw mut raw) }
+                .map_err(|error| SandboxError::new("OpenProcessToken(child)", error.to_string()))?;
+            let token = OwnedHandle(raw);
+            query_token_integrity_rid(token.0)
+        }
+
+        pub fn try_wait(&mut self) -> Result<Option<i32>, SandboxError> {
+            // safety: self.process.0 is an owned open process handle
+            let wait = unsafe { WaitForSingleObject(self.process.0, 0) };
+            if wait == WAIT_TIMEOUT {
+                return Ok(None);
+            }
+            if wait != WAIT_OBJECT_0 {
+                return Err(last_win32_error("WaitForSingleObject"));
+            }
+            let mut code = 0u32;
+            // safety: process has exited and code receives the exit status
+            unsafe { GetExitCodeProcess(self.process.0, &raw mut code) }
+                .map_err(|error| SandboxError::new("GetExitCodeProcess", error.to_string()))?;
+            Ok(Some(code as i32))
         }
 
         pub fn wait(&mut self) -> Result<i32, SandboxError> {
@@ -1336,7 +1786,82 @@ mod win {
         text.encode_wide().chain(std::iter::once(0)).collect()
     }
 
+    fn create_anonymous_pipe() -> Result<(OwnedHandle, OwnedHandle), SandboxError> {
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: std::ptr::null_mut(),
+            bInheritHandle: false.into(),
+        };
+        let mut read = HANDLE::default();
+        let mut write = HANDLE::default();
+        // safety: sa describes non-inheritable anonymous pipe handles and out pointers stay live
+        unsafe { CreatePipe(&raw mut read, &raw mut write, Some(&raw const sa), 0) }
+            .map_err(|error| SandboxError::new("CreatePipe", error.to_string()))?;
+        Ok((OwnedHandle(read), OwnedHandle(write)))
+    }
+
+    fn mark_inheritable(handle: HANDLE) -> Result<(), SandboxError> {
+        // safety: handle is a valid open pipe handle owned by this process
+        unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT) }
+            .map_err(|error| SandboxError::new("SetHandleInformation", error.to_string()))
+    }
+
+    // retain only windows loader roots when stripping parent environment so user secrets never leak
+    fn is_minimal_windows_env_key(key: &std::ffi::OsStr) -> bool {
+        let lower = key.to_string_lossy().to_ascii_lowercase();
+        matches!(lower.as_str(), "systemroot" | "windir" | "systemdrive")
+    }
+
+    fn build_windows_env_block(clear_env: bool, extra: &[(OsString, OsString)]) -> Vec<u16> {
+        let mut entries: Vec<(OsString, OsString)> = if clear_env {
+            std::env::vars_os()
+                .filter(|(k, _)| is_minimal_windows_env_key(k))
+                .collect()
+        } else {
+            std::env::vars_os().collect()
+        };
+        for (key, value) in extra {
+            let key_lower = key.to_string_lossy().to_ascii_lowercase();
+            entries.retain(|(existing, _)| {
+                existing.to_string_lossy().to_ascii_lowercase() != key_lower
+            });
+            entries.push((key.clone(), value.clone()));
+        }
+        entries.sort_by(|a, b| {
+            let a_str = a.0.to_string_lossy();
+            let b_str = b.0.to_string_lossy();
+            // hidden per-drive variables starting with '=' must precede normal keys on windows
+            (!a_str.starts_with('='), a_str.to_ascii_lowercase())
+                .cmp(&(!b_str.starts_with('='), b_str.to_ascii_lowercase()))
+        });
+        let mut block = Vec::new();
+        for (key, value) in entries {
+            block.extend(key.encode_wide());
+            block.push(b'=' as u16);
+            block.extend(value.encode_wide());
+            block.push(0);
+        }
+        if block.is_empty() {
+            block.push(0);
+        }
+        block.push(0);
+        block
+    }
+
+    // pass explicit lpApplicationName for direct paths to avoid CreateProcess space-splitting search
+    fn resolve_windows_application_name(program: &std::ffi::OsStr) -> Option<Vec<u16>> {
+        let has_path_marker = program
+            .encode_wide()
+            .any(|unit| unit == b'\\' as u16 || unit == b'/' as u16 || unit == b':' as u16);
+        if has_path_marker || std::path::Path::new(program).is_file() {
+            Some(to_wide_null(program))
+        } else {
+            None
+        }
+    }
+
     pub(super) fn spawn_sandboxed(cmd: &SandboxedCommand) -> Result<SandboxedChild, SandboxError> {
+        let wide_app = resolve_windows_application_name(&cmd.program);
         let command_line = build_windows_command_line(&cmd.program, &cmd.args);
         let mut wide_cmd: Vec<u16> = command_line
             .encode_utf16()
@@ -1347,6 +1872,34 @@ mod win {
             .as_ref()
             .map(|dir| to_wide_null(dir.as_os_str()));
 
+        let mut extra_envs = cmd.envs.clone();
+        // child ends stay owned until CreateProcess returns so parent copies close cleanly on drop
+        let mut child_pipe_handles: Vec<HANDLE> = Vec::new();
+        let mut _child_pipe_guards: Vec<OwnedHandle> = Vec::new();
+        let mut host_pipes: Option<(OwnedHandle, OwnedHandle)> = None;
+        if cmd.ipc_pipes {
+            let (child_read, host_write) = create_anonymous_pipe()?;
+            let (host_read, child_write) = create_anonymous_pipe()?;
+            mark_inheritable(child_read.0)?;
+            mark_inheritable(child_write.0)?;
+            child_pipe_handles.push(child_read.0);
+            child_pipe_handles.push(child_write.0);
+            extra_envs.push((
+                OsString::from(IPC_READ_ENV),
+                OsString::from((child_read.0.0 as usize).to_string()),
+            ));
+            extra_envs.push((
+                OsString::from(IPC_WRITE_ENV),
+                OsString::from((child_write.0.0 as usize).to_string()),
+            ));
+            _child_pipe_guards.push(child_read);
+            _child_pipe_guards.push(child_write);
+            host_pipes = Some((host_read, host_write));
+        }
+
+        let env_block = (cmd.clear_env || !extra_envs.is_empty())
+            .then(|| build_windows_env_block(cmd.clear_env, &extra_envs));
+
         let mitigation_mask = cmd
             .mitigations
             .map_or(0, |policy| policy.creation_mitigation_mask());
@@ -1355,7 +1908,9 @@ mod win {
             .mitigations
             .is_some_and(|policy| policy.no_child_process_creation);
 
-        let attr_count = u32::from(mitigation_mask != 0) + u32::from(restrict_children);
+        let attr_count = u32::from(mitigation_mask != 0)
+            + u32::from(restrict_children)
+            + u32::from(!child_pipe_handles.is_empty());
         let attr_list = if attr_count > 0 {
             let list = ProcThreadAttrList::new(attr_count)?;
             if mitigation_mask != 0 {
@@ -1378,6 +1933,17 @@ mod win {
                     )?;
                 }
             }
+            if !child_pipe_handles.is_empty() {
+                // safety: child_pipe_handles stays live across process creation and limits
+                // handle inheritance strictly to the two ipc pipe handles
+                unsafe {
+                    list.update(
+                        PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                        child_pipe_handles.as_ptr().cast(),
+                        child_pipe_handles.len() * size_of::<HANDLE>(),
+                    )?;
+                }
+            }
             Some(list)
         } else {
             None
@@ -1395,37 +1961,45 @@ mod win {
         };
 
         // detached_process avoids spawning conhost.exe which child-process restriction blocks
-        let flags = CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT | DETACHED_PROCESS;
+        let mut flags = CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT | DETACHED_PROCESS;
+        if env_block.is_some() {
+            flags |= CREATE_UNICODE_ENVIRONMENT;
+        }
+        let inherit_handles = !child_pipe_handles.is_empty();
+        let env_ptr = env_block.as_ref().map(|buf| buf.as_ptr().cast::<c_void>());
+        let app_ptr = wide_app
+            .as_ref()
+            .map_or(PCWSTR::null(), |buf| PCWSTR(buf.as_ptr()));
         let dir_ptr = wide_dir
             .as_ref()
             .map_or(PCWSTR::null(), |buf| PCWSTR(buf.as_ptr()));
         let mut info = PROCESS_INFORMATION::default();
         // safety: wide_cmd is mutable null-terminated utf-16, startup.cb matches extended startupinfo,
-        // and attr_list + attribute payloads stay live across the call
+        // and wide_app, attr_list, env_block, and handle list payloads stay live across the call
         let created = unsafe {
             if let Some(token) = &token {
                 CreateProcessAsUserW(
                     Some(token.raw_handle()),
-                    PCWSTR::null(),
+                    app_ptr,
                     Some(PWSTR(wide_cmd.as_mut_ptr())),
                     None,
                     None,
-                    false,
+                    inherit_handles,
                     flags,
-                    None,
+                    env_ptr,
                     dir_ptr,
                     (&raw const startup).cast(),
                     &raw mut info,
                 )
             } else {
                 CreateProcessW(
-                    PCWSTR::null(),
+                    app_ptr,
                     Some(PWSTR(wide_cmd.as_mut_ptr())),
                     None,
                     None,
-                    false,
+                    inherit_handles,
                     flags,
-                    None,
+                    env_ptr,
                     dir_ptr,
                     (&raw const startup).cast(),
                     &raw mut info,
@@ -1433,6 +2007,9 @@ mod win {
             }
         };
         created.map_err(|error| SandboxError::new("CreateProcess", error.to_string()))?;
+
+        // close parent's copies of child pipe ends immediately so child crash yields immediate eof
+        drop(_child_pipe_guards);
 
         let process = OwnedHandle(info.hProcess);
         let thread = OwnedHandle(info.hThread);
@@ -1464,18 +2041,28 @@ mod win {
             return Err(err);
         }
 
+        let ipc = host_pipes.map(|(host_read, host_write)| {
+            let r = host_read.0.0;
+            let w = host_write.0.0;
+            std::mem::forget(host_read);
+            std::mem::forget(host_write);
+            // safety: transfers ownership of the valid host pipe handles to std::fs::File
+            unsafe { (File::from_raw_handle(r), File::from_raw_handle(w)) }
+        });
+
         Ok(SandboxedChild {
             pid: info.dwProcessId,
             process,
             job,
+            ipc,
         })
     }
 }
 
 #[cfg(target_os = "windows")]
 pub use win::{
-    JobObject, RestrictedToken, SandboxedChild, apply_process_mitigations,
-    query_process_mitigations,
+    JobObject, RestrictedToken, SECURITY_MANDATORY_LOW_RID, SandboxedChild,
+    apply_process_mitigations, lower_current_process_integrity_to_low, query_process_mitigations,
 };
 
 #[cfg(target_os = "linux")]
@@ -1490,6 +2077,13 @@ mod linux {
     const PR_GET_NO_NEW_PRIVS: i32 = 39;
 
     const SECCOMP_MODE_FILTER: usize = 2;
+    const SECCOMP_SET_MODE_FILTER: usize = 1;
+    const SECCOMP_FILTER_FLAG_TSYNC: usize = 1;
+
+    #[cfg(target_arch = "x86_64")]
+    const SYS_SECCOMP: isize = 317;
+    #[cfg(target_arch = "aarch64")]
+    const SYS_SECCOMP: isize = 277;
 
     const RLIMIT_CORE: i32 = 4;
     const RLIMIT_NPROC: i32 = 6;
@@ -1506,9 +2100,15 @@ mod linux {
 
     unsafe extern "C" {
         fn prctl(option: i32, ...) -> i32;
+        fn syscall(number: isize, ...) -> isize;
         fn getrlimit(resource: i32, rlim: *mut RLimit) -> i32;
         fn setrlimit(resource: i32, rlim: *const RLimit) -> i32;
+        fn pipe2(fds: *mut i32, flags: i32) -> i32;
+        fn fcntl(fd: i32, cmd: i32, ...) -> i32;
     }
+
+    const O_CLOEXEC: i32 = 0x80000;
+    const F_SETFD: i32 = 2;
 
     fn os_error(operation: &'static str) -> SandboxError {
         SandboxError::new(operation, io::Error::last_os_error().to_string())
@@ -1612,6 +2212,15 @@ mod linux {
 
     impl SeccompFilter {
         pub fn install(&self) -> Result<(), SandboxError> {
+            self.install_with_tsync(false)
+        }
+
+        // atomically installs the filter on every thread in the process via seccomp TSYNC
+        pub fn install_all_threads(&self) -> Result<(), SandboxError> {
+            self.install_with_tsync(true)
+        }
+
+        fn install_with_tsync(&self, tsync: bool) -> Result<(), SandboxError> {
             let current = SeccompArch::current().ok_or_else(|| {
                 SandboxError::new("seccomp_install", "unsupported target architecture")
             })?;
@@ -1627,6 +2236,23 @@ mod linux {
                 len: instructions.len() as u16,
                 filter: instructions.as_ptr(),
             };
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            if tsync {
+                // safety: prog points to instructions which stays live for the duration of seccomp(2)
+                let rc = unsafe {
+                    syscall(
+                        SYS_SECCOMP,
+                        SECCOMP_SET_MODE_FILTER,
+                        SECCOMP_FILTER_FLAG_TSYNC,
+                        &raw const prog,
+                    )
+                };
+                if rc == 0 {
+                    return Ok(());
+                }
+                return Err(os_error("seccomp(SECCOMP_FILTER_FLAG_TSYNC)"));
+            }
+            let _ = tsync;
             // safety: prog points to instructions which stays live for the duration of prctl
             let rc = unsafe {
                 prctl(
@@ -1646,6 +2272,14 @@ mod linux {
 
     pub struct SandboxedChild {
         child: std::process::Child,
+        ipc: Option<(File, File)>,
+    }
+
+    fn exit_status_code(status: std::process::ExitStatus) -> i32 {
+        use std::os::unix::process::ExitStatusExt;
+        status
+            .code()
+            .unwrap_or_else(|| status.signal().map_or(-1, |sig| -sig))
     }
 
     impl SandboxedChild {
@@ -1653,12 +2287,24 @@ mod linux {
             self.child.id()
         }
 
+        pub fn take_ipc(&mut self) -> Option<(File, File)> {
+            self.ipc.take()
+        }
+
+        pub fn try_wait(&mut self) -> Result<Option<i32>, SandboxError> {
+            let status = self
+                .child
+                .try_wait()
+                .map_err(|error| SandboxError::new("try_wait", error.to_string()))?;
+            Ok(status.map(exit_status_code))
+        }
+
         pub fn wait(&mut self) -> Result<i32, SandboxError> {
             let status = self
                 .child
                 .wait()
                 .map_err(|error| SandboxError::new("wait", error.to_string()))?;
-            Ok(status.code().unwrap_or(-1))
+            Ok(exit_status_code(status))
         }
 
         pub fn kill(&mut self) -> Result<(), SandboxError> {
@@ -1666,6 +2312,23 @@ mod linux {
                 .kill()
                 .map_err(|error| SandboxError::new("kill", error.to_string()))
         }
+    }
+
+    fn create_cloexec_pipe() -> Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd), SandboxError> {
+        use std::os::fd::FromRawFd;
+
+        let mut fds = [-1i32; 2];
+        // safety: pipe2 writes two valid cloexec file descriptors into fds on success
+        if unsafe { pipe2(fds.as_mut_ptr(), O_CLOEXEC) } != 0 {
+            return Err(os_error("pipe2"));
+        }
+        // safety: fds[0] and fds[1] are freshly opened pipe fds owned solely by us
+        Ok(unsafe {
+            (
+                std::os::fd::OwnedFd::from_raw_fd(fds[0]),
+                std::os::fd::OwnedFd::from_raw_fd(fds[1]),
+            )
+        })
     }
 
     fn cap_rlimit_raw(resource: i32, cap: u64) -> io::Result<()> {
@@ -1687,6 +2350,7 @@ mod linux {
     }
 
     pub(super) fn spawn_sandboxed(spec: &SandboxedCommand) -> Result<SandboxedChild, SandboxError> {
+        use std::os::fd::AsRawFd;
         use std::os::unix::process::CommandExt;
 
         // compile seccomp bpf before fork so pre_exec performs zero heap allocations
@@ -1706,19 +2370,46 @@ mod linux {
             None => None,
         };
 
+        let mut _child_fd_guards = Vec::new();
+        let mut child_inherit_fds: Option<(i32, i32)> = None;
+        let mut host_pipes: Option<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> = None;
+        if spec.ipc_pipes {
+            let (child_read, host_write) = create_cloexec_pipe()?;
+            let (host_read, child_write) = create_cloexec_pipe()?;
+            child_inherit_fds = Some((child_read.as_raw_fd(), child_write.as_raw_fd()));
+            _child_fd_guards.push(child_read);
+            _child_fd_guards.push(child_write);
+            host_pipes = Some((host_read, host_write));
+        }
+
         let rlimits = spec.resource_limits;
         let dumpable = spec.dumpable;
         let want_no_new_privs = spec.no_new_privs || compiled_seccomp.is_some();
 
         let mut command = std::process::Command::new(&spec.program);
         command.args(&spec.args);
+        if spec.clear_env {
+            command.env_clear();
+        }
+        for (k, v) in &spec.envs {
+            command.env(k, v);
+        }
+        if let Some((r_fd, w_fd)) = child_inherit_fds {
+            command.env(IPC_READ_ENV, r_fd.to_string());
+            command.env(IPC_WRITE_ENV, w_fd.to_string());
+        }
         if let Some(dir) = &spec.current_dir {
             command.current_dir(dir);
         }
-        // safety: closure invokes only async-signal-safe prctl and getrlimit/setrlimit syscalls
-        // with no heap allocations or locks after fork
+        // safety: closure invokes only async-signal-safe fcntl, prctl, and getrlimit/setrlimit
+        // syscalls with no heap allocations or locks after fork
         unsafe {
             command.pre_exec(move || {
+                if let Some((r_fd, w_fd)) = child_inherit_fds
+                    && (fcntl(r_fd, F_SETFD, 0) != 0 || fcntl(w_fd, F_SETFD, 0) != 0)
+                {
+                    return Err(io::Error::last_os_error());
+                }
                 if let Some(flag) = dumpable {
                     let rc = prctl(PR_SET_DUMPABLE, usize::from(flag), 0usize, 0usize, 0usize);
                     if rc != 0 {
@@ -1767,7 +2458,11 @@ mod linux {
         let child = command
             .spawn()
             .map_err(|error| SandboxError::new("spawn", error.to_string()))?;
-        Ok(SandboxedChild { child })
+        // close parent's copies of child pipe ends so child crash yields immediate eof
+        drop(_child_fd_guards);
+        let ipc = host_pipes
+            .map(|(host_read, host_write)| (File::from(host_read), File::from(host_write)));
+        Ok(SandboxedChild { child, ipc })
     }
 }
 
@@ -1974,6 +2669,10 @@ mod tests {
                 .expect("restricted token should be created");
         assert!(!restricted.raw_handle().is_invalid());
         assert!(restricted.is_restricted());
+        assert_eq!(
+            restricted.integrity_rid().expect("query integrity rid"),
+            SECURITY_MANDATORY_LOW_RID
+        );
 
         let priv_only = RestrictedToken::from_current_process(&RestrictedTokenConfig {
             disable_max_privilege: true,
@@ -1984,6 +2683,9 @@ mod tests {
         assert!(!priv_only.raw_handle().is_invalid());
         // win32 restriction check reports presence of restricting sids only
         assert!(!priv_only.is_restricted());
+        assert!(
+            priv_only.integrity_rid().expect("query integrity rid") > SECURITY_MANDATORY_LOW_RID
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -2138,5 +2840,253 @@ mod tests {
         let mut child = cmd.spawn().expect("sandboxed linux child should spawn");
         assert!(child.id() > 0);
         assert_eq!(child.wait().expect("child should exit"), 0);
+    }
+
+    #[test]
+    fn renderer_seccomp_filter_blocks_exec_and_network_syscalls_and_allows_io() {
+        let filter = renderer_seccomp_filter().expect("filter builds for current arch");
+        let program = filter.compile().expect("filter compiles");
+        let arch = filter.arch().audit_arch();
+
+        #[cfg(target_arch = "x86_64")]
+        let (allow_read, deny_execve, deny_socket) = (0u32, 59u32, 41u32);
+        #[cfg(target_arch = "aarch64")]
+        let (allow_read, deny_execve, deny_socket) = (63u32, 221u32, 198u32);
+
+        assert_eq!(
+            eval_bpf(&program, arch, allow_read),
+            SeccompAction::Allow.raw()
+        );
+        assert_eq!(
+            eval_bpf(&program, arch, deny_execve),
+            SeccompAction::Errno(1).raw()
+        );
+        assert_eq!(
+            eval_bpf(&program, arch, deny_socket),
+            SeccompAction::Errno(1).raw()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_renderer_seccomp_filter_denies_socket_creation_in_kernel() {
+        const EPERM: i32 = 1;
+        const AF_INET: isize = 2;
+        const SOCK_STREAM: isize = 1;
+        #[cfg(target_arch = "x86_64")]
+        const SYS_SOCKET: isize = 41;
+        #[cfg(target_arch = "x86_64")]
+        const SYS_EXIT_GROUP: isize = 231;
+        #[cfg(target_arch = "aarch64")]
+        const SYS_SOCKET: isize = 198;
+        #[cfg(target_arch = "aarch64")]
+        const SYS_EXIT_GROUP: isize = 94;
+
+        unsafe extern "C" {
+            fn fork() -> i32;
+            fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+            fn syscall(number: isize, ...) -> isize;
+            fn __errno_location() -> *mut i32;
+        }
+
+        // safety: isolates seccomp installation to a dedicated child process
+        let pid = unsafe { fork() };
+        assert!(pid >= 0, "fork failed");
+        if pid == 0 {
+            let exit_now = |code: isize| -> ! {
+                unsafe {
+                    syscall(SYS_EXIT_GROUP, code);
+                }
+                loop {
+                    std::hint::spin_loop();
+                }
+            };
+            let filter = match renderer_seccomp_filter() {
+                Ok(f) => f,
+                Err(_) => exit_now(10),
+            };
+            if filter.install().is_err() {
+                exit_now(11);
+            }
+            // safety: socket(AF_INET, SOCK_STREAM, 0) is intercepted by our seccomp filter
+            let rc = unsafe { syscall(SYS_SOCKET, AF_INET, SOCK_STREAM, 0isize) };
+            let err = unsafe { *__errno_location() };
+            if rc != -1 || err != EPERM {
+                exit_now(12);
+            }
+            exit_now(0);
+        }
+        let mut status = 0i32;
+        assert_eq!(unsafe { waitpid(pid, &raw mut status, 0) }, pid);
+        assert_eq!(status & 0x7f, 0);
+        assert_eq!((status >> 8) & 0xff, 0);
+    }
+
+    #[test]
+    fn sandboxed_command_rejects_embedded_nul_and_invalid_env_keys() {
+        let bad_prog = SandboxedCommand::new("bad\0prog");
+        assert_eq!(
+            bad_prog.spawn().err().expect("must fail").operation(),
+            "validate_args"
+        );
+
+        let empty_prog = SandboxedCommand::new("");
+        assert_eq!(
+            empty_prog.spawn().err().expect("must fail").operation(),
+            "validate_args"
+        );
+
+        let mut bad_arg = SandboxedCommand::new("echo");
+        bad_arg.arg("ok").arg("bad\0arg");
+        assert_eq!(
+            bad_arg.spawn().err().expect("must fail").operation(),
+            "validate_args"
+        );
+
+        let mut bad_dir = SandboxedCommand::new("echo");
+        bad_dir.current_dir("dir\0bad");
+        assert_eq!(
+            bad_dir.spawn().err().expect("must fail").operation(),
+            "validate_args"
+        );
+
+        let mut bad_env_key = SandboxedCommand::new("echo");
+        bad_env_key.env("A=B", "1");
+        assert_eq!(
+            bad_env_key.spawn().err().expect("must fail").operation(),
+            "validate_args"
+        );
+
+        let mut bad_env_val = SandboxedCommand::new("echo");
+        bad_env_val.env("GOOD_KEY", "bad\0val");
+        assert_eq!(
+            bad_env_val.spawn().err().expect("must fail").operation(),
+            "validate_args"
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    #[ignore]
+    fn windows_low_integrity_child_entry() {
+        use std::io::Write;
+        if std::env::var_os("CERI_SANDBOX_WIN_CHECK").is_none() {
+            return;
+        }
+        let (_reader, mut writer) = open_inherited_ipc().expect("child ipc pipes");
+        lower_current_process_integrity_to_low().expect("post-init low integrity drop");
+        let leaked =
+            std::env::var_os("USERPROFILE").is_some() || std::env::var_os("APPDATA").is_some();
+        let kept = std::env::var("CERI_SANDBOX_WIN_CHECK").ok();
+        let reply: &[u8] = if !leaked && kept.as_deref() == Some("1") {
+            b"ok"
+        } else {
+            b"bad"
+        };
+        writer.write_all(reply).expect("write ipc reply");
+        writer.flush().expect("flush ipc reply");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_sandboxed_command_spawns_with_low_integrity_token_and_stripped_env() {
+        use std::io::Read;
+
+        // non-user32 system binary launches directly under a low-integrity restricted token
+        let mut cmd_low = SandboxedCommand::new(r"C:\Windows\System32\cmd.exe");
+        cmd_low
+            .args(["/c", "exit", "0"])
+            .clear_env(true)
+            .restricted_token(RestrictedTokenConfig::low_integrity_worker())
+            .job_limits(JobLimits::renderer_default());
+        let mut low_child = cmd_low.spawn().expect("low-integrity cmd should spawn");
+        assert_eq!(
+            low_child
+                .integrity_rid()
+                .expect("query low-integrity child rid"),
+            SECURITY_MANDATORY_LOW_RID
+        );
+        assert_eq!(low_child.wait().expect("low-integrity cmd exit"), 0);
+
+        // two-stage worker spawns with CreateProcessAsUserW restricted token, stripped env,
+        // job limits, and mitigations, then drops primary token integrity to low post-init
+        let exe = std::env::current_exe().expect("test executable path");
+        let mut cmd = SandboxedCommand::new(exe);
+        cmd.args([
+            "--exact",
+            "sandbox::tests::windows_low_integrity_child_entry",
+            "--ignored",
+            "--nocapture",
+        ])
+        .clear_env(true)
+        .env("CERI_SANDBOX_WIN_CHECK", "1")
+        .ipc_pipes(true)
+        .restricted_token(RestrictedTokenConfig::worker_initial_token())
+        .job_limits(JobLimits::renderer_default())
+        .mitigations(MitigationPolicy::renderer_default(true));
+        let mut child = cmd.spawn().expect("restricted worker child should spawn");
+        let (mut reader, _writer) = child.take_ipc().expect("host ipc pipes");
+        let mut reply = String::new();
+        reader.read_to_string(&mut reply).expect("read child reply");
+        assert_eq!(
+            child.integrity_rid().expect("query worker integrity rid"),
+            SECURITY_MANDATORY_LOW_RID
+        );
+        assert_eq!(reply, "ok");
+        assert_eq!(child.wait().expect("child exit"), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore]
+    fn linux_post_exec_sandbox_child_entry() {
+        use std::io::Write;
+        if std::env::var_os("CERI_SANDBOX_LINUX_CHECK").is_none() {
+            return;
+        }
+        let (_reader, mut writer) = open_inherited_ipc().expect("child ipc pipes");
+        set_dumpable(false).expect("post-exec set_dumpable(false)");
+        let dumpable_off = !is_dumpable().expect("query dumpable");
+        let nnp = no_new_privs().expect("query no_new_privs");
+        let leaked = std::env::var_os("HOME").is_some() || std::env::var_os("PATH").is_some();
+        let kept = std::env::var("CERI_SANDBOX_LINUX_CHECK").ok();
+        let reply: &[u8] = if dumpable_off && nnp && !leaked && kept.as_deref() == Some("1") {
+            b"ok"
+        } else {
+            b"bad"
+        };
+        writer.write_all(reply).expect("write ipc reply");
+        writer.flush().expect("flush ipc reply");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_sandboxed_command_enforces_post_exec_dumpable_and_stripped_env() {
+        use std::io::Read;
+        let exe = std::env::current_exe().expect("test executable path");
+        let mut cmd = SandboxedCommand::new(exe);
+        cmd.args([
+            "--exact",
+            "sandbox::tests::linux_post_exec_sandbox_child_entry",
+            "--ignored",
+            "--nocapture",
+        ])
+        .clear_env(true)
+        .env("CERI_SANDBOX_LINUX_CHECK", "1")
+        .ipc_pipes(true)
+        .no_new_privs(true)
+        .dumpable(false)
+        .resource_limits(ResourceLimits::renderer_default());
+        let mut child = cmd.spawn().expect("sandboxed linux child should spawn");
+        let (mut reader, _writer) = child.take_ipc().expect("host ipc pipes");
+        let mut reply = String::new();
+        reader.read_to_string(&mut reply).expect("read child reply");
+        let exit_code = child.wait().expect("child exit");
+        assert_eq!(
+            (reply.as_str(), exit_code),
+            ("ok", 0),
+            "child exited with 0x{:08x}",
+            exit_code as u32
+        );
     }
 }

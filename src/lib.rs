@@ -1,4 +1,6 @@
 pub mod assets;
+#[cfg(target_os = "linux")]
+pub mod atspi;
 pub mod autostart;
 pub mod launch;
 
@@ -19,6 +21,7 @@ mod http;
 mod instance;
 mod notification;
 pub mod opener;
+pub mod renderer;
 pub mod sandbox;
 mod shortcut;
 mod taskbar;

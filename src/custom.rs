@@ -411,6 +411,9 @@ impl App {
     }
 
     pub fn run(mut self) -> Result<(), String> {
+        if crate::renderer::maybe_run_worker()? {
+            return Ok(());
+        }
         let identifier = self.identifier.take().unwrap_or_else(|| "Ceri".to_string());
         check_identifier(&identifier)?;
         if let Some((directory, origin)) = self.local_storage_import.take() {
@@ -691,6 +694,13 @@ fn run_app(
                 .ok_or_else(|| format!("--{SCALE_SWITCH} needs a positive number, not {value}"))?,
             None => 1.0,
         };
+        let sandboxed_flag = format!("--{}", crate::renderer::SANDBOXED_RENDERER_SWITCH);
+        if arguments
+            .iter()
+            .any(|argument| argument.to_str() == Some(sandboxed_flag.as_str()))
+        {
+            return capture_sandboxed(&config, scale, PathBuf::from(path), assets, bridge);
+        }
         // the engine needs a worker's stack, more than the main thread has on windows
         return std::thread::Builder::new()
             .name("ceri-engine".to_string())
@@ -747,6 +757,18 @@ fn run_app(
         let _ = handle.tray.set(tray);
     }
     lifecycle.prepare = Some(Box::new(prepare));
+    #[cfg(target_os = "linux")]
+    {
+        let atspi_name = bridge.name.clone();
+        let atspi_adapter: Arc<OnceLock<Option<Arc<crate::atspi::AtSpiAdapter>>>> =
+            Arc::new(OnceLock::new());
+        lifecycle.accessibility = Some(Box::new(move |label, title, shared| {
+            let adapter = atspi_adapter
+                .get_or_init(|| crate::atspi::AtSpiAdapter::connect_if_enabled(atspi_name.clone()))
+                .as_ref()?;
+            Some(Box::new(adapter.attach_window(label, title, shared)))
+        }));
+    }
     let tray = handle.tray.clone();
     let result = run_window_with(
         windows,
@@ -836,6 +858,43 @@ fn capture(
     for log in host.browser_mut().console_logs() {
         println!("console: {log}");
     }
+    Ok(())
+}
+
+// renders one headless frame inside an out-of-process sandboxed renderer worker
+fn capture_sandboxed(
+    config: &WindowConfig,
+    scale: f32,
+    output: PathBuf,
+    assets: Arc<AssetOrigin>,
+    bridge: Bridge,
+) -> Result<(), String> {
+    let mut worker_config = crate::renderer::RendererConfig::for_current_exe(Size {
+        width: config.width as f32,
+        height: config.height as f32,
+    })?;
+    worker_config.scale = scale;
+    worker_config.see_through = config.transparent;
+    worker_config.content_security_policy = bridge.content_security_policy;
+    worker_config.locale = user_locale();
+    let broker = Arc::new(crate::renderer::AssetBroker::new(assets));
+    let mut renderer = crate::renderer::SandboxedRenderer::spawn_or_recover(worker_config, broker);
+    let nav = renderer.navigate(&config.start_url)?;
+    let _ = renderer.input(crate::renderer::WireInputEvent::AdvanceTime(1000))?;
+    let frame = renderer
+        .render()?
+        .ok_or_else(|| "the sandboxed renderer produced no frame".to_string())?;
+    frame
+        .write_png(&output)
+        .map_err(|error| format!("could not write {}: {error}", output.display()))?;
+    println!(
+        "{} {} (sandboxed), painted {}x{} to {}",
+        config.start_url,
+        nav.status_text,
+        frame.width,
+        frame.height,
+        output.display()
+    );
     Ok(())
 }
 

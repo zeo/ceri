@@ -6,7 +6,7 @@ use std::io::{BufReader, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::Duration;
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(25);
@@ -92,10 +92,45 @@ impl Value {
         )
     }
 
+    // an a{ss} string dictionary, used by at-spi2 attributes
+    pub(crate) fn string_map(
+        entries: impl IntoIterator<Item = (impl Into<String>, impl Into<String>)>,
+    ) -> Self {
+        Self::Array(
+            "{ss}".into(),
+            entries
+                .into_iter()
+                .map(|(key, value)| {
+                    Self::Entry(Box::new(Self::str(key)), Box::new(Self::str(value)))
+                })
+                .collect(),
+        )
+    }
+
     pub(crate) fn as_str(&self) -> Option<&str> {
         match self {
             Self::Str(text) | Self::Path(text) | Self::Signature(text) => Some(text),
             Self::Variant(inner) => inner.as_str(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_bool(&self) -> Option<bool> {
+        match self {
+            Self::Bool(flag) => Some(*flag),
+            Self::Variant(inner) => inner.as_bool(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_f64(&self) -> Option<f64> {
+        match self {
+            Self::Double(value) => Some(*value),
+            Self::Int32(value) => Some(f64::from(*value)),
+            Self::Uint32(value) => Some(f64::from(*value)),
+            Self::Int64(value) => Some(*value as f64),
+            Self::Uint64(value) => Some(*value as f64),
+            Self::Variant(inner) => inner.as_f64(),
             _ => None,
         }
     }
@@ -692,6 +727,7 @@ pub(crate) struct Bus {
     serial: AtomicU32,
     pending: Mutex<HashMap<u32, mpsc::Sender<Message>>>,
     handler: Handler,
+    unique_name: OnceLock<String>,
 }
 
 impl Bus {
@@ -715,6 +751,7 @@ impl Bus {
             serial: AtomicU32::new(1),
             pending: Mutex::new(HashMap::new()),
             handler: Box::new(handler),
+            unique_name: OnceLock::new(),
         });
         let listener = bus.clone();
         std::thread::Builder::new()
@@ -722,14 +759,21 @@ impl Bus {
             .spawn(move || listener.listen(reader))
             .map_err(|error| format!("could not start the bus reader: {error}"))?;
         // the bus answers nothing else until a connection says hello
-        bus.call(Message::call(
+        let reply = bus.call(Message::call(
             "org.freedesktop.DBus",
             "/org/freedesktop/DBus",
             "org.freedesktop.DBus",
             "Hello",
             Vec::new(),
         ))?;
+        if let Some(name) = reply.first().and_then(Value::as_str) {
+            let _ = bus.unique_name.set(name.to_string());
+        }
         Ok(bus)
+    }
+
+    pub(crate) fn unique_name(&self) -> &str {
+        self.unique_name.get().map_or("", String::as_str)
     }
 
     fn listen(&self, stream: UnixStream) {

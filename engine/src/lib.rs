@@ -373,8 +373,9 @@ pub use font::{
     FontFace, FontSet, FontSource, FontStack, FontStyle, GlyphBitmap, intern_font_stack,
 };
 pub use host::{
-    ENGINE_STACK, EngineHost, EngineWorker, EngineWorkerEvent, Frame, InputEvent, InputResult,
-    KeyModifiers, PointerButton, RegionPress,
+    A11yNode, AccessibilityAction, AccessibilitySnapshot, ENGINE_STACK, EngineHost, EngineWorker,
+    EngineWorkerEvent, Frame, InputEvent, InputResult, KeyModifiers, PointerButton, RegionPress,
+    SharedAccessibility, Toggle,
 };
 pub use image::{decode_rgba, icon_png, rasterize_icon};
 
@@ -403,8 +404,9 @@ pub use video::{
 };
 #[cfg(feature = "windowed")]
 pub use window::{
-    Lifecycle, Monitor, NativeHandle, WindowAction, WindowConfig, WindowContext, WindowControl,
-    WindowState, run as run_window, run_with as run_window_with,
+    AccessibilityHook, Lifecycle, Monitor, NativeHandle, WindowAccessibility, WindowAction,
+    WindowConfig, WindowContext, WindowControl, WindowState, run as run_window,
+    run_with as run_window_with,
 };
 #[cfg(feature = "windowed")]
 pub use winit::window::ResizeDirection;

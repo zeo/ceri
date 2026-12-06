@@ -12,51 +12,47 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Toggle {
+pub enum Toggle {
     Off,
     On,
     Indeterminate,
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct A11yNode {
-    pub(crate) node: NodeId,
-    pub(crate) parent: Option<usize>,
-    pub(crate) first_child: Option<usize>,
-    pub(crate) last_child: Option<usize>,
-    pub(crate) prev_sibling: Option<usize>,
-    pub(crate) next_sibling: Option<usize>,
-    pub(crate) role: String,
-    pub(crate) name: String,
-    pub(crate) value: Option<String>,
-    pub(crate) automation_id: Option<String>,
-    pub(crate) disabled: bool,
-    pub(crate) focusable: bool,
-    pub(crate) focused: bool,
-    pub(crate) read_only: bool,
-    pub(crate) password: bool,
-    pub(crate) toggle: Option<Toggle>,
-    pub(crate) heading_level: Option<u8>,
+pub struct A11yNode {
+    pub node: NodeId,
+    pub parent: Option<usize>,
+    pub first_child: Option<usize>,
+    pub last_child: Option<usize>,
+    pub prev_sibling: Option<usize>,
+    pub next_sibling: Option<usize>,
+    pub role: String,
+    pub name: String,
+    pub value: Option<String>,
+    pub automation_id: Option<String>,
+    pub disabled: bool,
+    pub focusable: bool,
+    pub focused: bool,
+    pub read_only: bool,
+    pub password: bool,
+    pub toggle: Option<Toggle>,
+    pub heading_level: Option<u8>,
     // css pixels relative to the viewport top-left corner: [x, y, width, height]
-    pub(crate) bounds: Option<[f32; 4]>,
-    pub(crate) visible: bool,
+    pub bounds: Option<[f32; 4]>,
+    pub visible: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct AccessibilitySnapshot {
-    pub(crate) title: String,
-    pub(crate) viewport: Size,
-    pub(crate) scale: f32,
-    pub(crate) focused: Option<usize>,
-    pub(crate) nodes: Vec<A11yNode>,
+pub struct AccessibilitySnapshot {
+    pub title: String,
+    pub viewport: Size,
+    pub scale: f32,
+    pub focused: Option<usize>,
+    pub nodes: Vec<A11yNode>,
 }
 
-#[cfg_attr(
-    not(all(target_os = "windows", feature = "windowed")),
-    allow(dead_code)
-)]
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum AccessibilityAction {
+pub enum AccessibilityAction {
     Focus(u64),
     Invoke(u64),
     Toggle(u64),
@@ -65,7 +61,7 @@ pub(crate) enum AccessibilityAction {
 
 // shared between the engine worker thread and platform accessibility bridges; inactive by default
 // so windows that never receive an assistive-technology query pay zero per-frame snapshot cost
-pub(crate) struct SharedAccessibility {
+pub struct SharedAccessibility {
     active: AtomicBool,
     snapshot: Mutex<Option<Arc<AccessibilitySnapshot>>>,
     commands: Mutex<SyncSender<EngineWorkerCommand>>,
@@ -80,30 +76,35 @@ impl SharedAccessibility {
         }
     }
 
-    pub(crate) fn is_active(&self) -> bool {
+    pub fn is_active(&self) -> bool {
         self.active.load(Ordering::Acquire)
     }
 
-    pub(crate) fn publish(&self, snapshot: Option<Arc<AccessibilitySnapshot>>) {
+    pub fn publish(&self, snapshot: Option<Arc<AccessibilitySnapshot>>) {
         *self.snapshot.lock().unwrap_or_else(PoisonError::into_inner) = snapshot;
     }
 
-    pub(crate) fn current(&self) -> Option<Arc<AccessibilitySnapshot>> {
+    pub fn current(&self) -> Option<Arc<AccessibilitySnapshot>> {
         self.snapshot
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
     }
 
-    #[cfg_attr(
-        not(all(target_os = "windows", feature = "windowed")),
-        allow(dead_code)
-    )]
-    pub(crate) fn activate_and_fetch(&self) -> Option<Arc<AccessibilitySnapshot>> {
+    pub fn activate_and_fetch(&self) -> Option<Arc<AccessibilitySnapshot>> {
         let was_active = self.active.swap(true, Ordering::AcqRel);
         if was_active && let Some(cached) = self.current() {
             return Some(cached);
         }
+        self.fetch_fresh()
+    }
+
+    pub fn refresh(&self) -> Option<Arc<AccessibilitySnapshot>> {
+        self.active.store(true, Ordering::Release);
+        self.fetch_fresh()
+    }
+
+    fn fetch_fresh(&self) -> Option<Arc<AccessibilitySnapshot>> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let sent = self
             .commands
@@ -118,11 +119,7 @@ impl SharedAccessibility {
         self.current()
     }
 
-    #[cfg_attr(
-        not(all(target_os = "windows", feature = "windowed")),
-        allow(dead_code)
-    )]
-    pub(crate) fn send_action(&self, action: AccessibilityAction) -> bool {
+    pub fn send_action(&self, action: AccessibilityAction) -> bool {
         self.commands
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -420,13 +417,66 @@ impl AccessibilitySnapshot {
         })
     }
 
-    pub(crate) fn index_of(&self, raw_id: u64) -> Option<usize> {
+    pub fn index_of(&self, raw_id: u64) -> Option<usize> {
         self.nodes
             .iter()
             .position(|entry| entry.node.raw() == raw_id)
     }
 
-    pub(crate) fn center_of(&self, index: usize) -> Option<(f32, f32)> {
+    pub fn children_of(&self, index: usize) -> Vec<usize> {
+        let mut out = Vec::new();
+        let mut current = self.nodes.get(index).and_then(|node| node.first_child);
+        while let Some(child_index) = current {
+            out.push(child_index);
+            current = self
+                .nodes
+                .get(child_index)
+                .and_then(|node| node.next_sibling);
+        }
+        out
+    }
+
+    pub fn child_count(&self, index: usize) -> usize {
+        let mut count = 0;
+        let mut current = self.nodes.get(index).and_then(|node| node.first_child);
+        while let Some(child_index) = current {
+            count += 1;
+            current = self
+                .nodes
+                .get(child_index)
+                .and_then(|node| node.next_sibling);
+        }
+        count
+    }
+
+    pub fn child_at(&self, index: usize, position: usize) -> Option<usize> {
+        let mut current = self.nodes.get(index)?.first_child;
+        let mut seen = 0;
+        while let Some(child_index) = current {
+            if seen == position {
+                return Some(child_index);
+            }
+            seen += 1;
+            current = self.nodes.get(child_index)?.next_sibling;
+        }
+        None
+    }
+
+    pub fn index_in_parent(&self, index: usize) -> Option<usize> {
+        let parent = self.nodes.get(index)?.parent?;
+        let mut current = self.nodes.get(parent)?.first_child;
+        let mut seen = 0;
+        while let Some(child_index) = current {
+            if child_index == index {
+                return Some(seen);
+            }
+            seen += 1;
+            current = self.nodes.get(child_index)?.next_sibling;
+        }
+        None
+    }
+
+    pub fn center_of(&self, index: usize) -> Option<(f32, f32)> {
         let [x, y, width, height] = self.nodes.get(index)?.bounds?;
         if width <= 0.0 || height <= 0.0 {
             return None;
@@ -435,11 +485,7 @@ impl AccessibilitySnapshot {
     }
 
     // deepest visible descendant containing the viewport css point, later siblings on top
-    #[cfg_attr(
-        not(all(target_os = "windows", feature = "windowed")),
-        allow(dead_code)
-    )]
-    pub(crate) fn hit_test(&self, css_x: f32, css_y: f32) -> usize {
+    pub fn hit_test(&self, css_x: f32, css_y: f32) -> usize {
         fn walk(snapshot: &AccessibilitySnapshot, index: usize, x: f32, y: f32) -> Option<usize> {
             let mut child = snapshot.nodes[index].last_child;
             while let Some(child_index) = child {
@@ -465,7 +511,7 @@ impl AccessibilitySnapshot {
         walk(self, 0, css_x, css_y).unwrap_or(0)
     }
 
-    pub(crate) fn supports_invoke(&self, index: usize) -> bool {
+    pub fn supports_invoke(&self, index: usize) -> bool {
         let Some(node) = self.nodes.get(index) else {
             return false;
         };
@@ -477,7 +523,7 @@ impl AccessibilitySnapshot {
             )
     }
 
-    pub(crate) fn supports_toggle(&self, index: usize) -> bool {
+    pub fn supports_toggle(&self, index: usize) -> bool {
         let Some(node) = self.nodes.get(index) else {
             return false;
         };
@@ -485,7 +531,7 @@ impl AccessibilitySnapshot {
             && (node.toggle.is_some() || matches!(node.role.as_str(), "checkbox" | "switch"))
     }
 
-    pub(crate) fn supports_value(&self, index: usize) -> bool {
+    pub fn supports_value(&self, index: usize) -> bool {
         let Some(node) = self.nodes.get(index) else {
             return false;
         };
@@ -497,11 +543,11 @@ impl AccessibilitySnapshot {
 }
 
 impl EngineHost {
-    pub(crate) fn accessibility_snapshot(&self) -> Option<AccessibilitySnapshot> {
+    pub fn accessibility_snapshot(&self) -> Option<AccessibilitySnapshot> {
         AccessibilitySnapshot::from_host(self)
     }
 
-    pub(crate) fn perform_accessibility_action(
+    pub fn perform_accessibility_action(
         &mut self,
         action: AccessibilityAction,
     ) -> Result<bool, NavigationError> {

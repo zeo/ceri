@@ -988,6 +988,22 @@ pub type CloseHook = Box<dyn FnMut(&WindowControl, &str) -> bool>;
 pub type ClosedHook = Box<dyn FnMut(&WindowControl, &str)>;
 pub type DropHook = Box<dyn FnMut(&WindowControl, &str, &[PathBuf])>;
 
+pub trait WindowAccessibility: Send + Sync {
+    fn rebind(&self, shared: Arc<crate::host::SharedAccessibility>);
+    fn sync_focus(&self);
+    fn update_bounds(&self, position: (i32, i32), size: (u32, u32), scale: f64);
+    fn update_title(&self, title: &str);
+    fn close(&self);
+}
+
+pub type AccessibilityHook = Box<
+    dyn Fn(
+        &str,
+        &str,
+        Arc<crate::host::SharedAccessibility>,
+    ) -> Option<Box<dyn WindowAccessibility>>,
+>;
+
 // the app's part in the loop; every hook runs on the loop's thread
 #[derive(Default)]
 pub struct Lifecycle {
@@ -1006,6 +1022,8 @@ pub struct Lifecycle {
     pub exiting: Option<Box<dyn FnOnce()>>,
     // fills in what a window's config leaves to the app, for launch windows and later ones alike
     pub prepare: Option<Box<dyn Fn(WindowConfig) -> WindowConfig>>,
+    // optional platform accessibility bridge attached per opened window
+    pub accessibility: Option<AccessibilityHook>,
 }
 
 // runs windows until the last one closes; the factory builds each window's browser on that
@@ -1121,6 +1139,7 @@ struct AppWindow {
     output: Option<Output>,
     #[cfg(target_os = "windows")]
     uia: Option<crate::host::uia::WindowUiaBridge>,
+    a11y: Option<AccessibilityGuard>,
     window: Option<Rc<Window>>,
     handle: Option<NativeHandle>,
     cursor: (f32, f32),
@@ -1236,6 +1255,7 @@ where
             output: None,
             #[cfg(target_os = "windows")]
             uia: None,
+            a11y: None,
             handle: None,
             cursor: (0.0, 0.0),
             pressed: Vec::new(),
@@ -1262,6 +1282,18 @@ where
             this.worker.shutdown();
             return;
         };
+        if let Some(hook) = &self.lifecycle.accessibility
+            && let Some(bridge) = hook(
+                &this.config.label,
+                &this.config.title,
+                this.worker.accessibility(),
+            )
+        {
+            if let Some(state) = this.published_state() {
+                bridge.update_bounds(state.position, state.size, state.scale);
+            }
+            this.a11y = Some(AccessibilityGuard(bridge));
+        }
         // the page starts once the window has published the state it may ask for
         if let Err(error) = this.worker.navigate(this.config.start_url.clone()) {
             eprintln!(
@@ -1695,6 +1727,9 @@ impl AppWindow {
                 maximized: false,
             });
         }
+        if let Some(a11y) = &self.a11y {
+            a11y.update_bounds(state.position, state.size, state.scale);
+        }
         self.published
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1959,6 +1994,9 @@ impl AppWindow {
                 if let Some(uia) = &mut self.uia {
                     uia.rebind(self.worker.accessibility());
                 }
+                if let Some(a11y) = &self.a11y {
+                    a11y.rebind(self.worker.accessibility());
+                }
                 self.announce_planes();
                 self.navigation_pending = !recovering;
                 self.render_request = None;
@@ -2109,6 +2147,9 @@ impl AppWindow {
                                 if let Some(uia) = &self.uia {
                                     uia.sync_focus();
                                 }
+                                if let Some(a11y) = &self.a11y {
+                                    a11y.sync_focus();
+                                }
                                 request_redraw = true;
                             }
                         }
@@ -2223,6 +2264,9 @@ impl AppWindow {
         }
         if let Some(window) = &self.window {
             window.set_title(&title);
+        }
+        if let Some(a11y) = &self.a11y {
+            a11y.update_title(&title);
         }
         self.applied_title = Some(title);
     }
@@ -2459,6 +2503,23 @@ impl AppWindow {
             MouseButton::Middle => Some(PointerButton::Auxiliary),
             MouseButton::Back | MouseButton::Forward | MouseButton::Other(_) => None,
         }
+    }
+}
+
+// closes the platform accessibility bridge when the window drops without making AppWindow Drop
+struct AccessibilityGuard(Box<dyn WindowAccessibility>);
+
+impl std::ops::Deref for AccessibilityGuard {
+    type Target = dyn WindowAccessibility;
+
+    fn deref(&self) -> &Self::Target {
+        &*self.0
+    }
+}
+
+impl Drop for AccessibilityGuard {
+    fn drop(&mut self) {
+        self.0.close();
     }
 }
 
