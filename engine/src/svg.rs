@@ -36,6 +36,12 @@ pub(crate) const PROPERTIES: &[&str] = &[
     "mask-type",
     "stop-color",
     "stop-opacity",
+    "marker",
+    "marker-start",
+    "marker-mid",
+    "marker-end",
+    "text-anchor",
+    "dominant-baseline",
 ];
 
 // attributes of svg elements that act as author style below every author rule
@@ -61,6 +67,12 @@ pub(crate) fn presentation_attribute_name(name: &str) -> Option<&'static str> {
         "filter" => Some("filter"),
         "stop-color" => Some("stop-color"),
         "stop-opacity" => Some("stop-opacity"),
+        "marker" => Some("marker"),
+        "marker-start" => Some("marker-start"),
+        "marker-mid" => Some("marker-mid"),
+        "marker-end" => Some("marker-end"),
+        "text-anchor" => Some("text-anchor"),
+        "dominant-baseline" => Some("dominant-baseline"),
         "opacity" => Some("opacity"),
         "color" => Some("color"),
         "display" => Some("display"),
@@ -93,6 +105,13 @@ struct SvgExtras {
     filter_url: u32,
     stop_color: Paint,
     stop_opacity: f32,
+    marker_start: u32,
+    marker_mid: u32,
+    marker_end: u32,
+    // 0=start, 1=middle, 2=end
+    text_anchor: u8,
+    // 0=auto/alphabetic, 1=middle, 2=central, 3=hanging, 4=text-top, 5=text-bottom
+    dominant_baseline: u8,
 }
 
 impl Default for SvgExtras {
@@ -108,12 +127,35 @@ impl Default for SvgExtras {
             filter_url: 0,
             stop_color: Paint::Color(Color::BLACK),
             stop_opacity: 1.0,
+            marker_start: 0,
+            marker_mid: 0,
+            marker_end: 0,
+            text_anchor: 0,
+            dominant_baseline: 0,
         }
     }
 }
 
 type ServerKey = (u32, Option<[u8; 4]>, bool);
-type ExtrasKey = (u32, u32, u32, bool, u32, u32, bool, u32, (u8, u32), u32);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct ExtrasKey {
+    miter_limit: u32,
+    stroke_dasharray: u32,
+    stroke_dashoffset: u32,
+    clip_rule_even_odd: bool,
+    clip_path_url: u32,
+    mask_url: u32,
+    mask_type_alpha: bool,
+    filter_url: u32,
+    stop_color: (u8, u32),
+    stop_opacity: u32,
+    marker_start: u32,
+    marker_mid: u32,
+    marker_end: u32,
+    text_anchor: u8,
+    dominant_baseline: u8,
+}
 
 fn color_bytes(color: Color) -> [u8; 4] {
     [color.red, color.green, color.blue, color.alpha]
@@ -129,18 +171,23 @@ fn paint_key(paint: Paint) -> (u8, u32) {
 }
 
 fn extras_key(extras: SvgExtras) -> ExtrasKey {
-    (
-        extras.miter_limit.to_bits(),
-        extras.stroke_dasharray,
-        extras.stroke_dashoffset.to_bits(),
-        extras.clip_rule_even_odd,
-        extras.clip_path_url,
-        extras.mask_url,
-        extras.mask_type_alpha,
-        extras.filter_url,
-        paint_key(extras.stop_color),
-        extras.stop_opacity.to_bits(),
-    )
+    ExtrasKey {
+        miter_limit: extras.miter_limit.to_bits(),
+        stroke_dasharray: extras.stroke_dasharray,
+        stroke_dashoffset: extras.stroke_dashoffset.to_bits(),
+        clip_rule_even_odd: extras.clip_rule_even_odd,
+        clip_path_url: extras.clip_path_url,
+        mask_url: extras.mask_url,
+        mask_type_alpha: extras.mask_type_alpha,
+        filter_url: extras.filter_url,
+        stop_color: paint_key(extras.stop_color),
+        stop_opacity: extras.stop_opacity.to_bits(),
+        marker_start: extras.marker_start,
+        marker_mid: extras.marker_mid,
+        marker_end: extras.marker_end,
+        text_anchor: extras.text_anchor,
+        dominant_baseline: extras.dominant_baseline,
+    }
 }
 
 #[derive(Default)]
@@ -617,6 +664,50 @@ pub(crate) fn apply_property(
                 }
             }
         }
+        "marker" | "marker-start" | "marker-mid" | "marker-end" => {
+            let parsed = if keyword == "none" {
+                Some(0)
+            } else {
+                parse_url_ref(value)
+            };
+            if let Some(handle) = parsed {
+                presentation.update_extras(|extras| match property {
+                    "marker" => {
+                        extras.marker_start = handle;
+                        extras.marker_mid = handle;
+                        extras.marker_end = handle;
+                    }
+                    "marker-start" => extras.marker_start = handle,
+                    "marker-mid" => extras.marker_mid = handle,
+                    _ => extras.marker_end = handle,
+                });
+            }
+        }
+        "text-anchor" => {
+            let anchor = match keyword.as_str() {
+                "start" => Some(0),
+                "middle" => Some(1),
+                "end" => Some(2),
+                _ => None,
+            };
+            if let Some(anchor) = anchor {
+                presentation.update_extras(|extras| extras.text_anchor = anchor);
+            }
+        }
+        "dominant-baseline" => {
+            let baseline = match keyword.as_str() {
+                "auto" | "alphabetic" => Some(0),
+                "middle" => Some(1),
+                "central" => Some(2),
+                "hanging" => Some(3),
+                "text-top" | "text-before-edge" => Some(4),
+                "ideographic" | "text-bottom" | "text-after-edge" => Some(5),
+                _ => None,
+            };
+            if let Some(baseline) = baseline {
+                presentation.update_extras(|extras| extras.dominant_baseline = baseline);
+            }
+        }
         _ => {}
     }
 }
@@ -633,7 +724,8 @@ pub(crate) fn reset_property(presentation: &mut Presentation, from: &Presentatio
         "stroke-opacity" => presentation.stroke_opacity = from.stroke_opacity,
         "vector-effect" => presentation.non_scaling_stroke = from.non_scaling_stroke,
         "stroke-miterlimit" | "stroke-dasharray" | "stroke-dashoffset" | "clip-rule"
-        | "mask-type" | "stop-color" | "stop-opacity"
+        | "mask-type" | "stop-color" | "stop-opacity" | "marker" | "marker-start"
+        | "marker-mid" | "marker-end" | "text-anchor" | "dominant-baseline"
             if presentation.extras != 0 || from.extras != 0 =>
         {
             let source = from.extras();
@@ -645,6 +737,16 @@ pub(crate) fn reset_property(presentation: &mut Presentation, from: &Presentatio
                 "mask-type" => extras.mask_type_alpha = source.mask_type_alpha,
                 "stop-color" => extras.stop_color = source.stop_color,
                 "stop-opacity" => extras.stop_opacity = source.stop_opacity,
+                "marker" => {
+                    extras.marker_start = source.marker_start;
+                    extras.marker_mid = source.marker_mid;
+                    extras.marker_end = source.marker_end;
+                }
+                "marker-start" => extras.marker_start = source.marker_start,
+                "marker-mid" => extras.marker_mid = source.marker_mid,
+                "marker-end" => extras.marker_end = source.marker_end,
+                "text-anchor" => extras.text_anchor = source.text_anchor,
+                "dominant-baseline" => extras.dominant_baseline = source.dominant_baseline,
                 _ => {}
             });
         }
@@ -1364,6 +1466,131 @@ fn append_glyph(
     }
 }
 
+fn svg_baseline_shift(
+    baseline: u8,
+    fonts: &crate::font::FontSet,
+    stack: crate::font::FontStack,
+    font_size: f32,
+) -> f32 {
+    match baseline {
+        // middle: half x-height down so visual midpoint aligns with y
+        1 => fonts.x_height(stack, font_size) * 0.5,
+        // central: center between ascent and descent
+        2 => {
+            let asc = fonts.ascent(stack, font_size);
+            asc * 0.35
+        }
+        // hanging
+        3 => fonts.ascent(stack, font_size) * 0.8,
+        // text-top / text-before-edge
+        4 => fonts.ascent(stack, font_size),
+        // ideographic / text-bottom / text-after-edge
+        5 => -(font_size * 0.2),
+        _ => 0.0,
+    }
+}
+
+fn svg_glyph_offsets(
+    glyphs: &[crate::font::RunGlyph],
+    font_size: f32,
+    features: crate::font::FontFeatures,
+) -> Option<Vec<(f32, f32)>> {
+    if !crate::shaping::has_any_glyph_offsets() || glyphs.is_empty() {
+        return None;
+    }
+    let overrides = features.overrides(true);
+    let mut out = vec![(0.0_f32, 0.0_f32); glyphs.len()];
+    let mut any = false;
+    let mut start = 0;
+    while start < glyphs.len() {
+        let Some(chosen) = &glyphs[start].face else {
+            start += 1;
+            continue;
+        };
+        let mut end = start + 1;
+        while end < glyphs.len()
+            && glyphs[end]
+                .face
+                .as_ref()
+                .is_some_and(|next| Rc::ptr_eq(&chosen.face, &next.face))
+        {
+            end += 1;
+        }
+        let scale = font_size / chosen.face.units_per_em();
+        let inv_scale = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+        let ids: Vec<u16> = glyphs[start..end].iter().map(|g| g.glyph).collect();
+        let advs: Vec<f32> = glyphs[start..end]
+            .iter()
+            .map(|g| g.advance * inv_scale)
+            .collect();
+        if let Some(seg) =
+            crate::shaping::lookup_glyph_offsets(&chosen.face, &ids, &advs, &overrides, false)
+        {
+            for (dst, (ox, oy)) in out[start..end].iter_mut().zip(seg) {
+                if ox != 0.0 || oy != 0.0 {
+                    *dst = (ox * scale, oy * scale);
+                    any = true;
+                }
+            }
+        }
+        start = end;
+    }
+    any.then_some(out)
+}
+
+fn append_shaped_run(
+    path: &mut Vec<Segment>,
+    run: &crate::font::ShapedRun,
+    font_size: f32,
+    features: crate::font::FontFeatures,
+    origin: Point,
+) {
+    let offsets = svg_glyph_offsets(&run.glyphs, font_size, features);
+    for (index, glyph) in run.glyphs.iter().enumerate() {
+        let Some(chosen) = &glyph.face else {
+            continue;
+        };
+        let Some(outline) = chosen.face.outline(glyph.glyph) else {
+            continue;
+        };
+        let scale = font_size / chosen.face.units_per_em();
+        let (ox, oy) = offsets.as_ref().map_or((0.0, 0.0), |o| o[index]);
+        let left = origin.0 + glyph.x + ox;
+        let base_y = origin.1 - oy;
+        // font units grow upwards and user space grows downwards
+        append_glyph(path, &outline.contours, |gx, gy| {
+            (left + gx * scale, base_y - gy * scale)
+        });
+    }
+}
+
+fn resolve_text_anchor(document: &Document, node: NodeId, style: &Style) -> u8 {
+    if style.svg.extras != 0 {
+        let a = style.svg.extras().text_anchor;
+        if a != 0 {
+            return a;
+        }
+    }
+    let mut current = Some(node);
+    while let Some(id) = current {
+        let Some(holder) = document
+            .element(id)
+            .filter(|held| held.namespace == Namespace::Svg)
+        else {
+            break;
+        };
+        if let Some(value) = holder.attr("text-anchor") {
+            return match value.trim().to_ascii_lowercase().as_str() {
+                "middle" => 1,
+                "end" => 2,
+                _ => 0,
+            };
+        }
+        current = document.parent(id);
+    }
+    0
+}
+
 // a text element drawn as the outlines of its glyphs, from its x and y on the baseline, moved
 // back by half or all of its advance for a middle or end text-anchor
 fn text_path(
@@ -1385,42 +1612,22 @@ fn text_path(
         first_length(element, name, reference, font_size).unwrap_or(0.0)
     };
     let x = offset("x", viewport.0) + offset("dx", viewport.0);
-    let y = offset("y", viewport.1) + offset("dy", viewport.1);
-    let mut anchor = None;
-    let mut current = Some(node);
-    while let Some(id) = current {
-        let Some(holder) = document
-            .element(id)
-            .filter(|held| held.namespace == Namespace::Svg)
-        else {
-            break;
-        };
-        if let Some(value) = holder.attr("text-anchor") {
-            anchor = Some(value.trim().to_ascii_lowercase());
-            break;
-        }
-        current = document.parent(id);
-    }
-    let start = match anchor.as_deref() {
-        Some("middle") => x - run.width / 2.0,
-        Some("end") => x - run.width,
+    let baseline = if style.svg.extras == 0 {
+        0
+    } else {
+        style.svg.extras().dominant_baseline
+    };
+    let y = offset("y", viewport.1)
+        + offset("dy", viewport.1)
+        + svg_baseline_shift(baseline, &fonts, style.font_family, font_size);
+    let anchor = resolve_text_anchor(document, node, style);
+    let start = match anchor {
+        1 => x - run.width / 2.0,
+        2 => x - run.width,
         _ => x,
     };
     let mut path = Vec::new();
-    for glyph in &run.glyphs {
-        let Some(chosen) = &glyph.face else {
-            continue;
-        };
-        let Some(outline) = chosen.face.outline(glyph.glyph) else {
-            continue;
-        };
-        let scale = font_size / chosen.face.units_per_em();
-        let left = start + glyph.x;
-        // font units grow upwards and user space grows downwards
-        append_glyph(&mut path, &outline.contours, |gx, gy| {
-            (left + gx * scale, y - gy * scale)
-        });
-    }
+    append_shaped_run(&mut path, &run, font_size, font.features, (start, y));
     (!path.is_empty()).then(|| Rc::from(path))
 }
 
@@ -1840,6 +2047,8 @@ struct Walk<'a> {
     using: Vec<NodeId>,
     // pattern paint servers being expanded, so self-referential patterns stop
     patterns: Vec<NodeId>,
+    // marker elements being expanded, so self-referential markers stop
+    markers: Vec<NodeId>,
     extents: Vec<(NodeId, Extent)>,
     frames: Vec<(NodeId, Affine)>,
     outlines: Vec<(NodeId, Rc<[Segment]>, Affine)>,
@@ -1889,6 +2098,7 @@ pub(crate) fn build_with_shared(
             budget: MAX_SCENE_ELEMENTS,
             using: Vec::new(),
             patterns: Vec::new(),
+            markers: Vec::new(),
             extents: Vec::new(),
             frames: Vec::new(),
             outlines: Vec::new(),
@@ -1933,6 +2143,7 @@ fn is_non_rendering_tag(name: &str) -> bool {
         "defs"
             | "symbol"
             | "pattern"
+            | "marker"
             | "clippath"
             | "clipPath"
             | "mask"
@@ -1948,6 +2159,7 @@ fn is_non_rendering_tag(name: &str) -> bool {
         || name.eq_ignore_ascii_case("lineargradient")
         || name.eq_ignore_ascii_case("radialgradient")
         || name.eq_ignore_ascii_case("pattern")
+        || name.eq_ignore_ascii_case("marker")
 }
 
 fn render(
@@ -1980,11 +2192,16 @@ fn render(
     if walk.using.is_empty() {
         walk.frames.push((node, frame.transform));
     }
-    let (filter_url, clip_path_url, mask_url) = if style.svg.extras == 0 {
-        (0, 0, 0)
+    let (filter_url, clip_path_url, mask_url, marker_urls) = if style.svg.extras == 0 {
+        (0, 0, 0, (0, 0, 0))
     } else {
         let extras = style.svg.extras();
-        (extras.filter_url, extras.clip_path_url, extras.mask_url)
+        (
+            extras.filter_url,
+            extras.clip_path_url,
+            extras.mask_url,
+            (extras.marker_start, extras.marker_mid, extras.marker_end),
+        )
     };
     let has_effects = filter_url != 0 || clip_path_url != 0 || mask_url != 0;
     let needs_own = has_effects || style.opacity < 1.0;
@@ -2029,13 +2246,15 @@ fn render(
             walk.use_owner = owner;
             extent
         }
-        tag => if tag == "text" {
-            text_path(document, node, element, &style, font_size, frame.size)
-                .map(|path| (path, None))
-        } else {
-            shape_path(element, frame.size, font_size)
-        }
-        .and_then(|(path, local)| {
+        "text" => render_text(
+            walk,
+            node,
+            element,
+            (&style, parent.1, font_size),
+            frame,
+            target,
+        ),
+        tag => shape_path(element, frame.size, font_size).and_then(|(path, local)| {
             let shape_bbox = if has_effects
                 || matches!(style.svg.fill, Paint::Server(_))
                 || matches!(style.svg.stroke, Paint::Server(_))
@@ -2054,8 +2273,26 @@ fn render(
             ));
             if style.visibility == Visibility::Visible {
                 target.push(Item::Shape(painted(
-                    walk, path, shape_bbox, frame, &style, parent.1, font_size,
+                    walk,
+                    path.clone(),
+                    shape_bbox,
+                    frame,
+                    &style,
+                    parent.1,
+                    font_size,
                 )));
+                if (marker_urls.0 | marker_urls.1 | marker_urls.2) != 0
+                    && matches!(tag, "path" | "line" | "polyline" | "polygon")
+                {
+                    render_markers(
+                        walk,
+                        &path,
+                        marker_urls,
+                        frame,
+                        (&style, parent.1, font_size),
+                        target,
+                    );
+                }
             }
             extent
         }),
@@ -2148,6 +2385,637 @@ fn nested_viewport(
         ..frame
     };
     render_children(walk, node, style, frame, items)
+}
+
+struct TextSpan {
+    text: String,
+    style: Rc<Style>,
+    parent_text: SharedText,
+    font_size: f32,
+    explicit_x: Option<f32>,
+    explicit_y: Option<f32>,
+    dx: f32,
+    dy: f32,
+    anchor: u8,
+    baseline: u8,
+    from_tspan: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_text_spans(
+    walk: &mut Walk<'_>,
+    node: NodeId,
+    style: &Rc<Style>,
+    parent_text: &SharedText,
+    font_size: f32,
+    viewport: Point,
+    inherited_anchor: u8,
+    pending_x: &mut Option<f32>,
+    pending_y: &mut Option<f32>,
+    pending_dx: &mut f32,
+    pending_dy: &mut f32,
+    prev_space: &mut bool,
+    spans: &mut Vec<TextSpan>,
+    from_tspan: bool,
+    depth: usize,
+) {
+    if depth >= MAX_DEPTH {
+        return;
+    }
+    let document = walk.document;
+    let baseline = if style.svg.extras == 0 {
+        0
+    } else {
+        style.svg.extras().dominant_baseline
+    };
+    let children: Vec<NodeId> = document.children(node).to_vec();
+    for child in children {
+        if let Some(raw) = document.text(child) {
+            let mut collapsed = String::with_capacity(raw.len());
+            for ch in raw.chars() {
+                let ch = if matches!(ch, '\n' | '\r' | '\t') {
+                    ' '
+                } else {
+                    ch
+                };
+                if ch == ' ' {
+                    if *prev_space {
+                        continue;
+                    }
+                    *prev_space = true;
+                } else {
+                    *prev_space = false;
+                }
+                collapsed.push(ch);
+            }
+            if !collapsed.is_empty() {
+                spans.push(TextSpan {
+                    text: collapsed,
+                    style: Rc::clone(style),
+                    parent_text: parent_text.clone(),
+                    font_size,
+                    explicit_x: pending_x.take(),
+                    explicit_y: pending_y.take(),
+                    dx: std::mem::take(pending_dx),
+                    dy: std::mem::take(pending_dy),
+                    anchor: inherited_anchor,
+                    baseline,
+                    from_tspan,
+                });
+            }
+            continue;
+        }
+        let Some(el) = document
+            .element(child)
+            .filter(|el| el.namespace == Namespace::Svg && el.name.eq_ignore_ascii_case("tspan"))
+        else {
+            continue;
+        };
+        let child_text = parent_text.child(style);
+        let (span_style, span_font) = (walk.style_of)(child, style, &child_text, font_size);
+        if span_style.display == Display::None {
+            continue;
+        }
+        if let Some(x) = first_length(el, "x", viewport.0, span_font) {
+            *pending_x = Some(x);
+        }
+        if let Some(y) = first_length(el, "y", viewport.1, span_font) {
+            *pending_y = Some(y);
+        }
+        if let Some(dx) = first_length(el, "dx", viewport.0, span_font) {
+            *pending_dx += dx;
+        }
+        if let Some(dy) = first_length(el, "dy", viewport.1, span_font) {
+            *pending_dy += dy;
+        }
+        let span_anchor = if span_style.svg.extras != 0 && span_style.svg.extras().text_anchor != 0
+        {
+            span_style.svg.extras().text_anchor
+        } else if let Some(raw) = el.attr("text-anchor") {
+            match raw.trim().to_ascii_lowercase().as_str() {
+                "middle" => 1,
+                "end" => 2,
+                _ => 0,
+            }
+        } else {
+            inherited_anchor
+        };
+        collect_text_spans(
+            walk,
+            child,
+            &span_style,
+            &child_text,
+            span_font,
+            viewport,
+            span_anchor,
+            pending_x,
+            pending_y,
+            pending_dx,
+            pending_dy,
+            prev_space,
+            spans,
+            true,
+            depth + 1,
+        );
+    }
+}
+
+fn render_text(
+    walk: &mut Walk<'_>,
+    node: NodeId,
+    element: &Element,
+    (style, parent_text, font_size): (&Rc<Style>, &SharedText, f32),
+    frame: Frame,
+    target: &mut Vec<Item>,
+) -> Option<Extent> {
+    let document = walk.document;
+    let has_tspan = document.element_children(node).any(|child| {
+        document.element(child).is_some_and(|el| {
+            el.namespace == Namespace::Svg && el.name.eq_ignore_ascii_case("tspan")
+        })
+    });
+    if !has_tspan {
+        let path = text_path(document, node, element, style, font_size, frame.size)?;
+        let shape_bbox = if matches!(style.svg.fill, Paint::Server(_))
+            || matches!(style.svg.stroke, Paint::Server(_))
+        {
+            extent(&path, IDENTITY)
+        } else {
+            None
+        };
+        let ext = extent(&path, frame.transform);
+        walk.outlines.push((
+            walk.use_owner.unwrap_or(node),
+            path.clone(),
+            frame.transform,
+        ));
+        if style.visibility == Visibility::Visible {
+            target.push(Item::Shape(painted(
+                walk,
+                path,
+                shape_bbox,
+                frame,
+                style,
+                parent_text,
+                font_size,
+            )));
+        }
+        return ext;
+    }
+
+    let root_anchor = resolve_text_anchor(document, node, style);
+    let mut pending_x = first_length(element, "x", frame.size.0, font_size).or(Some(0.0));
+    let mut pending_y = first_length(element, "y", frame.size.1, font_size).or(Some(0.0));
+    let mut pending_dx = first_length(element, "dx", frame.size.0, font_size).unwrap_or(0.0);
+    let mut pending_dy = first_length(element, "dy", frame.size.1, font_size).unwrap_or(0.0);
+    // leading whitespace in svg text is trimmed
+    let mut prev_space = true;
+    let mut spans = Vec::new();
+    collect_text_spans(
+        walk,
+        node,
+        style,
+        parent_text,
+        font_size,
+        frame.size,
+        root_anchor,
+        &mut pending_x,
+        &mut pending_y,
+        &mut pending_dx,
+        &mut pending_dy,
+        &mut prev_space,
+        &mut spans,
+        false,
+        frame.depth,
+    );
+    // trim trailing whitespace across the final span
+    while let Some(last) = spans.last_mut() {
+        let trimmed_len = last.text.trim_end_matches(' ').len();
+        last.text.truncate(trimmed_len);
+        if last.text.is_empty() {
+            spans.pop();
+        } else {
+            break;
+        }
+    }
+    if spans.is_empty() {
+        return None;
+    }
+
+    let fonts = crate::font::active_fonts();
+    let mut total_extent: Option<Extent> = None;
+    let mut cursor_x = 0.0_f32;
+    let mut cursor_y = 0.0_f32;
+    let mut idx = 0;
+    while idx < spans.len() {
+        // group spans into one text chunk until the next span with an explicit x or y
+        let chunk_start = idx;
+        idx += 1;
+        while idx < spans.len()
+            && spans[idx].explicit_x.is_none()
+            && spans[idx].explicit_y.is_none()
+        {
+            idx += 1;
+        }
+        let chunk = &spans[chunk_start..idx];
+        let mut cx = chunk[0].explicit_x.unwrap_or(cursor_x);
+        let mut cy = chunk[0].explicit_y.unwrap_or(cursor_y);
+        let start_x = cx + chunk[0].dx;
+        let mut shaped_runs = Vec::with_capacity(chunk.len());
+        for span in chunk {
+            cx += span.dx;
+            cy += span.dy;
+            let font = crate::layout::font_style(&span.style, span.font_size);
+            let run = fonts.shape(
+                &span.text,
+                span.style.font_family,
+                span.font_size,
+                font,
+                true,
+            );
+            let span_x = cx;
+            cx += run.width;
+            shaped_runs.push((span, run, font.features, span_x, cy));
+        }
+        let chunk_width = (cx - start_x).max(0.0);
+        let anchor_shift = match chunk[0].anchor {
+            1 => -chunk_width / 2.0,
+            2 => -chunk_width,
+            _ => 0.0,
+        };
+        cursor_x = cx + anchor_shift;
+        cursor_y = cy;
+
+        for (span, run, features, span_x, span_y) in shaped_runs {
+            let base_y = span_y
+                + svg_baseline_shift(
+                    span.baseline,
+                    &fonts,
+                    span.style.font_family,
+                    span.font_size,
+                );
+            let mut segs = Vec::new();
+            append_shaped_run(
+                &mut segs,
+                &run,
+                span.font_size,
+                features,
+                (span_x + anchor_shift, base_y),
+            );
+            if segs.is_empty() {
+                continue;
+            }
+            let path: Rc<[Segment]> = Rc::from(segs);
+            let shape_bbox = if matches!(span.style.svg.fill, Paint::Server(_))
+                || matches!(span.style.svg.stroke, Paint::Server(_))
+            {
+                extent(&path, IDENTITY)
+            } else {
+                None
+            };
+            total_extent = union(total_extent, extent(&path, frame.transform));
+            walk.outlines.push((
+                walk.use_owner.unwrap_or(node),
+                path.clone(),
+                frame.transform,
+            ));
+            if span.style.visibility == Visibility::Visible {
+                let shape_item = Item::Shape(painted(
+                    walk,
+                    path,
+                    shape_bbox,
+                    frame,
+                    &span.style,
+                    &span.parent_text,
+                    span.font_size,
+                ));
+                if span.from_tspan && span.style.opacity < 1.0 {
+                    target.push(Item::Group(span.style.opacity.max(0.0), vec![shape_item]));
+                } else {
+                    target.push(shape_item);
+                }
+            }
+        }
+    }
+    total_extent
+}
+
+#[derive(Clone, Copy)]
+struct MarkerVertex {
+    point: Point,
+    in_angle: Option<f32>,
+    out_angle: Option<f32>,
+}
+
+fn dir_angle(from: Point, to: Point) -> Option<f32> {
+    let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+    (dx * dx + dy * dy > 1e-10).then(|| dy.atan2(dx))
+}
+
+fn bisect_angle(a: Option<f32>, b: Option<f32>) -> f32 {
+    match (a, b) {
+        (Some(a), Some(b)) => {
+            let (sa, ca) = a.sin_cos();
+            let (sb, cb) = b.sin_cos();
+            let (sx, sy) = (ca + cb, sa + sb);
+            if sx * sx + sy * sy > 1e-10 {
+                sy.atan2(sx)
+            } else {
+                a + std::f32::consts::FRAC_PI_2
+            }
+        }
+        (Some(a), None) | (None, Some(a)) => a,
+        (None, None) => 0.0,
+    }
+}
+
+fn marker_vertices(path: &[Segment]) -> Vec<MarkerVertex> {
+    let mut vertices: Vec<MarkerVertex> = Vec::new();
+    let mut subpath_start: Option<usize> = None;
+    let mut current = (0.0_f32, 0.0_f32);
+    let mut start_pt = (0.0_f32, 0.0_f32);
+    for &seg in path {
+        match seg {
+            Segment::Move(pt) => {
+                subpath_start = Some(vertices.len());
+                vertices.push(MarkerVertex {
+                    point: pt,
+                    in_angle: None,
+                    out_angle: None,
+                });
+                current = pt;
+                start_pt = pt;
+            }
+            Segment::Line(pt) => {
+                let ang = dir_angle(current, pt);
+                if let Some(prev) = vertices.last_mut()
+                    && prev.out_angle.is_none()
+                {
+                    prev.out_angle = ang;
+                }
+                vertices.push(MarkerVertex {
+                    point: pt,
+                    in_angle: ang,
+                    out_angle: None,
+                });
+                current = pt;
+            }
+            Segment::Cubic(c1, c2, end) => {
+                let out_ang = dir_angle(current, c1)
+                    .or_else(|| dir_angle(current, c2))
+                    .or_else(|| dir_angle(current, end));
+                let in_ang = dir_angle(c2, end)
+                    .or_else(|| dir_angle(c1, end))
+                    .or_else(|| dir_angle(current, end));
+                if let Some(prev) = vertices.last_mut()
+                    && prev.out_angle.is_none()
+                {
+                    prev.out_angle = out_ang;
+                }
+                vertices.push(MarkerVertex {
+                    point: end,
+                    in_angle: in_ang,
+                    out_angle: None,
+                });
+                current = end;
+            }
+            Segment::Close => {
+                let ang = dir_angle(current, start_pt);
+                if let Some(prev) = vertices.last_mut()
+                    && prev.out_angle.is_none()
+                {
+                    prev.out_angle = ang;
+                }
+                let first_out = subpath_start.and_then(|i| vertices.get(i)?.out_angle);
+                vertices.push(MarkerVertex {
+                    point: start_pt,
+                    in_angle: ang,
+                    out_angle: first_out,
+                });
+                current = start_pt;
+            }
+        }
+    }
+    vertices
+}
+
+fn parse_marker_orient(raw: Option<&str>, auto_angle: f32, is_start: bool) -> f32 {
+    let Some(raw) = raw.map(str::trim) else {
+        return 0.0;
+    };
+    if raw.eq_ignore_ascii_case("auto") {
+        return auto_angle;
+    }
+    if raw.eq_ignore_ascii_case("auto-start-reverse") {
+        return if is_start {
+            auto_angle + std::f32::consts::PI
+        } else {
+            auto_angle
+        };
+    }
+    let lower = raw.to_ascii_lowercase();
+    if let Some(deg) = lower.strip_suffix("deg").and_then(parse_number) {
+        return deg.to_radians();
+    }
+    if let Some(rad) = lower.strip_suffix("rad").and_then(parse_number) {
+        return rad;
+    }
+    if let Some(grad) = lower.strip_suffix("grad").and_then(parse_number) {
+        return grad * std::f32::consts::PI / 200.0;
+    }
+    if let Some(turn) = lower.strip_suffix("turn").and_then(parse_number) {
+        return turn * std::f32::consts::TAU;
+    }
+    parse_number(&lower).map_or(0.0, f32::to_radians)
+}
+
+fn render_markers(
+    walk: &mut Walk<'_>,
+    path: &[Segment],
+    (start_id, mid_id, end_id): (u32, u32, u32),
+    frame: Frame,
+    parent: (&Style, &SharedText, f32),
+    target: &mut Vec<Item>,
+) {
+    let vertices = marker_vertices(path);
+    if vertices.is_empty() {
+        return;
+    }
+    let diagonal = frame.size.0.hypot(frame.size.1) / std::f32::consts::SQRT_2;
+    let stroke_width = parent
+        .0
+        .svg
+        .stroke_width
+        .resolve(diagonal, parent.2)
+        .unwrap_or(1.0);
+    let last = vertices.len() - 1;
+    for (idx, v) in vertices.iter().enumerate() {
+        let (handle, auto_angle, is_start) = if idx == 0 {
+            (start_id, v.out_angle.or(v.in_angle).unwrap_or(0.0), true)
+        } else if idx == last {
+            (end_id, v.in_angle.or(v.out_angle).unwrap_or(0.0), false)
+        } else {
+            (mid_id, bisect_angle(v.in_angle, v.out_angle), false)
+        };
+        if handle == 0 {
+            continue;
+        }
+        render_single_marker(
+            walk,
+            handle,
+            v.point,
+            auto_angle,
+            is_start,
+            stroke_width,
+            frame,
+            parent,
+            target,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_single_marker(
+    walk: &mut Walk<'_>,
+    handle: u32,
+    at: Point,
+    auto_angle: f32,
+    is_start: bool,
+    stroke_width: f32,
+    frame: Frame,
+    parent: (&Style, &SharedText, f32),
+    target: &mut Vec<Item>,
+) {
+    if frame.depth >= MAX_DEPTH {
+        return;
+    }
+    let Some(id) = ref_name(handle) else {
+        return;
+    };
+    note_reference_read();
+    let Some(marker_node) = walk.document.find_element_by_id(&id) else {
+        return;
+    };
+    if walk.markers.contains(&marker_node) {
+        return;
+    }
+    let Some(marker_el) = walk
+        .document
+        .element(marker_node)
+        .filter(|el| el.namespace == Namespace::Svg && el.name.eq_ignore_ascii_case("marker"))
+    else {
+        return;
+    };
+    let (marker_style, marker_font) = (walk.style_of)(marker_node, parent.0, parent.1, parent.2);
+    if marker_style.display == Display::None {
+        return;
+    }
+    let mw = length_attribute(marker_el, "markerWidth", frame.size.0, marker_font).unwrap_or(3.0);
+    let mh = length_attribute(marker_el, "markerHeight", frame.size.1, marker_font).unwrap_or(3.0);
+    if mw <= 0.0 || mh <= 0.0 {
+        return;
+    }
+    let unit_scale = if svg_attr(marker_el, "markerUnits")
+        .is_some_and(|u| u.trim().eq_ignore_ascii_case("userSpaceOnUse"))
+    {
+        1.0
+    } else {
+        if stroke_width <= 0.0 {
+            return;
+        }
+        stroke_width
+    };
+    let vb = svg_attr(marker_el, "viewBox").and_then(|raw| match parse_numbers(raw)?.as_slice() {
+        &[vx, vy, vbw, vbh] if vbw > 0.0 && vbh > 0.0 => Some((vx, vy, vbw, vbh)),
+        _ => None,
+    });
+    let (view_fit, child_size) = if let Some(view) = vb {
+        let aspect = svg_attr(marker_el, "preserveAspectRatio").unwrap_or("");
+        (fit(view, (mw, mh), aspect), (view.2, view.3))
+    } else {
+        (IDENTITY, (mw, mh))
+    };
+    let ref_x = match svg_attr(marker_el, "refX").map(str::trim) {
+        Some(s) if s.eq_ignore_ascii_case("left") => 0.0,
+        Some(s) if s.eq_ignore_ascii_case("center") => child_size.0 * 0.5,
+        Some(s) if s.eq_ignore_ascii_case("right") => child_size.0,
+        _ => length_attribute(marker_el, "refX", child_size.0, marker_font).unwrap_or(0.0),
+    };
+    let ref_y = match svg_attr(marker_el, "refY").map(str::trim) {
+        Some(s) if s.eq_ignore_ascii_case("top") => 0.0,
+        Some(s) if s.eq_ignore_ascii_case("center") => child_size.1 * 0.5,
+        Some(s) if s.eq_ignore_ascii_case("bottom") => child_size.1,
+        _ => length_attribute(marker_el, "refY", child_size.1, marker_font).unwrap_or(0.0),
+    };
+    let angle = parse_marker_orient(svg_attr(marker_el, "orient"), auto_angle, is_start);
+    let (sin, cos) = angle.sin_cos();
+    let place = [
+        cos * unit_scale,
+        sin * unit_scale,
+        -sin * unit_scale,
+        cos * unit_scale,
+        at.0,
+        at.1,
+    ];
+    // map ref point to marker origin (at.0, at.1) after viewbox scaling
+    let mapped_ref = map(view_fit, (ref_x, ref_y));
+    let viewport_xform = multiply(
+        frame.transform,
+        multiply(place, translation(-mapped_ref.0, -mapped_ref.1)),
+    );
+    let content_xform = multiply(viewport_xform, view_fit);
+    let marker_text = parent.1.child(&marker_style);
+    let extents_len = walk.extents.len();
+    let frames_len = walk.frames.len();
+    let outlines_len = walk.outlines.len();
+    let saved_owner = walk.use_owner;
+    walk.use_owner = None;
+    walk.markers.push(marker_node);
+    let mut marker_items = Vec::new();
+    let marker_frame = Frame {
+        transform: content_xform,
+        size: child_size,
+        depth: frame.depth + 1,
+    };
+    render_children(
+        walk,
+        marker_node,
+        (&marker_style, &marker_text, marker_font),
+        marker_frame,
+        &mut marker_items,
+    );
+    walk.markers.pop();
+    walk.use_owner = saved_owner;
+    walk.extents.truncate(extents_len);
+    walk.frames.truncate(frames_len);
+    walk.outlines.truncate(outlines_len);
+    if marker_items.is_empty() {
+        return;
+    }
+    // markers default to overflow: hidden per svg 2 ua stylesheet unless overflow="visible"
+    let visible_overflow =
+        svg_attr(marker_el, "overflow").is_some_and(|v| v.trim().eq_ignore_ascii_case("visible"));
+    if !visible_overflow {
+        let clip_rect: Rc<[Segment]> = Rc::from([
+            Segment::Move((0.0, 0.0)),
+            Segment::Line((mw, 0.0)),
+            Segment::Line((mw, mh)),
+            Segment::Line((0.0, mh)),
+            Segment::Close,
+        ]);
+        marker_items = vec![Item::Clip {
+            region: ClipRegion {
+                shapes: vec![(clip_rect, viewport_xform, false)],
+                nested: None,
+            },
+            children: marker_items,
+        }];
+    }
+    if marker_style.opacity < 1.0 {
+        target.push(Item::Group(marker_style.opacity.max(0.0), marker_items));
+    } else {
+        target.extend(marker_items);
+    }
 }
 
 thread_local! {
@@ -4189,6 +5057,31 @@ pub(crate) fn path_coverage(
         }
     }
     edge_coverage(&edges, even_odd && pen.is_none(), size)
+}
+
+// whether a point in the path's own coordinate space lies inside its filled subpaths
+pub(crate) fn path_contains(path: &[Segment], even_odd: bool, point: (f32, f32)) -> bool {
+    let subpaths = flatten(path, IDENTITY);
+    let mut winding: i32 = 0;
+    for (points, _) in &subpaths {
+        if points.len() < 2 {
+            continue;
+        }
+        for i in 0..points.len() {
+            let from = points[i];
+            let to = points[(i + 1) % points.len()];
+            if (from.1 <= point.1) != (to.1 <= point.1)
+                && from.0 + (point.1 - from.1) / (to.1 - from.1) * (to.0 - from.0) > point.0
+            {
+                winding += if to.1 > from.1 { 1 } else { -1 };
+            }
+        }
+    }
+    if even_odd {
+        winding % 2 != 0
+    } else {
+        winding != 0
+    }
 }
 
 // the sides of a round join or cap fine enough for its radius on the device

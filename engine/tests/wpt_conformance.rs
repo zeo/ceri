@@ -3569,3 +3569,1257 @@ mod svg_pattern_and_use {
         assert_eq!(&pixel_at(&canvas, 160, 25)[..3], &[255, 255, 255]);
     }
 }
+
+// synthetic truetype builder for deterministic cross-platform typography and svg text wpts
+mod synth_ttf {
+    pub fn push_u16(buf: &mut Vec<u8>, v: u16) {
+        buf.extend(v.to_be_bytes());
+    }
+    pub fn push_i16(buf: &mut Vec<u8>, v: i16) {
+        buf.extend(v.to_be_bytes());
+    }
+    pub fn push_u32(buf: &mut Vec<u8>, v: u32) {
+        buf.extend(v.to_be_bytes());
+    }
+
+    pub fn cov_f1(glyphs: &[u16]) -> Vec<u8> {
+        let mut out = Vec::new();
+        push_u16(&mut out, 1);
+        push_u16(&mut out, glyphs.len() as u16);
+        for &g in glyphs {
+            push_u16(&mut out, g);
+        }
+        out
+    }
+
+    pub fn anchor(x: i16, y: i16) -> Vec<u8> {
+        let mut out = Vec::new();
+        push_u16(&mut out, 1);
+        push_i16(&mut out, x);
+        push_i16(&mut out, y);
+        out
+    }
+
+    pub fn gdef_classes(classes: &[u16]) -> Vec<u8> {
+        let mut out = Vec::new();
+        push_u32(&mut out, 0x0001_0000);
+        push_u16(&mut out, 12);
+        push_u16(&mut out, 0);
+        push_u16(&mut out, 0);
+        push_u16(&mut out, 0);
+        push_u16(&mut out, 1);
+        push_u16(&mut out, 0);
+        push_u16(&mut out, classes.len() as u16);
+        for &c in classes {
+            push_u16(&mut out, c);
+        }
+        out
+    }
+
+    pub fn ot_layout(
+        script: [u8; 4],
+        features: &[([u8; 4], Vec<u16>)],
+        lookups: &[(u16, u16, Vec<Vec<u8>>)],
+    ) -> Vec<u8> {
+        let mut out = vec![0_u8; 10];
+        out[0..4].copy_from_slice(&0x0001_0000_u32.to_be_bytes());
+        let script_list_off = out.len() as u16;
+        out[4..6].copy_from_slice(&script_list_off.to_be_bytes());
+        push_u16(&mut out, 1);
+        out.extend(script);
+        push_u16(&mut out, 8);
+        push_u16(&mut out, 4);
+        push_u16(&mut out, 0);
+        push_u16(&mut out, 0);
+        push_u16(&mut out, 0xFFFF);
+        push_u16(&mut out, features.len() as u16);
+        for i in 0..features.len() {
+            push_u16(&mut out, i as u16);
+        }
+        let feature_list_off = out.len() as u16;
+        out[6..8].copy_from_slice(&feature_list_off.to_be_bytes());
+        push_u16(&mut out, features.len() as u16);
+        let mut feat_tables = Vec::new();
+        let mut rel = 2 + features.len() * 6;
+        for (tag, lidxs) in features {
+            out.extend(tag);
+            push_u16(&mut out, rel as u16);
+            let mut ft = Vec::new();
+            push_u16(&mut ft, 0);
+            push_u16(&mut ft, lidxs.len() as u16);
+            for &li in lidxs {
+                push_u16(&mut ft, li);
+            }
+            rel += ft.len();
+            feat_tables.push(ft);
+        }
+        for ft in feat_tables {
+            out.extend(ft);
+        }
+        let lookup_list_off = out.len() as u16;
+        out[8..10].copy_from_slice(&lookup_list_off.to_be_bytes());
+        push_u16(&mut out, lookups.len() as u16);
+        let mut ltables = Vec::new();
+        let mut lrel = 2 + lookups.len() * 2;
+        for (kind, flag, subs) in lookups {
+            push_u16(&mut out, lrel as u16);
+            let mut lt = Vec::new();
+            push_u16(&mut lt, *kind);
+            push_u16(&mut lt, *flag);
+            push_u16(&mut lt, subs.len() as u16);
+            let mut srel = 6 + subs.len() * 2;
+            for sub in subs {
+                push_u16(&mut lt, srel as u16);
+                srel += sub.len();
+            }
+            for sub in subs {
+                lt.extend(sub);
+            }
+            lrel += lt.len();
+            ltables.push(lt);
+        }
+        for lt in ltables {
+            out.extend(lt);
+        }
+        out
+    }
+
+    // builds a simple truetype contour for a filled rectangle [x0..x1, y0..y1] in font units
+    fn rect_glyf(x0: i16, y0: i16, x1: i16, y1: i16) -> Vec<u8> {
+        let mut g = Vec::new();
+        push_i16(&mut g, 1); // numberofcontours = 1
+        push_i16(&mut g, x0);
+        push_i16(&mut g, y0);
+        push_i16(&mut g, x1);
+        push_i16(&mut g, y1);
+        push_u16(&mut g, 3); // endptsofcontours[0] = 3 (4 points)
+        push_u16(&mut g, 0); // instructionlength
+        // 4 on-curve points using 16-bit deltas (flag = 0x01)
+        g.extend([0x01_u8; 4]);
+        // clockwise rectangle: (x0,y0) -> (x0,y1) -> (x1,y1) -> (x1,y0)
+        let pts = [(x0, y0), (x0, y1), (x1, y1), (x1, y0)];
+        let mut px = 0_i16;
+        for &(x, _) in &pts {
+            push_i16(&mut g, x - px);
+            px = x;
+        }
+        let mut py = 0_i16;
+        for &(_, y) in &pts {
+            push_i16(&mut g, y - py);
+            py = y;
+        }
+        while g.len() % 4 != 0 {
+            g.push(0);
+        }
+        g
+    }
+
+    pub type GlyphSpec = (u16, Option<(i16, i16, i16, i16)>);
+
+    pub fn build(
+        cmap_pairs: &[(u16, u16)],
+        glyphs: &[GlyphSpec],
+        gdef: Option<Vec<u8>>,
+        gsub: Option<Vec<u8>>,
+        gpos: Option<Vec<u8>>,
+    ) -> Vec<u8> {
+        let num_glyphs = glyphs.len() as u16;
+        let max_adv = glyphs.iter().map(|&(a, _)| a).max().unwrap_or(1000);
+        let (mut min_x, mut min_y, mut max_x, mut max_y) = (0_i16, 0_i16, 0_i16, 0_i16);
+        for &(_, rect) in glyphs {
+            if let Some((x0, y0, x1, y1)) = rect {
+                min_x = min_x.min(x0);
+                min_y = min_y.min(y0);
+                max_x = max_x.max(x1);
+                max_y = max_y.max(y1);
+            }
+        }
+        let mut head = vec![0_u8; 54];
+        head[0..4].copy_from_slice(&0x0001_0000_u32.to_be_bytes());
+        head[4..8].copy_from_slice(&0x0001_0000_u32.to_be_bytes());
+        head[12..16].copy_from_slice(&0x5F0F_3CF5_u32.to_be_bytes());
+        head[16..18].copy_from_slice(&0x0003_u16.to_be_bytes());
+        head[18..20].copy_from_slice(&1000_u16.to_be_bytes());
+        head[36..38].copy_from_slice(&min_x.to_be_bytes());
+        head[38..40].copy_from_slice(&min_y.to_be_bytes());
+        head[40..42].copy_from_slice(&max_x.to_be_bytes());
+        head[42..44].copy_from_slice(&max_y.to_be_bytes());
+        head[46..48].copy_from_slice(&8_u16.to_be_bytes());
+        head[48..50].copy_from_slice(&2_i16.to_be_bytes());
+        head[50..52].copy_from_slice(&1_i16.to_be_bytes());
+
+        let mut hhea = vec![0_u8; 36];
+        hhea[0..4].copy_from_slice(&0x0001_0000_u32.to_be_bytes());
+        hhea[4..6].copy_from_slice(&800_i16.to_be_bytes());
+        hhea[6..8].copy_from_slice(&(-200_i16).to_be_bytes());
+        hhea[10..12].copy_from_slice(&max_adv.to_be_bytes());
+        hhea[16..18].copy_from_slice(&max_x.to_be_bytes());
+        hhea[18..20].copy_from_slice(&1_i16.to_be_bytes());
+        hhea[34..36].copy_from_slice(&num_glyphs.to_be_bytes());
+
+        let mut maxp = vec![0_u8; 32];
+        maxp[0..4].copy_from_slice(&0x0001_0000_u32.to_be_bytes());
+        maxp[4..6].copy_from_slice(&num_glyphs.to_be_bytes());
+        maxp[6..8].copy_from_slice(&4_u16.to_be_bytes());
+        maxp[8..10].copy_from_slice(&1_u16.to_be_bytes());
+
+        let mut os2 = vec![0_u8; 96];
+        os2[0..2].copy_from_slice(&4_u16.to_be_bytes());
+        os2[2..4].copy_from_slice(&500_i16.to_be_bytes());
+        os2[4..6].copy_from_slice(&400_u16.to_be_bytes());
+        os2[6..8].copy_from_slice(&5_u16.to_be_bytes());
+        os2[62..64].copy_from_slice(&0x00C0_u16.to_be_bytes());
+        os2[64..66].copy_from_slice(&0x0020_u16.to_be_bytes());
+        os2[66..68].copy_from_slice(&0xFFFF_u16.to_be_bytes());
+        os2[68..70].copy_from_slice(&800_i16.to_be_bytes());
+        os2[70..72].copy_from_slice(&(-200_i16).to_be_bytes());
+        os2[74..76].copy_from_slice(&800_u16.to_be_bytes());
+        os2[76..78].copy_from_slice(&200_u16.to_be_bytes());
+        os2[86..88].copy_from_slice(&500_i16.to_be_bytes());
+        os2[88..90].copy_from_slice(&700_i16.to_be_bytes());
+
+        let mut post = vec![0_u8; 32];
+        post[0..4].copy_from_slice(&0x0003_0000_u32.to_be_bytes());
+
+        let mut name = Vec::new();
+        let label: Vec<u8> = "WptFont"
+            .encode_utf16()
+            .flat_map(u16::to_be_bytes)
+            .collect();
+        push_u16(&mut name, 0);
+        push_u16(&mut name, 1);
+        push_u16(&mut name, 18);
+        push_u16(&mut name, 3);
+        push_u16(&mut name, 1);
+        push_u16(&mut name, 0x0409);
+        push_u16(&mut name, 1);
+        push_u16(&mut name, label.len() as u16);
+        push_u16(&mut name, 0);
+        name.extend(label);
+
+        let mut hmtx = Vec::new();
+        let mut glyf = Vec::new();
+        let mut loca = Vec::new();
+        for &(adv, rect) in glyphs {
+            push_u16(&mut hmtx, adv);
+            push_i16(&mut hmtx, rect.map_or(0, |r| r.0));
+            push_u32(&mut loca, glyf.len() as u32);
+            if let Some((x0, y0, x1, y1)) = rect {
+                glyf.extend(rect_glyf(x0, y0, x1, y1));
+            }
+        }
+        push_u32(&mut loca, glyf.len() as u32);
+        if glyf.is_empty() {
+            glyf.resize(4, 0);
+        }
+
+        let mut segs: Vec<(u16, u16)> = cmap_pairs.to_vec();
+        segs.sort_by_key(|&(cp, _)| cp);
+        let seg_count = (segs.len() + 1) as u16;
+        let seg_count_x2 = seg_count * 2;
+        let entry_selector = seg_count.ilog2() as u16;
+        let search_range = 2 * (1_u16 << entry_selector);
+        let range_shift = seg_count_x2 - search_range;
+        let mut sub4 = Vec::new();
+        push_u16(&mut sub4, 4);
+        push_u16(&mut sub4, 14 + seg_count_x2 * 4 + 2);
+        push_u16(&mut sub4, 0);
+        push_u16(&mut sub4, seg_count_x2);
+        push_u16(&mut sub4, search_range);
+        push_u16(&mut sub4, entry_selector);
+        push_u16(&mut sub4, range_shift);
+        for &(cp, _) in &segs {
+            push_u16(&mut sub4, cp);
+        }
+        push_u16(&mut sub4, 0xFFFF);
+        push_u16(&mut sub4, 0);
+        for &(cp, _) in &segs {
+            push_u16(&mut sub4, cp);
+        }
+        push_u16(&mut sub4, 0xFFFF);
+        for &(cp, gid) in &segs {
+            push_i16(&mut sub4, gid.wrapping_sub(cp) as i16);
+        }
+        push_i16(&mut sub4, 1);
+        for _ in 0..seg_count {
+            push_u16(&mut sub4, 0);
+        }
+        let mut cmap = Vec::new();
+        push_u16(&mut cmap, 0);
+        push_u16(&mut cmap, 1);
+        push_u16(&mut cmap, 3);
+        push_u16(&mut cmap, 1);
+        push_u32(&mut cmap, 12);
+        cmap.extend(sub4);
+
+        let mut tables = vec![
+            (*b"OS/2", os2),
+            (*b"cmap", cmap),
+            (*b"glyf", glyf),
+            (*b"head", head),
+            (*b"hhea", hhea),
+            (*b"hmtx", hmtx),
+            (*b"loca", loca),
+            (*b"maxp", maxp),
+            (*b"name", name),
+            (*b"post", post),
+        ];
+        if let Some(t) = gdef {
+            tables.push((*b"GDEF", t));
+        }
+        if let Some(t) = gsub {
+            tables.push((*b"GSUB", t));
+        }
+        if let Some(t) = gpos {
+            tables.push((*b"GPOS", t));
+        }
+        tables.sort_by_key(|(tag, _)| *tag);
+        let n = tables.len() as u16;
+        let dir_es = n.ilog2() as u16;
+        let dir_sr = 16 * (1_u16 << dir_es);
+        let dir_rs = n * 16 - dir_sr;
+        let mut out = Vec::new();
+        push_u32(&mut out, 0x0001_0000);
+        push_u16(&mut out, n);
+        push_u16(&mut out, dir_sr);
+        push_u16(&mut out, dir_es);
+        push_u16(&mut out, dir_rs);
+        let mut offset = 12 + usize::from(n) * 16;
+        let mut records = Vec::new();
+        let mut payloads = Vec::new();
+        for (tag, mut data) in tables {
+            let len = data.len() as u32;
+            while data.len() % 4 != 0 {
+                data.push(0);
+            }
+            records.push((tag, offset as u32, len));
+            offset += data.len();
+            payloads.push(data);
+        }
+        for (tag, off, len) in records {
+            out.extend(tag);
+            push_u32(&mut out, 0);
+            push_u32(&mut out, off);
+            push_u32(&mut out, len);
+        }
+        for p in payloads {
+            out.extend(p);
+        }
+        out
+    }
+}
+
+fn open_host_with_font(
+    html: &str,
+    font_path: &str,
+    font_bytes: Vec<u8>,
+    viewport: Size,
+) -> EngineHost {
+    let mut resources = bundle(html);
+    resources
+        .insert(font_path, "font/ttf", font_bytes)
+        .expect("font resource");
+    let mut host = EngineHost::new(Browser::new(resources), viewport);
+    host.navigate("https://app.ceri.invalid/index.html")
+        .expect("page should load");
+    host
+}
+
+mod opentype_gpos_and_font_features {
+    use super::*;
+    use synth_ttf::{anchor, build, cov_f1, gdef_classes, ot_layout, push_i16, push_u16};
+
+    #[test]
+    fn gpos_mark_to_base_and_mark_to_mark_pixel_placement() {
+        // 100px font: 1000 upm -> 100 upm = 10px
+        // glyph 1 ('a'): adv 600, solid rect [100..500, 0..300] (x: 10..50, y above baseline: 0..30)
+        // glyph 2 (u+0301): adv 0, solid rect [0..200, 0..150]; mark anchor (100, 0) -> base anchor (300, 450)
+        //   => lands at x=[20..40], y_above_baseline=[45..60]
+        // glyph 3 (u+0304): adv 0, solid rect [0..200, 0..100]; mark1 anchor (100, 0) -> mark2 anchor (100, 200)
+        //   => lands at x=[20..40], y_above_baseline=[65..75]
+        let gdef = gdef_classes(&[0, 1, 3, 3]);
+
+        let mut mb = Vec::new();
+        let mc = cov_f1(&[2]);
+        let bc = cov_f1(&[1]);
+        let mut ma = Vec::new();
+        push_u16(&mut ma, 1);
+        push_u16(&mut ma, 0);
+        push_u16(&mut ma, 6);
+        ma.extend(anchor(100, 0));
+        let mut ba = Vec::new();
+        push_u16(&mut ba, 1);
+        push_u16(&mut ba, 4);
+        ba.extend(anchor(300, 450));
+        let o_mc = 12_u16;
+        let o_bc = o_mc + mc.len() as u16;
+        let o_ma = o_bc + bc.len() as u16;
+        let o_ba = o_ma + ma.len() as u16;
+        push_u16(&mut mb, 1);
+        push_u16(&mut mb, o_mc);
+        push_u16(&mut mb, o_bc);
+        push_u16(&mut mb, 1);
+        push_u16(&mut mb, o_ma);
+        push_u16(&mut mb, o_ba);
+        mb.extend(mc);
+        mb.extend(bc);
+        mb.extend(ma);
+        mb.extend(ba);
+
+        let mut mm = Vec::new();
+        let m1c = cov_f1(&[3]);
+        let m2c = cov_f1(&[2]);
+        let mut m1a = Vec::new();
+        push_u16(&mut m1a, 1);
+        push_u16(&mut m1a, 0);
+        push_u16(&mut m1a, 6);
+        m1a.extend(anchor(100, 0));
+        let mut m2a = Vec::new();
+        push_u16(&mut m2a, 1);
+        push_u16(&mut m2a, 4);
+        m2a.extend(anchor(100, 200));
+        let o1 = 12_u16;
+        let o2 = o1 + m1c.len() as u16;
+        let o3 = o2 + m2c.len() as u16;
+        let o4 = o3 + m1a.len() as u16;
+        push_u16(&mut mm, 1);
+        push_u16(&mut mm, o1);
+        push_u16(&mut mm, o2);
+        push_u16(&mut mm, 1);
+        push_u16(&mut mm, o3);
+        push_u16(&mut mm, o4);
+        mm.extend(m1c);
+        mm.extend(m2c);
+        mm.extend(m1a);
+        mm.extend(m2a);
+
+        let gpos = ot_layout(
+            *b"latn",
+            &[(*b"mark", vec![0]), (*b"mkmk", vec![1])],
+            &[(4, 0, vec![mb]), (6, 0, vec![mm])],
+        );
+        let ttf = build(
+            &[(b'a' as u16, 1), (0x0301, 2), (0x0304, 3)],
+            &[
+                (500, None),
+                (600, Some((100, 0, 500, 300))),
+                (0, Some((0, 0, 200, 150))),
+                (0, Some((0, 0, 200, 100))),
+            ],
+            Some(gdef),
+            None,
+            Some(gpos),
+        );
+
+        let html = r#"<!doctype html><html><head><style>
+            @font-face { font-family: "WptMark"; src: url(/fonts/mark.ttf); }
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            #t1, #t2 { font: 100px/100px "WptMark"; color: #000000; position: absolute; left: 20px; }
+            #t1 { top: 20px; }
+            #t2 { top: 140px; font-feature-settings: "mark" 0, "mkmk" 0; }
+        </style></head><body>
+            <div id="t1">a&#x0301;&#x0304;</div>
+            <div id="t2">a&#x0301;&#x0304;</div>
+        </body></html>"#;
+
+        let mut host = open_host_with_font(html, "/fonts/mark.ttf", ttf, VIEWPORT);
+        let canvas = render_frame(&mut host);
+        // baseline of #t1 is at y = 20 + ascent(80) = 100
+        // base 'a' occupies x=[30..70], y=[70..100]
+        assert!(pixel_at(&canvas, 50, 85)[0] < 40, "base glyph should paint");
+        // mark1 attached above center of 'a': x=[40..60], y=[40..55]
+        assert!(
+            pixel_at(&canvas, 50, 48)[0] < 40,
+            "mark1 should attach above base"
+        );
+        // mark2 stacked above mark1: x=[40..60], y=[25..35]
+        assert!(
+            pixel_at(&canvas, 50, 30)[0] < 40,
+            "mark2 should stack above mark1"
+        );
+        // unattached position to the right of 'a' (x=90, y=90) is empty when mark is on
+        assert_eq!(&pixel_at(&canvas, 90, 90)[..3], &[255, 255, 255]);
+        // #t2 has mark/mkmk off: baseline at y=220, mark lands at x=20+60..80..100, y=205..220
+        assert!(
+            pixel_at(&canvas, 90, 212)[0] < 40,
+            "unattached mark paints after base"
+        );
+        assert_eq!(&pixel_at(&canvas, 50, 168)[..3], &[255, 255, 255]);
+    }
+
+    #[test]
+    fn gpos_mark_to_ligature_component_attachment_pixels() {
+        // 100px font: 'f'(1) + 'i'(2) -> ligature 'fi'(3, adv 1000, [0..1000, 0..200])
+        // mark(4, adv 0, [0..200, 0..150]) attaches at comp 0 (anchor 200,450) and comp 1 (anchor 800,450)
+        let gdef = gdef_classes(&[0, 1, 1, 2, 3]);
+
+        let mut lig_sub = Vec::new();
+        let lig_cov = cov_f1(&[1]);
+        let mut lig_set = Vec::new();
+        push_u16(&mut lig_set, 1);
+        push_u16(&mut lig_set, 4);
+        push_u16(&mut lig_set, 3);
+        push_u16(&mut lig_set, 2);
+        push_u16(&mut lig_set, 2);
+        push_u16(&mut lig_sub, 1);
+        push_u16(&mut lig_sub, 8);
+        push_u16(&mut lig_sub, 1);
+        push_u16(&mut lig_sub, 8 + lig_cov.len() as u16);
+        lig_sub.extend(lig_cov);
+        lig_sub.extend(lig_set);
+        let gsub = ot_layout(
+            *b"latn",
+            &[(*b"liga", vec![0])],
+            &[(4, 0x0008, vec![lig_sub])],
+        );
+
+        let mut ml = Vec::new();
+        let mc = cov_f1(&[4]);
+        let lc = cov_f1(&[3]);
+        let mut ma = Vec::new();
+        push_u16(&mut ma, 1);
+        push_u16(&mut ma, 0);
+        push_u16(&mut ma, 6);
+        ma.extend(anchor(100, 0));
+        let mut la = Vec::new();
+        push_u16(&mut la, 1);
+        push_u16(&mut la, 4);
+        push_u16(&mut la, 2); // 2 components
+        push_u16(&mut la, 6);
+        push_u16(&mut la, 12);
+        la.extend(anchor(200, 450));
+        la.extend(anchor(800, 450));
+        let o1 = 12_u16;
+        let o2 = o1 + mc.len() as u16;
+        let o3 = o2 + lc.len() as u16;
+        let o4 = o3 + ma.len() as u16;
+        push_u16(&mut ml, 1);
+        push_u16(&mut ml, o1);
+        push_u16(&mut ml, o2);
+        push_u16(&mut ml, 1);
+        push_u16(&mut ml, o3);
+        push_u16(&mut ml, o4);
+        ml.extend(mc);
+        ml.extend(lc);
+        ml.extend(ma);
+        ml.extend(la);
+        let gpos = ot_layout(*b"latn", &[(*b"mark", vec![0])], &[(5, 0, vec![ml])]);
+
+        let ttf = build(
+            &[(b'f' as u16, 1), (b'i' as u16, 2), (0x0301, 4)],
+            &[
+                (500, None),
+                (500, Some((0, 0, 400, 200))),
+                (500, Some((0, 0, 400, 200))),
+                (1000, Some((0, 0, 1000, 200))),
+                (0, Some((0, 0, 200, 150))),
+            ],
+            Some(gdef),
+            Some(gsub),
+            Some(gpos),
+        );
+
+        let html = r#"<!doctype html><html><head><style>
+            @font-face { font-family: "WptLig"; src: url(/fonts/lig.ttf); }
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            #t { font: 100px/100px "WptLig"; color: #000000; position: absolute; left: 20px; top: 20px; }
+        </style></head><body><div id="t">f&#x0301;i&#x0301;</div></body></html>"#;
+
+        let mut host = open_host_with_font(html, "/fonts/lig.ttf", ttf, VIEWPORT);
+        let canvas = render_frame(&mut host);
+        // baseline y=100; comp 0 mark lands at x=20+[10..30], y=[40..55]; comp 1 mark at x=20+[70..90], y=[40..55]
+        assert!(
+            pixel_at(&canvas, 40, 48)[0] < 40,
+            "component 0 mark should attach"
+        );
+        assert!(
+            pixel_at(&canvas, 100, 48)[0] < 40,
+            "component 1 mark should attach"
+        );
+        // middle gap x=70, y=48 stays white
+        assert_eq!(&pixel_at(&canvas, 70, 48)[..3], &[255, 255, 255]);
+    }
+
+    #[test]
+    fn font_variant_numeric_tabular_nums_and_font_feature_settings() {
+        // glyph 1 ('1', adv 300) -> gsub tnum replaces with glyph 3 (adv 600)
+        // glyph 2 ('8', adv 600) -> gpos tnum singlepos on glyph 4 ('0', adv 400) adds +200 advance = 600
+        let mut sub_tnum = Vec::new();
+        let cov_one = cov_f1(&[1]);
+        push_u16(&mut sub_tnum, 2); // singlesubst format 2
+        push_u16(&mut sub_tnum, 8);
+        push_u16(&mut sub_tnum, 1);
+        push_u16(&mut sub_tnum, 3);
+        sub_tnum.extend(cov_one);
+        let gsub = ot_layout(*b"latn", &[(*b"tnum", vec![0])], &[(1, 0, vec![sub_tnum])]);
+
+        let mut sp_tnum = Vec::new();
+        let cov_zero = cov_f1(&[4]);
+        push_u16(&mut sp_tnum, 1); // singlepos format 1
+        push_u16(&mut sp_tnum, 8);
+        push_u16(&mut sp_tnum, 0x0004); // xadvance
+        push_i16(&mut sp_tnum, 200);
+        sp_tnum.extend(cov_zero);
+        let gpos = ot_layout(*b"latn", &[(*b"tnum", vec![0])], &[(1, 0, vec![sp_tnum])]);
+
+        let ttf = build(
+            &[(b'1' as u16, 1), (b'8' as u16, 2), (b'0' as u16, 4)],
+            &[
+                (500, None),
+                (300, Some((50, 0, 250, 500))),
+                (600, Some((50, 0, 550, 500))),
+                (600, Some((150, 0, 450, 500))),
+                (400, Some((50, 0, 350, 500))),
+            ],
+            None,
+            Some(gsub),
+            Some(gpos),
+        );
+
+        let html = r#"<!doctype html><html><head><style>
+            @font-face { font-family: "WptNum"; src: url(/fonts/num.ttf); }
+            * { margin: 0; padding: 0; }
+            span { font: 100px/100px "WptNum"; display: inline-block; }
+            #tnum { font-variant-numeric: tabular-nums; }
+            #shorthand { font-variant: tabular-nums; }
+            #override { font-variant-numeric: tabular-nums; font-feature-settings: "tnum" 0; }
+            #sup { width: 10px; }
+            @supports (font-variant: tabular-nums) and (font-variant-numeric: tabular-nums) and (font-feature-settings: "tnum" 1) {
+                #sup { width: 99px; }
+            }
+        </style></head><body>
+            <span id="prop1">11</span>
+            <span id="prop8">88</span>
+            <span id="tnum">10</span>
+            <span id="shorthand">10</span>
+            <span id="override">10</span>
+            <div id="sup"></div>
+            <div id="out"></div>
+            <script>
+                const w = id => Math.round(document.getElementById(id).getBoundingClientRect().width);
+                document.getElementById("out").textContent = [
+                    w("prop1"), w("prop8"), w("tnum"), w("shorthand"), w("override"), w("sup")
+                ].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host_with_font(html, "/fonts/num.ttf", ttf, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // prop1: 30+30=60; prop8: 60+60=120; tnum("10"): gsub 60 + gpos 60 = 120; shorthand: 120; override: 30+40=70
+        assert_eq!(text_of(&mut host, "out"), "60,120,120,120,70,99");
+    }
+
+    #[test]
+    fn gpos_rtl_mark_positioning_and_pair_pos_y_placement() {
+        // arabic base beh (u+0628 -> gid 1, adv 600, [100..500, 0..250])
+        // + fatha (u+064e -> gid 2, adv 0, [0..200, 0..100]) with marktobase anchor (300,450) <-> (100,0)
+        // + pairpos on 'a'(3) + 'v'(4) raising 'v' by yplacement +300
+        let gdef = gdef_classes(&[0, 1, 3, 1, 1]);
+
+        let mut mb = Vec::new();
+        let mc = cov_f1(&[2]);
+        let bc = cov_f1(&[1]);
+        let mut ma = Vec::new();
+        push_u16(&mut ma, 1);
+        push_u16(&mut ma, 0);
+        push_u16(&mut ma, 6);
+        ma.extend(anchor(100, 0));
+        let mut ba = Vec::new();
+        push_u16(&mut ba, 1);
+        push_u16(&mut ba, 4);
+        ba.extend(anchor(300, 450));
+        let o1 = 12_u16;
+        let o2 = o1 + mc.len() as u16;
+        let o3 = o2 + bc.len() as u16;
+        let o4 = o3 + ma.len() as u16;
+        push_u16(&mut mb, 1);
+        push_u16(&mut mb, o1);
+        push_u16(&mut mb, o2);
+        push_u16(&mut mb, 1);
+        push_u16(&mut mb, o3);
+        push_u16(&mut mb, o4);
+        mb.extend(mc);
+        mb.extend(bc);
+        mb.extend(ma);
+        mb.extend(ba);
+
+        // pairpos format 1: glyph 3 + glyph 4 -> value2 yplacement = +300
+        let mut pp = Vec::new();
+        let pp_cov = cov_f1(&[3]);
+        let mut pset = Vec::new();
+        push_u16(&mut pset, 1);
+        push_u16(&mut pset, 4); // secondglyph = 4
+        push_i16(&mut pset, 300); // value2.yplacement = +300
+        push_u16(&mut pp, 1);
+        push_u16(&mut pp, 12);
+        push_u16(&mut pp, 0x0000); // valueformat1 = 0
+        push_u16(&mut pp, 0x0002); // valueformat2 = yplacement
+        push_u16(&mut pp, 1);
+        push_u16(&mut pp, 12 + pp_cov.len() as u16);
+        pp.extend(pp_cov);
+        pp.extend(pset);
+
+        let gpos = ot_layout(
+            *b"DFLT",
+            &[(*b"mark", vec![0]), (*b"kern", vec![1])],
+            &[(4, 0, vec![mb]), (2, 0, vec![pp])],
+        );
+        let ttf = build(
+            &[(0x0628, 1), (0x064E, 2), (b'A' as u16, 3), (b'V' as u16, 4)],
+            &[
+                (500, None),
+                (600, Some((100, 0, 500, 250))),
+                (0, Some((0, 0, 200, 100))),
+                (500, Some((0, 0, 300, 200))),
+                (500, Some((0, 0, 300, 200))),
+            ],
+            Some(gdef),
+            None,
+            Some(gpos),
+        );
+
+        let html = r#"<!doctype html><html><head><style>
+            @font-face { font-family: "WptRtl"; src: url(/fonts/rtl.ttf); }
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            #rtl { font: 100px/100px "WptRtl"; color: #000000; direction: rtl; width: 200px; position: absolute; left: 0; top: 20px; }
+            #pair { font: 100px/100px "WptRtl"; color: #000000; position: absolute; left: 20px; top: 140px; }
+        </style></head><body>
+            <div id="rtl">&#x0628;&#x064E;</div>
+            <div id="pair">AV</div>
+        </body></html>"#;
+
+        let mut host = open_host_with_font(html, "/fonts/rtl.ttf", ttf, VIEWPORT);
+        let canvas = render_frame(&mut host);
+        // rtl run aligns to right edge (x=200): base spans x=[140..200], glyph body [150..190], baseline y=100
+        assert!(pixel_at(&canvas, 170, 88)[0] < 40, "rtl base should paint");
+        // mark centers over base at x=[160..180], y=[45..55]
+        assert!(
+            pixel_at(&canvas, 170, 50)[0] < 40,
+            "rtl mark should attach above base"
+        );
+        // #pair: baseline y=220; 'a' at x=[20..50], y=[200..220]; 'v' raised +30px to x=[70..100], y=[170..190]
+        assert!(
+            pixel_at(&canvas, 35, 210)[0] < 40,
+            "first glyph paints on baseline"
+        );
+        assert!(
+            pixel_at(&canvas, 85, 180)[0] < 40,
+            "second glyph raised by PairPos YPlacement"
+        );
+        assert_eq!(&pixel_at(&canvas, 85, 210)[..3], &[255, 255, 255]);
+    }
+}
+
+mod css_text_shadow_lists {
+    use super::*;
+    use synth_ttf::build;
+
+    fn block_font() -> Vec<u8> {
+        build(
+            &[(b'X' as u16, 1)],
+            &[(500, None), (400, Some((0, 0, 400, 400)))],
+            None,
+            None,
+            None,
+        )
+    }
+
+    #[test]
+    fn text_shadow_multi_layer_paint_order_and_currentcolor() {
+        let html = r#"<!doctype html><html><head><style>
+            @font-face { font-family: "WptBlk"; src: url(/fonts/blk.ttf); }
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            #multi {
+                font: 50px/50px "WptBlk";
+                color: #000000;
+                position: absolute; left: 10px; top: 10px;
+                text-shadow: 30px 0 0 #ff0000, 30px 0 0 #0000ff, 60px 0 0 #00aa00;
+            }
+            #parent {
+                font: 50px/50px "WptBlk";
+                color: #ff0000;
+                position: absolute; left: 10px; top: 90px;
+                text-shadow: 30px 0 0;
+            }
+            #child { color: #0000ff; }
+        </style></head><body>
+            <div id="multi">X</div>
+            <div id="parent"><span id="child">X</span></div>
+        </body></html>"#;
+
+        let mut host = open_host_with_font(html, "/fonts/blk.ttf", block_font(), VIEWPORT);
+        let canvas = render_frame(&mut host);
+        // 'x' glyph is 20x20px at baseline y=10+40=50 -> y=[30..50], x=[10..30]
+        assert_eq!(&pixel_at(&canvas, 20, 40)[..3], &[0, 0, 0]);
+        // at +30px (x=50, y=40): first shadow (#ff0000) paints on top of second shadow (#0000ff)
+        assert_eq!(&pixel_at(&canvas, 50, 40)[..3], &[255, 0, 0]);
+        // at +60px (x=80, y=40): third shadow (#00aa00) paints cleanly
+        assert_eq!(&pixel_at(&canvas, 80, 40)[..3], &[0, 170, 0]);
+        // inherited omitted shadow color resolves against #child's currentcolor (#0000ff), y=[110..130]
+        assert_eq!(&pixel_at(&canvas, 50, 120)[..3], &[0, 0, 255]);
+    }
+
+    #[test]
+    fn text_shadow_blurred_list_ink_bounds_and_validation() {
+        let html = r#"<!doctype html><html><head><style>
+            @font-face { font-family: "WptBlk"; src: url(/fonts/blk.ttf); }
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            #t {
+                font: 50px/50px "WptBlk";
+                color: #000000;
+                position: absolute; left: 20px; top: 20px;
+                text-shadow: 40px 0 0 #ff0000, 90px 0 6px #0000ff;
+                text-shadow: inset 10px 10px #00ff00;
+                text-shadow: 10px 10px -4px #00ff00;
+                text-shadow: 10px #00ff00 10px;
+            }
+            #sup_ok, #sup_bad { width: 10px; height: 10px; }
+            @supports (text-shadow: 1px 2px 3px red, -1px 0 blue) { #sup_ok { width: 88px; } }
+            @supports (text-shadow: inset 1px 1px red) { #sup_bad { width: 88px; } }
+        </style></head><body>
+            <div id="t">X</div>
+            <div id="sup_ok"></div>
+            <div id="sup_bad"></div>
+            <div id="out"></div>
+            <script>
+                const w = id => Math.round(document.getElementById(id).getBoundingClientRect().width);
+                document.getElementById("out").textContent = w("sup_ok") + "," + w("sup_bad");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host_with_font(html, "/fonts/blk.ttf", block_font(), VIEWPORT);
+        let canvas = render_frame(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "88,10");
+        // invalid declarations were dropped so both valid shadows paint
+        assert_eq!(&pixel_at(&canvas, 70, 50)[..3], &[255, 0, 0]);
+        let blurred = pixel_at(&canvas, 120, 50);
+        assert!(
+            blurred[2] > blurred[0] + 40,
+            "second blurred blue shadow should paint at +90px, got {blurred:?}"
+        );
+    }
+
+    #[test]
+    fn text_shadow_multi_item_transition_and_vertical_writing_mode() {
+        let html = r#"<!doctype html><html><head><style>
+            @font-face { font-family: "WptBlk"; src: url(/fonts/blk.ttf); }
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            #anim {
+                font: 50px/50px "WptBlk";
+                color: #000000;
+                position: absolute; left: 10px; top: 10px;
+                text-shadow: 20px 0 0 #ff0000, 40px 0 0 #0000ff;
+                transition: text-shadow 1000ms linear;
+            }
+            #anim.on {
+                text-shadow: 60px 0 0 #ff0000, 100px 0 0 #0000ff;
+            }
+            #vert {
+                font: 50px/50px "WptBlk";
+                color: #000000;
+                writing-mode: vertical-rl;
+                position: absolute; left: 220px; top: 20px;
+                text-shadow: 0 30px 0 #ff0000, 0 60px 0 #00aa00;
+            }
+        </style></head><body>
+            <div id="anim">X</div>
+            <div id="vert">X</div>
+        </body></html>"#;
+
+        let mut host = open_host_with_font(html, "/fonts/blk.ttf", block_font(), VIEWPORT);
+        let _ = render_frame(&mut host);
+        set_attr(&mut host, "anim", "class", "on");
+        host.input(InputEvent::AdvanceTime(1)).unwrap();
+        let _ = render_frame(&mut host);
+        host.input(InputEvent::AdvanceTime(500)).unwrap();
+        let canvas = render_frame(&mut host);
+        // at t=0.5: shadow 0 is at +40px (x=60), shadow 1 is at +70px (x=90)
+        assert_eq!(&pixel_at(&canvas, 60, 40)[..3], &[255, 0, 0]);
+        assert_eq!(&pixel_at(&canvas, 90, 40)[..3], &[0, 0, 255]);
+        // vertical-rl sideways text carries multi-shadow pixels cleanly
+        let mut saw_red = false;
+        let mut saw_green = false;
+        for y in 20..160 {
+            for x in 200..310 {
+                let p = pixel_at(&canvas, x, y);
+                if p[0] > 200 && p[1] < 40 && p[2] < 40 {
+                    saw_red = true;
+                }
+                if p[1] > 140 && p[0] < 40 && p[2] < 40 {
+                    saw_green = true;
+                }
+            }
+        }
+        assert!(
+            saw_red && saw_green,
+            "vertical text should render both shadows"
+        );
+    }
+}
+
+mod css_clip_path_basic_shapes {
+    use super::*;
+
+    #[test]
+    fn clip_path_inset_circle_ellipse_pixels_and_hit_testing() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; height: 300px; }
+            .box { width: 100px; height: 100px; position: absolute; top: 10px; }
+            #ins { left: 10px; background: #ff0000; clip-path: inset(15px 20px round 10px); }
+            #cir { left: 130px; background: #00aa00; clip-path: circle(35px at 50% 50%); }
+            #ell { left: 250px; background: #0000ff; clip-path: ellipse(45px 20px at 50% 50%); }
+        </style></head><body>
+            <div id="ins" class="box"></div>
+            <div id="cir" class="box"></div>
+            <div id="ell" class="box"></div>
+            <div id="out"></div>
+            <script>
+                const hit = (x, y) => {
+                    const el = document.elementFromPoint(x, y);
+                    return el ? (el.id || el.tagName) : "none";
+                };
+                document.getElementById("out").textContent = [
+                    hit(60, 60), hit(15, 15),
+                    hit(180, 60), hit(135, 15),
+                    hit(300, 60), hit(300, 20)
+                ].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+        // inset(15px 20px round 10px): center painted red, outer margin clipped white
+        assert_eq!(&pixel_at(&canvas, 60, 60)[..3], &[255, 0, 0]);
+        assert_eq!(&pixel_at(&canvas, 15, 15)[..3], &[255, 255, 255]);
+        assert_eq!(&pixel_at(&canvas, 31, 26)[..3], &[255, 255, 255]); // rounded corner cut
+        // circle(35px): center green, corner outside circle white
+        assert_eq!(&pixel_at(&canvas, 180, 60)[..3], &[0, 170, 0]);
+        assert_eq!(&pixel_at(&canvas, 135, 15)[..3], &[255, 255, 255]);
+        // ellipse(45px 20px): horizontal edge inside blue, vertical edge outside white
+        assert_eq!(&pixel_at(&canvas, 335, 60)[..3], &[0, 0, 255]);
+        assert_eq!(&pixel_at(&canvas, 300, 20)[..3], &[255, 255, 255]);
+        // hit-testing matches clip regions
+        assert_eq!(text_of(&mut host, "out"), "ins,BODY,cir,BODY,ell,BODY");
+    }
+
+    #[test]
+    fn clip_path_polygon_nonzero_and_evenodd_fill_rules() {
+        // concentric outer square + inner square wound same direction: nonzero fills center, evenodd punches hole
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; height: 300px; }
+            .box { width: 100px; height: 100px; position: absolute; top: 10px; }
+            #nz {
+                left: 10px; background: #ff0000;
+                clip-path: polygon(nonzero, 0% 0%, 100% 0%, 100% 100%, 0% 100%, 0% 0%, 25% 25%, 75% 25%, 75% 75%, 25% 75%, 25% 25%);
+            }
+            #eo {
+                left: 130px; background: #0000ff;
+                clip-path: polygon(evenodd, 0% 0%, 100% 0%, 100% 100%, 0% 100%, 0% 0%, 25% 25%, 75% 25%, 75% 75%, 25% 75%, 25% 25%);
+            }
+        </style></head><body>
+            <div id="nz" class="box"></div>
+            <div id="eo" class="box"></div>
+            <div id="out"></div>
+            <script>
+                const hit = (x, y) => document.elementFromPoint(x, y)?.id || "BODY";
+                document.getElementById("out").textContent = [
+                    hit(60, 60), hit(140, 40), hit(180, 60)
+                ].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+        assert_eq!(&pixel_at(&canvas, 60, 60)[..3], &[255, 0, 0]);
+        assert_eq!(&pixel_at(&canvas, 140, 40)[..3], &[0, 0, 255]);
+        assert_eq!(&pixel_at(&canvas, 180, 60)[..3], &[255, 255, 255]);
+        assert_eq!(text_of(&mut host, "out"), "nz,eo,BODY");
+    }
+
+    #[test]
+    fn clip_path_reference_boxes_xywh_rect_and_path() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            body { background: #ffffff; }
+            #padbox {
+                position: absolute; left: 10px; top: 10px;
+                width: 80px; height: 80px;
+                border: 15px solid #ff0000;
+                background: #00aa00;
+                clip-path: padding-box;
+            }
+            #xy {
+                position: absolute; left: 110px; top: 10px;
+                width: 80px; height: 80px; background: #0000ff;
+                clip-path: xywh(10px 10px 40px 30px);
+            }
+            #rc {
+                position: absolute; left: 210px; top: 10px;
+                width: 80px; height: 80px; background: #aa00aa;
+                clip-path: rect(15px 65px 65px 15px);
+            }
+            #pth {
+                position: absolute; left: 10px; top: 110px;
+                width: 80px; height: 80px; background: #ff8800;
+                clip-path: path("M 0 0 L 80 0 L 0 80 Z");
+            }
+        </style></head><body>
+            <div id="padbox"></div>
+            <div id="xy"></div>
+            <div id="rc"></div>
+            <div id="pth"></div>
+            <div id="out"></div>
+            <script>
+                const hit = (x, y) => document.elementFromPoint(x, y)?.id || "BODY";
+                document.getElementById("out").textContent = [
+                    hit(15, 50), hit(50, 50),
+                    hit(130, 30), hit(170, 60),
+                    hit(250, 50), hit(215, 50),
+                    hit(20, 120), hit(75, 175)
+                ].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+        // padding-box clips away the 15px red border, keeping the inner green padding box
+        assert_eq!(&pixel_at(&canvas, 15, 50)[..3], &[255, 255, 255]);
+        assert_eq!(&pixel_at(&canvas, 50, 50)[..3], &[0, 170, 0]);
+        // xywh(10, 10, 40, 30) -> (120..160, 20..50)
+        assert_eq!(&pixel_at(&canvas, 130, 30)[..3], &[0, 0, 255]);
+        assert_eq!(&pixel_at(&canvas, 170, 60)[..3], &[255, 255, 255]);
+        // rect(15, 65, 65, 15) -> (225..275, 25..75)
+        assert_eq!(&pixel_at(&canvas, 250, 50)[..3], &[170, 0, 170]);
+        assert_eq!(&pixel_at(&canvas, 215, 50)[..3], &[255, 255, 255]);
+        // path upper-left triangle: (20,120) inside orange, (75,175) outside white
+        assert_eq!(&pixel_at(&canvas, 20, 120)[..3], &[255, 136, 0]);
+        assert_eq!(&pixel_at(&canvas, 75, 175)[..3], &[255, 255, 255]);
+        assert_eq!(
+            text_of(&mut host, "out"),
+            "BODY,padbox,xy,BODY,rc,BODY,pth,BODY"
+        );
+    }
+
+    #[test]
+    fn clip_path_supports_and_transitions() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            #box {
+                position: absolute; left: 10px; top: 10px;
+                width: 100px; height: 100px; background: #ff0000;
+                clip-path: inset(0px);
+                transition: clip-path 1000ms linear;
+            }
+            #box.shrunk { clip-path: inset(40px); }
+            #cir {
+                position: absolute; left: 130px; top: 10px;
+                width: 100px; height: 100px; background: #0000ff;
+                clip-path: circle(10px at 50% 50%);
+                transition: clip-path 1000ms linear;
+            }
+            #cir.big { clip-path: circle(50px at 50% 50%); }
+            #s1, #s2, #s3 { width: 10px; height: 10px; }
+            @supports (clip-path: inset(5px round 4px)) and (clip-path: polygon(0 0, 100% 0, 50% 100%)) {
+                #s1 { width: 77px; }
+            }
+            @supports (clip-path: padding-box circle(20px)) and (clip-path: path("M0 0 L10 0 L10 10 Z")) {
+                #s2 { width: 77px; }
+            }
+            @supports (clip-path: circle(-5px)) {
+                #s3 { width: 77px; }
+            }
+        </style></head><body>
+            <div id="box"></div>
+            <div id="cir"></div>
+            <div id="s1"></div>
+            <div id="s2"></div>
+            <div id="s3"></div>
+            <div id="out"></div>
+            <script>
+                const w = id => Math.round(document.getElementById(id).getBoundingClientRect().width);
+                document.getElementById("out").textContent = [w("s1"), w("s2"), w("s3")].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "77,77,10");
+        set_attr(&mut host, "box", "class", "shrunk");
+        set_attr(&mut host, "cir", "class", "big");
+        host.input(InputEvent::AdvanceTime(1)).unwrap();
+        let _ = render_frame(&mut host);
+        host.input(InputEvent::AdvanceTime(500)).unwrap();
+        let canvas = render_frame(&mut host);
+        // at t=0.5: inset(20px) -> visible inside [30..90], clipped at x=20
+        assert_eq!(&pixel_at(&canvas, 20, 60)[..3], &[255, 255, 255]);
+        assert_eq!(&pixel_at(&canvas, 35, 60)[..3], &[255, 0, 0]);
+        // at t=0.5: circle(30px) centered at (180,60) -> (205,60) inside blue, (218,60) outside white
+        assert_eq!(&pixel_at(&canvas, 205, 60)[..3], &[0, 0, 255]);
+        assert_eq!(&pixel_at(&canvas, 218, 60)[..3], &[255, 255, 255]);
+    }
+}
+
+mod svg_text_tspan_and_markers {
+    use super::*;
+    use synth_ttf::{anchor, build, cov_f1, gdef_classes, ot_layout, push_u16};
+
+    #[test]
+    fn svg_text_tspan_chunks_anchor_styles_and_offsets() {
+        // 50px font: 'a'/'b'/'c' are 400 upm wide (20px) with solid 400x400 glyph box
+        let ttf = build(
+            &[(b'A' as u16, 1), (b'B' as u16, 2), (b'C' as u16, 3)],
+            &[
+                (500, None),
+                (400, Some((0, 0, 400, 400))),
+                (400, Some((0, 0, 400, 400))),
+                (400, Some((0, 0, 400, 400))),
+            ],
+            None,
+            None,
+            None,
+        );
+        let html = r##"<!doctype html><html><head><style>
+            @font-face { font-family: "WptSvg"; src: url(/fonts/svg.ttf); }
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            svg { display: block; }
+            text { font-family: "WptSvg"; font-size: 50px; }
+        </style></head><body>
+            <svg width="240" height="120" viewBox="0 0 240 120">
+                <text x="100" y="40" text-anchor="middle">
+                    <tspan fill="#ff0000">A</tspan><tspan fill="#0000ff" dx="10">B</tspan><tspan x="20" y="95" text-anchor="start" fill="#00aa00">C</tspan>
+                </text>
+            </svg>
+        </body></html>"##;
+
+        let mut host = open_host_with_font(html, "/fonts/svg.ttf", ttf, VIEWPORT);
+        let canvas = render_frame(&mut host);
+        // chunk 0: 'a' (20px) + dx(10px) + 'b' (20px) = 50px centered at x=100 -> x=[75..125], y=[20..40]
+        // 'a' red at x=[75..95], gap at x=[95..105], 'b' blue at x=[105..125]
+        assert_eq!(&pixel_at(&canvas, 85, 30)[..3], &[255, 0, 0]);
+        assert_eq!(&pixel_at(&canvas, 100, 30)[..3], &[255, 255, 255]);
+        assert_eq!(&pixel_at(&canvas, 115, 30)[..3], &[0, 0, 255]);
+        // chunk 1: explicit x=20, y=95, text-anchor="start" -> 'c' green at x=[20..40], y=[75..95]
+        assert_eq!(&pixel_at(&canvas, 30, 85)[..3], &[0, 170, 0]);
+    }
+
+    #[test]
+    fn svg_text_dominant_baseline_and_gpos_marks() {
+        let gdef = gdef_classes(&[0, 1, 3]);
+        let mut mb = Vec::new();
+        let mc = cov_f1(&[2]);
+        let bc = cov_f1(&[1]);
+        let mut ma = Vec::new();
+        push_u16(&mut ma, 1);
+        push_u16(&mut ma, 0);
+        push_u16(&mut ma, 6);
+        ma.extend(anchor(100, 0));
+        let mut ba = Vec::new();
+        push_u16(&mut ba, 1);
+        push_u16(&mut ba, 4);
+        ba.extend(anchor(300, 500));
+        let o1 = 12_u16;
+        let o2 = o1 + mc.len() as u16;
+        let o3 = o2 + bc.len() as u16;
+        let o4 = o3 + ma.len() as u16;
+        push_u16(&mut mb, 1);
+        push_u16(&mut mb, o1);
+        push_u16(&mut mb, o2);
+        push_u16(&mut mb, 1);
+        push_u16(&mut mb, o3);
+        push_u16(&mut mb, o4);
+        mb.extend(mc);
+        mb.extend(bc);
+        mb.extend(ma);
+        mb.extend(ba);
+        let gpos = ot_layout(*b"latn", &[(*b"mark", vec![0])], &[(4, 0, vec![mb])]);
+        let ttf = build(
+            &[(b'a' as u16, 1), (0x0301, 2)],
+            &[
+                (500, None),
+                (600, Some((100, 0, 500, 300))),
+                (0, Some((0, 0, 200, 150))),
+            ],
+            Some(gdef),
+            None,
+            Some(gpos),
+        );
+
+        let html = r##"<!doctype html><html><head><style>
+            @font-face { font-family: "WptSvgMark"; src: url(/fonts/smark.ttf); }
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            svg { display: block; }
+            text { font-family: "WptSvgMark"; font-size: 100px; fill: #000000; }
+        </style></head><body>
+            <svg width="240" height="160" viewBox="0 0 240 160">
+                <text x="10" y="90">a&#x0301;</text>
+                <text x="120" y="30" dominant-baseline="hanging">a</text>
+            </svg>
+        </body></html>"##;
+
+        let mut host = open_host_with_font(html, "/fonts/smark.ttf", ttf, VIEWPORT);
+        let canvas = render_frame(&mut host);
+        // first <text>: baseline y=90, base 'a' x=[20..60], y=[60..90]; mark centered above at x=[30..50], y=[25..40]
+        assert!(pixel_at(&canvas, 40, 75)[0] < 40, "svg base paints");
+        assert!(
+            pixel_at(&canvas, 40, 32)[0] < 40,
+            "svg gpos mark paints above base"
+        );
+        // second <text>: dominant-baseline="hanging" shifts baseline down from y=30 by 0.8*ascent(80)=64 -> y=94
+        assert!(
+            pixel_at(&canvas, 150, 80)[0] < 40,
+            "hanging baseline shifts glyph downward"
+        );
+        assert_eq!(&pixel_at(&canvas, 150, 20)[..3], &[255, 255, 255]);
+    }
+
+    #[test]
+    fn svg_markers_start_mid_end_auto_orient_and_reverse() {
+        let html = r##"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            svg { display: block; }
+        </style></head><body>
+            <svg width="240" height="140" viewBox="0 0 240 140">
+                <defs>
+                    <marker id="arrow" viewBox="0 0 10 10" refX="0" refY="5" markerWidth="16" markerHeight="16" markerUnits="userSpaceOnUse" orient="auto-start-reverse">
+                        <rect x="0" y="0" width="10" height="10" fill="#ff0000"/>
+                    </marker>
+                    <marker id="dot" viewBox="0 0 10 10" refX="5" refY="5" markerWidth="14" markerHeight="14" markerUnits="userSpaceOnUse">
+                        <rect x="0" y="0" width="10" height="10" fill="#00aa00"/>
+                    </marker>
+                    <marker id="endbox" viewBox="0 0 10 10" refX="0" refY="5" markerWidth="16" markerHeight="16" markerUnits="userSpaceOnUse" orient="auto">
+                        <rect x="0" y="0" width="10" height="10" fill="#0000ff"/>
+                    </marker>
+                    <marker id="loop" markerWidth="10" markerHeight="10">
+                        <path d="M0 0 L5 5" marker-end="url(#loop)"/>
+                    </marker>
+                </defs>
+                <polyline points="40,40 120,40 120,100" fill="none" stroke="#000000" stroke-width="2"
+                    marker-start="url(#arrow)" marker-mid="url(#dot)" marker-end="url(#endbox)"/>
+                <path d="M 180 20 L 200 20" stroke="#000000" marker-end="url(#loop)"/>
+            </svg>
+        </body></html>"##;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+        // start vertex (40,40) has orient="auto-start-reverse" on rightward segment -> rotated 180deg, red extends left to x=[24..40]
+        assert_eq!(&pixel_at(&canvas, 32, 40)[..3], &[255, 0, 0]);
+        assert_eq!(&pixel_at(&canvas, 48, 35)[..3], &[255, 255, 255]);
+        // mid vertex (120,40) has green centered dot at (113..127, 33..47)
+        assert_eq!(&pixel_at(&canvas, 120, 35)[..3], &[0, 170, 0]);
+        // end vertex (120,100) has orient="auto" on downward segment (+90deg) -> blue extends down to y=[100..116]
+        assert_eq!(&pixel_at(&canvas, 120, 108)[..3], &[0, 0, 255]);
+        assert_eq!(&pixel_at(&canvas, 120, 92)[..3], &[0, 0, 0]); // stroke line only, not blue
+    }
+}

@@ -39,6 +39,12 @@ pub(crate) fn interpolate_value(
                 .unwrap_or_else(|| if progress < 0.5 { from } else { to }.to_string()),
         );
     }
+    if property == "clip-path" {
+        return Some(
+            interpolate_clip_path(from, to, progress)
+                .unwrap_or_else(|| if progress < 0.5 { from } else { to }.to_string()),
+        );
+    }
     if is_corner_radius_property(property)
         && let Some(blended) = interpolate_corner_radius(from, to, progress)
     {
@@ -704,6 +710,223 @@ fn recompose(parts: &Decomposed) -> String {
         "matrix({a}, {b}, {c}, {d}, {}, {})",
         parts.translate.0, parts.translate.1
     )
+}
+
+fn split_clip_shape(value: &str) -> Option<(Option<&str>, &str, &str)> {
+    let mut rbox = None;
+    let mut shape = None;
+    for word in crate::css::split_words(value.trim()) {
+        let lower = word.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "border-box"
+                | "padding-box"
+                | "content-box"
+                | "margin-box"
+                | "fill-box"
+                | "stroke-box"
+                | "view-box"
+        ) {
+            if rbox.is_some() {
+                return None;
+            }
+            rbox = Some(word);
+            continue;
+        }
+        let (name, rest) = word.split_once('(')?;
+        let args = rest.strip_suffix(')')?;
+        if shape.is_some() {
+            return None;
+        }
+        shape = Some((name, args));
+    }
+    let (name, args) = shape?;
+    Some((rbox, name, args))
+}
+
+type ClipLen<'a> = (f32, &'a str);
+type ClipInset<'a> = (Vec<ClipLen<'a>>, Option<Vec<&'a str>>);
+type ClipRadiiPos<'a> = (Vec<ClipLen<'a>>, [ClipLen<'a>; 2]);
+type ClipPolygon<'a> = (bool, Vec<[ClipLen<'a>; 2]>);
+
+fn parse_clip_len(word: &str) -> Option<ClipLen<'_>> {
+    match tokenize(word)?.as_slice() {
+        [Token::Number(n, u)] => Some((*n, *u)),
+        _ => None,
+    }
+}
+
+fn split_clip_inset(s: &str) -> Option<ClipInset<'_>> {
+    let words = crate::css::split_words(s);
+    let round = words.iter().position(|w| w.eq_ignore_ascii_case("round"));
+    let (e, r) = words.split_at(round.unwrap_or(words.len()));
+    let edges = e
+        .iter()
+        .map(|w| parse_clip_len(w))
+        .collect::<Option<Vec<_>>>()?;
+    let radii = match r {
+        [] => None,
+        [_, rest @ ..] if !rest.is_empty() => Some(rest.to_vec()),
+        _ => return None,
+    };
+    Some((edges, radii))
+}
+
+fn expand_four_lens<'a>(v: &[ClipLen<'a>]) -> Option<[ClipLen<'a>; 4]> {
+    match v {
+        [a] => Some([*a, *a, *a, *a]),
+        [a, b] => Some([*a, *b, *a, *b]),
+        [a, b, c] => Some([*a, *b, *c, *b]),
+        [a, b, c, d] => Some([*a, *b, *c, *d]),
+        _ => None,
+    }
+}
+
+fn split_clip_circle_ellipse(s: &str, count: usize) -> Option<ClipRadiiPos<'_>> {
+    let words = crate::css::split_words(s);
+    let at = words.iter().position(|w| w.eq_ignore_ascii_case("at"));
+    let (r_words, pos_words) = words.split_at(at.unwrap_or(words.len()));
+    if r_words.len() != count {
+        return None;
+    }
+    let radii = r_words
+        .iter()
+        .map(|w| parse_clip_len(w))
+        .collect::<Option<Vec<_>>>()?;
+    let pos = match pos_words {
+        [] => [(50.0, "%"), (50.0, "%")],
+        [_, p] => [parse_pos_word(p, true)?, (50.0, "%")],
+        [_, px, py] => [parse_pos_word(px, true)?, parse_pos_word(py, false)?],
+        _ => return None,
+    };
+    Some((radii, pos))
+}
+
+fn split_clip_polygon(s: &str) -> Option<ClipPolygon<'_>> {
+    let mut parts = crate::css::split_top_level(s);
+    let first = parts.first()?.trim().to_ascii_lowercase();
+    let even_odd = first == "evenodd";
+    if even_odd || first == "nonzero" {
+        parts.remove(0);
+    }
+    let pts = parts
+        .into_iter()
+        .map(|p| {
+            let w = crate::css::split_words(p);
+            if w.len() != 2 {
+                return None;
+            }
+            Some([parse_clip_len(w[0])?, parse_clip_len(w[1])?])
+        })
+        .collect::<Option<Vec<_>>>()?;
+    (!pts.is_empty()).then_some((even_odd, pts))
+}
+
+fn interpolate_clip_path(from: &str, to: &str, progress: f32) -> Option<String> {
+    let (rbox_a, name_a, args_a) = split_clip_shape(from)?;
+    let (rbox_b, name_b, args_b) = split_clip_shape(to)?;
+    if !name_a.eq_ignore_ascii_case(name_b) {
+        return None;
+    }
+    let box_eq = match (rbox_a, rbox_b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        (Some(a), None) | (None, Some(a)) => a.eq_ignore_ascii_case("border-box"),
+    };
+    if !box_eq {
+        return None;
+    }
+    let prefix = rbox_a.or(rbox_b);
+    let kind = name_a.to_ascii_lowercase();
+    let blend_len = |a: (f32, &str), b: (f32, &str), non_neg: bool| -> Option<String> {
+        if a.1.eq_ignore_ascii_case(b.1)
+            || (a.0 == 0.0 && a.1.is_empty())
+            || (b.0 == 0.0 && b.1.is_empty())
+        {
+            let unit = if a.1.is_empty() { b.1 } else { a.1 };
+            let mut v = a.0 + (b.0 - a.0) * progress;
+            if non_neg {
+                v = v.max(0.0);
+            }
+            return Some(format!("{v}{unit}"));
+        }
+        blend_numbers(a, b, progress)
+    };
+    let body = match kind.as_str() {
+        "inset" => {
+            let (ea, ra) = split_clip_inset(args_a)?;
+            let (eb, rb) = split_clip_inset(args_b)?;
+            let fa = expand_four_lens(&ea)?;
+            let fb = expand_four_lens(&eb)?;
+            let mut out = (0..4)
+                .map(|i| blend_len(fa[i], fb[i], false))
+                .collect::<Option<Vec<_>>>()?
+                .join(" ");
+            if ra.is_some() || rb.is_some() {
+                let rs_a = ra.map_or_else(|| "0px".to_string(), |r| r.join(" "));
+                let rs_b = rb.map_or_else(|| "0px".to_string(), |r| r.join(" "));
+                let blended_r = interpolate_border_radius(&rs_a, &rs_b, progress)?;
+                out.push_str(" round ");
+                out.push_str(&blended_r);
+            }
+            format!("inset({out})")
+        }
+        "circle" | "ellipse" => {
+            let rcount = if kind == "circle" { 1 } else { 2 };
+            let (ra, pa) = split_clip_circle_ellipse(args_a, rcount)?;
+            let (rb, pb) = split_clip_circle_ellipse(args_b, rcount)?;
+            let radii = (0..rcount)
+                .map(|i| blend_len(ra[i], rb[i], true))
+                .collect::<Option<Vec<_>>>()?
+                .join(" ");
+            let cx = blend_len(pa[0], pb[0], false)?;
+            let cy = blend_len(pa[1], pb[1], false)?;
+            format!("{kind}({radii} at {cx} {cy})")
+        }
+        "polygon" => {
+            let (eo_a, pa) = split_clip_polygon(args_a)?;
+            let (eo_b, pb) = split_clip_polygon(args_b)?;
+            if eo_a != eo_b || pa.len() != pb.len() {
+                return None;
+            }
+            let pts = pa
+                .iter()
+                .zip(pb.iter())
+                .map(|(a, b)| {
+                    Some(format!(
+                        "{} {}",
+                        blend_len(a[0], b[0], false)?,
+                        blend_len(a[1], b[1], false)?
+                    ))
+                })
+                .collect::<Option<Vec<_>>>()?
+                .join(", ");
+            if eo_a {
+                format!("polygon(evenodd, {pts})")
+            } else {
+                format!("polygon({pts})")
+            }
+        }
+        _ => interpolate_tokens(from, to, progress)?,
+    };
+    Some(match prefix {
+        Some(b) if !body.starts_with(b) => format!("{body} {b}"),
+        _ => body,
+    })
+}
+
+fn parse_pos_word(word: &str, horizontal: bool) -> Option<(f32, &str)> {
+    match word.to_ascii_lowercase().as_str() {
+        "left" if horizontal => Some((0.0, "%")),
+        "right" if horizontal => Some((100.0, "%")),
+        "top" if !horizontal => Some((0.0, "%")),
+        "bottom" if !horizontal => Some((100.0, "%")),
+        "center" => Some((50.0, "%")),
+        _ => match tokenize(word)?.as_slice() {
+            [Token::Number(n, u)] => Some((*n, *u)),
+            _ => None,
+        },
+    }
 }
 
 #[cfg(test)]

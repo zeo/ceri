@@ -2431,6 +2431,62 @@ impl Canvas {
                     points,
                 });
             }
+            ClipRegion::Path {
+                even_odd,
+                offset,
+                segments,
+            } => {
+                let matrix = [
+                    self.scale,
+                    0.0,
+                    0.0,
+                    self.scale,
+                    (origin.0 + offset.0 - self.shift.0) * self.scale,
+                    (origin.1 + offset.1 - self.shift.1) * self.scale,
+                ];
+                let mask = match crate::svg::path_coverage(
+                    segments,
+                    matrix,
+                    None,
+                    *even_odd,
+                    (self.width, self.height),
+                ) {
+                    Some(cov) if cov.left >= 0 && cov.top >= 0 => Mask::Alpha {
+                        left: cov.left as u32,
+                        top: cov.top as u32,
+                        width: cov.width as u32,
+                        alpha: cov.values,
+                    },
+                    Some(cov) => {
+                        let full_w = self.width as usize;
+                        let full_h = self.height as usize;
+                        let mut alpha = vec![0_u8; full_w.saturating_mul(full_h)];
+                        for (idx, &v) in cov.values.iter().enumerate() {
+                            if v == 0 {
+                                continue;
+                            }
+                            let x = cov.left + (idx % cov.width) as i32;
+                            let y = cov.top + (idx / cov.width) as i32;
+                            if x >= 0 && y >= 0 && (x as usize) < full_w && (y as usize) < full_h {
+                                alpha[y as usize * full_w + x as usize] = v;
+                            }
+                        }
+                        Mask::Alpha {
+                            left: 0,
+                            top: 0,
+                            width: self.width,
+                            alpha,
+                        }
+                    }
+                    None => Mask::Alpha {
+                        left: 0,
+                        top: 0,
+                        width: 0,
+                        alpha: Vec::new(),
+                    },
+                };
+                self.masks.push(mask);
+            }
         }
     }
 
@@ -3814,21 +3870,28 @@ fn text_run_ink(run: &TextRun, offset: (f32, f32)) -> Rect {
         width: base.width + h_pad * 2.0,
         height: base.height + v_top + v_bot,
     };
-    if let Some(shadow) = run.decoration.shadow
-        && shadow.color.alpha > 0
-    {
-        if shadow.blur > 0.0 {
-            let reach = shadow.blur * 2.0;
-            let shadow_base = Rect {
-                x: run.x + offset.0 + shadow.x,
-                y: run.y + offset.1 + shadow.y,
-                width: run.width,
-                height: run.font_size * 1.5,
-            };
-            bounds = union_rect(bounds, outset_rect(shadow_base, reach));
-        } else {
-            bounds = union_rect(bounds, translate_rect(bounds, (shadow.x, shadow.y)));
-        }
+    if !run.decoration.shadows.is_empty() {
+        let base_bounds = bounds;
+        run.decoration.shadows.with_slice(|shadows| {
+            for shadow in shadows {
+                let color = shadow.color.unwrap_or(run.color);
+                if color.alpha == 0 {
+                    continue;
+                }
+                if shadow.blur > 0.0 {
+                    let reach = shadow.blur * 2.0;
+                    let shadow_base = Rect {
+                        x: run.x + offset.0 + shadow.x,
+                        y: run.y + offset.1 + shadow.y,
+                        width: run.width,
+                        height: run.font_size * 1.5,
+                    };
+                    bounds = union_rect(bounds, outset_rect(shadow_base, reach));
+                } else {
+                    bounds = union_rect(bounds, translate_rect(base_bounds, (shadow.x, shadow.y)));
+                }
+            }
+        });
     }
     bounds
 }
@@ -10648,10 +10711,15 @@ fn paint_text(canvas: &mut Canvas, run: &TextRun, clip: Option<Rect>, offset: (f
             width: run.width,
             height: run.font_size * 1.5,
         };
-        if let Some(shadow) = run.decoration.shadow {
-            let reach = shadow.blur.max(0.0) * 2.0;
-            let cast = translate_rect(bounds, (shadow.x, shadow.y));
-            bounds = union_rect(bounds, outset_rect(cast, reach));
+        if !run.decoration.shadows.is_empty() {
+            let base_bounds = bounds;
+            run.decoration.shadows.with_slice(|shadows| {
+                for shadow in shadows {
+                    let reach = shadow.blur.max(0.0) * 2.0;
+                    let cast = translate_rect(base_bounds, (shadow.x, shadow.y));
+                    bounds = union_rect(bounds, outset_rect(cast, reach));
+                }
+            });
         }
         let overhang = run.font_size + run.decoration.stroke.width.max(0.0);
         if intersect_clip(Some(clip), outset_rect(bounds, overhang)).is_none() {
@@ -10659,10 +10727,15 @@ fn paint_text(canvas: &mut Canvas, run: &TextRun, clip: Option<Rect>, offset: (f
         }
     }
     let _profile = crate::profile::scope("paint: text");
-    if let Some(shadow) = run.decoration.shadow
-        && shadow.color.alpha > 0
-    {
-        paint_text_shadow(canvas, run, shadow, clip, offset);
+    if !run.decoration.shadows.is_empty() {
+        // css paints text-shadow lists back-to-front so the first shadow sits on top
+        let shadows = run.decoration.shadows.list();
+        for &shadow in shadows.iter().rev() {
+            let color = shadow.color.unwrap_or(run.color);
+            if color.alpha > 0 {
+                paint_text_shadow(canvas, run, shadow, color, clip, offset);
+            }
+        }
     }
     paint_glyphs(canvas, run, clip, offset, false);
     let stroke = run.decoration.stroke;
@@ -10744,10 +10817,12 @@ fn paint_vertical_text(canvas: &mut Canvas, run: &TextRun, clip: Option<Rect>, o
     // sideways vertical text renders horizontally into a scratch surface and rotates 90deg clockwise
     let pad = (run.font_size * 0.4).ceil().max(4.0)
         + run.decoration.stroke.width.max(0.0)
-        + run
-            .decoration
-            .shadow
-            .map_or(0.0, |s| s.blur.max(0.0) * 2.0 + s.x.abs().max(s.y.abs()));
+        + run.decoration.shadows.with_slice(|shadows| {
+            shadows
+                .iter()
+                .map(|s| s.blur.max(0.0) * 2.0 + s.x.abs().max(s.y.abs()))
+                .fold(0.0_f32, f32::max)
+        });
     let scratch_w = (run.width + pad * 2.0).ceil().clamp(1.0, 4096.0);
     let scratch_h = (strip + pad * 2.0).ceil().clamp(1.0, 512.0);
     let scale = canvas.scale();
@@ -10917,14 +10992,15 @@ fn paint_text_shadow(
     canvas: &mut Canvas,
     run: &TextRun,
     shadow: crate::css::TextShadow,
+    color: Color,
     clip: Option<Rect>,
     offset: (f32, f32),
 ) {
     let at = (offset.0 + shadow.x, offset.1 + shadow.y);
     if shadow.blur <= 0.0 {
-        paint_glyphs_colored(canvas, run, shadow.color, clip, at, true);
+        paint_glyphs_colored(canvas, run, color, clip, at, true);
         if run.decoration.has_lines() {
-            paint_decoration_lines_colored(canvas, run, shadow.color, clip, at);
+            paint_decoration_lines_colored(canvas, run, color, clip, at);
         }
         return;
     }
@@ -10977,7 +11053,7 @@ fn paint_text_shadow(
                 &run.text,
                 run.font_stack,
                 run.font,
-                shadow.color,
+                color,
                 run.rtl,
                 [width, height],
                 radius,
@@ -10988,7 +11064,7 @@ fn paint_text_shadow(
             return;
         }
         let mut layer = canvas.layer(whole);
-        paint_outline_text_colored(&mut layer, run, shadow.color, None, at, &fonts, true, 0.0);
+        paint_outline_text_colored(&mut layer, run, color, None, at, &fonts, true, 0.0);
         box_blur_passes(&mut layer, radius, 3);
         let cached: Rc<[u8]> = Rc::from(layer.pixels.as_slice());
         TEXT_SHADOWS.with(|cache| {
@@ -10998,7 +11074,7 @@ fn paint_text_shadow(
                     text: run.text.clone(),
                     font_stack: run.font_stack,
                     font: run.font,
-                    color: shadow.color,
+                    color,
                     rtl: run.rtl,
                     dims: [width, height],
                     radius,
@@ -11011,9 +11087,9 @@ fn paint_text_shadow(
         return;
     }
     let mut layer = canvas.layer(whole);
-    paint_glyphs_colored(&mut layer, run, shadow.color, None, at, true);
+    paint_glyphs_colored(&mut layer, run, color, None, at, true);
     if run.decoration.has_lines() {
-        paint_decoration_lines_colored(&mut layer, run, shadow.color, None, at);
+        paint_decoration_lines_colored(&mut layer, run, color, None, at);
     }
     box_blur_passes(&mut layer, radius, 3);
     canvas.composite(layer, bounds, 1.0);
@@ -11435,6 +11511,54 @@ fn paint_outline_text(
     );
 }
 
+#[cold]
+fn compute_run_glyph_offsets(
+    glyphs: &[crate::font::RunGlyph],
+    device_size: f32,
+    features: crate::font::FontFeatures,
+    ligatures: bool,
+    rtl: bool,
+) -> Option<Vec<(f32, f32)>> {
+    let overrides = features.overrides(ligatures);
+    let mut out = vec![(0.0_f32, 0.0_f32); glyphs.len()];
+    let mut any = false;
+    let mut start = 0;
+    while start < glyphs.len() {
+        let Some(chosen) = &glyphs[start].face else {
+            start += 1;
+            continue;
+        };
+        let mut end = start + 1;
+        while end < glyphs.len()
+            && glyphs[end]
+                .face
+                .as_ref()
+                .is_some_and(|next| Rc::ptr_eq(&chosen.face, &next.face))
+        {
+            end += 1;
+        }
+        let scale = device_size / chosen.face.units_per_em();
+        let inv_scale = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+        let ids: Vec<u16> = glyphs[start..end].iter().map(|g| g.glyph).collect();
+        let advs: Vec<f32> = glyphs[start..end]
+            .iter()
+            .map(|g| g.advance * inv_scale)
+            .collect();
+        if let Some(seg) =
+            crate::shaping::lookup_glyph_offsets(&chosen.face, &ids, &advs, &overrides, rtl)
+        {
+            for (dst, (ox, oy)) in out[start..end].iter_mut().zip(seg) {
+                if ox != 0.0 || oy != 0.0 {
+                    *dst = (ox * scale, oy * scale);
+                    any = true;
+                }
+            }
+        }
+        start = end;
+    }
+    any.then_some(out)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_outline_text_colored(
     canvas: &mut Canvas,
@@ -11472,21 +11596,35 @@ fn paint_outline_text_colored(
         run.font,
         run.letter_spacing == 0.0,
     );
+    let gpos_offsets = if crate::shaping::has_any_glyph_offsets() {
+        compute_run_glyph_offsets(
+            &shaped.glyphs,
+            device_size,
+            run.font.features,
+            run.letter_spacing == 0.0,
+            run.rtl,
+        )
+    } else {
+        None
+    };
     let spacing = run.letter_spacing * scale;
     let total = shaped.width + spacing * shaped.glyphs.len() as f32;
     for (index, glyph) in shaped.glyphs.iter().enumerate() {
         let Some(face) = &glyph.face else {
             continue;
         };
+        let (gx_off, gy_off) = gpos_offsets.as_ref().map_or((0.0, 0.0), |offs| offs[index]);
         let offset = glyph.x + spacing * index as f32;
         // right-to-left glyphs are laid from the run's right edge leftward
         let x = if run.rtl {
             pen + total - offset - glyph.advance - spacing
         } else {
             pen + offset
-        };
+        } + gx_off;
         // glyphs rasterize at quarter pixels, so the whole pixel comes from the same rounding
         let x = (x * 4.0).round() / 4.0;
+        // font y grows upward while screen y grows downward
+        let y_base = (baseline - gy_off).round() as i32;
         let colored = if stroke > 0.0 {
             None
         } else {
@@ -11495,7 +11633,7 @@ fn paint_outline_text_colored(
         if let Some(colored) = colored {
             canvas.blend_color_glyph(
                 x.floor() as i32 + colored.left,
-                baseline.round() as i32 + colored.top,
+                y_base + colored.top,
                 &colored,
                 color,
                 silhouette,
@@ -11506,7 +11644,7 @@ fn paint_outline_text_colored(
         {
             canvas.blend_coverage(
                 x.floor() as i32 + bitmap.left,
-                baseline.round() as i32 + bitmap.top,
+                y_base + bitmap.top,
                 &bitmap,
                 color,
                 device_clip,

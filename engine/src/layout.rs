@@ -4560,6 +4560,15 @@ fn inside_clip_path(layout: &LayoutBox, rect: Rect, x: f32, y: f32) -> bool {
         Some(ClipRegion::Polygon { even_odd, points }) => {
             polygon_contains(points, *even_odd, (x - rect.x, y - rect.y))
         }
+        Some(ClipRegion::Path {
+            even_odd,
+            offset,
+            segments,
+        }) => crate::svg::path_contains(
+            segments,
+            *even_odd,
+            (x - rect.x - offset.0, y - rect.y - offset.1),
+        ),
     }
 }
 
@@ -17104,13 +17113,28 @@ fn preserves_3d(style: &Style, box_opacity: f32) -> bool {
             .all(|axis| axis == Overflow::Visible)
 }
 
-// resolves the transform properties and clip-path against the border box
+// resolves the transform properties and clip-path against the box geometry
 fn apply_transform(layout: &mut LayoutBox, style: &Style, font_size: f32) {
     use crate::transform::Matrix;
     let (width, height) = (layout.rect.width, layout.rect.height);
     layout.clip_path = style
         .clip_path
-        .and_then(|path| path.resolve(width, height, font_size))
+        .and_then(|path| {
+            let pad = resolve_edges(style.padding, width, font_size);
+            let b = layout.border.widths;
+            let m = layout.margin;
+            path.resolve_in_boxes(
+                crate::clip_path::ClipBoxes {
+                    width,
+                    height,
+                    border: [b.top, b.right, b.bottom, b.left],
+                    padding: [pad.top, pad.right, pad.bottom, pad.left],
+                    margin: [m.top, m.right, m.bottom, m.left],
+                    radii: layout.radii,
+                },
+                font_size,
+            )
+        })
         .map(Box::new);
     if style.has_transform() {
         let matrix = [

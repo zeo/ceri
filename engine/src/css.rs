@@ -86,7 +86,7 @@ pub struct TextDecoration {
     // none follows the text's color
     pub(crate) color: Option<Color>,
     pub(crate) thickness: Option<f32>,
-    pub(crate) shadow: Option<TextShadow>,
+    pub(crate) shadows: TextShadowList,
     pub(crate) stroke: TextStroke,
 }
 
@@ -111,7 +111,84 @@ pub struct TextShadow {
     pub(crate) x: f32,
     pub(crate) y: f32,
     pub(crate) blur: f32,
-    pub(crate) color: Color,
+    // none follows the element's currentcolor at paint time
+    pub(crate) color: Option<Color>,
+}
+
+// interned handle to a comma-separated text-shadow list (0 = none)
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct TextShadowList(u32);
+
+type TextShadowKey = Vec<(u32, u32, u32, Option<[u8; 4]>)>;
+
+#[derive(Default)]
+struct TextShadowTable {
+    entries: Vec<Rc<[TextShadow]>>,
+    index: HashMap<TextShadowKey, u32>,
+}
+
+thread_local! {
+    static TEXT_SHADOW_LISTS: RefCell<TextShadowTable> = RefCell::new(TextShadowTable::default());
+}
+
+impl TextShadowList {
+    #[inline]
+    pub(crate) fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub(crate) fn intern(shadows: Vec<TextShadow>) -> Self {
+        if shadows.is_empty() {
+            return Self(0);
+        }
+        let key: TextShadowKey = shadows
+            .iter()
+            .map(|s| {
+                (
+                    if s.x == 0.0 { 0 } else { s.x.to_bits() },
+                    if s.y == 0.0 { 0 } else { s.y.to_bits() },
+                    if s.blur == 0.0 { 0 } else { s.blur.to_bits() },
+                    s.color.map(|c| [c.red, c.green, c.blue, c.alpha]),
+                )
+            })
+            .collect();
+        TEXT_SHADOW_LISTS.with(|cell| {
+            let mut table = cell.borrow_mut();
+            if let Some(&id) = table.index.get(&key) {
+                return Self(id);
+            }
+            let id = (table.entries.len() + 1) as u32;
+            table.entries.push(Rc::from(shadows));
+            table.index.insert(key, id);
+            Self(id)
+        })
+    }
+
+    pub(crate) fn list(self) -> Rc<[TextShadow]> {
+        if self.0 == 0 {
+            return Rc::from([]);
+        }
+        TEXT_SHADOW_LISTS.with(|cell| {
+            cell.borrow()
+                .entries
+                .get(self.0 as usize - 1)
+                .cloned()
+                .unwrap_or_else(|| Rc::from([]))
+        })
+    }
+
+    pub(crate) fn with_slice<R>(self, f: impl FnOnce(&[TextShadow]) -> R) -> R {
+        if self.0 == 0 {
+            return f(&[]);
+        }
+        TEXT_SHADOW_LISTS.with(|cell| {
+            let table = cell.borrow();
+            match table.entries.get(self.0 as usize - 1) {
+                Some(list) => f(list),
+                None => f(&[]),
+            }
+        })
+    }
 }
 
 // -webkit-text-stroke, drawn along each glyph's outline over its fill
@@ -185,28 +262,64 @@ fn apply_decoration(
     }
 }
 
-// the first shadow of a text-shadow list: offsets, blur and color in any order
-fn parse_text_shadow(value: &str) -> Option<TextShadow> {
-    let first = split_top_level(value).into_iter().next()?.trim();
-    if first.eq_ignore_ascii_case("none") {
-        return None;
+// parses a comma-separated text-shadow list per css text decoration 3: offsets, optional
+// non-negative blur, and optional color (none = currentcolor) in front or back
+fn parse_text_shadows(value: &str) -> Option<TextShadowList> {
+    let trimmed = value.trim();
+    if trimmed.eq_ignore_ascii_case("none") {
+        return Some(TextShadowList::default());
     }
-    let mut lengths = Vec::new();
-    let mut shadow_color = None;
-    for word in split_words(first) {
-        if let Some(length) = parse_length(word).and_then(|length| length.resolve(0.0, 16.0)) {
-            lengths.push(length);
-        } else {
-            shadow_color = parse_color(word);
+    let mut shadows = Vec::new();
+    for part in split_top_level(trimmed) {
+        let part = part.trim();
+        if part.is_empty() {
+            return None;
         }
+        let mut lengths = Vec::new();
+        let mut shadow_color: Option<Option<Color>> = None;
+        let mut saw_length = false;
+        let mut color_after_length = false;
+        for word in split_words(part) {
+            if word.eq_ignore_ascii_case("inset") {
+                return None;
+            }
+            if let Some(length) = parse_length(word) {
+                if color_after_length || length == Length::Auto || length.has_percent() {
+                    return None;
+                }
+                let px = length.resolve(0.0, 16.0)?;
+                lengths.push(px);
+                saw_length = true;
+            } else {
+                if shadow_color.is_some() {
+                    return None;
+                }
+                let parsed = if word.eq_ignore_ascii_case("currentcolor") {
+                    None
+                } else {
+                    Some(parse_color(word)?)
+                };
+                shadow_color = Some(parsed);
+                if saw_length {
+                    color_after_length = true;
+                }
+            }
+        }
+        if !(2..=3).contains(&lengths.len()) {
+            return None;
+        }
+        let blur = lengths.get(2).copied().unwrap_or(0.0);
+        if blur < 0.0 {
+            return None;
+        }
+        shadows.push(TextShadow {
+            x: lengths[0],
+            y: lengths[1],
+            blur,
+            color: shadow_color.flatten(),
+        });
     }
-    let (x, y) = (*lengths.first()?, *lengths.get(1)?);
-    Some(TextShadow {
-        x,
-        y,
-        blur: lengths.get(2).copied().unwrap_or(0.0).max(0.0),
-        color: shadow_color.unwrap_or(CURRENT_COLOR.with(std::cell::Cell::get)),
-    })
+    (!shadows.is_empty()).then(|| TextShadowList::intern(shadows))
 }
 
 // how white space in text is kept (white-space-collapse)
@@ -2274,6 +2387,9 @@ impl InheritedText {
         }
         if let Some(c) = self.decoration.color {
             (c.red, c.green, c.blue, c.alpha).hash(&mut h);
+        }
+        if !self.decoration.shadows.is_empty() {
+            self.decoration.shadows.hash(&mut h);
         }
         if let Some(c) = self.accent_color {
             (c.red, c.green, c.blue, c.alpha).hash(&mut h);
@@ -5570,6 +5686,7 @@ pub(crate) enum AnimatableProperty {
     Rotate,
     Scale,
     Perspective,
+    ClipPath,
 }
 
 const ANIMATABLE_SHORTHANDS: [(AnimatableProperty, &str); 16] = [
@@ -5591,7 +5708,7 @@ const ANIMATABLE_SHORTHANDS: [(AnimatableProperty, &str); 16] = [
     (AnimatableProperty::Outline, "outline"),
 ];
 
-const ANIMATABLE_LONGHANDS: [(AnimatableProperty, &str); 56] = [
+const ANIMATABLE_LONGHANDS: [(AnimatableProperty, &str); 57] = [
     (AnimatableProperty::Color, "color"),
     (AnimatableProperty::BackgroundColor, "background-color"),
     (AnimatableProperty::BackgroundImage, "background-image"),
@@ -5663,12 +5780,13 @@ const ANIMATABLE_LONGHANDS: [(AnimatableProperty, &str); 56] = [
     (AnimatableProperty::Rotate, "rotate"),
     (AnimatableProperty::Scale, "scale"),
     (AnimatableProperty::Perspective, "perspective"),
+    (AnimatableProperty::ClipPath, "clip-path"),
 ];
 
-const CONCRETE_ANIMATABLE: [AnimatableProperty; 56] = {
-    let mut out = [AnimatableProperty::Color; 56];
+const CONCRETE_ANIMATABLE: [AnimatableProperty; 57] = {
+    let mut out = [AnimatableProperty::Color; 57];
     let mut i = 0;
-    while i < 56 {
+    while i < 57 {
         out[i] = ANIMATABLE_LONGHANDS[i].0;
         i += 1;
     }
@@ -5677,7 +5795,7 @@ const CONCRETE_ANIMATABLE: [AnimatableProperty; 56] = {
 
 impl AnimatableProperty {
     const FIRST: Self = Self::All;
-    const LAST: Self = Self::Perspective;
+    const LAST: Self = Self::ClipPath;
 
     pub(crate) fn name(self) -> &'static str {
         if let Some((_, name)) = ANIMATABLE_LONGHANDS
@@ -7973,7 +8091,7 @@ impl Stylesheet {
             if !stands(&["text-decoration"]) {
                 style.text_decoration.color = None;
             }
-            style.text_decoration.shadow = None;
+            style.text_decoration.shadows = TextShadowList::default();
             style.shadows = None;
             style.accent_color = None;
             style.scrollbar_color = None;
@@ -14429,6 +14547,10 @@ fn reset_inherited_property(style: &mut Style, from: &Style, property: &str) -> 
         "font-style" => style.italic = from.italic,
         "font-variation-settings" => style.font_variations = from.font_variations,
         "font-optical-sizing" => style.optical_sizing = from.optical_sizing,
+        "font-variant" => {
+            style.font_features.ligatures = from.font_features.ligatures;
+            style.font_features.numeric = from.font_features.numeric;
+        }
         "font-variant-ligatures" => style.font_features.ligatures = from.font_features.ligatures,
         "font-variant-numeric" => style.font_features.numeric = from.font_features.numeric,
         "font-kerning" => style.font_features.no_kerning = from.font_features.no_kerning,
@@ -14443,12 +14565,12 @@ fn reset_inherited_property(style: &mut Style, from: &Style, property: &str) -> 
         "text-transform" => style.text_transform = from.text_transform,
         "text-decoration" | "-webkit-text-decoration" | "text-decoration-line" => {
             style.text_decoration = TextDecoration {
-                shadow: style.text_decoration.shadow,
+                shadows: style.text_decoration.shadows,
                 stroke: style.text_decoration.stroke,
                 ..from.text_decoration
             };
         }
-        "text-shadow" => style.text_decoration.shadow = from.text_decoration.shadow,
+        "text-shadow" => style.text_decoration.shadows = from.text_decoration.shadows,
         "visibility" => style.visibility = from.visibility,
         "cursor" => style.cursor = from.cursor,
         "app-region" | "-webkit-app-region" => style.drag_region = from.drag_region,
@@ -14759,6 +14881,46 @@ pub(crate) fn canvas_font(
 }
 
 // whether the value was a font shorthand, with at least a size and a family
+fn parse_font_variant_shorthand(value: &str) -> Option<(u8, u8)> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.eq_ignore_ascii_case("normal") {
+        return Some((0, 0));
+    }
+    if trimmed.eq_ignore_ascii_case("none") {
+        return Some((crate::font::parse_variant_ligatures("none")?, 0));
+    }
+    let mut lig_words = Vec::new();
+    let mut num_words = Vec::new();
+    for word in trimmed.split_ascii_whitespace() {
+        if crate::font::parse_variant_ligatures(word).is_some()
+            && !word.eq_ignore_ascii_case("normal")
+            && !word.eq_ignore_ascii_case("none")
+        {
+            lig_words.push(word);
+        } else if crate::font::parse_variant_numeric(word).is_some()
+            && !word.eq_ignore_ascii_case("normal")
+        {
+            num_words.push(word);
+        } else {
+            return None;
+        }
+    }
+    let ligatures = if lig_words.is_empty() {
+        0
+    } else {
+        crate::font::parse_variant_ligatures(&lig_words.join(" "))?
+    };
+    let numeric = if num_words.is_empty() {
+        0
+    } else {
+        crate::font::parse_variant_numeric(&num_words.join(" "))?
+    };
+    Some((ligatures, numeric))
+}
+
 fn apply_font_shorthand(style: &mut Style, value: &str) -> bool {
     let words = split_words(value);
     let Some(size_index) = words.iter().position(|word| {
@@ -14847,10 +15009,17 @@ const SUPPORTED_PROPERTIES: &[&str] = &[
     "font-style",
     "font-variation-settings",
     "font-optical-sizing",
+    "font-variant",
     "font-variant-ligatures",
     "font-variant-numeric",
     "font-kerning",
     "font-feature-settings",
+    "marker",
+    "marker-start",
+    "marker-mid",
+    "marker-end",
+    "text-anchor",
+    "dominant-baseline",
     "direction",
     "word-wrap",
     "overflow-wrap",
@@ -15350,6 +15519,7 @@ pub(crate) fn supports_declaration(property: &str, value: &str) -> bool {
             value.trim().to_ascii_lowercase().as_str(),
             "static" | "relative" | "absolute" | "fixed" | "sticky"
         ),
+        "font-variant" => parse_font_variant_shorthand(value).is_some(),
         "font-variant-ligatures" => crate::font::parse_variant_ligatures(value).is_some(),
         "font-variant-numeric" => crate::font::parse_variant_numeric(value).is_some(),
         "font-kerning" => matches!(
@@ -15357,6 +15527,20 @@ pub(crate) fn supports_declaration(property: &str, value: &str) -> bool {
             "auto" | "normal" | "none"
         ),
         "font-feature-settings" => crate::font::parse_feature_settings(value).is_some(),
+        "text-shadow" => {
+            let lower = value.trim().to_ascii_lowercase();
+            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
+                || lower.contains("var(")
+                || parse_text_shadows(value).is_some()
+        }
+        "clip-path" => {
+            let lower = value.trim().to_ascii_lowercase();
+            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
+                || lower.contains("var(")
+                || lower == "none"
+                || crate::svg::parse_url_ref(value).is_some()
+                || crate::clip_path::ClipPath::parse(value).is_some()
+        }
         "filter" | "backdrop-filter" => parse_filter_list(value).is_some(),
         "content-visibility" => {
             let lower = value.trim().to_ascii_lowercase();
@@ -15711,6 +15895,27 @@ fn parse_declaration(text: &str) -> Result<Declaration, String> {
     // a custom property may be empty, as lightningcss's light-dark() fallback relies on
     if property.is_empty() || (value.is_empty() && !property.starts_with("--")) {
         return Err(format!("invalid declaration: {text}"));
+    }
+    if property == "text-shadow" {
+        let lower = value.to_ascii_lowercase();
+        if !CSS_WIDE_KEYWORDS.contains(&lower.as_str())
+            && !lower.contains("var(")
+            && !lower.contains("env(")
+            && parse_text_shadows(value).is_none()
+        {
+            return Err(format!("invalid text-shadow declaration: {text}"));
+        }
+    } else if property == "clip-path" {
+        let lower = value.to_ascii_lowercase();
+        if !CSS_WIDE_KEYWORDS.contains(&lower.as_str())
+            && lower != "none"
+            && !lower.contains("var(")
+            && !lower.contains("env(")
+            && crate::svg::parse_url_ref(value).is_none()
+            && crate::clip_path::ClipPath::parse(value).is_none()
+        {
+            return Err(format!("invalid clip-path declaration: {text}"));
+        }
     }
     Ok(Declaration {
         property,
@@ -16123,7 +16328,11 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
         | "text-decoration-thickness" => {
             apply_decoration(&mut style.text_decoration, value, &parse_color)
         }
-        "text-shadow" => style.text_decoration.shadow = parse_text_shadow(value),
+        "text-shadow" => {
+            if let Some(list) = parse_text_shadows(value) {
+                style.text_decoration.shadows = list;
+            }
+        }
         "-webkit-text-stroke" => apply_text_stroke(&mut style.text_decoration.stroke, value),
         "-webkit-text-stroke-width" => {
             if let Some(width) = parse_stroke_width(value) {
@@ -16785,6 +16994,12 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
             "none" => style.optical_sizing = false,
             _ => {}
         },
+        "font-variant" => {
+            if let Some((ligatures, numeric)) = parse_font_variant_shorthand(value) {
+                style.font_features.ligatures = ligatures;
+                style.font_features.numeric = numeric;
+            }
+        }
         "font-variant-ligatures" => {
             if let Some(ligatures) = crate::font::parse_variant_ligatures(value) {
                 style.font_features.ligatures = ligatures;
@@ -17752,7 +17967,8 @@ fn initial_animatable_value(property: &str) -> Option<&'static str> {
         | "outline-width" => "3px",
         "opacity" | "flex-shrink" => "1",
         "flex-grow" => "0",
-        "box-shadow" | "text-shadow" | "transform" | "translate" | "rotate" | "scale" => "none",
+        "box-shadow" | "text-shadow" | "clip-path" | "transform" | "translate" | "rotate"
+        | "scale" => "none",
         "background-color" => "transparent",
         _ => return None,
     })
