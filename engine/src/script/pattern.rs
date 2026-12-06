@@ -1718,7 +1718,7 @@ impl Compiler<'_> {
         Ok(())
     }
 
-    fn compile(&mut self, node: &Node) -> Result<(), String> {
+    fn compile(&mut self, node: &Node, backward: bool) -> Result<(), String> {
         self.check()?;
         match node {
             Node::Empty => {}
@@ -1746,12 +1746,17 @@ impl Compiler<'_> {
                 self.emit(Inst::Boundary(*word, *ic));
             }
             Node::Group(inner, index) => match index {
+                Some(index) if backward => {
+                    self.emit(Inst::Save(index * 2 + 1));
+                    self.compile(inner, true)?;
+                    self.emit(Inst::Save(index * 2));
+                }
                 Some(index) => {
                     self.emit(Inst::Save(index * 2));
-                    self.compile(inner)?;
+                    self.compile(inner, false)?;
                     self.emit(Inst::Save(index * 2 + 1));
                 }
-                None => self.compile(inner)?,
+                None => self.compile(inner, backward)?,
             },
             Node::Look {
                 node,
@@ -1763,7 +1768,7 @@ impl Compiler<'_> {
                     behind: *behind,
                     negate: *negate,
                 });
-                self.compile(node)?;
+                self.compile(node, *behind)?;
                 self.emit(Inst::Match);
                 let end = self.program.len();
                 self.program[look] = Inst::Look {
@@ -1784,8 +1789,14 @@ impl Compiler<'_> {
                 self.emit(Inst::NamedBackref(name_idx, *ic));
             }
             Node::Concat(nodes) => {
-                for node in nodes {
-                    self.compile(node)?;
+                if backward {
+                    for node in nodes.iter().rev() {
+                        self.compile(node, true)?;
+                    }
+                } else {
+                    for node in nodes {
+                        self.compile(node, false)?;
+                    }
                 }
             }
             Node::Alternate(nodes) => {
@@ -1793,12 +1804,12 @@ impl Compiler<'_> {
                 for (position, node) in nodes.iter().enumerate() {
                     if position + 1 < nodes.len() {
                         let split = self.emit(Inst::Split(0, 0));
-                        self.compile(node)?;
+                        self.compile(node, backward)?;
                         exits.push(self.emit(Inst::Jump(0)));
                         let next = self.program.len();
                         self.program[split] = Inst::Split(split + 1, next);
                     } else {
-                        self.compile(node)?;
+                        self.compile(node, backward)?;
                     }
                 }
                 let end = self.program.len();
@@ -1811,7 +1822,7 @@ impl Compiler<'_> {
                 min,
                 max,
                 greedy,
-            } => self.compile_repeat(node, *min, *max, *greedy)?,
+            } => self.compile_repeat(node, *min, *max, *greedy, backward)?,
         }
         Ok(())
     }
@@ -1820,11 +1831,12 @@ impl Compiler<'_> {
         &mut self,
         node: &Node,
         captures: Option<(usize, usize)>,
+        backward: bool,
     ) -> Result<(), String> {
         if let Some((low, high)) = captures {
             self.emit(Inst::Clear(low * 2, high * 2 + 1));
         }
-        self.compile(node)
+        self.compile(node, backward)
     }
 
     fn compile_repeat(
@@ -1833,13 +1845,14 @@ impl Compiler<'_> {
         min: u32,
         max: Option<u32>,
         greedy: bool,
+        backward: bool,
     ) -> Result<(), String> {
         let captures = group_range(node);
         let empty = can_be_empty(node);
         // the required iterations are copies of the body
         let copies = min.min(100_000);
         for _ in 0..copies {
-            self.compile_iteration(node, captures)?;
+            self.compile_iteration(node, captures, backward)?;
             self.check()?;
         }
         match max {
@@ -1851,7 +1864,7 @@ impl Compiler<'_> {
                 if empty {
                     self.emit(Inst::Mark(mark));
                 }
-                self.compile_iteration(node, captures)?;
+                self.compile_iteration(node, captures, backward)?;
                 if empty {
                     self.emit(Inst::Progress(mark));
                 }
@@ -1874,7 +1887,7 @@ impl Compiler<'_> {
                         self.marks += 1;
                         self.emit(Inst::Mark(mark));
                     }
-                    self.compile_iteration(node, captures)?;
+                    self.compile_iteration(node, captures, backward)?;
                     if empty {
                         self.emit(Inst::Progress(mark));
                     }
@@ -1949,7 +1962,7 @@ impl Regex {
             names: &names,
         };
         compiler.emit(Inst::Save(0));
-        compiler.compile(&node)?;
+        compiler.compile(&node, false)?;
         compiler.emit(Inst::Save(1));
         compiler.emit(Inst::Match);
         let program = compiler.program;
@@ -2116,7 +2129,7 @@ impl Regex {
             marks: vec![None; self.marks],
         };
         if self
-            .execute(subject, 0, start, None, &mut state, steps)?
+            .execute(subject, 0, start, false, &mut state, steps)?
             .is_some()
         {
             let captures = (0..self.groups)
@@ -2141,6 +2154,26 @@ impl Regex {
         {
             return Some((
                 0x10000 + ((u32::from(unit) - 0xd800) << 10) + (u32::from(low) - 0xdc00),
+                2,
+            ));
+        }
+        Some((u32::from(unit), 1))
+    }
+
+    fn decode_back(&self, subject: &[u16], position: usize) -> Option<(u32, usize)> {
+        if position == 0 {
+            return None;
+        }
+        let unit = subject[position - 1];
+        if self.flags.full_unicode()
+            && (0xdc00..0xe000).contains(&unit)
+            && position >= 2
+            && (0xd800..0xdc00).contains(&subject[position - 2])
+        {
+            return Some((
+                0x10000
+                    + ((u32::from(subject[position - 2]) - 0xd800) << 10)
+                    + (u32::from(unit) - 0xdc00),
                 2,
             ));
         }
@@ -2249,7 +2282,7 @@ impl Regex {
         subject: &[u16],
         pc: usize,
         position: usize,
-        must_end: Option<usize>,
+        backward: bool,
         state: &mut State,
         steps: &mut u64,
     ) -> Result<Option<usize>, String> {
@@ -2272,39 +2305,80 @@ impl Regex {
             }
             let mut fail = false;
             match self.program[pc] {
-                Inst::Char(expected, ic) => match self.decode(subject, position) {
-                    Some((value, width))
-                        if value == expected
-                            || (ic
-                                && self.canonical_with(value, true)
-                                    == self.canonical_with(expected, true)) =>
-                    {
-                        position += width;
-                        pc += 1;
+                Inst::Char(expected, ic) => {
+                    let decoded = if backward {
+                        self.decode_back(subject, position)
+                    } else {
+                        self.decode(subject, position)
+                    };
+                    match decoded {
+                        Some((value, width))
+                            if value == expected
+                                || (ic
+                                    && self.canonical_with(value, true)
+                                        == self.canonical_with(expected, true)) =>
+                        {
+                            if backward {
+                                position -= width;
+                            } else {
+                                position += width;
+                            }
+                            pc += 1;
+                        }
+                        _ => fail = true,
                     }
-                    _ => fail = true,
-                },
-                Inst::Any(dot_all) => match self.decode(subject, position) {
-                    Some((value, width)) if dot_all || !Self::is_line_terminator(value) => {
-                        position += width;
-                        pc += 1;
+                }
+                Inst::Any(dot_all) => {
+                    let decoded = if backward {
+                        self.decode_back(subject, position)
+                    } else {
+                        self.decode(subject, position)
+                    };
+                    match decoded {
+                        Some((value, width)) if dot_all || !Self::is_line_terminator(value) => {
+                            if backward {
+                                position -= width;
+                            } else {
+                                position += width;
+                            }
+                            pc += 1;
+                        }
+                        _ => fail = true,
                     }
-                    _ => fail = true,
-                },
-                Inst::Class(index) => match self.decode(subject, position) {
-                    Some((value, width)) if self.class_matches(&self.classes[index], value) => {
-                        position += width;
-                        pc += 1;
+                }
+                Inst::Class(index) => {
+                    let decoded = if backward {
+                        self.decode_back(subject, position)
+                    } else {
+                        self.decode(subject, position)
+                    };
+                    match decoded {
+                        Some((value, width)) if self.class_matches(&self.classes[index], value) => {
+                            if backward {
+                                position -= width;
+                            } else {
+                                position += width;
+                            }
+                            pc += 1;
+                        }
+                        _ => fail = true,
                     }
-                    _ => fail = true,
-                },
-                Inst::RgiEmoji => match self.match_rgi_emoji(subject, position) {
-                    Some(end) => {
-                        position = end;
-                        pc += 1;
+                }
+                Inst::RgiEmoji => {
+                    let next = if backward {
+                        (position.saturating_sub(32)..position)
+                            .find(|&start| self.match_rgi_emoji(subject, start) == Some(position))
+                    } else {
+                        self.match_rgi_emoji(subject, position)
+                    };
+                    match next {
+                        Some(end) => {
+                            position = end;
+                            pc += 1;
+                        }
+                        None => fail = true,
                     }
-                    None => fail = true,
-                },
+                }
                 Inst::Split(first, second) => {
                     stack.push(Entry::Branch {
                         pc: second,
@@ -2367,17 +2441,41 @@ impl Regex {
                     ) {
                         (Some(start), Some(end)) if start <= end => {
                             let length = end - start;
-                            let matches = position + length <= subject.len()
-                                && (0..length).all(|offset| {
+                            let target_opt = if backward {
+                                position.checked_sub(length).filter(|&t| {
+                                    !(self.flags.full_unicode()
+                                        && t > 0
+                                        && (0xd800..0xdc00).contains(&subject[t - 1])
+                                        && (0xdc00..0xe000).contains(&subject[t]))
+                                })
+                            } else {
+                                (position + length <= subject.len())
+                                    .then_some(position)
+                                    .filter(|&t| {
+                                        let end_pos = t + length;
+                                        !(self.flags.full_unicode()
+                                            && end_pos < subject.len()
+                                            && end_pos > 0
+                                            && (0xd800..0xdc00).contains(&subject[end_pos - 1])
+                                            && (0xdc00..0xe000).contains(&subject[end_pos]))
+                                    })
+                            };
+                            let matches = target_opt.is_some_and(|target| {
+                                (0..length).all(|offset| {
                                     let left = u32::from(subject[start + offset]);
-                                    let right = u32::from(subject[position + offset]);
+                                    let right = u32::from(subject[target + offset]);
                                     left == right
                                         || (ic
                                             && self.canonical_with(left, true)
                                                 == self.canonical_with(right, true))
-                                });
+                                })
+                            });
                             if matches {
-                                position += length;
+                                if backward {
+                                    position -= length;
+                                } else {
+                                    position += length;
+                                }
                                 pc += 1;
                             } else {
                                 fail = true;
@@ -2400,17 +2498,27 @@ impl Regex {
                     match active {
                         Some((start, end)) => {
                             let length = end - start;
-                            let matches = position + length <= subject.len()
-                                && (0..length).all(|offset| {
+                            let target_opt = if backward {
+                                position.checked_sub(length)
+                            } else {
+                                (position + length <= subject.len()).then_some(position)
+                            };
+                            let matches = target_opt.is_some_and(|target| {
+                                (0..length).all(|offset| {
                                     let left = u32::from(subject[start + offset]);
-                                    let right = u32::from(subject[position + offset]);
+                                    let right = u32::from(subject[target + offset]);
                                     left == right
                                         || (ic
                                             && self.canonical_with(left, true)
                                                 == self.canonical_with(right, true))
-                                });
+                                })
+                            });
                             if matches {
-                                position += length;
+                                if backward {
+                                    position -= length;
+                                } else {
+                                    position += length;
+                                }
                                 pc += 1;
                             } else {
                                 fail = true;
@@ -2425,23 +2533,9 @@ impl Regex {
                     negate,
                 } => {
                     let saved = state.slots.clone();
-                    let found = if behind {
-                        let mut found = false;
-                        for begin in (0..=position).rev() {
-                            if self
-                                .execute(subject, pc + 1, begin, Some(position), state, steps)?
-                                .is_some()
-                            {
-                                found = true;
-                                break;
-                            }
-                            state.slots.clone_from(&saved);
-                        }
-                        found
-                    } else {
-                        self.execute(subject, pc + 1, position, None, state, steps)?
-                            .is_some()
-                    };
+                    let found = self
+                        .execute(subject, pc + 1, position, behind, state, steps)?
+                        .is_some();
                     if found != negate {
                         if negate {
                             state.slots = saved;
@@ -2460,10 +2554,7 @@ impl Regex {
                     }
                 }
                 Inst::Match => {
-                    if must_end.is_none_or(|end| end == position) {
-                        return Ok(Some(position));
-                    }
-                    fail = true;
+                    return Ok(Some(position));
                 }
             }
             if fail {

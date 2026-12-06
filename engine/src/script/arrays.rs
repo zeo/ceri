@@ -127,7 +127,7 @@ fn array_method_refusal(
 ) -> Option<String> {
     use super::Integrity;
     use ArrayMethod as M;
-    let length = array.len();
+    let length = array.logical_len();
     let integrity = array.integrity();
     let fixed_length = array.fixed_length();
     let readonly_length = || {
@@ -201,8 +201,15 @@ impl ScriptRuntime {
         if length > u32::MAX as u64 {
             return Err(self.range_error("Invalid array length"));
         }
-        check_length(length as usize)?;
-        Ok(self.make_array(vec![Value::Uninitialized; length as usize]))
+        let count = length as usize;
+        if count > MAX_RUNTIME_ARRAY_LENGTH || count > super::SPARSE_ARRAY_GAP {
+            let array = self.make_array(Vec::new());
+            if let Value::Array(handle) = &array {
+                handle.borrow_mut().extra_mut().sparse_len = Some(count as u32);
+            }
+            return Ok(array);
+        }
+        Ok(self.make_array(vec![Value::Uninitialized; count]))
     }
 
     fn resolve_array_species_ctor(
@@ -870,11 +877,32 @@ impl ScriptRuntime {
     // collects sorted integer keys in [min..max) on a non-proxy object + prototype chain
     // returns none if a proxy is present so callers fall back to dense iteration
     fn sparse_indices(&self, object: &Value, min: u64, max: u64) -> Option<Vec<u64>> {
-        let Value::Object(start) = object else {
-            return None;
-        };
         let mut indices = Vec::new();
-        let mut current = Some(start.clone());
+        let mut current = match object {
+            Value::Object(start) => Some(start.clone()),
+            Value::Array(array) => {
+                let ab = array.borrow();
+                let dense_end = (ab.values.len() as u64).min(max);
+                if min < dense_end {
+                    for idx in min as usize..dense_end as usize {
+                        if !matches!(ab.values[idx], Value::Uninitialized) {
+                            indices.push(idx as u64);
+                        }
+                    }
+                }
+                for (name, _) in ab.properties() {
+                    if let Some(k) = super::object::array_index(name).map(u64::from)
+                        && k >= min
+                        && k < max
+                    {
+                        indices.push(k);
+                    }
+                }
+                drop(ab);
+                self.prototype_of(object)
+            }
+            _ => return None,
+        };
         while let Some(obj) = current {
             let borrowed = obj.borrow();
             match &borrowed.class {
@@ -1226,8 +1254,9 @@ impl ScriptRuntime {
     ) -> Result<Value, ScriptError> {
         use ArrayMethod as M;
         let name = ARRAY_METHODS[method as usize].0;
+        let is_sparse_array = matches!(&this, Value::Array(array) if array.borrow().is_sparse());
         if matches!(method, M::Sort) {
-            if !matches!(this, Value::Array(_)) {
+            if !matches!(this, Value::Array(_)) || is_sparse_array {
                 return self.mutate_array_like(method, this, arguments.to_vec(), name);
             }
             if let Value::Array(array) = &this
@@ -1238,7 +1267,7 @@ impl ScriptRuntime {
         }
         match method {
             M::ForEach | M::Map | M::Filter | M::Some | M::Every | M::Find | M::FindIndex => {
-                if !matches!(this, Value::Array(_)) {
+                if !matches!(this, Value::Array(_)) || is_sparse_array {
                     return self.call_array_callback_generic(method, this, arguments, name);
                 }
                 let heap = unsafe { &*super::heap::heap_ptr(self.heap_id) };
@@ -1449,7 +1478,7 @@ impl ScriptRuntime {
                 })
             }
             M::Reduce | M::ReduceRight => {
-                if !matches!(this, Value::Array(_)) {
+                if !matches!(this, Value::Array(_)) || is_sparse_array {
                     return self.call_array_reduce_generic(
                         matches!(method, M::Reduce),
                         this,
@@ -1714,7 +1743,9 @@ impl ScriptRuntime {
             | M::Sort
             | M::ToSorted => unreachable!(),
             M::FindLast | M::FindLastIndex => {
-                if !matches!(this, Value::Array(_)) {
+                if !matches!(this, Value::Array(_))
+                    || matches!(&this, Value::Array(array) if array.borrow().is_sparse())
+                {
                     let object = self.coerce_object(this)?;
                     let length = self.array_like_length(&object)?;
                     let callback = self.callback(&arguments, name)?;
@@ -1772,7 +1803,9 @@ impl ScriptRuntime {
                 })
             }
             M::Includes | M::IndexOf | M::LastIndexOf => {
-                if !matches!(this, Value::Array(_)) {
+                if !matches!(this, Value::Array(_))
+                    || matches!(&this, Value::Array(array) if array.borrow().is_sparse())
+                {
                     let object = self.coerce_object(this)?;
                     let length_u64 = self.array_like_length(&object)?;
                     if length_u64 == 0 {
@@ -2042,7 +2075,9 @@ impl ScriptRuntime {
                 outcome.map(|()| Value::String(parts.join(",").into()))
             }
             M::Join => {
-                if let Value::Array(array) = &this {
+                if let Value::Array(array) = &this
+                    && !array.borrow().is_sparse()
+                {
                     let separator = match argument(&arguments, 0) {
                         Value::Undefined => std::borrow::Cow::Borrowed(","),
                         separator => std::borrow::Cow::Owned(self.coerce_string(separator)?),

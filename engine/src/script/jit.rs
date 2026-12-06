@@ -1102,11 +1102,14 @@ unsafe fn fill_scope_cache_fast(
                     cur = parent;
                     i += 1;
                 }
-                if i == limit {
-                    ctx.cached_scope_raw = s0.raw_bits();
-                    ctx.cached_scope_depth = limit as u8;
-                    return;
+                while i < limit {
+                    *ctx.scope_ptrs.get_unchecked_mut(i) = std::ptr::null_mut();
+                    *ctx.scope_lens.get_unchecked_mut(i) = 0;
+                    i += 1;
                 }
+                ctx.cached_scope_raw = s0.raw_bits();
+                ctx.cached_scope_depth = limit as u8;
+                return;
             }
         }
         refresh_scope_cache(ctx, rt);
@@ -1117,6 +1120,9 @@ unsafe fn fill_scope_cache_fast(
 #[inline(always)]
 unsafe fn try_dispatch_top(run: *mut JitRun, rt: &mut ScriptRuntime) -> u32 {
     unsafe {
+        if !rt.extra_realms.is_empty() {
+            return STATUS_FRAME_CHANGED;
+        }
         let new_top = rt.frames.len() - 1;
         let frame = rt.frames.get_unchecked(new_top);
         let code_ref: &Code = &frame.code;
@@ -1286,7 +1292,7 @@ extern "sysv64" fn helper_array_len_leaf(
             return 0;
         };
         // Value::Array is Copy so overwriting recv in place needs no drop
-        std::ptr::write(out, Value::Number(data.len() as f64));
+        std::ptr::write(out, Value::Number(data.logical_len() as f64));
         1
     }
 }
@@ -2303,7 +2309,9 @@ unsafe fn try_fast_leaf_native(
                         && let Some(target_obj) = heap.object_ref(target)
                         && !matches!(
                             target_obj.class,
-                            ObjectClass::Proxy(_) | ObjectClass::String(_)
+                            ObjectClass::Proxy(_)
+                                | ObjectClass::String(_)
+                                | ObjectClass::Arguments(Some(_))
                         )
                     {
                         let result = match target_obj.property(key) {
@@ -2321,7 +2329,147 @@ unsafe fn try_fast_leaf_native(
                         return true;
                     }
                 }
+                Native::ObjectHasOwn if count_usize == 2 => {
+                    if let (Value::Object(target), Value::String(key)) =
+                        (&*stack_ptr.add(arg_start), &*stack_ptr.add(arg_start + 1))
+                        && let Some(target_obj) = heap.object_ref(target)
+                        && !matches!(
+                            target_obj.class,
+                            ObjectClass::Proxy(_)
+                                | ObjectClass::String(_)
+                                | ObjectClass::Arguments(Some(_))
+                        )
+                    {
+                        let has = target_obj.contains_key(key);
+                        for i in return_base..sp_len {
+                            let slot = stack_ptr.add(i);
+                            if !(*slot).is_copy() {
+                                drop_value_slow(std::ptr::read(slot));
+                            }
+                        }
+                        std::ptr::write(stack_ptr.add(return_base), Value::Bool(has));
+                        ctx.sp = stack_ptr.add(return_base + 1);
+                        return true;
+                    }
+                }
+                Native::ObjectGetPrototypeOf if count_usize == 1 => {
+                    if let Value::Object(target) = &*stack_ptr.add(arg_start)
+                        && let Some(target_obj) = heap.object_ref(target)
+                        && !matches!(target_obj.class, ObjectClass::Proxy(_))
+                    {
+                        let proto = target_obj
+                            .prototype_or(&(*ctx.rt).intrinsics)
+                            .map_or(Value::Null, Value::Object);
+                        for i in return_base..sp_len {
+                            let slot = stack_ptr.add(i);
+                            if !(*slot).is_copy() {
+                                drop_value_slow(std::ptr::read(slot));
+                            }
+                        }
+                        std::ptr::write(stack_ptr.add(return_base), proto);
+                        ctx.sp = stack_ptr.add(return_base + 1);
+                        return true;
+                    }
+                }
+                Native::Math(mf) => {
+                    use super::numbers::MathFunction as MF;
+                    let result = match (mf, count_usize) {
+                        (
+                            MF::Abs
+                            | MF::Floor
+                            | MF::Ceil
+                            | MF::Trunc
+                            | MF::Sqrt
+                            | MF::Round
+                            | MF::Sin
+                            | MF::Cos,
+                            1,
+                        ) => {
+                            if let Value::Number(x) = &*stack_ptr.add(arg_start) {
+                                let x = *x;
+                                Some(match mf {
+                                    MF::Abs => x.abs(),
+                                    MF::Floor => x.floor(),
+                                    MF::Ceil => x.ceil(),
+                                    MF::Trunc => x.trunc(),
+                                    MF::Sqrt => x.sqrt(),
+                                    MF::Round => super::numbers::round(x),
+                                    MF::Sin => x.sin(),
+                                    MF::Cos => x.cos(),
+                                    _ => unreachable!(),
+                                })
+                            } else {
+                                None
+                            }
+                        }
+                        (MF::Min | MF::Max | MF::Imul, 2) => {
+                            if let (Value::Number(x), Value::Number(y)) =
+                                (&*stack_ptr.add(arg_start), &*stack_ptr.add(arg_start + 1))
+                            {
+                                let (x, y) = (*x, *y);
+                                Some(match mf {
+                                    MF::Max => {
+                                        if x.is_nan() || y.is_nan() {
+                                            f64::NAN
+                                        } else if y > x
+                                            || (y == 0.0 && x == 0.0 && x.is_sign_negative())
+                                        {
+                                            y
+                                        } else {
+                                            x
+                                        }
+                                    }
+                                    MF::Min => {
+                                        if x.is_nan() || y.is_nan() {
+                                            f64::NAN
+                                        } else if y < x
+                                            || (y == 0.0 && x == 0.0 && y.is_sign_negative())
+                                        {
+                                            y
+                                        } else {
+                                            x
+                                        }
+                                    }
+                                    MF::Imul => f64::from(
+                                        super::operations::to_int32_number(x)
+                                            .wrapping_mul(super::operations::to_int32_number(y)),
+                                    ),
+                                    _ => unreachable!(),
+                                })
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    };
+                    if let Some(num) = result {
+                        if is_method && !(*stack_ptr.add(return_base)).is_copy() {
+                            drop_value_slow(std::ptr::read(stack_ptr.add(return_base)));
+                        }
+                        std::ptr::write(stack_ptr.add(return_base), Value::Number(num));
+                        ctx.sp = stack_ptr.add(return_base + 1);
+                        return true;
+                    }
+                }
                 _ if !is_method => {}
+                Native::ObjectHasOwnProperty if count_usize == 1 => {
+                    if let (Value::Object(target), Value::String(key)) =
+                        (&*stack_ptr.add(return_base), &*stack_ptr.add(arg_start))
+                        && let Some(target_obj) = heap.object_ref(target)
+                        && !matches!(
+                            target_obj.class,
+                            ObjectClass::Proxy(_)
+                                | ObjectClass::String(_)
+                                | ObjectClass::Arguments(Some(_))
+                        )
+                    {
+                        let has = target_obj.contains_key(key);
+                        drop_value_slow(std::ptr::read(stack_ptr.add(arg_start)));
+                        std::ptr::write(stack_ptr.add(return_base), Value::Bool(has));
+                        ctx.sp = stack_ptr.add(return_base + 1);
+                        return true;
+                    }
+                }
                 Native::Array(super::arrays::ArrayMethod::Pop) => {
                     if let Value::Array(arr_h) = &*stack_ptr.add(return_base)
                         && let Some(array) = heap.array_mut(arr_h)
@@ -2377,6 +2525,7 @@ unsafe fn try_fast_leaf_native(
                     if let Value::Array(arr_h) = &*stack_ptr.add(return_base)
                         && let Some(array) = heap.array_ref(arr_h)
                         && array.values.is_empty()
+                        && !array.is_sparse()
                     {
                         let cb_ok = match &*stack_ptr.add(arg_start) {
                             Value::Object(cb_h) => heap.object_ref(cb_h).is_some_and(|o| {
@@ -2845,6 +2994,57 @@ unsafe fn helper_call_native(
         let is_method = method != 0;
         if try_fast_leaf_native(ctx, heap, count_usize, is_method) {
             return STATUS_OK;
+        }
+        // zero-sync Function.prototype.call when targeting a JIT-compiled JS function
+        if is_method && (*ctx.rt).extra_realms.is_empty() {
+            let stack_ptr = ctx.stack_ptr;
+            let sp_len = (ctx.sp as usize - stack_ptr as usize) / std::mem::size_of::<Value>();
+            if sp_len >= count_usize + 2 {
+                let arg_start = sp_len - count_usize;
+                let callee_at = arg_start - 1;
+                let return_base = callee_at - 1;
+                let is_fn_call = matches!(
+                    &*stack_ptr.add(callee_at),
+                    Value::Object(c)
+                        if heap.object_ref(c).is_some_and(|o| matches!(
+                            &o.class,
+                            ObjectClass::Native(n) if matches!(n.as_ref(), Native::FunctionCall)
+                        ))
+                );
+                if is_fn_call
+                    && let Value::Object(target_h) = &*stack_ptr.add(return_base)
+                    && let Some(target_obj) = heap.object_ref(target_h)
+                    && let ObjectClass::Function(closure) = &target_obj.class
+                    && closure.code.fast_call != 0
+                    && closure
+                        .code
+                        .jit_code
+                        .get()
+                        .and_then(Option::as_ref)
+                        .is_some()
+                {
+                    if count_usize == 0 {
+                        let target = std::ptr::read(stack_ptr.add(return_base));
+                        std::ptr::write(stack_ptr.add(callee_at), target);
+                        std::ptr::write(stack_ptr.add(return_base), Value::Undefined);
+                        return helper_call(run, 0, 1, next_pc, return_target);
+                    }
+                    let new_count = count_usize - 1;
+                    let target = std::ptr::read(stack_ptr.add(return_base));
+                    let new_this = std::ptr::read(stack_ptr.add(arg_start));
+                    std::ptr::write(stack_ptr.add(return_base), new_this);
+                    std::ptr::write(stack_ptr.add(callee_at), target);
+                    if new_count > 0 {
+                        std::ptr::copy(
+                            stack_ptr.add(arg_start + 1),
+                            stack_ptr.add(arg_start),
+                            new_count,
+                        );
+                    }
+                    ctx.sp = stack_ptr.add(arg_start + new_count);
+                    return helper_call(run, new_count as u32, 1, next_pc, return_target);
+                }
+            }
         }
         let rt = sync_from_jit(run);
         let top = (*run).ctx.top;
@@ -4252,7 +4452,7 @@ extern "sysv64" fn helper_ic_getter(
             return STATUS_FALLBACK;
         }
         let rt = &mut *ctx.rt;
-        if rt.frames.len() >= MAX_FRAMES {
+        if !rt.extra_realms.is_empty() || rt.frames.len() >= MAX_FRAMES {
             return STATUS_FALLBACK;
         }
         let Value::Object(recv_handle) = &*recv_ptr else {
@@ -7515,11 +7715,13 @@ impl<'a> JitCallbackSession<'a> {
             unsafe {
                 let mut cur = closure.scope.clone();
                 let mut i = 0usize;
+                let mut ok = true;
                 while i < limit {
                     let Some(sr) = cur.as_ref() else {
                         break;
                     };
                     let Some((ptr, len, parent)) = heap.scope_slots_fast(sr) else {
+                        ok = false;
                         break;
                     };
                     *run.ctx.scope_ptrs.get_unchecked_mut(i) = ptr;
@@ -7527,7 +7729,12 @@ impl<'a> JitCallbackSession<'a> {
                     cur = parent;
                     i += 1;
                 }
-                if i == limit {
+                if ok {
+                    while i < limit {
+                        *run.ctx.scope_ptrs.get_unchecked_mut(i) = std::ptr::null_mut();
+                        *run.ctx.scope_lens.get_unchecked_mut(i) = 0;
+                        i += 1;
+                    }
                     run.ctx.cached_scope_raw = scope_raw;
                     run.ctx.cached_scope_depth = limit as u8;
                 }

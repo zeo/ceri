@@ -3351,3 +3351,211 @@ fn modules_promises_unicode_and_jit_tail_calls_follow_the_specification() {
         "true hello text SyntaxError tick1,after-empty true true 20000 ell|ell:lo:true:true:2:101:true a,c true true TypeError"
     );
 }
+
+#[test]
+fn sparse_arrays_decorators_lookbehind_mapped_args_and_jit_leaves_follow_spec() {
+    check(&[
+        (
+            "sparse arrays handle full uint32 length, non-configurable shrink, and methods",
+            r#"
+            "use strict";
+            const a = [];
+            a[4294967294] = "end";
+            const big = new Array(4294967295);
+            let pushOverflow = false;
+            try { a.push("over"); } catch (e) { pushOverflow = e instanceof TypeError || e instanceof RangeError; }
+
+            const b = [];
+            Object.defineProperty(b, 100000, { value: "keep", configurable: false });
+            let shrinkThrew = false;
+            try { b.length = 50000; } catch (e) { shrinkThrew = e instanceof TypeError; }
+
+            const c = [];
+            c[70000] = 7;
+            c[70002] = 9;
+            function sparseForEach(arr) {
+              const seen = [];
+              arr.forEach((v, i) => seen.push(i + ":" + v));
+              return seen.join(",");
+            }
+            let jitSparse = "";
+            for (let i = 0; i < 40; i++) {
+              jitSparse = sparseForEach(c);
+            }
+            console.log(
+              a.length,
+              big.length,
+              pushOverflow,
+              shrinkThrew,
+              b.length,
+              b[100000],
+              c.indexOf(9),
+              c.lastIndexOf(7),
+              jitSparse
+            );
+            "#,
+            "4294967295 4294967295 true true 100001 keep 70002 70000 70000:7,70002:9",
+        ),
+        (
+            "stage-3 class and element decorators evaluate top-down and apply bottom-up",
+            r#"
+            const log = [];
+            function tag(label) {
+              log.push("eval:" + label);
+              return function (value, ctx) {
+                log.push("apply:" + label + ":" + ctx.kind + ":" + String(ctx.name) + ":" + ctx.static);
+                if (ctx.kind === "method") {
+                  return function (...args) {
+                    return value.apply(this, args) + 10;
+                  };
+                }
+                return value;
+              };
+            }
+            class Holder {
+              static #d(v, ctx) {
+                log.push("priv:" + ctx.kind + ":" + String(ctx.name));
+                return v;
+              }
+              static run() {
+                @tag("c1")
+                @(tag("c2"))
+                class Box {
+                  @Holder.#d
+                  @tag("m1")
+                  calc(x) {
+                    return x * 2;
+                  }
+                  @tag("f1")
+                  static count = 5;
+                }
+                return new Box().calc(3) + Box.count;
+              }
+            }
+            console.log(Holder.run(), log.join("|"));
+            "#,
+            "21 eval:c1|eval:c2|eval:m1|apply:m1:method:calc:false|priv:method:calc|eval:f1|apply:f1:field:count:true|apply:c2:class:Box:undefined|apply:c1:class:Box:undefined",
+        ),
+        (
+            "regexp lookbehind matches right-to-left with captures, backrefs, and named groups",
+            r#"
+            const m1 = "1053".match(/(?<=(\d+))(\d)$/);
+            const m2 = "abcccba".match(/(?<=\1(\w+))cba/);
+            const m3 = "foo123bar".match(/(?<=(?<num>\d+))bar/);
+            const m4 = "ab".match(/(?<!a)b/);
+            console.log(
+              m1[0],
+              m1[1],
+              m1[2],
+              m2 !== null && m2[1],
+              m3.groups.num,
+              m4 === null
+            );
+            "#,
+            "3 105 3 c 123 true",
+        ),
+        (
+            "mapped arguments stay live after non-configurable defineProperty under JIT",
+            r#"
+            function testMapped(a) {
+              Object.defineProperty(arguments, "0", { configurable: false });
+              a = 2;
+              const desc = Object.getOwnPropertyDescriptor(arguments, "0");
+              return arguments[0] + ":" + desc.value + ":" + desc.configurable + ":" + desc.writable;
+            }
+            let out = "";
+            for (let i = 0; i < 40; i++) {
+              out = testMapped(1);
+            }
+            console.log(out);
+            "#,
+            "2:2:false:true",
+        ),
+        (
+            "jit leaf natives and shape bloom filter handle deletes and math edge cases",
+            r#"
+            function checkLeaves(o, fn, x, y) {
+              const p = Object.getPrototypeOf(o);
+              const h1 = o.hasOwnProperty("a");
+              const h2 = Object.hasOwn(o, "b");
+              const callRes = fn.call(o, x, y);
+              const m =
+                Math.floor(x) +
+                Math.ceil(y) +
+                Math.abs(-3) +
+                Math.trunc(-2.9) +
+                Math.sqrt(16) +
+                Math.round(-0.5) +
+                Math.imul(3, 4);
+              const negZeroRound = Object.is(Math.round(-0.5), -0);
+              const posZeroMax = Object.is(Math.max(-0, +0), +0);
+              const negZeroMin = Object.is(Math.min(+0, -0), -0);
+              return [p === Object.prototype, h1, h2, callRes, m, negZeroRound, posZeroMax, negZeroMin].join(",");
+            }
+            function addThis(a, b) {
+              return this.a + a + b;
+            }
+            const obj = { a: 10, b: 20 };
+            let res1 = "";
+            for (let i = 0; i < 40; i++) {
+              res1 = checkLeaves(obj, addThis, 1.8, 2.2);
+            }
+            delete obj.b;
+            const res2 = checkLeaves(obj, addThis, 1.8, 2.2);
+            console.log(res1, "|", res2);
+            "#,
+            "true,true,true,14,21,true,true,true | true,true,false,14,21,true,true,true",
+        ),
+    ]);
+}
+
+#[test]
+fn errored_async_module_cycle_caches_identical_rejection_reason() {
+    let document = Document::parse("<p id='status'></p>").expect("document");
+    let mut bundle = ResourceBundle::default();
+    let origin = AppUrl::parse(&format!("{APP_ORIGIN}/entry.mjs")).expect("entry url");
+    bundle
+        .insert(
+            "/leaf.mjs",
+            "application/javascript",
+            b"import './root.mjs'; export const ok = 1;".to_vec(),
+        )
+        .expect("insert leaf");
+    bundle
+        .insert(
+            "/root.mjs",
+            "application/javascript",
+            b"import './leaf.mjs'; await Promise.resolve(); throw new Error('cycle-boom');"
+                .to_vec(),
+        )
+        .expect("insert root");
+    let mut runtime =
+        ScriptRuntime::with_resources(Rc::new(RefCell::new(document)), bundle, origin);
+    runtime
+        .execute(
+            r#"
+            (async () => {
+              let firstErr = null;
+              let secondErr = null;
+              try {
+                await import("./root.mjs");
+              } catch (e) {
+                firstErr = e;
+              }
+              try {
+                await import("./leaf.mjs");
+              } catch (e) {
+                secondErr = e;
+              }
+              console.log(
+                firstErr instanceof Error,
+                firstErr && firstErr.message,
+                firstErr === secondErr
+              );
+            })();
+            "#,
+        )
+        .expect("async cycle test executes");
+    runtime.advance_time(1000).expect("microtasks drain");
+    assert_eq!(runtime.logs().join("\n"), "true cycle-boom true");
+}

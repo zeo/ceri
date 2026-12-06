@@ -47,18 +47,70 @@ impl Default for KeyHasher {
 }
 
 impl std::hash::Hasher for KeyHasher {
+    #[inline(always)]
     fn finish(&self) -> u64 {
         self.0
     }
 
-    fn write(&mut self, bytes: &[u8]) {
-        for chunk in bytes.chunks(8) {
-            let mut word = [0u8; 8];
-            word[..chunk.len()].copy_from_slice(chunk);
-            self.0 = (self.0.rotate_left(5) ^ u64::from_le_bytes(word))
-                .wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
-        }
+    #[inline(always)]
+    fn write_u8(&mut self, byte: u8) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(byte)).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
     }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        const MUL: u64 = 0x51_7c_c1_b7_27_22_0a_95;
+        let mut h = self.0;
+        let mut ptr = bytes.as_ptr();
+        let mut len = bytes.len();
+        unsafe {
+            while len >= 8 {
+                let word = std::ptr::read_unaligned(ptr as *const u64);
+                h = (h.rotate_left(5) ^ word).wrapping_mul(MUL);
+                ptr = ptr.add(8);
+                len -= 8;
+            }
+            if len > 0 {
+                let mut tail = 0u64;
+                if len >= 4 {
+                    tail = u64::from(std::ptr::read_unaligned(ptr as *const u32));
+                    ptr = ptr.add(4);
+                    len -= 4;
+                    let mut shift = 32u32;
+                    while len > 0 {
+                        tail |= u64::from(*ptr) << shift;
+                        ptr = ptr.add(1);
+                        shift += 8;
+                        len -= 1;
+                    }
+                } else {
+                    let mut shift = 0u32;
+                    while len > 0 {
+                        tail |= u64::from(*ptr) << shift;
+                        ptr = ptr.add(1);
+                        shift += 8;
+                        len -= 1;
+                    }
+                }
+                h = (h.rotate_left(5) ^ tail).wrapping_mul(MUL);
+            }
+        }
+        self.0 = h;
+    }
+}
+
+#[inline(always)]
+fn key_bloom_mask(key: &str) -> u64 {
+    let bytes = key.as_bytes();
+    let len = bytes.len();
+    let mut h = len as u64;
+    if len > 0 {
+        h ^= u64::from(bytes[0]) << 8;
+        h ^= u64::from(bytes[len - 1]) << 16;
+        h ^= u64::from(bytes[len >> 1]) << 24;
+    }
+    let mixed = h.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    (1u64 << (mixed & 63)) | (1u64 << ((mixed >> 6) & 63))
 }
 
 pub(super) type KeyMap<V> =
@@ -294,6 +346,8 @@ type AttrTransitions = Vec<(Rc<str>, u8, Weak<Shape>)>;
 // with the same attributes in the same order share one, so each keeps only compact 16-byte slots
 pub(super) struct Shape {
     pub(super) id: u32,
+    // 2-bit bloom filter over shape keys to reject property misses without probing keys or index
+    key_bloom: u64,
     keys: Vec<Rc<str>>,
     attrs: Vec<u8>,
     // built once a shape grows past a handful of keys
@@ -345,6 +399,7 @@ impl Shape {
         thread_local! {
             static ROOT: Rc<Shape> = Rc::new(Shape {
                 id: next_shape_id(),
+                key_bloom: 0,
                 keys: Vec::new(),
                 attrs: Vec::new(),
                 index: None,
@@ -396,6 +451,7 @@ impl Shape {
     fn own_copy(&self) -> Self {
         Self {
             id: 0,
+            key_bloom: self.key_bloom,
             keys: self.keys.clone(),
             attrs: self.attrs.clone(),
             index: self.index.clone(),
@@ -409,11 +465,31 @@ impl Shape {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn position(&self, key: &str) -> Option<usize> {
+        let mask = key_bloom_mask(key);
+        if (self.key_bloom & mask) != mask {
+            return None;
+        }
+        self.position_matched(key)
+    }
+
+    #[inline]
+    fn position_matched(&self, key: &str) -> Option<usize> {
         match &self.index {
             Some(index) => index.get(key).copied(),
-            None => self.keys.iter().position(|name| &**name == key),
+            None => {
+                let key_bytes = key.as_bytes();
+                let key_len = key_bytes.len();
+                let key_ptr = key_bytes.as_ptr();
+                for (i, name) in self.keys.iter().enumerate() {
+                    let nb = name.as_bytes();
+                    if nb.len() == key_len && (nb.as_ptr() == key_ptr || nb == key_bytes) {
+                        return Some(i);
+                    }
+                }
+                None
+            }
         }
     }
 
@@ -432,9 +508,14 @@ impl Shape {
             (attr & ATTR_ENUMERABLE) != 0 && !is_symbol_key(key) && !is_private_key(key)
         });
         self.has_integer_key = self.keys.iter().any(|key| array_index(key).is_some());
+        self.key_bloom = self
+            .keys
+            .iter()
+            .fold(0u64, |bloom, key| bloom | key_bloom_mask(key));
     }
 
     fn push_own(&mut self, key: Rc<str>, attrs: u8) {
+        self.key_bloom |= key_bloom_mask(&key);
         if (attrs & ATTR_ENUMERABLE) != 0 && !is_symbol_key(&key) && !is_private_key(&key) {
             self.has_enumerable = true;
         }
@@ -464,6 +545,7 @@ impl Shape {
             let key: Rc<str> = Rc::from(key);
             let mut next = Shape {
                 id: next_shape_id(),
+                key_bloom: self.key_bloom,
                 keys: self.keys.clone(),
                 attrs: self.attrs.clone(),
                 index: self.index.clone(),
@@ -501,6 +583,7 @@ impl Shape {
         let key: Rc<str> = Rc::from(key);
         let mut next = Shape {
             id: next_shape_id(),
+            key_bloom: self.key_bloom,
             keys: self.keys.clone(),
             attrs: self.attrs.clone(),
             index: self.index.clone(),
@@ -940,8 +1023,14 @@ impl Drop for Properties {
             unsafe {
                 for i in 0..len {
                     let slot = ptr.add(i);
-                    if !matches!(&*slot, Slot::Data(v) if v.is_copy()) {
-                        std::ptr::drop_in_place(slot);
+                    match &*slot {
+                        Slot::Data(v) if v.is_copy() => {}
+                        Slot::Data(Value::String(_)) => {
+                            if let Slot::Data(Value::String(s)) = std::ptr::read(slot) {
+                                drop(s);
+                            }
+                        }
+                        _ => std::ptr::drop_in_place(slot),
                     }
                 }
                 drop(Vec::from_raw_parts(ptr, 0, cap));
@@ -1046,7 +1135,22 @@ impl Properties {
         body(&mut guard.vec)
     }
 
+    #[inline(always)]
     fn push(&mut self, slot: Slot) {
+        if self.cap != SHARED_CAP && self.len < self.cap {
+            // safety: owned buffer with spare capacity at self.len
+            unsafe {
+                self.ptr.as_ptr().add(self.len as usize).write(slot);
+            }
+            self.len += 1;
+            return;
+        }
+        self.push_slow(slot);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_slow(&mut self, slot: Slot) {
         self.with_vec(|vec| vec.push(slot));
     }
 
@@ -1300,6 +1404,7 @@ impl JsObject {
                 | ObjectClass::String(_)
                 | ObjectClass::ArrayProto(_)
                 | ObjectClass::TypedArrayProto(_)
+                | ObjectClass::Arguments(Some(_))
         ) {
             return None;
         }
@@ -2285,10 +2390,20 @@ impl JsObject {
     }
 
     // the prototype, defaulting host-built objects to the intrinsic their class implies
+    #[inline(always)]
     pub(super) fn prototype_or(
         &self,
         intrinsics: &super::realm::Intrinsics,
     ) -> Option<ObjectHandle> {
+        if (self.jit_flags & JIT_FLAG_NO_PROTO_IC) == 0 && !self.orphan {
+            return self.prototype.clone();
+        }
+        self.prototype_or_slow(intrinsics)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn prototype_or_slow(&self, intrinsics: &super::realm::Intrinsics) -> Option<ObjectHandle> {
         if let ObjectClass::ArrayProto(array) = &self.class {
             return match array.borrow().prototype() {
                 None => Some(intrinsics.array_prototype.clone()),
@@ -2328,7 +2443,7 @@ impl JsObject {
 
     // a host-built object of a class, whose prototype comes from the realm that reads it
     pub(super) fn with_class(class: ObjectClass) -> Self {
-        let jit_flags = class_jit_flags(&class);
+        let jit_flags = class_jit_flags(&class) | JIT_FLAG_NO_PROTO_IC;
         Self {
             jit_flags,
             class,

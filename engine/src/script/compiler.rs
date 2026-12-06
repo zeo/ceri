@@ -230,6 +230,12 @@ pub(super) enum Op {
         name: u32,
     },
     RunStaticInit,
+    // applies a class or element decorator: [decorator target] -> [updated_target]
+    ApplyDecorator {
+        kind: u8,
+        flags: u8,
+        name: u32,
+    },
     Binary(BinaryOperator),
     Negate,
     Plus,
@@ -3938,6 +3944,9 @@ impl Compiler {
         class: &ClassNode,
         inferred_name: Option<&Name>,
     ) -> Result<(), ScriptError> {
+        for decorator in &class.decorators {
+            self.compile_expression(decorator)?;
+        }
         // the class scope holds the inner class name and every private name of the body
         let mut declarations = Vec::new();
         if let Some(name) = &class.name {
@@ -4001,10 +4010,34 @@ impl Compiler {
                 }
             };
             let private = matches!(member.key, PropertyKey::Private(_));
+            for decorator in &member.decorators {
+                self.compile_expression(decorator)?;
+            }
+            let dec_flags = u8::from(member.is_static) | (u8::from(private) << 1);
+            let dec_name = match &member.key {
+                PropertyKey::Static(name) => self.name(name),
+                PropertyKey::Private(name) => {
+                    let display: Name = format!("#{name}").into();
+                    self.name(&display)
+                }
+                PropertyKey::Computed(_) => self.name(""),
+            };
             match member.kind {
                 ClassMemberKind::Method | ClassMemberKind::Getter | ClassMemberKind::Setter => {
                     let function = member.function.as_ref().expect("methods have bodies");
                     self.compile_function_value(function)?;
+                    let dec_kind = match member.kind {
+                        ClassMemberKind::Getter => 2,
+                        ClassMemberKind::Setter => 3,
+                        _ => 1,
+                    };
+                    for _ in 0..member.decorators.len() {
+                        self.emit(Op::ApplyDecorator {
+                            kind: dec_kind,
+                            flags: dec_flags,
+                            name: dec_name,
+                        });
+                    }
                     let kind = match (member.kind, private) {
                         (ClassMemberKind::Getter, false) => GETTER,
                         (ClassMemberKind::Setter, false) => SETTER,
@@ -4026,6 +4059,13 @@ impl Compiler {
                         None => {
                             self.emit(Op::Undefined);
                         }
+                    }
+                    for _ in 0..member.decorators.len() {
+                        self.emit(Op::ApplyDecorator {
+                            kind: 4,
+                            flags: dec_flags,
+                            name: dec_name,
+                        });
                     }
                     self.emit(Op::AddField {
                         is_static: member.is_static,
@@ -4051,6 +4091,16 @@ impl Compiler {
             }
         }
         self.emit(Op::Pop);
+        if !class.decorators.is_empty() {
+            let class_name = self.name(&name);
+            for _ in 0..class.decorators.len() {
+                self.emit(Op::ApplyDecorator {
+                    kind: 0,
+                    flags: 0,
+                    name: class_name,
+                });
+            }
+        }
         // the inner name is bound before static fields and blocks run, so they can use it
         if let Some(name) = &class.name {
             self.compile_set_name(name, true)?;

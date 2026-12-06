@@ -309,6 +309,225 @@ impl ScriptRuntime {
         {
             return Ok(Self::lost_answer(name));
         }
+        match name {
+            "getError"
+            | "isContextLost"
+            | "getContextAttributes"
+            | "getSupportedExtensions"
+            | "getExtension"
+            | "makeXRCompatible"
+            | "activeTexture"
+            | "createBuffer"
+            | "createTexture"
+            | "createFramebuffer"
+            | "createRenderbuffer"
+            | "createProgram"
+            | "createVertexArray"
+            | "createQuery"
+            | "createSampler"
+            | "createTransformFeedback"
+            | "createShader"
+            | "fenceSync"
+            | "deleteBuffer"
+            | "deleteTexture"
+            | "deleteFramebuffer"
+            | "deleteRenderbuffer"
+            | "deleteShader"
+            | "deleteProgram"
+            | "deleteVertexArray"
+            | "deleteQuery"
+            | "deleteSampler"
+            | "deleteSync"
+            | "deleteTransformFeedback" => {
+                self.call_gl_context_objects(context, name, interface, arguments, lost)
+            }
+            "isBuffer"
+            | "isTexture"
+            | "isFramebuffer"
+            | "isRenderbuffer"
+            | "isShader"
+            | "isProgram"
+            | "isVertexArray"
+            | "isQuery"
+            | "isSampler"
+            | "isSync"
+            | "isTransformFeedback"
+            | "bindBuffer"
+            | "bindTexture"
+            | "bindFramebuffer"
+            | "bindRenderbuffer"
+            | "bindVertexArray"
+            | "bindSampler"
+            | "bindTransformFeedback"
+            | "bindBufferBase"
+            | "bindBufferRange"
+            | "bufferData"
+            | "bufferSubData"
+            | "copyBufferSubData" => self.call_gl_bind_buffers(context, name, interface, arguments),
+            "getBufferSubData"
+            | "blendColor"
+            | "blendEquation"
+            | "blendEquationSeparate"
+            | "blendFunc"
+            | "blendFuncSeparate"
+            | "checkFramebufferStatus"
+            | "clear"
+            | "clearColor"
+            | "clearDepth"
+            | "clearStencil"
+            | "clearBufferfv"
+            | "clearBufferiv"
+            | "clearBufferuiv"
+            | "clearBufferfi"
+            | "colorMask" => self.call_gl_blend_clear(context, name, interface, arguments),
+            "cullFace"
+            | "depthFunc"
+            | "depthMask"
+            | "depthRange"
+            | "enable"
+            | "disable"
+            | "isEnabled"
+            | "frontFace"
+            | "hint"
+            | "lineWidth"
+            | "pixelStorei"
+            | "polygonOffset"
+            | "sampleCoverage"
+            | "scissor"
+            | "viewport"
+            | "stencilFunc"
+            | "stencilFuncSeparate"
+            | "stencilMask"
+            | "stencilMaskSeparate"
+            | "stencilOp"
+            | "stencilOpSeparate" => {
+                self.call_gl_raster_stencil(context, name, interface, arguments)
+            }
+            "finish"
+            | "flush"
+            | "invalidateFramebuffer"
+            | "invalidateSubFramebuffer"
+            | "waitSync"
+            | "clientWaitSync"
+            | "getSyncParameter"
+            | "shaderSource"
+            | "getShaderSource"
+            | "compileShader"
+            | "getShaderParameter"
+            | "getShaderInfoLog"
+            | "getShaderPrecisionFormat"
+            | "attachShader"
+            | "detachShader"
+            | "getAttachedShaders"
+            | "bindAttribLocation"
+            | "linkProgram"
+            | "useProgram"
+            | "validateProgram" => self.call_gl_sync_shaders(context, name, interface, arguments),
+            "getProgramParameter"
+            | "getProgramInfoLog"
+            | "getActiveAttrib"
+            | "getActiveUniform"
+            | "getTransformFeedbackVarying"
+            | "getAttribLocation"
+            | "getFragDataLocation"
+            | "getUniformLocation"
+            | "getUniform" => self.call_gl_program_uniforms(context, name, interface, arguments),
+            _ if name.starts_with("uniform") && name != "uniformBlockBinding" => {
+                self.call_gl_program_uniforms(context, name, interface, arguments)
+            }
+            "vertexAttrib1f"
+            | "vertexAttrib2f"
+            | "vertexAttrib3f"
+            | "vertexAttrib4f"
+            | "vertexAttrib1fv"
+            | "vertexAttrib2fv"
+            | "vertexAttrib3fv"
+            | "vertexAttrib4fv"
+            | "vertexAttribI4i"
+            | "vertexAttribI4ui"
+            | "vertexAttribI4iv"
+            | "vertexAttribI4uiv"
+            | "enableVertexAttribArray"
+            | "disableVertexAttribArray"
+            | "vertexAttribPointer"
+            | "vertexAttribIPointer"
+            | "vertexAttribDivisor"
+            | "getVertexAttrib"
+            | "getVertexAttribOffset"
+            | "drawArrays"
+            | "drawArraysInstanced"
+            | "drawElements"
+            | "drawElementsInstanced"
+            | "drawRangeElements" => self.call_gl_vertex_draw(context, name, interface, arguments),
+            "drawBuffers"
+            | "readBuffer"
+            | "framebufferRenderbuffer"
+            | "framebufferTexture2D"
+            | "framebufferTextureLayer"
+            | "renderbufferStorage"
+            | "renderbufferStorageMultisample"
+            | "getRenderbufferParameter" => {
+                self.call_gl_framebuffers(context, name, interface, arguments)
+            }
+            "getFramebufferAttachmentParameter"
+            | "texParameterf"
+            | "texParameteri"
+            | "samplerParameterf"
+            | "samplerParameteri"
+            | "getTexParameter"
+            | "getSamplerParameter"
+            | "generateMipmap"
+            | "texImage2D"
+            | "texImage3D"
+            | "texSubImage2D"
+            | "texSubImage3D"
+            | "texStorage2D"
+            | "texStorage3D"
+            | "copyTexImage2D" => self.call_gl_textures(context, name, interface, arguments),
+            "copyTexSubImage2D"
+            | "copyTexSubImage3D"
+            | "compressedTexImage2D"
+            | "compressedTexSubImage2D"
+            | "compressedTexImage3D"
+            | "compressedTexSubImage3D"
+            | "readPixels"
+            | "blitFramebuffer"
+            | "getBufferParameter"
+            | "getParameter"
+            | "getIndexedParameter"
+            | "getInternalformatParameter"
+            | "beginQuery"
+            | "endQuery"
+            | "getQuery"
+            | "getQueryParameter" => {
+                self.call_gl_texture_copies_queries(context, name, interface, arguments)
+            }
+            "beginTransformFeedback"
+            | "endTransformFeedback"
+            | "pauseTransformFeedback"
+            | "resumeTransformFeedback"
+            | "transformFeedbackVaryings"
+            | "getUniformBlockIndex"
+            | "getActiveUniformBlockName"
+            | "getActiveUniformBlockParameter"
+            | "uniformBlockBinding"
+            | "getUniformIndices"
+            | "getActiveUniforms" => {
+                self.call_gl_transform_ubos(context, name, interface, arguments)
+            }
+            _ => Ok(Value::Undefined),
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn call_gl_context_objects(
+        &mut self,
+        context: &Rc<RefCell<GlContext>>,
+        name: &str,
+        interface: &str,
+        arguments: &[Value],
+        lost: bool,
+    ) -> Result<Value, ScriptError> {
         macro_rules! gl {
             () => {
                 context.borrow_mut().gl
@@ -320,7 +539,7 @@ impl ScriptRuntime {
                     context, arguments, $index, $kind, $nullable, name, interface,
                 )? {
                     Arg::Foreign => {
-                        gl!().error(INVALID_OPERATION);
+                        context.borrow_mut().gl.error(INVALID_OPERATION);
                         return Ok(Self::lost_answer(name));
                     }
                     Arg::Null => 0,
@@ -625,6 +844,39 @@ impl ScriptRuntime {
                 }
                 undefined
             }
+            _ => unreachable!(),
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn call_gl_bind_buffers(
+        &mut self,
+        context: &Rc<RefCell<GlContext>>,
+        name: &str,
+        interface: &str,
+        arguments: &[Value],
+    ) -> Result<Value, ScriptError> {
+        macro_rules! gl {
+            () => {
+                context.borrow_mut().gl
+            };
+        }
+        macro_rules! object {
+            ($index:expr, $kind:expr, $nullable:expr) => {
+                match self.gl_arg(
+                    context, arguments, $index, $kind, $nullable, name, interface,
+                )? {
+                    Arg::Foreign => {
+                        context.borrow_mut().gl.error(INVALID_OPERATION);
+                        return Ok(Self::lost_answer(name));
+                    }
+                    Arg::Null => 0,
+                    Arg::Id(id) => id,
+                }
+            };
+        }
+        let undefined = Ok(Value::Undefined);
+        match name {
             "isBuffer"
             | "isTexture"
             | "isFramebuffer"
@@ -870,6 +1122,25 @@ impl ScriptRuntime {
                     .copy_from_slice(&source[read_offset..read_offset + size]);
                 undefined
             }
+            _ => unreachable!(),
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn call_gl_blend_clear(
+        &mut self,
+        context: &Rc<RefCell<GlContext>>,
+        name: &str,
+        interface: &str,
+        arguments: &[Value],
+    ) -> Result<Value, ScriptError> {
+        macro_rules! gl {
+            () => {
+                context.borrow_mut().gl
+            };
+        }
+        let undefined = Ok(Value::Undefined);
+        match name {
             "getBufferSubData" => {
                 let target = self.gl_u32(arguments, 0)?;
                 let offset = self.gl_i64(arguments, 1)?;
@@ -1106,6 +1377,25 @@ impl ScriptRuntime {
                 gl!().color_mask = mask;
                 undefined
             }
+            _ => unreachable!(),
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn call_gl_raster_stencil(
+        &mut self,
+        context: &Rc<RefCell<GlContext>>,
+        name: &str,
+        _interface: &str,
+        arguments: &[Value],
+    ) -> Result<Value, ScriptError> {
+        macro_rules! gl {
+            () => {
+                context.borrow_mut().gl
+            };
+        }
+        let undefined = Ok(Value::Undefined);
+        match name {
             "cullFace" => {
                 let mode = self.gl_u32(arguments, 0)?;
                 let gl = &mut context.borrow_mut().gl;
@@ -1368,6 +1658,39 @@ impl ScriptRuntime {
                 }
                 undefined
             }
+            _ => unreachable!(),
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn call_gl_sync_shaders(
+        &mut self,
+        context: &Rc<RefCell<GlContext>>,
+        name: &str,
+        interface: &str,
+        arguments: &[Value],
+    ) -> Result<Value, ScriptError> {
+        macro_rules! gl {
+            () => {
+                context.borrow_mut().gl
+            };
+        }
+        macro_rules! object {
+            ($index:expr, $kind:expr, $nullable:expr) => {
+                match self.gl_arg(
+                    context, arguments, $index, $kind, $nullable, name, interface,
+                )? {
+                    Arg::Foreign => {
+                        context.borrow_mut().gl.error(INVALID_OPERATION);
+                        return Ok(Self::lost_answer(name));
+                    }
+                    Arg::Null => 0,
+                    Arg::Id(id) => id,
+                }
+            };
+        }
+        let undefined = Ok(Value::Undefined);
+        match name {
             "finish"
             | "flush"
             | "invalidateFramebuffer"
@@ -1603,6 +1926,38 @@ impl ScriptRuntime {
                 }
                 undefined
             }
+            _ => unreachable!(),
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn call_gl_program_uniforms(
+        &mut self,
+        context: &Rc<RefCell<GlContext>>,
+        name: &str,
+        interface: &str,
+        arguments: &[Value],
+    ) -> Result<Value, ScriptError> {
+        macro_rules! gl {
+            () => {
+                context.borrow_mut().gl
+            };
+        }
+        macro_rules! object {
+            ($index:expr, $kind:expr, $nullable:expr) => {
+                match self.gl_arg(
+                    context, arguments, $index, $kind, $nullable, name, interface,
+                )? {
+                    Arg::Foreign => {
+                        context.borrow_mut().gl.error(INVALID_OPERATION);
+                        return Ok(Self::lost_answer(name));
+                    }
+                    Arg::Null => 0,
+                    Arg::Id(id) => id,
+                }
+            };
+        }
+        match name {
             "getProgramParameter" => {
                 let program = object!(0, Kind::Program, false);
                 let parameter = self.gl_u32(arguments, 1)?;
@@ -1837,6 +2192,25 @@ impl ScriptRuntime {
             _ if name.starts_with("uniform") && name != "uniformBlockBinding" => {
                 self.gl_uniform(context, name, interface, arguments)
             }
+            _ => unreachable!(),
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn call_gl_vertex_draw(
+        &mut self,
+        context: &Rc<RefCell<GlContext>>,
+        name: &str,
+        interface: &str,
+        arguments: &[Value],
+    ) -> Result<Value, ScriptError> {
+        macro_rules! gl {
+            () => {
+                context.borrow_mut().gl
+            };
+        }
+        let undefined = Ok(Value::Undefined);
+        match name {
             "vertexAttrib1f" | "vertexAttrib2f" | "vertexAttrib3f" | "vertexAttrib4f"
             | "vertexAttrib1fv" | "vertexAttrib2fv" | "vertexAttrib3fv" | "vertexAttrib4fv"
             | "vertexAttribI4i" | "vertexAttribI4ui" | "vertexAttribI4iv" | "vertexAttribI4uiv" => {
@@ -2092,6 +2466,34 @@ impl ScriptRuntime {
                 );
                 undefined
             }
+            _ => unreachable!(),
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn call_gl_framebuffers(
+        &mut self,
+        context: &Rc<RefCell<GlContext>>,
+        name: &str,
+        interface: &str,
+        arguments: &[Value],
+    ) -> Result<Value, ScriptError> {
+        macro_rules! object {
+            ($index:expr, $kind:expr, $nullable:expr) => {
+                match self.gl_arg(
+                    context, arguments, $index, $kind, $nullable, name, interface,
+                )? {
+                    Arg::Foreign => {
+                        context.borrow_mut().gl.error(INVALID_OPERATION);
+                        return Ok(Self::lost_answer(name));
+                    }
+                    Arg::Null => 0,
+                    Arg::Id(id) => id,
+                }
+            };
+        }
+        let undefined = Ok(Value::Undefined);
+        match name {
             "drawBuffers" => {
                 let values = self.iterate_to_vec(arguments[0].clone())?;
                 let mut buffers = Vec::with_capacity(values.len());
@@ -2331,6 +2733,34 @@ impl ScriptRuntime {
                     }
                 })
             }
+            _ => unreachable!(),
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn call_gl_textures(
+        &mut self,
+        context: &Rc<RefCell<GlContext>>,
+        name: &str,
+        interface: &str,
+        arguments: &[Value],
+    ) -> Result<Value, ScriptError> {
+        macro_rules! object {
+            ($index:expr, $kind:expr, $nullable:expr) => {
+                match self.gl_arg(
+                    context, arguments, $index, $kind, $nullable, name, interface,
+                )? {
+                    Arg::Foreign => {
+                        context.borrow_mut().gl.error(INVALID_OPERATION);
+                        return Ok(Self::lost_answer(name));
+                    }
+                    Arg::Null => 0,
+                    Arg::Id(id) => id,
+                }
+            };
+        }
+        let undefined = Ok(Value::Undefined);
+        match name {
             "getFramebufferAttachmentParameter" => self.gl_attachment_parameter(context, arguments),
             "texParameterf" | "texParameteri" | "samplerParameterf" | "samplerParameteri" => {
                 let sampler = name.starts_with("sampler");
@@ -2609,6 +3039,39 @@ impl ScriptRuntime {
                 );
                 undefined
             }
+            _ => unreachable!(),
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn call_gl_texture_copies_queries(
+        &mut self,
+        context: &Rc<RefCell<GlContext>>,
+        name: &str,
+        interface: &str,
+        arguments: &[Value],
+    ) -> Result<Value, ScriptError> {
+        macro_rules! gl {
+            () => {
+                context.borrow_mut().gl
+            };
+        }
+        macro_rules! object {
+            ($index:expr, $kind:expr, $nullable:expr) => {
+                match self.gl_arg(
+                    context, arguments, $index, $kind, $nullable, name, interface,
+                )? {
+                    Arg::Foreign => {
+                        context.borrow_mut().gl.error(INVALID_OPERATION);
+                        return Ok(Self::lost_answer(name));
+                    }
+                    Arg::Null => 0,
+                    Arg::Id(id) => id,
+                }
+            };
+        }
+        let undefined = Ok(Value::Undefined);
+        match name {
             "copyTexSubImage2D" | "copyTexSubImage3D" => {
                 let three = name == "copyTexSubImage3D";
                 let target = self.gl_u32(arguments, 0)?;
@@ -2855,6 +3318,34 @@ impl ScriptRuntime {
                     }
                 })
             }
+            _ => unreachable!(),
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn call_gl_transform_ubos(
+        &mut self,
+        context: &Rc<RefCell<GlContext>>,
+        name: &str,
+        interface: &str,
+        arguments: &[Value],
+    ) -> Result<Value, ScriptError> {
+        macro_rules! object {
+            ($index:expr, $kind:expr, $nullable:expr) => {
+                match self.gl_arg(
+                    context, arguments, $index, $kind, $nullable, name, interface,
+                )? {
+                    Arg::Foreign => {
+                        context.borrow_mut().gl.error(INVALID_OPERATION);
+                        return Ok(Self::lost_answer(name));
+                    }
+                    Arg::Null => 0,
+                    Arg::Id(id) => id,
+                }
+            };
+        }
+        let undefined = Ok(Value::Undefined);
+        match name {
             "beginTransformFeedback" => {
                 let mode = self.gl_u32(arguments, 0)?;
                 let gl = &mut context.borrow_mut().gl;
@@ -3102,7 +3593,7 @@ impl ScriptRuntime {
                 }
                 Ok(Self::new_array(answers))
             }
-            _ => undefined,
+            _ => unreachable!(),
         }
     }
 

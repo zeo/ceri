@@ -403,6 +403,7 @@ pub(super) struct ClassMember {
     pub(super) kind: ClassMemberKind,
     // the method body, or a field initializer or static block wrapped as a method
     pub(super) function: Option<Rc<FunctionNode>>,
+    pub(super) decorators: Vec<Expr>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -411,6 +412,7 @@ pub(super) struct ClassNode {
     pub(super) superclass: Option<Expr>,
     pub(super) constructor: Option<Rc<FunctionNode>>,
     pub(super) members: Vec<ClassMember>,
+    pub(super) decorators: Vec<Expr>,
     pub(super) source: (usize, usize),
 }
 

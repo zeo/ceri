@@ -251,7 +251,7 @@ impl<T> Slab<T> {
         let chunk = (index as usize) >> CHUNK_SHIFT;
         let offset = (index as usize) & CHUNK_MASK;
         let entry = unsafe {
-            let base = *(&*self.chunks.get()).get_unchecked(chunk);
+            let base = *self.chunks_ptr.get().add(chunk);
             base.add(offset)
         };
         debug_assert!({
@@ -310,25 +310,6 @@ impl<T> Slab<T> {
     #[inline]
     fn is_alive(&self, index: u32, epoch: u32) -> bool {
         self.entry_if_alive(index, epoch).is_some()
-    }
-
-    #[inline(always)]
-    fn mark_entry(&self, index: u32, epoch: u32) -> Option<*const Entry<T>> {
-        let chunk = (index as usize) >> CHUNK_SHIFT;
-        let offset = (index as usize) & CHUNK_MASK;
-        let chunks = unsafe { &*self.chunks.get() };
-        let base = *chunks.get(chunk)?;
-        if base.is_null() {
-            return None;
-        }
-        let entry = unsafe { base.add(offset) };
-        let meta = unsafe { (*entry).meta.get() };
-        if (meta & (META_ALIVE | META_MARKED | META_GEN_MASK)) == (META_ALIVE | epoch) {
-            unsafe { (*entry).meta.set(meta | META_MARKED) };
-            Some(entry)
-        } else {
-            None
-        }
     }
 
     #[inline]
@@ -392,12 +373,15 @@ impl<T> Slab<T> {
                 continue;
             }
             let base = *ptr;
+            let base_index = (chunk_idx << CHUNK_SHIFT) as u32;
+            let free_mark = free_list.len();
             let mut survivors = 0usize;
             let mut max_gen = chunk_gen[chunk_idx];
             for offset in 0..CHUNK_SIZE {
                 let entry = unsafe { &*base.add(offset) };
                 let meta = entry.meta.get();
                 if (meta & META_ALIVE) == 0 {
+                    free_list.push(base_index + offset as u32);
                     continue;
                 }
                 if (meta & (META_MARKED | META_PINNED)) != 0 {
@@ -413,10 +397,12 @@ impl<T> Slab<T> {
                     }
                     max_gen = max_gen.max(next_gen);
                     entry.meta.set(next_gen);
+                    free_list.push(base_index + offset as u32);
                     swept += 1;
                 }
             }
             if survivors == 0 {
+                free_list.truncate(free_mark);
                 let slice_ptr = std::ptr::slice_from_raw_parts_mut(base, CHUNK_SIZE);
                 drop(unsafe { Box::from_raw(slice_ptr) });
                 *ptr = std::ptr::null_mut();
@@ -427,13 +413,6 @@ impl<T> Slab<T> {
                 chunk_gen[chunk_idx] = next_chunk_gen;
             } else {
                 total_live += survivors;
-                let base_index = (chunk_idx << CHUNK_SHIFT) as u32;
-                for offset in 0..CHUNK_SIZE {
-                    let entry = unsafe { &*base.add(offset) };
-                    if (entry.meta.get() & META_ALIVE) == 0 {
-                        free_list.push(base_index + offset as u32);
-                    }
-                }
             }
         }
         // pop from lowest chunks first so high chunks drain to zero and return to the OS
@@ -682,13 +661,14 @@ impl Heap {
         }
         let scope = unsafe { (*(*entry).value.get()).as_mut().unwrap_unchecked() };
         if scope.layout.grows {
-            return None;
+            Some((std::ptr::null_mut(), 0, scope.parent.clone()))
+        } else {
+            Some((
+                scope.slots.as_mut_ptr(),
+                scope.slots.len(),
+                scope.parent.clone(),
+            ))
         }
-        Some((
-            scope.slots.as_mut_ptr(),
-            scope.slots.len(),
-            scope.parent.clone(),
-        ))
     }
 
     #[inline(always)]
@@ -1167,6 +1147,12 @@ type RcSet =
 pub(super) struct Tracer {
     heap: *const Heap,
     heap_id: u16,
+    obj_chunks_ptr: *const *mut Entry<JsObject>,
+    obj_chunks_len: usize,
+    arr_chunks_ptr: *const *mut Entry<ArrayData>,
+    arr_chunks_len: usize,
+    scope_chunks_ptr: *const *mut Entry<Scope>,
+    scope_chunks_len: usize,
     objects: Vec<*const Entry<JsObject>>,
     arrays: Vec<*const Entry<ArrayData>>,
     scopes: Vec<*const Entry<Scope>>,
@@ -1174,14 +1160,63 @@ pub(super) struct Tracer {
     seen_rc: RcSet,
 }
 
+#[inline(always)]
+unsafe fn mark_chunk_entry<T>(
+    chunks_ptr: *const *mut Entry<T>,
+    chunks_len: usize,
+    index: u32,
+    epoch: u32,
+) -> Option<*const Entry<T>> {
+    let chunk = (index as usize) >> CHUNK_SHIFT;
+    if chunk >= chunks_len {
+        return None;
+    }
+    let base = unsafe { *chunks_ptr.add(chunk) };
+    if base.is_null() {
+        return None;
+    }
+    let entry = unsafe { base.add((index as usize) & CHUNK_MASK) };
+    let meta = unsafe { (*entry).meta.get() };
+    if (meta & (META_ALIVE | META_MARKED | META_GEN_MASK)) == (META_ALIVE | epoch) {
+        unsafe { (*entry).meta.set(meta | META_MARKED) };
+        Some(entry)
+    } else {
+        None
+    }
+}
+
 impl Tracer {
     fn new(heap: *const Heap, heap_id: u16) -> Self {
+        // safety: heap chunks never move or grow while Tracer is alive during GC marking
+        let (obj_ptr, obj_len, obj_cap, arr_ptr, arr_len, arr_cap, scope_ptr, scope_len, scope_cap) = unsafe {
+            let h = &*heap;
+            let oc = &*h.objects.chunks.get();
+            let ac = &*h.arrays.chunks.get();
+            let sc = &*h.scopes.chunks.get();
+            (
+                oc.as_ptr(),
+                oc.len(),
+                h.objects.live.get().clamp(256, 16_384),
+                ac.as_ptr(),
+                ac.len(),
+                h.arrays.live.get().clamp(64, 4_096),
+                sc.as_ptr(),
+                sc.len(),
+                h.scopes.live.get().clamp(64, 4_096),
+            )
+        };
         Self {
             heap,
             heap_id,
-            objects: Vec::with_capacity(256),
-            arrays: Vec::with_capacity(64),
-            scopes: Vec::with_capacity(64),
+            obj_chunks_ptr: obj_ptr,
+            obj_chunks_len: obj_len,
+            arr_chunks_ptr: arr_ptr,
+            arr_chunks_len: arr_len,
+            scope_chunks_ptr: scope_ptr,
+            scope_chunks_len: scope_len,
+            objects: Vec::with_capacity(obj_cap),
+            arrays: Vec::with_capacity(arr_cap),
+            scopes: Vec::with_capacity(scope_cap),
             weak_maps: Vec::new(),
             seen_rc: RcSet::default(),
         }
@@ -1198,8 +1233,9 @@ impl Tracer {
         if heap_id != self.heap_id {
             return;
         }
-        let heap = unsafe { &*self.heap };
-        if let Some(entry) = heap.objects.mark_entry(index, epoch) {
+        if let Some(entry) =
+            unsafe { mark_chunk_entry(self.obj_chunks_ptr, self.obj_chunks_len, index, epoch) }
+        {
             self.objects.push(entry);
         }
     }
@@ -1210,8 +1246,9 @@ impl Tracer {
         if heap_id != self.heap_id {
             return;
         }
-        let heap = unsafe { &*self.heap };
-        if let Some(entry) = heap.arrays.mark_entry(index, epoch) {
+        if let Some(entry) =
+            unsafe { mark_chunk_entry(self.arr_chunks_ptr, self.arr_chunks_len, index, epoch) }
+        {
             self.arrays.push(entry);
         }
     }
@@ -1222,8 +1259,9 @@ impl Tracer {
         if heap_id != self.heap_id {
             return;
         }
-        let heap = unsafe { &*self.heap };
-        if let Some(entry) = heap.scopes.mark_entry(index, epoch) {
+        if let Some(entry) =
+            unsafe { mark_chunk_entry(self.scope_chunks_ptr, self.scope_chunks_len, index, epoch) }
+        {
             self.scopes.push(entry);
         }
     }
@@ -1847,6 +1885,11 @@ impl Tracer {
 
     pub(super) fn trace_jsobject(&mut self, object: &JsObject) {
         for slot in object.slots() {
+            // safety: Slot niche layout puts Value's repr(C, u8) tag at offset 0 for Slot::Data
+            let tag = unsafe { *(slot as *const Slot as *const u8) };
+            if tag <= VALUE_TAG_NUMBER || tag.wrapping_sub(VALUE_TAG_ARRAY_ITER) <= 1 {
+                continue;
+            }
             self.trace_slot(slot);
         }
         if let Some(prototype) = object.own_prototype() {
@@ -1992,6 +2035,10 @@ impl Tracer {
                 // safety: active_borrows == 0 during GC and chunks do not move during marking
                 if let Some(array) = unsafe { (*(*entry).value.get()).as_ref() } {
                     for value in &array.values {
+                        let tag = value.tag();
+                        if tag <= VALUE_TAG_NUMBER || tag.wrapping_sub(VALUE_TAG_ARRAY_ITER) <= 1 {
+                            continue;
+                        }
                         self.trace_value(value);
                     }
                     if let Some(extra) = &array.extra {
@@ -2009,6 +2056,10 @@ impl Tracer {
                 // safety: active_borrows == 0 during GC and chunks do not move during marking
                 if let Some(scope) = unsafe { (*(*entry).value.get()).as_ref() } {
                     for value in &scope.slots {
+                        let tag = value.tag();
+                        if tag <= VALUE_TAG_NUMBER || tag.wrapping_sub(VALUE_TAG_ARRAY_ITER) <= 1 {
+                            continue;
+                        }
                         self.trace_value(value);
                     }
                     if let Some(parent) = &scope.parent {

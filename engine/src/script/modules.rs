@@ -57,6 +57,9 @@ impl ScriptRuntime {
         loader: &mut L,
     ) -> Result<ModuleNamespace, ScriptError> {
         let key = url.to_string();
+        if let Some(error_value) = self.module_errors.get(&key).cloned() {
+            return Err(self.throw_value(error_value));
+        }
         if let Some(namespace) = self.module_cache.get(&key) {
             return Ok(namespace.clone());
         }
@@ -75,14 +78,35 @@ impl ScriptRuntime {
         let module_root_base = self.active_module_scopes.len();
         self.active_module_scopes
             .extend(graph.records.values().map(|record| record.scope.clone()));
-        let eval_result = self.evaluate(&mut graph, &key);
+        let mut stack = Vec::new();
+        let eval_result = self.evaluate(&mut graph, &key, &mut stack);
         self.active_module_scopes.truncate(module_root_base);
-        // a module graph that fails to run leaves nothing behind for a later import to find
-        if let Err(error) = eval_result {
-            for current in &keys {
-                self.module_cache.remove(current);
+        // record the evaluation error on the failing module, its cycle, and its ancestors
+        if let Err((failing, error)) = eval_result {
+            let thrown = self.take_thrown(error);
+            let mut failed = HashSet::default();
+            failed.insert(failing.clone());
+            for ancestor in stack {
+                failed.insert(ancestor);
             }
-            return Err(error);
+            // any evaluated module that can reach the failing module belongs to its cycle
+            for current in &keys {
+                if !failed.contains(current)
+                    && graph.records.get(current).is_some_and(|r| r.evaluated)
+                    && module_reaches(&graph, current, &failing)
+                {
+                    failed.insert(current.clone());
+                }
+            }
+            for current in &keys {
+                if failed.contains(current) {
+                    self.module_cache.remove(current);
+                    self.module_errors.insert(current.clone(), thrown.clone());
+                } else if !graph.records.get(current).is_some_and(|r| r.evaluated) {
+                    self.module_cache.remove(current);
+                }
+            }
+            return Err(self.throw_value(thrown));
         }
         Ok(self.module_cache[&key].clone())
     }
@@ -409,7 +433,15 @@ impl ScriptRuntime {
     }
 
     // runs a module after its dependencies; a module already running in a cycle is skipped
-    fn evaluate(&mut self, graph: &mut ModuleGraph, key: &str) -> Result<(), ScriptError> {
+    fn evaluate(
+        &mut self,
+        graph: &mut ModuleGraph,
+        key: &str,
+        stack: &mut Vec<String>,
+    ) -> Result<(), (String, ScriptError)> {
+        if let Some(error_value) = self.module_errors.get(key).cloned() {
+            return Err((key.to_string(), self.throw_value(error_value)));
+        }
         let Some(record) = graph.records.get_mut(key) else {
             return Ok(());
         };
@@ -417,13 +449,14 @@ impl ScriptRuntime {
             return Ok(());
         }
         record.evaluated = true;
+        stack.push(key.to_string());
         let dependencies = record
             .dependencies
             .iter()
             .map(|(_, key)| key.clone())
             .collect::<Vec<_>>();
         for dependency in dependencies {
-            self.evaluate(graph, &dependency)?;
+            self.evaluate(graph, &dependency, stack)?;
         }
         let record = &graph.records[key];
         let (code, scope, url) = (
@@ -431,7 +464,44 @@ impl ScriptRuntime {
             record.scope.clone(),
             record.url.clone(),
         );
-        self.run_module_code(code, scope, url)?;
+        let outcome = self
+            .run_module_code(code, scope, url)
+            .map_err(|error| (key.to_string(), error))?;
+        if let Value::Promise(promise) = outcome {
+            let rejected = {
+                let mut data = promise.borrow_mut();
+                if let PromiseOutcome::Rejected(reason) = data.outcome.clone() {
+                    data.handled = true;
+                    Some(reason)
+                } else {
+                    None
+                }
+            };
+            if let Some(reason) = rejected {
+                return Err((key.to_string(), self.throw_value(reason)));
+            }
+        }
+        stack.pop();
         Ok(())
     }
+}
+
+fn module_reaches(graph: &ModuleGraph, start: &str, target: &str) -> bool {
+    let mut visited = HashSet::default();
+    let mut work = vec![start];
+    while let Some(current) = work.pop() {
+        if !visited.insert(current) {
+            continue;
+        }
+        let Some(record) = graph.records.get(current) else {
+            continue;
+        };
+        for (_, dep) in &record.dependencies {
+            if dep == target {
+                return true;
+            }
+            work.push(dep.as_str());
+        }
+    }
+    false
 }

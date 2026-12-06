@@ -1029,7 +1029,7 @@ impl ScriptRuntime {
         let (old_len, integrity, fixed) = {
             let borrowed = array.borrow();
             (
-                borrowed.len(),
+                borrowed.logical_len(),
                 borrowed.integrity(),
                 borrowed.fixed_length(),
             )
@@ -1039,13 +1039,21 @@ impl ScriptRuntime {
             return Ok(new_writable != Some(true) && (wanted as usize) == old_len);
         }
         let wanted = wanted as usize;
-        if wanted > MAX_RUNTIME_ARRAY_LENGTH {
-            return Err(self.range_error("Invalid array length"));
-        }
         let make_readonly = new_writable == Some(false);
         if wanted >= old_len {
             let mut borrowed = array.borrow_mut();
-            borrowed.resize(wanted, Value::Uninitialized);
+            if !borrowed.is_sparse()
+                && wanted <= MAX_RUNTIME_ARRAY_LENGTH
+                && wanted
+                    <= borrowed
+                        .values
+                        .len()
+                        .saturating_add(super::SPARSE_ARRAY_GAP)
+            {
+                borrowed.values.resize(wanted, Value::Uninitialized);
+            } else if wanted > borrowed.values.len() {
+                borrowed.extra_mut().sparse_len = Some(wanted as u32);
+            }
             if make_readonly {
                 borrowed.extra_mut().fixed_length = true;
             }
@@ -1062,8 +1070,9 @@ impl ScriptRuntime {
             .filter_map(|(name, _)| array_index(name).map(|index| index as usize))
             .max();
         if integrity >= super::Integrity::Sealed {
-            for index in (wanted..old_len).rev() {
-                if !matches!(borrowed[index], Value::Uninitialized) {
+            let dense_end = old_len.min(borrowed.values.len());
+            for index in (wanted..dense_end).rev() {
+                if !matches!(borrowed.values[index], Value::Uninitialized) {
                     kept = Some(kept.map_or(index, |prev| prev.max(index)));
                     break;
                 }
@@ -1075,7 +1084,14 @@ impl ScriptRuntime {
                 array_index(name).is_none_or(|index| (index as usize) < final_len)
             });
         }
-        borrowed.resize(final_len, Value::Uninitialized);
+        if final_len <= borrowed.values.len() {
+            borrowed.values.truncate(final_len);
+            if let Some(extra) = borrowed.extra.as_mut() {
+                extra.sparse_len = None;
+            }
+        } else {
+            borrowed.extra_mut().sparse_len = Some(final_len as u32);
+        }
         if make_readonly {
             borrowed.extra_mut().fixed_length = true;
         }
@@ -1262,7 +1278,7 @@ impl ScriptRuntime {
                 return Ok(found);
             }
             if key == "length" {
-                return Ok(Value::Number(array.borrow().len() as f64));
+                return Ok(Value::Number(array.borrow().logical_len() as f64));
             }
             if let Some(index) = array_index(key)
                 && let Some(found) = array
@@ -1417,7 +1433,7 @@ impl ScriptRuntime {
                             Slot::Accessor(accessors) => Found::Getter(accessors.get.clone()),
                         }
                     } else if key == "length" {
-                        Found::Data(Value::Number(array_borrowed.len() as f64))
+                        Found::Data(Value::Number(array_borrowed.logical_len() as f64))
                     } else if let Some(index) = array_index(key)
                         && let Some(value) = array_borrowed.get(index as usize)
                         && !matches!(value, Value::Uninitialized)
@@ -2234,7 +2250,7 @@ impl ScriptRuntime {
         {
             match object {
                 Value::Array(array) if number < 4_294_967_295.0 => {
-                    let index = runtime_array_index(&Value::Number(number))?;
+                    let index = number as usize;
                     // an index only needs the named-property path when the array has some
                     if !array.borrow().properties().is_empty()
                         && self.array_property_set(
@@ -2380,10 +2396,12 @@ impl ScriptRuntime {
                 Ok(false)
             }
             Value::Array(array) => {
-                let configurable = array
-                    .borrow()
-                    .own(key)
-                    .map(|property| property.configurable);
+                let configurable = {
+                    let borrowed = array.borrow();
+                    borrowed.own(key).map(|property| {
+                        property.configurable && borrowed.integrity() < super::Integrity::Sealed
+                    })
+                };
                 match configurable {
                     Some(true) => {
                         if let Some(extra) = array.borrow_mut().extra.as_mut() {

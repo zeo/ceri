@@ -797,6 +797,8 @@ impl ScriptRuntime {
             RunResult::Return(value) => Ok(value),
             RunResult::Await(value, frame) => {
                 let promise = new_promise(PromiseOutcome::Pending);
+                // module evaluation inspects and propagates rejection directly
+                promise.borrow_mut().handled = true;
                 let state = Rc::new(RefCell::new(AsyncFunctionData {
                     frame: Some(frame),
                     promise: promise.clone(),
@@ -1745,15 +1747,17 @@ impl ScriptRuntime {
         enumerable: bool,
     ) -> Result<(), ScriptError> {
         let mut obj = object.borrow_mut();
-        if let Some(existing) = obj.property(key)
-            && !existing.configurable
-        {
-            drop(obj);
-            return Err(self.type_error(format!("Cannot redefine property: {key}")));
-        }
-        let (mut get, mut set) = match obj.property(key).map(|property| property.slot) {
-            Some(Slot::Accessor(accessors)) => (accessors.get.clone(), accessors.set.clone()),
-            _ => (None, None),
+        let (mut get, mut set) = if let Some(existing) = obj.property(key) {
+            if !existing.configurable {
+                drop(obj);
+                return Err(self.type_error(format!("Cannot redefine property: {key}")));
+            }
+            match existing.slot {
+                Slot::Accessor(accessors) => (accessors.get.clone(), accessors.set.clone()),
+                Slot::Data(_) => (None, None),
+            }
+        } else {
+            (None, None)
         };
         if getter.is_some() {
             get = getter;
@@ -1761,8 +1765,8 @@ impl ScriptRuntime {
         if setter.is_some() {
             set = setter;
         }
-        obj.define(
-            key.to_string(),
+        obj.define_key(
+            key,
             Property {
                 slot: Slot::accessor(get, set),
                 enumerable,
@@ -3203,7 +3207,9 @@ impl ScriptRuntime {
                 };
                 if matches!(
                     borrowed.class,
-                    ObjectClass::Proxy(_) | ObjectClass::String(_)
+                    ObjectClass::Proxy(_)
+                        | ObjectClass::String(_)
+                        | ObjectClass::Arguments(Some(_))
                 ) {
                     return Ok(FastNativeCall::NotHandled);
                 }
@@ -3452,7 +3458,7 @@ impl ScriptRuntime {
             Value::Array(array) => {
                 if cache.is_array_length() {
                     unsafe { heap.array_ref(array) }
-                        .map(|a| IcGetHit::Value(Value::Number(a.len() as f64)))
+                        .map(|a| IcGetHit::Value(Value::Number(a.logical_len() as f64)))
                 } else if unsafe { heap.array_ref(array) }.is_some_and(|a| a.extra.is_none()) {
                     JsObject::ic_array_get_fast(heap, &self.intrinsics.array_prototype, cache)
                         .map(IcGetHit::Value)
@@ -3948,10 +3954,10 @@ impl ScriptRuntime {
         sampling: bool,
         safepoint_at: &mut u64,
     ) -> Result<Option<RunResult>, ScriptError> {
-        if !self.extra_realms.is_empty() {
-            return Ok(None);
-        }
         loop {
+            if !self.extra_realms.is_empty() {
+                return Ok(None);
+            }
             let code_ref = unsafe { &**code };
             let jit_opt = if let Some(cached) = code_ref.jit_code.get() {
                 cached.as_ref()
@@ -8367,7 +8373,8 @@ impl ScriptRuntime {
             | Op::DefineMethod { .. }
             | Op::DefineLiteralMethod { .. }
             | Op::AddField { .. }
-            | Op::RunStaticInit => self.step_class_closure_op(top, op)?,
+            | Op::RunStaticInit
+            | Op::ApplyDecorator { .. } => self.step_class_closure_op(top, op)?,
 
             Op::Binary(_)
             | Op::Negate
@@ -9539,6 +9546,60 @@ impl ScriptRuntime {
                     }
                 }
             }
+            Op::ApplyDecorator { kind, flags, name } => {
+                let target = self.pop();
+                let decorator = self.pop();
+                let is_static = (flags & 1) != 0;
+                let private = (flags & 2) != 0;
+                let name_str = self.frames[top].code.names[name as usize].clone();
+                let kind_str = match kind {
+                    0 => "class",
+                    1 => "method",
+                    2 => "getter",
+                    3 => "setter",
+                    _ => "field",
+                };
+                let mut entries = vec![
+                    ("kind".to_string(), Value::String(kind_str.into())),
+                    (
+                        "name".to_string(),
+                        if name_str.is_empty() && kind == 0 {
+                            Value::Undefined
+                        } else {
+                            Value::String(name_str)
+                        },
+                    ),
+                ];
+                if kind != 0 {
+                    entries.push(("static".to_string(), Value::Bool(is_static)));
+                    entries.push(("private".to_string(), Value::Bool(private)));
+                }
+                let context = self.object_from_entries(entries);
+                let arg0 = if kind == 4 {
+                    Value::Undefined
+                } else {
+                    target.clone()
+                };
+                let result =
+                    self.call_function(decorator, Value::Undefined, vec![arg0, context])?;
+                let updated = match (kind, result) {
+                    (_, Value::Undefined) => target,
+                    (4, func) if super::is_callable(&func) => {
+                        if matches!(target, Value::Undefined) {
+                            func
+                        } else {
+                            target
+                        }
+                    }
+                    (0..=3, func) if super::is_callable(&func) => func,
+                    _ => {
+                        return Err(
+                            self.type_error("decorator must return undefined or a function")
+                        );
+                    }
+                };
+                self.vm_stack.push(updated);
+            }
             _ => unreachable!(),
         }
         Ok(())
@@ -10356,24 +10417,37 @@ impl ScriptRuntime {
         let Value::Object(object) = function else {
             return;
         };
-        let display = if super::object::is_symbol_key(key) {
-            match super::operations::symbol_description(key) {
+        let name: JsStr = if super::object::is_symbol_key(key) {
+            let display = match super::operations::symbol_description(key) {
                 Some(desc) => format!("[{desc}]"),
                 None => String::new(),
+            };
+            match prefix {
+                Some(prefix) => format!("{prefix} {display}").into(),
+                None => display.into(),
             }
         } else if let Some(rest) = key.strip_prefix(PRIVATE_PREFIX) {
-            format!("#{}", rest.split_once(':').map_or(rest, |(_, name)| name))
+            let raw = rest.split_once(':').map_or(rest, |(_, name)| name);
+            match prefix {
+                Some(prefix) => format!("{prefix} #{raw}").into(),
+                None => format!("#{raw}").into(),
+            }
         } else {
-            key.to_string()
+            match prefix {
+                Some(prefix) => {
+                    let mut buf = String::with_capacity(prefix.len() + 1 + key.len());
+                    buf.push_str(prefix);
+                    buf.push(' ');
+                    buf.push_str(key);
+                    buf.into()
+                }
+                None => JsStr::new(key),
+            }
         };
-        let name = match prefix {
-            Some(prefix) => format!("{prefix} {display}"),
-            None => display,
-        };
-        object.borrow_mut().define(
-            "name".to_string(),
+        object.borrow_mut().define_key(
+            "name",
             Property {
-                slot: Slot::Data(Value::String(name.into())),
+                slot: Slot::Data(Value::String(name)),
                 enumerable: false,
                 writable: false,
                 configurable: true,

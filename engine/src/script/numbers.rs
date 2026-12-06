@@ -276,7 +276,7 @@ pub(super) enum NumberFormat {
 }
 
 // Math.round: halves round toward +Infinity and the sign of zero is kept
-fn round(value: f64) -> f64 {
+pub(super) fn round(value: f64) -> f64 {
     if !value.is_finite() || value == 0.0 {
         return value;
     }

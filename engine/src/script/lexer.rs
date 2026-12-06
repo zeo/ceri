@@ -39,17 +39,19 @@ pub(super) struct Token {
     pub(super) strict_error: Option<&'static str>,
 }
 
-// longest punctuators first, so the scanner always takes the longest match
-const PUNCTUATORS: [&str; 58] = [
-    ">>>=", "...", "===", "!==", "**=", "<<=", ">>=", ">>>", "&&=", "||=", "??=", "=>", "==", "!=",
-    "<=", ">=", "&&", "||", "??", "?.", "++", "--", "+=", "-=", "*=", "%=", "&=", "|=", "^=", "**",
-    "<<", ">>", "{", "}", "(", ")", "[", "]", ";", ",", "<", ">", "+", "-", "*", "%", "&", "|",
-    "^", "!", "~", "?", ":", "=", ".", "@", "/=", "/",
-];
-
 pub(super) struct Lexer<'a> {
     source: &'a str,
     position: usize,
+}
+
+#[inline(always)]
+fn is_ascii_id_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'$' || b == b'_'
+}
+
+#[inline(always)]
+fn is_ascii_id_part(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'$' || b == b'_'
 }
 
 fn is_line_terminator(character: char) -> bool {
@@ -123,43 +125,118 @@ impl<'a> Lexer<'a> {
 
     // skips whitespace and comments, reporting whether a line terminator was crossed
     fn skip_trivia(&mut self) -> Result<bool, ScriptError> {
+        let bytes = self.source.as_bytes();
+        let len = bytes.len();
+        let mut pos = self.position;
         let mut newline = false;
-        while let Some(character) = self.peek_char() {
-            if is_line_terminator(character) {
-                newline = true;
-                self.bump();
-            } else if character.is_whitespace() || character == '\u{feff}' {
-                self.bump();
-            } else if self.source[self.position..].starts_with("//")
-                || self.source[self.position..].starts_with("<!--")
-                || (newline || self.position == 0)
-                    && self.source[self.position..].starts_with("-->")
-            {
-                while let Some(character) = self.peek_char() {
+        while pos < len {
+            match bytes[pos] {
+                b' ' | b'\t' | 0x0b | 0x0c => pos += 1,
+                b'\n' | b'\r' => {
+                    newline = true;
+                    pos += 1;
+                }
+                b'/' if pos + 1 < len && bytes[pos + 1] == b'/' => {
+                    pos += 2;
+                    while pos < len {
+                        let b = bytes[pos];
+                        if b == b'\n' || b == b'\r' {
+                            break;
+                        }
+                        if b >= 0x80 {
+                            self.position = pos;
+                            if let Some(ch) = self.peek_char() {
+                                if is_line_terminator(ch) {
+                                    break;
+                                }
+                                pos += ch.len_utf8();
+                                continue;
+                            }
+                            break;
+                        }
+                        pos += 1;
+                    }
+                }
+                b'/' if pos + 1 < len && bytes[pos + 1] == b'*' => {
+                    let start = pos;
+                    let Some(end) = self.source[pos + 2..].find("*/") else {
+                        self.position = start;
+                        return Err(self.error(start, "unterminated comment"));
+                    };
+                    if !newline {
+                        let body = &self.source[pos + 2..pos + 2 + end];
+                        newline = body.contains(is_line_terminator);
+                    }
+                    pos += 2 + end + 2;
+                }
+                b'<' if self.source[pos..].starts_with("<!--") => {
+                    pos += 4;
+                    while pos < len {
+                        let b = bytes[pos];
+                        if b == b'\n' || b == b'\r' {
+                            break;
+                        }
+                        if b >= 0x80 {
+                            self.position = pos;
+                            if let Some(ch) = self.peek_char() {
+                                if is_line_terminator(ch) {
+                                    break;
+                                }
+                                pos += ch.len_utf8();
+                                continue;
+                            }
+                            break;
+                        }
+                        pos += 1;
+                    }
+                }
+                b'-' if (newline || pos == 0) && self.source[pos..].starts_with("-->") => {
+                    pos += 3;
+                    while pos < len {
+                        let b = bytes[pos];
+                        if b == b'\n' || b == b'\r' {
+                            break;
+                        }
+                        if b >= 0x80 {
+                            self.position = pos;
+                            if let Some(ch) = self.peek_char() {
+                                if is_line_terminator(ch) {
+                                    break;
+                                }
+                                pos += ch.len_utf8();
+                                continue;
+                            }
+                            break;
+                        }
+                        pos += 1;
+                    }
+                }
+                b if b >= 0x80 => {
+                    self.position = pos;
+                    let Some(character) = self.peek_char() else {
+                        break;
+                    };
                     if is_line_terminator(character) {
+                        newline = true;
+                        pos += character.len_utf8();
+                    } else if character.is_whitespace() || character == '\u{feff}' {
+                        pos += character.len_utf8();
+                    } else {
                         break;
                     }
-                    self.bump();
                 }
-            } else if self.source[self.position..].starts_with("/*") {
-                let start = self.position;
-                let Some(end) = self.source[self.position + 2..].find("*/") else {
-                    return Err(self.error(start, "unterminated comment"));
-                };
-                let body = &self.source[self.position + 2..self.position + 2 + end];
-                newline |= body.contains(is_line_terminator);
-                self.position += 2 + end + 2;
-            } else {
-                break;
+                _ => break,
             }
         }
+        self.position = pos;
         Ok(newline)
     }
 
     pub(super) fn next_token(&mut self) -> Result<Token, ScriptError> {
         let newline_before = self.skip_trivia()?;
         let start = self.position;
-        let Some(character) = self.peek_char() else {
+        let bytes = self.source.as_bytes();
+        if start >= bytes.len() {
             return Ok(Token {
                 kind: TokenKind::Eof,
                 start,
@@ -167,40 +244,52 @@ impl<'a> Lexer<'a> {
                 newline_before,
                 strict_error: None,
             });
-        };
+        }
+        let b = bytes[start];
         let mut strict_error = None;
-        let kind = if is_identifier_start(character) || character == '\\' {
-            let (name, escaped) = self.scan_identifier_name()?;
-            if escaped {
-                TokenKind::EscapedIdentifier(name)
-            } else {
-                TokenKind::Identifier(name)
-            }
-        } else if character == '#'
-            && self
-                .peek_char_at(1)
-                .is_some_and(|next| is_identifier_start(next) || next == '\\')
-        {
-            self.bump();
-            TokenKind::PrivateName(self.scan_identifier_name()?.0)
-        } else if character.is_ascii_digit()
-            || character == '.'
+        let kind = if b < 0x80 {
+            if is_ascii_id_start(b) || b == b'\\' {
+                let (name, escaped) = self.scan_identifier_name()?;
+                if escaped {
+                    TokenKind::EscapedIdentifier(name)
+                } else {
+                    TokenKind::Identifier(name)
+                }
+            } else if b.is_ascii_digit()
+                || (b == b'.' && bytes.get(start + 1).is_some_and(u8::is_ascii_digit))
+            {
+                let (kind, err) = self.scan_number()?;
+                strict_error = err;
+                kind
+            } else if b == b'"' || b == b'\'' {
+                let (text, err) = self.scan_string(b as char)?;
+                strict_error = err;
+                TokenKind::String(text)
+            } else if b == b'`' {
+                self.position += 1;
+                self.scan_template_part(start)?
+            } else if b == b'#'
                 && self
                     .peek_char_at(1)
-                    .is_some_and(|next| next.is_ascii_digit())
-        {
-            let (kind, err) = self.scan_number()?;
-            strict_error = err;
-            kind
-        } else if character == '"' || character == '\'' {
-            let (text, err) = self.scan_string(character)?;
-            strict_error = err;
-            TokenKind::String(text)
-        } else if character == '`' {
-            self.bump();
-            self.scan_template_part(start)?
+                    .is_some_and(|next| is_identifier_start(next) || next == '\\')
+            {
+                self.position += 1;
+                TokenKind::PrivateName(self.scan_identifier_name()?.0)
+            } else {
+                self.scan_punctuator(start)?
+            }
         } else {
-            self.scan_punctuator(start)?
+            let character = self.peek_char().expect("not at end");
+            if is_identifier_start(character) {
+                let (name, escaped) = self.scan_identifier_name()?;
+                if escaped {
+                    TokenKind::EscapedIdentifier(name)
+                } else {
+                    TokenKind::Identifier(name)
+                }
+            } else {
+                self.scan_punctuator(start)?
+            }
         };
         Ok(Token {
             kind,
@@ -272,9 +361,20 @@ impl<'a> Lexer<'a> {
     }
 
     fn scan_identifier_name(&mut self) -> Result<(String, bool), ScriptError> {
+        let bytes = self.source.as_bytes();
+        let start = self.position;
+        if start < bytes.len() && is_ascii_id_start(bytes[start]) {
+            let mut pos = start + 1;
+            while pos < bytes.len() && is_ascii_id_part(bytes[pos]) {
+                pos += 1;
+            }
+            if pos == bytes.len() || (bytes[pos] < 0x80 && bytes[pos] != b'\\') {
+                self.position = pos;
+                return Ok((self.source[start..pos].to_string(), false));
+            }
+        }
         let mut name = String::new();
         let mut escaped = false;
-        let start = self.position;
         loop {
             match self.peek_char() {
                 Some('\\') => {
@@ -390,6 +490,62 @@ impl<'a> Lexer<'a> {
 
     fn scan_number(&mut self) -> Result<(TokenKind, Option<&'static str>), ScriptError> {
         let start = self.position;
+        let bytes = self.source.as_bytes();
+        if start < bytes.len() && bytes[start].is_ascii_digit() {
+            if bytes[start] == b'0' {
+                if !matches!(
+                    bytes.get(start + 1).copied(),
+                    Some(
+                        b'0'..=b'9'
+                        | b'x'
+                        | b'X'
+                        | b'o'
+                        | b'O'
+                        | b'b'
+                        | b'B'
+                        | b'.'
+                        | b'e'
+                        | b'E'
+                        | b'_'
+                        | b'n'
+                        | b'a'..=b'z'
+                        | b'A'..=b'Z'
+                        | b'$'
+                        | b'\\'
+                        | 0x80..=0xff,
+                    )
+                ) {
+                    self.position = start + 1;
+                    return Ok((TokenKind::Number(0.0), None));
+                }
+            } else {
+                let mut pos = start;
+                let mut val = 0u64;
+                while pos < bytes.len() && bytes[pos].is_ascii_digit() && pos - start < 15 {
+                    val = val * 10 + u64::from(bytes[pos] - b'0');
+                    pos += 1;
+                }
+                if !matches!(
+                    bytes.get(pos).copied(),
+                    Some(
+                        b'0'..=b'9'
+                        | b'.'
+                        | b'e'
+                        | b'E'
+                        | b'_'
+                        | b'n'
+                        | b'a'..=b'z'
+                        | b'A'..=b'Z'
+                        | b'$'
+                        | b'\\'
+                        | 0x80..=0xff,
+                    )
+                ) {
+                    self.position = pos;
+                    return Ok((TokenKind::Number(val as f64), None));
+                }
+            }
+        }
         let prefix = self.source[self.position..]
             .get(..2)
             .map(str::to_ascii_lowercase);
@@ -561,6 +717,20 @@ impl<'a> Lexer<'a> {
 
     fn scan_string(&mut self, quote: char) -> Result<(String, Option<&'static str>), ScriptError> {
         let start = self.position;
+        let bytes = self.source.as_bytes();
+        let q = quote as u8;
+        let mut pos = start + 1;
+        while pos < bytes.len() {
+            let b = bytes[pos];
+            if b == q {
+                self.position = pos + 1;
+                return Ok((self.source[start + 1..pos].to_string(), None));
+            }
+            if b == b'\\' || b == b'\n' || b == b'\r' {
+                break;
+            }
+            pos += 1;
+        }
         self.bump();
         let mut value = String::new();
         let mut strict_error = None;
@@ -650,23 +820,132 @@ impl<'a> Lexer<'a> {
     }
 
     fn scan_punctuator(&mut self, start: usize) -> Result<TokenKind, ScriptError> {
-        let rest = &self.source[self.position..];
-        for punctuator in PUNCTUATORS {
-            if rest.starts_with(punctuator) {
-                // "?." followed by a digit is a conditional with a decimal number
-                if punctuator == "?."
-                    && rest[2..]
-                        .chars()
-                        .next()
-                        .is_some_and(|next| next.is_ascii_digit())
-                {
-                    continue;
+        let bytes = self.source.as_bytes();
+        let pos = self.position;
+        let b0 = bytes[pos];
+        let b1 = bytes.get(pos + 1).copied().unwrap_or(0);
+        let b2 = bytes.get(pos + 2).copied().unwrap_or(0);
+        let b3 = bytes.get(pos + 3).copied().unwrap_or(0);
+        let punct: Option<&'static str> = match b0 {
+            b'{' => Some("{"),
+            b'}' => Some("}"),
+            b'(' => Some("("),
+            b')' => Some(")"),
+            b'[' => Some("["),
+            b']' => Some("]"),
+            b';' => Some(";"),
+            b',' => Some(","),
+            b':' => Some(":"),
+            b'~' => Some("~"),
+            b'@' => Some("@"),
+            b'.' => Some(if b1 == b'.' && b2 == b'.' { "..." } else { "." }),
+            b'=' => Some(match b1 {
+                b'=' => {
+                    if b2 == b'=' {
+                        "==="
+                    } else {
+                        "=="
+                    }
                 }
-                self.position += punctuator.len();
-                return Ok(TokenKind::Punct(punctuator));
-            }
+                b'>' => "=>",
+                _ => "=",
+            }),
+            b'!' => Some(if b1 == b'=' {
+                if b2 == b'=' { "!==" } else { "!=" }
+            } else {
+                "!"
+            }),
+            b'<' => Some(match b1 {
+                b'<' => {
+                    if b2 == b'=' {
+                        "<<="
+                    } else {
+                        "<<"
+                    }
+                }
+                b'=' => "<=",
+                _ => "<",
+            }),
+            b'>' => Some(match b1 {
+                b'>' => match b2 {
+                    b'>' => {
+                        if b3 == b'=' {
+                            ">>>="
+                        } else {
+                            ">>>"
+                        }
+                    }
+                    b'=' => ">>=",
+                    _ => ">>",
+                },
+                b'=' => ">=",
+                _ => ">",
+            }),
+            b'+' => Some(match b1 {
+                b'+' => "++",
+                b'=' => "+=",
+                _ => "+",
+            }),
+            b'-' => Some(match b1 {
+                b'-' => "--",
+                b'=' => "-=",
+                _ => "-",
+            }),
+            b'*' => Some(match b1 {
+                b'*' => {
+                    if b2 == b'=' {
+                        "**="
+                    } else {
+                        "**"
+                    }
+                }
+                b'=' => "*=",
+                _ => "*",
+            }),
+            b'%' => Some(if b1 == b'=' { "%=" } else { "%" }),
+            b'&' => Some(match b1 {
+                b'&' => {
+                    if b2 == b'=' {
+                        "&&="
+                    } else {
+                        "&&"
+                    }
+                }
+                b'=' => "&=",
+                _ => "&",
+            }),
+            b'|' => Some(match b1 {
+                b'|' => {
+                    if b2 == b'=' {
+                        "||="
+                    } else {
+                        "||"
+                    }
+                }
+                b'=' => "|=",
+                _ => "|",
+            }),
+            b'^' => Some(if b1 == b'=' { "^=" } else { "^" }),
+            b'/' => Some(if b1 == b'=' { "/=" } else { "/" }),
+            b'?' => Some(match b1 {
+                b'?' => {
+                    if b2 == b'=' {
+                        "??="
+                    } else {
+                        "??"
+                    }
+                }
+                // "?." followed by a digit is a conditional with a decimal number
+                b'.' if !b2.is_ascii_digit() => "?.",
+                _ => "?",
+            }),
+            _ => None,
+        };
+        if let Some(punctuator) = punct {
+            self.position += punctuator.len();
+            return Ok(TokenKind::Punct(punctuator));
         }
-        let character = rest.chars().next().expect("not at end");
+        let character = self.source[pos..].chars().next().expect("not at end");
         Err(self.error(start, format!("unexpected character {character:?}")))
     }
 }

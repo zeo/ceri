@@ -154,6 +154,8 @@ struct ArrayExtra {
     properties: Vec<(String, object::Property)>,
     // length was made non-writable: it cannot change, so nothing is added past the end
     fixed_length: bool,
+    // logical length when sparse past values.len(), up to u32::MAX
+    sparse_len: Option<u32>,
 }
 
 // an array's elements, with rare prototype, integrity and named properties boxed out of line
@@ -164,6 +166,23 @@ struct ArrayData {
 }
 
 impl ArrayData {
+    #[inline(always)]
+    fn logical_len(&self) -> usize {
+        match &self.extra {
+            None => self.values.len(),
+            Some(extra) => extra
+                .sparse_len
+                .map_or(self.values.len(), |n| (n as usize).max(self.values.len())),
+        }
+    }
+
+    #[inline(always)]
+    fn is_sparse(&self) -> bool {
+        self.extra
+            .as_ref()
+            .is_some_and(|extra| extra.sparse_len.is_some())
+    }
+
     #[inline]
     fn integrity(&self) -> Integrity {
         self.extra
@@ -1007,6 +1026,7 @@ pub struct ScriptRuntime {
     host_runtime_info: Option<HostRuntimeInfo>,
     bridge: Option<Box<bridge::BridgeState>>,
     module_cache: BTreeMap<String, ModuleNamespace>,
+    module_errors: BTreeMap<String, Value>,
     // one import.meta object per module, so what a module stores on it stays there
     import_metas: HashMap<String, ObjectHandle>,
     workers: Vec<WorkerHandle>,
@@ -1621,6 +1641,7 @@ const MAX_CLONE_NODES: usize = 16_384;
 const MAX_CLONE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CLONE_STRING_BYTES: usize = 1024 * 1024;
 const MAX_RUNTIME_ARRAY_LENGTH: usize = 1 << 22;
+const SPARSE_ARRAY_GAP: usize = 65_536;
 const MAX_RUNTIME_STRING_UNITS: usize = 1 << 28;
 const MAX_RUNTIME_OBJECT_PROPERTIES: usize = 1 << 20;
 
@@ -2217,6 +2238,7 @@ impl ScriptRuntime {
             locale: "en-US".to_string(),
             host_runtime_info,
             module_cache: BTreeMap::new(),
+            module_errors: BTreeMap::new(),
             import_metas: HashMap::default(),
             workers: Vec::new(),
             worker_sender: None,
@@ -5831,7 +5853,7 @@ impl ScriptRuntime {
                 .map(Value::resolve)
                 .unwrap_or(Value::Undefined)),
             Value::Array(array) => match property {
-                "length" => Ok(Value::Number(array.borrow().len() as f64)),
+                "length" => Ok(Value::Number(array.borrow().logical_len() as f64)),
                 _ => {
                     let index = property
                         .parse::<usize>()
@@ -8610,6 +8632,253 @@ impl ScriptRuntime {
     ) -> Result<Value, ScriptError> {
         match Rc::unwrap_or_clone(builtin) {
             Builtin::Native(native) => self.call_native(&native, Value::Undefined, arguments),
+            builtin @ (Builtin::DocumentGetElementById
+            | Builtin::DocumentQuerySelector
+            | Builtin::DocumentQuerySelectorAll
+            | Builtin::DocumentCreateElement
+            | Builtin::DocumentImportNode
+            | Builtin::DocumentAdoptNode
+            | Builtin::DocumentCreateTextNode
+            | Builtin::DocumentCreateTreeWalker
+            | Builtin::DocumentCreateNodeIterator
+            | Builtin::DocumentCreateRange
+            | Builtin::DocumentGetSelection
+            | Builtin::NumberIsFinite
+            | Builtin::ArrayIsArray
+            | Builtin::WebAssemblyInstantiate
+            | Builtin::WebAssemblyFunction(_)
+            | Builtin::WorkerGlobalImportScripts) => {
+                self.call_builtin_document_wasm(builtin, arguments)
+            }
+            builtin @ (Builtin::WorkerAddEventListener(_)
+            | Builtin::WorkerRemoveEventListener(_)
+            | Builtin::WorkerPostMessage(_)
+            | Builtin::WorkerTerminate(_)
+            | Builtin::WorkerGlobalPostMessage(_)
+            | Builtin::WindowScrollTo
+            | Builtin::WindowScrollBy
+            | Builtin::WindowOpen
+            | Builtin::WindowAlert
+            | Builtin::WindowConfirm
+            | Builtin::WindowPrompt
+            | Builtin::LocationAssign
+            | Builtin::LocationReplace
+            | Builtin::LocationReload
+            | Builtin::HistoryPushState
+            | Builtin::HistoryReplaceState
+            | Builtin::HistoryBack
+            | Builtin::HistoryForward
+            | Builtin::HistoryGo
+            | Builtin::ElementFocus(_)
+            | Builtin::ElementBlur(_)
+            | Builtin::WindowGetSelection) => self.call_builtin_worker_window(builtin, arguments),
+            builtin @ (Builtin::ElementSelect(_)
+            | Builtin::ElementSetSelectionRange(_)
+            | Builtin::ElementSetRangeText(_)
+            | Builtin::ElementSplitText(_)
+            | Builtin::ElementNormalize(_)
+            | Builtin::ElementSubstringData(_)
+            | Builtin::ElementAppendData(_)
+            | Builtin::ElementInsertData(_)
+            | Builtin::ElementDeleteData(_)
+            | Builtin::ElementReplaceData(_)
+            | Builtin::ElementRequestSubmit(_)
+            | Builtin::ElementReset(_)
+            | Builtin::ElementCheckValidity(_)
+            | Builtin::ElementReportValidity(_)
+            | Builtin::ElementSetCustomValidity(_)
+            | Builtin::CanvasGetContext(_)
+            | Builtin::CanvasMethod(_)
+            | Builtin::StorageKey(_)
+            | Builtin::StorageGetItem(_)
+            | Builtin::StorageSetItem(_)
+            | Builtin::StorageRemoveItem(_)
+            | Builtin::StorageClear(_)) => {
+                self.call_builtin_text_canvas_storage(builtin, arguments)
+            }
+            builtin @ (Builtin::CacheStorageOpen(_)
+            | Builtin::CacheStorageHas(_)
+            | Builtin::CacheStorageDelete(_)
+            | Builtin::CacheStorageKeys(_)
+            | Builtin::CacheStorageMatch(_)
+            | Builtin::CachePut(_)
+            | Builtin::CacheMatch(_)
+            | Builtin::CacheDelete(_)
+            | Builtin::CacheKeys(_)
+            | Builtin::IndexedDbOpen(_)
+            | Builtin::IndexedDbDeleteDatabase(_)
+            | Builtin::IndexedDbFactoryDatabases(_)
+            | Builtin::IndexedDbRequestDispatch(_)
+            | Builtin::IndexedDbTransactionComplete(_)
+            | Builtin::IndexedDbDatabaseCreateObjectStore(_)
+            | Builtin::IndexedDbDatabaseDeleteObjectStore(_)
+            | Builtin::IndexedDbDatabaseTransaction(_)
+            | Builtin::IndexedDbDatabaseClose(_)
+            | Builtin::IndexedDbTransactionObjectStore(_)
+            | Builtin::IndexedDbTransactionAbort(_)
+            | Builtin::IndexedDbObjectStorePut(_)
+            | Builtin::IndexedDbObjectStoreAdd(_)
+            | Builtin::IndexedDbObjectStoreGet(_)
+            | Builtin::IndexedDbObjectStoreDelete(_)
+            | Builtin::IndexedDbObjectStoreClear(_)
+            | Builtin::IndexedDbObjectStoreCount(_)
+            | Builtin::IndexedDbObjectStoreGetAll(_)
+            | Builtin::IndexedDbObjectStoreGetAllKeys(_)
+            | Builtin::IndexedDbNameListContains(_)
+            | Builtin::IndexedDbNameListItem(_)
+            | Builtin::FormDataAppend(_)
+            | Builtin::FormDataDelete(_)
+            | Builtin::FormDataGet(_)
+            | Builtin::FormDataGetAll(_)
+            | Builtin::FormDataHas(_)
+            | Builtin::FormDataSet(_)
+            | Builtin::FormDataKeys(_)
+            | Builtin::FormDataValues(_)
+            | Builtin::FormDataEntries(_)
+            | Builtin::FormDataForEach(_)) => {
+                self.call_builtin_cache_idb_formdata(builtin, arguments)
+            }
+            builtin @ (Builtin::BlobSlice(_)
+            | Builtin::BlobStream(_)
+            | Builtin::FileStream(_)
+            | Builtin::BlobText(_)
+            | Builtin::BlobUint8(_)
+            | Builtin::FileUint8(_)
+            | Builtin::RequestUint8(_)
+            | Builtin::ResponseUint8(_)
+            | Builtin::BlobBytes(_)
+            | Builtin::FileSlice(_)
+            | Builtin::FileText(_)
+            | Builtin::FileBytes(_)
+            | Builtin::NodeListItem(_)
+            | Builtin::NodeListForEach(_)
+            | Builtin::NodeListKeys(_)
+            | Builtin::NodeListValues(_)
+            | Builtin::NodeListEntries(_)
+            | Builtin::FileListItem(_)
+            | Builtin::CreateImageBitmap
+            | Builtin::WindowPostMessage
+            | Builtin::ReturnValue(_)
+            | Builtin::ElementAnimate(_)
+            | Builtin::ElementGetAnimations(_)
+            | Builtin::DocumentGetAnimations
+            | Builtin::ImageBitmapClose(_)
+            | Builtin::Btoa
+            | Builtin::Atob
+            | Builtin::StructuredClone
+            | Builtin::ClipboardReadText
+            | Builtin::ClipboardWriteText) => self.call_builtin_blob_nodelist(builtin, arguments),
+            builtin @ (Builtin::Fetch
+            | Builtin::CryptoGetRandomValues
+            | Builtin::CryptoRandomUuid
+            | Builtin::SubtleDigest
+            | Builtin::RequestClone(_)
+            | Builtin::RequestText(_)
+            | Builtin::RequestBytes(_)
+            | Builtin::RequestBlob(_)
+            | Builtin::RequestFormData(_)
+            | Builtin::HeadersAppend(_)
+            | Builtin::HeadersDelete(_)
+            | Builtin::HeadersGet(_)
+            | Builtin::HeadersHas(_)
+            | Builtin::HeadersKeys(_)
+            | Builtin::HeadersValues(_)
+            | Builtin::HeadersEntries(_)
+            | Builtin::HeadersForEach(_)
+            | Builtin::HeadersSet(_)) => self.call_builtin_fetch_crypto_headers(builtin, arguments),
+            builtin @ (Builtin::ResponseErrorConstructor
+            | Builtin::ResponseJsonConstructor
+            | Builtin::ResponseRedirectConstructor
+            | Builtin::ResponseClone(_)
+            | Builtin::ResponseText(_)
+            | Builtin::ResponseJson(_)
+            | Builtin::ResponseBytes(_)
+            | Builtin::ResponseBlob(_)
+            | Builtin::ResponseFormData(_)) => self.call_builtin_response(builtin, arguments),
+            builtin @ (Builtin::AbortControllerAbort(_)
+            | Builtin::ClipboardGetData(_)
+            | Builtin::ClipboardSetData(_)
+            | Builtin::ClipboardClearData(_)
+            | Builtin::ClipboardTypes(_)
+            | Builtin::ClipboardItems(_)
+            | Builtin::ClipboardItemString(_)
+            | Builtin::ClipboardItemFile(_)
+            | Builtin::ClipboardItemConstructor
+            | Builtin::ClipboardItemGetType(_)
+            | Builtin::ClipboardRead
+            | Builtin::ClipboardWrite
+            | Builtin::ClipboardWriteStep(_)
+            | Builtin::ClipboardWriteFailed(_)
+            | Builtin::CanvasGradientAddColorStop(_)
+            | Builtin::CanvasPatternSetTransform(_)
+            | Builtin::AbortSignalAbortWith(_)
+            | Builtin::AbortSignalFollow(_)
+            | Builtin::AbortSignalAbort
+            | Builtin::AbortSignalTimeout
+            | Builtin::AbortSignalAny
+            | Builtin::AbortSignalHasInstance
+            | Builtin::AbortSignalRemoveEventListener(_)
+            | Builtin::AbortSignalAddEventListener(_)
+            | Builtin::AbortSignalThrowIfAborted(_)
+            | Builtin::SetTimeout
+            | Builtin::SetInterval
+            | Builtin::QueueMicrotask
+            | Builtin::ClearTimeout
+            | Builtin::RequestAnimationFrame
+            | Builtin::CancelAnimationFrame
+            | Builtin::CeriInvoke
+            | Builtin::CeriListen
+            | Builtin::CeriUnlisten(_)
+            | Builtin::CeriEmit
+            | Builtin::CeriQuery) => self.call_builtin_abort_timers_ceri(builtin, arguments),
+            builtin @ (Builtin::ElementClick(_)
+            | Builtin::ElementAppendChild(_)
+            | Builtin::ElementAppend(_)
+            | Builtin::ElementPrepend(_)
+            | Builtin::ElementReplaceChildren(_)
+            | Builtin::ElementBefore(_)
+            | Builtin::ElementAfter(_)
+            | Builtin::ElementReplaceWith(_)
+            | Builtin::ElementInsertAdjacentHtml(_)) => {
+                self.call_builtin_element_tree(builtin, arguments)
+            }
+            builtin @ (Builtin::ElementInsertBefore(_)
+            | Builtin::ElementRemoveChild(_)
+            | Builtin::ElementRemove(_)
+            | Builtin::ElementHasChildNodes(_)
+            | Builtin::ElementCloneNode(_)
+            | Builtin::ElementSetAttribute(_)
+            | Builtin::ElementRemoveAttribute(_)
+            | Builtin::ElementGetAttribute(_)
+            | Builtin::ElementQuerySelector(_)
+            | Builtin::ElementQuerySelectorAll(_)
+            | Builtin::IteratorNext(_)
+            | Builtin::IteratorJoin(_)
+            | Builtin::ElementClassListAdd(_)
+            | Builtin::ElementClassListRemove(_)
+            | Builtin::ElementClassListContains(_)
+            | Builtin::ElementClassListToggle(_)
+            | Builtin::ElementClassListItem(_)
+            | Builtin::ElementClassListReplace(_)
+            | Builtin::ElementClassListForEach(_)
+            | Builtin::ElementClassListWalk(_)
+            | Builtin::ElementClassListSupports
+            | Builtin::ElementClassListToString(_)
+            | Builtin::StyleGetPropertyValue(_)
+            | Builtin::StyleSetProperty(_)
+            | Builtin::StyleRemoveProperty(_)) => {
+                self.call_builtin_element_dom_style(builtin, arguments)
+            }
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn call_builtin_document_wasm(
+        &mut self,
+        builtin: Builtin,
+        arguments: Vec<Value>,
+    ) -> Result<Value, ScriptError> {
+        match builtin {
             Builtin::DocumentGetElementById => {
                 let id = arguments
                     .first()
@@ -8861,6 +9130,17 @@ impl ScriptRuntime {
                 }
                 Ok(Value::Undefined)
             }
+            _ => unreachable!(),
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn call_builtin_worker_window(
+        &mut self,
+        builtin: Builtin,
+        arguments: Vec<Value>,
+    ) -> Result<Value, ScriptError> {
+        match builtin {
             Builtin::WorkerAddEventListener(worker) => {
                 let event = arguments
                     .first()
@@ -9085,6 +9365,17 @@ impl ScriptRuntime {
                 Ok(Value::Undefined)
             }
             Builtin::WindowGetSelection => Ok(Value::Selection(self.selection.clone())),
+            _ => unreachable!(),
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn call_builtin_text_canvas_storage(
+        &mut self,
+        builtin: Builtin,
+        arguments: Vec<Value>,
+    ) -> Result<Value, ScriptError> {
+        match builtin {
             Builtin::ElementSelect(handle) => {
                 let node = handle.id;
                 self.set_text_selection(node, 0, usize::MAX, SelectionDirection::None)?;
@@ -9239,7 +9530,12 @@ impl ScriptRuntime {
                     }
                     "webgl" | "experimental-webgl" | "webgl2" => {
                         let options = arguments.get(1).cloned().unwrap_or(Value::Undefined);
-                        self.webgl_get_context(Value::Element(handle.clone()), node, &kind, &options)
+                        self.webgl_get_context(
+                            Value::Element(handle.clone()),
+                            node,
+                            &kind,
+                            &options,
+                        )
                     }
                     _ => Ok(Value::Null),
                 }
@@ -9316,6 +9612,17 @@ impl ScriptRuntime {
                 storage.borrow_mut().values.clear();
                 Ok(Value::Undefined)
             }
+            _ => unreachable!(),
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn call_builtin_cache_idb_formdata(
+        &mut self,
+        builtin: Builtin,
+        arguments: Vec<Value>,
+    ) -> Result<Value, ScriptError> {
+        match builtin {
             Builtin::CacheStorageOpen(storage) => self.cache_storage_open(storage, &arguments),
             Builtin::CacheStorageHas(storage) => self.cache_storage_has(storage, &arguments),
             Builtin::CacheStorageDelete(storage) => self.cache_storage_delete(storage, &arguments),
@@ -9541,6 +9848,17 @@ impl ScriptRuntime {
                 }
                 Ok(Value::Undefined)
             }
+            _ => unreachable!(),
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn call_builtin_blob_nodelist(
+        &mut self,
+        builtin: Builtin,
+        arguments: Vec<Value>,
+    ) -> Result<Value, ScriptError> {
+        match builtin {
             Builtin::BlobSlice(blob) => {
                 let (start, end) = blob_slice_range(&arguments, blob.bytes.len() as i64)?;
                 let mime_type = arguments
@@ -9568,21 +9886,29 @@ impl ScriptRuntime {
                 self.fulfilled_promise(typed::uint8_array(file.bytes.clone())),
             )),
             Builtin::RequestUint8(request) => match self.consume_request_body(&request) {
-                Ok(body) => Ok(Value::Promise(self.fulfilled_promise(typed::uint8_array(body)))),
+                Ok(body) => Ok(Value::Promise(
+                    self.fulfilled_promise(typed::uint8_array(body)),
+                )),
                 Err(error) => Ok(Value::Promise(self.rejected_promise(error.message))),
             },
             Builtin::ResponseUint8(response) if Self::script_body(&response.stream).is_some() => {
                 let stream = Self::script_body(&response.stream).expect("checked above");
                 response.body.borrow_mut().disturbed = true;
-                self.collect_body(&stream, streams::BodyKind::Uint8, response.mime_type.clone())
+                self.collect_body(
+                    &stream,
+                    streams::BodyKind::Uint8,
+                    response.mime_type.clone(),
+                )
             }
             Builtin::ResponseUint8(response) => match self.consume_response_body(&response) {
-                Ok(body) => Ok(Value::Promise(self.fulfilled_promise(typed::uint8_array(body)))),
+                Ok(body) => Ok(Value::Promise(
+                    self.fulfilled_promise(typed::uint8_array(body)),
+                )),
                 Err(error) => Ok(Value::Promise(self.rejected_promise(error.message))),
             },
-            Builtin::BlobBytes(blob) => Ok(Value::Promise(
-                self.fulfilled_promise(Value::Bytes(Rc::new(RefCell::new(blob.bytes.clone().into())))),
-            )),
+            Builtin::BlobBytes(blob) => Ok(Value::Promise(self.fulfilled_promise(Value::Bytes(
+                Rc::new(RefCell::new(blob.bytes.clone().into())),
+            )))),
             Builtin::FileSlice(file) => {
                 let (start, end) = blob_slice_range(&arguments, file.bytes.len() as i64)?;
                 let mime_type = arguments
@@ -9601,9 +9927,9 @@ impl ScriptRuntime {
             Builtin::FileText(file) => Ok(Value::Promise(self.fulfilled_promise(Value::String(
                 String::from_utf8_lossy(&file.bytes).into_owned().into(),
             )))),
-            Builtin::FileBytes(file) => Ok(Value::Promise(
-                self.fulfilled_promise(Value::Bytes(Rc::new(RefCell::new(file.bytes.clone().into())))),
-            )),
+            Builtin::FileBytes(file) => Ok(Value::Promise(self.fulfilled_promise(Value::Bytes(
+                Rc::new(RefCell::new(file.bytes.clone().into())),
+            )))),
             Builtin::NodeListItem(nodes) => {
                 let index = arguments
                     .first()
@@ -9684,9 +10010,12 @@ impl ScriptRuntime {
             }
             // a string of bytes, one to a character, to base64 and back
             Builtin::Btoa => {
-                let text = self.coerce_string(arguments.first().cloned().unwrap_or(Value::Undefined))?;
-                let bytes: Option<Vec<u8>> =
-                    text.chars().map(|character| u8::try_from(character).ok()).collect();
+                let text =
+                    self.coerce_string(arguments.first().cloned().unwrap_or(Value::Undefined))?;
+                let bytes: Option<Vec<u8>> = text
+                    .chars()
+                    .map(|character| u8::try_from(character).ok())
+                    .collect();
                 match bytes {
                     Some(bytes) => Ok(Value::String(canvas::base64(&bytes).into())),
                     None => Err(self.throw_value(dom_exception(
@@ -9696,7 +10025,8 @@ impl ScriptRuntime {
                 }
             }
             Builtin::Atob => {
-                let text = self.coerce_string(arguments.first().cloned().unwrap_or(Value::Undefined))?;
+                let text =
+                    self.coerce_string(arguments.first().cloned().unwrap_or(Value::Undefined))?;
                 let mut data: String = text
                     .chars()
                     .filter(|character| !matches!(character, ' ' | '\t' | '\n' | '\u{c}' | '\r'))
@@ -9724,7 +10054,8 @@ impl ScriptRuntime {
             Builtin::StructuredClone => {
                 let transferred = self.transfer_buffers(arguments.get(1), true)?;
                 let value = arguments.first().unwrap_or(&Value::Undefined);
-                let copy = clone_payload(value, MAX_CLONE_BYTES).and_then(CloneValue::into_value)?;
+                let copy =
+                    clone_payload(value, MAX_CLONE_BYTES).and_then(CloneValue::into_value)?;
                 detach_buffers(transferred);
                 Ok(copy)
             }
@@ -9764,6 +10095,17 @@ impl ScriptRuntime {
                     )))),
                 }
             }
+            _ => unreachable!(),
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn call_builtin_fetch_crypto_headers(
+        &mut self,
+        builtin: Builtin,
+        arguments: Vec<Value>,
+    ) -> Result<Value, ScriptError> {
+        match builtin {
             Builtin::Fetch => Ok(Value::Promise(self.fetch(
                 &arguments,
                 Directive::Connect,
@@ -9988,6 +10330,17 @@ impl ScriptRuntime {
                 headers.values.insert(name, value);
                 Ok(Value::Undefined)
             }
+            _ => unreachable!(),
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn call_builtin_response(
+        &mut self,
+        builtin: Builtin,
+        arguments: Vec<Value>,
+    ) -> Result<Value, ScriptError> {
+        match builtin {
             Builtin::ResponseErrorConstructor => Ok(Value::Response(Rc::new(response_data(
                 String::new(),
                 0,
@@ -10105,7 +10458,11 @@ impl ScriptRuntime {
             Builtin::ResponseBytes(response) if Self::script_body(&response.stream).is_some() => {
                 let stream = Self::script_body(&response.stream).expect("checked above");
                 response.body.borrow_mut().disturbed = true;
-                self.collect_body(&stream, streams::BodyKind::Bytes, response.mime_type.clone())
+                self.collect_body(
+                    &stream,
+                    streams::BodyKind::Bytes,
+                    response.mime_type.clone(),
+                )
             }
             Builtin::ResponseBytes(response) => match self.consume_response_body(&response) {
                 Ok(body) => Ok(Value::Promise(
@@ -10137,6 +10494,17 @@ impl ScriptRuntime {
                     Err(error) => Ok(Value::Promise(self.rejected_promise(error.message))),
                 }
             }
+            _ => unreachable!(),
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn call_builtin_abort_timers_ceri(
+        &mut self,
+        builtin: Builtin,
+        arguments: Vec<Value>,
+    ) -> Result<Value, ScriptError> {
+        match builtin {
             Builtin::AbortControllerAbort(controller) => {
                 let reason = arguments.first().cloned().unwrap_or_else(abort_error_value);
                 let signal = controller.borrow().signal.clone();
@@ -10203,7 +10571,10 @@ impl ScriptRuntime {
                     };
                     if source.borrow().aborted {
                         let reason = source.borrow().reason.clone();
-                        self.abort_signal(signal.clone(), reason.unwrap_or_else(abort_error_value))?;
+                        self.abort_signal(
+                            signal.clone(),
+                            reason.unwrap_or_else(abort_error_value),
+                        )?;
                         break;
                     }
                     let follow =
@@ -10313,6 +10684,17 @@ impl ScriptRuntime {
                     self.fulfilled_promise(Value::String(response.into())),
                 ))
             }
+            _ => unreachable!(),
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn call_builtin_element_tree(
+        &mut self,
+        builtin: Builtin,
+        arguments: Vec<Value>,
+    ) -> Result<Value, ScriptError> {
+        match builtin {
             Builtin::ElementClick(handle) => {
                 self.click(handle.id, false)?;
                 Ok(Value::Undefined)
@@ -10448,6 +10830,17 @@ impl ScriptRuntime {
                 self.insert_node(parent, fragment, reference)?;
                 Ok(Value::Undefined)
             }
+            _ => unreachable!(),
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn call_builtin_element_dom_style(
+        &mut self,
+        builtin: Builtin,
+        arguments: Vec<Value>,
+    ) -> Result<Value, ScriptError> {
+        match builtin {
             Builtin::ElementInsertBefore(parent) => {
                 let child = self.node_argument(&arguments, 0, "insertBefore")?;
                 let reference = match arguments.get(1).map(Value::resolve) {
@@ -10712,6 +11105,7 @@ impl ScriptRuntime {
                 self.set_element_style_property(&handle, &name, String::new());
                 Ok(Value::String(previous.into()))
             }
+            _ => unreachable!(),
         }
     }
 
@@ -12496,6 +12890,10 @@ impl Value {
     fn fast_drop(self) {
         if self.is_copy() {
             std::mem::forget(self);
+            return;
+        }
+        if let Self::String(text) = self {
+            drop(text);
             return;
         }
         drop_value_slow(self);
@@ -14584,27 +14982,14 @@ fn runtime_array_property_index(property: &str) -> Option<usize> {
     (index < MAX_RUNTIME_ARRAY_LENGTH).then_some(index)
 }
 
-fn runtime_array_index(value: &Value) -> Result<usize, ScriptError> {
-    let number = value.number()?;
-    if !number.is_finite()
-        || number < 0.0
-        || number.fract() != 0.0
-        || number >= MAX_RUNTIME_ARRAY_LENGTH as f64
-    {
-        return Err(runtime_error(
-            "array index must be a non-negative integer within the deterministic limit",
-        ));
-    }
-    Ok(number as usize)
-}
-
 // why a write to an array element is refused: a frozen array keeps every element, and one
 // closed to extension takes no new ones
 fn array_write_refusal(array: &ArrayHandle, index: usize) -> Option<String> {
     let array = array.borrow();
     let present = array
         .get(index)
-        .is_some_and(|value| !matches!(value, Value::Uninitialized));
+        .is_some_and(|value| !matches!(value, Value::Uninitialized))
+        || (array.is_sparse() && array.own(&index.to_string()).is_some());
     match array.integrity() {
         Integrity::Frozen => Some(format!(
             "Cannot assign to read only property '{index}' of object '[object Array]'"
@@ -14612,7 +14997,7 @@ fn array_write_refusal(array: &ArrayHandle, index: usize) -> Option<String> {
         Integrity::Sealed | Integrity::Closed if !present => Some(format!(
             "Cannot add property {index}, object is not extensible"
         )),
-        _ if array.fixed_length() && index >= array.len() => Some(format!(
+        _ if array.fixed_length() && index >= array.logical_len() => Some(format!(
             "Cannot add property {index}, the array's length is read-only"
         )),
         _ => None,
@@ -14632,23 +15017,39 @@ fn set_array_element_unchecked(
     index: usize,
     value: Value,
 ) -> Result<(), ScriptError> {
-    if index >= MAX_RUNTIME_ARRAY_LENGTH {
+    if index >= u32::MAX as usize {
         return Err(runtime_error(
-            "array index exceeds the deterministic length limit",
+            "array index must be a non-negative integer less than 2^32 - 1",
         ));
     }
     let mut array = array.borrow_mut();
-    if index >= array.len() {
-        array.resize(index + 1, Value::Uninitialized);
+    if index < array.values.len() {
+        array.values[index] = value;
+        return Ok(());
     }
-    array[index] = value;
+    if !array.is_sparse()
+        && index < MAX_RUNTIME_ARRAY_LENGTH
+        && index <= array.values.len().saturating_add(SPARSE_ARRAY_GAP)
+    {
+        array.values.resize(index + 1, Value::Uninitialized);
+        array.values[index] = value;
+        return Ok(());
+    }
+    let next_len = array.logical_len().max(index + 1) as u32;
+    let key = index.to_string();
+    let extra = array.extra_mut();
+    extra.sparse_len = Some(next_len);
+    match extra.properties.iter_mut().find(|(name, _)| *name == key) {
+        Some((_, slot)) => *slot = object::Property::data(value),
+        None => extra.properties.push((key, object::Property::data(value))),
+    }
     Ok(())
 }
 
 fn set_array_length(array: &ArrayHandle, value: Value) -> Result<(), ScriptError> {
     let (length, integrity, fixed) = {
         let array = array.borrow();
-        (array.len(), array.integrity(), array.fixed_length())
+        (array.logical_len(), array.integrity(), array.fixed_length())
     };
     if fixed && value.number().ok() != Some(length as f64) {
         return Err(runtime_error(
@@ -14670,14 +15071,8 @@ fn set_array_length(array: &ArrayHandle, value: Value) -> Result<(), ScriptError
         ));
     }
     let number = value.number()?;
-    if !number.is_finite()
-        || number < 0.0
-        || number.fract() != 0.0
-        || number > MAX_RUNTIME_ARRAY_LENGTH as f64
-    {
-        return Err(runtime_error(
-            "array length must be a non-negative integer within the deterministic limit",
-        ));
+    if !number.is_finite() || number < 0.0 || number.fract() != 0.0 || number > u32::MAX as f64 {
+        return Err(runtime_error("Invalid array length"));
     }
     let wanted = number as usize;
     let mut array = array.borrow_mut();
@@ -14692,13 +15087,25 @@ fn set_array_length(array: &ArrayHandle, value: Value) -> Result<(), ScriptError
         })
         .filter_map(|(name, _)| object::array_index(name))
         .max();
-    let length = kept.map_or(wanted, |index| index as usize + 1);
+    let final_len = kept.map_or(wanted, |index| index as usize + 1);
     if let Some(extra) = array.extra.as_mut() {
         extra.properties.retain(|(name, _)| {
-            object::array_index(name).is_none_or(|index| (index as usize) < length)
+            object::array_index(name).is_none_or(|index| (index as usize) < final_len)
         });
     }
-    array.resize(length, Value::Uninitialized);
+    if final_len <= array.values.len() {
+        array.values.truncate(final_len);
+        if let Some(extra) = array.extra.as_mut() {
+            extra.sparse_len = None;
+        }
+    } else if !array.is_sparse()
+        && final_len <= MAX_RUNTIME_ARRAY_LENGTH
+        && final_len <= array.values.len().saturating_add(SPARSE_ARRAY_GAP)
+    {
+        array.values.resize(final_len, Value::Uninitialized);
+    } else {
+        array.extra_mut().sparse_len = Some(final_len as u32);
+    }
     if kept.is_some() {
         return Err(runtime_error(
             "Cannot delete a non-configurable element while shortening the array",
@@ -16205,7 +16612,11 @@ fn sha512_digest(data: &[u8], initial_state: [u64; 8], output_words: usize) -> V
 
 #[inline(never)]
 fn drop_value_slow(value: Value) {
-    drop(value);
+    match value {
+        Value::String(text) => drop(text),
+        Value::Element(element) => drop(element),
+        other => drop(other),
+    }
 }
 
 #[inline]
@@ -16774,6 +17185,7 @@ impl ScriptRuntime {
             host_runtime_info: _,
             bridge,
             module_cache,
+            module_errors,
             import_metas,
             workers,
             worker_sender: _,
@@ -16989,6 +17401,9 @@ impl ScriptRuntime {
             if let Some(object) = namespace.object.borrow().as_ref() {
                 tracer.trace_value(object);
             }
+        }
+        for error in module_errors.values() {
+            tracer.trace_value(error);
         }
         for meta in import_metas.values() {
             tracer.mark_object(meta.clone());

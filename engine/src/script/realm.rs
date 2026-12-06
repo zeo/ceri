@@ -2784,7 +2784,7 @@ impl ScriptRuntime {
                 let integrity = array.borrow().integrity();
                 if key == "length" {
                     Some(Property {
-                        slot: Slot::Data(Value::Number(array.borrow().len() as f64)),
+                        slot: Slot::Data(Value::Number(array.borrow().logical_len() as f64)),
                         enumerable: false,
                         writable: integrity != super::Integrity::Frozen
                             && !array.borrow().fixed_length(),
@@ -5566,21 +5566,28 @@ impl ScriptRuntime {
                 Ok(wrapped)
             }
             Native::ArrayConstructor => {
+                let mut sparse_len = None;
                 let values = if let [Value::Number(length)] = arguments.as_slice() {
                     let length = *length;
                     if length < 0.0 || length.fract() != 0.0 || length > 4_294_967_295.0 {
                         return Err(self.range_error("Invalid array length"));
                     }
-                    if length > MAX_RUNTIME_ARRAY_LENGTH as f64 {
-                        return Err(
-                            self.range_error("array exceeds the deterministic length limit")
-                        );
+                    let count = length as usize;
+                    if count > MAX_RUNTIME_ARRAY_LENGTH || count > super::SPARSE_ARRAY_GAP {
+                        sparse_len = Some(count as u32);
+                        Vec::new()
+                    } else {
+                        vec![Value::Uninitialized; count]
                     }
-                    vec![Value::Uninitialized; length as usize]
                 } else {
                     arguments
                 };
                 let array = Self::new_array(values);
+                if let Some(len) = sparse_len
+                    && let Value::Array(handle) = &array
+                {
+                    handle.borrow_mut().extra_mut().sparse_len = Some(len);
+                }
                 if (subclass || self.active_realm != 0)
                     && let Value::Array(handle) = &array
                 {
@@ -5759,7 +5766,7 @@ impl ScriptRuntime {
         }
         let index = array_index(&key).map(|index| index as usize);
         if let Some(index) = index
-            && index >= array.borrow().len()
+            && index >= array.borrow().logical_len()
             && (array.borrow().fixed_length()
                 || array.borrow().integrity() == super::Integrity::Frozen)
         {
@@ -5864,15 +5871,17 @@ impl ScriptRuntime {
                 set_array_element_unchecked(array, index, value)
             }
             (Some(index), false) => {
-                if index >= MAX_RUNTIME_ARRAY_LENGTH {
-                    return Err(
-                        self.range_error("array index exceeds the deterministic length limit")
-                    );
+                if index < data.values.len() {
+                    data.values[index] = Value::Uninitialized;
+                } else if !data.is_sparse()
+                    && index < MAX_RUNTIME_ARRAY_LENGTH
+                    && index <= data.values.len().saturating_add(super::SPARSE_ARRAY_GAP)
+                {
+                    data.values.resize(index + 1, Value::Uninitialized);
+                } else {
+                    let next_len = data.logical_len().max(index + 1) as u32;
+                    data.extra_mut().sparse_len = Some(next_len);
                 }
-                if index >= data.len() {
-                    data.resize(index + 1, Value::Uninitialized);
-                }
-                data[index] = Value::Uninitialized;
                 let props = &mut data.extra_mut().properties;
                 match props.iter_mut().find(|(name, _)| *name == key) {
                     Some((_, slot)) => *slot = property,

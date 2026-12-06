@@ -369,6 +369,13 @@ impl<'a> Parser<'a> {
         })
     }
 
+    fn bump(&mut self) -> Result<(), ScriptError> {
+        self.fill(0)?;
+        self.previous_end = self.tokens[self.position].end;
+        self.position += 1;
+        Ok(())
+    }
+
     fn advance(&mut self) -> Result<Token, ScriptError> {
         self.fill(0)?;
         let token = self.tokens[self.position].clone();
@@ -400,16 +407,16 @@ impl<'a> Parser<'a> {
 
     fn eat_punct(&mut self, punct: &str) -> Result<bool, ScriptError> {
         if self.is_punct(punct)? {
-            self.advance()?;
+            self.bump()?;
             Ok(true)
         } else {
             Ok(false)
         }
     }
 
-    fn expect_punct(&mut self, punct: &str) -> Result<Token, ScriptError> {
+    fn expect_punct(&mut self, punct: &str) -> Result<(), ScriptError> {
         if self.is_punct(punct)? {
-            self.advance()
+            self.bump()
         } else {
             let found = self.describe_current()?;
             Err(self.error_here(format!("expected {punct} but found {found}")))
@@ -417,11 +424,11 @@ impl<'a> Parser<'a> {
     }
 
     fn describe_current(&mut self) -> Result<String, ScriptError> {
-        Ok(match self.peek_kind()? {
+        Ok(match &self.peek()?.kind {
             TokenKind::Eof => "end of input".to_string(),
-            TokenKind::Identifier(name) | TokenKind::EscapedIdentifier(name) => name,
+            TokenKind::Identifier(name) | TokenKind::EscapedIdentifier(name) => name.clone(),
             TokenKind::PrivateName(name) => format!("#{name}"),
-            TokenKind::Punct(punct) => punct.to_string(),
+            TokenKind::Punct(punct) => (*punct).to_string(),
             TokenKind::Number(value) => value.to_string(),
             TokenKind::BigInt(digits) => format!("{digits}n"),
             TokenKind::String(_) => "a string".to_string(),
@@ -440,7 +447,7 @@ impl<'a> Parser<'a> {
 
     fn eat_word(&mut self, word: &str) -> Result<bool, ScriptError> {
         if self.is_word(word)? {
-            self.advance()?;
+            self.bump()?;
             Ok(true)
         } else {
             Ok(false)
@@ -492,9 +499,10 @@ impl<'a> Parser<'a> {
     }
 
     fn is_binding_identifier(&mut self) -> Result<bool, ScriptError> {
-        Ok(match self.peek_kind()? {
+        self.fill(0)?;
+        Ok(match &self.tokens[self.position].kind {
             TokenKind::Identifier(name) | TokenKind::EscapedIdentifier(name) => {
-                !self.is_reserved(&name)
+                !self.is_reserved(name)
             }
             _ => false,
         })
@@ -511,31 +519,39 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_binding_identifier(&mut self) -> Result<Name, ScriptError> {
-        match self.peek_kind()? {
+        self.fill(0)?;
+        let found: Option<Name> = match &self.tokens[self.position].kind {
             TokenKind::Identifier(name) | TokenKind::EscapedIdentifier(name)
-                if !self.is_reserved(&name) =>
+                if !self.is_reserved(name) =>
             {
-                self.advance()?;
-                Ok(name.into())
+                Some(name.as_str().into())
             }
-            _ => {
-                let found = self.describe_current()?;
-                Err(self.error_here(format!("expected an identifier but found {found}")))
-            }
+            _ => None,
+        };
+        if let Some(name) = found {
+            self.bump()?;
+            Ok(name)
+        } else {
+            let found = self.describe_current()?;
+            Err(self.error_here(format!("expected an identifier but found {found}")))
         }
     }
 
     // any identifier name, keywords included, as property names allow
     fn parse_identifier_name(&mut self) -> Result<Name, ScriptError> {
-        match self.peek_kind()? {
+        self.fill(0)?;
+        let found: Option<Name> = match &self.tokens[self.position].kind {
             TokenKind::Identifier(name) | TokenKind::EscapedIdentifier(name) => {
-                self.advance()?;
-                Ok(name.into())
+                Some(name.as_str().into())
             }
-            _ => {
-                let found = self.describe_current()?;
-                Err(self.error_here(format!("expected a property name but found {found}")))
-            }
+            _ => None,
+        };
+        if let Some(name) = found {
+            self.bump()?;
+            Ok(name)
+        } else {
+            let found = self.describe_current()?;
+            Err(self.error_here(format!("expected a property name but found {found}")))
         }
     }
 
@@ -555,7 +571,7 @@ impl<'a> Parser<'a> {
                 break;
             }
             if in_prologue {
-                if let TokenKind::String(value) = self.peek_kind()? {
+                if matches!(self.peek()?.kind, TokenKind::String(_)) {
                     let start = self.peek()?.start;
                     let end = self.peek()?.end;
                     let tok_strict_err = self.peek()?.strict_error;
@@ -581,7 +597,6 @@ impl<'a> Parser<'a> {
                                 });
                             }
                         }
-                        let _ = value;
                     } else {
                         in_prologue = false;
                     }
@@ -729,7 +744,7 @@ impl<'a> Parser<'a> {
                 self.parse_function_declaration(start, true)?,
             ));
         }
-        if self.is_word("class")? {
+        if self.is_word("class")? || self.is_punct("@")? {
             let class = self.parse_class(true)?;
             return Ok(Stmt::Class(class));
         }
@@ -865,201 +880,238 @@ impl<'a> Parser<'a> {
         allow_sloppy_function: bool,
         allow_labelled_function: bool,
     ) -> Result<Stmt, ScriptError> {
-        let kind = self.peek_kind()?;
-        match kind {
-            TokenKind::Punct("{") => {
-                self.advance()?;
+        self.fill(0)?;
+        enum StmtDispatch {
+            Block,
+            Empty,
+            Var,
+            If,
+            For,
+            While,
+            Do,
+            Switch,
+            Break,
+            Continue,
+            Return,
+            Throw,
+            Try,
+            Debugger,
+            With,
+            Function,
+            Async,
+            ForbiddenDecl(&'static str),
+            Let,
+            MaybeLabel,
+            Expr,
+        }
+        let dispatch = match &self.tokens[self.position].kind {
+            TokenKind::Punct("{") => StmtDispatch::Block,
+            TokenKind::Punct(";") => StmtDispatch::Empty,
+            TokenKind::Identifier(word) => match word.as_str() {
+                "var" => StmtDispatch::Var,
+                "if" => StmtDispatch::If,
+                "for" => StmtDispatch::For,
+                "while" => StmtDispatch::While,
+                "do" => StmtDispatch::Do,
+                "switch" => StmtDispatch::Switch,
+                "break" => StmtDispatch::Break,
+                "continue" => StmtDispatch::Continue,
+                "return" => StmtDispatch::Return,
+                "throw" => StmtDispatch::Throw,
+                "try" => StmtDispatch::Try,
+                "debugger" => StmtDispatch::Debugger,
+                "with" => StmtDispatch::With,
+                "function" => StmtDispatch::Function,
+                "async" => StmtDispatch::Async,
+                "class" => StmtDispatch::ForbiddenDecl("class"),
+                "const" => StmtDispatch::ForbiddenDecl("const"),
+                "let" => StmtDispatch::Let,
+                _ => StmtDispatch::MaybeLabel,
+            },
+            TokenKind::EscapedIdentifier(_) => StmtDispatch::MaybeLabel,
+            _ => StmtDispatch::Expr,
+        };
+        match dispatch {
+            StmtDispatch::Block => {
+                self.bump()?;
                 let body = self.parse_block_body()?;
                 Ok(Stmt::Block(body))
             }
-            TokenKind::Punct(";") => {
-                self.advance()?;
+            StmtDispatch::Empty => {
+                self.bump()?;
                 Ok(Stmt::Empty)
             }
-            TokenKind::Identifier(word) => match word.as_str() {
-                "var" => {
-                    self.advance()?;
-                    let declarators = self.parse_declarators(DeclarationKind::Var, true)?;
-                    self.consume_semicolon()?;
-                    Ok(Stmt::Declaration {
-                        kind: DeclarationKind::Var,
-                        declarators,
-                    })
-                }
-                "if" => self.parse_if(),
-                "for" => self.parse_for(),
-                "while" => {
-                    self.advance()?;
-                    self.expect_punct("(")?;
-                    let test = self.parse_expression(true)?;
-                    self.expect_punct(")")?;
-                    let body = Box::new(self.parse_statement()?);
-                    Ok(Stmt::While { test, body })
-                }
-                "do" => {
-                    self.advance()?;
-                    let body = Box::new(self.parse_statement()?);
-                    self.expect_word("while")?;
-                    self.expect_punct("(")?;
-                    let test = self.parse_expression(true)?;
-                    self.expect_punct(")")?;
-                    // the semicolon after do-while is always optional
-                    self.eat_punct(";")?;
-                    Ok(Stmt::DoWhile { body, test })
-                }
-                "switch" => self.parse_switch(),
-                "break" | "continue" => {
-                    self.advance()?;
-                    let label =
-                        if !self.newline_before_current()? && self.is_binding_identifier()? {
-                            Some(self.parse_binding_identifier()?)
-                        } else {
-                            None
-                        };
-                    self.consume_semicolon()?;
-                    Ok(if word == "break" {
-                        Stmt::Break(label)
-                    } else {
-                        Stmt::Continue(label)
-                    })
-                }
-                "return" => {
-                    if !self.context.in_function {
-                        return Err(self.error_here("return is only valid inside a function"));
-                    }
-                    self.advance()?;
-                    let argument = if self.is_punct(";")?
-                        || self.is_punct("}")?
-                        || self.at_eof()?
-                        || self.newline_before_current()?
-                    {
-                        None
-                    } else {
-                        Some(self.parse_expression(true)?)
-                    };
-                    self.consume_semicolon()?;
-                    Ok(Stmt::Return(argument))
-                }
-                "throw" => {
-                    self.advance()?;
-                    if self.newline_before_current()? {
-                        return Err(self.error_here("a newline cannot follow throw"));
-                    }
-                    let argument = self.parse_expression(true)?;
-                    self.consume_semicolon()?;
-                    Ok(Stmt::Throw(argument))
-                }
-                "try" => self.parse_try(),
-                "debugger" => {
-                    self.advance()?;
-                    self.consume_semicolon()?;
-                    Ok(Stmt::Debugger)
-                }
-                "with" => {
-                    if self.context.strict {
-                        return Err(
-                            self.error_here("strict mode code may not contain with statements")
-                        );
-                    }
-                    self.advance()?;
-                    self.expect_punct("(")?;
-                    let object = self.parse_expression(true)?;
-                    self.expect_punct(")")?;
-                    let body_start = self.offset()?;
-                    let async_function = self.is_word("async")?
-                        && matches!(&self.peek_at(1)?.kind, TokenKind::Identifier(word) if word == "function")
-                        && !self.peek_at(1)?.newline_before;
-                    let body = self.parse_statement()?;
-                    // a declaration cannot be the body of a with statement
-                    let mut labelled = &body;
-                    while let Stmt::Labeled { body, .. } = labelled {
-                        labelled = body;
-                    }
-                    let declaration = async_function
-                        || match labelled {
-                            Stmt::Function(_) | Stmt::Class(_) => true,
-                            Stmt::Declaration { kind, .. } => *kind != DeclarationKind::Var,
-                            _ => false,
-                        };
-                    if declaration {
-                        return Err(ScriptError {
-                            offset: body_start,
-                            message: "a declaration cannot be the body of a with statement"
-                                .to_string(),
-                            name: "SyntaxError".to_string(),
-                        });
-                    }
-                    Ok(Stmt::With {
-                        object,
-                        body: Box::new(body),
-                    })
-                }
-                "function" => {
-                    if !allow_sloppy_function
-                        || self.context.strict
-                        || matches!(self.peek_punct_at(1)?, Some("*"))
-                    {
-                        return Err(self.error_here("a function declaration cannot appear here"));
-                    }
-                    let start = self.offset()?;
-                    self.advance()?;
-                    Ok(Stmt::Function(
-                        self.parse_function_declaration(start, false)?,
-                    ))
-                }
-                "async" if self.is_word_at(1, "function")? && !self.peek_at(1)?.newline_before => {
-                    Err(self.error_here("an async function declaration cannot appear here"))
-                }
-                "class" | "const" => {
-                    Err(self.error_here(format!("a {word} declaration cannot appear here")))
-                }
-                "let"
-                    if matches!(self.peek_punct_at(1)?, Some("["))
-                        || (!self.peek_at(1)?.newline_before && self.is_let_declaration()?) =>
-                {
-                    Err(self.error_here("a let declaration cannot appear here"))
-                }
-                _ if matches!(self.peek_punct_at(1)?, Some(":")) && !self.is_reserved(&word) => {
-                    let label: Name = word.into();
-                    if self.labels.contains(&label) {
-                        return Err(
-                            self.error_here(format!("label '{label}' has already been declared"))
-                        );
-                    }
-                    self.advance()?;
-                    self.advance()?;
-                    self.labels.push(label.clone());
-                    let body =
-                        self.parse_statement_in(allow_labelled_function, allow_labelled_function);
-                    self.labels.pop();
-                    Ok(Stmt::Labeled {
-                        label,
-                        body: Box::new(body?),
-                    })
-                }
-                _ => self.parse_expression_statement(),
-            },
-            TokenKind::EscapedIdentifier(word)
-                if matches!(self.peek_punct_at(1)?, Some(":")) && !self.is_reserved(&word) =>
-            {
-                let label: Name = word.into();
-                if self.labels.contains(&label) {
-                    return Err(
-                        self.error_here(format!("label '{label}' has already been declared"))
-                    );
-                }
-                self.advance()?;
-                self.advance()?;
-                self.labels.push(label.clone());
-                let body =
-                    self.parse_statement_in(allow_labelled_function, allow_labelled_function);
-                self.labels.pop();
-                Ok(Stmt::Labeled {
-                    label,
-                    body: Box::new(body?),
+            StmtDispatch::Var => {
+                self.bump()?;
+                let declarators = self.parse_declarators(DeclarationKind::Var, true)?;
+                self.consume_semicolon()?;
+                Ok(Stmt::Declaration {
+                    kind: DeclarationKind::Var,
+                    declarators,
                 })
             }
-            _ => self.parse_expression_statement(),
+            StmtDispatch::If => self.parse_if(),
+            StmtDispatch::For => self.parse_for(),
+            StmtDispatch::While => {
+                self.bump()?;
+                self.expect_punct("(")?;
+                let test = self.parse_expression(true)?;
+                self.expect_punct(")")?;
+                let body = Box::new(self.parse_statement()?);
+                Ok(Stmt::While { test, body })
+            }
+            StmtDispatch::Do => {
+                self.bump()?;
+                let body = Box::new(self.parse_statement()?);
+                self.expect_word("while")?;
+                self.expect_punct("(")?;
+                let test = self.parse_expression(true)?;
+                self.expect_punct(")")?;
+                // the semicolon after do-while is always optional
+                self.eat_punct(";")?;
+                Ok(Stmt::DoWhile { body, test })
+            }
+            StmtDispatch::Switch => self.parse_switch(),
+            StmtDispatch::Break | StmtDispatch::Continue => {
+                let is_break = matches!(dispatch, StmtDispatch::Break);
+                self.bump()?;
+                let label = if !self.newline_before_current()? && self.is_binding_identifier()? {
+                    Some(self.parse_binding_identifier()?)
+                } else {
+                    None
+                };
+                self.consume_semicolon()?;
+                Ok(if is_break {
+                    Stmt::Break(label)
+                } else {
+                    Stmt::Continue(label)
+                })
+            }
+            StmtDispatch::Return => {
+                if !self.context.in_function {
+                    return Err(self.error_here("return is only valid inside a function"));
+                }
+                self.bump()?;
+                let argument = if self.is_punct(";")?
+                    || self.is_punct("}")?
+                    || self.at_eof()?
+                    || self.newline_before_current()?
+                {
+                    None
+                } else {
+                    Some(self.parse_expression(true)?)
+                };
+                self.consume_semicolon()?;
+                Ok(Stmt::Return(argument))
+            }
+            StmtDispatch::Throw => {
+                self.bump()?;
+                if self.newline_before_current()? {
+                    return Err(self.error_here("a newline cannot follow throw"));
+                }
+                let argument = self.parse_expression(true)?;
+                self.consume_semicolon()?;
+                Ok(Stmt::Throw(argument))
+            }
+            StmtDispatch::Try => self.parse_try(),
+            StmtDispatch::Debugger => {
+                self.bump()?;
+                self.consume_semicolon()?;
+                Ok(Stmt::Debugger)
+            }
+            StmtDispatch::With => {
+                if self.context.strict {
+                    return Err(self.error_here("strict mode code may not contain with statements"));
+                }
+                self.bump()?;
+                self.expect_punct("(")?;
+                let object = self.parse_expression(true)?;
+                self.expect_punct(")")?;
+                let body_start = self.offset()?;
+                let async_function = self.is_word("async")?
+                    && matches!(&self.peek_at(1)?.kind, TokenKind::Identifier(word) if word == "function")
+                    && !self.peek_at(1)?.newline_before;
+                let body = self.parse_statement()?;
+                // a declaration cannot be the body of a with statement
+                let mut labelled = &body;
+                while let Stmt::Labeled { body, .. } = labelled {
+                    labelled = body;
+                }
+                let declaration = async_function
+                    || match labelled {
+                        Stmt::Function(_) | Stmt::Class(_) => true,
+                        Stmt::Declaration { kind, .. } => *kind != DeclarationKind::Var,
+                        _ => false,
+                    };
+                if declaration {
+                    return Err(ScriptError {
+                        offset: body_start,
+                        message: "a declaration cannot be the body of a with statement".to_string(),
+                        name: "SyntaxError".to_string(),
+                    });
+                }
+                Ok(Stmt::With {
+                    object,
+                    body: Box::new(body),
+                })
+            }
+            StmtDispatch::Function => {
+                if !allow_sloppy_function
+                    || self.context.strict
+                    || matches!(self.peek_punct_at(1)?, Some("*"))
+                {
+                    return Err(self.error_here("a function declaration cannot appear here"));
+                }
+                let start = self.offset()?;
+                self.bump()?;
+                Ok(Stmt::Function(
+                    self.parse_function_declaration(start, false)?,
+                ))
+            }
+            StmtDispatch::Async
+                if self.is_word_at(1, "function")? && !self.peek_at(1)?.newline_before =>
+            {
+                Err(self.error_here("an async function declaration cannot appear here"))
+            }
+            StmtDispatch::ForbiddenDecl(word) => {
+                Err(self.error_here(format!("a {word} declaration cannot appear here")))
+            }
+            StmtDispatch::Let
+                if matches!(self.peek_punct_at(1)?, Some("["))
+                    || (!self.peek_at(1)?.newline_before && self.is_let_declaration()?) =>
+            {
+                Err(self.error_here("a let declaration cannot appear here"))
+            }
+            StmtDispatch::Async | StmtDispatch::Let | StmtDispatch::MaybeLabel => {
+                if matches!(self.peek_punct_at(1)?, Some(":")) {
+                    let label: Option<Name> = match &self.tokens[self.position].kind {
+                        TokenKind::Identifier(word) | TokenKind::EscapedIdentifier(word)
+                            if !self.is_reserved(word) =>
+                        {
+                            Some(word.as_str().into())
+                        }
+                        _ => None,
+                    };
+                    if let Some(label) = label {
+                        if self.labels.contains(&label) {
+                            return Err(self
+                                .error_here(format!("label '{label}' has already been declared")));
+                        }
+                        self.bump()?;
+                        self.bump()?;
+                        self.labels.push(label.clone());
+                        let body = self
+                            .parse_statement_in(allow_labelled_function, allow_labelled_function);
+                        self.labels.pop();
+                        return Ok(Stmt::Labeled {
+                            label,
+                            body: Box::new(body?),
+                        });
+                    }
+                }
+                self.parse_expression_statement()
+            }
+            StmtDispatch::Expr => self.parse_expression_statement(),
         }
     }
 
@@ -2449,36 +2501,96 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_primary(&mut self) -> Result<Expr, ScriptError> {
-        let token = self.peek()?.clone();
+        self.fill(0)?;
+        let token = &self.tokens[self.position];
+        let token_start = token.start;
+        let token_newline = token.newline_before;
         if self.context.strict
             && let Some(message) = token.strict_error
         {
             return Err(ScriptError {
-                offset: token.start,
+                offset: token_start,
                 message: message.to_string(),
                 name: "SyntaxError".to_string(),
             });
         }
-        match token.kind {
-            TokenKind::Number(value) => {
-                self.advance()?;
-                Ok(Expr::Number(value))
+        enum PrimaryHead {
+            Done(Expr),
+            Template,
+            RegexRescan,
+            Paren,
+            Array,
+            Object,
+            Class,
+            Function,
+            AsyncCheck,
+            Unexpected,
+        }
+        let head = match &token.kind {
+            TokenKind::Number(value) => PrimaryHead::Done(Expr::Number(*value)),
+            TokenKind::BigInt(digits) => PrimaryHead::Done(Expr::BigInt(digits.clone())),
+            TokenKind::String(value) => PrimaryHead::Done(Expr::String(value.as_str().into())),
+            TokenKind::Template { .. } => PrimaryHead::Template,
+            // a rewound arrow attempt can leave the rescanned literal in the buffer
+            TokenKind::Regex { pattern, flags } => {
+                let pattern = pattern.clone();
+                let flags = flags.clone();
+                self.bump()?;
+                super::pattern::validate(&pattern, &flags)
+                    .map_err(|message| self.error_here(message))?;
+                return Ok(Expr::Regex {
+                    pattern: pattern.into(),
+                    flags: flags.into(),
+                });
             }
-            TokenKind::BigInt(digits) => {
-                self.advance()?;
-                Ok(Expr::BigInt(digits))
+            TokenKind::Punct("/" | "/=") => PrimaryHead::RegexRescan,
+            TokenKind::Punct("(") => PrimaryHead::Paren,
+            TokenKind::Punct("[") => PrimaryHead::Array,
+            TokenKind::Punct("{") => PrimaryHead::Object,
+            TokenKind::Punct("@") => PrimaryHead::Class,
+            TokenKind::Identifier(word) => match word.as_str() {
+                "this" => PrimaryHead::Done(Expr::This),
+                "null" => PrimaryHead::Done(Expr::Null),
+                "true" => PrimaryHead::Done(Expr::Bool(true)),
+                "false" => PrimaryHead::Done(Expr::Bool(false)),
+                "function" => PrimaryHead::Function,
+                "async" => PrimaryHead::AsyncCheck,
+                "class" => PrimaryHead::Class,
+                word if self.is_reserved(word) => {
+                    let message = format!("unexpected keyword {word}");
+                    return Err(self.error_here(message));
+                }
+                word => {
+                    if self.context.disallow_arguments && word == "arguments" {
+                        return Err(self.error_here("arguments is not valid here"));
+                    }
+                    PrimaryHead::Done(Expr::Identifier(word.into()))
+                }
+            },
+            TokenKind::EscapedIdentifier(word) => {
+                if self.is_reserved(word) {
+                    let message = format!("unexpected escaped keyword {word}");
+                    return Err(self.error_here(message));
+                }
+                if self.context.disallow_arguments && word == "arguments" {
+                    return Err(self.error_here("arguments is not valid here"));
+                }
+                PrimaryHead::Done(Expr::Identifier(word.as_str().into()))
             }
-            TokenKind::String(value) => {
-                self.advance()?;
-                Ok(Expr::String(value.into()))
+            _ => PrimaryHead::Unexpected,
+        };
+        match head {
+            PrimaryHead::Done(expr) => {
+                self.bump()?;
+                Ok(expr)
             }
-            TokenKind::Template { .. } => {
+            PrimaryHead::Template => {
                 let (cooked, _, expressions) = self.parse_template_parts()?;
                 let quasis = cooked
                     .into_iter()
                     .map(|text| {
                         text.ok_or_else(|| ScriptError {
-                            offset: token.start,
+                            offset: token_start,
                             message: "invalid escape in template".to_string(),
                             name: "SyntaxError".to_string(),
                         })
@@ -2489,21 +2601,11 @@ impl<'a> Parser<'a> {
                     expressions,
                 })
             }
-            // a rewound arrow attempt can leave the rescanned literal in the buffer
-            TokenKind::Regex { pattern, flags } => {
-                self.advance()?;
-                super::pattern::validate(&pattern, &flags)
-                    .map_err(|message| self.error_here(message))?;
-                Ok(Expr::Regex {
-                    pattern: pattern.into(),
-                    flags: flags.into(),
-                })
-            }
-            TokenKind::Punct("/" | "/=") => {
+            PrimaryHead::RegexRescan => {
                 self.tokens.truncate(self.position);
-                let regex = self.lexer.rescan_regex(token.start)?;
+                let regex = self.lexer.rescan_regex(token_start)?;
                 self.tokens.push(Token {
-                    newline_before: token.newline_before,
+                    newline_before: token_newline,
                     ..regex
                 });
                 let TokenKind::Regex { pattern, flags } = self.advance()?.kind else {
@@ -2516,59 +2618,30 @@ impl<'a> Parser<'a> {
                     flags: flags.into(),
                 })
             }
-            TokenKind::Punct("(") => {
-                self.advance()?;
+            PrimaryHead::Paren => {
+                self.bump()?;
                 let expression = self.parse_expression(true)?;
                 self.expect_punct(")")?;
                 Ok(expression)
             }
-            TokenKind::Punct("[") => self.parse_array_literal(),
-            TokenKind::Punct("{") => self.parse_object_literal(),
-            TokenKind::Identifier(word) => match word.as_str() {
-                "this" => {
-                    self.advance()?;
-                    Ok(Expr::This)
-                }
-                "null" => {
-                    self.advance()?;
-                    Ok(Expr::Null)
-                }
-                "true" | "false" => {
-                    self.advance()?;
-                    Ok(Expr::Bool(word == "true"))
-                }
-                "function" => {
-                    self.advance()?;
-                    self.parse_function_expression(token.start, false)
-                }
-                "async" if self.is_word_at(1, "function")? && !self.peek_at(1)?.newline_before => {
-                    self.advance()?;
-                    self.advance()?;
-                    self.parse_function_expression(token.start, true)
-                }
-                "class" => Ok(Expr::Class(self.parse_class(false)?)),
-                _ if self.is_reserved(&word) => {
-                    Err(self.error_here(format!("unexpected keyword {word}")))
-                }
-                _ => {
-                    if self.context.disallow_arguments && word == "arguments" {
-                        return Err(self.error_here("arguments is not valid here"));
-                    }
-                    self.advance()?;
-                    Ok(Expr::Identifier(word.into()))
-                }
-            },
-            TokenKind::EscapedIdentifier(word) => {
-                if self.is_reserved(&word) {
-                    return Err(self.error_here(format!("unexpected escaped keyword {word}")));
-                }
-                if self.context.disallow_arguments && word == "arguments" {
-                    return Err(self.error_here("arguments is not valid here"));
-                }
-                self.advance()?;
-                Ok(Expr::Identifier(word.into()))
+            PrimaryHead::Array => self.parse_array_literal(),
+            PrimaryHead::Object => self.parse_object_literal(),
+            PrimaryHead::Class => Ok(Expr::Class(self.parse_class(false)?)),
+            PrimaryHead::Function => {
+                self.bump()?;
+                self.parse_function_expression(token_start, false)
             }
-            _ => {
+            PrimaryHead::AsyncCheck => {
+                if self.is_word_at(1, "function")? && !self.peek_at(1)?.newline_before {
+                    self.bump()?;
+                    self.bump()?;
+                    self.parse_function_expression(token_start, true)
+                } else {
+                    self.bump()?;
+                    Ok(Expr::Identifier("async".into()))
+                }
+            }
+            PrimaryHead::Unexpected => {
                 let found = self.describe_current()?;
                 Err(self.error_here(format!("unexpected {found}")))
             }
@@ -2598,7 +2671,8 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_property_key(&mut self, allow_private: bool) -> Result<PropertyKey, ScriptError> {
-        let token = self.peek()?.clone();
+        self.fill(0)?;
+        let token = &self.tokens[self.position];
         if self.context.strict
             && let Some(message) = token.strict_error
         {
@@ -2608,34 +2682,36 @@ impl<'a> Parser<'a> {
                 name: "SyntaxError".to_string(),
             });
         }
-        match token.kind {
+        enum KeyHead {
+            Done(PropertyKey),
+            Computed,
+            Unexpected,
+        }
+        let head = match &token.kind {
             TokenKind::Identifier(name) | TokenKind::EscapedIdentifier(name) => {
-                self.advance()?;
-                Ok(PropertyKey::Static(name.into()))
+                KeyHead::Done(PropertyKey::Static(name.as_str().into()))
             }
-            TokenKind::String(value) => {
-                self.advance()?;
-                Ok(PropertyKey::Static(value.into()))
-            }
-            TokenKind::Number(value) => {
-                self.advance()?;
-                Ok(PropertyKey::Static(number_key(value)))
-            }
-            TokenKind::BigInt(digits) => {
-                self.advance()?;
-                Ok(PropertyKey::Static(digits))
-            }
+            TokenKind::String(value) => KeyHead::Done(PropertyKey::Static(value.as_str().into())),
+            TokenKind::Number(value) => KeyHead::Done(PropertyKey::Static(number_key(*value))),
+            TokenKind::BigInt(digits) => KeyHead::Done(PropertyKey::Static(digits.clone())),
             TokenKind::PrivateName(name) if allow_private => {
-                self.advance()?;
-                Ok(PropertyKey::Private(name.into()))
+                KeyHead::Done(PropertyKey::Private(name.as_str().into()))
             }
-            TokenKind::Punct("[") => {
-                self.advance()?;
+            TokenKind::Punct("[") => KeyHead::Computed,
+            _ => KeyHead::Unexpected,
+        };
+        match head {
+            KeyHead::Done(key) => {
+                self.bump()?;
+                Ok(key)
+            }
+            KeyHead::Computed => {
+                self.bump()?;
                 let key = self.parse_assignment(true)?;
                 self.expect_punct("]")?;
                 Ok(PropertyKey::Computed(Box::new(key)))
             }
-            _ => {
+            KeyHead::Unexpected => {
                 let found = self.describe_current()?;
                 Err(self.error_here(format!("expected a property name but found {found}")))
             }
@@ -2929,9 +3005,57 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn parse_decorators(&mut self) -> Result<Vec<Expr>, ScriptError> {
+        let mut decorators = Vec::new();
+        while self.eat_punct("@")? {
+            decorators.push(self.parse_decorator()?);
+        }
+        Ok(decorators)
+    }
+
+    fn parse_decorator(&mut self) -> Result<Expr, ScriptError> {
+        if self.eat_punct("(")? {
+            let expr = self.parse_expression(true)?;
+            self.expect_punct(")")?;
+            return Ok(expr);
+        }
+        let name = self.parse_binding_identifier()?;
+        let mut expr = Expr::Identifier(name);
+        while self.eat_punct(".")? {
+            match self.peek_kind()? {
+                TokenKind::PrivateName(name) => {
+                    self.advance()?;
+                    expr = Expr::PrivateMember {
+                        object: Box::new(expr),
+                        name: name.into(),
+                        optional: false,
+                    };
+                }
+                _ => {
+                    let name = self.parse_identifier_name()?;
+                    expr = Expr::Member {
+                        object: Box::new(expr),
+                        property: name,
+                        optional: false,
+                    };
+                }
+            }
+        }
+        if self.is_punct("(")? {
+            let arguments = self.parse_arguments()?;
+            expr = Expr::Call {
+                callee: Box::new(expr),
+                arguments,
+                optional: false,
+            };
+        }
+        Ok(expr)
+    }
+
     fn parse_class(&mut self, declaration: bool) -> Result<Rc<ClassNode>, ScriptError> {
         let start = self.offset()?;
-        self.advance()?;
+        let decorators = self.parse_decorators()?;
+        self.expect_word("class")?;
         let saved = self.context;
         self.context.strict = true;
         let name = if self.is_binding_identifier()? {
@@ -2954,6 +3078,7 @@ impl<'a> Parser<'a> {
                 continue;
             }
             let member_start = self.offset()?;
+            let member_decorators = self.parse_decorators()?;
             let is_static = self.is_word("static")?
                 && !matches!(self.peek_punct_at(1)?, Some("(" | "=" | ";" | "}"))
                 && !self.peek_at(1)?.newline_before
@@ -2961,12 +3086,16 @@ impl<'a> Parser<'a> {
             if is_static {
                 self.advance()?;
                 if self.is_punct("{")? {
+                    if !member_decorators.is_empty() {
+                        return Err(self.error_here("decorators are not valid on static blocks"));
+                    }
                     let block = self.parse_class_body_function(member_start, true)?;
                     members.push(ClassMember {
                         key: PropertyKey::Static("static".into()),
                         is_static: true,
                         kind: ClassMemberKind::StaticBlock,
                         function: Some(block),
+                        decorators: Vec::new(),
                     });
                     continue;
                 }
@@ -2978,7 +3107,12 @@ impl<'a> Parser<'a> {
                 let is_constructor = !is_static
                     && matches!(&key, PropertyKey::Static(name) if &**name == "constructor");
                 if is_constructor {
-                    if is_async || is_generator || accessor.is_some() || constructor.is_some() {
+                    if !member_decorators.is_empty()
+                        || is_async
+                        || is_generator
+                        || accessor.is_some()
+                        || constructor.is_some()
+                    {
                         return Err(self.error_here("invalid class constructor"));
                     }
                     let kind = if superclass.is_some() {
@@ -3016,6 +3150,7 @@ impl<'a> Parser<'a> {
                         _ => ClassMemberKind::Method,
                     },
                     function: Some(function),
+                    decorators: member_decorators,
                 });
                 continue;
             }
@@ -3062,6 +3197,7 @@ impl<'a> Parser<'a> {
                 is_static,
                 kind: ClassMemberKind::Field,
                 function,
+                decorators: member_decorators,
             });
         }
         self.check_private_members(&members, start)?;
@@ -3075,6 +3211,7 @@ impl<'a> Parser<'a> {
             superclass,
             constructor,
             members,
+            decorators,
             source,
         }))
     }
@@ -3302,7 +3439,7 @@ impl<'a> Parser<'a> {
                 self.advance()?;
                 self.advance()?;
                 self.parse_default_function(start, true)?
-            } else if self.is_word("class")? {
+            } else if self.is_word("class")? || self.is_punct("@")? {
                 let mut class = self.parse_class(false)?;
                 if class.name.is_none() {
                     Rc::make_mut(&mut class).name = Some("default".into());
@@ -3553,6 +3690,9 @@ fn validate_function(function: &FunctionNode) -> Result<(), ScriptError> {
 }
 
 fn validate_class(class: &ClassNode) -> Result<(), ScriptError> {
+    for decorator in &class.decorators {
+        validate_expression(decorator)?;
+    }
     if let Some(superclass) = &class.superclass {
         validate_expression(superclass)?;
     }
@@ -3560,6 +3700,9 @@ fn validate_class(class: &ClassNode) -> Result<(), ScriptError> {
         validate_function(ctor)?;
     }
     for member in &class.members {
+        for decorator in &member.decorators {
+            validate_expression(decorator)?;
+        }
         if let PropertyKey::Computed(key) = &member.key {
             validate_expression(key)?;
         }
