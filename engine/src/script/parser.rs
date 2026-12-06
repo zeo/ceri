@@ -959,109 +959,21 @@ impl<'a> Parser<'a> {
             }
             StmtDispatch::If => self.parse_if(),
             StmtDispatch::For => self.parse_for(),
-            StmtDispatch::While => {
-                self.bump()?;
-                self.expect_punct("(")?;
-                let test = self.parse_expression(true)?;
-                self.expect_punct(")")?;
-                let body = Box::new(self.parse_statement()?);
-                Ok(Stmt::While { test, body })
-            }
-            StmtDispatch::Do => {
-                self.bump()?;
-                let body = Box::new(self.parse_statement()?);
-                self.expect_word("while")?;
-                self.expect_punct("(")?;
-                let test = self.parse_expression(true)?;
-                self.expect_punct(")")?;
-                // the semicolon after do-while is always optional
-                self.eat_punct(";")?;
-                Ok(Stmt::DoWhile { body, test })
-            }
+            StmtDispatch::While => self.parse_while_statement(),
+            StmtDispatch::Do => self.parse_do_while_statement(),
             StmtDispatch::Switch => self.parse_switch(),
             StmtDispatch::Break | StmtDispatch::Continue => {
-                let is_break = matches!(dispatch, StmtDispatch::Break);
-                self.bump()?;
-                let label = if !self.newline_before_current()? && self.is_binding_identifier()? {
-                    Some(self.parse_binding_identifier()?)
-                } else {
-                    None
-                };
-                self.consume_semicolon()?;
-                Ok(if is_break {
-                    Stmt::Break(label)
-                } else {
-                    Stmt::Continue(label)
-                })
+                self.parse_break_continue_statement(matches!(dispatch, StmtDispatch::Break))
             }
-            StmtDispatch::Return => {
-                if !self.context.in_function {
-                    return Err(self.error_here("return is only valid inside a function"));
-                }
-                self.bump()?;
-                let argument = if self.is_punct(";")?
-                    || self.is_punct("}")?
-                    || self.at_eof()?
-                    || self.newline_before_current()?
-                {
-                    None
-                } else {
-                    Some(self.parse_expression(true)?)
-                };
-                self.consume_semicolon()?;
-                Ok(Stmt::Return(argument))
-            }
-            StmtDispatch::Throw => {
-                self.bump()?;
-                if self.newline_before_current()? {
-                    return Err(self.error_here("a newline cannot follow throw"));
-                }
-                let argument = self.parse_expression(true)?;
-                self.consume_semicolon()?;
-                Ok(Stmt::Throw(argument))
-            }
+            StmtDispatch::Return => self.parse_return_statement(),
+            StmtDispatch::Throw => self.parse_throw_statement(),
             StmtDispatch::Try => self.parse_try(),
             StmtDispatch::Debugger => {
                 self.bump()?;
                 self.consume_semicolon()?;
                 Ok(Stmt::Debugger)
             }
-            StmtDispatch::With => {
-                if self.context.strict {
-                    return Err(self.error_here("strict mode code may not contain with statements"));
-                }
-                self.bump()?;
-                self.expect_punct("(")?;
-                let object = self.parse_expression(true)?;
-                self.expect_punct(")")?;
-                let body_start = self.offset()?;
-                let async_function = self.is_word("async")?
-                    && matches!(&self.peek_at(1)?.kind, TokenKind::Identifier(word) if word == "function")
-                    && !self.peek_at(1)?.newline_before;
-                let body = self.parse_statement()?;
-                // a declaration cannot be the body of a with statement
-                let mut labelled = &body;
-                while let Stmt::Labeled { body, .. } = labelled {
-                    labelled = body;
-                }
-                let declaration = async_function
-                    || match labelled {
-                        Stmt::Function(_) | Stmt::Class(_) => true,
-                        Stmt::Declaration { kind, .. } => *kind != DeclarationKind::Var,
-                        _ => false,
-                    };
-                if declaration {
-                    return Err(ScriptError {
-                        offset: body_start,
-                        message: "a declaration cannot be the body of a with statement".to_string(),
-                        name: "SyntaxError".to_string(),
-                    });
-                }
-                Ok(Stmt::With {
-                    object,
-                    body: Box::new(body),
-                })
-            }
+            StmtDispatch::With => self.parse_with_statement(),
             StmtDispatch::Function => {
                 if !allow_sloppy_function
                     || self.context.strict
@@ -1090,36 +1002,152 @@ impl<'a> Parser<'a> {
                 Err(self.error_here("a let declaration cannot appear here"))
             }
             StmtDispatch::Async | StmtDispatch::Let | StmtDispatch::MaybeLabel => {
-                if matches!(self.peek_punct_at(1)?, Some(":")) {
-                    let label: Option<Name> = match &self.tokens[self.position].kind {
-                        TokenKind::Identifier(word) | TokenKind::EscapedIdentifier(word)
-                            if !self.is_reserved(word) =>
-                        {
-                            Some(word.as_str().into())
-                        }
-                        _ => None,
-                    };
-                    if let Some(label) = label {
-                        if self.labels.contains(&label) {
-                            return Err(self
-                                .error_here(format!("label '{label}' has already been declared")));
-                        }
-                        self.bump()?;
-                        self.bump()?;
-                        self.labels.push(label.clone());
-                        let body = self
-                            .parse_statement_in(allow_labelled_function, allow_labelled_function);
-                        self.labels.pop();
-                        return Ok(Stmt::Labeled {
-                            label,
-                            body: Box::new(body?),
-                        });
-                    }
-                }
-                self.parse_expression_statement()
+                self.parse_labeled_or_expr_statement(allow_labelled_function)
             }
             StmtDispatch::Expr => self.parse_expression_statement(),
         }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn parse_while_statement(&mut self) -> Result<Stmt, ScriptError> {
+        self.bump()?;
+        self.expect_punct("(")?;
+        let test = self.parse_expression(true)?;
+        self.expect_punct(")")?;
+        let body = Box::new(self.parse_statement()?);
+        Ok(Stmt::While { test, body })
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn parse_do_while_statement(&mut self) -> Result<Stmt, ScriptError> {
+        self.bump()?;
+        let body = Box::new(self.parse_statement()?);
+        self.expect_word("while")?;
+        self.expect_punct("(")?;
+        let test = self.parse_expression(true)?;
+        self.expect_punct(")")?;
+        // the semicolon after do-while is always optional
+        self.eat_punct(";")?;
+        Ok(Stmt::DoWhile { body, test })
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn parse_break_continue_statement(&mut self, is_break: bool) -> Result<Stmt, ScriptError> {
+        self.bump()?;
+        let label = if !self.newline_before_current()? && self.is_binding_identifier()? {
+            Some(self.parse_binding_identifier()?)
+        } else {
+            None
+        };
+        self.consume_semicolon()?;
+        Ok(if is_break {
+            Stmt::Break(label)
+        } else {
+            Stmt::Continue(label)
+        })
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn parse_return_statement(&mut self) -> Result<Stmt, ScriptError> {
+        if !self.context.in_function {
+            return Err(self.error_here("return is only valid inside a function"));
+        }
+        self.bump()?;
+        let argument = if self.is_punct(";")?
+            || self.is_punct("}")?
+            || self.at_eof()?
+            || self.newline_before_current()?
+        {
+            None
+        } else {
+            Some(self.parse_expression(true)?)
+        };
+        self.consume_semicolon()?;
+        Ok(Stmt::Return(argument))
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn parse_throw_statement(&mut self) -> Result<Stmt, ScriptError> {
+        self.bump()?;
+        if self.newline_before_current()? {
+            return Err(self.error_here("a newline cannot follow throw"));
+        }
+        let argument = self.parse_expression(true)?;
+        self.consume_semicolon()?;
+        Ok(Stmt::Throw(argument))
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn parse_with_statement(&mut self) -> Result<Stmt, ScriptError> {
+        if self.context.strict {
+            return Err(self.error_here("strict mode code may not contain with statements"));
+        }
+        self.bump()?;
+        self.expect_punct("(")?;
+        let object = self.parse_expression(true)?;
+        self.expect_punct(")")?;
+        let body_start = self.offset()?;
+        let async_function = self.is_word("async")?
+            && matches!(&self.peek_at(1)?.kind, TokenKind::Identifier(word) if word == "function")
+            && !self.peek_at(1)?.newline_before;
+        let body = self.parse_statement()?;
+        // a declaration cannot be the body of a with statement
+        let mut labelled = &body;
+        while let Stmt::Labeled { body, .. } = labelled {
+            labelled = body;
+        }
+        let declaration = async_function
+            || match labelled {
+                Stmt::Function(_) | Stmt::Class(_) => true,
+                Stmt::Declaration { kind, .. } => *kind != DeclarationKind::Var,
+                _ => false,
+            };
+        if declaration {
+            return Err(ScriptError {
+                offset: body_start,
+                message: "a declaration cannot be the body of a with statement".to_string(),
+                name: "SyntaxError".to_string(),
+            });
+        }
+        Ok(Stmt::With {
+            object,
+            body: Box::new(body),
+        })
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn parse_labeled_or_expr_statement(
+        &mut self,
+        allow_labelled_function: bool,
+    ) -> Result<Stmt, ScriptError> {
+        if matches!(self.peek_punct_at(1)?, Some(":")) {
+            let label: Option<Name> = match &self.tokens[self.position].kind {
+                TokenKind::Identifier(word) | TokenKind::EscapedIdentifier(word)
+                    if !self.is_reserved(word) =>
+                {
+                    Some(word.as_str().into())
+                }
+                _ => None,
+            };
+            if let Some(label) = label {
+                if self.labels.contains(&label) {
+                    return Err(
+                        self.error_here(format!("label '{label}' has already been declared"))
+                    );
+                }
+                self.bump()?;
+                self.bump()?;
+                self.labels.push(label.clone());
+                let body =
+                    self.parse_statement_in(allow_labelled_function, allow_labelled_function);
+                self.labels.pop();
+                return Ok(Stmt::Labeled {
+                    label,
+                    body: Box::new(body?),
+                });
+            }
+        }
+        self.parse_expression_statement()
     }
 
     fn parse_expression_statement(&mut self) -> Result<Stmt, ScriptError> {
@@ -1202,123 +1230,168 @@ impl<'a> Parser<'a> {
         let init = if self.is_punct(";")? {
             None
         } else if let Some(asynchronous) = self.using_declaration(true)? {
-            if asynchronous {
-                self.advance()?;
+            match self.parse_for_using(asynchronous, is_await)? {
+                Ok(stmt) => return Ok(stmt),
+                Err(for_init) => {
+                    using = Some(asynchronous);
+                    Some(for_init)
+                }
             }
+        } else if self.is_word("var")? || self.is_word("const")? || self.is_let_declaration()? {
+            match self.parse_for_declaration(is_await)? {
+                Ok(stmt) => return Ok(stmt),
+                Err(for_init) => Some(for_init),
+            }
+        } else {
+            match self.parse_for_expression(is_await)? {
+                Ok(stmt) => return Ok(stmt),
+                Err(for_init) => Some(for_init),
+            }
+        };
+        self.parse_for_rest(init, using)
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn parse_for_using(
+        &mut self,
+        asynchronous: bool,
+        is_await: bool,
+    ) -> Result<Result<Stmt, ForInit>, ScriptError> {
+        if asynchronous {
             self.advance()?;
-            let target = self.parse_binding_target()?;
-            if !matches!(target, Pattern::Identifier(_)) {
-                return Err(self.error_here("a using declaration binds names, not patterns"));
-            }
-            if self.eat_word("of")? {
-                let right = self.parse_assignment(true)?;
-                self.expect_punct(")")?;
-                let body = self.parse_statement()?;
-                let declaration = Stmt::Declaration {
+        }
+        self.advance()?;
+        let target = self.parse_binding_target()?;
+        if !matches!(target, Pattern::Identifier(_)) {
+            return Err(self.error_here("a using declaration binds names, not patterns"));
+        }
+        if self.eat_word("of")? {
+            let right = self.parse_assignment(true)?;
+            self.expect_punct(")")?;
+            let body = self.parse_statement()?;
+            let declaration = Stmt::Declaration {
+                kind: DeclarationKind::Const,
+                declarators: using_declarators(
+                    vec![Declarator {
+                        target,
+                        init: Some(Expr::Identifier(USING_VALUE.into())),
+                    }],
+                    asynchronous,
+                ),
+            };
+            let statements = vec![declaration, body];
+            self.check_declarations(&[statements.as_slice()], None, false, false)?;
+            return Ok(Ok(Stmt::ForOf {
+                left: ForHead::Declaration {
                     kind: DeclarationKind::Const,
-                    declarators: using_declarators(
-                        vec![Declarator {
-                            target,
-                            init: Some(Expr::Identifier(USING_VALUE.into())),
-                        }],
-                        asynchronous,
-                    ),
-                };
-                let statements = vec![declaration, body];
-                self.check_declarations(&[statements.as_slice()], None, false, false)?;
-                return Ok(Stmt::ForOf {
-                    left: ForHead::Declaration {
-                        kind: DeclarationKind::Const,
-                        target: Pattern::Identifier(USING_VALUE.into()),
-                    },
-                    right,
-                    body: Box::new(Stmt::Block(wrap_using(statements, asynchronous))),
-                    is_await,
+                    target: Pattern::Identifier(USING_VALUE.into()),
+                },
+                right,
+                body: Box::new(Stmt::Block(wrap_using(statements, asynchronous))),
+                is_await,
+            }));
+        }
+        if self.is_word("in")? {
+            return Err(self.error_here("a for-in head cannot declare with using"));
+        }
+        self.expect_punct("=")?;
+        let mut declarators = vec![Declarator {
+            target,
+            init: Some(self.parse_assignment(false)?),
+        }];
+        if self.eat_punct(",")? {
+            declarators.extend(self.parse_declarators(DeclarationKind::Const, false)?);
+        }
+        if declarators.iter().any(|declarator| {
+            declarator.init.is_none() || !matches!(declarator.target, Pattern::Identifier(_))
+        }) {
+            return Err(self.error_here("a using declaration needs a name and an initializer"));
+        }
+        Ok(Err(ForInit::Declaration {
+            kind: DeclarationKind::Const,
+            declarators: using_declarators(declarators, asynchronous),
+        }))
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn parse_for_declaration(
+        &mut self,
+        is_await: bool,
+    ) -> Result<Result<Stmt, ForInit>, ScriptError> {
+        let decl_start = self.offset()?;
+        let kind = match self.advance()?.kind {
+            TokenKind::Identifier(word) if word == "var" => DeclarationKind::Var,
+            TokenKind::Identifier(word) if word == "const" => DeclarationKind::Const,
+            _ => DeclarationKind::Let,
+        };
+        let target = self.parse_binding_target()?;
+        if kind != DeclarationKind::Var {
+            self.check_lexical_target(&target, decl_start)?;
+        }
+        if self.is_word("of")? || self.is_word("in")? {
+            let left = ForHead::Declaration { kind, target };
+            return self.parse_for_in_of(left, is_await, decl_start).map(Ok);
+        }
+        let mut declarators = vec![Declarator {
+            target,
+            init: if self.eat_punct("=")? {
+                Some(self.parse_assignment(false)?)
+            } else {
+                if kind == DeclarationKind::Const {
+                    return Err(self.error_here("a const declaration needs an initializer"));
+                }
+                None
+            },
+        }];
+        if self.eat_punct(",")? {
+            declarators.extend(self.parse_declarators(kind, false)?);
+        }
+        Ok(Err(ForInit::Declaration { kind, declarators }))
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn parse_for_expression(
+        &mut self,
+        is_await: bool,
+    ) -> Result<Result<Stmt, ForInit>, ScriptError> {
+        let start = self.offset()?;
+        let start_pos = self.position;
+        let bare_async = !is_await
+            && matches!(self.peek_kind()?, TokenKind::Identifier(ref w) if w == "async")
+            && self.is_word_at(1, "of")?
+            && (self.peek_at(1)?.newline_before
+                || !matches!(self.peek_at(2)?.kind, TokenKind::Punct("=>")));
+        if bare_async {
+            return Err(self.error_here("the left-hand side of a for-of loop may not be 'async'"));
+        }
+        let expression = self.parse_expression(false)?;
+        if self.is_word("of")? || self.is_word("in")? {
+            if matches!(expression, Expr::Object(_) | Expr::Array(_))
+                && matches!(
+                    self.tokens.get(start_pos).map(|t| &t.kind),
+                    Some(TokenKind::Punct("("))
+                )
+            {
+                return Err(ScriptError {
+                    offset: start,
+                    message: "invalid assignment target".to_string(),
+                    name: "SyntaxError".to_string(),
                 });
             }
-            if self.is_word("in")? {
-                return Err(self.error_here("a for-in head cannot declare with using"));
-            }
-            self.expect_punct("=")?;
-            let mut declarators = vec![Declarator {
-                target,
-                init: Some(self.parse_assignment(false)?),
-            }];
-            if self.eat_punct(",")? {
-                declarators.extend(self.parse_declarators(DeclarationKind::Const, false)?);
-            }
-            if declarators.iter().any(|declarator| {
-                declarator.init.is_none() || !matches!(declarator.target, Pattern::Identifier(_))
-            }) {
-                return Err(self.error_here("a using declaration needs a name and an initializer"));
-            }
-            using = Some(asynchronous);
-            Some(ForInit::Declaration {
-                kind: DeclarationKind::Const,
-                declarators: using_declarators(declarators, asynchronous),
-            })
-        } else if self.is_word("var")? || self.is_word("const")? || self.is_let_declaration()? {
-            let decl_start = self.offset()?;
-            let kind = match self.advance()?.kind {
-                TokenKind::Identifier(word) if word == "var" => DeclarationKind::Var,
-                TokenKind::Identifier(word) if word == "const" => DeclarationKind::Const,
-                _ => DeclarationKind::Let,
-            };
-            let target = self.parse_binding_target()?;
-            if kind != DeclarationKind::Var {
-                self.check_lexical_target(&target, decl_start)?;
-            }
-            if self.is_word("of")? || self.is_word("in")? {
-                let left = ForHead::Declaration { kind, target };
-                return self.parse_for_in_of(left, is_await, decl_start);
-            }
-            let mut declarators = vec![Declarator {
-                target,
-                init: if self.eat_punct("=")? {
-                    Some(self.parse_assignment(false)?)
-                } else {
-                    if kind == DeclarationKind::Const {
-                        return Err(self.error_here("a const declaration needs an initializer"));
-                    }
-                    None
-                },
-            }];
-            if self.eat_punct(",")? {
-                declarators.extend(self.parse_declarators(kind, false)?);
-            }
-            Some(ForInit::Declaration { kind, declarators })
-        } else {
-            let start = self.offset()?;
-            let start_pos = self.position;
-            let bare_async = !is_await
-                && matches!(self.peek_kind()?, TokenKind::Identifier(ref w) if w == "async")
-                && self.is_word_at(1, "of")?
-                && (self.peek_at(1)?.newline_before
-                    || !matches!(self.peek_at(2)?.kind, TokenKind::Punct("=>")));
-            if bare_async {
-                return Err(
-                    self.error_here("the left-hand side of a for-of loop may not be 'async'")
-                );
-            }
-            let expression = self.parse_expression(false)?;
-            if self.is_word("of")? || self.is_word("in")? {
-                if matches!(expression, Expr::Object(_) | Expr::Array(_))
-                    && matches!(
-                        self.tokens.get(start_pos).map(|t| &t.kind),
-                        Some(TokenKind::Punct("("))
-                    )
-                {
-                    return Err(ScriptError {
-                        offset: start,
-                        message: "invalid assignment target".to_string(),
-                        name: "SyntaxError".to_string(),
-                    });
-                }
-                let target = self.to_pattern(expression, start, false)?;
-                return self.parse_for_in_of(ForHead::Target(target), is_await, start);
-            }
-            Some(ForInit::Expression(expression))
-        };
+            let target = self.to_pattern(expression, start, false)?;
+            return self
+                .parse_for_in_of(ForHead::Target(target), is_await, start)
+                .map(Ok);
+        }
+        Ok(Err(ForInit::Expression(expression)))
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn parse_for_rest(
+        &mut self,
+        init: Option<ForInit>,
+        using: Option<bool>,
+    ) -> Result<Stmt, ScriptError> {
         self.expect_punct(";")?;
         let test = if self.is_punct(";")? {
             None
@@ -3522,81 +3595,10 @@ impl<'a> Parser<'a> {
             })]);
         }
         if self.eat_word("default")? {
-            let local: Name = "*default*".into();
-            let start = self.offset()?;
-            let statement = if self.is_word("function")? {
-                self.advance()?;
-                self.parse_default_function(start, false)?
-            } else if self.is_word("async")?
-                && self.is_word_at(1, "function")?
-                && !self.peek_at(1)?.newline_before
-            {
-                self.advance()?;
-                self.advance()?;
-                self.parse_default_function(start, true)?
-            } else if self.is_word("class")? || self.is_punct("@")? {
-                let mut class = self.parse_class(false)?;
-                if class.name.is_none() {
-                    Rc::make_mut(&mut class).name = Some("default".into());
-                }
-                Stmt::Class(class)
-            } else {
-                let value = self.parse_assignment(true)?;
-                self.consume_semicolon()?;
-                Stmt::Declaration {
-                    kind: DeclarationKind::Const,
-                    declarators: vec![Declarator {
-                        target: Pattern::Identifier(local.clone()),
-                        init: Some(value),
-                    }],
-                }
-            };
-            let local = match &statement {
-                Stmt::Function(function) => function.name.clone().unwrap_or(local),
-                Stmt::Class(class) => class.name.clone().unwrap_or(local),
-                _ => local,
-            };
-            return Ok(vec![ModuleItem::Export(ExportDeclaration::Default {
-                local,
-                statement,
-            })]);
+            return self.parse_export_default();
         }
         if self.eat_punct("{")? {
-            let mut bindings = Vec::new();
-            let mut string_locals = false;
-            let mut reserved_locals = false;
-            while !self.eat_punct("}")? {
-                let (local, local_is_string) = self.parse_module_export_name()?;
-                if local_is_string {
-                    string_locals = true;
-                } else if self.is_reserved(&local) {
-                    reserved_locals = true;
-                }
-                let exported = if self.eat_word("as")? {
-                    self.parse_module_export_name()?.0
-                } else {
-                    local.clone()
-                };
-                bindings.push((local, exported));
-                if !self.is_punct("}")? {
-                    self.expect_punct(",")?;
-                }
-            }
-            let (from, kind) = if self.eat_word("from")? {
-                let (specifier, kind) = self.parse_module_specifier()?;
-                (Some(specifier), kind)
-            } else {
-                if string_locals || reserved_locals {
-                    return Err(self.error_here("local export specifier must be an identifier"));
-                }
-                (None, ImportKind::Script)
-            };
-            self.consume_semicolon()?;
-            return Ok(vec![ModuleItem::Export(ExportDeclaration::Named {
-                bindings,
-                from,
-                kind,
-            })]);
+            return self.parse_export_named();
         }
         let statement = if self.is_word("var")? {
             self.parse_statement()?
@@ -3613,6 +3615,87 @@ impl<'a> Parser<'a> {
         Ok(vec![ModuleItem::Export(ExportDeclaration::Declaration(
             statement,
         ))])
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn parse_export_default(&mut self) -> Result<Vec<ModuleItem>, ScriptError> {
+        let local: Name = "*default*".into();
+        let start = self.offset()?;
+        let statement = if self.is_word("function")? {
+            self.advance()?;
+            self.parse_default_function(start, false)?
+        } else if self.is_word("async")?
+            && self.is_word_at(1, "function")?
+            && !self.peek_at(1)?.newline_before
+        {
+            self.advance()?;
+            self.advance()?;
+            self.parse_default_function(start, true)?
+        } else if self.is_word("class")? || self.is_punct("@")? {
+            let mut class = self.parse_class(false)?;
+            if class.name.is_none() {
+                Rc::make_mut(&mut class).name = Some("default".into());
+            }
+            Stmt::Class(class)
+        } else {
+            let value = self.parse_assignment(true)?;
+            self.consume_semicolon()?;
+            Stmt::Declaration {
+                kind: DeclarationKind::Const,
+                declarators: vec![Declarator {
+                    target: Pattern::Identifier(local.clone()),
+                    init: Some(value),
+                }],
+            }
+        };
+        let local = match &statement {
+            Stmt::Function(function) => function.name.clone().unwrap_or(local),
+            Stmt::Class(class) => class.name.clone().unwrap_or(local),
+            _ => local,
+        };
+        Ok(vec![ModuleItem::Export(ExportDeclaration::Default {
+            local,
+            statement,
+        })])
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn parse_export_named(&mut self) -> Result<Vec<ModuleItem>, ScriptError> {
+        let mut bindings = Vec::new();
+        let mut string_locals = false;
+        let mut reserved_locals = false;
+        while !self.eat_punct("}")? {
+            let (local, local_is_string) = self.parse_module_export_name()?;
+            if local_is_string {
+                string_locals = true;
+            } else if self.is_reserved(&local) {
+                reserved_locals = true;
+            }
+            let exported = if self.eat_word("as")? {
+                self.parse_module_export_name()?.0
+            } else {
+                local.clone()
+            };
+            bindings.push((local, exported));
+            if !self.is_punct("}")? {
+                self.expect_punct(",")?;
+            }
+        }
+        let (from, kind) = if self.eat_word("from")? {
+            let (specifier, kind) = self.parse_module_specifier()?;
+            (Some(specifier), kind)
+        } else {
+            if string_locals || reserved_locals {
+                return Err(self.error_here("local export specifier must be an identifier"));
+            }
+            (None, ImportKind::Script)
+        };
+        self.consume_semicolon()?;
+        Ok(vec![ModuleItem::Export(ExportDeclaration::Named {
+            bindings,
+            from,
+            kind,
+        })])
     }
 
     fn parse_default_function(

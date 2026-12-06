@@ -3936,3 +3936,473 @@ fn structured_clone_separates_object_and_array_pools_and_rejects_sab_transfer() 
         .expect("structuredClone pool isolation test executes");
     assert_eq!(runtime.logs().join("\n"), "0|true|DataCloneError");
 }
+
+#[test]
+fn webassembly_core_api_memory_table_global_simd_and_limits() {
+    let document = Document::parse("").expect("document");
+    let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+    runtime
+        .execute(
+            r#"
+            (async () => {
+              const out = [];
+
+              // minimal valid module: (module (func (export "add") (param i32 i32) (result i32) local.get 0 local.get 1 i32.add))
+              const addWasm = new Uint8Array([
+                0x00,0x61,0x73,0x6d, 0x01,0x00,0x00,0x00,
+                0x01,0x07,0x01, 0x60,0x02,0x7f,0x7f,0x01,0x7f,
+                0x03,0x02,0x01,0x00,
+                0x07,0x07,0x01, 0x03,0x61,0x64,0x64,0x00,0x00,
+                0x0a,0x09,0x01, 0x07,0x00,0x20,0x00,0x20,0x01,0x6a,0x0b,
+                // custom section "meta" with payload "ok"
+                0x00,0x07, 0x04,0x6d,0x65,0x74,0x61, 0x6f,0x6b,
+              ]);
+
+              out.push(Object.prototype.toString.call(WebAssembly));
+              out.push(WebAssembly.validate(addWasm));
+              out.push(WebAssembly.validate(new Uint8Array([0, 1, 2, 3])));
+              let sabErr = "";
+              try { WebAssembly.validate(new SharedArrayBuffer(8)); } catch (e) { sabErr = e.name; }
+              out.push(sabErr);
+
+              const mod = await WebAssembly.compile(addWasm);
+              out.push(mod instanceof WebAssembly.Module);
+              out.push(WebAssembly.Module.exports(mod).map(e => e.name + ":" + e.kind).join(","));
+              out.push(WebAssembly.Module.imports(mod).length);
+              const secs = WebAssembly.Module.customSections(mod, "meta");
+              out.push(secs.length + ":" + new TextDecoder().decode(new Uint8Array(secs[0])));
+
+              const { module: m2, instance: inst } = await WebAssembly.instantiate(addWasm);
+              out.push(m2 instanceof WebAssembly.Module && inst instanceof WebAssembly.Instance);
+              out.push(Object.getPrototypeOf(inst.exports) === null && Object.isFrozen(inst.exports));
+              out.push(inst.exports.add(19, 23));
+
+              const inst2 = await WebAssembly.instantiate(mod);
+              out.push(inst2 instanceof WebAssembly.Instance && inst2.exports.add(-5, 12) === 7);
+
+              // error hierarchy
+              const ce = new WebAssembly.CompileError("c");
+              const le = new WebAssembly.LinkError("l");
+              const re = new WebAssembly.RuntimeError("r");
+              out.push(
+                (ce instanceof Error) && (ce instanceof WebAssembly.CompileError) && ce.name === "CompileError" &&
+                (le instanceof Error) && (le instanceof WebAssembly.LinkError) && le.name === "LinkError" &&
+                (re instanceof Error) && (re instanceof WebAssembly.RuntimeError) && re.name === "RuntimeError"
+              );
+
+              let compileRejected = "";
+              try { await WebAssembly.compile(new Uint8Array([0, 0])); } catch (e) { compileRejected = e.name; }
+              out.push(compileRejected);
+
+              // memory + live buffer coherence + grow(0) detach + host limit
+              const mem = new WebAssembly.Memory({ initial: 1, maximum: 3 });
+              const b0 = mem.buffer;
+              new Uint32Array(b0)[0] = 0x12345678;
+              const oldPages0 = mem.grow(0);
+              const detached0 = b0.byteLength === 0 && mem.buffer !== b0;
+              const preserved = new Uint32Array(mem.buffer)[0] === 0x12345678;
+              const oldPages1 = mem.grow(2);
+              let maxGrowErr = "";
+              try { mem.grow(1); } catch (e) { maxGrowErr = e.name; }
+              let hostLimitErr = "";
+              try { new WebAssembly.Memory({ initial: 2000 }); } catch (e) { hostLimitErr = e.name; }
+              out.push([oldPages0, detached0, preserved, oldPages1, mem.buffer.byteLength / 65536, maxGrowErr, hostLimitErr].join(","));
+
+              // global: i32, i64 (bigint), mutable & immutable, valueof
+              const gi32 = new WebAssembly.Global({ value: "i32", mutable: true }, 40);
+              gi32.value = 42;
+              const gi64 = new WebAssembly.Global({ value: "i64", mutable: false }, 9007199254740993n);
+              let immutErr = "";
+              try { gi64.value = 1n; } catch (e) { immutErr = e.name; }
+              let i64NumErr = "";
+              try { new WebAssembly.Global({ value: "i64" }, 5); } catch (e) { i64NumErr = e.name; }
+              out.push([gi32.value, gi32.valueOf(), gi64.value.toString(), immutErr, i64NumErr].join(","));
+
+              // 128-bit simd over imported memory: v128.load(0) + v128.load(16) -> v128.store(32)
+              const sec = (id, body) => [id, body.length, ...body];
+              const fnBody = (ops) => [ops.length + 2, 0x00, ...ops, 0x0b];
+              const simdBody = fnBody([
+                0x41,0x20, // dst = 32
+                0x41,0x00, 0xfd,0x00,0x02,0x00, // v128.load align=2 offset=0
+                0x41,0x10, 0xfd,0x00,0x02,0x00, // v128.load align=2 offset=0
+                0xfd,0xae,0x01, // i32x4.add
+                0xfd,0x0b,0x02,0x00, // v128.store align=2 offset=0
+              ]);
+              const simdWasm = new Uint8Array([
+                0x00,0x61,0x73,0x6d, 0x01,0x00,0x00,0x00,
+                ...sec(1, [0x01, 0x60,0x00,0x00]),
+                ...sec(2, [0x01, 0x03,0x65,0x6e,0x76, 0x03,0x6d,0x65,0x6d, 0x02,0x00,0x01]),
+                ...sec(3, [0x01, 0x00]),
+                ...sec(7, [0x01, 0x04,0x73,0x69,0x6d,0x64, 0x00,0x00]),
+                ...sec(10, [0x01, ...simdBody]),
+              ]);
+              const simdMem = new WebAssembly.Memory({ initial: 1 });
+              const u32 = new Uint32Array(simdMem.buffer);
+              u32.set([10, 20, 30, 40], 0);
+              u32.set([1, 2, 3, 4], 4);
+              const simdInst = new WebAssembly.Instance(new WebAssembly.Module(simdWasm), { env: { mem: simdMem } });
+              simdInst.exports.simd();
+              out.push(Array.from(u32.slice(8, 12)).join(","));
+
+              // fuel exhaustion trap -> runtime error: (module (func (export "spin") (loop (br 0))))
+              const spinWasm = new Uint8Array([
+                0x00,0x61,0x73,0x6d, 0x01,0x00,0x00,0x00,
+                0x01,0x04,0x01, 0x60,0x00,0x00,
+                0x03,0x02,0x01,0x00,
+                0x07,0x08,0x01, 0x04,0x73,0x70,0x69,0x6e,0x00,0x00,
+                0x0a,0x09,0x01, 0x07,0x00,0x03,0x40,0x0c,0x00,0x0b,0x0b,
+              ]);
+              let fuelErr = "";
+              try {
+                new WebAssembly.Instance(new WebAssembly.Module(spinWasm)).exports.spin();
+              } catch (e) {
+                fuelErr = e instanceof WebAssembly.RuntimeError ? "RuntimeError" : e.name;
+              }
+              out.push(fuelErr);
+
+              // start trap validates true without running start, fails instantiation with runtime error
+              const trapStart = new Uint8Array([
+                0x00,0x61,0x73,0x6d, 0x01,0x00,0x00,0x00,
+                ...sec(1, [0x01, 0x60,0x00,0x00]),
+                ...sec(3, [0x01, 0x00]),
+                ...sec(8, [0x00]),
+                ...sec(10, [0x01, ...fnBody([0x00])]),
+              ]);
+              const trapValid = WebAssembly.validate(trapStart);
+              const trapMod = new WebAssembly.Module(trapStart);
+              let trapInstErr = "";
+              try { new WebAssembly.Instance(trapMod); } catch (e) { trapInstErr = e instanceof WebAssembly.RuntimeError ? "RuntimeError" : e.name; }
+
+              // link error on missing/incompatible imports, v128 type error across js boundary
+              let linkErr = "";
+              try { new WebAssembly.Instance(new WebAssembly.Module(simdWasm), { env: { mem: 123 } }); } catch (e) { linkErr = e instanceof WebAssembly.LinkError ? "LinkError" : e.name; }
+              let v128Err = "";
+              try { new WebAssembly.Global({ value: "v128" }); } catch (e) { v128Err = e.name; }
+
+              // wasm-side memory.grow detaches previous js array buffer on next .buffer read
+              const growWasm = new Uint8Array([
+                0x00,0x61,0x73,0x6d, 0x01,0x00,0x00,0x00,
+                ...sec(1, [0x01, 0x60,0x01,0x7f,0x01,0x7f]),
+                ...sec(3, [0x01, 0x00]),
+                ...sec(5, [0x01, 0x00,0x01]),
+                ...sec(7, [0x02, 0x03,0x6d,0x65,0x6d,0x02,0x00, 0x04,0x67,0x72,0x6f,0x77,0x00,0x00]),
+                ...sec(10, [0x01, ...fnBody([0x20,0x00, 0x40,0x00])]),
+              ]);
+              const growInst = new WebAssembly.Instance(new WebAssembly.Module(growWasm));
+              const oldBuf = growInst.exports.mem.buffer;
+              const prevP = growInst.exports.grow(1);
+              const newBuf = growInst.exports.mem.buffer;
+              out.push([trapValid, trapInstErr, linkErr, v128Err, prevP, oldBuf.byteLength === 0, newBuf.byteLength / 65536].join(","));
+
+              console.log(out.join("|"));
+            })();
+            "#,
+        )
+        .expect("webassembly core api test executes");
+    runtime.advance_time(1000).expect("microtasks drain");
+    assert_eq!(
+        runtime.logs().join("\n"),
+        "[object WebAssembly]|true|false|TypeError|true|add:function|0|1:ok|true|true|42|true|true|CompileError|1,true,true,1,3,RangeError,RangeError|42,42,9007199254740993,TypeError,TypeError|11,22,33,44|RuntimeError|true,RuntimeError,LinkError,TypeError,1,true,2"
+    );
+}
+
+#[test]
+fn webassembly_reentrant_imports_tables_refs_and_multi_realm_gc_safety() {
+    let document = Document::parse("").expect("document");
+    let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+    runtime.install_test262_host();
+    runtime
+        .execute(
+            r#"
+            const out = [];
+
+            // reentrant host import + multi-value + exception propagation + table + externref
+            // (module
+            //   (import "env" "cb" (func $cb (param i32) (result i32 i32)))
+            //   (import "env" "g" (global $g (mut i32)))
+            //   (table (export "tbl") 2 funcref)
+            //   (elem (i32.const 0) $internal)
+            //   (func $internal (param i32) (result i32) local.get 0 i32.const 100 i32.add)
+            //   (func (export "run") (param i32) (result i32 i32)
+            //     local.get 0 call $cb
+            //     global.get $g i32.add)
+            //   (func (export "call_tbl") (param i32 i32) (result i32)
+            //     local.get 1 local.get 0 call_indirect (param i32) (result i32))
+            //   (func (export "ext_null") (param externref) (result i32) local.get 0 ref.is_null)
+            //   (func (export "ext_id") (param externref) (result externref) local.get 0))
+            const sec = (id, body) => [id, body.length, ...body];
+            const fnBody = (ops) => [ops.length + 2, 0x00, ...ops, 0x0b];
+            const complexWasm = new Uint8Array([
+              0x00,0x61,0x73,0x6d, 0x01,0x00,0x00,0x00,
+              ...sec(1, [
+                0x05,
+                0x60,0x01,0x7f,0x02,0x7f,0x7f,
+                0x60,0x01,0x7f,0x01,0x7f,
+                0x60,0x02,0x7f,0x7f,0x01,0x7f,
+                0x60,0x01,0x6f,0x01,0x7f,
+                0x60,0x01,0x6f,0x01,0x6f,
+              ]),
+              ...sec(2, [
+                0x02,
+                0x03,0x65,0x6e,0x76, 0x02,0x63,0x62, 0x00,0x00,
+                0x03,0x65,0x6e,0x76, 0x01,0x67, 0x03,0x7f,0x01,
+              ]),
+              ...sec(3, [0x05, 0x01,0x00,0x02,0x03,0x04]),
+              ...sec(4, [0x01, 0x70,0x00,0x02]),
+              ...sec(7, [
+                0x05,
+                0x03,0x74,0x62,0x6c, 0x01,0x00,
+                0x03,0x72,0x75,0x6e, 0x00,0x02,
+                0x08,0x63,0x61,0x6c,0x6c,0x5f,0x74,0x62,0x6c, 0x00,0x03,
+                0x08,0x65,0x78,0x74,0x5f,0x6e,0x75,0x6c,0x6c, 0x00,0x04,
+                0x06,0x65,0x78,0x74,0x5f,0x69,0x64, 0x00,0x05,
+              ]),
+              ...sec(9, [0x01, 0x00,0x41,0x00,0x0b, 0x01,0x01]),
+              ...sec(10, [
+                0x05,
+                // $internal: local.get 0; i32.const 100; i32.add
+                ...fnBody([0x20,0x00, 0x41,0xe4,0x00, 0x6a]),
+                // run: local.get 0; call 0 ($cb); global.get 0; i32.add
+                ...fnBody([0x20,0x00, 0x10,0x00, 0x23,0x00, 0x6a]),
+                // call_tbl: local.get 1; local.get 0; call_indirect type 1 table 0
+                ...fnBody([0x20,0x01, 0x20,0x00, 0x11,0x01,0x00]),
+                // ext_null: local.get 0; ref.is_null
+                ...fnBody([0x20,0x00, 0xd1]),
+                // ext_id: local.get 0
+                ...fnBody([0x20,0x00]),
+              ]),
+            ]);
+
+            const sharedGlobal = new WebAssembly.Global({ value: "i32", mutable: true }, 5);
+            let shouldThrow = false;
+            const mod = new WebAssembly.Module(complexWasm);
+            let inst = new WebAssembly.Instance(mod, {
+              env: {
+                g: sharedGlobal,
+                cb(x) {
+                  $262.gc();
+                  if (shouldThrow) throw new Error("host-boom");
+                  return [x + 1, x * 2];
+                },
+              },
+            });
+
+            const runFn = inst.exports.run;
+            const tbl = inst.exports.tbl;
+            const callTbl = inst.exports.call_tbl;
+            const extNull = inst.exports.ext_null;
+            const extId = inst.exports.ext_id;
+
+            // drop strong js reference to instance and force gc while keeping exported functions
+            inst = null;
+            $262.gc();
+            out.push(runFn(7).join(",")); // [8, 14 + 5 = 19]
+
+            shouldThrow = true;
+            let caught = "";
+            try { runFn(1); } catch (e) { caught = e.message; }
+            shouldThrow = false;
+            out.push(caught);
+
+            // un-exported internal function in table + identity + null trap
+            const internalFn = tbl.get(0);
+            out.push(internalFn === tbl.get(0));
+            out.push(internalFn(23));
+            out.push(callTbl(0, 9));
+            let nullTrap = "";
+            try { callTbl(1, 9); } catch (e) { nullTrap = e instanceof WebAssembly.RuntimeError ? "RuntimeError" : e.name; }
+            out.push(nullTrap);
+
+            // externref null vs undefined vs object across gc
+            const token = { tag: "alive" };
+            const extTbl = new WebAssembly.Table({ element: "externref", initial: 2, maximum: 4 });
+            out.push(extTbl.get(0) === undefined);
+            extTbl.set(0, token);
+            extTbl.set(1, null);
+            extTbl.grow(1, "grown");
+            $262.gc();
+            out.push(extTbl.length + ":" + (extTbl.get(0) === token) + ":" + extTbl.get(1) + ":" + extTbl.get(2));
+            out.push(extNull(null) + ":" + extNull(undefined) + ":" + extNull(token) + ":" + (extId(token) === token));
+
+            // multi-realm isolation and gc safety
+            const other = $262.createRealm();
+            const rMod = other.evalScript(`new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0]))`);
+            const rErr = other.evalScript(`new WebAssembly.CompileError("other")`);
+            const otherWasm = other.global.WebAssembly;
+            delete other.global.WebAssembly;
+            $262.gc();
+            out.push(
+              (rMod instanceof otherWasm.Module) &&
+              !(rMod instanceof WebAssembly.Module) &&
+              (rErr instanceof otherWasm.CompileError) &&
+              !(rErr instanceof WebAssembly.CompileError) &&
+              (new WebAssembly.Instance(rMod) instanceof WebAssembly.Instance)
+            );
+
+            console.log(out.join("|"));
+            "#,
+        )
+        .expect("webassembly reentrant and multi-realm gc test executes");
+    assert_eq!(
+        runtime.logs().join("\n"),
+        "8,19|host-boom|true|123|109|RuntimeError|true|3:true:null:grown|1:0:0:true|true"
+    );
+}
+
+#[test]
+fn streams_compression_formats_validation_and_url_can_parse() {
+    let document = Document::parse("").expect("document");
+    let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+    runtime
+        .execute(
+            r#"
+            (async () => {
+              const out = [];
+              const enc = new TextEncoder();
+              const dec = new TextDecoder();
+
+              const readAll = async (stream) => {
+                const chunks = [];
+                let total = 0;
+                for await (const chunk of stream) {
+                  chunks.push(chunk);
+                  total += chunk.byteLength;
+                }
+                const merged = new Uint8Array(total);
+                let off = 0;
+                for (const c of chunks) {
+                  merged.set(c, off);
+                  off += c.byteLength;
+                }
+                return merged;
+              };
+
+              // writable stream backpressure ready, write, close, abort
+              const sinkLog = [];
+              const ws = new WritableStream(
+                {
+                  write(chunk) {
+                    return new Promise((resolve) =>
+                      setTimeout(() => { sinkLog.push(chunk); resolve(); }, 0)
+                    );
+                  },
+                  close() { sinkLog.push("END"); },
+                },
+                new CountQueuingStrategy({ highWaterMark: 1 })
+              );
+              const writer = ws.getWriter();
+              const p1 = writer.write("A");
+              const dsFull = writer.desiredSize;
+              await writer.ready;
+              const p2 = writer.write("B");
+              await Promise.all([p1, p2]);
+              await writer.close();
+              await writer.closed;
+              out.push(sinkLog.join("") + ":" + dsFull);
+
+              // transform stream readable/writable + flush
+              const ts = new TransformStream({
+                transform(chunk, ctrl) { ctrl.enqueue(chunk.toUpperCase()); },
+                flush(ctrl) { ctrl.enqueue("!"); },
+              });
+              const tw = ts.writable.getWriter();
+              tw.write("hi");
+              tw.write("5");
+              tw.close();
+              const tParts = [];
+              for await (const part of ts.readable) tParts.push(part);
+              out.push(tParts.join(""));
+
+              // compression + decompression streams across all 3 formats + instanceof
+              const sample = "hello streams ".repeat(60);
+              for (const fmt of ["gzip", "deflate", "deflate-raw"]) {
+                const cs = new CompressionStream(fmt);
+                const ds = new DecompressionStream(fmt);
+                const cw = cs.writable.getWriter();
+                cw.write(enc.encode(sample.slice(0, 120)));
+                cw.write(enc.encode(sample.slice(120)));
+                cw.close();
+                const compressed = await readAll(cs.readable);
+                const dw = ds.writable.getWriter();
+                dw.write(compressed);
+                dw.close();
+                const roundtrip = dec.decode(await readAll(ds.readable));
+                out.push(
+                  fmt + ":" + (cs instanceof CompressionStream) + ":" +
+                  (ds instanceof DecompressionStream) + ":" + (roundtrip === sample)
+                );
+              }
+
+              // multi-member gzip + corrupt crc & trailing garbage rejection
+              const compressOne = async (fmt, text) => {
+                const cs = new CompressionStream(fmt);
+                const w = cs.writable.getWriter();
+                w.write(enc.encode(text));
+                w.close();
+                return readAll(cs.readable);
+              };
+              const gz1 = await compressOne("gzip", "part1-");
+              const gz2 = await compressOne("gzip", "part2");
+              const multi = new Uint8Array(gz1.length + gz2.length);
+              multi.set(gz1, 0);
+              multi.set(gz2, gz1.length);
+              const dsMulti = new DecompressionStream("gzip");
+              const mw = dsMulti.writable.getWriter();
+              mw.write(multi);
+              mw.close();
+              out.push(dec.decode(await readAll(dsMulti.readable)));
+
+              const badCrc = new Uint8Array(gz1);
+              badCrc[badCrc.length - 5] ^= 0xff;
+              let crcErr = false;
+              try {
+                const dsBad = new DecompressionStream("gzip");
+                const bw = dsBad.writable.getWriter();
+                bw.write(badCrc);
+                await Promise.all([bw.close(), readAll(dsBad.readable)]);
+              } catch {
+                crcErr = true;
+              }
+              const raw = await compressOne("deflate-raw", "raw");
+              const rawGarbage = new Uint8Array(raw.length + 2);
+              rawGarbage.set(raw, 0);
+              rawGarbage[raw.length] = 0xaa;
+              let rawErr = false;
+              try {
+                const dsRaw = new DecompressionStream("deflate-raw");
+                const rw = dsRaw.writable.getWriter();
+                rw.write(rawGarbage);
+                await Promise.all([rw.close(), readAll(dsRaw.readable)]);
+              } catch {
+                rawErr = true;
+              }
+              out.push(crcErr + ":" + rawErr);
+
+              // url.canparse & url.parse including 0-arg type error
+              let canParse0 = "";
+              try { URL.canParse(); } catch (e) { canParse0 = e.name; }
+              let parse0 = "";
+              try { URL.parse(); } catch (e) { parse0 = e.name; }
+              out.push([
+                URL.canParse("https://example.com/a"),
+                URL.canParse("/rel", "https://example.com/x/y"),
+                URL.canParse("/rel"),
+                URL.canParse("/rel", "bad-base"),
+                URL.canParse(undefined),
+                canParse0,
+                parse0,
+              ].join(","));
+
+              console.log(out.join("|"));
+            })();
+            "#,
+        )
+        .expect("streams and url canParse test executes");
+    runtime
+        .advance_time(1000)
+        .expect("timers and microtasks drain");
+    assert_eq!(
+        runtime.logs().join("\n"),
+        "ABEND:0|HI5!|gzip:true:true:true|deflate:true:true:true|deflate-raw:true:true:true|part1-part2|true:true|true,true,false,false,false,TypeError,TypeError"
+    );
+}

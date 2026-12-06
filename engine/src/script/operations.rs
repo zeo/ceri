@@ -300,6 +300,9 @@ impl ScriptRuntime {
             "URIError" => intrinsics.uri_error_prototype.clone(),
             "AggregateError" => intrinsics.aggregate_error_prototype.clone(),
             "SuppressedError" => intrinsics.suppressed_error_prototype.clone(),
+            "CompileError" => intrinsics.wasm.compile_error_prototype.clone(),
+            "LinkError" => intrinsics.wasm.link_error_prototype.clone(),
+            "RuntimeError" => intrinsics.wasm.runtime_error_prototype.clone(),
             _ => intrinsics.error_prototype.clone(),
         }
     }
@@ -3515,7 +3518,7 @@ impl ScriptRuntime {
     ) -> Value {
         let source_phase = phase == 1;
         let defer_phase = phase == 2;
-        let outcome = (|| -> Result<ModuleNamespace, ScriptError> {
+        let parsed = (|| -> Result<(String, Option<Value>), ScriptError> {
             let specifier_str = self.coerce_string(specifier)?;
             let mut type_attribute: Option<Value> = None;
             if !matches!(options, Value::Undefined) {
@@ -3548,45 +3551,35 @@ impl ScriptRuntime {
                     }
                 }
             }
-            match base_url {
-                None => Err(runtime_error("dynamic import requires a document URL")),
-                Some(base_url) => {
-                    let specifier_val = Value::String(specifier_str.into());
-                    let normalized = type_attribute.map(|kind| {
-                        let with_obj = self.object_from_entries(vec![("type".to_string(), kind)]);
-                        self.object_from_entries(vec![("with".to_string(), with_obj)])
-                    });
-                    let namespace = self.dynamic_import(
-                        base_url,
-                        &specifier_val,
-                        normalized.as_ref(),
-                        defer_phase,
-                    )?;
-                    if source_phase {
-                        // source text modules have no source phase representation
-                        return Err(self.throw_error(
-                            "SyntaxError",
-                            "source text modules do not have a source phase representation",
-                        ));
-                    }
-                    Ok(namespace)
-                }
-            }
+            Ok((specifier_str, type_attribute))
         })();
-        Value::Promise(match outcome {
-            Ok(namespace) => {
-                let namespace = if defer_phase {
-                    self.deferred_namespace_object(&namespace)
-                } else {
-                    self.namespace_object(&namespace)
-                };
-                self.fulfilled_promise(namespace)
+        match parsed {
+            Ok((specifier, type_attribute)) => {
+                let result = Self::pending_promise();
+                let pending = Rc::new(super::modules::PendingDynamicImport {
+                    base_url,
+                    specifier,
+                    type_attribute,
+                    source_phase,
+                    defer_phase,
+                    result: result.clone(),
+                });
+                let callback = self.native_function(
+                    super::realm::Native::Promise(Rc::new(
+                        super::promises::PromiseFunction::DynamicImportRun(pending),
+                    )),
+                    "",
+                    0,
+                );
+                // defer evaluation to a microtask so dynamic import cannot preempt active dfs
+                self.queue_internal_microtask(callback);
+                Value::Promise(result)
             }
             Err(error) => {
                 let reason = self.take_thrown(error);
-                self.rejected_promise_value(reason)
+                Value::Promise(self.rejected_promise_value(reason))
             }
-        })
+        }
     }
 
     pub(super) fn namespace_shell(&self, key: &str) -> ModuleNamespace {

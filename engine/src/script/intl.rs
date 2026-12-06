@@ -1068,107 +1068,110 @@ impl ScriptRuntime {
                     }
                 }
             }
-            M::ResolvedOptions => {
-                let state = self.intl_state(&this)?;
-                let entries = match &*state {
-                    IntlState::Number(options) => vec![
-                        (
-                            "locale".to_string(),
-                            Value::String(options.locale.as_str().into()),
-                        ),
-                        ("numberingSystem".to_string(), Value::String("latn".into())),
-                        (
-                            "minimumFractionDigits".to_string(),
-                            Value::Number(options.minimum_fraction as f64),
-                        ),
-                        (
-                            "maximumFractionDigits".to_string(),
-                            Value::Number(options.maximum_fraction as f64),
-                        ),
-                    ],
-                    IntlState::Date(options) => {
-                        let mut entries = vec![
-                            (
-                                "locale".to_string(),
-                                Value::String(options.locale.as_str().into()),
-                            ),
-                            ("calendar".to_string(), Value::String("gregory".into())),
-                            ("numberingSystem".to_string(), Value::String("latn".into())),
-                            (
-                                "timeZone".to_string(),
-                                Value::String(match &options.zone {
-                                    Some(zone) => zone.as_str().into(),
-                                    None => self
-                                        .time_zone
-                                        .name(0.0)
-                                        .unwrap_or_else(|| "UTC".to_string())
-                                        .into(),
-                                }),
-                            ),
-                        ];
-                        if options.hour.is_some() || options.time_style.is_some() {
-                            let cycle = date_patterns::hour_cycle(options);
-                            entries.push(("hourCycle".to_string(), Value::String(cycle.into())));
-                            entries.push((
-                                "hour12".to_string(),
-                                Value::Bool(matches!(cycle, "h11" | "h12")),
-                            ));
-                        }
-                        let defaulted = options.is_empty();
-                        let fields = [
-                            ("weekday", &options.weekday),
-                            ("year", &options.year),
-                            ("month", &options.month),
-                            ("day", &options.day),
-                            ("hour", &options.hour),
-                            ("minute", &options.minute),
-                            ("second", &options.second),
-                            ("timeZoneName", &options.time_zone_name),
-                            ("dateStyle", &options.date_style),
-                            ("timeStyle", &options.time_style),
-                        ];
-                        for (name, value) in fields {
-                            let shown = match value {
-                                Some(value) => Some(value.clone()),
-                                None if defaulted && matches!(name, "year" | "month" | "day") => {
-                                    Some("numeric".to_string())
-                                }
-                                None => None,
-                            };
-                            if let Some(shown) = shown {
-                                entries.push((name.to_string(), Value::String(shown.into())));
-                            }
-                        }
-                        if let Some(digits) = options.fractional {
-                            entries.push((
-                                "fractionalSecondDigits".to_string(),
-                                Value::Number(f64::from(digits)),
-                            ));
-                        }
-                        entries
-                    }
-                    IntlState::List(options) => vec![
-                        (
-                            "locale".to_string(),
-                            Value::String(options.locale.as_str().into()),
-                        ),
-                        (
-                            "type".to_string(),
-                            Value::String(options.kind.as_str().into()),
-                        ),
-                        (
-                            "style".to_string(),
-                            Value::String(options.style.as_str().into()),
-                        ),
-                    ],
-                    _ => vec![(
-                        "locale".to_string(),
-                        Value::String(self.locale.as_str().into()),
-                    )],
-                };
-                Ok(self.object_from_entries(entries))
-            }
+            M::ResolvedOptions => self.call_intl_resolved_options(&this),
         }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn call_intl_resolved_options(&mut self, this: &Value) -> Result<Value, ScriptError> {
+        let state = self.intl_state(this)?;
+        let entries = match &*state {
+            IntlState::Number(options) => vec![
+                (
+                    "locale".to_string(),
+                    Value::String(options.locale.as_str().into()),
+                ),
+                ("numberingSystem".to_string(), Value::String("latn".into())),
+                (
+                    "minimumFractionDigits".to_string(),
+                    Value::Number(options.minimum_fraction as f64),
+                ),
+                (
+                    "maximumFractionDigits".to_string(),
+                    Value::Number(options.maximum_fraction as f64),
+                ),
+            ],
+            IntlState::Date(options) => {
+                let mut entries = vec![
+                    (
+                        "locale".to_string(),
+                        Value::String(options.locale.as_str().into()),
+                    ),
+                    ("calendar".to_string(), Value::String("gregory".into())),
+                    ("numberingSystem".to_string(), Value::String("latn".into())),
+                    (
+                        "timeZone".to_string(),
+                        Value::String(match &options.zone {
+                            Some(zone) => zone.as_str().into(),
+                            None => self
+                                .time_zone
+                                .name(0.0)
+                                .unwrap_or_else(|| "UTC".to_string())
+                                .into(),
+                        }),
+                    ),
+                ];
+                if options.hour.is_some() || options.time_style.is_some() {
+                    let cycle = date_patterns::hour_cycle(options);
+                    entries.push(("hourCycle".to_string(), Value::String(cycle.into())));
+                    entries.push((
+                        "hour12".to_string(),
+                        Value::Bool(matches!(cycle, "h11" | "h12")),
+                    ));
+                }
+                let defaulted = options.is_empty();
+                let fields = [
+                    ("weekday", &options.weekday),
+                    ("year", &options.year),
+                    ("month", &options.month),
+                    ("day", &options.day),
+                    ("hour", &options.hour),
+                    ("minute", &options.minute),
+                    ("second", &options.second),
+                    ("timeZoneName", &options.time_zone_name),
+                    ("dateStyle", &options.date_style),
+                    ("timeStyle", &options.time_style),
+                ];
+                for (name, value) in fields {
+                    let shown = match value {
+                        Some(value) => Some(value.clone()),
+                        None if defaulted && matches!(name, "year" | "month" | "day") => {
+                            Some("numeric".to_string())
+                        }
+                        None => None,
+                    };
+                    if let Some(shown) = shown {
+                        entries.push((name.to_string(), Value::String(shown.into())));
+                    }
+                }
+                if let Some(digits) = options.fractional {
+                    entries.push((
+                        "fractionalSecondDigits".to_string(),
+                        Value::Number(f64::from(digits)),
+                    ));
+                }
+                entries
+            }
+            IntlState::List(options) => vec![
+                (
+                    "locale".to_string(),
+                    Value::String(options.locale.as_str().into()),
+                ),
+                (
+                    "type".to_string(),
+                    Value::String(options.kind.as_str().into()),
+                ),
+                (
+                    "style".to_string(),
+                    Value::String(options.style.as_str().into()),
+                ),
+            ],
+            _ => vec![(
+                "locale".to_string(),
+                Value::String(self.locale.as_str().into()),
+            )],
+        };
+        Ok(self.object_from_entries(entries))
     }
 }
 

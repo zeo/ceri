@@ -517,6 +517,26 @@ impl Heap {
                         std::ptr::write(ptr.add(2), Value::Undefined);
                         std::ptr::write(ptr.add(3), Value::Undefined);
                     }
+                    5 => {
+                        for i in 0..5 {
+                            std::ptr::write(ptr.add(i), Value::Undefined);
+                        }
+                    }
+                    6 => {
+                        for i in 0..6 {
+                            std::ptr::write(ptr.add(i), Value::Undefined);
+                        }
+                    }
+                    7 => {
+                        for i in 0..7 {
+                            std::ptr::write(ptr.add(i), Value::Undefined);
+                        }
+                    }
+                    8 => {
+                        for i in 0..8 {
+                            std::ptr::write(ptr.add(i), Value::Undefined);
+                        }
+                    }
                     _ => {
                         for i in 0..len {
                             std::ptr::write(ptr.add(i), Value::Undefined);
@@ -571,7 +591,7 @@ impl Heap {
             for i in 0..len {
                 let slot = ptr.add(i);
                 if !(*slot).is_copy() {
-                    drop_value_slow(std::ptr::read(slot));
+                    std::ptr::read(slot).fast_drop();
                 }
             }
         }
@@ -1057,6 +1077,11 @@ impl ObjectHandle {
     }
 
     #[inline(always)]
+    pub(super) fn raw_bits(&self) -> u64 {
+        self.0.get()
+    }
+
+    #[inline(always)]
     pub(super) fn downgrade(&self) -> ObjectWeak {
         ObjectWeak(self.0)
     }
@@ -1153,6 +1178,9 @@ pub(super) struct Tracer {
     arr_chunks_len: usize,
     scope_chunks_ptr: *const *mut Entry<Scope>,
     scope_chunks_len: usize,
+    object_proto_raw: u64,
+    function_proto_raw: u64,
+    last_marked_scope_raw: u64,
     objects: Vec<*const Entry<JsObject>>,
     arrays: Vec<*const Entry<ArrayData>>,
     scopes: Vec<*const Entry<Scope>>,
@@ -1186,7 +1214,12 @@ unsafe fn mark_chunk_entry<T>(
 }
 
 impl Tracer {
-    fn new(heap: *const Heap, heap_id: u16) -> Self {
+    fn new(
+        heap: *const Heap,
+        heap_id: u16,
+        object_proto_raw: u64,
+        function_proto_raw: u64,
+    ) -> Self {
         // safety: heap chunks never move or grow while Tracer is alive during GC marking
         let (obj_ptr, obj_len, obj_cap, arr_ptr, arr_len, arr_cap, scope_ptr, scope_len, scope_cap) = unsafe {
             let h = &*heap;
@@ -1214,6 +1247,9 @@ impl Tracer {
             arr_chunks_len: arr_len,
             scope_chunks_ptr: scope_ptr,
             scope_chunks_len: scope_len,
+            object_proto_raw,
+            function_proto_raw,
+            last_marked_scope_raw: 0,
             objects: Vec::with_capacity(obj_cap),
             arrays: Vec::with_capacity(arr_cap),
             scopes: Vec::with_capacity(scope_cap),
@@ -1228,11 +1264,12 @@ impl Tracer {
     }
 
     #[inline(always)]
-    pub(super) fn mark_object(&mut self, handle: ObjectHandle) {
-        let (heap_id, epoch, index) = unpack_handle(handle.0);
-        if heap_id != self.heap_id {
+    fn mark_object_bits(&mut self, bits: u64) {
+        if ((bits >> HEAP_SHIFT) as u16) != self.heap_id {
             return;
         }
+        let index = (bits & INDEX_MASK) as u32;
+        let epoch = ((bits >> GEN_SHIFT) & GEN_MASK) as u32;
         if let Some(entry) =
             unsafe { mark_chunk_entry(self.obj_chunks_ptr, self.obj_chunks_len, index, epoch) }
         {
@@ -1241,11 +1278,12 @@ impl Tracer {
     }
 
     #[inline(always)]
-    pub(super) fn mark_array(&mut self, handle: ArrayHandle) {
-        let (heap_id, epoch, index) = unpack_handle(handle.0);
-        if heap_id != self.heap_id {
+    fn mark_array_bits(&mut self, bits: u64) {
+        if ((bits >> HEAP_SHIFT) as u16) != self.heap_id {
             return;
         }
+        let index = (bits & INDEX_MASK) as u32;
+        let epoch = ((bits >> GEN_SHIFT) & GEN_MASK) as u32;
         if let Some(entry) =
             unsafe { mark_chunk_entry(self.arr_chunks_ptr, self.arr_chunks_len, index, epoch) }
         {
@@ -1254,16 +1292,36 @@ impl Tracer {
     }
 
     #[inline(always)]
-    pub(super) fn mark_scope(&mut self, handle: ScopeRef) {
-        let (heap_id, epoch, index) = unpack_handle(handle.0);
-        if heap_id != self.heap_id {
+    fn mark_scope_bits(&mut self, bits: u64) {
+        if bits == self.last_marked_scope_raw {
             return;
         }
+        if ((bits >> HEAP_SHIFT) as u16) != self.heap_id {
+            return;
+        }
+        let index = (bits & INDEX_MASK) as u32;
+        let epoch = ((bits >> GEN_SHIFT) & GEN_MASK) as u32;
         if let Some(entry) =
             unsafe { mark_chunk_entry(self.scope_chunks_ptr, self.scope_chunks_len, index, epoch) }
         {
             self.scopes.push(entry);
         }
+        self.last_marked_scope_raw = bits;
+    }
+
+    #[inline(always)]
+    pub(super) fn mark_object(&mut self, handle: ObjectHandle) {
+        self.mark_object_bits(handle.0.get());
+    }
+
+    #[inline(always)]
+    pub(super) fn mark_array(&mut self, handle: ArrayHandle) {
+        self.mark_array_bits(handle.0.get());
+    }
+
+    #[inline(always)]
+    pub(super) fn mark_scope(&mut self, handle: ScopeRef) {
+        self.mark_scope_bits(handle.0.get());
     }
 
     #[inline]
@@ -1353,11 +1411,14 @@ impl Tracer {
         event.trace(self);
     }
 
+    #[inline(always)]
     pub(super) fn trace_closure(&mut self, closure: &Rc<Closure>) {
         if let Some(scope) = &closure.scope {
-            self.mark_scope(scope.clone());
+            self.mark_scope_bits(scope.0.get());
         }
-        closure.trace_meta(self);
+        if closure.has_meta() {
+            closure.trace_meta(self);
+        }
     }
 
     pub(super) fn trace_frame(&mut self, frame: &Frame) {
@@ -1886,6 +1947,7 @@ impl Tracer {
             Native::Stream(func) => func.trace(self),
             Native::Nav(func) => func.trace(self),
             Native::PerfDeliver(observer) => observer.trace(self),
+            Native::Wasm(member) => member.trace(self),
             _ => {}
         }
     }
@@ -1893,14 +1955,28 @@ impl Tracer {
     pub(super) fn trace_jsobject(&mut self, object: &JsObject) {
         for slot in object.slots() {
             // safety: Slot niche layout puts Value's repr(C, u8) tag at offset 0 for Slot::Data
-            let tag = unsafe { *(slot as *const Slot as *const u8) };
+            let raw_ptr = slot as *const Slot as *const u8;
+            let tag = unsafe { *raw_ptr };
             if tag <= VALUE_TAG_NUMBER || tag.wrapping_sub(VALUE_TAG_ARRAY_ITER) <= 1 {
+                continue;
+            }
+            if tag == VALUE_TAG_OBJECT {
+                let bits = unsafe { *(raw_ptr.add(8) as *const u64) };
+                self.mark_object_bits(bits);
+                continue;
+            }
+            if tag == VALUE_TAG_ARRAY {
+                let bits = unsafe { *(raw_ptr.add(8) as *const u64) };
+                self.mark_array_bits(bits);
                 continue;
             }
             self.trace_slot(slot);
         }
         if let Some(prototype) = object.own_prototype() {
-            self.mark_object(prototype.clone());
+            let bits = prototype.0.get();
+            if bits != self.object_proto_raw && bits != self.function_proto_raw {
+                self.mark_object_bits(bits);
+            }
         }
         if (object.jit_flags & super::object::JIT_FLAG_ORDINARY) != 0 {
             return;
@@ -1958,6 +2034,7 @@ impl Tracer {
             }
             ObjectClass::Offscreen(handle) => self.trace_element(handle),
             ObjectClass::WebGl(gl) => gl.trace(self),
+            ObjectClass::Wasm(wasm_obj) => wasm_obj.trace(self),
             ObjectClass::PerfObserver(observer) => observer.trace(self),
             ObjectClass::PerfEntries(entries) => {
                 for entry in entries.iter() {
@@ -2045,9 +2122,18 @@ impl Tracer {
                 progressed = true;
                 // safety: active_borrows == 0 during GC and chunks do not move during marking
                 if let Some(array) = unsafe { (*(*entry).value.get()).as_ref() } {
-                    for value in &array.values {
-                        let tag = value.tag();
+                    for value in array.values.as_slice() {
+                        let raw_ptr = value as *const Value as *const u8;
+                        let tag = unsafe { *raw_ptr };
                         if tag <= VALUE_TAG_NUMBER || tag.wrapping_sub(VALUE_TAG_ARRAY_ITER) <= 1 {
+                            continue;
+                        }
+                        if tag == VALUE_TAG_OBJECT {
+                            self.mark_object_bits(unsafe { *(raw_ptr.add(8) as *const u64) });
+                            continue;
+                        }
+                        if tag == VALUE_TAG_ARRAY {
+                            self.mark_array_bits(unsafe { *(raw_ptr.add(8) as *const u64) });
                             continue;
                         }
                         self.trace_value(value);
@@ -2067,14 +2153,23 @@ impl Tracer {
                 // safety: active_borrows == 0 during GC and chunks do not move during marking
                 if let Some(scope) = unsafe { (*(*entry).value.get()).as_ref() } {
                     for value in &scope.slots {
-                        let tag = value.tag();
+                        let raw_ptr = value as *const Value as *const u8;
+                        let tag = unsafe { *raw_ptr };
                         if tag <= VALUE_TAG_NUMBER || tag.wrapping_sub(VALUE_TAG_ARRAY_ITER) <= 1 {
+                            continue;
+                        }
+                        if tag == VALUE_TAG_OBJECT {
+                            self.mark_object_bits(unsafe { *(raw_ptr.add(8) as *const u64) });
+                            continue;
+                        }
+                        if tag == VALUE_TAG_ARRAY {
+                            self.mark_array_bits(unsafe { *(raw_ptr.add(8) as *const u64) });
                             continue;
                         }
                         self.trace_value(value);
                     }
                     if let Some(parent) = &scope.parent {
-                        self.mark_scope(parent.clone());
+                        self.mark_scope_bits(parent.0.get());
                     }
                 }
             }
@@ -2121,12 +2216,16 @@ impl ScriptRuntime {
         if heap.active_borrows() != 0 {
             return 0;
         }
-        let mut tracer = Tracer::new(heap_ptr, self.heap_id);
+        let object_proto_raw = self.intrinsics.object_prototype.raw_bits();
+        let function_proto_raw = self.intrinsics.function_prototype.raw_bits();
+        let mut tracer = Tracer::new(heap_ptr, self.heap_id, object_proto_raw, function_proto_raw);
         // pinned intrinsics are roots and their outgoing edges (e.g. properties added to
         // Object.prototype or global constructors) must be traced too
         heap.objects.push_pinned(&mut tracer.objects);
         heap.arrays.push_pinned(&mut tracer.arrays);
         heap.scopes.push_pinned(&mut tracer.scopes);
+        tracer.mark_object(self.intrinsics.object_prototype.clone());
+        tracer.mark_object(self.intrinsics.function_prototype.clone());
         self.trace_roots(&mut tracer);
         {
             let mut buffer_objects = self.intrinsics.buffer_objects.borrow_mut();
@@ -2269,18 +2368,42 @@ mod tests {
             std::mem::offset_of!(Entry<ArrayData>, value) + std::mem::offset_of!(ArrayData, extra);
         let extra_none = unsafe { *((arr_base + extra_off) as *const u64) };
         assert_eq!(extra_none, 0);
+        // verify repr(c) arrayvec ptr/len offsets inside entry<arraydata> for inline jit array ops
+        let populated = Entry {
+            meta: Cell::new(1),
+            borrow: Cell::new(0),
+            value: UnsafeCell::new(Some(ArrayData::from(vec![
+                Value::Number(7.0),
+                Value::Number(9.0),
+            ]))),
+        };
+        let pop_base = &populated as *const Entry<ArrayData> as usize;
+        let ptr_off = std::mem::offset_of!(Entry<ArrayData>, value)
+            + std::mem::offset_of!(ArrayData, values)
+            + std::mem::offset_of!(ArrayVec, ptr);
+        let len_off = std::mem::offset_of!(Entry<ArrayData>, value)
+            + std::mem::offset_of!(ArrayData, values)
+            + std::mem::offset_of!(ArrayVec, len);
+        let raw_ptr = unsafe { *((pop_base + ptr_off) as *const *const Value) };
+        let raw_len = unsafe { *((pop_base + len_off) as *const usize) };
+        assert_eq!(raw_len, 2);
+        assert!(matches!(unsafe { &*raw_ptr }, Value::Number(n) if *n == 7.0));
+        assert!(matches!(unsafe { &*raw_ptr.add(1) }, Value::Number(n) if *n == 9.0));
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn test_runtime(markup: &str) -> Box<ScriptRuntime> {
+        let document = Rc::new(RefCell::new(
+            crate::dom::Document::parse(markup).expect("document should parse"),
+        ));
+        Box::new(ScriptRuntime::new(document))
     }
 
     #[test]
     fn a_released_runtime_leaves_none_of_its_nodes_whatever_holds_them() {
-        let document = |markup: &str| {
-            Rc::new(RefCell::new(
-                crate::dom::Document::parse(markup).expect("document should parse"),
-            ))
-        };
-        let kept = ScriptRuntime::new(document("<p></p>"));
+        let kept = test_runtime("<p></p>");
         let baseline = live_nodes();
-        let mut page = ScriptRuntime::new(document("<p id='out'></p>"));
+        let mut page = test_runtime("<p id='out'></p>");
         page.execute(
             r#"
             const map = new Map();

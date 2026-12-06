@@ -481,69 +481,7 @@ impl ScriptRuntime {
         use RegExpMethod as M;
         match method {
             M::Species => Ok(this),
-            M::Constructor => {
-                let pattern = argument(&arguments, 0);
-                let flags = argument(&arguments, 1);
-                let pattern_is_regexp = self.is_regexp(&pattern)?;
-                if new_target.is_none() && pattern_is_regexp && matches!(flags, Value::Undefined) {
-                    let ctor = self.get_property(&pattern, "constructor")?;
-                    if matches!(
-                        ctor,
-                        Value::Object(ref o)
-                            if ObjectHandle::ptr_eq(o, &self.intrinsics.regexp_constructor)
-                    ) {
-                        return Ok(pattern);
-                    }
-                }
-                let existing = match &pattern {
-                    Value::Object(object) => match &object.borrow().class {
-                        ObjectClass::RegExp(data) => Some(data.clone()),
-                        _ => None,
-                    },
-                    _ => None,
-                };
-                let (source, flags_str) = if let Some(data) = existing {
-                    let f = match flags {
-                        Value::Undefined => data.regex.flags.text(),
-                        other => self.coerce_string(other)?,
-                    };
-                    (data.source.clone(), f)
-                } else if pattern_is_regexp {
-                    let p = self.get_property(&pattern, "source")?;
-                    let f = if matches!(flags, Value::Undefined) {
-                        self.get_property(&pattern, "flags")?
-                    } else {
-                        flags
-                    };
-                    let s = match p {
-                        Value::Undefined => String::new(),
-                        other => self.coerce_string(other)?,
-                    };
-                    let fl = match f {
-                        Value::Undefined => String::new(),
-                        other => self.coerce_string(other)?,
-                    };
-                    (s, fl)
-                } else {
-                    let s = match pattern {
-                        Value::Undefined => String::new(),
-                        other => self.coerce_string(other)?,
-                    };
-                    let fl = match flags {
-                        Value::Undefined => String::new(),
-                        other => self.coerce_string(other)?,
-                    };
-                    (s, fl)
-                };
-                let default = self.intrinsics.regexp_prototype.clone();
-                let prototype = match &new_target {
-                    Some(target @ Value::Object(_)) => {
-                        self.prototype_from_constructor_or(target, &default)?
-                    }
-                    _ => default,
-                };
-                self.regexp_with_prototype(&source, &flags_str, prototype)
-            }
+            M::Constructor => self.call_regexp_constructor(&arguments, new_target),
             M::Source => match &this {
                 Value::Object(object)
                     if ObjectHandle::ptr_eq(object, &self.intrinsics.regexp_prototype) =>
@@ -625,134 +563,225 @@ impl ScriptRuntime {
                 let found = self.regexp_exec(&this, &text)?;
                 Ok(Value::Bool(!matches!(found, Value::Null)))
             }
-            M::Search => {
-                if super::operations::is_primitive(&this) {
-                    return Err(
-                        self.type_error("RegExp.prototype[Symbol.search] called on non-object")
-                    );
-                }
-                let text: JsStr = self.coerce_string(argument(&arguments, 0))?.into();
-                let heap = unsafe { &*super::heap::heap_ptr(self.heap_id) };
-                if let Some(data) = self.plain_regexp_data(heap, &this)
-                    && self.regexp_proto_slot_intact(heap, 0, RegExpMethod::Exec)
-                    && let Value::Object(obj) = &this
-                    && obj.borrow().plain_writable_last_index().is_some()
-                {
-                    let subject = units(&text);
-                    let found = data
-                        .regex
-                        .find(&subject, 0, data.regex.flags.sticky)
-                        .map_err(|message| self.range_error(message))?;
-                    return Ok(Value::Number(
-                        found.map_or(-1.0, |m| m.captures[0].map_or(0, |(s, _)| s) as f64),
-                    ));
-                }
-                let previous = self.get_property(&this, "lastIndex")?;
-                if !super::operations::same_value(&previous, &Value::Number(0.0)) {
-                    self.set_last_index(&this, 0)?;
-                }
-                let result = self.regexp_exec(&this, &text)?;
-                let current = self.get_property(&this, "lastIndex")?;
-                if !super::operations::same_value(&current, &previous) {
-                    self.set_property(&this, "lastIndex", previous, true)?;
-                }
-                if matches!(result, Value::Null) {
-                    return Ok(Value::Number(-1.0));
-                }
-                self.get_property(&result, "index")
+            M::Search => self.call_regexp_search(this, &arguments),
+            M::Match => self.call_regexp_match(this, &arguments),
+            M::MatchAll | M::MatchAllNext => self.call_regexp_match_all(method, this, &arguments),
+            M::Replace => self.call_regexp_replace(this, &arguments),
+            M::Split => self.call_regexp_split(this, &arguments),
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn call_regexp_constructor(
+        &mut self,
+        arguments: &[Value],
+        new_target: Option<Value>,
+    ) -> Result<Value, ScriptError> {
+        let pattern = argument(arguments, 0);
+        let flags = argument(arguments, 1);
+        let pattern_is_regexp = self.is_regexp(&pattern)?;
+        if new_target.is_none() && pattern_is_regexp && matches!(flags, Value::Undefined) {
+            let ctor = self.get_property(&pattern, "constructor")?;
+            if matches!(
+                ctor,
+                Value::Object(ref o)
+                    if ObjectHandle::ptr_eq(o, &self.intrinsics.regexp_constructor)
+            ) {
+                return Ok(pattern);
             }
-            M::Match => {
-                if super::operations::is_primitive(&this) {
-                    return Err(
-                        self.type_error("RegExp.prototype[Symbol.match] called on non-object")
-                    );
-                }
-                let text: JsStr = self.coerce_string(argument(&arguments, 0))?.into();
-                let heap = unsafe { &*super::heap::heap_ptr(self.heap_id) };
-                if let Some(data) = self.plain_regexp_data(heap, &this)
-                    && self.regexp_flags_and_exec_intact(heap)
-                {
-                    let subject = units(&text);
-                    if !data.regex.flags.global {
-                        let found = self.exec_raw(&this, &data, &subject)?;
-                        return Ok(match found {
-                            Some(found) => self.match_array(&data, &subject, &text, &found),
-                            None => Value::Null,
-                        });
-                    }
-                    let full_unicode = data.regex.flags.unicode || data.regex.flags.unicode_sets;
-                    self.set_last_index(&this, 0)?;
-                    let mut results = Vec::new();
-                    let mut pos = 0usize;
-                    while pos <= subject.len() {
-                        let found = data
-                            .regex
-                            .find(&subject, pos, data.regex.flags.sticky)
-                            .map_err(|message| self.range_error(message))?;
-                        let Some(found) = found else {
-                            break;
-                        };
-                        let (start, end) = found.captures[0].unwrap_or((pos, pos));
-                        results.push(Value::String(from_units(&subject[start..end]).into()));
-                        if results.len() > MAX_RUNTIME_ARRAY_LENGTH {
-                            return Err(
-                                self.range_error("match results exceed the deterministic limit")
-                            );
-                        }
-                        pos = if start == end {
-                            advance(&subject, end, full_unicode)
-                        } else {
-                            end
-                        };
-                    }
-                    self.set_last_index(&this, 0)?;
-                    return Ok(if results.is_empty() {
-                        Value::Null
-                    } else {
-                        Self::new_array(results)
-                    });
-                }
-                let flags_val = self.get_property(&this, "flags")?;
-                let flags_str = self.coerce_string(flags_val)?;
-                if !flags_str.contains('g') {
-                    return self.regexp_exec(&this, &text);
-                }
-                let full_unicode = flags_str.contains('u') || flags_str.contains('v');
-                self.set_last_index(&this, 0)?;
-                let subject = units(&text);
-                let mut results = Vec::new();
-                loop {
-                    let result = self.regexp_exec(&this, &text)?;
-                    if matches!(result, Value::Null) {
-                        return Ok(if results.is_empty() {
-                            Value::Null
-                        } else {
-                            Self::new_array(results)
-                        });
-                    }
-                    let matched = self.get_property(&result, "0")?;
-                    let matched_str = self.coerce_string(matched)?;
-                    let empty = matched_str.is_empty();
-                    results.push(Value::String(matched_str.into()));
-                    if empty {
-                        let this_index = self.last_index(&this)?;
-                        let next = advance(&subject, this_index, full_unicode);
-                        self.set_last_index(&this, next)?;
-                    }
-                    if results.len() > MAX_RUNTIME_ARRAY_LENGTH {
-                        return Err(
-                            self.range_error("match results exceed the deterministic limit")
-                        );
-                    }
-                }
+        }
+        let existing = match &pattern {
+            Value::Object(object) => match &object.borrow().class {
+                ObjectClass::RegExp(data) => Some(data.clone()),
+                _ => None,
+            },
+            _ => None,
+        };
+        let (source, flags_str) = if let Some(data) = existing {
+            let f = match flags {
+                Value::Undefined => data.regex.flags.text(),
+                other => self.coerce_string(other)?,
+            };
+            (data.source.clone(), f)
+        } else if pattern_is_regexp {
+            let p = self.get_property(&pattern, "source")?;
+            let f = if matches!(flags, Value::Undefined) {
+                self.get_property(&pattern, "flags")?
+            } else {
+                flags
+            };
+            let s = match p {
+                Value::Undefined => String::new(),
+                other => self.coerce_string(other)?,
+            };
+            let fl = match f {
+                Value::Undefined => String::new(),
+                other => self.coerce_string(other)?,
+            };
+            (s, fl)
+        } else {
+            let s = match pattern {
+                Value::Undefined => String::new(),
+                other => self.coerce_string(other)?,
+            };
+            let fl = match flags {
+                Value::Undefined => String::new(),
+                other => self.coerce_string(other)?,
+            };
+            (s, fl)
+        };
+        let default = self.intrinsics.regexp_prototype.clone();
+        let prototype = match &new_target {
+            Some(target @ Value::Object(_)) => {
+                self.prototype_from_constructor_or(target, &default)?
             }
+            _ => default,
+        };
+        self.regexp_with_prototype(&source, &flags_str, prototype)
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn call_regexp_search(
+        &mut self,
+        this: Value,
+        arguments: &[Value],
+    ) -> Result<Value, ScriptError> {
+        if super::operations::is_primitive(&this) {
+            return Err(self.type_error("RegExp.prototype[Symbol.search] called on non-object"));
+        }
+        let text: JsStr = self.coerce_string(argument(arguments, 0))?.into();
+        let heap = unsafe { &*super::heap::heap_ptr(self.heap_id) };
+        if let Some(data) = self.plain_regexp_data(heap, &this)
+            && self.regexp_proto_slot_intact(heap, 0, RegExpMethod::Exec)
+            && let Value::Object(obj) = &this
+            && obj.borrow().plain_writable_last_index().is_some()
+        {
+            let subject = units(&text);
+            let found = data
+                .regex
+                .find(&subject, 0, data.regex.flags.sticky)
+                .map_err(|message| self.range_error(message))?;
+            return Ok(Value::Number(
+                found.map_or(-1.0, |m| m.captures[0].map_or(0, |(s, _)| s) as f64),
+            ));
+        }
+        let previous = self.get_property(&this, "lastIndex")?;
+        if !super::operations::same_value(&previous, &Value::Number(0.0)) {
+            self.set_last_index(&this, 0)?;
+        }
+        let result = self.regexp_exec(&this, &text)?;
+        let current = self.get_property(&this, "lastIndex")?;
+        if !super::operations::same_value(&current, &previous) {
+            self.set_property(&this, "lastIndex", previous, true)?;
+        }
+        if matches!(result, Value::Null) {
+            return Ok(Value::Number(-1.0));
+        }
+        self.get_property(&result, "index")
+    }
+
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn call_regexp_match(
+        &mut self,
+        this: Value,
+        arguments: &[Value],
+    ) -> Result<Value, ScriptError> {
+        if super::operations::is_primitive(&this) {
+            return Err(self.type_error("RegExp.prototype[Symbol.match] called on non-object"));
+        }
+        let text: JsStr = self.coerce_string(argument(arguments, 0))?.into();
+        let heap = unsafe { &*super::heap::heap_ptr(self.heap_id) };
+        if let Some(data) = self.plain_regexp_data(heap, &this)
+            && self.regexp_flags_and_exec_intact(heap)
+        {
+            let subject = units(&text);
+            if !data.regex.flags.global {
+                let found = self.exec_raw(&this, &data, &subject)?;
+                return Ok(match found {
+                    Some(found) => self.match_array(&data, &subject, &text, &found),
+                    None => Value::Null,
+                });
+            }
+            let full_unicode = data.regex.flags.unicode || data.regex.flags.unicode_sets;
+            self.set_last_index(&this, 0)?;
+            let mut results = Vec::new();
+            let mut pos = 0usize;
+            while pos <= subject.len() {
+                let found = data
+                    .regex
+                    .find(&subject, pos, data.regex.flags.sticky)
+                    .map_err(|message| self.range_error(message))?;
+                let Some(found) = found else {
+                    break;
+                };
+                let (start, end) = found.captures[0].unwrap_or((pos, pos));
+                results.push(Value::String(from_units(&subject[start..end]).into()));
+                if results.len() > MAX_RUNTIME_ARRAY_LENGTH {
+                    return Err(self.range_error("match results exceed the deterministic limit"));
+                }
+                pos = if start == end {
+                    advance(&subject, end, full_unicode)
+                } else {
+                    end
+                };
+            }
+            self.set_last_index(&this, 0)?;
+            return Ok(if results.is_empty() {
+                Value::Null
+            } else {
+                Self::new_array(results)
+            });
+        }
+        let flags_val = self.get_property(&this, "flags")?;
+        let flags_str = self.coerce_string(flags_val)?;
+        if !flags_str.contains('g') {
+            return self.regexp_exec(&this, &text);
+        }
+        let full_unicode = flags_str.contains('u') || flags_str.contains('v');
+        self.set_last_index(&this, 0)?;
+        let subject = units(&text);
+        let mut results = Vec::new();
+        loop {
+            let result = self.regexp_exec(&this, &text)?;
+            if matches!(result, Value::Null) {
+                return Ok(if results.is_empty() {
+                    Value::Null
+                } else {
+                    Self::new_array(results)
+                });
+            }
+            let matched = self.get_property(&result, "0")?;
+            let matched_str = self.coerce_string(matched)?;
+            let empty = matched_str.is_empty();
+            results.push(Value::String(matched_str.into()));
+            if empty {
+                let this_index = self.last_index(&this)?;
+                let next = advance(&subject, this_index, full_unicode);
+                self.set_last_index(&this, next)?;
+            }
+            if results.len() > MAX_RUNTIME_ARRAY_LENGTH {
+                return Err(self.range_error("match results exceed the deterministic limit"));
+            }
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn call_regexp_match_all(
+        &mut self,
+        method: RegExpMethod,
+        this: Value,
+        arguments: &[Value],
+    ) -> Result<Value, ScriptError> {
+        use RegExpMethod as M;
+        match method {
             M::MatchAll => {
                 if super::operations::is_primitive(&this) {
                     return Err(
                         self.type_error("RegExp.prototype[Symbol.matchAll] called on non-object")
                     );
                 }
-                let text: JsStr = self.coerce_string(argument(&arguments, 0))?.into();
+                let text: JsStr = self.coerce_string(argument(arguments, 0))?.into();
                 let ctor = self.regexp_species(&this)?;
                 let flags_val = self.get_property(&this, "flags")?;
                 let flags_str = self.coerce_string(flags_val)?;
@@ -821,310 +850,327 @@ impl ScriptRuntime {
                 }
                 Ok(self.iterator_result(found, false))
             }
-            M::Replace => {
-                if super::operations::is_primitive(&this) {
-                    return Err(
-                        self.type_error("RegExp.prototype[Symbol.replace] called on non-object")
-                    );
-                }
-                let text: JsStr = self.coerce_string(argument(&arguments, 0))?.into();
-                let replacement = argument(&arguments, 1);
-                let callable = is_callable(&replacement);
-                let replacement = if callable {
-                    replacement
-                } else {
-                    Value::String(self.coerce_string(replacement)?.into())
+            _ => unreachable!(),
+        }
+    }
+
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn call_regexp_replace_fast(
+        &mut self,
+        this: &Value,
+        data: &RegExpData,
+        text: JsStr,
+        replacement: &Value,
+        callable: bool,
+    ) -> Result<Value, ScriptError> {
+        let subject = units(&text);
+        let flags = data.regex.flags;
+        let full_unicode = flags.unicode || flags.unicode_sets;
+        let mut found_list = Vec::new();
+        if flags.global {
+            self.set_last_index(this, 0)?;
+            let mut pos = 0usize;
+            while pos <= subject.len() {
+                let found = data
+                    .regex
+                    .find(&subject, pos, flags.sticky)
+                    .map_err(|message| self.range_error(message))?;
+                let Some(found) = found else {
+                    break;
                 };
-                let heap = unsafe { &*super::heap::heap_ptr(self.heap_id) };
-                if let Some(data) = self.plain_regexp_data(heap, &this)
-                    && self.regexp_flags_and_exec_intact(heap)
-                {
-                    let subject = units(&text);
-                    let flags = data.regex.flags;
-                    let full_unicode = flags.unicode || flags.unicode_sets;
-                    let mut found_list = Vec::new();
-                    if flags.global {
-                        self.set_last_index(&this, 0)?;
-                        let mut pos = 0usize;
-                        while pos <= subject.len() {
-                            let found = data
-                                .regex
-                                .find(&subject, pos, flags.sticky)
-                                .map_err(|message| self.range_error(message))?;
-                            let Some(found) = found else {
-                                break;
-                            };
-                            let (start, end) = found.captures[0].unwrap_or((pos, pos));
-                            found_list.push(Found {
-                                captures: found.captures,
-                            });
-                            if found_list.len() > MAX_RUNTIME_ARRAY_LENGTH {
-                                return Err(self.range_error(
-                                    "replace results exceed the deterministic limit",
-                                ));
-                            }
-                            pos = if start == end {
-                                advance(&subject, end, full_unicode)
-                            } else {
-                                end
-                            };
-                        }
-                        self.set_last_index(&this, 0)?;
-                    } else if let Some(found) = self.exec_raw(&this, &data, &subject)? {
-                        found_list.push(found);
-                    }
-                    if found_list.is_empty() {
-                        return Ok(Value::String(text));
-                    }
-                    let mut output = Vec::with_capacity(subject.len());
-                    let mut next_source_pos = 0usize;
-                    if !callable {
-                        let Value::String(tpl_str) = &replacement else {
-                            unreachable!()
-                        };
-                        let tpl = units(tpl_str);
-                        if !tpl.contains(&u16::from(b'$')) {
-                            for found in &found_list {
-                                let (start, end) = found.captures[0].unwrap_or((0, 0));
-                                if start >= next_source_pos {
-                                    output.extend_from_slice(&subject[next_source_pos..start]);
-                                    output.extend_from_slice(&tpl);
-                                    next_source_pos = end;
-                                }
-                            }
-                            output.extend_from_slice(&subject[next_source_pos..]);
-                            return Ok(Value::String(from_units(&output).into()));
-                        }
-                        let has_named = !data.regex.names.is_empty();
-                        for found in &found_list {
-                            let (start, end) = found.captures[0].unwrap_or((0, 0));
-                            let captures: Vec<Option<Vec<u16>>> = found
-                                .captures
-                                .iter()
-                                .skip(1)
-                                .map(|cap| cap.map(|(s, e)| subject[s..e].to_vec()))
-                                .collect();
-                            let groups = if has_named {
-                                Some(self.groups_object(&data, &subject, &found.captures))
-                            } else {
-                                None
-                            };
-                            let replaced = self.expand_substitution(
-                                &tpl,
-                                &subject[start..end],
-                                start,
-                                &subject,
-                                &captures,
-                                groups.as_ref(),
-                            )?;
-                            if start >= next_source_pos {
-                                output.extend_from_slice(&subject[next_source_pos..start]);
-                                output.extend(replaced);
-                                next_source_pos = end;
-                            }
-                        }
-                        output.extend_from_slice(&subject[next_source_pos..]);
-                        return Ok(Value::String(from_units(&output).into()));
-                    }
-                    let has_named = !data.regex.names.is_empty();
-                    for found in &found_list {
-                        let (start, end) = found.captures[0].unwrap_or((0, 0));
-                        let mut call_args = Vec::with_capacity(found.captures.len() + 3);
-                        call_args.push(Value::String(from_units(&subject[start..end]).into()));
-                        for cap in found.captures.iter().skip(1) {
-                            call_args.push(match cap {
-                                Some((s, e)) => Value::String(from_units(&subject[*s..*e]).into()),
-                                None => Value::Undefined,
-                            });
-                        }
-                        call_args.push(Value::Number(start as f64));
-                        call_args.push(Value::String(text.clone()));
-                        if has_named {
-                            call_args.push(self.groups_object(&data, &subject, &found.captures));
-                        }
-                        let result =
-                            self.call_function(replacement.clone(), Value::Undefined, call_args)?;
-                        let replaced = units(&self.coerce_string(result)?);
-                        if start >= next_source_pos {
-                            output.extend_from_slice(&subject[next_source_pos..start]);
-                            output.extend(replaced);
-                            next_source_pos = end;
-                        }
-                    }
-                    output.extend_from_slice(&subject[next_source_pos..]);
-                    return Ok(Value::String(from_units(&output).into()));
+                let (start, end) = found.captures[0].unwrap_or((pos, pos));
+                found_list.push(Found {
+                    captures: found.captures,
+                });
+                if found_list.len() > MAX_RUNTIME_ARRAY_LENGTH {
+                    return Err(self.range_error("replace results exceed the deterministic limit"));
                 }
-                let subject = units(&text);
-                let flags_val = self.get_property(&this, "flags")?;
-                let flags_str = self.coerce_string(flags_val)?;
-                let global = flags_str.contains('g');
-                let full_unicode = flags_str.contains('u') || flags_str.contains('v');
-                if global {
-                    self.set_last_index(&this, 0)?;
-                }
-                let mut results = Vec::new();
-                loop {
-                    let result = self.regexp_exec(&this, &text)?;
-                    if matches!(result, Value::Null) {
-                        break;
-                    }
-                    results.push(result.clone());
-                    if !global {
-                        break;
-                    }
-                    let m0 = self.get_property(&result, "0")?;
-                    let m0_str = self.coerce_string(m0)?;
-                    if m0_str.is_empty() {
-                        let this_index = self.last_index(&this)?;
-                        let next = advance(&subject, this_index, full_unicode);
-                        self.set_last_index(&this, next)?;
-                    }
-                    if results.len() > MAX_RUNTIME_ARRAY_LENGTH {
-                        return Err(
-                            self.range_error("replace results exceed the deterministic limit")
-                        );
-                    }
-                }
-                let mut output = Vec::with_capacity(subject.len());
-                let mut next_source_pos = 0usize;
-                for result in results {
-                    let len_val = self.get_property(&result, "length")?;
-                    let len_num = self.coerce_number(len_val)?;
-                    let n_captures = if len_num.is_nan() || len_num <= 1.0 {
-                        0
-                    } else {
-                        ((len_num.min(9_007_199_254_740_991.0) as usize) - 1)
-                            .min(MAX_RUNTIME_ARRAY_LENGTH)
-                    };
-                    let m0 = self.get_property(&result, "0")?;
-                    let matched_str = self.coerce_string(m0)?;
-                    let matched = units(&matched_str);
-                    let pos_val = self.get_property(&result, "index")?;
-                    let pos_num = self.coerce_number(pos_val)?;
-                    let position = if pos_num.is_nan() || pos_num <= 0.0 {
-                        0
-                    } else {
-                        (pos_num.min(subject.len() as f64)) as usize
-                    };
-                    let mut captures = Vec::with_capacity(n_captures);
-                    for i in 1..=n_captures {
-                        let cap = self.get_property(&result, &i.to_string())?;
-                        if matches!(cap, Value::Undefined) {
-                            captures.push(None);
-                        } else {
-                            captures.push(Some(units(&self.coerce_string(cap)?)));
-                        }
-                    }
-                    let groups = self.get_property(&result, "groups")?;
-                    let replaced = self.template_replacement(
-                        &replacement,
-                        &matched,
-                        position,
-                        &subject,
-                        &captures,
-                        groups,
-                    )?;
-                    if position >= next_source_pos {
-                        output.extend_from_slice(&subject[next_source_pos..position]);
-                        output.extend(replaced);
-                        next_source_pos = (position + matched.len()).min(subject.len());
-                    }
-                }
-                output.extend_from_slice(&subject[next_source_pos.min(subject.len())..]);
-                Ok(Value::String(from_units(&output).into()))
+                pos = if start == end {
+                    advance(&subject, end, full_unicode)
+                } else {
+                    end
+                };
             }
-            M::Split => {
-                if super::operations::is_primitive(&this) {
-                    return Err(
-                        self.type_error("RegExp.prototype[Symbol.split] called on non-object")
-                    );
+            self.set_last_index(this, 0)?;
+        } else if let Some(found) = self.exec_raw(this, data, &subject)? {
+            found_list.push(found);
+        }
+        if found_list.is_empty() {
+            return Ok(Value::String(text));
+        }
+        let mut output = Vec::with_capacity(subject.len());
+        let mut next_source_pos = 0usize;
+        if !callable {
+            let Value::String(tpl_str) = replacement else {
+                unreachable!()
+            };
+            let tpl = units(tpl_str);
+            if !tpl.contains(&u16::from(b'$')) {
+                for found in &found_list {
+                    let (start, end) = found.captures[0].unwrap_or((0, 0));
+                    if start >= next_source_pos {
+                        output.extend_from_slice(&subject[next_source_pos..start]);
+                        output.extend_from_slice(&tpl);
+                        next_source_pos = end;
+                    }
                 }
-                let text: JsStr = match argument(&arguments, 0) {
-                    Value::String(text) => text,
-                    other => self.coerce_string(other)?.into(),
-                };
-                // fast path when receiver is a plain intrinsic regexp with untouched species, exec, and flags
-                let heap = unsafe { &*super::heap::heap_ptr(self.heap_id) };
-                if let Some(data) = self.plain_regexp_data(heap, &this)
-                    && self.regexp_species_and_exec_intact(heap)
-                {
-                    let limit = match argument(&arguments, 1) {
-                        Value::Undefined => u32::MAX as usize,
-                        limit => self.coerce_uint32(limit)? as usize,
-                    };
-                    return self.regexp_split_str_fast(heap, &data, &text, limit);
-                }
-                let ctor = self.regexp_species(&this)?;
-                let flags_val = self.get_property(&this, "flags")?;
-                let flags_str = self.coerce_string(flags_val)?;
-                let unicode = flags_str.contains('u') || flags_str.contains('v');
-                let new_flags = if flags_str.contains('y') {
-                    flags_str
+                output.extend_from_slice(&subject[next_source_pos..]);
+                return Ok(Value::String(from_units(&output).into()));
+            }
+            let has_named = !data.regex.names.is_empty();
+            for found in &found_list {
+                let (start, end) = found.captures[0].unwrap_or((0, 0));
+                let captures: Vec<Option<Vec<u16>>> = found
+                    .captures
+                    .iter()
+                    .skip(1)
+                    .map(|cap| cap.map(|(s, e)| subject[s..e].to_vec()))
+                    .collect();
+                let groups = if has_named {
+                    Some(self.groups_object(data, &subject, &found.captures))
                 } else {
-                    format!("{flags_str}y")
+                    None
                 };
-                let splitter = self.construct(
-                    ctor,
-                    vec![this.clone(), Value::String(new_flags.into())],
-                    None,
+                let replaced = self.expand_substitution(
+                    &tpl,
+                    &subject[start..end],
+                    start,
+                    &subject,
+                    &captures,
+                    groups.as_ref(),
                 )?;
-                let limit = match argument(&arguments, 1) {
-                    Value::Undefined => u32::MAX as usize,
-                    limit => self.coerce_uint32(limit)? as usize,
-                };
-                if limit == 0 {
-                    return Ok(Self::new_array(Vec::new()));
+                if start >= next_source_pos {
+                    output.extend_from_slice(&subject[next_source_pos..start]);
+                    output.extend(replaced);
+                    next_source_pos = end;
                 }
-                let subject = units(&text);
-                if subject.is_empty() {
-                    let z = self.regexp_exec(&splitter, &text)?;
-                    return Ok(if matches!(z, Value::Null) {
-                        Self::new_array(vec![Value::String(text)])
-                    } else {
-                        Self::new_array(Vec::new())
-                    });
-                }
-                let mut parts = Vec::new();
-                let mut p = 0usize;
-                let mut q = 0usize;
-                while q < subject.len() {
-                    self.set_last_index(&splitter, q)?;
-                    let z = self.regexp_exec(&splitter, &text)?;
-                    if matches!(z, Value::Null) {
-                        q = advance(&subject, q, unicode);
-                        continue;
-                    }
-                    let e = self.last_index(&splitter)?.min(subject.len());
-                    if e == p {
-                        q = advance(&subject, q, unicode);
-                        continue;
-                    }
-                    parts.push(Value::String(from_units(&subject[p..q]).into()));
-                    if parts.len() == limit {
-                        return Ok(Self::new_array(parts));
-                    }
-                    p = e;
-                    let len_val = self.get_property(&z, "length")?;
-                    let len_num = self.coerce_number(len_val)?;
-                    let n_captures = if len_num.is_nan() || len_num <= 1.0 {
-                        0
-                    } else {
-                        ((len_num.min(9_007_199_254_740_991.0) as usize) - 1)
-                            .min(MAX_RUNTIME_ARRAY_LENGTH)
-                    };
-                    for i in 1..=n_captures {
-                        let cap = self.get_property(&z, &i.to_string())?;
-                        parts.push(cap);
-                        if parts.len() == limit {
-                            return Ok(Self::new_array(parts));
-                        }
-                    }
-                    q = p;
-                }
-                parts.push(Value::String(from_units(&subject[p..]).into()));
-                Ok(Self::new_array(parts))
+            }
+            output.extend_from_slice(&subject[next_source_pos..]);
+            return Ok(Value::String(from_units(&output).into()));
+        }
+        let has_named = !data.regex.names.is_empty();
+        for found in &found_list {
+            let (start, end) = found.captures[0].unwrap_or((0, 0));
+            let mut call_args = Vec::with_capacity(found.captures.len() + 3);
+            call_args.push(Value::String(from_units(&subject[start..end]).into()));
+            for cap in found.captures.iter().skip(1) {
+                call_args.push(match cap {
+                    Some((s, e)) => Value::String(from_units(&subject[*s..*e]).into()),
+                    None => Value::Undefined,
+                });
+            }
+            call_args.push(Value::Number(start as f64));
+            call_args.push(Value::String(text.clone()));
+            if has_named {
+                call_args.push(self.groups_object(data, &subject, &found.captures));
+            }
+            let result = self.call_function(replacement.clone(), Value::Undefined, call_args)?;
+            let replaced = units(&self.coerce_string(result)?);
+            if start >= next_source_pos {
+                output.extend_from_slice(&subject[next_source_pos..start]);
+                output.extend(replaced);
+                next_source_pos = end;
             }
         }
+        output.extend_from_slice(&subject[next_source_pos..]);
+        Ok(Value::String(from_units(&output).into()))
+    }
+
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn call_regexp_replace(
+        &mut self,
+        this: Value,
+        arguments: &[Value],
+    ) -> Result<Value, ScriptError> {
+        if super::operations::is_primitive(&this) {
+            return Err(self.type_error("RegExp.prototype[Symbol.replace] called on non-object"));
+        }
+        let text: JsStr = self.coerce_string(argument(arguments, 0))?.into();
+        let replacement = argument(arguments, 1);
+        let callable = is_callable(&replacement);
+        let replacement = if callable {
+            replacement
+        } else {
+            Value::String(self.coerce_string(replacement)?.into())
+        };
+        let heap = unsafe { &*super::heap::heap_ptr(self.heap_id) };
+        if let Some(data) = self.plain_regexp_data(heap, &this)
+            && self.regexp_flags_and_exec_intact(heap)
+        {
+            return self.call_regexp_replace_fast(&this, &data, text, &replacement, callable);
+        }
+        let subject = units(&text);
+        let flags_val = self.get_property(&this, "flags")?;
+        let flags_str = self.coerce_string(flags_val)?;
+        let global = flags_str.contains('g');
+        let full_unicode = flags_str.contains('u') || flags_str.contains('v');
+        if global {
+            self.set_last_index(&this, 0)?;
+        }
+        let mut results = Vec::new();
+        loop {
+            let result = self.regexp_exec(&this, &text)?;
+            if matches!(result, Value::Null) {
+                break;
+            }
+            results.push(result.clone());
+            if !global {
+                break;
+            }
+            let m0 = self.get_property(&result, "0")?;
+            let m0_str = self.coerce_string(m0)?;
+            if m0_str.is_empty() {
+                let this_index = self.last_index(&this)?;
+                let next = advance(&subject, this_index, full_unicode);
+                self.set_last_index(&this, next)?;
+            }
+            if results.len() > MAX_RUNTIME_ARRAY_LENGTH {
+                return Err(self.range_error("replace results exceed the deterministic limit"));
+            }
+        }
+        let mut output = Vec::with_capacity(subject.len());
+        let mut next_source_pos = 0usize;
+        for result in results {
+            let len_val = self.get_property(&result, "length")?;
+            let len_num = self.coerce_number(len_val)?;
+            let n_captures = if len_num.is_nan() || len_num <= 1.0 {
+                0
+            } else {
+                ((len_num.min(9_007_199_254_740_991.0) as usize) - 1).min(MAX_RUNTIME_ARRAY_LENGTH)
+            };
+            let m0 = self.get_property(&result, "0")?;
+            let matched_str = self.coerce_string(m0)?;
+            let matched = units(&matched_str);
+            let pos_val = self.get_property(&result, "index")?;
+            let pos_num = self.coerce_number(pos_val)?;
+            let position = if pos_num.is_nan() || pos_num <= 0.0 {
+                0
+            } else {
+                (pos_num.min(subject.len() as f64)) as usize
+            };
+            let mut captures = Vec::with_capacity(n_captures);
+            for i in 1..=n_captures {
+                let cap = self.get_property(&result, &i.to_string())?;
+                if matches!(cap, Value::Undefined) {
+                    captures.push(None);
+                } else {
+                    captures.push(Some(units(&self.coerce_string(cap)?)));
+                }
+            }
+            let groups = self.get_property(&result, "groups")?;
+            let replaced = self.template_replacement(
+                &replacement,
+                &matched,
+                position,
+                &subject,
+                &captures,
+                groups,
+            )?;
+            if position >= next_source_pos {
+                output.extend_from_slice(&subject[next_source_pos..position]);
+                output.extend(replaced);
+                next_source_pos = (position + matched.len()).min(subject.len());
+            }
+        }
+        output.extend_from_slice(&subject[next_source_pos.min(subject.len())..]);
+        Ok(Value::String(from_units(&output).into()))
+    }
+
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn call_regexp_split(
+        &mut self,
+        this: Value,
+        arguments: &[Value],
+    ) -> Result<Value, ScriptError> {
+        if super::operations::is_primitive(&this) {
+            return Err(self.type_error("RegExp.prototype[Symbol.split] called on non-object"));
+        }
+        let text: JsStr = match argument(arguments, 0) {
+            Value::String(text) => text,
+            other => self.coerce_string(other)?.into(),
+        };
+        // fast path when receiver is a plain intrinsic regexp with untouched species, exec, and flags
+        let heap = unsafe { &*super::heap::heap_ptr(self.heap_id) };
+        if let Some(data) = self.plain_regexp_data(heap, &this)
+            && self.regexp_species_and_exec_intact(heap)
+        {
+            let limit = match argument(arguments, 1) {
+                Value::Undefined => u32::MAX as usize,
+                limit => self.coerce_uint32(limit)? as usize,
+            };
+            return self.regexp_split_str_fast(heap, &data, &text, limit);
+        }
+        let ctor = self.regexp_species(&this)?;
+        let flags_val = self.get_property(&this, "flags")?;
+        let flags_str = self.coerce_string(flags_val)?;
+        let unicode = flags_str.contains('u') || flags_str.contains('v');
+        let new_flags = if flags_str.contains('y') {
+            flags_str
+        } else {
+            format!("{flags_str}y")
+        };
+        let splitter = self.construct(
+            ctor,
+            vec![this.clone(), Value::String(new_flags.into())],
+            None,
+        )?;
+        let limit = match argument(arguments, 1) {
+            Value::Undefined => u32::MAX as usize,
+            limit => self.coerce_uint32(limit)? as usize,
+        };
+        if limit == 0 {
+            return Ok(Self::new_array(Vec::new()));
+        }
+        let subject = units(&text);
+        if subject.is_empty() {
+            let z = self.regexp_exec(&splitter, &text)?;
+            return Ok(if matches!(z, Value::Null) {
+                Self::new_array(vec![Value::String(text)])
+            } else {
+                Self::new_array(Vec::new())
+            });
+        }
+        let mut parts = Vec::new();
+        let mut p = 0usize;
+        let mut q = 0usize;
+        while q < subject.len() {
+            self.set_last_index(&splitter, q)?;
+            let z = self.regexp_exec(&splitter, &text)?;
+            if matches!(z, Value::Null) {
+                q = advance(&subject, q, unicode);
+                continue;
+            }
+            let e = self.last_index(&splitter)?.min(subject.len());
+            if e == p {
+                q = advance(&subject, q, unicode);
+                continue;
+            }
+            parts.push(Value::String(from_units(&subject[p..q]).into()));
+            if parts.len() == limit {
+                return Ok(Self::new_array(parts));
+            }
+            p = e;
+            let len_val = self.get_property(&z, "length")?;
+            let len_num = self.coerce_number(len_val)?;
+            let n_captures = if len_num.is_nan() || len_num <= 1.0 {
+                0
+            } else {
+                ((len_num.min(9_007_199_254_740_991.0) as usize) - 1).min(MAX_RUNTIME_ARRAY_LENGTH)
+            };
+            for i in 1..=n_captures {
+                let cap = self.get_property(&z, &i.to_string())?;
+                parts.push(cap);
+                if parts.len() == limit {
+                    return Ok(Self::new_array(parts));
+                }
+            }
+            q = p;
+        }
+        parts.push(Value::String(from_units(&subject[p..]).into()));
+        Ok(Self::new_array(parts))
     }
 
     pub(super) fn regexp_split_str_fast(

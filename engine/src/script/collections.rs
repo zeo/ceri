@@ -20,6 +20,8 @@ pub(super) enum KeyId {
     Symbol(String),
     BigInt(Rc<super::bigint::BigInt>),
     Node(usize, u8),
+    Object(usize),
+    Array(usize),
     Address(usize),
 }
 
@@ -48,6 +50,8 @@ pub(super) fn key_id(value: &Value) -> KeyId {
         Value::Dataset(handle) => KeyId::Node(Rc::as_ptr(handle) as usize, 2),
         Value::ClassList(handle) => KeyId::Node(Rc::as_ptr(handle) as usize, 3),
         Value::AnimatedClass(handle) => KeyId::Node(Rc::as_ptr(handle) as usize, 4),
+        Value::Object(handle) => KeyId::Object(handle.id()),
+        Value::Array(handle) => KeyId::Array(handle.id()),
         other => KeyId::Address(value_address(other)),
     }
 }
@@ -582,6 +586,170 @@ impl ScriptRuntime {
         }
     }
 
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn call_set_algebra(
+        &mut self,
+        method: CollectionMethod,
+        this: &Value,
+        first: &Value,
+    ) -> Result<Value, ScriptError> {
+        use CollectionMethod as M;
+        let collection = self.collection_of(this, CollectionKind::Set, &format!("{method:?}"))?;
+        let (other_obj, other_size, other_has, other_keys) = self.get_set_record(first)?;
+        match method {
+            M::Union => {
+                let (iter, next) = self.get_keys_iterator(&other_obj, &other_keys)?;
+                let (set, result) = self.new_collection(CollectionKind::Set, None);
+                Self::copy_set_entries(&collection, &result);
+                while let Some(value) = self.step_keys_iterator(&iter, &next)? {
+                    result.borrow_mut().set(value, Value::Undefined);
+                }
+                Ok(set)
+            }
+            M::Intersection => {
+                let (set, result) = self.new_collection(CollectionKind::Set, None);
+                let this_size = collection.borrow().len() as f64;
+                if this_size <= other_size {
+                    let mut cursor = Cursor::new(collection.clone(), IterationKind::Values, true);
+                    loop {
+                        let found = cursor.collection.borrow().entry_at(cursor.position);
+                        let Some((index, elem, _)) = found else {
+                            break;
+                        };
+                        cursor.position = index + 1;
+                        let in_other = self
+                            .call_function(
+                                other_has.clone(),
+                                other_obj.clone(),
+                                vec![elem.clone()],
+                            )?
+                            .truthy();
+                        if in_other && collection.borrow().has(&elem) && !result.borrow().has(&elem)
+                        {
+                            result.borrow_mut().set(elem, Value::Undefined);
+                        }
+                    }
+                } else {
+                    let (iter, next) = self.get_keys_iterator(&other_obj, &other_keys)?;
+                    while let Some(value) = self.step_keys_iterator(&iter, &next)? {
+                        if collection.borrow().has(&value) && !result.borrow().has(&value) {
+                            result.borrow_mut().set(value, Value::Undefined);
+                        }
+                    }
+                }
+                Ok(set)
+            }
+            M::Difference => {
+                let (set, result) = self.new_collection(CollectionKind::Set, None);
+                Self::copy_set_entries(&collection, &result);
+                let this_size = collection.borrow().len() as f64;
+                if this_size <= other_size {
+                    let mut cursor = Cursor::new(result.clone(), IterationKind::Values, true);
+                    loop {
+                        let found = cursor.collection.borrow().entry_at(cursor.position);
+                        let Some((index, elem, _)) = found else {
+                            break;
+                        };
+                        cursor.position = index + 1;
+                        let in_other = self
+                            .call_function(
+                                other_has.clone(),
+                                other_obj.clone(),
+                                vec![elem.clone()],
+                            )?
+                            .truthy();
+                        if in_other {
+                            result.borrow_mut().delete(&elem);
+                        }
+                    }
+                } else {
+                    let (iter, next) = self.get_keys_iterator(&other_obj, &other_keys)?;
+                    while let Some(value) = self.step_keys_iterator(&iter, &next)? {
+                        result.borrow_mut().delete(&value);
+                    }
+                }
+                Ok(set)
+            }
+            M::SymmetricDifference => {
+                let (iter, next) = self.get_keys_iterator(&other_obj, &other_keys)?;
+                let (set, result) = self.new_collection(CollectionKind::Set, None);
+                Self::copy_set_entries(&collection, &result);
+                while let Some(value) = self.step_keys_iterator(&iter, &next)? {
+                    let in_result = result.borrow().has(&value);
+                    if collection.borrow().has(&value) {
+                        if in_result {
+                            result.borrow_mut().delete(&value);
+                        }
+                    } else if !in_result {
+                        result.borrow_mut().set(value, Value::Undefined);
+                    }
+                }
+                Ok(set)
+            }
+            M::IsSubsetOf => {
+                if (collection.borrow().len() as f64) > other_size {
+                    return Ok(Value::Bool(false));
+                }
+                let mut cursor = Cursor::new(collection.clone(), IterationKind::Values, true);
+                loop {
+                    let found = cursor.collection.borrow().entry_at(cursor.position);
+                    let Some((index, elem, _)) = found else {
+                        break;
+                    };
+                    cursor.position = index + 1;
+                    let in_other = self
+                        .call_function(other_has.clone(), other_obj.clone(), vec![elem])?
+                        .truthy();
+                    if !in_other {
+                        return Ok(Value::Bool(false));
+                    }
+                }
+                Ok(Value::Bool(true))
+            }
+            M::IsSupersetOf => {
+                if (collection.borrow().len() as f64) < other_size {
+                    return Ok(Value::Bool(false));
+                }
+                let (iter, next) = self.get_keys_iterator(&other_obj, &other_keys)?;
+                while let Some(value) = self.step_keys_iterator(&iter, &next)? {
+                    if !collection.borrow().has(&value) {
+                        self.close_keys_iterator(&iter)?;
+                        return Ok(Value::Bool(false));
+                    }
+                }
+                Ok(Value::Bool(true))
+            }
+            M::IsDisjointFrom => {
+                if (collection.borrow().len() as f64) <= other_size {
+                    let mut cursor = Cursor::new(collection.clone(), IterationKind::Values, true);
+                    loop {
+                        let found = cursor.collection.borrow().entry_at(cursor.position);
+                        let Some((index, elem, _)) = found else {
+                            break;
+                        };
+                        cursor.position = index + 1;
+                        let in_other = self
+                            .call_function(other_has.clone(), other_obj.clone(), vec![elem])?
+                            .truthy();
+                        if in_other {
+                            return Ok(Value::Bool(false));
+                        }
+                    }
+                } else {
+                    let (iter, next) = self.get_keys_iterator(&other_obj, &other_keys)?;
+                    while let Some(value) = self.step_keys_iterator(&iter, &next)? {
+                        if collection.borrow().has(&value) {
+                            self.close_keys_iterator(&iter)?;
+                            return Ok(Value::Bool(false));
+                        }
+                    }
+                }
+                Ok(Value::Bool(true))
+            }
+            _ => unreachable!("handled above"),
+        }
+    }
+
     pub(super) fn call_collection(
         &mut self,
         method: CollectionMethod,
@@ -843,173 +1011,7 @@ impl ScriptRuntime {
             | M::SymmetricDifference
             | M::IsSubsetOf
             | M::IsSupersetOf
-            | M::IsDisjointFrom => {
-                let collection =
-                    self.collection_of(&this, CollectionKind::Set, &format!("{method:?}"))?;
-                let (other_obj, other_size, other_has, other_keys) = self.get_set_record(&first)?;
-                match method {
-                    M::Union => {
-                        let (iter, next) = self.get_keys_iterator(&other_obj, &other_keys)?;
-                        let (set, result) = self.new_collection(CollectionKind::Set, None);
-                        Self::copy_set_entries(&collection, &result);
-                        while let Some(value) = self.step_keys_iterator(&iter, &next)? {
-                            result.borrow_mut().set(value, Value::Undefined);
-                        }
-                        Ok(set)
-                    }
-                    M::Intersection => {
-                        let (set, result) = self.new_collection(CollectionKind::Set, None);
-                        let this_size = collection.borrow().len() as f64;
-                        if this_size <= other_size {
-                            let mut cursor =
-                                Cursor::new(collection.clone(), IterationKind::Values, true);
-                            loop {
-                                let found = cursor.collection.borrow().entry_at(cursor.position);
-                                let Some((index, elem, _)) = found else {
-                                    break;
-                                };
-                                cursor.position = index + 1;
-                                let in_other = self
-                                    .call_function(
-                                        other_has.clone(),
-                                        other_obj.clone(),
-                                        vec![elem.clone()],
-                                    )?
-                                    .truthy();
-                                if in_other
-                                    && collection.borrow().has(&elem)
-                                    && !result.borrow().has(&elem)
-                                {
-                                    result.borrow_mut().set(elem, Value::Undefined);
-                                }
-                            }
-                        } else {
-                            let (iter, next) = self.get_keys_iterator(&other_obj, &other_keys)?;
-                            while let Some(value) = self.step_keys_iterator(&iter, &next)? {
-                                if collection.borrow().has(&value) && !result.borrow().has(&value) {
-                                    result.borrow_mut().set(value, Value::Undefined);
-                                }
-                            }
-                        }
-                        Ok(set)
-                    }
-                    M::Difference => {
-                        let (set, result) = self.new_collection(CollectionKind::Set, None);
-                        Self::copy_set_entries(&collection, &result);
-                        let this_size = collection.borrow().len() as f64;
-                        if this_size <= other_size {
-                            let mut cursor =
-                                Cursor::new(result.clone(), IterationKind::Values, true);
-                            loop {
-                                let found = cursor.collection.borrow().entry_at(cursor.position);
-                                let Some((index, elem, _)) = found else {
-                                    break;
-                                };
-                                cursor.position = index + 1;
-                                let in_other = self
-                                    .call_function(
-                                        other_has.clone(),
-                                        other_obj.clone(),
-                                        vec![elem.clone()],
-                                    )?
-                                    .truthy();
-                                if in_other {
-                                    result.borrow_mut().delete(&elem);
-                                }
-                            }
-                        } else {
-                            let (iter, next) = self.get_keys_iterator(&other_obj, &other_keys)?;
-                            while let Some(value) = self.step_keys_iterator(&iter, &next)? {
-                                result.borrow_mut().delete(&value);
-                            }
-                        }
-                        Ok(set)
-                    }
-                    M::SymmetricDifference => {
-                        let (iter, next) = self.get_keys_iterator(&other_obj, &other_keys)?;
-                        let (set, result) = self.new_collection(CollectionKind::Set, None);
-                        Self::copy_set_entries(&collection, &result);
-                        while let Some(value) = self.step_keys_iterator(&iter, &next)? {
-                            let in_result = result.borrow().has(&value);
-                            if collection.borrow().has(&value) {
-                                if in_result {
-                                    result.borrow_mut().delete(&value);
-                                }
-                            } else if !in_result {
-                                result.borrow_mut().set(value, Value::Undefined);
-                            }
-                        }
-                        Ok(set)
-                    }
-                    M::IsSubsetOf => {
-                        if (collection.borrow().len() as f64) > other_size {
-                            return Ok(Value::Bool(false));
-                        }
-                        let mut cursor =
-                            Cursor::new(collection.clone(), IterationKind::Values, true);
-                        loop {
-                            let found = cursor.collection.borrow().entry_at(cursor.position);
-                            let Some((index, elem, _)) = found else {
-                                break;
-                            };
-                            cursor.position = index + 1;
-                            let in_other = self
-                                .call_function(other_has.clone(), other_obj.clone(), vec![elem])?
-                                .truthy();
-                            if !in_other {
-                                return Ok(Value::Bool(false));
-                            }
-                        }
-                        Ok(Value::Bool(true))
-                    }
-                    M::IsSupersetOf => {
-                        if (collection.borrow().len() as f64) < other_size {
-                            return Ok(Value::Bool(false));
-                        }
-                        let (iter, next) = self.get_keys_iterator(&other_obj, &other_keys)?;
-                        while let Some(value) = self.step_keys_iterator(&iter, &next)? {
-                            if !collection.borrow().has(&value) {
-                                self.close_keys_iterator(&iter)?;
-                                return Ok(Value::Bool(false));
-                            }
-                        }
-                        Ok(Value::Bool(true))
-                    }
-                    M::IsDisjointFrom => {
-                        if (collection.borrow().len() as f64) <= other_size {
-                            let mut cursor =
-                                Cursor::new(collection.clone(), IterationKind::Values, true);
-                            loop {
-                                let found = cursor.collection.borrow().entry_at(cursor.position);
-                                let Some((index, elem, _)) = found else {
-                                    break;
-                                };
-                                cursor.position = index + 1;
-                                let in_other = self
-                                    .call_function(
-                                        other_has.clone(),
-                                        other_obj.clone(),
-                                        vec![elem],
-                                    )?
-                                    .truthy();
-                                if in_other {
-                                    return Ok(Value::Bool(false));
-                                }
-                            }
-                        } else {
-                            let (iter, next) = self.get_keys_iterator(&other_obj, &other_keys)?;
-                            while let Some(value) = self.step_keys_iterator(&iter, &next)? {
-                                if collection.borrow().has(&value) {
-                                    self.close_keys_iterator(&iter)?;
-                                    return Ok(Value::Bool(false));
-                                }
-                            }
-                        }
-                        Ok(Value::Bool(true))
-                    }
-                    _ => unreachable!("handled above"),
-                }
-            }
+            | M::IsDisjointFrom => self.call_set_algebra(method, &this, &first),
             M::WeakRefConstructor => {
                 if new_target.is_none() {
                     return Err(self.type_error("Constructor WeakRef requires 'new'"));

@@ -1300,86 +1300,139 @@ impl ScriptRuntime {
                     any(target_os = "windows", target_os = "linux")
                 ))]
                 let ran_jit = if let Some(closure) = &fast
-                    && let Some(mut session) = super::jit::JitCallbackSession::try_new(
+                    && let Some(outcome) = super::jit::JitCallbackSession::with_session(
                         self,
                         closure,
                         callback.clone(),
                         receiver.clone(),
                         length,
-                    ) {
-                    let param_count = session.param_count();
-                    let heap_ptr = session.heap_ptr();
-                    let keep_value = matches!(method, M::Filter | M::Find);
-                    for index in 0..length {
-                        let mut value = if let Value::Array(array) = &this {
-                            match unsafe { (&*heap_ptr).array_ref(array) } {
-                                Some(data) => {
-                                    if index >= data.len() {
-                                        Value::Uninitialized
-                                    } else if param_count == 0
-                                        && !keep_value
-                                        && !matches!(data.values[index], Value::Uninitialized)
+                        |session| {
+                            let param_count = session.param_count();
+                            let heap_ptr = session.heap_ptr();
+                            let keep_value = matches!(method, M::Filter | M::Find);
+                            for index in 0..length {
+                                let mut value = if let Value::Array(array) = &this {
+                                    match unsafe { (&*heap_ptr).array_ref(array) } {
+                                        Some(data) => {
+                                            if index >= data.len() {
+                                                Value::Uninitialized
+                                            } else if param_count == 0
+                                                && !keep_value
+                                                && !matches!(
+                                                    data.values[index],
+                                                    Value::Uninitialized
+                                                )
+                                            {
+                                                Value::Undefined
+                                            } else {
+                                                data.values[index].clone()
+                                            }
+                                        }
+                                        None => {
+                                            let borrowed = array.borrow();
+                                            if index >= borrowed.len() {
+                                                Value::Uninitialized
+                                            } else {
+                                                borrowed[index].clone()
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    if index >= Self::element_count(&this, &values) {
+                                        break;
+                                    }
+                                    Self::element(&this, &values, index).unwrap_or(Value::Undefined)
+                                };
+                                if matches!(value, Value::Uninitialized) {
+                                    if session
+                                        .with_runtime(|rt| rt.holds(&this, &index.to_string()))
                                     {
-                                        Value::Undefined
+                                        value = session.with_runtime(|rt| {
+                                            rt.get_index(&this, Value::Number(index as f64))
+                                        })?;
+                                    } else if matches!(method, M::Find | M::FindIndex) {
+                                        value = Value::Undefined;
                                     } else {
-                                        data.values[index].clone()
+                                        if matches!(method, M::Map) {
+                                            mapped.push(Value::Uninitialized);
+                                        }
+                                        continue;
                                     }
                                 }
-                                None => {
-                                    let borrowed = array.borrow();
-                                    if index >= borrowed.len() {
-                                        Value::Uninitialized
-                                    } else {
-                                        borrowed[index].clone()
+                                let arg0 = if param_count == 0 {
+                                    Value::Undefined
+                                } else if keep_value {
+                                    value.clone()
+                                } else {
+                                    std::mem::replace(&mut value, Value::Undefined)
+                                };
+                                let result = match param_count {
+                                    0 => session.call0()?,
+                                    1 => session.call1(arg0)?,
+                                    2 => session.call2(arg0, Value::Number(index as f64))?,
+                                    _ => session.call3(
+                                        arg0,
+                                        Value::Number(index as f64),
+                                        object.clone(),
+                                    )?,
+                                };
+                                match method {
+                                    M::Map => {
+                                        mapped.push(result);
+                                        value.fast_drop();
+                                    }
+                                    M::Filter => {
+                                        let truthy = result.truthy();
+                                        result.fast_drop();
+                                        if truthy {
+                                            mapped.push(value);
+                                        } else {
+                                            value.fast_drop();
+                                        }
+                                    }
+                                    M::Some => {
+                                        let truthy = result.truthy();
+                                        result.fast_drop();
+                                        value.fast_drop();
+                                        if truthy {
+                                            return Ok(Some(Value::Bool(true)));
+                                        }
+                                    }
+                                    M::Every => {
+                                        let truthy = result.truthy();
+                                        result.fast_drop();
+                                        value.fast_drop();
+                                        if !truthy {
+                                            return Ok(Some(Value::Bool(false)));
+                                        }
+                                    }
+                                    M::Find => {
+                                        let truthy = result.truthy();
+                                        result.fast_drop();
+                                        if truthy {
+                                            return Ok(Some(value));
+                                        }
+                                        value.fast_drop();
+                                    }
+                                    M::FindIndex => {
+                                        let truthy = result.truthy();
+                                        result.fast_drop();
+                                        value.fast_drop();
+                                        if truthy {
+                                            return Ok(Some(Value::Number(index as f64)));
+                                        }
+                                    }
+                                    _ => {
+                                        result.fast_drop();
+                                        value.fast_drop();
                                     }
                                 }
                             }
-                        } else {
-                            if index >= Self::element_count(&this, &values) {
-                                break;
-                            }
-                            Self::element(&this, &values, index).unwrap_or(Value::Undefined)
-                        };
-                        if matches!(value, Value::Uninitialized) {
-                            if session.with_runtime(|rt| rt.holds(&this, &index.to_string())) {
-                                value = session.with_runtime(|rt| {
-                                    rt.get_index(&this, Value::Number(index as f64))
-                                })?;
-                            } else if matches!(method, M::Find | M::FindIndex) {
-                                value = Value::Undefined;
-                            } else {
-                                if matches!(method, M::Map) {
-                                    mapped.push(Value::Uninitialized);
-                                }
-                                continue;
-                            }
-                        }
-                        let arg0 = if param_count == 0 {
-                            Value::Undefined
-                        } else if keep_value {
-                            value.clone()
-                        } else {
-                            std::mem::replace(&mut value, Value::Undefined)
-                        };
-                        let result = match param_count {
-                            0 => session.call0()?,
-                            1 => session.call1(arg0)?,
-                            2 => session.call2(arg0, Value::Number(index as f64))?,
-                            _ => {
-                                session.call3(arg0, Value::Number(index as f64), object.clone())?
-                            }
-                        };
-                        match method {
-                            M::Map => mapped.push(result),
-                            M::Filter if result.truthy() => mapped.push(value),
-                            M::Some if result.truthy() => return Ok(Value::Bool(true)),
-                            M::Every if !result.truthy() => return Ok(Value::Bool(false)),
-                            M::Find if result.truthy() => return Ok(value),
-                            M::FindIndex if result.truthy() => {
-                                return Ok(Value::Number(index as f64));
-                            }
-                            _ => {}
-                        }
+                            Ok(None)
+                        },
+                    ) {
+                    if let Some(early) = outcome? {
+                        return Ok(early);
                     }
                     true
                 } else {
@@ -1478,65 +1531,79 @@ impl ScriptRuntime {
                 })
             }
             M::Reduce | M::ReduceRight => {
-                if !matches!(this, Value::Array(_)) || is_sparse_array {
-                    return self.call_array_reduce_generic(
-                        matches!(method, M::Reduce),
-                        this,
-                        arguments,
-                        name,
-                    );
-                }
-                let heap = unsafe { &*super::heap::heap_ptr(self.heap_id) };
-                let (values, object, length) = if let Value::Array(array) = &this {
-                    let len = unsafe { heap.array_ref(array) }
-                        .map_or_else(|| array.borrow().len(), |a| a.len());
-                    (Vec::new(), this.clone(), len)
-                } else {
-                    unreachable!("checked above")
-                };
-                let callback = self.callback_fast(heap, arguments, name)?;
-                let forward = matches!(method, M::Reduce);
-                let mut step = 0usize;
-                let mut accumulator = if arguments.len() >= 2 {
-                    Some(arguments[1].clone())
-                } else {
-                    None
-                };
-                while accumulator.is_none() {
-                    if step >= length {
-                        return Err(self.type_error("Reduce of empty array with no initial value"));
-                    }
-                    let first = if forward { step } else { length - 1 - step };
-                    step += 1;
-                    accumulator = match Self::element(&this, &values, first)
-                        .unwrap_or(Value::Uninitialized)
-                    {
-                        Value::Uninitialized if !self.holds(&this, &first.to_string()) => None,
-                        Value::Uninitialized => {
-                            Some(self.get_index(&this, Value::Number(first as f64))?)
-                        }
-                        value => Some(value),
-                    };
-                }
-                let mut accumulator = accumulator.unwrap_or(Value::Undefined);
-                let remaining = length - step;
-                if remaining == 0 {
-                    return Ok(accumulator);
-                }
-                let fast = Self::simple_closure(&callback);
-                #[cfg(all(
-                    target_arch = "x86_64",
-                    any(target_os = "windows", target_os = "linux")
-                ))]
-                if let Some(closure) = &fast
-                    && let Some(mut session) = super::jit::JitCallbackSession::try_new(
-                        self,
-                        closure,
-                        callback.clone(),
-                        Value::Undefined,
-                        remaining,
-                    )
-                {
+                self.call_array_reduce_slice(method, this, arguments, name, is_sparse_array)
+            }
+            M::Sort | M::ToSorted => self.call_array_sort_slice(method, this, arguments),
+            _ => unreachable!("unexpected array callback method"),
+        }
+    }
+
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn call_array_reduce_slice(
+        &mut self,
+        method: ArrayMethod,
+        this: Value,
+        arguments: &[Value],
+        name: &str,
+        is_sparse_array: bool,
+    ) -> Result<Value, ScriptError> {
+        use ArrayMethod as M;
+        if !matches!(this, Value::Array(_)) || is_sparse_array {
+            return self.call_array_reduce_generic(
+                matches!(method, M::Reduce),
+                this,
+                arguments,
+                name,
+            );
+        }
+        let heap = unsafe { &*super::heap::heap_ptr(self.heap_id) };
+        let (values, object, length) = if let Value::Array(array) = &this {
+            let len =
+                unsafe { heap.array_ref(array) }.map_or_else(|| array.borrow().len(), |a| a.len());
+            (Vec::new(), this.clone(), len)
+        } else {
+            unreachable!("checked above")
+        };
+        let callback = self.callback_fast(heap, arguments, name)?;
+        let forward = matches!(method, M::Reduce);
+        let mut step = 0usize;
+        let mut accumulator = if arguments.len() >= 2 {
+            Some(arguments[1].clone())
+        } else {
+            None
+        };
+        while accumulator.is_none() {
+            if step >= length {
+                return Err(self.type_error("Reduce of empty array with no initial value"));
+            }
+            let first = if forward { step } else { length - 1 - step };
+            step += 1;
+            accumulator = match Self::element(&this, &values, first).unwrap_or(Value::Uninitialized)
+            {
+                Value::Uninitialized if !self.holds(&this, &first.to_string()) => None,
+                Value::Uninitialized => Some(self.get_index(&this, Value::Number(first as f64))?),
+                value => Some(value),
+            };
+        }
+        let mut accumulator = accumulator.unwrap_or(Value::Undefined);
+        let remaining = length - step;
+        if remaining == 0 {
+            return Ok(accumulator);
+        }
+        let fast = Self::simple_closure(&callback);
+        #[cfg(all(
+            target_arch = "x86_64",
+            any(target_os = "windows", target_os = "linux")
+        ))]
+        if let Some(closure) = &fast
+            && let Some(outcome) = super::jit::JitCallbackSession::with_session(
+                self,
+                closure,
+                callback.clone(),
+                Value::Undefined,
+                remaining,
+                |session| {
                     let param_count = session.param_count();
                     let heap_ptr = session.heap_ptr();
                     while step < length {
@@ -1566,69 +1633,83 @@ impl ScriptRuntime {
                                 rt.get_index(&this, Value::Number(index as f64))
                             })?;
                         }
+                        let prev = std::mem::replace(&mut accumulator, Value::Undefined);
                         accumulator = match param_count {
                             0 => {
-                                accumulator.fast_drop();
+                                prev.fast_drop();
                                 value.fast_drop();
                                 session.call0()?
                             }
                             1 => {
                                 value.fast_drop();
-                                session.call1(accumulator)?
+                                session.call1(prev)?
                             }
-                            2 => session.call2(accumulator, value)?,
-                            3 => session.call3(accumulator, value, Value::Number(index as f64))?,
+                            2 => session.call2(prev, value)?,
+                            3 => session.call3(prev, value, Value::Number(index as f64))?,
                             _ => session.call4(
-                                accumulator,
+                                prev,
                                 value,
                                 Value::Number(index as f64),
                                 object.clone(),
                             )?,
                         };
                     }
-                    return Ok(accumulator);
+                    Ok(())
+                },
+            )
+        {
+            outcome?;
+            return Ok(accumulator);
+        }
+        while step < length {
+            let index = if forward { step } else { length - 1 - step };
+            step += 1;
+            let value = Self::element(&this, &values, index).unwrap_or(Value::Uninitialized);
+            // a callback may have deleted what was there when the method began
+            let value = match value {
+                Value::Uninitialized if !self.holds(&this, &index.to_string()) => {
+                    continue;
                 }
-                while step < length {
-                    let index = if forward { step } else { length - 1 - step };
-                    step += 1;
-                    let value =
-                        Self::element(&this, &values, index).unwrap_or(Value::Uninitialized);
-                    // a callback may have deleted what was there when the method began
-                    let value = match value {
-                        Value::Uninitialized if !self.holds(&this, &index.to_string()) => {
-                            continue;
-                        }
-                        Value::Uninitialized => {
-                            self.get_index(&this, Value::Number(index as f64))?
-                        }
-                        value => value,
-                    };
-                    accumulator = match &fast {
-                        Some(closure) => self.call_simple_closure(
-                            closure,
-                            &callback,
-                            Value::Undefined,
-                            &[
-                                accumulator,
-                                value,
-                                Value::Number(index as f64),
-                                object.clone(),
-                            ],
-                        )?,
-                        None => self.call_function(
-                            callback.clone(),
-                            Value::Undefined,
-                            vec![
-                                accumulator,
-                                value,
-                                Value::Number(index as f64),
-                                object.clone(),
-                            ],
-                        )?,
-                    };
-                }
-                Ok(accumulator)
-            }
+                Value::Uninitialized => self.get_index(&this, Value::Number(index as f64))?,
+                value => value,
+            };
+            accumulator = match &fast {
+                Some(closure) => self.call_simple_closure(
+                    closure,
+                    &callback,
+                    Value::Undefined,
+                    &[
+                        accumulator,
+                        value,
+                        Value::Number(index as f64),
+                        object.clone(),
+                    ],
+                )?,
+                None => self.call_function(
+                    callback.clone(),
+                    Value::Undefined,
+                    vec![
+                        accumulator,
+                        value,
+                        Value::Number(index as f64),
+                        object.clone(),
+                    ],
+                )?,
+            };
+        }
+        Ok(accumulator)
+    }
+
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn call_array_sort_slice(
+        &mut self,
+        method: ArrayMethod,
+        this: Value,
+        arguments: &[Value],
+    ) -> Result<Value, ScriptError> {
+        use ArrayMethod as M;
+        match method {
             M::Sort => {
                 let comparator = argument(arguments, 0);
                 if !matches!(comparator, Value::Undefined) && !is_callable(&comparator) {
@@ -1645,7 +1726,7 @@ impl ScriptRuntime {
                     if is_dense_plain {
                         let values = array.borrow().to_vec();
                         let sorted = self.sort_values(values, &comparator)?;
-                        **array.borrow_mut() = sorted;
+                        **array.borrow_mut() = sorted.into();
                         return Ok(this);
                     }
                 }
@@ -1673,7 +1754,7 @@ impl ScriptRuntime {
                 let sorted = self.sort_values(values, &comparator)?;
                 Ok(Self::new_array(sorted))
             }
-            _ => unreachable!("unexpected array callback method"),
+            _ => unreachable!(),
         }
     }
 
@@ -1743,272 +1824,324 @@ impl ScriptRuntime {
             | M::Sort
             | M::ToSorted => unreachable!(),
             M::FindLast | M::FindLastIndex => {
-                if !matches!(this, Value::Array(_))
-                    || matches!(&this, Value::Array(array) if array.borrow().is_sparse())
-                {
-                    let object = self.coerce_object(this)?;
-                    let length = self.array_like_length(&object)?;
-                    let callback = self.callback(&arguments, name)?;
-                    let receiver = argument(&arguments, 1);
-                    let mut index = length;
-                    let mut steps = 0usize;
-                    while index > 0 {
-                        steps += 1;
-                        check_length(steps)?;
-                        index -= 1;
-                        let value = self.get_property(&object, &index.to_string())?;
-                        let result = self.call_function(
-                            callback.clone(),
-                            receiver.clone(),
-                            vec![value.clone(), Value::Number(index as f64), object.clone()],
-                        )?;
-                        if result.truthy() {
-                            return Ok(match method {
-                                M::FindLast => value,
-                                _ => Value::Number(index as f64),
-                            });
-                        }
-                    }
-                    return Ok(match method {
-                        M::FindLast => Value::Undefined,
-                        _ => Value::Number(-1.0),
-                    });
-                }
-                let (values, object, length) = if let Value::Array(array) = &this {
-                    (Vec::new(), this.clone(), array.borrow().len())
-                } else {
-                    unreachable!("checked above")
-                };
-                let callback = self.callback(&arguments, name)?;
-                let receiver = argument(&arguments, 1);
-                for index in (0..length).rev() {
-                    let value = Self::element(&this, &values, index)
-                        .unwrap_or(Value::Undefined)
-                        .filled();
-                    let result = self.call_function(
-                        callback.clone(),
-                        receiver.clone(),
-                        vec![value.clone(), Value::Number(index as f64), object.clone()],
-                    )?;
-                    if result.truthy() {
-                        return Ok(match method {
-                            M::FindLast => value,
-                            _ => Value::Number(index as f64),
-                        });
-                    }
-                }
-                Ok(match method {
-                    M::FindLast => Value::Undefined,
-                    _ => Value::Number(-1.0),
-                })
+                self.call_array_find_last(method, this, &arguments, name)
             }
             M::Includes | M::IndexOf | M::LastIndexOf => {
-                if !matches!(this, Value::Array(_))
-                    || matches!(&this, Value::Array(array) if array.borrow().is_sparse())
-                {
-                    let object = self.coerce_object(this)?;
-                    let length_u64 = self.array_like_length(&object)?;
-                    if length_u64 == 0 {
-                        return Ok(match method {
-                            M::Includes => Value::Bool(false),
-                            _ => Value::Number(-1.0),
-                        });
-                    }
-                    let target = argument(&arguments, 0);
-                    if matches!(method, M::LastIndexOf) {
-                        let start = if arguments.len() >= 2 {
-                            let from = self.integer(arguments[1].clone(), 0.0)?;
-                            if from < 0.0 {
-                                length_u64 as f64 + from
-                            } else {
-                                from.min(length_u64 as f64 - 1.0)
-                            }
-                        } else {
-                            length_u64 as f64 - 1.0
-                        };
-                        if start < 0.0 {
-                            return Ok(Value::Number(-1.0));
-                        }
-                        let start_u64 = start as u64;
-                        if start_u64 > 4096
-                            && let Some(mut indices) =
-                                self.sparse_indices(&object, 0, start_u64 + 1)
-                        {
-                            indices.reverse();
-                            for index in indices {
-                                let key = index.to_string();
-                                if self.has_property(&object, &key)? {
-                                    let value = self.get_property(&object, &key)?;
-                                    if strict_equals(&value, &target) {
-                                        return Ok(Value::Number(index as f64));
-                                    }
-                                }
-                            }
-                            return Ok(Value::Number(-1.0));
-                        }
-                        let mut index = start_u64;
-                        loop {
-                            let key = index.to_string();
-                            if self.has_property(&object, &key)? {
-                                let value = self.get_property(&object, &key)?;
-                                if strict_equals(&value, &target) {
-                                    return Ok(Value::Number(index as f64));
-                                }
-                            }
-                            if index == 0 {
-                                break;
-                            }
-                            index -= 1;
-                        }
-                        return Ok(Value::Number(-1.0));
-                    }
-                    let from = self.integer(argument(&arguments, 1), 0.0)?;
-                    let start_f = if from < 0.0 {
-                        (length_u64 as f64 + from).max(0.0)
-                    } else {
-                        from.min(length_u64 as f64)
-                    };
-                    let start_u64 = start_f as u64;
-                    if start_u64 >= length_u64 {
-                        return Ok(match method {
-                            M::Includes => Value::Bool(false),
-                            _ => Value::Number(-1.0),
-                        });
-                    }
-                    if length_u64.saturating_sub(start_u64) > 4096
-                        && let Some(indices) = self.sparse_indices(&object, start_u64, length_u64)
-                    {
-                        if matches!(method, M::Includes) {
-                            if same_value_zero(&Value::Undefined, &target)
-                                && (indices.len() as u64) < length_u64 - start_u64
-                            {
-                                return Ok(Value::Bool(true));
-                            }
-                            for index in indices {
-                                let value = self.get_property(&object, &index.to_string())?;
-                                if same_value_zero(&value, &target) {
-                                    return Ok(Value::Bool(true));
-                                }
-                            }
-                            return Ok(Value::Bool(false));
-                        }
-                        for index in indices {
-                            let key = index.to_string();
-                            if self.has_property(&object, &key)? {
-                                let value = self.get_property(&object, &key)?;
-                                if strict_equals(&value, &target) {
-                                    return Ok(Value::Number(index as f64));
-                                }
-                            }
-                        }
-                        return Ok(Value::Number(-1.0));
-                    }
-                    let mut index = start_u64;
-                    let mut steps = 0usize;
-                    while index < length_u64 {
-                        steps += 1;
-                        check_length(steps)?;
-                        let key = index.to_string();
-                        if !matches!(method, M::Includes) && !self.has_property(&object, &key)? {
-                            index += 1;
-                            continue;
-                        }
-                        let value = self.get_property(&object, &key)?;
-                        let found = match method {
-                            M::Includes => same_value_zero(&value, &target),
-                            _ => strict_equals(&value, &target),
-                        };
-                        if found {
-                            return Ok(match method {
-                                M::Includes => Value::Bool(true),
-                                _ => Value::Number(index as f64),
-                            });
-                        }
-                        index += 1;
-                    }
+                self.call_array_search(method, this, &arguments)
+            }
+            M::ToString | M::ToLocaleString | M::Join => {
+                self.call_array_join_like(method, this, &arguments)
+            }
+            M::Concat => self.call_array_concat(this, arguments),
+            M::At | M::Slice | M::Flat | M::FlatMap => {
+                self.call_array_slice_flat(method, this, &arguments, name)
+            }
+            M::Push
+            | M::Pop
+            | M::Shift
+            | M::Unshift
+            | M::Reverse
+            | M::Fill
+            | M::CopyWithin
+            | M::Splice => self.call_array_mutators(method, this, arguments, name),
+            M::ToReversed | M::ToSpliced | M::With => {
+                self.call_array_copying(method, this, arguments)
+            }
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn call_array_find_last(
+        &mut self,
+        method: ArrayMethod,
+        this: Value,
+        arguments: &[Value],
+        name: &str,
+    ) -> Result<Value, ScriptError> {
+        use ArrayMethod as M;
+        if !matches!(this, Value::Array(_))
+            || matches!(&this, Value::Array(array) if array.borrow().is_sparse())
+        {
+            let object = self.coerce_object(this)?;
+            let length = self.array_like_length(&object)?;
+            let callback = self.callback(arguments, name)?;
+            let receiver = argument(arguments, 1);
+            let mut index = length;
+            let mut steps = 0usize;
+            while index > 0 {
+                steps += 1;
+                check_length(steps)?;
+                index -= 1;
+                let value = self.get_property(&object, &index.to_string())?;
+                let result = self.call_function(
+                    callback.clone(),
+                    receiver.clone(),
+                    vec![value.clone(), Value::Number(index as f64), object.clone()],
+                )?;
+                if result.truthy() {
                     return Ok(match method {
-                        M::Includes => Value::Bool(false),
-                        _ => Value::Number(-1.0),
+                        M::FindLast => value,
+                        _ => Value::Number(index as f64),
                     });
                 }
-                let Value::Array(array) = &this else {
-                    unreachable!("checked above")
+            }
+            return Ok(match method {
+                M::FindLast => Value::Undefined,
+                _ => Value::Number(-1.0),
+            });
+        }
+        let (values, object, length) = if let Value::Array(array) = &this {
+            (Vec::new(), this.clone(), array.borrow().len())
+        } else {
+            unreachable!("checked above")
+        };
+        let callback = self.callback(arguments, name)?;
+        let receiver = argument(arguments, 1);
+        for index in (0..length).rev() {
+            let value = Self::element(&this, &values, index)
+                .unwrap_or(Value::Undefined)
+                .filled();
+            let result = self.call_function(
+                callback.clone(),
+                receiver.clone(),
+                vec![value.clone(), Value::Number(index as f64), object.clone()],
+            )?;
+            if result.truthy() {
+                return Ok(match method {
+                    M::FindLast => value,
+                    _ => Value::Number(index as f64),
+                });
+            }
+        }
+        Ok(match method {
+            M::FindLast => Value::Undefined,
+            _ => Value::Number(-1.0),
+        })
+    }
+
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn call_array_search(
+        &mut self,
+        method: ArrayMethod,
+        this: Value,
+        arguments: &[Value],
+    ) -> Result<Value, ScriptError> {
+        use ArrayMethod as M;
+        if !matches!(this, Value::Array(_))
+            || matches!(&this, Value::Array(array) if array.borrow().is_sparse())
+        {
+            let object = self.coerce_object(this)?;
+            let length_u64 = self.array_like_length(&object)?;
+            if length_u64 == 0 {
+                return Ok(match method {
+                    M::Includes => Value::Bool(false),
+                    _ => Value::Number(-1.0),
+                });
+            }
+            let target = argument(arguments, 0);
+            if matches!(method, M::LastIndexOf) {
+                let start = if arguments.len() >= 2 {
+                    let from = self.integer(arguments[1].clone(), 0.0)?;
+                    if from < 0.0 {
+                        length_u64 as f64 + from
+                    } else {
+                        from.min(length_u64 as f64 - 1.0)
+                    }
+                } else {
+                    length_u64 as f64 - 1.0
                 };
-                let length = array.borrow().len();
-                if length == 0 {
-                    return Ok(match method {
-                        M::Includes => Value::Bool(false),
-                        _ => Value::Number(-1.0),
-                    });
+                if start < 0.0 {
+                    return Ok(Value::Number(-1.0));
                 }
-                let target = argument(&arguments, 0);
-                if matches!(method, M::LastIndexOf) {
-                    let start = if arguments.len() >= 2 {
-                        let from = self.integer(arguments[1].clone(), 0.0)?;
-                        if from < 0.0 {
-                            length as f64 + from
-                        } else {
-                            from.min(length as f64 - 1.0)
-                        }
-                    } else {
-                        length as f64 - 1.0
-                    };
-                    if start < 0.0 {
-                        return Ok(Value::Number(-1.0));
-                    }
-                    for index in (0..=start as usize).rev() {
-                        let raw = array
-                            .borrow()
-                            .get(index)
-                            .cloned()
-                            .unwrap_or(Value::Uninitialized);
-                        let value = match raw {
-                            Value::Uninitialized if !self.holds(&this, &index.to_string()) => {
-                                continue;
+                let start_u64 = start as u64;
+                if start_u64 > 4096
+                    && let Some(mut indices) = self.sparse_indices(&object, 0, start_u64 + 1)
+                {
+                    indices.reverse();
+                    for index in indices {
+                        let key = index.to_string();
+                        if self.has_property(&object, &key)? {
+                            let value = self.get_property(&object, &key)?;
+                            if strict_equals(&value, &target) {
+                                return Ok(Value::Number(index as f64));
                             }
-                            Value::Uninitialized => {
-                                self.get_index(&this, Value::Number(index as f64))?
-                            }
-                            value => value,
-                        };
-                        if strict_equals(&value, &target) {
-                            return Ok(Value::Number(index as f64));
                         }
                     }
                     return Ok(Value::Number(-1.0));
                 }
-                let from = self.integer(argument(&arguments, 1), 0.0)?;
-                let start = relative(from, length);
-                for index in start..length {
-                    let raw = array
-                        .borrow()
-                        .get(index)
-                        .cloned()
-                        .unwrap_or(Value::Uninitialized);
-                    let value = match raw {
-                        Value::Uninitialized if self.holds(&this, &index.to_string()) => {
-                            self.get_index(&this, Value::Number(index as f64))?
+                let mut index = start_u64;
+                loop {
+                    let key = index.to_string();
+                    if self.has_property(&object, &key)? {
+                        let value = self.get_property(&object, &key)?;
+                        if strict_equals(&value, &target) {
+                            return Ok(Value::Number(index as f64));
                         }
-                        Value::Uninitialized if matches!(method, M::Includes) => Value::Undefined,
-                        Value::Uninitialized => continue,
-                        value => value,
-                    };
-                    let found = match method {
-                        M::Includes => same_value_zero(&value, &target),
-                        _ => strict_equals(&value, &target),
-                    };
-                    if found {
-                        return Ok(match method {
-                            M::Includes => Value::Bool(true),
-                            _ => Value::Number(index as f64),
-                        });
                     }
+                    if index == 0 {
+                        break;
+                    }
+                    index -= 1;
                 }
-                Ok(match method {
+                return Ok(Value::Number(-1.0));
+            }
+            let from = self.integer(argument(arguments, 1), 0.0)?;
+            let start_f = if from < 0.0 {
+                (length_u64 as f64 + from).max(0.0)
+            } else {
+                from.min(length_u64 as f64)
+            };
+            let start_u64 = start_f as u64;
+            if start_u64 >= length_u64 {
+                return Ok(match method {
                     M::Includes => Value::Bool(false),
                     _ => Value::Number(-1.0),
-                })
+                });
             }
+            if length_u64.saturating_sub(start_u64) > 4096
+                && let Some(indices) = self.sparse_indices(&object, start_u64, length_u64)
+            {
+                if matches!(method, M::Includes) {
+                    if same_value_zero(&Value::Undefined, &target)
+                        && (indices.len() as u64) < length_u64 - start_u64
+                    {
+                        return Ok(Value::Bool(true));
+                    }
+                    for index in indices {
+                        let value = self.get_property(&object, &index.to_string())?;
+                        if same_value_zero(&value, &target) {
+                            return Ok(Value::Bool(true));
+                        }
+                    }
+                    return Ok(Value::Bool(false));
+                }
+                for index in indices {
+                    let key = index.to_string();
+                    if self.has_property(&object, &key)? {
+                        let value = self.get_property(&object, &key)?;
+                        if strict_equals(&value, &target) {
+                            return Ok(Value::Number(index as f64));
+                        }
+                    }
+                }
+                return Ok(Value::Number(-1.0));
+            }
+            let mut index = start_u64;
+            let mut steps = 0usize;
+            while index < length_u64 {
+                steps += 1;
+                check_length(steps)?;
+                let key = index.to_string();
+                if !matches!(method, M::Includes) && !self.has_property(&object, &key)? {
+                    index += 1;
+                    continue;
+                }
+                let value = self.get_property(&object, &key)?;
+                let found = match method {
+                    M::Includes => same_value_zero(&value, &target),
+                    _ => strict_equals(&value, &target),
+                };
+                if found {
+                    return Ok(match method {
+                        M::Includes => Value::Bool(true),
+                        _ => Value::Number(index as f64),
+                    });
+                }
+                index += 1;
+            }
+            return Ok(match method {
+                M::Includes => Value::Bool(false),
+                _ => Value::Number(-1.0),
+            });
+        }
+        let Value::Array(array) = &this else {
+            unreachable!("checked above")
+        };
+        let length = array.borrow().len();
+        if length == 0 {
+            return Ok(match method {
+                M::Includes => Value::Bool(false),
+                _ => Value::Number(-1.0),
+            });
+        }
+        let target = argument(arguments, 0);
+        if matches!(method, M::LastIndexOf) {
+            let start = if arguments.len() >= 2 {
+                let from = self.integer(arguments[1].clone(), 0.0)?;
+                if from < 0.0 {
+                    length as f64 + from
+                } else {
+                    from.min(length as f64 - 1.0)
+                }
+            } else {
+                length as f64 - 1.0
+            };
+            if start < 0.0 {
+                return Ok(Value::Number(-1.0));
+            }
+            for index in (0..=start as usize).rev() {
+                let raw = array
+                    .borrow()
+                    .get(index)
+                    .cloned()
+                    .unwrap_or(Value::Uninitialized);
+                let value = match raw {
+                    Value::Uninitialized if !self.holds(&this, &index.to_string()) => {
+                        continue;
+                    }
+                    Value::Uninitialized => self.get_index(&this, Value::Number(index as f64))?,
+                    value => value,
+                };
+                if strict_equals(&value, &target) {
+                    return Ok(Value::Number(index as f64));
+                }
+            }
+            return Ok(Value::Number(-1.0));
+        }
+        let from = self.integer(argument(arguments, 1), 0.0)?;
+        let start = relative(from, length);
+        for index in start..length {
+            let raw = array
+                .borrow()
+                .get(index)
+                .cloned()
+                .unwrap_or(Value::Uninitialized);
+            let value = match raw {
+                Value::Uninitialized if self.holds(&this, &index.to_string()) => {
+                    self.get_index(&this, Value::Number(index as f64))?
+                }
+                Value::Uninitialized if matches!(method, M::Includes) => Value::Undefined,
+                Value::Uninitialized => continue,
+                value => value,
+            };
+            let found = match method {
+                M::Includes => same_value_zero(&value, &target),
+                _ => strict_equals(&value, &target),
+            };
+            if found {
+                return Ok(match method {
+                    M::Includes => Value::Bool(true),
+                    _ => Value::Number(index as f64),
+                });
+            }
+        }
+        Ok(match method {
+            M::Includes => Value::Bool(false),
+            _ => Value::Number(-1.0),
+        })
+    }
+
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn call_array_join_like(
+        &mut self,
+        method: ArrayMethod,
+        this: Value,
+        arguments: &[Value],
+    ) -> Result<Value, ScriptError> {
+        use ArrayMethod as M;
+        match method {
             M::ToString => {
                 let object = self.coerce_object(this)?;
                 let func = self.get_property(&object, "join")?;
@@ -2057,7 +2190,7 @@ impl ScriptRuntime {
                             break;
                         }
                         let rendered = match self
-                            .call_function(to_locale, elem, arguments.clone())
+                            .call_function(to_locale, elem, arguments.to_vec())
                             .and_then(|value| self.coerce_string(value))
                         {
                             Ok(text) => text,
@@ -2078,7 +2211,7 @@ impl ScriptRuntime {
                 if let Value::Array(array) = &this
                     && !array.borrow().is_sparse()
                 {
-                    let separator = match argument(&arguments, 0) {
+                    let separator = match argument(arguments, 0) {
                         Value::Undefined => std::borrow::Cow::Borrowed(","),
                         separator => std::borrow::Cow::Owned(self.coerce_string(separator)?),
                     };
@@ -2128,7 +2261,7 @@ impl ScriptRuntime {
                 }
                 let object = self.coerce_object(this)?;
                 let len = self.array_like_length(&object)?;
-                let separator = match argument(&arguments, 0) {
+                let separator = match argument(arguments, 0) {
                     Value::Undefined => std::borrow::Cow::Borrowed(","),
                     separator => std::borrow::Cow::Owned(self.coerce_string(separator)?),
                 };
@@ -2145,11 +2278,136 @@ impl ScriptRuntime {
                 }
                 Ok(Value::String(parts.join(&separator).into()))
             }
+            _ => unreachable!(),
+        }
+    }
+
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn call_array_concat(
+        &mut self,
+        this: Value,
+        arguments: Vec<Value>,
+    ) -> Result<Value, ScriptError> {
+        let object = self.coerce_object(this)?;
+        let fast = self.is_plain_array_fast(&object);
+        let target = if fast {
+            None
+        } else {
+            Some(self.array_species_create(&object, 0)?)
+        };
+        let mut result = Vec::new();
+        let mut n = 0u64;
+        let mut items = Vec::with_capacity(arguments.len() + 1);
+        items.push(object.clone());
+        items.extend(arguments);
+        for item in items {
+            if self.is_concat_spreadable(&item)? {
+                if let Some(target) = &target {
+                    let len = self.array_like_length(&item)?;
+                    if n.saturating_add(len) > MAX_SAFE_INT {
+                        return Err(self.type_error("Array length exceeded"));
+                    }
+                    let limit = len.min(MAX_RUNTIME_ARRAY_LENGTH as u64);
+                    for k in 0..limit {
+                        let key = k.to_string();
+                        if self.has_property(&item, &key)? {
+                            let sub = self.get_property(&item, &key)?;
+                            self.create_data_property_or_throw(target, n.to_string(), sub)?;
+                        }
+                        n += 1;
+                    }
+                } else if let Value::Array(array) = &item
+                    && array.borrow().properties().is_empty()
+                {
+                    let len = array.borrow().len();
+                    check_length(result.len().saturating_add(len))?;
+                    for index in 0..len {
+                        let value = array.borrow()[index].clone();
+                        if matches!(value, Value::Uninitialized)
+                            && self.holds(&item, &index.to_string())
+                        {
+                            result.push(self.get_index(&item, Value::Number(index as f64))?);
+                        } else {
+                            result.push(value);
+                        }
+                    }
+                } else if let Value::TypedArray(array) = &item {
+                    let len_u64 = self.array_like_length(&item)?;
+                    if (result.len() as u64).saturating_add(len_u64) > MAX_SAFE_INT {
+                        return Err(self.type_error("Array length exceeded"));
+                    }
+                    let len = len_u64.min(MAX_RUNTIME_ARRAY_LENGTH as u64) as usize;
+                    check_length(result.len().saturating_add(len))?;
+                    let borrowed = array.borrow();
+                    let count = super::typed::element_count(&borrowed);
+                    let present = len.min(count);
+                    for index in 0..present {
+                        result.push(
+                            super::typed::read_element(&borrowed, index)
+                                .unwrap_or(Value::Undefined),
+                        );
+                    }
+                    drop(borrowed);
+                    for index in present..len {
+                        let key = index.to_string();
+                        if self.has_property(&item, &key)? {
+                            result.push(self.get_property(&item, &key)?);
+                        } else {
+                            result.push(Value::Uninitialized);
+                        }
+                    }
+                } else {
+                    let len = self.array_like_length(&item)?;
+                    if (result.len() as u64).saturating_add(len) > MAX_SAFE_INT {
+                        return Err(self.type_error("Array length exceeded"));
+                    }
+                    let len = len.min(MAX_RUNTIME_ARRAY_LENGTH as u64) as usize;
+                    check_length(result.len().saturating_add(len))?;
+                    for index in 0..len {
+                        let key = index.to_string();
+                        if self.has_property(&item, &key)? {
+                            result.push(self.get_property(&item, &key)?);
+                        } else {
+                            result.push(Value::Uninitialized);
+                        }
+                    }
+                }
+            } else if let Some(target) = &target {
+                if n >= MAX_SAFE_INT {
+                    return Err(self.type_error("Array length exceeded"));
+                }
+                self.create_data_property_or_throw(target, n.to_string(), item)?;
+                n += 1;
+            } else {
+                check_length(result.len().saturating_add(1))?;
+                result.push(item);
+            }
+        }
+        if let Some(target) = target {
+            self.set_property(&target, "length", Value::Number(n as f64), true)?;
+            Ok(target)
+        } else {
+            Ok(Self::new_array(result))
+        }
+    }
+
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn call_array_slice_flat(
+        &mut self,
+        method: ArrayMethod,
+        this: Value,
+        arguments: &[Value],
+        name: &str,
+    ) -> Result<Value, ScriptError> {
+        use ArrayMethod as M;
+        match method {
             M::At => {
                 if !matches!(this, Value::Array(_)) {
                     let object = self.coerce_object(this)?;
                     let length = self.array_like_length(&object)? as f64;
-                    let index = self.integer(argument(&arguments, 0), 0.0)?;
+                    let index = self.integer(argument(arguments, 0), 0.0)?;
                     let k = if index < 0.0 { length + index } else { index };
                     if k < 0.0 || k >= length {
                         return Ok(Value::Undefined);
@@ -2157,7 +2415,7 @@ impl ScriptRuntime {
                     return self.get_property(&object, &(k as u64).to_string());
                 }
                 let values = self.receiver_values(&this, name)?;
-                let index = self.integer(argument(&arguments, 0), 0.0)?;
+                let index = self.integer(argument(arguments, 0), 0.0)?;
                 let index = if index < 0.0 {
                     values.len() as f64 + index
                 } else {
@@ -2168,117 +2426,13 @@ impl ScriptRuntime {
                 }
                 Ok(values[index as usize].clone().filled())
             }
-            M::Concat => {
-                let object = self.coerce_object(this)?;
-                let fast = self.is_plain_array_fast(&object);
-                let target = if fast {
-                    None
-                } else {
-                    Some(self.array_species_create(&object, 0)?)
-                };
-                let mut result = Vec::new();
-                let mut n = 0u64;
-                let mut items = Vec::with_capacity(arguments.len() + 1);
-                items.push(object.clone());
-                items.extend(arguments);
-                for item in items {
-                    if self.is_concat_spreadable(&item)? {
-                        if let Some(target) = &target {
-                            let len = self.array_like_length(&item)?;
-                            if n.saturating_add(len) > MAX_SAFE_INT {
-                                return Err(self.type_error("Array length exceeded"));
-                            }
-                            let limit = len.min(MAX_RUNTIME_ARRAY_LENGTH as u64);
-                            for k in 0..limit {
-                                let key = k.to_string();
-                                if self.has_property(&item, &key)? {
-                                    let sub = self.get_property(&item, &key)?;
-                                    self.create_data_property_or_throw(target, n.to_string(), sub)?;
-                                }
-                                n += 1;
-                            }
-                        } else if let Value::Array(array) = &item
-                            && array.borrow().properties().is_empty()
-                        {
-                            let len = array.borrow().len();
-                            check_length(result.len().saturating_add(len))?;
-                            for index in 0..len {
-                                let value = array.borrow()[index].clone();
-                                if matches!(value, Value::Uninitialized)
-                                    && self.holds(&item, &index.to_string())
-                                {
-                                    result
-                                        .push(self.get_index(&item, Value::Number(index as f64))?);
-                                } else {
-                                    result.push(value);
-                                }
-                            }
-                        } else if let Value::TypedArray(array) = &item {
-                            let len_u64 = self.array_like_length(&item)?;
-                            if (result.len() as u64).saturating_add(len_u64) > MAX_SAFE_INT {
-                                return Err(self.type_error("Array length exceeded"));
-                            }
-                            let len = len_u64.min(MAX_RUNTIME_ARRAY_LENGTH as u64) as usize;
-                            check_length(result.len().saturating_add(len))?;
-                            let borrowed = array.borrow();
-                            let count = super::typed::element_count(&borrowed);
-                            let present = len.min(count);
-                            for index in 0..present {
-                                result.push(
-                                    super::typed::read_element(&borrowed, index)
-                                        .unwrap_or(Value::Undefined),
-                                );
-                            }
-                            drop(borrowed);
-                            for index in present..len {
-                                let key = index.to_string();
-                                if self.has_property(&item, &key)? {
-                                    result.push(self.get_property(&item, &key)?);
-                                } else {
-                                    result.push(Value::Uninitialized);
-                                }
-                            }
-                        } else {
-                            let len = self.array_like_length(&item)?;
-                            if (result.len() as u64).saturating_add(len) > MAX_SAFE_INT {
-                                return Err(self.type_error("Array length exceeded"));
-                            }
-                            let len = len.min(MAX_RUNTIME_ARRAY_LENGTH as u64) as usize;
-                            check_length(result.len().saturating_add(len))?;
-                            for index in 0..len {
-                                let key = index.to_string();
-                                if self.has_property(&item, &key)? {
-                                    result.push(self.get_property(&item, &key)?);
-                                } else {
-                                    result.push(Value::Uninitialized);
-                                }
-                            }
-                        }
-                    } else if let Some(target) = &target {
-                        if n >= MAX_SAFE_INT {
-                            return Err(self.type_error("Array length exceeded"));
-                        }
-                        self.create_data_property_or_throw(target, n.to_string(), item)?;
-                        n += 1;
-                    } else {
-                        check_length(result.len().saturating_add(1))?;
-                        result.push(item);
-                    }
-                }
-                if let Some(target) = target {
-                    self.set_property(&target, "length", Value::Number(n as f64), true)?;
-                    Ok(target)
-                } else {
-                    Ok(Self::new_array(result))
-                }
-            }
             M::Slice => {
                 if self.is_plain_array_fast(&this)
                     && let Value::Array(array) = &this
                 {
                     let length = array.borrow().len();
-                    let start = self.integer(argument(&arguments, 0), 0.0)?;
-                    let end = self.integer(argument(&arguments, 1), length as f64)?;
+                    let start = self.integer(argument(arguments, 0), 0.0)?;
+                    let end = self.integer(argument(arguments, 1), length as f64)?;
                     let start = relative(start, length);
                     let end = relative(end, length);
                     let can_fast = {
@@ -2298,8 +2452,8 @@ impl ScriptRuntime {
                 }
                 let object = self.coerce_object(this)?;
                 let length = self.array_like_length(&object)?;
-                let start = self.integer(argument(&arguments, 0), 0.0)?;
-                let end = match argument(&arguments, 1) {
+                let start = self.integer(argument(arguments, 0), 0.0)?;
+                let end = match argument(arguments, 1) {
                     Value::Undefined => length as f64,
                     value => self.integer(value, 0.0)?,
                 };
@@ -2340,10 +2494,10 @@ impl ScriptRuntime {
                 let (depth, mapper) = if matches!(method, M::FlatMap) {
                     (
                         1.0,
-                        Some((self.callback(&arguments, name)?, argument(&arguments, 1))),
+                        Some((self.callback(arguments, name)?, argument(arguments, 1))),
                     )
                 } else {
-                    let d = match argument(&arguments, 0) {
+                    let d = match argument(arguments, 0) {
                         Value::Undefined => 1.0,
                         v => self.integer(v, 1.0)?,
                     };
@@ -2360,6 +2514,21 @@ impl ScriptRuntime {
                 )?;
                 Ok(target)
             }
+            _ => unreachable!(),
+        }
+    }
+
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn call_array_mutators(
+        &mut self,
+        method: ArrayMethod,
+        this: Value,
+        arguments: Vec<Value>,
+        name: &str,
+    ) -> Result<Value, ScriptError> {
+        use ArrayMethod as M;
+        match method {
             M::Push => {
                 let array = self.receiver_array(&this, name)?;
                 let mut array = array.borrow_mut();
@@ -2390,26 +2559,15 @@ impl ScriptRuntime {
                 let array = self.receiver_array(&this, name)?;
                 let mut array = array.borrow_mut();
                 check_length(array.len().saturating_add(arguments.len()))?;
-                array.splice(0..0, arguments);
+                array.with_vec(|v| {
+                    v.splice(0..0, arguments);
+                });
                 Ok(Value::Number(array.len() as f64))
             }
             M::Reverse => {
                 let array = self.receiver_array(&this, name)?;
                 array.borrow_mut().reverse();
                 Ok(this)
-            }
-            M::ToReversed => {
-                let object = self.coerce_object(this)?;
-                let len = self.array_like_length(&object)?;
-                if len > u32::MAX as u64 {
-                    return Err(self.range_error("Invalid array length"));
-                }
-                check_length(len as usize)?;
-                let mut values = Vec::with_capacity(len as usize);
-                for k in (0..len).rev() {
-                    values.push(self.get_property(&object, &k.to_string())?);
-                }
-                Ok(Self::new_array(values))
             }
             M::Fill => {
                 let array = self.receiver_array(&this, name)?;
@@ -2455,12 +2613,38 @@ impl ScriptRuntime {
                         let mut values = array.borrow().to_vec();
                         let removed: Vec<Value> =
                             values.splice(start..start + delete, insert).collect();
-                        **array.borrow_mut() = values;
+                        array.borrow_mut().values = values.into();
                         return Ok(Self::new_array(removed));
                     }
                 }
                 let length = self.array_like_length(&this)?;
                 self.splice_generic(this, length, arguments)
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn call_array_copying(
+        &mut self,
+        method: ArrayMethod,
+        this: Value,
+        arguments: Vec<Value>,
+    ) -> Result<Value, ScriptError> {
+        use ArrayMethod as M;
+        match method {
+            M::ToReversed => {
+                let object = self.coerce_object(this)?;
+                let len = self.array_like_length(&object)?;
+                if len > u32::MAX as u64 {
+                    return Err(self.range_error("Invalid array length"));
+                }
+                check_length(len as usize)?;
+                let mut values = Vec::with_capacity(len as usize);
+                for k in (0..len).rev() {
+                    values.push(self.get_property(&object, &k.to_string())?);
+                }
+                Ok(Self::new_array(values))
             }
             M::ToSpliced => {
                 let object = self.coerce_object(this)?;
@@ -2530,6 +2714,7 @@ impl ScriptRuntime {
                 }
                 Ok(Self::new_array(result))
             }
+            _ => unreachable!(),
         }
     }
 
@@ -2562,14 +2747,15 @@ impl ScriptRuntime {
         ))]
         let sorted_via_jit = if defined.len() >= 2
             && let Some(closure) = &fast_comparator
-            && let Some(mut session) = super::jit::JitCallbackSession::try_new(
+            && let Some(outcome) = super::jit::JitCallbackSession::with_session(
                 self,
                 closure,
                 comparator.clone(),
                 Value::Undefined,
                 defined.len(),
+                |session| merge_sort_jit(session, &mut order, &mut scratch, &defined),
             ) {
-            merge_sort_jit(&mut session, &mut order, &mut scratch, &defined)?;
+            outcome?;
             true
         } else {
             false

@@ -303,19 +303,72 @@ fn sign(value: f64) -> f64 {
     }
 }
 
-// the exact decimal digits and exponent of a positive finite double, d.ddd * 10^exponent
-fn exact_digits(value: f64) -> (Vec<u8>, i32) {
-    let text = format!("{value:.1100e}");
+struct StackFmtBuf<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> std::fmt::Write for StackFmtBuf<N> {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        let bytes = text.as_bytes();
+        if self.len + bytes.len() > N {
+            return Err(std::fmt::Error);
+        }
+        self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+        self.len += bytes.len();
+        Ok(())
+    }
+}
+
+fn exact_digits_precision(value: f64) -> usize {
+    let bits = value.to_bits();
+    let raw_exp = ((bits >> 52) & 0x7ff) as i32;
+    let (sig, bin_exp) = if raw_exp == 0 {
+        (bits & ((1u64 << 52) - 1), -1074)
+    } else {
+        ((1u64 << 52) | (bits & ((1u64 << 52) - 1)), raw_exp - 1075)
+    };
+    let p = bin_exp + sig.trailing_zeros() as i32;
+    let x = raw_exp.max(1) - 1023;
+    let max_e = if x >= 0 {
+        (x * 771) / 2560 + 2
+    } else {
+        (x * 770) / 2560 + 2
+    };
+    let needed = if p >= 0 { max_e } else { max_e - p };
+    needed.clamp(0, 1100) as usize
+}
+
+fn parse_exact_exp_str(text: &str) -> (Vec<u8>, i32) {
     let (mantissa, exponent) = text.split_once('e').expect("exponential form");
-    let mut digits: Vec<u8> = mantissa
-        .bytes()
-        .filter(u8::is_ascii_digit)
-        .map(|byte| byte - b'0')
-        .collect();
+    let mut digits = Vec::with_capacity(mantissa.len());
+    for byte in mantissa.bytes() {
+        if byte.is_ascii_digit() {
+            digits.push(byte - b'0');
+        }
+    }
     while digits.len() > 1 && digits.last() == Some(&0) {
         digits.pop();
     }
     (digits, exponent.parse().expect("exponent digits"))
+}
+
+// the exact decimal digits and exponent of a positive finite double, d.ddd * 10^exponent
+fn exact_digits(value: f64) -> (Vec<u8>, i32) {
+    let prec = exact_digits_precision(value);
+    if prec <= 128 {
+        use std::fmt::Write;
+        let mut out = StackFmtBuf {
+            buf: [0u8; 160],
+            len: 0,
+        };
+        if write!(out, "{value:.prec$e}").is_ok() {
+            let text = std::str::from_utf8(&out.buf[..out.len]).expect("ascii float");
+            return parse_exact_exp_str(text);
+        }
+    }
+    let text = format!("{value:.prec$e}");
+    parse_exact_exp_str(&text)
 }
 
 // rounds digits to keep the first count, halves rounding up; returns digits and exponent
@@ -365,9 +418,36 @@ fn digits_text(digits: &[u8]) -> String {
 pub(super) fn to_fixed(value: f64, fraction: usize) -> String {
     let negative = value < 0.0;
     let magnitude = value.abs();
-    let integer: Vec<u8> = if magnitude == 0.0 {
-        vec![0]
-    } else {
+    if magnitude == 0.0 {
+        let mut out = String::with_capacity(fraction + 3);
+        if negative {
+            out.push('-');
+        }
+        out.push('0');
+        if fraction > 0 {
+            out.push('.');
+            for _ in 0..fraction {
+                out.push('0');
+            }
+        }
+        return out;
+    }
+    if magnitude.fract() == 0.0 && magnitude < 9_007_199_254_740_992.0 {
+        use std::fmt::Write;
+        let mut out = String::with_capacity(fraction + 20);
+        if negative {
+            out.push('-');
+        }
+        let _ = write!(out, "{}", magnitude as u64);
+        if fraction > 0 {
+            out.push('.');
+            for _ in 0..fraction {
+                out.push('0');
+            }
+        }
+        return out;
+    }
+    let integer: Vec<u8> = {
         let (digits, exponent) = exact_digits(magnitude);
         let count = exponent + 1 + fraction as i32;
         if count < 0 {
@@ -397,20 +477,35 @@ pub(super) fn to_fixed(value: f64, fraction: usize) -> String {
             kept
         }
     };
-    let mut text = digits_text(&integer);
-    let trimmed = text.trim_start_matches('0');
-    text = if trimmed.is_empty() {
-        "0".to_string()
-    } else {
-        trimmed.to_string()
-    };
-    if text.len() < fraction + 1 {
-        text = format!("{}{text}", "0".repeat(fraction + 1 - text.len()));
+    let first_non_zero = integer
+        .iter()
+        .position(|&d| d != 0)
+        .unwrap_or(integer.len().saturating_sub(1));
+    let significant = &integer[first_non_zero..];
+    let pad = (fraction + 1).saturating_sub(significant.len());
+    let total_digits = pad + significant.len();
+    let mut out =
+        String::with_capacity(total_digits + usize::from(negative) + usize::from(fraction > 0));
+    if negative {
+        out.push('-');
     }
-    if fraction > 0 {
-        text.insert(text.len() - fraction, '.');
+    let split = total_digits - fraction;
+    let mut emitted = 0usize;
+    for _ in 0..pad {
+        if fraction > 0 && emitted == split {
+            out.push('.');
+        }
+        out.push('0');
+        emitted += 1;
     }
-    if negative { format!("-{text}") } else { text }
+    for &digit in significant {
+        if fraction > 0 && emitted == split {
+            out.push('.');
+        }
+        out.push(char::from(b'0' + digit));
+        emitted += 1;
+    }
+    out
 }
 
 // Number.prototype.toExponential; None means as many digits as the value needs
@@ -845,6 +940,25 @@ mod tests {
         assert_eq!(to_fixed(999.99, 1), "1000.0");
         assert_eq!(to_fixed(0.5, 0), "1");
         assert_eq!(to_fixed(1e20, 2), "100000000000000000000.00");
+        assert_eq!(to_fixed(0.0, 3), "0.000");
+        assert_eq!(to_fixed(-42.0, 2), "-42.00");
+        assert_eq!(to_fixed(9_007_199_254_740_991.0, 2), "9007199254740991.00");
+        for value in [
+            f64::from_bits(1),
+            f64::MIN_POSITIVE,
+            1e-20,
+            0.1,
+            0.5,
+            1.0,
+            1.25,
+            12.345,
+            999.999_999_999_999_9,
+            1e20,
+            f64::MAX,
+        ] {
+            let ref_text = format!("{value:.1100e}");
+            assert_eq!(exact_digits(value), parse_exact_exp_str(&ref_text));
+        }
     }
 
     #[test]

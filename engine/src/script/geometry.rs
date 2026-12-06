@@ -472,6 +472,27 @@ pub(crate) type MeasuredFrame = (
     Option<std::collections::BTreeSet<NodeId>>,
 );
 
+#[cfg_attr(debug_assertions, inline(never))]
+fn is_flex_or_grid_parent(
+    stylesheet: &crate::css::Stylesheet,
+    document: &Document,
+    node: NodeId,
+    state: &StyleState,
+) -> bool {
+    document
+        .parent_element(node)
+        .and_then(|parent| stylesheet.computed_style(document, parent, state))
+        .is_some_and(|(parent, _)| {
+            matches!(
+                parent.display,
+                crate::Display::Flex
+                    | crate::Display::InlineFlex
+                    | crate::Display::Grid
+                    | crate::Display::InlineGrid
+            )
+        })
+}
+
 impl ScriptRuntime {
     pub(crate) fn set_layout_inputs(&mut self, inputs: Rc<RefCell<LayoutInputs>>) {
         self.layout_inputs = Some(inputs);
@@ -1537,31 +1558,21 @@ impl ScriptRuntime {
                 Vec::new()
             };
             if is_computed {
-                let (style, font_size) =
-                    inputs.stylesheet.computed_style(&document, node, state)?;
+                let computed = inputs
+                    .stylesheet
+                    .computed_style(&document, node, state)
+                    .map(Box::new)?;
                 let item = property == "display"
-                    && document
-                        .parent_element(node)
-                        .and_then(|parent| {
-                            inputs.stylesheet.computed_style(&document, parent, state)
-                        })
-                        .is_some_and(|(parent, _)| {
-                            matches!(
-                                parent.display,
-                                crate::Display::Flex
-                                    | crate::Display::InlineFlex
-                                    | crate::Display::Grid
-                                    | crate::Display::InlineGrid
-                            )
-                        });
-                Some((Some((style, font_size)), own, ancestors, item))
+                    && is_flex_or_grid_parent(&inputs.stylesheet, &document, node, state);
+                Some((Some(computed), own, ancestors, item))
             } else {
                 Some((None, own, ancestors, false))
             }
         });
         self.computed_styles = Some(kept);
         let (computed_style, own, ancestors, item) = worked_out?;
-        let blockified = if let Some((ref style, _)) = computed_style {
+        let blockified = if let Some(ref boxed) = computed_style {
+            let (ref style, _) = **boxed;
             item || style.float != crate::css::Float::None
                 || style.position.is_out_of_flow()
                 || document.document_element() == Some(node)
@@ -1574,7 +1585,8 @@ impl ScriptRuntime {
                 .chain(&ancestors)
                 .find_map(|values| values.get(name).cloned())
         };
-        let mut value = if let Some((style, font_size)) = computed_style {
+        let mut value = if let Some(boxed) = computed_style {
+            let (style, font_size) = *boxed;
             let needs_edges = matches!(
                 property,
                 "width"
@@ -2015,108 +2027,7 @@ impl ScriptRuntime {
                 value.unwrap_or_else(|| Value::String("".into()))
             }
             WindowMethod::ComputedStyleTrap(trap, node) => {
-                let Value::Object(target) = first else {
-                    return Ok(Value::Undefined);
-                };
-                match trap {
-                    ComputedStyleTrap::Get => {
-                        let key = arguments.get(1).cloned().unwrap_or(Value::Undefined);
-                        let receiver = arguments.get(2).cloned().unwrap_or(Value::Undefined);
-                        if target.borrow().property("getPropertyValue").is_none()
-                            && let Value::String(name) = &key
-                        {
-                            let key_str = name.as_str();
-                            if key_str == "getPropertyValue" {
-                                return Ok(self.native_function(
-                                    Native::Window(WindowMethod::PropertyValue(Some(node))),
-                                    "getPropertyValue",
-                                    1,
-                                ));
-                            }
-                            if key_str.starts_with("--") {
-                                return Ok(match self.computed_custom_property(node, key_str) {
-                                    Some(value) => Value::String(value.into()),
-                                    None => Value::Undefined,
-                                });
-                            }
-                            if let Some(css_name) = known_css_property_key(key_str) {
-                                return Ok(match self.computed_single_property(node, &css_name) {
-                                    Some(value) => Value::String(value.into()),
-                                    None => Value::Undefined,
-                                });
-                            }
-                        }
-                        self.ensure_computed_target(&target, &this, node);
-                        let key = match key {
-                            Value::Symbol(symbol) => symbol.to_string(),
-                            other => self.coerce_string(other)?,
-                        };
-                        self.ordinary_get(target, &key, &receiver)?
-                    }
-                    ComputedStyleTrap::Set => {
-                        let key = arguments.get(1).cloned().unwrap_or(Value::Undefined);
-                        let value = arguments.get(2).cloned().unwrap_or(Value::Undefined);
-                        let receiver = arguments.get(3).cloned().unwrap_or(Value::Undefined);
-                        self.ensure_computed_target(&target, &this, node);
-                        let key = match key {
-                            Value::Symbol(symbol) => symbol.to_string(),
-                            other => self.coerce_string(other)?,
-                        };
-                        self.ordinary_set(target, &key, value, &receiver, false)?;
-                        Value::Bool(true)
-                    }
-                    ComputedStyleTrap::Has => {
-                        let key = arguments.get(1).cloned().unwrap_or(Value::Undefined);
-                        self.ensure_computed_target(&target, &this, node);
-                        let key = match key {
-                            Value::Symbol(symbol) => symbol.to_string(),
-                            other => self.coerce_string(other)?,
-                        };
-                        Value::Bool(self.has_property(&Value::Object(target), &key)?)
-                    }
-                    ComputedStyleTrap::DeleteProperty => {
-                        let key = arguments.get(1).cloned().unwrap_or(Value::Undefined);
-                        self.ensure_computed_target(&target, &this, node);
-                        let key = match key {
-                            Value::Symbol(symbol) => symbol.to_string(),
-                            other => self.coerce_string(other)?,
-                        };
-                        Value::Bool(self.delete_property(&Value::Object(target), &key, false)?)
-                    }
-                    ComputedStyleTrap::OwnKeys => {
-                        self.ensure_computed_target(&target, &this, node);
-                        let target_val = Value::Object(target);
-                        let mut keys = self.own_property_keys(&target_val, false)?;
-                        keys.extend(self.own_property_keys(&target_val, true)?);
-                        Self::new_array(keys.into_iter().map(|key| key_value(&key)).collect())
-                    }
-                    ComputedStyleTrap::GetOwnPropertyDescriptor => {
-                        let key = arguments.get(1).cloned().unwrap_or(Value::Undefined);
-                        self.ensure_computed_target(&target, &this, node);
-                        let key = match key {
-                            Value::Symbol(symbol) => symbol.to_string(),
-                            other => self.coerce_string(other)?,
-                        };
-                        match self.own_property_of(&Value::Object(target), &key)? {
-                            Some(property) => {
-                                let value = match property.slot {
-                                    Slot::Data(value) => value,
-                                    _ => Value::Undefined,
-                                };
-                                plain_object([
-                                    ("value".to_string(), value),
-                                    ("writable".to_string(), Value::Bool(property.writable)),
-                                    ("enumerable".to_string(), Value::Bool(property.enumerable)),
-                                    (
-                                        "configurable".to_string(),
-                                        Value::Bool(property.configurable),
-                                    ),
-                                ])
-                            }
-                            None => Value::Undefined,
-                        }
-                    }
-                }
+                self.call_computed_style_trap(trap, node, first, this, &arguments)?
             }
             WindowMethod::PerformanceNow => Value::Number(now),
             WindowMethod::VisualViewport(name) => {
@@ -2130,6 +2041,154 @@ impl ScriptRuntime {
                     _ => 0.0,
                 }))
             }
+            WindowMethod::PerformanceMark
+            | WindowMethod::PerformanceMeasure
+            | WindowMethod::PerformanceEntries
+            | WindowMethod::PerformanceEntriesByName
+            | WindowMethod::PerformanceEntriesByType
+            | WindowMethod::PerformanceClearMarks
+            | WindowMethod::PerformanceClearMeasures => {
+                self.call_performance_method(method, first, now, &arguments)?
+            }
+            WindowMethod::RequestIdleCallback => {
+                if !is_callable(&first) {
+                    return Err(self.type_error(
+                        "Failed to execute 'requestIdleCallback' on 'Window': The callback provided as parameter 1 is not a function.",
+                    ));
+                }
+                self.schedule_task(vec![first], TaskKind::Idle)?
+            }
+            WindowMethod::CancelIdleCallback => {
+                let id = self.coerce_number(first)? as u64;
+                self.tasks.retain(|task| task.id != id);
+                Value::Undefined
+            }
+            WindowMethod::IdleTimeRemaining => Value::Number(IDLE_PERIOD),
+        })
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn call_computed_style_trap(
+        &mut self,
+        trap: ComputedStyleTrap,
+        node: NodeId,
+        first: Value,
+        this: Value,
+        arguments: &[Value],
+    ) -> Result<Value, ScriptError> {
+        let Value::Object(target) = first else {
+            return Ok(Value::Undefined);
+        };
+        Ok(match trap {
+            ComputedStyleTrap::Get => {
+                let key = arguments.get(1).cloned().unwrap_or(Value::Undefined);
+                let receiver = arguments.get(2).cloned().unwrap_or(Value::Undefined);
+                if target.borrow().property("getPropertyValue").is_none()
+                    && let Value::String(name) = &key
+                {
+                    let key_str = name.as_str();
+                    if key_str == "getPropertyValue" {
+                        return Ok(self.native_function(
+                            Native::Window(WindowMethod::PropertyValue(Some(node))),
+                            "getPropertyValue",
+                            1,
+                        ));
+                    }
+                    if key_str.starts_with("--") {
+                        return Ok(match self.computed_custom_property(node, key_str) {
+                            Some(value) => Value::String(value.into()),
+                            None => Value::Undefined,
+                        });
+                    }
+                    if let Some(css_name) = known_css_property_key(key_str) {
+                        return Ok(match self.computed_single_property(node, &css_name) {
+                            Some(value) => Value::String(value.into()),
+                            None => Value::Undefined,
+                        });
+                    }
+                }
+                self.ensure_computed_target(&target, &this, node);
+                let key = match key {
+                    Value::Symbol(symbol) => symbol.to_string(),
+                    other => self.coerce_string(other)?,
+                };
+                self.ordinary_get(target, &key, &receiver)?
+            }
+            ComputedStyleTrap::Set => {
+                let key = arguments.get(1).cloned().unwrap_or(Value::Undefined);
+                let value = arguments.get(2).cloned().unwrap_or(Value::Undefined);
+                let receiver = arguments.get(3).cloned().unwrap_or(Value::Undefined);
+                self.ensure_computed_target(&target, &this, node);
+                let key = match key {
+                    Value::Symbol(symbol) => symbol.to_string(),
+                    other => self.coerce_string(other)?,
+                };
+                self.ordinary_set(target, &key, value, &receiver, false)?;
+                Value::Bool(true)
+            }
+            ComputedStyleTrap::Has => {
+                let key = arguments.get(1).cloned().unwrap_or(Value::Undefined);
+                self.ensure_computed_target(&target, &this, node);
+                let key = match key {
+                    Value::Symbol(symbol) => symbol.to_string(),
+                    other => self.coerce_string(other)?,
+                };
+                Value::Bool(self.has_property(&Value::Object(target), &key)?)
+            }
+            ComputedStyleTrap::DeleteProperty => {
+                let key = arguments.get(1).cloned().unwrap_or(Value::Undefined);
+                self.ensure_computed_target(&target, &this, node);
+                let key = match key {
+                    Value::Symbol(symbol) => symbol.to_string(),
+                    other => self.coerce_string(other)?,
+                };
+                Value::Bool(self.delete_property(&Value::Object(target), &key, false)?)
+            }
+            ComputedStyleTrap::OwnKeys => {
+                self.ensure_computed_target(&target, &this, node);
+                let target_val = Value::Object(target);
+                let mut keys = self.own_property_keys(&target_val, false)?;
+                keys.extend(self.own_property_keys(&target_val, true)?);
+                Self::new_array(keys.into_iter().map(|key| key_value(&key)).collect())
+            }
+            ComputedStyleTrap::GetOwnPropertyDescriptor => {
+                let key = arguments.get(1).cloned().unwrap_or(Value::Undefined);
+                self.ensure_computed_target(&target, &this, node);
+                let key = match key {
+                    Value::Symbol(symbol) => symbol.to_string(),
+                    other => self.coerce_string(other)?,
+                };
+                match self.own_property_of(&Value::Object(target), &key)? {
+                    Some(property) => {
+                        let value = match property.slot {
+                            Slot::Data(value) => value,
+                            _ => Value::Undefined,
+                        };
+                        plain_object([
+                            ("value".to_string(), value),
+                            ("writable".to_string(), Value::Bool(property.writable)),
+                            ("enumerable".to_string(), Value::Bool(property.enumerable)),
+                            (
+                                "configurable".to_string(),
+                                Value::Bool(property.configurable),
+                            ),
+                        ])
+                    }
+                    None => Value::Undefined,
+                }
+            }
+        })
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn call_performance_method(
+        &mut self,
+        method: WindowMethod,
+        first: Value,
+        now: f64,
+        arguments: &[Value],
+    ) -> Result<Value, ScriptError> {
+        Ok(match method {
             WindowMethod::PerformanceMark => {
                 let name = self.coerce_string(first)?;
                 let options = arguments.get(1).cloned().unwrap_or(Value::Undefined);
@@ -2231,20 +2290,7 @@ impl ScriptRuntime {
                 });
                 Value::Undefined
             }
-            WindowMethod::RequestIdleCallback => {
-                if !is_callable(&first) {
-                    return Err(self.type_error(
-                        "Failed to execute 'requestIdleCallback' on 'Window': The callback provided as parameter 1 is not a function.",
-                    ));
-                }
-                self.schedule_task(vec![first], TaskKind::Idle)?
-            }
-            WindowMethod::CancelIdleCallback => {
-                let id = self.coerce_number(first)? as u64;
-                self.tasks.retain(|task| task.id != id);
-                Value::Undefined
-            }
-            WindowMethod::IdleTimeRemaining => Value::Number(IDLE_PERIOD),
+            _ => unreachable!(),
         })
     }
 

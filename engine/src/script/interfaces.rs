@@ -1634,6 +1634,55 @@ impl ScriptRuntime {
         if let Some(value) = self.media_member(node, member.name(), member.access, first.clone())? {
             return Ok(Some(value));
         }
+        if let Some(value) = self.call_dom_document_and_tree_native(
+            member,
+            handle,
+            &first,
+            on_document,
+            parsed_document,
+        )? {
+            return Ok(Some(value));
+        }
+        if let Some(value) = self.call_dom_element_attrs_and_queries_native(
+            member,
+            handle,
+            arguments,
+            &first,
+            &second,
+            on_document,
+        )? {
+            return Ok(Some(value));
+        }
+        if let Some(value) = self.call_dom_mutations_and_doc_props_native(
+            member,
+            handle,
+            arguments,
+            &first,
+            &second,
+            on_document,
+        )? {
+            return Ok(Some(value));
+        }
+        self.call_dom_forms_shadow_and_misc_native(
+            member,
+            handle,
+            arguments,
+            &first,
+            &second,
+            on_document,
+        )
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn call_dom_document_and_tree_native(
+        &mut self,
+        member: DomMember,
+        handle: &ElementHandle,
+        first: &Value,
+        on_document: bool,
+        parsed_document: bool,
+    ) -> Result<Option<Value>, ScriptError> {
+        let node = handle.id;
         let value = match (member.name(), member.access) {
             ("tagName", Access::Get) | ("localName", Access::Get) => {
                 let document = self.document.borrow();
@@ -1694,7 +1743,7 @@ impl ScriptRuntime {
             ("styleSheets", Access::Get) => self.style_sheets_of(node),
             ("adoptedStyleSheets", Access::Get) => self.adopted_sheets_value(node),
             ("adoptedStyleSheets", Access::Set) => {
-                self.set_adopted_sheets(node, first)?;
+                self.set_adopted_sheets(node, first.clone())?;
                 Value::Undefined
             }
             ("documentElement", Access::Get) if parsed_document => {
@@ -1702,7 +1751,7 @@ impl ScriptRuntime {
                 self.optional_node(element)
             }
             ("getElementById", Access::Call) if parsed_document => {
-                let id = self.coerce_string(first)?;
+                let id = self.coerce_string(first.clone())?;
                 let found = {
                     let document = self.document.borrow();
                     document.descendants(node).find(|&candidate| {
@@ -1753,7 +1802,7 @@ impl ScriptRuntime {
                 Value::String(self.document.borrow().text_content(node).into())
             }
             ("innerText", Access::Set) => {
-                let text = self.coerce_string(first)?;
+                let text = self.coerce_string(first.clone())?;
                 self.set_element_text_content(handle, text)?;
                 Value::Undefined
             }
@@ -1798,7 +1847,7 @@ impl ScriptRuntime {
                     .into(),
             ),
             ("title", Access::Set) if on_document => {
-                let title = self.coerce_string(first)?;
+                let title = self.coerce_string(first.clone())?;
                 let existing = {
                     let document = self.document.borrow();
                     document.descendants(node).find(|&candidate| {
@@ -1829,6 +1878,23 @@ impl ScriptRuntime {
                 Value::String(if self.visible { "visible" } else { "hidden" }.into())
             }
             ("hidden", Access::Get) => Value::Bool(!self.visible),
+            _ => return Ok(None),
+        };
+        Ok(Some(value))
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn call_dom_element_attrs_and_queries_native(
+        &mut self,
+        member: DomMember,
+        handle: &ElementHandle,
+        arguments: &[Value],
+        first: &Value,
+        second: &Value,
+        on_document: bool,
+    ) -> Result<Option<Value>, ScriptError> {
+        let node = handle.id;
+        let value = match (member.name(), member.access) {
             ("width" | "height", access)
                 if self
                     .document
@@ -1838,7 +1904,7 @@ impl ScriptRuntime {
             {
                 let horizontal = member.name() == "width";
                 if access == Access::Set {
-                    let size = self.coerce_uint32(first)?;
+                    let size = self.coerce_uint32(first.clone())?;
                     self.set_element_attribute(handle, member.name(), size.to_string());
                     return Ok(Some(Value::Undefined));
                 }
@@ -1872,18 +1938,18 @@ impl ScriptRuntime {
                 self.canvas_element_member(handle, member.name(), None)?
             }
             ("width" | "height", Access::Set) => {
-                self.canvas_element_member(handle, member.name(), Some(first))?
+                self.canvas_element_member(handle, member.name(), Some(first.clone()))?
             }
             ("setPointerCapture" | "releasePointerCapture" | "hasPointerCapture", Access::Call) => {
-                self.pointer_capture_member(node, member.name(), first)?
+                self.pointer_capture_member(node, member.name(), first.clone())?
             }
             ("popover" | "popoverTargetAction", _)
             | ("showPopover" | "hidePopover" | "togglePopover", Access::Call) => {
-                self.popover_member(handle, member.name(), member.access, first)?
+                self.popover_member(handle, member.name(), member.access, first.clone())?
             }
             ("returnValue", _)
             | ("show" | "showModal" | "close" | "requestClose", Access::Call) => {
-                self.dialog_member(handle, member.name(), member.access, first)?
+                self.dialog_member(handle, member.name(), member.access, first.clone())?
             }
             ("toDataURL" | "toBlob", Access::Call) => {
                 self.export_canvas(node, member.name(), arguments)?
@@ -1903,7 +1969,7 @@ impl ScriptRuntime {
                 if matches!(first, Value::Null) {
                     self.remove_element_attribute(handle, "crossorigin");
                 } else {
-                    let mode = self.coerce_string(first)?;
+                    let mode = self.coerce_string(first.clone())?;
                     self.set_element_attribute(handle, "crossorigin", mode);
                 }
                 Value::Undefined
@@ -1926,12 +1992,12 @@ impl ScriptRuntime {
                 Value::String(keyword.into())
             }
             ("decoding" | "loading", Access::Set) => {
-                let keyword = self.coerce_string(first)?;
+                let keyword = self.coerce_string(first.clone())?;
                 self.set_element_attribute(handle, member.name(), keyword);
                 Value::Undefined
             }
             ("hasAttribute", Access::Call) => {
-                let name = self.coerce_string(first)?;
+                let name = self.coerce_string(first.clone())?;
                 Value::Bool(self.document.borrow().attribute(node, &name).is_some())
             }
             ("hasAttributes", Access::Call) => Value::Bool(
@@ -1955,7 +2021,7 @@ impl ScriptRuntime {
                 )
             }
             ("toggleAttribute", Access::Call) => {
-                let name = self.coerce_string(first)?;
+                let name = self.coerce_string(first.clone())?;
                 let present = self.document.borrow().attribute(node, &name).is_some();
                 let enabled = match second {
                     Value::Undefined => !present,
@@ -1969,7 +2035,7 @@ impl ScriptRuntime {
                 Value::Bool(enabled)
             }
             ("matches" | "webkitMatchesSelector", Access::Call) => {
-                let source = self.coerce_string(first)?;
+                let source = self.coerce_string(first.clone())?;
                 let selectors = self.selector_list(&source)?;
                 let state = self.selector_state(self.hovered_node);
                 Value::Bool(
@@ -1979,7 +2045,7 @@ impl ScriptRuntime {
                 )
             }
             ("closest", Access::Call) => {
-                let source = self.coerce_string(first)?;
+                let source = self.coerce_string(first.clone())?;
                 let selectors = self.selector_list(&source)?;
                 let state = self.selector_state(self.hovered_node);
                 let found = {
@@ -1993,7 +2059,7 @@ impl ScriptRuntime {
                 self.optional_node(found)
             }
             ("getElementsByTagName", Access::Call) => {
-                let name = self.coerce_string(first)?.to_ascii_lowercase();
+                let name = self.coerce_string(first.clone())?.to_ascii_lowercase();
                 let found = {
                     let document = self.document.borrow();
                     document
@@ -2008,7 +2074,7 @@ impl ScriptRuntime {
                 self.node_list(found)
             }
             ("getElementsByClassName", Access::Call) => {
-                let names = self.coerce_string(first)?;
+                let names = self.coerce_string(first.clone())?;
                 let classes = names.split_ascii_whitespace().collect::<Vec<_>>();
                 let found = {
                     let document = self.document.borrow();
@@ -2025,7 +2091,7 @@ impl ScriptRuntime {
                 self.node_list(found)
             }
             ("getElementById", Access::Call) if !on_document => {
-                let id = self.coerce_string(first)?;
+                let id = self.coerce_string(first.clone())?;
                 let found = {
                     let document = self.document.borrow();
                     document
@@ -2034,17 +2100,19 @@ impl ScriptRuntime {
                 };
                 self.optional_node(found)
             }
-            ("contains", Access::Call) => match self.node_object_id(&first) {
+            ("contains", Access::Call) => match self.node_object_id(first) {
                 Some(other) => {
                     Value::Bool(self.document.borrow().is_inclusive_ancestor(node, other))
                 }
                 None => Value::Bool(false),
             },
-            ("isSameNode", Access::Call) => Value::Bool(self.node_object_id(&first) == Some(node)),
+            ("isSameNode", Access::Call) => Value::Bool(self.node_object_id(first) == Some(node)),
             ("lookupNamespaceURI", Access::Call) => {
                 let prefix = match first {
                     Value::Undefined | Value::Null => None,
-                    value => Some(self.coerce_string(value)?).filter(|prefix| !prefix.is_empty()),
+                    value => {
+                        Some(self.coerce_string(value.clone())?).filter(|prefix| !prefix.is_empty())
+                    }
                 };
                 self.lookup_namespace(node, prefix.as_deref())
             }
@@ -2058,16 +2126,33 @@ impl ScriptRuntime {
                 arguments,
                 "Document",
             )?,
-            ("createNSResolver", Access::Call) if on_document => first,
-            ("isEqualNode", Access::Call) => match self.node_object_id(&first) {
+            ("createNSResolver", Access::Call) if on_document => first.clone(),
+            ("isEqualNode", Access::Call) => match self.node_object_id(first) {
                 Some(other) => Value::Bool(equal_nodes(&self.document.borrow(), node, other)),
                 None => Value::Bool(false),
             },
+            _ => return Ok(None),
+        };
+        Ok(Some(value))
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn call_dom_mutations_and_doc_props_native(
+        &mut self,
+        member: DomMember,
+        handle: &ElementHandle,
+        arguments: &[Value],
+        first: &Value,
+        second: &Value,
+        on_document: bool,
+    ) -> Result<Option<Value>, ScriptError> {
+        let node = handle.id;
+        let value = match (member.name(), member.access) {
             ("getRootNode", Access::Call) => {
-                let composed = if super::operations::is_primitive(&first) {
+                let composed = if super::operations::is_primitive(first) {
                     false
                 } else {
-                    self.get_property(&first, "composed")?.truthy()
+                    self.get_property(first, "composed")?.truthy()
                 };
                 let document = self.document.borrow();
                 let root = if composed {
@@ -2079,7 +2164,7 @@ impl ScriptRuntime {
                 self.node_value(root)
             }
             ("compareDocumentPosition", Access::Call) => {
-                let Some(other) = self.node_object_id(&first) else {
+                let Some(other) = self.node_object_id(first) else {
                     return Err(self.type_error(
                         "Failed to execute 'compareDocumentPosition' on 'Node': parameter 1 is not of type 'Node'.",
                     ));
@@ -2125,9 +2210,9 @@ impl ScriptRuntime {
                 self.node_value(old)
             }
             ("insertAdjacentElement", Access::Call) | ("insertAdjacentText", Access::Call) => {
-                let position = self.coerce_string(first)?.to_ascii_lowercase();
+                let position = self.coerce_string(first.clone())?.to_ascii_lowercase();
                 let inserted = if member.name() == "insertAdjacentText" {
-                    let text = self.coerce_string(second)?;
+                    let text = self.coerce_string(second.clone())?;
                     self.document.borrow_mut().create_text(text)
                 } else {
                     self.node_argument(arguments, 1, "insertAdjacentElement")?
@@ -2163,9 +2248,9 @@ impl ScriptRuntime {
             ("createElementNS", Access::Call) => {
                 let namespace = match first {
                     Value::Null | Value::Undefined => None,
-                    uri => Namespace::from_uri(&self.coerce_string(uri)?),
+                    uri => Namespace::from_uri(&self.coerce_string(uri.clone())?),
                 };
-                let qualified = self.coerce_string(second)?;
+                let qualified = self.coerce_string(second.clone())?;
                 let local = qualified
                     .split_once(':')
                     .map_or(qualified.as_str(), |(_, local)| local)
@@ -2180,13 +2265,13 @@ impl ScriptRuntime {
                 self.node_value(created)
             }
             ("createComment", Access::Call) => {
-                let data = self.coerce_string(first)?;
+                let data = self.coerce_string(first.clone())?;
                 let created = self.document.borrow_mut().create_comment(data);
                 self.node_value(created)
             }
             ("elementsFromPoint", Access::Call) if on_document => {
-                let x = self.coerce_number(first)?;
-                let y = self.coerce_number(second)?;
+                let x = self.coerce_number(first.clone())?;
+                let y = self.coerce_number(second.clone())?;
                 let elements = self.elements_from_point(x, y);
                 Self::new_array(
                     elements
@@ -2195,7 +2280,7 @@ impl ScriptRuntime {
                         .collect(),
                 )
             }
-            ("checkVisibility", Access::Call) => Value::Bool(self.check_visibility(node, &first)?),
+            ("checkVisibility", Access::Call) => Value::Bool(self.check_visibility(node, first)?),
             (name, access) if name == "role" || name.starts_with("aria") => {
                 let attribute = match name {
                     "role" => "role".to_string(),
@@ -2211,7 +2296,7 @@ impl ScriptRuntime {
                         if matches!(first, Value::Null) {
                             self.remove_element_attribute(handle, &attribute);
                         } else {
-                            let value = self.coerce_string(first)?;
+                            let value = self.coerce_string(first.clone())?;
                             self.set_element_attribute(handle, &attribute, value);
                         }
                         Value::Undefined
@@ -2219,7 +2304,7 @@ impl ScriptRuntime {
                 }
             }
             ("getAttributeNS" | "hasAttributeNS" | "removeAttributeNS", Access::Call) => {
-                let local = self.coerce_string(second)?;
+                let local = self.coerce_string(second.clone())?;
                 let found = self.document.borrow().element(node).and_then(|element| {
                     element
                         .attrs
@@ -2249,7 +2334,7 @@ impl ScriptRuntime {
                 }
             }
             ("setAttributeNS", Access::Call) => {
-                let name = self.coerce_string(second)?;
+                let name = self.coerce_string(second.clone())?;
                 let value =
                     self.coerce_string(arguments.get(2).cloned().unwrap_or(Value::Undefined))?;
                 self.set_element_attribute(handle, &name, value);
@@ -2276,7 +2361,7 @@ impl ScriptRuntime {
                 let root = self.document.borrow().document_element_of(node);
                 match (root, member.access) {
                     (Some(root), Access::Set) => {
-                        let value = self.coerce_string(first)?;
+                        let value = self.coerce_string(first.clone())?;
                         let root = self.node_handle(root);
                         self.set_element_attribute(&root, "dir", value);
                         Value::Undefined
@@ -2313,7 +2398,7 @@ impl ScriptRuntime {
                 )
             }
             ("cookie", Access::Set) => {
-                let text = self.coerce_string(first)?;
+                let text = self.coerce_string(first.clone())?;
                 self.set_cookie(&text);
                 Value::Undefined
             }
@@ -2347,7 +2432,7 @@ impl ScriptRuntime {
                 self.node_list(found)
             }
             ("getElementsByName", Access::Call) => {
-                let name = self.coerce_string(first)?;
+                let name = self.coerce_string(first.clone())?;
                 let found = {
                     let document = self.document.borrow();
                     document
@@ -2359,10 +2444,27 @@ impl ScriptRuntime {
                 };
                 self.node_list(found)
             }
+            _ => return Ok(None),
+        };
+        Ok(Some(value))
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn call_dom_forms_shadow_and_misc_native(
+        &mut self,
+        member: DomMember,
+        handle: &ElementHandle,
+        arguments: &[Value],
+        first: &Value,
+        second: &Value,
+        on_document: bool,
+    ) -> Result<Option<Value>, ScriptError> {
+        let node = handle.id;
+        let value = match (member.name(), member.access) {
             ("hasFocus", Access::Call) => Value::Bool(self.visible),
             ("tabIndex", Access::Get) => Value::Number(f64::from(self.tab_index(node))),
             ("tabIndex", Access::Set) => {
-                let index = super::operations::to_int32_number(self.coerce_number(first)?);
+                let index = super::operations::to_int32_number(self.coerce_number(first.clone())?);
                 self.set_element_attribute(handle, "tabindex", index.to_string());
                 Value::Undefined
             }
@@ -2415,7 +2517,7 @@ impl ScriptRuntime {
                     .into(),
             ),
             ("contentEditable", Access::Set) => {
-                let value = self.coerce_string(first)?.to_ascii_lowercase();
+                let value = self.coerce_string(first.clone())?.to_ascii_lowercase();
                 match value.as_str() {
                     "inherit" => {
                         self.remove_element_attribute(handle, "contenteditable");
@@ -2475,7 +2577,7 @@ impl ScriptRuntime {
                     };
                     return Ok(Some(Value::String(part.into())));
                 }
-                let value = self.coerce_string(first)?;
+                let value = self.coerce_string(first.clone())?;
                 if let Some(mut url) = url {
                     match member.name() {
                         "protocol" => url.set_protocol(&value),
@@ -2510,7 +2612,7 @@ impl ScriptRuntime {
                     .unwrap_or(20),
             )),
             ("size", Access::Set) => {
-                let size = self.coerce_uint32(first)?;
+                let size = self.coerce_uint32(first.clone())?;
                 if size == 0 {
                     return Err(self.throw_value(dom_exception(
                         "IndexSizeError",
@@ -2564,14 +2666,14 @@ impl ScriptRuntime {
             ("stepUp" | "stepDown", Access::Call) => {
                 let steps = match first {
                     Value::Undefined => 1.0,
-                    value => self.coerce_number(value)?.trunc(),
+                    value => self.coerce_number(value.clone())?.trunc(),
                 };
                 let sign = if member.name() == "stepUp" { 1.0 } else { -1.0 };
                 self.step_input(handle, sign * steps)?;
                 Value::Undefined
             }
             ("scrollIntoView", Access::Call) => {
-                self.scroll_into_view(node, &first)?;
+                self.scroll_into_view(node, first)?;
                 Value::Undefined
             }
             ("scroll" | "scrollTo" | "scrollBy", Access::Call) => {
@@ -2586,8 +2688,8 @@ impl ScriptRuntime {
                 Value::Undefined
             }
             ("elementFromPoint", Access::Call) if on_document => {
-                let x = self.coerce_number(first)?;
-                let y = self.coerce_number(second)?;
+                let x = self.coerce_number(first.clone())?;
+                let y = self.coerce_number(second.clone())?;
                 self.element_from_point(x, y)
                     .map_or(Value::Null, |node| self.node_value(node))
             }
@@ -2705,7 +2807,7 @@ impl ScriptRuntime {
                 if member.access == Access::Get {
                     Value::String(self.document.borrow().inner_html(node).into())
                 } else {
-                    let source = self.coerce_string(first)?;
+                    let source = self.coerce_string(first.clone())?;
                     let fragment = self.parse_fragment(&source)?;
                     self.replace_children_quietly(node, Some(fragment));
                     Value::Undefined
@@ -2713,7 +2815,7 @@ impl ScriptRuntime {
             }
             // innerHTML that also turns <template shadowrootmode> into shadow roots
             ("setHTMLUnsafe", Access::Call) => {
-                let source = self.coerce_string(first)?;
+                let source = self.coerce_string(first.clone())?;
                 let fragment = self.parse_fragment(&source)?;
                 self.document
                     .borrow_mut()
@@ -2726,10 +2828,10 @@ impl ScriptRuntime {
                 self.replace_children_quietly(target, Some(fragment));
                 Value::Undefined
             }
-            ("startViewTransition", Access::Call) => self.start_view_transition(first)?,
+            ("startViewTransition", Access::Call) => self.start_view_transition(first.clone())?,
             ("getBBox", Access::Call) => self.svg_bounding_box(node),
             ("execCommand", Access::Call) => {
-                let command = self.coerce_string(first)?;
+                let command = self.coerce_string(first.clone())?;
                 let value = match arguments.get(2).cloned() {
                     None | Some(Value::Undefined) => String::new(),
                     Some(value) => self.coerce_string(value)?,
@@ -2737,7 +2839,7 @@ impl ScriptRuntime {
                 Value::Bool(self.exec_command(&command, &value)?)
             }
             ("queryCommandSupported", Access::Call) | ("queryCommandEnabled", Access::Call) => {
-                let command = self.coerce_string(first)?.to_ascii_lowercase();
+                let command = self.coerce_string(first.clone())?.to_ascii_lowercase();
                 let known = matches!(
                     command.as_str(),
                     "copy" | "cut" | "selectall" | "inserttext" | "delete" | "forwarddelete"
@@ -2757,7 +2859,7 @@ impl ScriptRuntime {
             ("attributeStyleMap", Access::Get) => self.style_property_map(node, false),
             ("computedStyleMap", Access::Call) => self.style_property_map(node, true),
             ("createEvent", Access::Call) => {
-                let interface = self.coerce_string(first)?;
+                let interface = self.coerce_string(first.clone())?;
                 self.create_legacy_event(&interface)?
             }
             _ => return Ok(None),

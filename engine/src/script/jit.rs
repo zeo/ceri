@@ -97,7 +97,103 @@ const OFF_HEAP_ARR_CHUNKS: i32 = Heap::OFF_ARRAYS_CHUNKS as i32;
 const ENTRY_ARR_SIZE: usize = std::mem::size_of::<Entry<ArrayData>>();
 const OFF_ARR_ENTRY_BORROW: i32 = offset_of!(Entry<ArrayData>, borrow) as i32;
 const OFF_ARR_ENTRY_VAL: i32 = offset_of!(Entry<ArrayData>, value) as i32;
+const OFF_ARR_PTR: i32 =
+    OFF_ARR_ENTRY_VAL + offset_of!(ArrayData, values) as i32 + offset_of!(ArrayVec, ptr) as i32;
+const OFF_ARR_LEN: i32 =
+    OFF_ARR_ENTRY_VAL + offset_of!(ArrayData, values) as i32 + offset_of!(ArrayVec, len) as i32;
 const OFF_ARR_EXTRA: i32 = OFF_ARR_ENTRY_VAL + offset_of!(ArrayData, extra) as i32;
+
+pub(super) const MAX_FAST_FRAMES: usize = 64;
+
+#[repr(C)]
+pub(super) struct FastFrame {
+    callee_this: Value,
+    caller_return_target: *const u8,
+    caller_return_base: *mut Value,
+    caller_regs: *mut Value,
+    caller_this_ptr: *const Value,
+    callee_regs: *mut Value,
+    caller_next_pc: u32,
+    caller_max_pushes: u32,
+}
+
+impl FastFrame {
+    pub(super) fn empty() -> Self {
+        Self {
+            callee_this: Value::Undefined,
+            caller_return_target: std::ptr::null(),
+            caller_return_base: std::ptr::null_mut(),
+            caller_regs: std::ptr::null_mut(),
+            caller_this_ptr: std::ptr::null(),
+            callee_regs: std::ptr::null_mut(),
+            caller_next_pc: 0,
+            caller_max_pushes: 0,
+        }
+    }
+}
+
+const _: () = assert!(std::mem::size_of::<FastFrame>() == 64);
+
+const OFF_FF_CALLEE_THIS: i32 = offset_of!(FastFrame, callee_this) as i32;
+const OFF_FF_CALLER_RET_TARGET: i32 = offset_of!(FastFrame, caller_return_target) as i32;
+const OFF_FF_CALLER_RET_BASE: i32 = offset_of!(FastFrame, caller_return_base) as i32;
+const OFF_FF_CALLER_REGS: i32 = offset_of!(FastFrame, caller_regs) as i32;
+const OFF_FF_CALLER_THIS_PTR: i32 = offset_of!(FastFrame, caller_this_ptr) as i32;
+const OFF_FF_CALLEE_REGS: i32 = offset_of!(FastFrame, callee_regs) as i32;
+const OFF_FF_CALLER_NEXT_PC: i32 = offset_of!(FastFrame, caller_next_pc) as i32;
+const OFF_FF_CALLER_MAX_PUSHES: i32 = offset_of!(FastFrame, caller_max_pushes) as i32;
+
+const CALL_IC_EMPTY: u8 = 0;
+const CALL_IC_FAST_JS: u8 = 1;
+const CALL_IC_NATIVE: u8 = 2;
+const CALL_IC_FLAG_STRICT: u8 = 1;
+const CALL_IC_FLAG_BOUND_THIS: u8 = 2;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CallIc {
+    callee_handle: u64,
+    target_ptr: *const u8,
+    scope_raw: u64,
+    reg_count: u16,
+    max_pushes: u16,
+    max_scope_depth: u8,
+    kind: u8,
+    flags: u8,
+    _pad: u8,
+    bound_this: [u64; 2],
+}
+
+impl CallIc {
+    const EMPTY: Self = Self {
+        callee_handle: 0,
+        target_ptr: std::ptr::null(),
+        scope_raw: 0,
+        reg_count: 0,
+        max_pushes: 0,
+        max_scope_depth: 0,
+        kind: CALL_IC_EMPTY,
+        flags: 0,
+        _pad: 0,
+        bound_this: [0; 2],
+    };
+}
+
+#[inline(always)]
+fn copy_value_bits(val: &Value) -> [u64; 2] {
+    debug_assert!(val.is_copy());
+    unsafe { std::ptr::read(val as *const Value as *const [u64; 2]) }
+}
+
+const OFF_CALL_IC_HANDLE: i32 = offset_of!(CallIc, callee_handle) as i32;
+const OFF_CALL_IC_TARGET_PTR: i32 = offset_of!(CallIc, target_ptr) as i32;
+const OFF_CALL_IC_SCOPE_RAW: i32 = offset_of!(CallIc, scope_raw) as i32;
+const OFF_CALL_IC_REG_COUNT: i32 = offset_of!(CallIc, reg_count) as i32;
+const OFF_CALL_IC_MAX_PUSHES: i32 = offset_of!(CallIc, max_pushes) as i32;
+const OFF_CALL_IC_MAX_SCOPE_DEPTH: i32 = offset_of!(CallIc, max_scope_depth) as i32;
+const OFF_CALL_IC_KIND: i32 = offset_of!(CallIc, kind) as i32;
+const OFF_CALL_IC_FLAGS: i32 = offset_of!(CallIc, flags) as i32;
+const OFF_CALL_IC_BOUND_THIS: i32 = offset_of!(CallIc, bound_this) as i32;
 
 // stack-allocated scratch area inside the JIT prologue (RSP+0..RSP+32)
 const SCRATCH_VAL: i32 = 0;
@@ -297,6 +393,7 @@ impl JitPool {
 
 pub(super) struct JitCode {
     _slab: Rc<ExecSlab>,
+    _call_ics: Box<[std::cell::UnsafeCell<CallIc>]>,
     ptr: *const u8,
     pc_offsets: Box<[u32]>,
 }
@@ -353,8 +450,12 @@ pub(super) struct JitCtx {
     pub(super) top: usize,
     pub(super) frame_floor: usize,
     pub(super) max_pushes: usize,
+    pub(super) fast_frames: *mut FastFrame,
+    pub(super) fast_depth: u32,
+    pub(super) fast_limit: u32,
     pub(super) cached_scope_depth: u8,
     pub(super) sampling: u8,
+    pub(super) callback_reuse: u8,
 }
 
 #[repr(C)]
@@ -370,6 +471,7 @@ pub(super) struct JitRun {
 
 const OFF_CTX_RT: i32 = offset_of!(JitCtx, rt) as i32;
 const OFF_CTX_HEAP: i32 = offset_of!(JitCtx, heap) as i32;
+const OFF_CTX_STACK_END: i32 = offset_of!(JitCtx, stack_end) as i32;
 const OFF_CTX_STACK_SAFE_LIMIT: i32 = offset_of!(JitCtx, stack_safe_limit) as i32;
 const OFF_CTX_SP: i32 = offset_of!(JitCtx, sp) as i32;
 const OFF_CTX_REGS: i32 = offset_of!(JitCtx, regs) as i32;
@@ -379,9 +481,18 @@ const OFF_CTX_ARRAY_PROTO: i32 = offset_of!(JitCtx, array_proto) as i32;
 const OFF_CTX_STRING_PROTO: i32 = offset_of!(JitCtx, string_proto) as i32;
 const OFF_CTX_SCOPE_PTRS: i32 = offset_of!(JitCtx, scope_ptrs) as i32;
 const OFF_CTX_SCOPE_LENS: i32 = offset_of!(JitCtx, scope_lens) as i32;
+const OFF_CTX_CACHED_SCOPE_RAW: i32 = offset_of!(JitCtx, cached_scope_raw) as i32;
 const OFF_CTX_STEPS: i32 = offset_of!(JitCtx, steps) as i32;
 const OFF_CTX_SAFEPOINT: i32 = offset_of!(JitCtx, safepoint_at) as i32;
 const OFF_CTX_TOP: i32 = offset_of!(JitCtx, top) as i32;
+const OFF_CTX_FRAME_FLOOR: i32 = offset_of!(JitCtx, frame_floor) as i32;
+const OFF_CTX_MAX_PUSHES: i32 = offset_of!(JitCtx, max_pushes) as i32;
+const OFF_CTX_FAST_FRAMES: i32 = offset_of!(JitCtx, fast_frames) as i32;
+const OFF_CTX_FAST_DEPTH: i32 = offset_of!(JitCtx, fast_depth) as i32;
+const OFF_CTX_FAST_LIMIT: i32 = offset_of!(JitCtx, fast_limit) as i32;
+const OFF_CTX_CACHED_SCOPE_DEPTH: i32 = offset_of!(JitCtx, cached_scope_depth) as i32;
+const OFF_CTX_CALLBACK_REUSE: i32 = offset_of!(JitCtx, callback_reuse) as i32;
+const OFF_RUN_CALLBACK_RET: i32 = offset_of!(JitRun, callback_ret) as i32;
 
 pub(super) enum JitOutcome {
     FrameChanged,
@@ -556,6 +667,19 @@ impl Asm {
         self.emit_mem(dst, base, disp);
     }
 
+    fn mov_mem32_r(&mut self, base: u8, disp: i32, src: u8) {
+        self.rex_if(0, src, 0, base);
+        self.emit(0x89);
+        self.emit_mem(src, base, disp);
+    }
+
+    fn mov_m32_imm(&mut self, base: u8, disp: i32, imm: i32) {
+        self.rex_if(0, 0, 0, base);
+        self.emit(0xC7);
+        self.emit_mem(0, base, disp);
+        self.emit_i32(imm);
+    }
+
     fn movzx_r_m8(&mut self, dst: u8, base: u8, disp: i32) {
         self.rex_if(0, dst, 0, base);
         self.emit(0x0F);
@@ -636,6 +760,12 @@ impl Asm {
     fn add_rr(&mut self, dst: u8, src: u8) {
         self.rex(1, src, 0, dst);
         self.emit(0x01);
+        self.modrm(3, src, dst);
+    }
+
+    fn sub_rr(&mut self, dst: u8, src: u8) {
+        self.rex(1, src, 0, dst);
+        self.emit(0x29);
         self.modrm(3, src, dst);
     }
 
@@ -759,6 +889,14 @@ impl Asm {
         self.emit(0x81);
         self.modrm(3, 7, r);
         self.emit_i32(imm);
+    }
+
+    fn cmp_r8_mem(&mut self, r: u8, base: u8, disp: i32) {
+        if r >= 4 || base >= 8 {
+            self.rex(0, r, 0, base);
+        }
+        self.emit(0x3A);
+        self.emit_mem(r, base, disp);
     }
 
     fn cmp_r16_mem(&mut self, r: u8, base: u8, disp: i32) {
@@ -971,8 +1109,125 @@ impl Asm {
 }
 
 #[inline(always)]
+fn compute_fast_limit(rt: &ScriptRuntime) -> u32 {
+    if !rt.extra_realms.is_empty() {
+        return 0;
+    }
+    MAX_FRAMES
+        .saturating_sub(rt.frames.len())
+        .min(MAX_FAST_FRAMES) as u32
+}
+
+#[inline(always)]
+fn ensure_fast_frames_ptr(rt: &mut ScriptRuntime) -> *mut FastFrame {
+    if rt.fast_frames.is_empty() {
+        rt.fast_frames
+            .resize_with(MAX_FAST_FRAMES, FastFrame::empty);
+    }
+    rt.fast_frames.as_mut_ptr()
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn materialize_fast_frames(run: *mut JitRun) {
+    unsafe {
+        let ctx = &mut (*run).ctx;
+        let depth = ctx.fast_depth as usize;
+        if depth == 0 {
+            return;
+        }
+        ctx.fast_depth = 0;
+        let rt = &mut *ctx.rt;
+        let heap = &*ctx.heap;
+        let stack_ptr = ctx.stack_ptr;
+        let handler_base = rt.vm_handlers.len() as u32;
+        let chain_base = rt.vm_chains.len() as u32;
+        let pending_base = rt.vm_pending.len() as u32;
+        let iter_base = rt.vm_iters.len() as u32;
+        let fast_ptr = ctx.fast_frames;
+        let mut top = ctx.top;
+        for i in 0..depth {
+            let ff = &mut *fast_ptr.add(i);
+            rt.frames.get_unchecked_mut(top).pc = ff.caller_next_pc as usize;
+            let callee_regs = ff.callee_regs;
+            let reg_base =
+                (callee_regs as usize - stack_ptr as usize) / std::mem::size_of::<Value>();
+            let return_base = (ff.caller_return_base as usize - stack_ptr as usize)
+                / std::mem::size_of::<Value>();
+            let callee_val = &*callee_regs.sub(1);
+            let closure = match callee_val {
+                Value::Object(obj) => match heap.object_ref(obj) {
+                    Some(borrowed) => match &borrowed.class {
+                        ObjectClass::Function(closure) => closure.clone(),
+                        ObjectClass::Bound(bound) => match &bound.target {
+                            Value::Object(target_h) => match heap.object_ref(target_h) {
+                                Some(target_obj) => match &target_obj.class {
+                                    ObjectClass::Function(closure) => closure.clone(),
+                                    _ => unreachable!("fast frame bound target must be a function"),
+                                },
+                                None => unreachable!("fast frame bound target must be alive"),
+                            },
+                            _ => unreachable!("fast frame bound target must be an object"),
+                        },
+                        _ => unreachable!("fast frame callee must be a function"),
+                    },
+                    None => unreachable!("fast frame callee must be alive"),
+                },
+                _ => unreachable!("fast frame callee must be an object"),
+            };
+            let code = closure.code.clone();
+            let pc = code.entry;
+            let stack_base = reg_base + code.registers as usize;
+            let scope = closure.scope.clone();
+            let this = std::ptr::replace(&mut ff.callee_this, Value::Undefined);
+            push_frame_fast(
+                &mut rt.frames,
+                Frame {
+                    code,
+                    closure: Some(closure),
+                    pc,
+                    reg_base,
+                    stack_base,
+                    return_base,
+                    return_target: ff.caller_return_target,
+                    handler_base,
+                    chain_base,
+                    pending_base,
+                    iter_base,
+                    scope,
+                    this,
+                    function: Value::Undefined,
+                    scopes: 0,
+                    escaped_scopes: 0,
+                    flags: FLAG_USES_REGS | FLAG_CALLEE_ON_STACK,
+                    extra: None,
+                },
+            );
+            top += 1;
+        }
+        let last = rt.frames.get_unchecked(top);
+        ctx.top = top;
+        ctx.reg_base = last.reg_base;
+        ctx.regs = stack_ptr.add(last.reg_base);
+        ctx.max_pushes = last.code.max_pushes as usize;
+        ctx.this_ptr = &last.this as *const Value;
+        ctx.fast_limit = compute_fast_limit(rt);
+    }
+}
+
+#[inline(always)]
+unsafe fn ensure_materialized(run: *mut JitRun) {
+    unsafe {
+        if (*run).ctx.fast_depth != 0 {
+            materialize_fast_frames(run);
+        }
+    }
+}
+
+#[inline(always)]
 unsafe fn sync_from_jit(run: *mut JitRun) -> &'static mut ScriptRuntime {
     unsafe {
+        ensure_materialized(run);
         let ctx = &mut (*run).ctx;
         let rt = &mut *ctx.rt;
         let new_len = (ctx.sp as usize - ctx.stack_ptr as usize) / std::mem::size_of::<Value>();
@@ -1005,6 +1260,7 @@ unsafe fn sync_to_jit(run: *mut JitRun, rt: &mut ScriptRuntime, refresh_scopes: 
         ctx.regs = base.add(ctx.reg_base);
         ctx.this_ptr = &rt.frames.get_unchecked(ctx.top).this as *const Value;
         ctx.steps = rt.steps;
+        ctx.fast_limit = compute_fast_limit(rt);
         if refresh_scopes {
             let max_depth = rt.frames.get_unchecked(ctx.top).code.max_scope_depth;
             if max_depth > 0 {
@@ -1173,6 +1429,15 @@ extern "sysv64" fn helper_drop_in_place(ptr: *mut Value) {
     }
 }
 
+extern "sysv64" fn helper_drop_range(mut cur: *mut Value, end: *mut Value) {
+    unsafe {
+        while cur < end {
+            drop_slot_fast(cur);
+            cur = cur.add(1);
+        }
+    }
+}
+
 extern "sysv64" fn helper_truthy_slow(ptr: *const Value) -> u32 {
     unsafe { u32::from(super::operations::is_truthy(&*ptr)) }
 }
@@ -1193,14 +1458,40 @@ extern "sysv64" fn helper_read_binding(slot_ptr: *const Value, out: *mut Value) 
     }
 }
 
+#[inline(always)]
+unsafe fn ic_get_leaf_value(
+    rt: &ScriptRuntime,
+    heap: &Heap,
+    ic: &PropIc,
+    recv: &Value,
+    key_ptr: *const JsStr,
+) -> Option<Value> {
+    if let Some(val) = rt.jit_ic_get_value_only(heap, recv, ic) {
+        return Some(val);
+    }
+    let key: &str = unsafe { &*key_ptr };
+    let handle = match recv {
+        Value::Object(h) => h,
+        Value::Element(e) => &e.object,
+        _ => return None,
+    };
+    let obj = unsafe { heap.object_ref(handle)? };
+    let val = obj.own_data_or_missing(heap, key)?;
+    if !ic.is_megamorphic() {
+        obj.record_get_ic_fast(heap, key, ic);
+    }
+    Some(val)
+}
+
 extern "sysv64" fn helper_ic_get_leaf_replace(
     rt: *const ScriptRuntime,
     heap: *const Heap,
     ic: *const PropIc,
     slot: *mut Value,
+    key_ptr: *const JsStr,
 ) -> u32 {
     unsafe {
-        let Some(val) = (*rt).jit_ic_get_value_only(&*heap, &*slot, &*ic) else {
+        let Some(val) = ic_get_leaf_value(&*rt, &*heap, &*ic, &*slot, key_ptr) else {
             return 0;
         };
         let old = std::mem::replace(&mut *slot, val);
@@ -1215,9 +1506,10 @@ extern "sysv64" fn helper_ic_get_leaf_push(
     ic: *const PropIc,
     recv: *const Value,
     out: *mut Value,
+    key_ptr: *const JsStr,
 ) -> u32 {
     unsafe {
-        let Some(val) = (*rt).jit_ic_get_value_only(&*heap, &*recv, &*ic) else {
+        let Some(val) = ic_get_leaf_value(&*rt, &*heap, &*ic, &*recv, key_ptr) else {
             return 0;
         };
         std::ptr::write(out, val);
@@ -1231,9 +1523,10 @@ extern "sysv64" fn helper_ic_get_leaf_method(
     ic: *const PropIc,
     recv: *const Value,
     out: *mut Value,
+    key_ptr: *const JsStr,
 ) -> u32 {
     unsafe {
-        let Some(val) = (*rt).jit_ic_get_value_only(&*heap, &*recv, &*ic) else {
+        let Some(val) = ic_get_leaf_value(&*rt, &*heap, &*ic, &*recv, key_ptr) else {
             return 0;
         };
         std::ptr::write(out, (*recv).clone());
@@ -1541,15 +1834,11 @@ extern "sysv64" fn helper_define_field(
     }
 }
 
-extern "sysv64" fn helper_closure(
-    rt: *mut ScriptRuntime,
-    heap: *const Heap,
-    top: usize,
-    child_idx: u32,
-    out: *mut Value,
-) {
+extern "sysv64" fn helper_closure(run: *mut JitRun, child_idx: u32, out: *mut Value) {
     unsafe {
-        let val = (*rt).jit_make_closure(&*heap, top, child_idx);
+        ensure_materialized(run);
+        let ctx = &(*run).ctx;
+        let val = (*ctx.rt).jit_make_closure(&*ctx.heap, ctx.top, child_idx);
         std::ptr::write(out, val);
     }
 }
@@ -1571,7 +1860,7 @@ extern "sysv64" fn helper_get_global_leaf(
 }
 
 extern "sysv64" fn helper_init_this_slot(
-    rt: *const ScriptRuntime,
+    _rt: *const ScriptRuntime,
     ctx: *const JitCtx,
     slot: u32,
 ) -> u32 {
@@ -1581,7 +1870,7 @@ extern "sysv64" fn helper_init_this_slot(
         if ptr.is_null() || idx >= (*ctx).scope_lens[0] {
             return 0;
         }
-        let this_val = (&*rt).frames.get_unchecked((*ctx).top).this.clone();
+        let this_val = (*(*ctx).this_ptr).clone();
         let dst = ptr.add(idx);
         let old = std::ptr::replace(dst, this_val);
         old.fast_drop();
@@ -1599,53 +1888,62 @@ extern "sysv64" fn helper_typeof_leaf(rt: *const ScriptRuntime, slot: *mut Value
 }
 
 extern "sysv64" fn helper_push_handler(
-    rt: *mut ScriptRuntime,
-    top: usize,
+    run: *mut JitRun,
     sp_offset: usize,
     catch: u32,
     finally: u32,
 ) {
     unsafe {
-        (*rt).jit_push_handler(top, sp_offset, catch, finally);
+        ensure_materialized(run);
+        let ctx = &(*run).ctx;
+        (*ctx.rt).jit_push_handler(ctx.top, sp_offset, catch, finally);
     }
 }
 
-extern "sysv64" fn helper_pop_handler(rt: *mut ScriptRuntime, top: usize) {
+extern "sysv64" fn helper_pop_handler(run: *mut JitRun) {
     unsafe {
-        (*rt).jit_pop_handler(top);
+        ensure_materialized(run);
+        let ctx = &(*run).ctx;
+        (*ctx.rt).jit_pop_handler(ctx.top);
     }
 }
 
-extern "sysv64" fn helper_completion_normal(rt: *mut ScriptRuntime) {
+extern "sysv64" fn helper_completion_normal(run: *mut JitRun) {
     unsafe {
-        (*rt).jit_completion_normal();
+        ensure_materialized(run);
+        (*(*run).ctx.rt).jit_completion_normal();
     }
 }
 
-extern "sysv64" fn helper_chain_start(rt: *mut ScriptRuntime, top: usize, sp_offset: usize) {
+extern "sysv64" fn helper_chain_start(run: *mut JitRun, sp_offset: usize) {
     unsafe {
-        (*rt).jit_chain_start(top, sp_offset);
+        ensure_materialized(run);
+        let ctx = &(*run).ctx;
+        (*ctx.rt).jit_chain_start(ctx.top, sp_offset);
     }
 }
 
-extern "sysv64" fn helper_chain_end(rt: *mut ScriptRuntime, top: usize) {
+extern "sysv64" fn helper_chain_end(run: *mut JitRun) {
     unsafe {
-        (*rt).jit_chain_end(top);
+        ensure_materialized(run);
+        let ctx = &(*run).ctx;
+        (*ctx.rt).jit_chain_end(ctx.top);
     }
 }
 
-extern "sysv64" fn helper_args_iter(rt: *mut ScriptRuntime, slot: *mut Value) {
+extern "sysv64" fn helper_args_iter(run: *mut JitRun, slot: *mut Value) {
     unsafe {
-        (*rt).jit_args_iter(&mut *slot);
+        ensure_materialized(run);
+        (*(*run).ctx.rt).jit_args_iter(&mut *slot);
     }
 }
 
-extern "sysv64" fn helper_get_iter_leaf(
-    rt: *mut ScriptRuntime,
-    heap: *const Heap,
-    slot: *mut Value,
-) -> u32 {
-    unsafe { u32::from((*rt).jit_get_iter_fast(&*heap, &mut *slot)) }
+extern "sysv64" fn helper_get_iter_leaf(run: *mut JitRun, slot: *mut Value) -> u32 {
+    unsafe {
+        ensure_materialized(run);
+        let ctx = &(*run).ctx;
+        u32::from((*ctx.rt).jit_get_iter_fast(&*ctx.heap, &mut *slot))
+    }
 }
 
 extern "sysv64" fn helper_iter_value_leaf(
@@ -1959,6 +2257,7 @@ extern "sysv64" fn helper_template_concat(src: *mut Value, count: u32, out: *mut
 
 extern "sysv64" fn helper_push_scope(run: *mut JitRun, block: u32, is_var: u32) {
     unsafe {
+        ensure_materialized(run);
         let ctx = &mut (*run).ctx;
         let rt = &mut *ctx.rt;
         let heap = &*ctx.heap;
@@ -1991,6 +2290,7 @@ extern "sysv64" fn helper_push_scope(run: *mut JitRun, block: u32, is_var: u32) 
 
 extern "sysv64" fn helper_pop_scope(run: *mut JitRun) {
     unsafe {
+        ensure_materialized(run);
         let ctx = &mut (*run).ctx;
         let rt = &mut *ctx.rt;
         let heap = &*ctx.heap;
@@ -2023,6 +2323,7 @@ extern "sysv64" fn helper_pop_scope(run: *mut JitRun) {
 
 extern "sysv64" fn helper_clone_scope(run: *mut JitRun) {
     unsafe {
+        ensure_materialized(run);
         let ctx = &mut (*run).ctx;
         let rt = &mut *ctx.rt;
         let heap = &*ctx.heap;
@@ -2060,8 +2361,12 @@ extern "sysv64" fn helper_uninitialize(ctx: *mut JitCtx, index: u32, count: u32)
     }
 }
 
-extern "sysv64" fn helper_end_finally_normal(rt: *mut ScriptRuntime, top: usize) -> u32 {
-    unsafe { u32::from((*rt).jit_end_finally_normal(top)) }
+extern "sysv64" fn helper_end_finally_normal(run: *mut JitRun) -> u32 {
+    unsafe {
+        ensure_materialized(run);
+        let ctx = &(*run).ctx;
+        u32::from((*ctx.rt).jit_end_finally_normal(ctx.top))
+    }
 }
 
 extern "sysv64" fn helper_safepoint(run: *mut JitRun, pc: usize) -> u32 {
@@ -3183,7 +3488,7 @@ unsafe fn try_fast_leaf_native(
 }
 
 #[inline(never)]
-unsafe fn helper_call_native(
+extern "sysv64" fn helper_call_native(
     run: *mut JitRun,
     count: u32,
     method: u32,
@@ -3265,9 +3570,14 @@ unsafe fn helper_call_native(
                         new_count
                     };
                     return match kind {
-                        FastCallTarget::Js => {
-                            helper_call(run, new_count as u32, 1, next_pc, return_target)
-                        }
+                        FastCallTarget::Js => helper_call(
+                            run,
+                            new_count as u32,
+                            1,
+                            next_pc,
+                            return_target,
+                            std::ptr::null_mut(),
+                        ),
                         FastCallTarget::Native(target_native) => helper_call_native(
                             run,
                             new_count as u32,
@@ -3449,15 +3759,13 @@ unsafe fn helper_call_scoped(
                         } else {
                             Value::Undefined
                         };
-                        let old = std::mem::replace(slots.get_unchecked_mut(*slot as usize), arg);
-                        old.fast_drop();
+                        let dst = slots.as_mut_ptr().add(*slot as usize);
+                        drop_slot_fast(dst);
+                        std::ptr::write(dst, arg);
                     }
                 }
                 for i in arg_start..(arg_start + count_usize) {
-                    let slot = stack_ptr.add(i);
-                    if !(*slot).is_copy() {
-                        drop_value_slow(std::ptr::read(slot));
-                    }
+                    drop_slot_fast(stack_ptr.add(i));
                 }
             }
             let cap_slots =
@@ -3543,6 +3851,7 @@ unsafe fn helper_call_scoped(
         ctx.regs = ctx.stack_ptr.add(arg_start);
         ctx.this_ptr = &rt.frames.get_unchecked(new_top).this as *const Value;
         ctx.next_target = entry_target;
+        ctx.fast_limit = compute_fast_limit(rt);
         if max_scope_depth > 0 {
             let needed = (max_scope_depth as usize).min(SCOPE_CACHE_DEPTH);
             if parent_raw != 0
@@ -3577,6 +3886,136 @@ unsafe fn helper_call_scoped(
     }
 }
 
+#[inline(always)]
+unsafe fn populate_call_ic_js(
+    call_ic: *mut CallIc,
+    callee_handle: u64,
+    entry_target: *const u8,
+    closure: &Closure,
+    count_usize: usize,
+    is_method: bool,
+    bound_this: Option<&Value>,
+) {
+    if call_ic.is_null()
+        || count_usize > closure.code.param_slots.len()
+        || closure.code.registers > 255
+        || closure.code.max_pushes > 4095
+    {
+        return;
+    }
+    let (flags, bound_bits) = if let Some(bt) = bound_this {
+        if !bt.is_copy() {
+            return;
+        }
+        (CALL_IC_FLAG_BOUND_THIS, copy_value_bits(bt))
+    } else if closure.code.uses_lexical_this {
+        let lex = closure.lexical_this().unwrap_or(Value::Undefined);
+        if !lex.is_copy() {
+            return;
+        }
+        let bits = copy_value_bits(&lex);
+        lex.fast_drop();
+        (CALL_IC_FLAG_BOUND_THIS, bits)
+    } else if is_method || closure.code.strict_or_arrow {
+        (
+            if closure.code.strict_or_arrow {
+                CALL_IC_FLAG_STRICT
+            } else {
+                0
+            },
+            [0; 2],
+        )
+    } else {
+        return;
+    };
+    unsafe {
+        let ic = &mut *call_ic;
+        ic.callee_handle = callee_handle;
+        ic.target_ptr = entry_target;
+        ic.scope_raw = scope_raw(&closure.scope);
+        ic.reg_count = closure.code.registers;
+        ic.max_pushes = closure.code.max_pushes as u16;
+        ic.max_scope_depth = closure.code.max_scope_depth;
+        ic.flags = flags;
+        ic.bound_this = bound_bits;
+        ic.kind = CALL_IC_FAST_JS;
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn push_fast_frame_rust(
+    ctx: &mut JitCtx,
+    arg_start: usize,
+    return_base: usize,
+    count_usize: usize,
+    param_count: usize,
+    reg_count: usize,
+    max_pushes: usize,
+    entry_target: *const u8,
+    this: Value,
+    next_pc: usize,
+    return_target: *const u8,
+) -> u32 {
+    unsafe {
+        let stack_ptr = ctx.stack_ptr;
+        let keep = count_usize.min(param_count);
+        if count_usize > keep {
+            for i in (arg_start + keep)..(arg_start + count_usize) {
+                drop_slot_fast(stack_ptr.add(i));
+            }
+        }
+        let new_len = arg_start + reg_count;
+        fill_undefined_fast(
+            stack_ptr.add(arg_start + keep),
+            new_len - (arg_start + keep),
+        );
+        let depth = ctx.fast_depth as usize;
+        let ff = &mut *ctx.fast_frames.add(depth);
+        ctx.fast_depth = (depth + 1) as u32;
+        std::ptr::write(&mut ff.callee_this, this);
+        ff.caller_return_target = return_target;
+        ff.caller_return_base = stack_ptr.add(return_base);
+        ff.caller_regs = ctx.regs;
+        ff.caller_this_ptr = ctx.this_ptr;
+        ff.callee_regs = stack_ptr.add(arg_start);
+        ff.caller_next_pc = next_pc as u32;
+        ff.caller_max_pushes = ctx.max_pushes as u32;
+        ctx.max_pushes = max_pushes;
+        ctx.stack_safe_limit = ctx.stack_end.sub(max_pushes);
+        ctx.sp = stack_ptr.add(new_len);
+        ctx.regs = stack_ptr.add(arg_start);
+        ctx.this_ptr = &ff.callee_this as *const Value;
+        ctx.next_target = entry_target;
+        STATUS_DISPATCH_NEXT
+    }
+}
+
+#[inline(always)]
+unsafe fn pop_fast_frame_after_leaf(ctx: &mut JitCtx) -> u32 {
+    unsafe {
+        let drop_end = ctx.sp.sub(1);
+        let ret_val = std::ptr::read(drop_end);
+        let depth = ctx.fast_depth as usize - 1;
+        ctx.fast_depth = depth as u32;
+        let ff = &mut *ctx.fast_frames.add(depth);
+        let mut cur = ff.callee_regs;
+        while cur < drop_end {
+            drop_slot_fast(cur);
+            cur = cur.add(1);
+        }
+        std::ptr::replace(&mut ff.callee_this, Value::Undefined).fast_drop();
+        std::ptr::write(ff.caller_return_base, ret_val);
+        ctx.sp = ff.caller_return_base.add(1);
+        ctx.regs = ff.caller_regs;
+        ctx.this_ptr = ff.caller_this_ptr;
+        ctx.max_pushes = ff.caller_max_pushes as usize;
+        ctx.stack_safe_limit = ctx.stack_end.sub(ctx.max_pushes);
+        ctx.next_target = ff.caller_return_target;
+        STATUS_DISPATCH_NEXT
+    }
+}
+
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 unsafe fn helper_call_bound(
@@ -3588,46 +4027,118 @@ unsafe fn helper_call_bound(
     arg_start: usize,
     callee_at: usize,
     return_base: usize,
+    call_ic: *mut CallIc,
 ) -> u32 {
     unsafe {
         let ctx = &mut (*run).ctx;
-        let rt = &mut *ctx.rt;
         let heap = &*ctx.heap;
         let count_usize = count as usize;
         let is_method = method != 0;
-        let resolved = match &*ctx.stack_ptr.add(callee_at) {
-            Value::Object(obj) => heap.object_ref(obj).and_then(|borrowed| {
-                let ObjectClass::Bound(bound) = &borrowed.class else {
-                    return None;
-                };
-                if !bound.arguments.is_empty() {
-                    return None;
+        let stack_ptr = ctx.stack_ptr;
+        let resolved = match &*stack_ptr.add(callee_at) {
+            Value::Object(obj) => {
+                let callee_bits = obj.raw_bits();
+                if let Some(borrowed) = heap.object_ref(obj)
+                    && let ObjectClass::Bound(bound) = &borrowed.class
+                    && bound.arguments.is_empty()
+                    && let Value::Object(target_h) = &bound.target
+                    && let Some(target_obj) = heap.object_ref(target_h)
+                    && let ObjectClass::Function(closure) = &target_obj.class
+                    && closure.code.fast_call != 0
+                    && let Some(jit) = closure.code.jit_code.get().and_then(Option::as_ref)
+                {
+                    let fast_call = closure.code.fast_call;
+                    let entry_target = jit.target(closure.code.entry);
+                    if fast_call == 1 {
+                        let this = if closure.code.uses_lexical_this {
+                            closure.lexical_this().unwrap_or(Value::Undefined)
+                        } else if closure.code.strict_or_arrow
+                            || !matches!(bound.this, Value::Undefined | Value::Null)
+                        {
+                            bound.this.clone()
+                        } else {
+                            Value::Window
+                        };
+                        populate_call_ic_js(
+                            call_ic,
+                            callee_bits,
+                            entry_target,
+                            closure,
+                            count_usize,
+                            is_method,
+                            Some(&this),
+                        );
+                        let reg_count = closure.code.registers as usize;
+                        let max_pushes = closure.code.max_pushes as usize;
+                        let max_scope_depth = closure.code.max_scope_depth;
+                        let new_scope_raw = scope_raw(&closure.scope);
+                        let scope_ok = max_scope_depth == 0
+                            || (new_scope_raw != 0
+                                && ctx.cached_scope_raw == new_scope_raw
+                                && ctx.cached_scope_depth >= max_scope_depth);
+                        let cap_slots = (ctx.stack_end as usize - stack_ptr as usize)
+                            / std::mem::size_of::<Value>();
+                        if ctx.fast_depth < ctx.fast_limit
+                            && scope_ok
+                            && arg_start + reg_count + max_pushes <= cap_slots
+                        {
+                            if is_method {
+                                let old =
+                                    std::ptr::replace(stack_ptr.add(return_base), Value::Undefined);
+                                old.fast_drop();
+                            }
+                            return push_fast_frame_rust(
+                                ctx,
+                                arg_start,
+                                return_base,
+                                count_usize,
+                                closure.code.param_slots.len(),
+                                reg_count,
+                                max_pushes,
+                                entry_target,
+                                this,
+                                next_pc,
+                                return_target,
+                            );
+                        }
+                        Some((
+                            fast_call,
+                            entry_target,
+                            closure.clone(),
+                            bound.target.clone(),
+                            this,
+                        ))
+                    } else {
+                        let this = if closure.code.uses_lexical_this {
+                            closure.lexical_this().unwrap_or(Value::Undefined)
+                        } else if closure.code.strict_or_arrow
+                            || !matches!(bound.this, Value::Undefined | Value::Null)
+                        {
+                            bound.this.clone()
+                        } else {
+                            Value::Window
+                        };
+                        Some((
+                            fast_call,
+                            entry_target,
+                            closure.clone(),
+                            bound.target.clone(),
+                            this,
+                        ))
+                    }
+                } else {
+                    None
                 }
-                let Value::Object(target_h) = &bound.target else {
-                    return None;
-                };
-                let target_obj = heap.object_ref(target_h)?;
-                let ObjectClass::Function(closure) = &target_obj.class else {
-                    return None;
-                };
-                let fast_call = closure.code.fast_call;
-                if fast_call == 0 {
-                    return None;
-                }
-                let jit = closure.code.jit_code.get().and_then(Option::as_ref)?;
-                Some((
-                    fast_call,
-                    jit.target(closure.code.entry),
-                    closure.clone(),
-                    bound.target.clone(),
-                    bound.this.clone(),
-                ))
-            }),
+            }
             _ => None,
         };
-        let Some((fast_call, entry_target, closure, target_val, bound_this)) = resolved else {
+        let Some((fast_call, entry_target, closure, target_val, this)) = resolved else {
             return helper_call_slow(run, count, method, next_pc, return_target);
         };
+        ensure_materialized(run);
+        let ctx = &mut (*run).ctx;
+        let rt = &mut *ctx.rt;
+        let heap = &*ctx.heap;
         let code = closure.code.clone();
         rt.frames.get_unchecked_mut(ctx.top).pc = next_pc;
         std::ptr::write(ctx.stack_ptr.add(callee_at), target_val);
@@ -3635,14 +4146,6 @@ unsafe fn helper_call_bound(
             let old = std::ptr::replace(ctx.stack_ptr.add(return_base), Value::Undefined);
             old.fast_drop();
         }
-        let this = if code.uses_lexical_this {
-            bound_this.fast_drop();
-            closure.lexical_this().unwrap_or(Value::Undefined)
-        } else if code.strict_or_arrow || !matches!(bound_this, Value::Undefined | Value::Null) {
-            bound_this
-        } else {
-            Value::Window
-        };
         let handler_base = rt.vm_handlers.len() as u32;
         let chain_base = rt.vm_chains.len() as u32;
         let pending_base = rt.vm_pending.len() as u32;
@@ -3655,10 +4158,7 @@ unsafe fn helper_call_bound(
             let keep = count_usize.min(code.param_slots.len());
             if count_usize > keep {
                 for i in (arg_start + keep)..(arg_start + count_usize) {
-                    let slot = ctx.stack_ptr.add(i);
-                    if !(*slot).is_copy() {
-                        drop_value_slow(std::ptr::read(slot));
-                    }
+                    drop_slot_fast(ctx.stack_ptr.add(i));
                 }
             }
             let new_len = arg_start + reg_count;
@@ -3713,6 +4213,7 @@ unsafe fn helper_call_bound(
             ctx.regs = ctx.stack_ptr.add(arg_start);
             ctx.this_ptr = &rt.frames.get_unchecked(new_top).this as *const Value;
             ctx.next_target = entry_target;
+            ctx.fast_limit = compute_fast_limit(rt);
             if max_scope_depth > 0
                 && (new_scope_raw == 0
                     || ctx.cached_scope_raw != new_scope_raw
@@ -3755,6 +4256,7 @@ extern "sysv64" fn helper_call(
     method: u32,
     next_pc: usize,
     return_target: *const u8,
+    call_ic: *mut CallIc,
 ) -> u32 {
     unsafe {
         let ctx = &mut (*run).ctx;
@@ -3768,7 +4270,7 @@ extern "sysv64" fn helper_call(
             (count_usize + 1 + usize::from(is_method)) * std::mem::size_of::<Value>();
         // fused zero-sync fast path for plain JIT-to-JIT JS calls
         if rt.extra_realms.is_empty()
-            && rt.frames.len() < MAX_FRAMES
+            && rt.frames.len() + (ctx.fast_depth as usize) < MAX_FRAMES
             && (sp as usize - stack_ptr as usize) >= needed_bytes
         {
             let arg_start_ptr = sp.sub(count_usize);
@@ -3782,7 +4284,19 @@ extern "sysv64" fn helper_call(
                                 && let Some(jit) =
                                     closure.code.jit_code.get().and_then(Option::as_ref)
                             {
-                                (fast_call, jit.target(closure.code.entry), closure.clone())
+                                let entry_target = jit.target(closure.code.entry);
+                                if fast_call == 1 {
+                                    populate_call_ic_js(
+                                        call_ic,
+                                        obj.raw_bits(),
+                                        entry_target,
+                                        closure,
+                                        count_usize,
+                                        is_method,
+                                        None,
+                                    );
+                                }
+                                (fast_call, entry_target, closure.clone())
                             } else {
                                 return helper_call_slow(
                                     run,
@@ -3795,6 +4309,12 @@ extern "sysv64" fn helper_call(
                         }
                         ObjectClass::Native(native) => {
                             let native_ptr = native.as_ref() as *const Native;
+                            if !call_ic.is_null() {
+                                let ic = &mut *call_ic;
+                                ic.callee_handle = obj.raw_bits();
+                                ic.target_ptr = native_ptr as *const u8;
+                                ic.kind = CALL_IC_NATIVE;
+                            }
                             return helper_call_native(
                                 run,
                                 count,
@@ -3818,6 +4338,7 @@ extern "sysv64" fn helper_call(
                                 arg_start,
                                 callee_at,
                                 return_base,
+                                call_ic,
                             );
                         }
                         _ => {
@@ -3842,6 +4363,10 @@ extern "sysv64" fn helper_call(
                     return helper_call_slow(run, count, method, next_pc, return_target);
                 }
             };
+            ensure_materialized(run);
+            let ctx = &mut (*run).ctx;
+            let rt = &mut *ctx.rt;
+            let heap = &*ctx.heap;
             let arg_start =
                 (arg_start_ptr as usize - stack_ptr as usize) / std::mem::size_of::<Value>();
             let return_base = arg_start - 1 - usize::from(is_method);
@@ -3872,10 +4397,7 @@ extern "sysv64" fn helper_call(
                 let keep = count_usize.min(code.param_slots.len());
                 if count_usize > keep {
                     for i in (arg_start + keep)..(arg_start + count_usize) {
-                        let slot = stack_ptr.add(i);
-                        if !(*slot).is_copy() {
-                            drop_value_slow(std::ptr::read(slot));
-                        }
+                        drop_slot_fast(stack_ptr.add(i));
                     }
                 }
                 let new_len = arg_start + reg_count;
@@ -3928,6 +4450,7 @@ extern "sysv64" fn helper_call(
                 ctx.regs = base_ptr.add(arg_start);
                 ctx.this_ptr = &rt.frames.get_unchecked(new_top).this as *const Value;
                 ctx.next_target = entry_target;
+                ctx.fast_limit = compute_fast_limit(rt);
                 if max_scope_depth > 0
                     && (new_scope_raw == 0
                         || ctx.cached_scope_raw != new_scope_raw
@@ -4092,6 +4615,171 @@ unsafe fn helper_tail_call_slow(run: *mut JitRun, count_usize: usize, try_plain:
     }
 }
 
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg_attr(debug_assertions, inline(never))]
+unsafe fn try_tail_call_fast_frame(ctx: &mut JitCtx, count_usize: usize) -> Option<u32> {
+    unsafe {
+        let heap = &*ctx.heap;
+        let stack_ptr = ctx.stack_ptr;
+        let sp = ctx.sp;
+        let needed_bytes = (count_usize + 2) * std::mem::size_of::<Value>();
+        if (sp as usize - stack_ptr as usize) < needed_bytes {
+            return None;
+        }
+        let arg_start_ptr = sp.sub(count_usize);
+        let callee_ptr = arg_start_ptr.sub(1);
+        let this_ptr_slot = callee_ptr.sub(1);
+        let fast_idx = ctx.fast_depth as usize - 1;
+        let ff_ptr = ctx.fast_frames.add(fast_idx);
+        let caller_ret_base = (*ff_ptr).caller_return_base;
+        match &*callee_ptr {
+            Value::Object(obj) => {
+                if let Some(borrowed) = heap.object_ref(obj) {
+                    match &borrowed.class {
+                        ObjectClass::Function(closure)
+                            if closure.code.fast_call == 1
+                                && let Some(jit) =
+                                    closure.code.jit_code.get().and_then(Option::as_ref) =>
+                        {
+                            let entry_target = jit.target(closure.code.entry);
+                            let reg_count = closure.code.registers as usize;
+                            let max_pushes = closure.code.max_pushes as usize;
+                            let max_scope_depth = closure.code.max_scope_depth;
+                            let new_scope_raw = scope_raw(&closure.scope);
+                            let scope_ok = max_scope_depth == 0
+                                || (new_scope_raw != 0
+                                    && ctx.cached_scope_raw == new_scope_raw
+                                    && ctx.cached_scope_depth >= max_scope_depth);
+                            let new_regs = caller_ret_base.add(1);
+                            let new_sp = new_regs.add(reg_count);
+                            if scope_ok
+                                && (ctx.stack_end as usize)
+                                    >= (new_sp as usize) + max_pushes * std::mem::size_of::<Value>()
+                            {
+                                let raw_this = std::ptr::replace(this_ptr_slot, Value::Undefined);
+                                let new_this = if closure.code.uses_lexical_this {
+                                    raw_this.fast_drop();
+                                    closure.lexical_this().unwrap_or(Value::Undefined)
+                                } else if closure.code.strict_or_arrow
+                                    || !matches!(raw_this, Value::Undefined | Value::Null)
+                                {
+                                    raw_this
+                                } else {
+                                    Value::Window
+                                };
+                                let keep = count_usize.min(closure.code.param_slots.len());
+                                let callee_val = Value::Object(obj.clone());
+                                let ff = &mut *ff_ptr;
+                                let mut cur = ff.callee_regs;
+                                while cur < this_ptr_slot {
+                                    drop_slot_fast(cur);
+                                    cur = cur.add(1);
+                                }
+                                if count_usize > keep {
+                                    for i in keep..count_usize {
+                                        drop_slot_fast(arg_start_ptr.add(i));
+                                    }
+                                }
+                                std::ptr::replace(&mut ff.callee_this, new_this).fast_drop();
+                                std::ptr::write(caller_ret_base, callee_val);
+                                if keep > 0 {
+                                    std::ptr::copy(arg_start_ptr, new_regs, keep);
+                                }
+                                fill_undefined_fast(new_regs.add(keep), reg_count - keep);
+                                ff.callee_regs = new_regs;
+                                ctx.regs = new_regs;
+                                ctx.sp = new_sp;
+                                ctx.this_ptr = &ff.callee_this as *const Value;
+                                ctx.max_pushes = max_pushes;
+                                ctx.stack_safe_limit = ctx.stack_end.sub(max_pushes);
+                                ctx.next_target = entry_target;
+                                return Some(STATUS_DISPATCH_NEXT);
+                            }
+                        }
+                        ObjectClass::Bound(bound)
+                            if bound.arguments.is_empty()
+                                && let Value::Object(target_h) = &bound.target
+                                && let Some(target_obj) = heap.object_ref(target_h)
+                                && let ObjectClass::Function(closure) = &target_obj.class
+                                && closure.code.fast_call == 1
+                                && let Some(jit) =
+                                    closure.code.jit_code.get().and_then(Option::as_ref) =>
+                        {
+                            let entry_target = jit.target(closure.code.entry);
+                            let reg_count = closure.code.registers as usize;
+                            let max_pushes = closure.code.max_pushes as usize;
+                            let max_scope_depth = closure.code.max_scope_depth;
+                            let new_scope_raw = scope_raw(&closure.scope);
+                            let scope_ok = max_scope_depth == 0
+                                || (new_scope_raw != 0
+                                    && ctx.cached_scope_raw == new_scope_raw
+                                    && ctx.cached_scope_depth >= max_scope_depth);
+                            let new_regs = caller_ret_base.add(1);
+                            let new_sp = new_regs.add(reg_count);
+                            if scope_ok
+                                && (ctx.stack_end as usize)
+                                    >= (new_sp as usize) + max_pushes * std::mem::size_of::<Value>()
+                            {
+                                let new_this = if closure.code.uses_lexical_this {
+                                    closure.lexical_this().unwrap_or(Value::Undefined)
+                                } else if closure.code.strict_or_arrow
+                                    || !matches!(bound.this, Value::Undefined | Value::Null)
+                                {
+                                    bound.this.clone()
+                                } else {
+                                    Value::Window
+                                };
+                                std::ptr::replace(this_ptr_slot, Value::Undefined).fast_drop();
+                                let keep = count_usize.min(closure.code.param_slots.len());
+                                let callee_val = Value::Object(obj.clone());
+                                let ff = &mut *ff_ptr;
+                                let mut cur = ff.callee_regs;
+                                while cur < this_ptr_slot {
+                                    drop_slot_fast(cur);
+                                    cur = cur.add(1);
+                                }
+                                if count_usize > keep {
+                                    for i in keep..count_usize {
+                                        drop_slot_fast(arg_start_ptr.add(i));
+                                    }
+                                }
+                                std::ptr::replace(&mut ff.callee_this, new_this).fast_drop();
+                                std::ptr::write(caller_ret_base, callee_val);
+                                if keep > 0 {
+                                    std::ptr::copy(arg_start_ptr, new_regs, keep);
+                                }
+                                fill_undefined_fast(new_regs.add(keep), reg_count - keep);
+                                ff.callee_regs = new_regs;
+                                ctx.regs = new_regs;
+                                ctx.sp = new_sp;
+                                ctx.this_ptr = &ff.callee_this as *const Value;
+                                ctx.max_pushes = max_pushes;
+                                ctx.stack_safe_limit = ctx.stack_end.sub(max_pushes);
+                                ctx.next_target = entry_target;
+                                return Some(STATUS_DISPATCH_NEXT);
+                            }
+                        }
+                        ObjectClass::Native(native) => {
+                            let native_ptr = native.as_ref() as *const Native;
+                            if try_fast_leaf_native(ctx, heap, count_usize, true, native_ptr) {
+                                return Some(pop_fast_frame_after_leaf(ctx));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Value::Builtin(_)
+                if try_fast_leaf_native(ctx, heap, count_usize, true, std::ptr::null()) =>
+            {
+                return Some(pop_fast_frame_after_leaf(ctx));
+            }
+            _ => {}
+        }
+        None
+    }
+}
+
 extern "sysv64" fn helper_tail_call(
     run: *mut JitRun,
     count: u32,
@@ -4099,6 +4787,14 @@ extern "sysv64" fn helper_tail_call(
     return_target: *const u8,
 ) -> u32 {
     unsafe {
+        let ctx = &mut (*run).ctx;
+        let count_usize = count as usize;
+        if ctx.fast_depth > 0
+            && let Some(status) = try_tail_call_fast_frame(ctx, count_usize)
+        {
+            return status;
+        }
+        ensure_materialized(run);
         let ctx = &mut (*run).ctx;
         let rt = &mut *ctx.rt;
         let heap = &*ctx.heap;
@@ -4109,9 +4805,15 @@ extern "sysv64" fn helper_tail_call(
             && (frame.flags & FLAG_CALLBACK_REUSE) == 0
             && rt.vm_handlers.len() == frame.handler_base as usize;
         if !eligible {
-            return helper_call(run, count, 1, op_pc + 1, return_target);
+            return helper_call(
+                run,
+                count,
+                1,
+                op_pc + 1,
+                return_target,
+                std::ptr::null_mut(),
+            );
         }
-        let count_usize = count as usize;
         let stack_ptr = ctx.stack_ptr;
         let sp = ctx.sp;
         let needed_bytes = (count_usize + 2) * std::mem::size_of::<Value>();
@@ -4236,9 +4938,7 @@ extern "sysv64" fn helper_tail_call(
                 let mut cur = stack_ptr.add(saved_return_base);
                 let dead_end = stack_ptr.add(this_at);
                 while cur < dead_end {
-                    if !(*cur).is_copy() {
-                        drop_value_slow(std::ptr::read(cur));
-                    }
+                    drop_slot_fast(cur);
                     cur = cur.add(1);
                 }
                 let code = closure.code.clone();
@@ -4260,10 +4960,7 @@ extern "sysv64" fn helper_tail_call(
                     let keep = count_usize.min(code.param_slots.len());
                     if count_usize > keep {
                         for i in (arg_start + keep)..(arg_start + count_usize) {
-                            let slot = stack_ptr.add(i);
-                            if !(*slot).is_copy() {
-                                drop_value_slow(std::ptr::read(slot));
-                            }
+                            drop_slot_fast(stack_ptr.add(i));
                         }
                     }
                     std::ptr::write(stack_ptr.add(saved_return_base), callee_val);
@@ -4350,16 +5047,13 @@ extern "sysv64" fn helper_tail_call(
                                 } else {
                                     Value::Undefined
                                 };
-                                let old =
-                                    std::mem::replace(slots.get_unchecked_mut(*slot as usize), arg);
-                                old.fast_drop();
+                                let dst = slots.as_mut_ptr().add(*slot as usize);
+                                drop_slot_fast(dst);
+                                std::ptr::write(dst, arg);
                             }
                         }
                         for i in arg_start..(arg_start + count_usize) {
-                            let slot = stack_ptr.add(i);
-                            if !(*slot).is_copy() {
-                                drop_value_slow(std::ptr::read(slot));
-                            }
+                            drop_slot_fast(stack_ptr.add(i));
                         }
                     }
                     std::ptr::write(stack_ptr.add(saved_return_base), callee_val);
@@ -4592,6 +5286,7 @@ unsafe fn helper_return_slow(run: *mut JitRun, next_pc: usize) -> u32 {
 
 extern "sysv64" fn helper_return(run: *mut JitRun, next_pc: usize) -> u32 {
     unsafe {
+        ensure_materialized(run);
         let ctx = &mut (*run).ctx;
         let rt = &mut *ctx.rt;
         let top = ctx.top;
@@ -4668,6 +5363,7 @@ extern "sysv64" fn helper_return(run: *mut JitRun, next_pc: usize) -> u32 {
             ctx.regs = base_ptr.add(reg_base);
             ctx.this_ptr = &rt.frames.get_unchecked(new_top).this as *const Value;
             ctx.next_target = return_target;
+            ctx.fast_limit = compute_fast_limit(rt);
             if max_scope_depth > 0
                 && (caller_scope_raw == 0
                     || ctx.cached_scope_raw != caller_scope_raw
@@ -4702,7 +5398,8 @@ extern "sysv64" fn helper_ic_getter(
             return STATUS_FALLBACK;
         }
         let rt = &mut *ctx.rt;
-        if !rt.extra_realms.is_empty() || rt.frames.len() >= MAX_FRAMES {
+        if !rt.extra_realms.is_empty() || rt.frames.len() + (ctx.fast_depth as usize) >= MAX_FRAMES
+        {
             return STATUS_FALLBACK;
         }
         let Value::Object(recv_handle) = &*recv_ptr else {
@@ -4752,14 +5449,9 @@ extern "sysv64" fn helper_ic_getter(
         let Some(jit) = closure.code.jit_code.get().and_then(Option::as_ref) else {
             return STATUS_FALLBACK;
         };
-        let closure = closure.clone();
-        let code = closure.code.clone();
-        let entry_target = jit.target(code.entry);
-        let max_pushes = code.max_pushes as usize;
-        let max_scope_depth = code.max_scope_depth;
-        ctx.steps = next_steps;
-        rt.frames.get_unchecked_mut(ctx.top).pc = next_pc;
-        let sp_len = (ctx.sp as usize - ctx.stack_ptr as usize) / std::mem::size_of::<Value>();
+        let entry_target = jit.target(closure.code.entry);
+        let stack_ptr = ctx.stack_ptr;
+        let sp_len = (ctx.sp as usize - stack_ptr as usize) / std::mem::size_of::<Value>();
         let is_method = matches!(mode, 2 | 4);
         let callee_at = if mode == 0 {
             sp_len - 1
@@ -4769,6 +5461,56 @@ extern "sysv64" fn helper_ic_getter(
             sp_len
         };
         let arg_start = callee_at + 1;
+        if fast_call == 1 {
+            let reg_count = closure.code.registers as usize;
+            let max_pushes = closure.code.max_pushes as usize;
+            let max_scope_depth = closure.code.max_scope_depth;
+            let new_scope_raw = scope_raw(&closure.scope);
+            let scope_ok = max_scope_depth == 0
+                || (new_scope_raw != 0
+                    && ctx.cached_scope_raw == new_scope_raw
+                    && ctx.cached_scope_depth >= max_scope_depth);
+            let cap_slots =
+                (ctx.stack_end as usize - stack_ptr as usize) / std::mem::size_of::<Value>();
+            if ctx.fast_depth < ctx.fast_limit
+                && scope_ok
+                && arg_start + reg_count + max_pushes <= cap_slots
+            {
+                let this_val = if closure.code.uses_lexical_this {
+                    closure.lexical_this().unwrap_or(Value::Undefined)
+                } else {
+                    Value::Object(recv_handle.clone())
+                };
+                ctx.steps = next_steps;
+                if is_method {
+                    std::ptr::write(stack_ptr.add(sp_len), Value::Object(recv_handle));
+                }
+                std::ptr::write(stack_ptr.add(callee_at), getter_val);
+                return push_fast_frame_rust(
+                    ctx,
+                    arg_start,
+                    callee_at,
+                    0,
+                    closure.code.param_slots.len(),
+                    reg_count,
+                    max_pushes,
+                    entry_target,
+                    this_val,
+                    next_pc,
+                    return_target,
+                );
+            }
+        }
+        let closure = closure.clone();
+        let code = closure.code.clone();
+        let max_pushes = code.max_pushes as usize;
+        let max_scope_depth = code.max_scope_depth;
+        ensure_materialized(run);
+        let ctx = &mut (*run).ctx;
+        let rt = &mut *ctx.rt;
+        let heap = &*ctx.heap;
+        ctx.steps = next_steps;
+        rt.frames.get_unchecked_mut(ctx.top).pc = next_pc;
         let handler_base = rt.vm_handlers.len() as u32;
         let chain_base = rt.vm_chains.len() as u32;
         let pending_base = rt.vm_pending.len() as u32;
@@ -4827,6 +5569,7 @@ extern "sysv64" fn helper_ic_getter(
             ctx.regs = ctx.stack_ptr.add(arg_start);
             ctx.this_ptr = &rt.frames.get_unchecked(new_top).this as *const Value;
             ctx.next_target = entry_target;
+            ctx.fast_limit = compute_fast_limit(rt);
             if max_scope_depth > 0
                 && (new_scope_raw == 0
                     || ctx.cached_scope_raw != new_scope_raw
@@ -4988,6 +5731,10 @@ struct Compiler<'a> {
     pc_labels: Vec<usize>,
     epilogue: usize,
     dispatch_next: usize,
+    return_entry: usize,
+    code_has_cleanup: bool,
+    call_ics: Box<[std::cell::UnsafeCell<CallIc>]>,
+    call_ic_next: usize,
     stubs: Vec<Stub>,
     block_start: usize,
 }
@@ -5016,6 +5763,28 @@ enum Stub {
     },
     ReserveHeadroom {
         label: usize,
+        cont: usize,
+    },
+    GetIndexLeaf {
+        label: usize,
+        op_pc: usize,
+        reg_pair: Option<(u16, u16)>,
+        cont: usize,
+    },
+    UninitSlow {
+        label: usize,
+        op_pc: usize,
+        index: u16,
+        count: u16,
+        cont: usize,
+    },
+    CallSlow {
+        check_native: usize,
+        slow_call: usize,
+        count: u32,
+        method: u32,
+        next_pc: usize,
+        call_ic_ptr: *mut CallIc,
         cont: usize,
     },
     GetPropSlow {
@@ -5050,12 +5819,34 @@ impl<'a> Compiler<'a> {
         }
         let epilogue = asm.label();
         let dispatch_next = asm.label();
+        let return_entry = asm.label();
+        let mut call_ic_count = 0usize;
+        let mut code_has_cleanup = false;
+        for op in &code.ops {
+            match op {
+                Op::Call(_) | Op::CallMethod(_) => call_ic_count += 1,
+                Op::PushHandler { .. }
+                | Op::ChainStart
+                | Op::PushScope(_)
+                | Op::PushVarScope(_)
+                | Op::GetIterator(_)
+                | Op::ForInPrepare => code_has_cleanup = true,
+                _ => {}
+            }
+        }
+        let call_ics: Box<[std::cell::UnsafeCell<CallIc>]> = (0..call_ic_count)
+            .map(|_| std::cell::UnsafeCell::new(CallIc::EMPTY))
+            .collect();
         Self {
             code,
             asm,
             pc_labels,
             epilogue,
             dispatch_next,
+            return_entry,
+            code_has_cleanup,
+            call_ics,
+            call_ic_next: 0,
             stubs: Vec::new(),
             block_start: 0,
         }
@@ -5079,6 +5870,112 @@ impl<'a> Compiler<'a> {
     }
 
     fn emit_epilogue(&mut self) {
+        // shared return path: inline fast-frame return, inline callback-reuse return, else helper_return
+        let fast_ret = self.asm.label();
+        let slow_ret = self.asm.label();
+        let fast_drop_loop = self.asm.label();
+        let fast_drop_noncopy = self.asm.label();
+        let fast_drop_done = self.asm.label();
+        let fast_drop_this = self.asm.label();
+        let fast_this_done = self.asm.label();
+
+        self.asm.bind(self.return_entry);
+        self.asm.cmp_m32_imm(R_CTX, OFF_CTX_FAST_DEPTH, 0);
+        self.asm.jcc(CC_NE, fast_ret);
+        if self.code.fast_call == 1 && !self.code_has_cleanup {
+            let cb_drop_loop = self.asm.label();
+            let cb_drop_noncopy = self.asm.label();
+            let cb_drop_done = self.asm.label();
+            self.asm.cmp_m8_imm(R_CTX, OFF_CTX_CALLBACK_REUSE, 0);
+            self.asm.jcc(CC_E, slow_ret);
+            self.asm.mov_r_mem(RAX, R_CTX, OFF_CTX_TOP);
+            self.asm.cmp_r_mem(RAX, R_CTX, OFF_CTX_FRAME_FLOOR);
+            self.asm.jcc(CC_NE, slow_ret);
+            self.asm.lea_mem(RCX, R_SP, -VAL_SIZE);
+            self.asm.mov_rr(R10, R_REGS);
+            self.asm.bind(cb_drop_loop);
+            self.asm.cmp_r_r(R10, RCX);
+            self.asm.jcc(CC_AE, cb_drop_done);
+            self.asm.cmp_m8_imm(R10, 0, VALUE_TAG_ARRAY_ITER);
+            self.asm.jcc(CC_A, cb_drop_noncopy);
+            self.asm.add_ri(R10, VAL_SIZE);
+            self.asm.jmp(cb_drop_loop);
+            self.asm.bind(cb_drop_noncopy);
+            self.asm.mov_rr(RDI, R10);
+            self.asm.mov_rr(RSI, RCX);
+            self.asm.call_abs(helper_drop_range as *const () as usize);
+            self.asm.bind(cb_drop_done);
+            self.asm.movdqu_load(XMM0, R_SP, -VAL_SIZE);
+            self.asm.movdqu_store(R_CTX, OFF_RUN_CALLBACK_RET, XMM0);
+            self.asm.mov_rr(R_SP, R_REGS);
+            self.asm.mov_ri32(RAX, STATUS_CALLBACK_DONE);
+            self.asm.jmp(self.epilogue);
+        }
+
+        self.asm.bind(slow_ret);
+        self.asm.mov_mem_r(R_CTX, OFF_CTX_SP, R_SP);
+        self.asm.mov_rr(RDI, R_CTX);
+        // esi already holds next_pc from the return site
+        self.asm.call_abs(helper_return as *const () as usize);
+        self.asm.cmp_r32_imm(RAX, STATUS_DISPATCH_NEXT as i32);
+        self.asm.jcc(CC_E, self.dispatch_next);
+        self.asm.jmp(self.epilogue);
+
+        self.asm.bind(fast_ret);
+        self.asm.lea_mem(RCX, R_SP, -VAL_SIZE);
+        self.asm.mov_rr(R10, R_REGS);
+        self.asm.bind(fast_drop_loop);
+        self.asm.cmp_r_r(R10, RCX);
+        self.asm.jcc(CC_AE, fast_drop_done);
+        self.asm.cmp_m8_imm(R10, 0, VALUE_TAG_ARRAY_ITER);
+        self.asm.jcc(CC_A, fast_drop_noncopy);
+        self.asm.add_ri(R10, VAL_SIZE);
+        self.asm.jmp(fast_drop_loop);
+        self.asm.bind(fast_drop_noncopy);
+        self.asm.mov_rr(RDI, R10);
+        self.asm.mov_rr(RSI, RCX);
+        self.asm.call_abs(helper_drop_range as *const () as usize);
+        self.asm.bind(fast_drop_done);
+        self.asm.mov_r32_mem(RAX, R_CTX, OFF_CTX_FAST_DEPTH);
+        self.asm.sub_ri(RAX, 1);
+        self.asm.mov_mem32_r(R_CTX, OFF_CTX_FAST_DEPTH, RAX);
+        self.asm.mov_r_mem(R11, R_CTX, OFF_CTX_FAST_FRAMES);
+        self.asm.shl_ri(RAX, 6);
+        self.asm.add_rr(R11, RAX);
+        self.asm
+            .cmp_m8_imm(R11, OFF_FF_CALLEE_THIS, VALUE_TAG_ARRAY_ITER);
+        self.asm.jcc(CC_A, fast_drop_this);
+        self.asm.bind(fast_this_done);
+        self.asm.mov_r_mem(RDX, R11, OFF_FF_CALLER_RET_BASE);
+        self.asm.movdqu_load(XMM0, R_SP, -VAL_SIZE);
+        self.asm.movdqu_store(RDX, 0, XMM0);
+        self.asm.lea_mem(R_SP, RDX, VAL_SIZE);
+        self.asm.mov_r_mem(R_REGS, R11, OFF_FF_CALLER_REGS);
+        self.asm.mov_mem_r(R_CTX, OFF_CTX_REGS, R_REGS);
+        self.asm.mov_r_mem(RAX, R11, OFF_FF_CALLER_THIS_PTR);
+        self.asm.mov_mem_r(R_CTX, OFF_CTX_THIS_PTR, RAX);
+        self.asm.mov_r32_mem(RCX, R11, OFF_FF_CALLER_MAX_PUSHES);
+        self.asm.mov_mem_r(R_CTX, OFF_CTX_MAX_PUSHES, RCX);
+        self.asm.shl_ri(RCX, 4);
+        self.asm.mov_r_mem(RAX, R_CTX, OFF_CTX_STACK_END);
+        self.asm.sub_rr(RAX, RCX);
+        self.asm.mov_mem_r(R_CTX, OFF_CTX_STACK_SAFE_LIMIT, RAX);
+        self.asm.mov_r_mem(RAX, R11, OFF_FF_CALLER_RET_TARGET);
+        self.asm.jmp_r(RAX);
+
+        self.asm.bind(fast_drop_this);
+        self.asm.mov_rr(RDI, R11);
+        self.asm
+            .call_abs(helper_drop_in_place as *const () as usize);
+        self.asm.mov_r32_mem(RAX, R_CTX, OFF_CTX_FAST_DEPTH);
+        self.asm.mov_r_mem(R11, R_CTX, OFF_CTX_FAST_FRAMES);
+        self.asm.shl_ri(RAX, 6);
+        self.asm.add_rr(R11, RAX);
+        // keep dropped fast_frame slot initialized so drop of rt.fast_frames cannot double-free
+        self.asm
+            .mov_m8_imm(R11, OFF_FF_CALLEE_THIS, VALUE_TAG_UNDEFINED);
+        self.asm.jmp(fast_this_done);
+
         // direct JIT-to-JIT tail jump: reloads sp/regs and jumps to next_target
         self.asm.bind(self.dispatch_next);
         self.asm.mov_r_mem(R_SP, R_CTX, OFF_CTX_SP);
@@ -5442,6 +6339,18 @@ impl<'a> Compiler<'a> {
         self.asm.jcc(CC_NE, miss);
 
         self.asm.bind(array_len);
+        let array_len_slow = self.asm.label();
+        self.asm.mov_r_mem(RCX, recv_base, recv_disp + 8);
+        self.emit_array_entry_lookup(array_len_slow);
+        self.asm.cmp_m64_imm(R8, OFF_ARR_EXTRA, 0);
+        self.asm.jcc(CC_NE, array_len_slow);
+        self.asm.mov_r_mem(RAX, R8, OFF_ARR_LEN);
+        self.asm.cvtsi2sd_r64(XMM0, RAX);
+        self.asm.mov_m8_imm(out_base, out_disp, VALUE_TAG_NUMBER);
+        self.asm.movsd_store(out_base, out_disp + 8, XMM0);
+        self.asm.jmp(done);
+
+        self.asm.bind(array_len_slow);
         self.asm.mov_rr(RDI, R_HEAP);
         self.asm.lea_mem(RSI, recv_base, recv_disp);
         self.asm.lea_mem(RDX, out_base, out_disp);
@@ -6597,11 +7506,9 @@ impl<'a> Compiler<'a> {
                 self.asm.call_abs(helper_define_field as *const () as usize);
             }
             Op::Closure(index) => {
-                self.asm.mov_rr(RDI, R_RT);
-                self.asm.mov_rr(RSI, R_HEAP);
-                self.asm.mov_r_mem(RDX, R_CTX, OFF_CTX_TOP);
-                self.asm.mov_ri32(RCX, index);
-                self.asm.mov_rr(R8, R_SP);
+                self.asm.mov_rr(RDI, R_CTX);
+                self.asm.mov_ri32(RSI, index);
+                self.asm.mov_rr(RDX, R_SP);
                 self.asm.call_abs(helper_closure as *const () as usize);
                 self.asm.add_ri(R_SP, VAL_SIZE);
             }
@@ -6626,32 +7533,77 @@ impl<'a> Compiler<'a> {
                 self.asm.jcc(CC_E, slow);
             }
             Op::GetIndex => {
-                let slow = self.defer_step_op(op_pc, false, next_label);
-                self.asm.mov_rr(RDI, R_HEAP);
-                self.asm.lea_mem(RSI, R_SP, -2 * VAL_SIZE);
-                self.asm.lea_mem(RDX, R_SP, -VAL_SIZE);
-                self.asm
-                    .call_abs(helper_get_index_replace as *const () as usize);
+                let slow_leaf = self.asm.label();
+                self.stubs.push(Stub::GetIndexLeaf {
+                    label: slow_leaf,
+                    op_pc,
+                    reg_pair: None,
+                    cont: next_label,
+                });
+                self.asm.cmp_m8_imm(R_SP, -2 * VAL_SIZE, VALUE_TAG_ARRAY);
+                self.asm.jcc(CC_NE, slow_leaf);
+                self.asm.cmp_m8_imm(R_SP, -VAL_SIZE, VALUE_TAG_NUMBER);
+                self.asm.jcc(CC_NE, slow_leaf);
+                self.asm.movsd_load(XMM0, R_SP, -VAL_SIZE + 8);
+                self.asm.cvttsd2si_r32(RAX, XMM0);
                 self.asm.test_r32(RAX, RAX);
-                self.asm.jcc(CC_E, slow);
+                self.asm.jcc(CC_S, slow_leaf);
+                self.asm.cvtsi2sd_r32(XMM1, RAX);
+                self.asm.ucomisd(XMM0, XMM1);
+                self.asm.jcc(CC_P, slow_leaf);
+                self.asm.jcc(CC_NE, slow_leaf);
+                self.asm.mov_rr(R9, RAX);
+                self.asm.mov_r_mem(RCX, R_SP, -2 * VAL_SIZE + 8);
+                self.emit_array_entry_lookup(slow_leaf);
+                self.asm.cmp_r_mem(R9, R8, OFF_ARR_LEN);
+                self.asm.jcc(CC_AE, slow_leaf);
+                self.asm.mov_r_mem(R10, R8, OFF_ARR_PTR);
+                self.asm.shl_ri(R9, 4);
+                self.asm.add_rr(R10, R9);
+                self.asm.movzx_r_m8(RAX, R10, 0);
+                self.asm.cmp_r8_imm(RAX, VALUE_TAG_UNINITIALIZED);
+                self.asm.jcc(CC_E, slow_leaf);
+                self.asm.movdqu_load(XMM0, R10, 0);
+                self.asm.movdqu_store(R_SP, -2 * VAL_SIZE, XMM0);
+                self.emit_clone_value(R_SP, -2 * VAL_SIZE);
                 self.asm.sub_ri(R_SP, VAL_SIZE);
             }
             Op::GetRegIndex { array, index } => {
-                let slow = self.defer_step_op(op_pc, false, next_label);
+                let slow_leaf = self.asm.label();
+                self.stubs.push(Stub::GetIndexLeaf {
+                    label: slow_leaf,
+                    op_pc,
+                    reg_pair: Some((array, index)),
+                    cont: next_label,
+                });
                 let aoff = array as i32 * VAL_SIZE;
                 let ioff = index as i32 * VAL_SIZE;
-                self.asm.cmp_m8_imm(R_REGS, aoff, VALUE_TAG_UNINITIALIZED);
-                self.asm.jcc(CC_E, slow);
-                self.asm.cmp_m8_imm(R_REGS, ioff, VALUE_TAG_UNINITIALIZED);
-                self.asm.jcc(CC_E, slow);
-                self.asm.mov_rr(RDI, R_HEAP);
-                self.asm.lea_mem(RSI, R_REGS, aoff);
-                self.asm.lea_mem(RDX, R_REGS, ioff);
-                self.asm.mov_rr(RCX, R_SP);
-                self.asm
-                    .call_abs(helper_get_index_push as *const () as usize);
+                self.asm.cmp_m8_imm(R_REGS, aoff, VALUE_TAG_ARRAY);
+                self.asm.jcc(CC_NE, slow_leaf);
+                self.asm.cmp_m8_imm(R_REGS, ioff, VALUE_TAG_NUMBER);
+                self.asm.jcc(CC_NE, slow_leaf);
+                self.asm.movsd_load(XMM0, R_REGS, ioff + 8);
+                self.asm.cvttsd2si_r32(RAX, XMM0);
                 self.asm.test_r32(RAX, RAX);
-                self.asm.jcc(CC_E, slow);
+                self.asm.jcc(CC_S, slow_leaf);
+                self.asm.cvtsi2sd_r32(XMM1, RAX);
+                self.asm.ucomisd(XMM0, XMM1);
+                self.asm.jcc(CC_P, slow_leaf);
+                self.asm.jcc(CC_NE, slow_leaf);
+                self.asm.mov_rr(R9, RAX);
+                self.asm.mov_r_mem(RCX, R_REGS, aoff + 8);
+                self.emit_array_entry_lookup(slow_leaf);
+                self.asm.cmp_r_mem(R9, R8, OFF_ARR_LEN);
+                self.asm.jcc(CC_AE, slow_leaf);
+                self.asm.mov_r_mem(R10, R8, OFF_ARR_PTR);
+                self.asm.shl_ri(R9, 4);
+                self.asm.add_rr(R10, R9);
+                self.asm.movzx_r_m8(RAX, R10, 0);
+                self.asm.cmp_r8_imm(RAX, VALUE_TAG_UNINITIALIZED);
+                self.asm.jcc(CC_E, slow_leaf);
+                self.asm.movdqu_load(XMM0, R10, 0);
+                self.asm.movdqu_store(R_SP, 0, XMM0);
+                self.emit_clone_value(R_SP, 0);
                 self.asm.add_ri(R_SP, VAL_SIZE);
             }
             Op::SetIndex => {
@@ -6684,43 +7636,34 @@ impl<'a> Compiler<'a> {
                 // compute current stack_len = (R_SP - stack_ptr) / 16
                 self.asm
                     .mov_r_mem(RAX, R_CTX, offset_of!(JitCtx, stack_ptr) as i32);
-                self.asm.mov_rr(RDX, R_SP);
-                // sub rdx, rax
-                self.asm.rex(1, RAX, 0, RDX);
-                self.asm.emit(0x29);
-                self.asm.modrm(3, RAX, RDX);
-                self.asm.shr_ri(RDX, 4);
-                self.asm.mov_rr(RDI, R_RT);
-                self.asm.mov_r_mem(RSI, R_CTX, OFF_CTX_TOP);
-                self.asm.mov_ri32(RCX, catch);
-                self.asm.mov_ri32(R8, finally);
+                self.asm.mov_rr(RSI, R_SP);
+                self.asm.sub_rr(RSI, RAX);
+                self.asm.shr_ri(RSI, 4);
+                self.asm.mov_rr(RDI, R_CTX);
+                self.asm.mov_ri32(RDX, catch);
+                self.asm.mov_ri32(RCX, finally);
                 self.asm.call_abs(helper_push_handler as *const () as usize);
             }
             Op::PopHandler => {
-                self.asm.mov_rr(RDI, R_RT);
-                self.asm.mov_r_mem(RSI, R_CTX, OFF_CTX_TOP);
+                self.asm.mov_rr(RDI, R_CTX);
                 self.asm.call_abs(helper_pop_handler as *const () as usize);
             }
             Op::CompletionNormal => {
-                self.asm.mov_rr(RDI, R_RT);
+                self.asm.mov_rr(RDI, R_CTX);
                 self.asm
                     .call_abs(helper_completion_normal as *const () as usize);
             }
             Op::ChainStart => {
                 self.asm
                     .mov_r_mem(RAX, R_CTX, offset_of!(JitCtx, stack_ptr) as i32);
-                self.asm.mov_rr(RDX, R_SP);
-                self.asm.rex(1, RAX, 0, RDX);
-                self.asm.emit(0x29);
-                self.asm.modrm(3, RAX, RDX);
-                self.asm.shr_ri(RDX, 4);
-                self.asm.mov_rr(RDI, R_RT);
-                self.asm.mov_r_mem(RSI, R_CTX, OFF_CTX_TOP);
+                self.asm.mov_rr(RSI, R_SP);
+                self.asm.sub_rr(RSI, RAX);
+                self.asm.shr_ri(RSI, 4);
+                self.asm.mov_rr(RDI, R_CTX);
                 self.asm.call_abs(helper_chain_start as *const () as usize);
             }
             Op::ChainEnd => {
-                self.asm.mov_rr(RDI, R_RT);
-                self.asm.mov_r_mem(RSI, R_CTX, OFF_CTX_TOP);
+                self.asm.mov_rr(RDI, R_CTX);
                 self.asm.call_abs(helper_chain_end as *const () as usize);
             }
             Op::JumpIfNullishChain(_) => {
@@ -6732,7 +7675,7 @@ impl<'a> Compiler<'a> {
                 self.asm.jcc(CC_E, slow);
             }
             Op::ArgumentsIterator => {
-                self.asm.mov_rr(RDI, R_RT);
+                self.asm.mov_rr(RDI, R_CTX);
                 self.asm.lea_mem(RSI, R_SP, -VAL_SIZE);
                 self.asm.call_abs(helper_args_iter as *const () as usize);
             }
@@ -6740,9 +7683,8 @@ impl<'a> Compiler<'a> {
                 let slow = self.defer_step_op(op_pc, false, next_label);
                 self.asm.cmp_m8_imm(R_SP, -VAL_SIZE, VALUE_TAG_ARRAY);
                 self.asm.jcc(CC_NE, slow);
-                self.asm.mov_rr(RDI, R_RT);
-                self.asm.mov_rr(RSI, R_HEAP);
-                self.asm.lea_mem(RDX, R_SP, -VAL_SIZE);
+                self.asm.mov_rr(RDI, R_CTX);
+                self.asm.lea_mem(RSI, R_SP, -VAL_SIZE);
                 self.asm
                     .call_abs(helper_get_iter_leaf as *const () as usize);
                 self.asm.test_r32(RAX, RAX);
@@ -6852,18 +7794,46 @@ impl<'a> Compiler<'a> {
                 self.asm.call_abs(helper_clone_scope as *const () as usize);
             }
             Op::Uninitialize { index, count } => {
-                let slow = self.defer_step_op(op_pc, false, next_label);
-                self.asm.mov_rr(RDI, R_CTX);
-                self.asm.mov_ri32(RSI, index as u32);
-                self.asm.mov_ri32(RDX, count as u32);
-                self.asm.call_abs(helper_uninitialize as *const () as usize);
-                self.asm.test_r32(RAX, RAX);
-                self.asm.jcc(CC_E, slow);
+                if count > 0 {
+                    let slow = self.asm.label();
+                    self.stubs.push(Stub::UninitSlow {
+                        label: slow,
+                        op_pc,
+                        index,
+                        count,
+                        cont: next_label,
+                    });
+                    let end = (index as u32) + (count as u32);
+                    self.asm.mov_r_mem(R10, R_CTX, OFF_CTX_SCOPE_PTRS);
+                    self.asm.test_rr(R10, R10);
+                    self.asm.jcc(CC_E, slow);
+                    self.asm.mov_ri32(RAX, end);
+                    self.asm.cmp_r_mem(RAX, R_CTX, OFF_CTX_SCOPE_LENS);
+                    self.asm.jcc(CC_A, slow);
+                    if count <= 4 {
+                        for i in 0..count {
+                            let off = (index as i32 + i as i32) * VAL_SIZE;
+                            self.asm.cmp_m8_imm(R10, off, VALUE_TAG_ARRAY_ITER);
+                            self.asm.jcc(CC_A, slow);
+                            self.asm.mov_m8_imm(R10, off, VALUE_TAG_UNINITIALIZED);
+                        }
+                    } else {
+                        let loop_lbl = self.asm.label();
+                        self.asm.lea_mem(R10, R10, index as i32 * VAL_SIZE);
+                        self.asm.lea_mem(RCX, R10, count as i32 * VAL_SIZE);
+                        self.asm.bind(loop_lbl);
+                        self.asm.cmp_m8_imm(R10, 0, VALUE_TAG_ARRAY_ITER);
+                        self.asm.jcc(CC_A, slow);
+                        self.asm.mov_m8_imm(R10, 0, VALUE_TAG_UNINITIALIZED);
+                        self.asm.add_ri(R10, VAL_SIZE);
+                        self.asm.cmp_r_r(R10, RCX);
+                        self.asm.jcc(CC_B, loop_lbl);
+                    }
+                }
             }
             Op::EndFinally => {
                 let slow = self.defer_step_op(op_pc, true, next_label);
-                self.asm.mov_rr(RDI, R_RT);
-                self.asm.mov_r_mem(RSI, R_CTX, OFF_CTX_TOP);
+                self.asm.mov_rr(RDI, R_CTX);
                 self.asm
                     .call_abs(helper_end_finally_normal as *const () as usize);
                 self.asm.test_r32(RAX, RAX);
@@ -7496,16 +8466,151 @@ impl<'a> Compiler<'a> {
                 self.emit_mono_ic_set(ic_ptr, R_SP, -2 * VAL_SIZE, R_SP, -VAL_SIZE, true, miss);
             }
             Op::Call(count) | Op::CallMethod(count) => {
+                let is_method = matches!(op, Op::CallMethod(_));
+                let call_ic_ptr = self.call_ics[self.call_ic_next].get();
+                self.call_ic_next += 1;
+                let check_native = self.asm.label();
+                let slow_call = self.asm.label();
+                self.stubs.push(Stub::CallSlow {
+                    check_native,
+                    slow_call,
+                    count: count as u32,
+                    method: u32::from(is_method),
+                    next_pc,
+                    call_ic_ptr,
+                    cont: next_label,
+                });
                 self.emit_safepoint_inline(op_pc, op_pc, false);
-                self.asm.mov_mem_r(R_CTX, OFF_CTX_SP, R_SP);
-                self.asm.mov_rr(RDI, R_CTX);
-                self.asm.mov_ri32(RSI, count as u32);
+                let callee_off = -((count as i32 + 1) * VAL_SIZE);
+                self.asm.cmp_m8_imm(R_SP, callee_off, VALUE_TAG_OBJECT);
+                self.asm.jcc(CC_NE, slow_call);
+                self.asm.mov_ri64(R9, call_ic_ptr as u64);
+                self.asm.mov_r_mem(RCX, R_SP, callee_off + 8);
+                self.asm.cmp_r_mem(RCX, R9, OFF_CALL_IC_HANDLE);
+                self.asm.jcc(CC_NE, slow_call);
+                self.asm.cmp_m8_imm(R9, OFF_CALL_IC_KIND, CALL_IC_FAST_JS);
+                self.asm.jcc(CC_NE, check_native);
+
+                // pure x86-64 inline fast-frame call (zero rust call, zero rc clone)
+                let scope_ok = self.asm.label();
+                self.asm.mov_r32_mem(RAX, R_CTX, OFF_CTX_FAST_DEPTH);
+                self.asm.cmp_r32_mem(RAX, R_CTX, OFF_CTX_FAST_LIMIT);
+                self.asm.jcc(CC_AE, slow_call);
+                self.asm.movzx_r_m8(RDX, R9, OFF_CALL_IC_MAX_SCOPE_DEPTH);
+                self.asm.test_r32(RDX, RDX);
+                self.asm.jcc(CC_E, scope_ok);
+                self.asm.cmp_r8_mem(RDX, R_CTX, OFF_CTX_CACHED_SCOPE_DEPTH);
+                self.asm.jcc(CC_A, slow_call);
+                self.asm.mov_r_mem(RCX, R9, OFF_CALL_IC_SCOPE_RAW);
+                self.asm.cmp_r_mem(RCX, R_CTX, OFF_CTX_CACHED_SCOPE_RAW);
+                self.asm.jcc(CC_NE, slow_call);
+                self.asm.bind(scope_ok);
+
+                self.asm.movzx_r_m16(R8, R9, OFF_CALL_IC_REG_COUNT);
+                self.asm.shl_ri(R8, 4);
+                self.asm.lea_mem(R10, R_SP, -(count as i32 * VAL_SIZE));
+                self.asm.lea_sib(R11, R10, R8, 0, 0);
+                self.asm.movzx_r_m16(RDX, R9, OFF_CALL_IC_MAX_PUSHES);
+                self.asm.shl_ri(RDX, 4);
+                self.asm.lea_sib(RCX, R11, RDX, 0, 0);
+                self.asm.cmp_r_mem(RCX, R_CTX, OFF_CTX_STACK_END);
+                self.asm.jcc(CC_A, slow_call);
+
+                let this_off = -((count as i32 + 2) * VAL_SIZE);
+                if is_method {
+                    let check_bound_recv = self.asm.label();
+                    let this_ready = self.asm.label();
+                    self.asm
+                        .test_m8_imm(R9, OFF_CALL_IC_FLAGS, CALL_IC_FLAG_BOUND_THIS);
+                    self.asm.jcc(CC_NE, check_bound_recv);
+                    self.asm
+                        .test_m8_imm(R9, OFF_CALL_IC_FLAGS, CALL_IC_FLAG_STRICT);
+                    self.asm.jcc(CC_NE, this_ready);
+                    self.asm.movzx_r_m8(RCX, R_SP, this_off);
+                    self.asm.cmp_r8_imm(RCX, VALUE_TAG_UNDEFINED);
+                    self.asm.jcc(CC_E, slow_call);
+                    self.asm.cmp_r8_imm(RCX, VALUE_TAG_NULL);
+                    self.asm.jcc(CC_E, slow_call);
+                    self.asm.jmp(this_ready);
+                    self.asm.bind(check_bound_recv);
+                    self.asm.cmp_m8_imm(R_SP, this_off, VALUE_TAG_ARRAY_ITER);
+                    self.asm.jcc(CC_A, slow_call);
+                    self.asm.bind(this_ready);
+                }
+
+                // commit point: push 64-byte fast frame onto ctx.fast_frames
+                self.asm.mov_r_mem(RDI, R_CTX, OFF_CTX_FAST_FRAMES);
+                self.asm.mov_rr(RCX, RAX);
+                self.asm.shl_ri(RCX, 6);
+                self.asm.add_rr(RDI, RCX);
+                self.asm.add_ri(RAX, 1);
+                self.asm.mov_mem32_r(R_CTX, OFF_CTX_FAST_DEPTH, RAX);
+                if is_method {
+                    let load_stack_this = self.asm.label();
+                    let this_stored = self.asm.label();
+                    self.asm
+                        .test_m8_imm(R9, OFF_CALL_IC_FLAGS, CALL_IC_FLAG_BOUND_THIS);
+                    self.asm.jcc(CC_E, load_stack_this);
+                    self.asm.movdqu_load(XMM0, R9, OFF_CALL_IC_BOUND_THIS);
+                    self.asm.movdqu_store(RDI, OFF_FF_CALLEE_THIS, XMM0);
+                    self.asm.jmp(this_stored);
+                    self.asm.bind(load_stack_this);
+                    self.asm.movdqu_load(XMM0, R_SP, this_off);
+                    self.asm.movdqu_store(RDI, OFF_FF_CALLEE_THIS, XMM0);
+                    self.asm.bind(this_stored);
+                    self.asm.mov_m8_imm(R_SP, this_off, VALUE_TAG_UNDEFINED);
+                    self.asm.lea_mem(RCX, R_SP, this_off);
+                } else {
+                    let load_undef_this = self.asm.label();
+                    let this_stored = self.asm.label();
+                    self.asm
+                        .test_m8_imm(R9, OFF_CALL_IC_FLAGS, CALL_IC_FLAG_BOUND_THIS);
+                    self.asm.jcc(CC_E, load_undef_this);
+                    self.asm.movdqu_load(XMM0, R9, OFF_CALL_IC_BOUND_THIS);
+                    self.asm.movdqu_store(RDI, OFF_FF_CALLEE_THIS, XMM0);
+                    self.asm.jmp(this_stored);
+                    self.asm.bind(load_undef_this);
+                    self.asm
+                        .mov_m8_imm(RDI, OFF_FF_CALLEE_THIS, VALUE_TAG_UNDEFINED);
+                    self.asm.bind(this_stored);
+                    self.asm.lea_mem(RCX, R_SP, callee_off);
+                }
+                self.asm.mov_mem_r(RDI, OFF_FF_CALLER_RET_BASE, RCX);
+                self.asm.lea_rip_label(RAX, next_label);
+                self.asm.mov_mem_r(RDI, OFF_FF_CALLER_RET_TARGET, RAX);
+                self.asm.mov_mem_r(RDI, OFF_FF_CALLER_REGS, R_REGS);
+                self.asm.mov_r_mem(RAX, R_CTX, OFF_CTX_THIS_PTR);
+                self.asm.mov_mem_r(RDI, OFF_FF_CALLER_THIS_PTR, RAX);
+                self.asm.mov_mem_r(RDI, OFF_FF_CALLEE_REGS, R10);
                 self.asm
-                    .mov_ri32(RDX, u32::from(matches!(op, Op::CallMethod(_))));
-                self.asm.mov_ri32(RCX, next_pc as u32);
-                self.asm.lea_rip_label(R8, next_label);
-                self.asm.call_abs(helper_call as *const () as usize);
-                self.emit_check_helper_status();
+                    .mov_m32_imm(RDI, OFF_FF_CALLER_NEXT_PC, next_pc as i32);
+                self.asm.mov_r32_mem(RAX, R_CTX, OFF_CTX_MAX_PUSHES);
+                self.asm.mov_mem32_r(RDI, OFF_FF_CALLER_MAX_PUSHES, RAX);
+
+                // off_ff_callee_this == 0 so rdi points directly to callee_this
+                self.asm.mov_mem_r(R_CTX, OFF_CTX_THIS_PTR, RDI);
+                self.asm.mov_r_mem(RAX, R_CTX, OFF_CTX_STACK_END);
+                self.asm.sub_rr(RAX, RDX);
+                self.asm.mov_mem_r(R_CTX, OFF_CTX_STACK_SAFE_LIMIT, RAX);
+                self.asm.shr_ri(RDX, 4);
+                self.asm.mov_mem_r(R_CTX, OFF_CTX_MAX_PUSHES, RDX);
+
+                let fill_loop = self.asm.label();
+                let fill_done = self.asm.label();
+                self.asm.cmp_r_r(R_SP, R11);
+                self.asm.jcc(CC_AE, fill_done);
+                self.asm.bind(fill_loop);
+                self.asm.mov_m8_imm(R_SP, 0, VALUE_TAG_UNDEFINED);
+                self.asm.add_ri(R_SP, VAL_SIZE);
+                self.asm.cmp_r_r(R_SP, R11);
+                self.asm.jcc(CC_B, fill_loop);
+                self.asm.bind(fill_done);
+
+                self.asm.mov_rr(R_REGS, R10);
+                self.asm.mov_mem_r(R_CTX, OFF_CTX_REGS, R_REGS);
+                self.asm.mov_rr(R_SP, R11);
+                self.asm.mov_r_mem(RAX, R9, OFF_CALL_IC_TARGET_PTR);
+                self.asm.jmp_r(RAX);
                 self.block_start = next_pc;
             }
             Op::TailCallMethod(count) => {
@@ -7520,13 +8625,8 @@ impl<'a> Compiler<'a> {
                 self.block_start = next_pc;
             }
             Op::Return => {
-                self.asm.mov_mem_r(R_CTX, OFF_CTX_SP, R_SP);
-                self.asm.mov_rr(RDI, R_CTX);
                 self.asm.mov_ri32(RSI, next_pc as u32);
-                self.asm.call_abs(helper_return as *const () as usize);
-                self.asm.cmp_r32_imm(RAX, STATUS_DISPATCH_NEXT as i32);
-                self.asm.jcc(CC_E, self.dispatch_next);
-                self.asm.jmp(self.epilogue);
+                self.asm.jmp(self.return_entry);
             }
             _ => {
                 self.emit_step_op_call(op_pc, false);
@@ -7594,6 +8694,101 @@ impl<'a> Compiler<'a> {
                     self.asm.mov_r_mem(R_REGS, R_CTX, OFF_CTX_REGS);
                     self.asm.jmp(cont);
                 }
+                Stub::GetIndexLeaf {
+                    label,
+                    op_pc,
+                    reg_pair,
+                    cont,
+                } => {
+                    self.asm.bind(label);
+                    let full_slow = self.asm.label();
+                    if let Some((array, index)) = reg_pair {
+                        let aoff = array as i32 * VAL_SIZE;
+                        let ioff = index as i32 * VAL_SIZE;
+                        self.asm.cmp_m8_imm(R_REGS, aoff, VALUE_TAG_UNINITIALIZED);
+                        self.asm.jcc(CC_E, full_slow);
+                        self.asm.cmp_m8_imm(R_REGS, ioff, VALUE_TAG_UNINITIALIZED);
+                        self.asm.jcc(CC_E, full_slow);
+                        self.asm.mov_rr(RDI, R_HEAP);
+                        self.asm.lea_mem(RSI, R_REGS, aoff);
+                        self.asm.lea_mem(RDX, R_REGS, ioff);
+                        self.asm.mov_rr(RCX, R_SP);
+                        self.asm
+                            .call_abs(helper_get_index_push as *const () as usize);
+                        self.asm.test_r32(RAX, RAX);
+                        self.asm.jcc(CC_E, full_slow);
+                        self.asm.add_ri(R_SP, VAL_SIZE);
+                        self.asm.jmp(cont);
+                    } else {
+                        self.asm.mov_rr(RDI, R_HEAP);
+                        self.asm.lea_mem(RSI, R_SP, -2 * VAL_SIZE);
+                        self.asm.lea_mem(RDX, R_SP, -VAL_SIZE);
+                        self.asm
+                            .call_abs(helper_get_index_replace as *const () as usize);
+                        self.asm.test_r32(RAX, RAX);
+                        self.asm.jcc(CC_E, full_slow);
+                        self.asm.sub_ri(R_SP, VAL_SIZE);
+                        self.asm.jmp(cont);
+                    }
+                    self.asm.bind(full_slow);
+                    self.emit_step_op_call(op_pc, false);
+                    self.asm.jmp(cont);
+                }
+                Stub::UninitSlow {
+                    label,
+                    op_pc,
+                    index,
+                    count,
+                    cont,
+                } => {
+                    self.asm.bind(label);
+                    let full_slow = self.asm.label();
+                    self.asm.mov_rr(RDI, R_CTX);
+                    self.asm.mov_ri32(RSI, index as u32);
+                    self.asm.mov_ri32(RDX, count as u32);
+                    self.asm.call_abs(helper_uninitialize as *const () as usize);
+                    self.asm.test_r32(RAX, RAX);
+                    self.asm.jcc(CC_E, full_slow);
+                    self.asm.jmp(cont);
+                    self.asm.bind(full_slow);
+                    self.emit_step_op_call(op_pc, false);
+                    self.asm.jmp(cont);
+                }
+                Stub::CallSlow {
+                    check_native,
+                    slow_call,
+                    count,
+                    method,
+                    next_pc,
+                    call_ic_ptr,
+                    cont,
+                } => {
+                    self.asm.bind(check_native);
+                    self.asm.cmp_m8_imm(R9, OFF_CALL_IC_KIND, CALL_IC_NATIVE);
+                    self.asm.jcc(CC_NE, slow_call);
+                    self.asm.mov_mem_r(R_CTX, OFF_CTX_SP, R_SP);
+                    self.asm.mov_rr(RDI, R_CTX);
+                    self.asm.mov_ri32(RSI, count);
+                    self.asm.mov_ri32(RDX, method);
+                    self.asm.mov_ri32(RCX, next_pc as u32);
+                    self.asm.lea_rip_label(R8, cont);
+                    self.asm.mov_r_mem(R9, R9, OFF_CALL_IC_TARGET_PTR);
+                    self.asm.call_abs(helper_call_native as *const () as usize);
+                    self.emit_check_helper_status();
+                    self.asm.jmp(cont);
+
+                    self.asm.bind(slow_call);
+                    self.asm.mov_mem_r(R_CTX, OFF_CTX_SP, R_SP);
+                    self.asm.mov_rr(RDI, R_CTX);
+                    self.asm.mov_ri32(RSI, count);
+                    self.asm.mov_ri32(RDX, method);
+                    self.asm.mov_ri32(RCX, next_pc as u32);
+                    self.asm.lea_rip_label(R8, cont);
+                    self.asm.mov_ri64(R9, call_ic_ptr as u64);
+                    self.asm.call_abs(helper_call as *const () as usize);
+                    self.emit_check_helper_status();
+                    self.asm.jmp(cont);
+                }
                 Stub::GetPropSlow {
                     label,
                     getter_slow,
@@ -7607,14 +8802,15 @@ impl<'a> Compiler<'a> {
                     cont,
                 } => {
                     self.asm.bind(label);
-                    // try zero-sync PIC leaf first (covers polymorphic OwnData, ProtoData,
-                    // DeepProto, Missing, DeepMissing, Array.length, String.length)
+                    let key_ptr = &self.code.names[name as usize] as *const JsStr as u64;
+                    // try zero-sync pic + megamorphic/proto leaf first
                     match (mode, recv_reg_or_local) {
                         (0, None) => {
                             self.asm.mov_rr(RDI, R_RT);
                             self.asm.mov_rr(RSI, R_HEAP);
                             self.asm.mov_ri64(RDX, ic_ptr as u64);
                             self.asm.lea_mem(RCX, R_SP, -VAL_SIZE);
+                            self.asm.mov_ri64(R8, key_ptr);
                             self.asm
                                 .call_abs(helper_ic_get_leaf_replace as *const () as usize);
                             self.asm.test_r32(RAX, RAX);
@@ -7630,6 +8826,7 @@ impl<'a> Compiler<'a> {
                             self.asm.mov_ri64(RDX, ic_ptr as u64);
                             self.asm.lea_mem(RCX, R_REGS, off);
                             self.asm.mov_rr(R8, R_SP);
+                            self.asm.mov_ri64(R9, key_ptr);
                             let helper = if mode == 1 {
                                 helper_ic_get_leaf_push as *const () as usize
                             } else {
@@ -7657,6 +8854,7 @@ impl<'a> Compiler<'a> {
                             self.asm.mov_ri64(RDX, ic_ptr as u64);
                             self.asm.lea_mem(RCX, R10, off);
                             self.asm.mov_rr(R8, R_SP);
+                            self.asm.mov_ri64(R9, key_ptr);
                             let helper = if mode == 3 {
                                 helper_ic_get_leaf_push as *const () as usize
                             } else {
@@ -7759,6 +8957,7 @@ impl<'a> Compiler<'a> {
         let (slab, ptr) = unsafe { (&mut *heap.jit_pool_ptr()).alloc(&self.asm.code)? };
         Some(JitCode {
             _slab: slab,
+            _call_ics: self.call_ics,
             ptr,
             pc_offsets,
         })
@@ -7792,6 +8991,8 @@ pub(super) fn run_jit_frame(
     let stack_ptr = rt.vm_stack.as_mut_ptr();
     let cap = rt.vm_stack.capacity();
     let this_ptr = unsafe { &rt.frames.get_unchecked(top).this as *const Value };
+    let fast_frames = ensure_fast_frames_ptr(rt);
+    let fast_limit = compute_fast_limit(rt);
     let mut run = JitRun {
         ctx: JitCtx {
             rt: rt as *mut ScriptRuntime,
@@ -7814,8 +9015,12 @@ pub(super) fn run_jit_frame(
             top,
             frame_floor,
             max_pushes,
+            fast_frames,
+            fast_depth: 0,
+            fast_limit,
             cached_scope_depth: 0,
             sampling: u8::from(sampling),
+            callback_reuse: 0,
         },
         error: None,
         result: None,
@@ -7827,6 +9032,7 @@ pub(super) fn run_jit_frame(
     }
     let entry = jit.entry();
     let status = entry(&mut run, target);
+    debug_assert_eq!(run.ctx.fast_depth, 0);
     *safepoint_at = run.ctx.safepoint_at;
     rt.steps = run.ctx.steps;
     match status {
@@ -7861,17 +9067,19 @@ pub(super) struct JitCallbackSession<'a> {
     iter_floor: usize,
     sampling: bool,
     frame_live: bool,
+    warm: bool,
     run: JitRun,
 }
 
 impl<'a> JitCallbackSession<'a> {
-    pub(super) fn try_new(
+    pub(super) fn with_session<R>(
         rt: &'a mut ScriptRuntime,
         closure: &Rc<Closure>,
         callee: Value,
         receiver: Value,
         expected_calls: usize,
-    ) -> Option<Self> {
+        body: impl FnOnce(&mut JitCallbackSession<'_>) -> Result<R, ScriptError>,
+    ) -> Option<Result<R, ScriptError>> {
         let code = &closure.code;
         if !rt.extra_realms.is_empty() || code.fast_call != 1 {
             return None;
@@ -7927,6 +9135,7 @@ impl<'a> JitCallbackSession<'a> {
         if rt.frames.capacity() <= frame_floor {
             reserve_frame_slot(&mut rt.frames);
         }
+        let fast_frames = ensure_fast_frames_ptr(rt);
         let stack_ptr = rt.vm_stack.as_mut_ptr();
         let cap = rt.vm_stack.capacity();
         let mut run = JitRun {
@@ -7951,8 +9160,12 @@ impl<'a> JitCallbackSession<'a> {
                 top: frame_floor,
                 frame_floor,
                 max_pushes,
+                fast_frames,
+                fast_depth: 0,
+                fast_limit: 0,
                 cached_scope_depth: 0,
                 sampling: u8::from(sampling),
+                callback_reuse: 1,
             },
             error: None,
             result: None,
@@ -8013,10 +9226,11 @@ impl<'a> JitCallbackSession<'a> {
             iter_floor,
             sampling,
             frame_live: false,
+            warm: false,
             run,
         };
         session.push_reusable_frame();
-        Some(session)
+        Some(body(&mut session))
     }
 
     #[inline(always)]
@@ -8067,7 +9281,10 @@ impl<'a> JitCallbackSession<'a> {
                 extra: None,
             });
             self.rt.frames.set_len(self.frame_floor + 1);
+            let fast_limit = compute_fast_limit(self.rt);
+            let rt_ptr = self.rt as *mut ScriptRuntime;
             let ctx = &mut self.run.ctx;
+            ctx.rt = rt_ptr;
             ctx.stack_ptr = stack_ptr;
             ctx.stack_end = stack_ptr.add(cap);
             ctx.stack_safe_limit = stack_ptr.add(cap.saturating_sub(self.max_pushes));
@@ -8077,13 +9294,18 @@ impl<'a> JitCallbackSession<'a> {
             ctx.max_pushes = self.max_pushes;
             ctx.this_ptr = &(*frame_slot).this as *const Value;
             ctx.next_target = std::ptr::null();
+            ctx.fast_depth = 0;
+            ctx.fast_limit = fast_limit;
+            ctx.callback_reuse = 1;
         }
         self.frame_live = true;
+        self.warm = true;
     }
 
     #[cold]
     #[inline(never)]
     fn pop_reusable_frame(&mut self) {
+        self.warm = false;
         if self.frame_live {
             self.frame_live = false;
             self.rt.frames.truncate(self.frame_floor);
@@ -8095,6 +9317,7 @@ impl<'a> JitCallbackSession<'a> {
     #[cold]
     #[inline(never)]
     fn resync_after_external(&mut self) {
+        self.warm = false;
         let needed = 1 + self.reg_count + self.max_pushes;
         if self.rt.vm_stack.capacity() - self.stack_floor < needed {
             self.rt.vm_stack.reserve(needed);
@@ -8144,6 +9367,7 @@ impl<'a> JitCallbackSession<'a> {
     #[inline(never)]
     fn finish_slow_call(&mut self, status: u32) -> Result<Value, ScriptError> {
         self.frame_live = false;
+        self.warm = false;
         self.rt.steps = self.run.ctx.steps;
         if status == STATUS_DONE {
             let res = match self.run.result.take().expect("jit done result") {
@@ -8175,20 +9399,32 @@ impl<'a> JitCallbackSession<'a> {
         res
     }
 
+    #[cold]
+    #[inline(never)]
+    fn prepare_cold(&mut self) -> Result<(), ScriptError> {
+        if self.run.ctx.steps >= self.run.ctx.safepoint_at {
+            self.hit_safepoint_cold()?;
+        }
+        if !self.frame_live {
+            self.push_reusable_frame();
+        }
+        let need_bytes = (self.stack_floor + 1 + self.reg_count + self.max_pushes)
+            * std::mem::size_of::<Value>();
+        if (self.run.ctx.stack_end as usize - self.run.ctx.stack_ptr as usize) < need_bytes {
+            self.pop_reusable_frame();
+            self.push_reusable_frame();
+        }
+        self.warm = true;
+        Ok(())
+    }
+
     #[inline(always)]
     unsafe fn enter_and_run(&mut self, keep: usize) -> Result<Value, ScriptError> {
         unsafe {
             let regs = self.run.ctx.regs;
             fill_undefined_fast(regs.add(keep), self.reg_count - keep);
             let ctx = &mut self.run.ctx;
-            ctx.rt = self.rt as *mut ScriptRuntime;
-            ctx.top = self.frame_floor;
-            ctx.reg_base = self.stack_floor + 1;
-            ctx.max_pushes = self.max_pushes;
-            ctx.stack_safe_limit = ctx.stack_end.sub(self.max_pushes);
             ctx.sp = regs.add(self.reg_count);
-            ctx.this_ptr = &self.rt.frames.get_unchecked(self.frame_floor).this as *const Value;
-            ctx.next_target = std::ptr::null();
             if self.max_scope_depth > 0
                 && (self.scope_raw == 0
                     || ctx.cached_scope_raw != self.scope_raw
@@ -8204,6 +9440,7 @@ impl<'a> JitCallbackSession<'a> {
                 );
             }
             let status = (self.entry)(&mut self.run, self.target);
+            debug_assert_eq!(self.run.ctx.fast_depth, 0);
             if status == STATUS_CALLBACK_DONE {
                 return Ok(std::mem::replace(
                     &mut self.run.callback_ret,
@@ -8216,17 +9453,8 @@ impl<'a> JitCallbackSession<'a> {
 
     #[inline(always)]
     fn ensure_ready(&mut self) -> Result<(), ScriptError> {
-        if self.run.ctx.steps >= self.run.ctx.safepoint_at {
-            self.hit_safepoint_cold()?;
-        }
-        if !self.frame_live {
-            self.push_reusable_frame();
-        }
-        let need_bytes = (self.stack_floor + 1 + self.reg_count + self.max_pushes)
-            * std::mem::size_of::<Value>();
-        if (self.run.ctx.stack_end as usize - self.run.ctx.stack_ptr as usize) < need_bytes {
-            self.pop_reusable_frame();
-            self.push_reusable_frame();
+        if !self.warm || self.run.ctx.steps >= self.run.ctx.safepoint_at {
+            self.prepare_cold()?;
         }
         Ok(())
     }
@@ -9182,6 +10410,171 @@ mod tests {
         assert_eq!(
             out,
             format!("{expected_mask}|420|30|1|2,3,30,5,6,7|other:object")
+        );
+    }
+
+    #[test]
+    fn jit_inline_call_ic_fast_frames_array_index_and_materialization() {
+        let out = run_js(
+            r#"
+            "use strict";
+            // deep fast-frame recursion crossing the 64-frame shadow limit
+            function recSum(n) {
+                if (n <= 0) return 0;
+                return n + recSum(n - 1);
+            }
+            // materialization via try/catch, closure, pushscope, iterator, throw, and non-copy string this
+            function makeAdder(base) {
+                return (x) => base + x;
+            }
+            function matTrigger(depth, mode) {
+                const s = "prefix_" + depth;
+                if (depth > 0) return matTrigger(depth - 1, mode);
+                if (mode === 0) {
+                    try { throw new Error("boom:" + s); } catch (e) { return e.message; }
+                }
+                if (mode === 1) {
+                    const fn = makeAdder(depth + 10);
+                    return fn(5) + ":" + s;
+                }
+                if (mode === 2) {
+                    let sum = 0;
+                    for (const v of [1, 2, 3, 4]) {
+                        let inner = v * 2;
+                        sum += inner;
+                    }
+                    return sum + ":" + s;
+                }
+                throw new Error("unwind:" + s);
+            }
+            // non-copy string this on fast-frame return and tail call
+            const strBox = {
+                tailLeaf(a, b) { return String(this) + ":" + (a + b); },
+                tailHop(n, acc) {
+                    const keep = "k" + n;
+                    if (n <= 0) return this.tailLeaf(acc, keep.length);
+                    return this.tailHop(n - 1, acc + n);
+                },
+            };
+            function callStrThis(s, x) { return this + ":" + s + ":" + x; }
+            const boundObj = { v: 7 };
+            function readBound(delta) { return this.v + delta; }
+            const boundRead = readBound.bind(boundObj);
+            const boundTail = {
+                hop(n, acc) {
+                    if (n <= 0) return boundRead(acc);
+                    return this.hop(n - 1, acc + 1);
+                },
+            };
+            // getter fast frames + polymorphic call site + lexical this arrow
+            const lexHost = {
+                tag: 42,
+                makeArrow() { return (x) => this.tag + x; },
+            };
+            const lexArrow = lexHost.makeArrow();
+            const getters = [];
+            for (let i = 0; i < 6; i++) {
+                const obj = { base: i * 10 };
+                Object.defineProperty(obj, "val", {
+                    get() { return this.base + 3; },
+                });
+                getters.push(obj);
+            }
+            const polyFns = [
+                (x) => x + 1,
+                (x) => x * 2,
+                boundRead,
+                lexArrow,
+            ];
+            function callPoly(fn, x) { return fn(x); }
+
+            // inline array length, getindex, getregindex, uninitialize, megamorphic getprop + proto + accessor
+            const arr = [10, 20, 30, 40, 50];
+            const el = document.getElementById("out");
+            el.customProp = 123;
+            const protoBase = { shared: 99 };
+            const shapes = [];
+            for (let i = 0; i < 12; i++) {
+                const o = Object.create(protoBase);
+                o["k" + i] = i;
+                o.v = i * 3;
+                shapes.push(o);
+            }
+            const accObj = {};
+            Object.defineProperty(accObj, "v", { get() { return 777; } });
+            shapes.push(accObj);
+
+            let recTotal = 0;
+            let boundTotal = 0;
+            let tailTotal = 0;
+            let getTotal = 0;
+            let polyTotal = 0;
+            let arrTotal = 0;
+            let megaTotal = 0;
+            let strThisLast = "";
+            for (let round = 0; round < 35; round++) {
+                recTotal = recSum(80);
+                boundTotal += boundRead(round) + boundTail.hop(6, 0);
+                const tRes = strBox.tailHop(5, 0);
+                if (tRes !== "[object Object]:17") throw new Error("tailHop:" + tRes);
+                tailTotal++;
+                for (let j = 0; j < getters.length; j++) getTotal += getters[j].val;
+                for (let j = 0; j < polyFns.length; j++) polyTotal += callPoly(polyFns[j], 4);
+                strThisLast = callStrThis.call("hello_" + round, "w", round);
+                let localSum = 0;
+                for (let i = 0; i < arr.length; i++) {
+                    localSum += arr[i] + [1, 2, 3, 4, 5][i];
+                }
+                arrTotal = localSum;
+                let ms = el.customProp;
+                for (let i = 0; i < shapes.length; i++) {
+                    ms += shapes[i].v + (shapes[i].shared || 0);
+                }
+                megaTotal = ms;
+            }
+            // materialization modes after jit warmup
+            const m0 = matTrigger(10, 0);
+            const m1 = matTrigger(10, 1);
+            const m2 = matTrigger(10, 2);
+            let m3 = "";
+            try { matTrigger(10, 3); } catch (e) { m3 = e.message; }
+            // callback session nesting across fast frames
+            const cbOut = [1, 2, 3, 4].map(x => [10, 20].reduce((a, b) => a + b + boundRead(x), 0));
+            // native leaf tail call inside fast frame
+            function tailMath(x) { return Math.abs(x); }
+            let tm = 0;
+            for (let i = 0; i < 30; i++) tm += tailMath(-i);
+
+            document.getElementById("out").textContent = [
+                recTotal,
+                boundTotal,
+                tailTotal,
+                getTotal,
+                polyTotal,
+                arrTotal,
+                megaTotal,
+                strThisLast,
+                m0,
+                m1,
+                m2,
+                m3,
+                cbOut.join(","),
+                tm,
+            ].join("|");
+            "#,
+        )
+        .expect("inline call ic fast frames and materialization");
+        // rec_total = 80*81/2 = 3240
+        // bound_total = sum_{r=0..35} ((7+r) + (7+6)) = 35*20 + 35*34/2 = 700 + 595 = 1295
+        // get_total = 35 * sum_{i=0..6}(i*10 + 3) = 35 * (150 + 18) = 5880
+        // poly_total = 35 * (5 + 8 + 11 + 46) = 35 * 70 = 2450
+        // arr_total = 150 + 15 = 165
+        // mega_total = 123 + sum_{i=0..12}(i*3 + 99) + 777 = 123 + 198 + 1188 + 777 = 2286
+        // cb_out: for x in 1..=4: (10 + (7+x)) + (20 + (7+x)) = 44 + 2*x -> 46,48,50,52
+        // tm = sum_{0..30} i = 435
+        assert_eq!(
+            out,
+            "3240|1295|35|5880|2450|165|2286|hello_34:w:34|boom:prefix_0|15:prefix_0|20:prefix_0|unwind:prefix_0|46,48,50,52|435"
         );
     }
 }

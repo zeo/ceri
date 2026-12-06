@@ -12,12 +12,6 @@ test/language/import/import-attributes/text-via-namespace.js
 test/language/import/import-bytes/bytes-from-empty.js
 test/language/import/import-bytes/bytes-from-png.js
 test/language/import/import-bytes/bytes-from-txt.js
-test/language/import/import-defer/evaluation-top-level-await/async-cycle-dependency-of-deferred-module/main.js
-test/language/import/import-defer/evaluation-top-level-await/flattening-order/main.js
 test/language/module-code/ambiguous-export-bindings/namespace-unambiguous-if-import-source-and-export.js
 test/language/module-code/source-phase-import/reexport-source-binding-named-import.js
 test/language/module-code/source-phase-import/reexport-source-binding-namespace-get.js
-test/language/module-code/top-level-await/fulfillment-order.js
-test/language/module-code/top-level-await/pending-async-dep-from-cycle.js
-test/language/module-code/top-level-await/rejection-order.js
-test/language/module-code/verify-dfs.js

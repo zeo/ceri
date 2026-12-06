@@ -582,105 +582,7 @@ impl ScriptRuntime {
             (state.values, state.is_2d)
         };
         // the transforms that make a new matrix, or change this one when they end in Self
-        let changed: Option<(Values, bool, bool)> = match member {
-            M::Translate(own) => {
-                let n = self.matrix_numbers(&arguments, &[0.0, 0.0, 0.0])?;
-                Some((
-                    multiply(&values, &translation(n[0], n[1], n[2])),
-                    is_2d && n[2] == 0.0,
-                    own,
-                ))
-            }
-            M::Scale(own) => {
-                let n = self.matrix_numbers(&arguments, &[1.0, f64::NAN, 1.0, 0.0, 0.0, 0.0])?;
-                let y = if n[1].is_nan() { n[0] } else { n[1] };
-                let about = translation(n[3], n[4], n[5]);
-                let back = translation(-n[3], -n[4], -n[5]);
-                let scaled = multiply(&multiply(&about, &scaling(n[0], y, n[2])), &back);
-                Some((
-                    multiply(&values, &scaled),
-                    is_2d && n[2] == 1.0 && n[5] == 0.0,
-                    own,
-                ))
-            }
-            M::Scale3d(own) => {
-                let n = self.matrix_numbers(&arguments, &[1.0, 0.0, 0.0, 0.0])?;
-                let about = translation(n[1], n[2], n[3]);
-                let back = translation(-n[1], -n[2], -n[3]);
-                let scaled = multiply(&multiply(&about, &scaling(n[0], n[0], n[0])), &back);
-                Some((multiply(&values, &scaled), is_2d && n[0] == 1.0, own))
-            }
-            M::Rotate(own) => {
-                let n = self.matrix_numbers(&arguments, &[0.0, f64::NAN, f64::NAN])?;
-                let (x, y, z) = if n[1].is_nan() && n[2].is_nan() {
-                    (0.0, 0.0, n[0])
-                } else {
-                    (
-                        n[0],
-                        if n[1].is_nan() { 0.0 } else { n[1] },
-                        if n[2].is_nan() { 0.0 } else { n[2] },
-                    )
-                };
-                let turned = multiply(
-                    &multiply(&rotation(0.0, 0.0, 1.0, z), &rotation(0.0, 1.0, 0.0, y)),
-                    &rotation(1.0, 0.0, 0.0, x),
-                );
-                Some((
-                    multiply(&values, &turned),
-                    is_2d && x == 0.0 && y == 0.0,
-                    own,
-                ))
-            }
-            M::RotateFromVector(own) => {
-                let n = self.matrix_numbers(&arguments, &[0.0, 0.0])?;
-                let degrees = if n[0] == 0.0 && n[1] == 0.0 {
-                    0.0
-                } else {
-                    n[1].atan2(n[0]).to_degrees()
-                };
-                Some((
-                    multiply(&values, &rotation(0.0, 0.0, 1.0, degrees)),
-                    is_2d,
-                    own,
-                ))
-            }
-            M::RotateAxisAngle(own) => {
-                let n = self.matrix_numbers(&arguments, &[0.0, 0.0, 0.0, 0.0])?;
-                let flat = n[0] == 0.0 && n[1] == 0.0;
-                Some((
-                    multiply(&values, &rotation(n[0], n[1], n[2], n[3])),
-                    is_2d && flat,
-                    own,
-                ))
-            }
-            M::SkewX(own) => {
-                let n = self.matrix_numbers(&arguments, &[0.0])?;
-                Some((multiply(&values, &skew(n[0], 0.0)), is_2d, own))
-            }
-            M::SkewY(own) => {
-                let n = self.matrix_numbers(&arguments, &[0.0])?;
-                Some((multiply(&values, &skew(0.0, n[0])), is_2d, own))
-            }
-            M::Multiply(own) => {
-                let (other, other_2d) = self.matrix_from_dictionary(&first)?;
-                Some((multiply(&values, &other), is_2d && other_2d, own))
-            }
-            M::PreMultiplySelf => {
-                let (other, other_2d) = self.matrix_from_dictionary(&first)?;
-                Some((multiply(&other, &values), is_2d && other_2d, true))
-            }
-            M::FlipX => Some((multiply(&values, &scaling(-1.0, 1.0, 1.0)), is_2d, false)),
-            M::FlipY => Some((multiply(&values, &scaling(1.0, -1.0, 1.0)), is_2d, false)),
-            M::Inverse(own) => Some(match invert(&values) {
-                Some(inverse) => (inverse, is_2d, own),
-                None => ([f64::NAN; 16], false, own),
-            }),
-            M::SetMatrixValue => {
-                let (values, is_2d) = self.matrix_init(first.clone())?;
-                Some((values, is_2d, true))
-            }
-            _ => None,
-        };
+        let changed = self.call_matrix_transform(member, &values, is_2d, &first, &arguments)?;
         if let Some((values, is_2d, own)) = changed {
             if own {
                 let mut state = state.borrow_mut();
@@ -765,6 +667,117 @@ impl ScriptRuntime {
                 Value::String(text.into())
             }
             _ => Value::Undefined,
+        })
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn call_matrix_transform(
+        &mut self,
+        member: MatrixMember,
+        values: &Values,
+        is_2d: bool,
+        first: &Value,
+        arguments: &[Value],
+    ) -> Result<Option<(Values, bool, bool)>, ScriptError> {
+        use MatrixMember as M;
+        Ok(match member {
+            M::Translate(own) => {
+                let n = self.matrix_numbers(arguments, &[0.0, 0.0, 0.0])?;
+                Some((
+                    multiply(values, &translation(n[0], n[1], n[2])),
+                    is_2d && n[2] == 0.0,
+                    own,
+                ))
+            }
+            M::Scale(own) => {
+                let n = self.matrix_numbers(arguments, &[1.0, f64::NAN, 1.0, 0.0, 0.0, 0.0])?;
+                let y = if n[1].is_nan() { n[0] } else { n[1] };
+                let about = translation(n[3], n[4], n[5]);
+                let back = translation(-n[3], -n[4], -n[5]);
+                let scaled = multiply(&multiply(&about, &scaling(n[0], y, n[2])), &back);
+                Some((
+                    multiply(values, &scaled),
+                    is_2d && n[2] == 1.0 && n[5] == 0.0,
+                    own,
+                ))
+            }
+            M::Scale3d(own) => {
+                let n = self.matrix_numbers(arguments, &[1.0, 0.0, 0.0, 0.0])?;
+                let about = translation(n[1], n[2], n[3]);
+                let back = translation(-n[1], -n[2], -n[3]);
+                let scaled = multiply(&multiply(&about, &scaling(n[0], n[0], n[0])), &back);
+                Some((multiply(values, &scaled), is_2d && n[0] == 1.0, own))
+            }
+            M::Rotate(own) => {
+                let n = self.matrix_numbers(arguments, &[0.0, f64::NAN, f64::NAN])?;
+                let (x, y, z) = if n[1].is_nan() && n[2].is_nan() {
+                    (0.0, 0.0, n[0])
+                } else {
+                    (
+                        n[0],
+                        if n[1].is_nan() { 0.0 } else { n[1] },
+                        if n[2].is_nan() { 0.0 } else { n[2] },
+                    )
+                };
+                let turned = multiply(
+                    &multiply(&rotation(0.0, 0.0, 1.0, z), &rotation(0.0, 1.0, 0.0, y)),
+                    &rotation(1.0, 0.0, 0.0, x),
+                );
+                Some((
+                    multiply(values, &turned),
+                    is_2d && x == 0.0 && y == 0.0,
+                    own,
+                ))
+            }
+            M::RotateFromVector(own) => {
+                let n = self.matrix_numbers(arguments, &[0.0, 0.0])?;
+                let degrees = if n[0] == 0.0 && n[1] == 0.0 {
+                    0.0
+                } else {
+                    n[1].atan2(n[0]).to_degrees()
+                };
+                Some((
+                    multiply(values, &rotation(0.0, 0.0, 1.0, degrees)),
+                    is_2d,
+                    own,
+                ))
+            }
+            M::RotateAxisAngle(own) => {
+                let n = self.matrix_numbers(arguments, &[0.0, 0.0, 0.0, 0.0])?;
+                let flat = n[0] == 0.0 && n[1] == 0.0;
+                Some((
+                    multiply(values, &rotation(n[0], n[1], n[2], n[3])),
+                    is_2d && flat,
+                    own,
+                ))
+            }
+            M::SkewX(own) => {
+                let n = self.matrix_numbers(arguments, &[0.0])?;
+                Some((multiply(values, &skew(n[0], 0.0)), is_2d, own))
+            }
+            M::SkewY(own) => {
+                let n = self.matrix_numbers(arguments, &[0.0])?;
+                Some((multiply(values, &skew(0.0, n[0])), is_2d, own))
+            }
+            M::Multiply(own) => {
+                let (other, other_2d) = self.matrix_from_dictionary(first)?;
+                Some((multiply(values, &other), is_2d && other_2d, own))
+            }
+            M::PreMultiplySelf => {
+                let (other, other_2d) = self.matrix_from_dictionary(first)?;
+                Some((multiply(&other, values), is_2d && other_2d, true))
+            }
+            M::FlipX => Some((multiply(values, &scaling(-1.0, 1.0, 1.0)), is_2d, false)),
+            M::FlipY => Some((multiply(values, &scaling(1.0, -1.0, 1.0)), is_2d, false)),
+            M::Inverse(own) => Some(match invert(values) {
+                Some(inverse) => (inverse, is_2d, own),
+                None => ([f64::NAN; 16], false, own),
+            }),
+            M::SetMatrixValue => {
+                let (values, is_2d) = self.matrix_init(first.clone())?;
+                Some((values, is_2d, true))
+            }
+            _ => None,
         })
     }
 

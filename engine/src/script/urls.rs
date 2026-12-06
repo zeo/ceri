@@ -381,7 +381,14 @@ impl ScriptRuntime {
     ) -> Result<Value, ScriptError> {
         use UrlMember as M;
         match member {
-            M::CanParse => return Ok(Value::Bool(self.url_arguments(&arguments)?.is_some())),
+            M::CanParse => {
+                if arguments.is_empty() {
+                    return Err(self.type_error(
+                        "Failed to execute 'canParse' on 'URL': 1 argument required, but only 0 present.",
+                    ));
+                }
+                return Ok(Value::Bool(self.url_arguments(&arguments)?.is_some()));
+            }
             M::CreateObjectUrl => {
                 let (mime_type, bytes) = match arguments.first() {
                     Some(Value::Blob(blob)) => (blob.mime_type.clone(), blob.bytes.clone()),
@@ -406,6 +413,11 @@ impl ScriptRuntime {
                 return Ok(Value::Undefined);
             }
             M::Parse => {
+                if arguments.is_empty() {
+                    return Err(self.type_error(
+                        "Failed to execute 'parse' on 'URL': 1 argument required, but only 0 present.",
+                    ));
+                }
                 return Ok(match self.url_arguments(&arguments)? {
                     Some(url) => {
                         let prototype = self.intrinsics.urls.url.clone();

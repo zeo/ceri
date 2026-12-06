@@ -76,6 +76,9 @@ pub(super) enum PromiseFunction {
     // a step of Array.fromAsync once what it awaited settled
     FromAsyncStep(Rc<super::from_async::FromAsync>, super::from_async::Phase),
     DisposalStep(Rc<super::disposables::AsyncDisposal>, bool),
+    ModuleAsyncStep(String, bool),
+    DynamicImportRun(Rc<super::modules::PendingDynamicImport>),
+    DynamicImportFinish(Rc<super::modules::DynamicImportWait>, bool),
 }
 
 impl PromiseFunction {
@@ -112,6 +115,12 @@ impl PromiseFunction {
             Self::Settle { value, .. } => tracer.trace_value(value),
             Self::FromAsyncStep(state, _) => state.trace(tracer),
             Self::DisposalStep(disposal, _) => disposal.trace(tracer),
+            Self::DynamicImportRun(pending) if tracer.visit_rc(pending) => {
+                pending.trace(tracer);
+            }
+            Self::DynamicImportFinish(wait, _) if tracer.visit_rc(wait) => {
+                wait.trace(tracer);
+            }
             _ => {}
         }
     }
@@ -656,6 +665,13 @@ impl ScriptRuntime {
             }
             PromiseFunction::DisposalStep(disposal, rejected) => {
                 self.step_disposal(&disposal, rejected, argument(&arguments, 0))
+            }
+            PromiseFunction::ModuleAsyncStep(key, rejected) => {
+                self.step_async_module(&key, rejected, argument(&arguments, 0))
+            }
+            PromiseFunction::DynamicImportRun(pending) => self.run_pending_dynamic_import(&pending),
+            PromiseFunction::DynamicImportFinish(wait, rejected) => {
+                self.finish_dynamic_import_wait(&wait, rejected, argument(&arguments, 0))
             }
         }
     }

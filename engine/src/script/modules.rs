@@ -5,13 +5,89 @@
 use super::compiler::ModuleCode;
 use super::*;
 
-pub(super) struct DeferredModule {
+const ASYNC_EVAL_DONE: u64 = u64::MAX;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ModuleStatus {
+    Linked,
+    Evaluating,
+    EvaluatingAsync,
+    Evaluated,
+}
+
+pub(super) struct CyclicModule {
     pub(super) url: AppUrl,
     pub(super) code: Rc<compiler::Code>,
     pub(super) scope: vm::ScopeRef,
     pub(super) dependencies: Vec<(String, bool)>,
     pub(super) has_tla: bool,
-    pub(super) pending_promise: Option<PromiseHandle>,
+    pub(super) status: ModuleStatus,
+    pub(super) dfs_index: Option<u32>,
+    pub(super) dfs_ancestor_index: Option<u32>,
+    pub(super) cycle_root: Option<String>,
+    pub(super) async_eval_order: Option<u64>,
+    pub(super) pending_async_deps: usize,
+    pub(super) async_parent_modules: Vec<String>,
+    pub(super) top_level_capability: Option<PromiseHandle>,
+    pub(super) evaluation_error: Option<Value>,
+}
+
+impl CyclicModule {
+    fn is_async_evaluating(&self) -> bool {
+        self.async_eval_order
+            .is_some_and(|order| order != ASYNC_EVAL_DONE)
+    }
+
+    pub(super) fn trace(&self, tracer: &mut super::heap::Tracer) {
+        tracer.mark_scope(self.scope.clone());
+        if let Some(promise) = &self.top_level_capability {
+            tracer.trace_promise(promise);
+        }
+        if let Some(error) = &self.evaluation_error {
+            tracer.trace_value(error);
+        }
+    }
+}
+
+pub(super) struct PendingDynamicImport {
+    pub(super) base_url: Option<AppUrl>,
+    pub(super) specifier: String,
+    pub(super) type_attribute: Option<Value>,
+    pub(super) source_phase: bool,
+    pub(super) defer_phase: bool,
+    pub(super) result: PromiseHandle,
+}
+
+impl PendingDynamicImport {
+    pub(super) fn trace(&self, tracer: &mut super::heap::Tracer) {
+        if let Some(attr) = &self.type_attribute {
+            tracer.trace_value(attr);
+        }
+        tracer.trace_promise(&self.result);
+    }
+}
+
+pub(super) struct DynamicImportWait {
+    pub(super) remaining: Cell<usize>,
+    pub(super) settled: Cell<bool>,
+    pub(super) namespace: ModuleNamespace,
+    pub(super) defer_phase: bool,
+    pub(super) result: PromiseHandle,
+}
+
+impl DynamicImportWait {
+    pub(super) fn trace(&self, tracer: &mut super::heap::Tracer) {
+        for value in self.namespace.values.values() {
+            tracer.trace_value(value);
+        }
+        if let Some(obj) = self.namespace.object.borrow().as_ref() {
+            tracer.trace_value(obj);
+        }
+        if let Some(obj) = self.namespace.deferred_object.borrow().as_ref() {
+            tracer.trace_value(obj);
+        }
+        tracer.trace_promise(&self.result);
+    }
 }
 
 struct ModuleRecord {
@@ -68,8 +144,6 @@ fn same_export_binding(left: &Value, right: &Value) -> bool {
     }
 }
 
-type ModuleDepEdges = HashMap<String, Vec<String>>;
-
 impl ScriptRuntime {
     pub(super) fn execute_module_graph<L: ModuleSourceLoader>(
         &mut self,
@@ -77,202 +151,100 @@ impl ScriptRuntime {
         url: AppUrl,
         loader: &mut L,
     ) -> Result<ModuleNamespace, ScriptError> {
-        self.execute_module_graph_with_phase(source, url, loader, false)
+        let (namespace, promises) = self.load_and_start_module_graph(source, url, loader, false)?;
+        for promise in &promises {
+            promise.borrow_mut().handled = true;
+        }
+        let root_base = self.temp_roots.len();
+        for promise in &promises {
+            self.temp_roots.push(Value::Promise(promise.clone()));
+        }
+        let drained = self.drain_microtasks();
+        self.temp_roots.truncate(root_base);
+        drained?;
+        for promise in promises {
+            if let PromiseOutcome::Rejected(reason) = promise.borrow().outcome.clone() {
+                return Err(self.throw_value(reason));
+            }
+        }
+        Ok(namespace)
     }
 
-    pub(super) fn execute_module_graph_with_phase<L: ModuleSourceLoader>(
+    pub(super) fn load_and_start_module_graph<L: ModuleSourceLoader>(
         &mut self,
         source: &str,
         url: AppUrl,
         loader: &mut L,
         defer_phase: bool,
-    ) -> Result<ModuleNamespace, ScriptError> {
+    ) -> Result<(ModuleNamespace, Vec<PromiseHandle>), ScriptError> {
         let key = url.to_string();
-        if let Some(error_value) = self.module_errors.get(&key).cloned() {
-            return Err(self.throw_value(error_value));
-        }
-        if self.module_cache.contains_key(&key) {
-            if self.deferred_modules.contains_key(&key) {
-                let mut stack = Vec::new();
-                let mut pending = Vec::new();
-                let res = if defer_phase {
-                    self.evaluate_async_transitive(&key, &mut stack, &mut pending)
-                } else {
-                    self.evaluate_stored(&key, &mut stack, &mut pending)
-                };
-                self.finish_graph_evaluation(res, &mut pending, &stack, None)?;
+        if !self.module_cache.contains_key(&key) {
+            let mut graph = ModuleGraph::default();
+            self.instantiate(&mut graph, source, url, loader)?;
+            self.link(&mut graph)?;
+            let keys = graph.order.clone();
+            for current in &keys {
+                let namespace = graph.namespaces.remove(current).unwrap_or_else(|| {
+                    ModuleNamespace::with_key(current.as_str(), BTreeMap::new())
+                });
+                self.module_cache.insert(current.clone(), namespace);
             }
-            return Ok(self.module_cache[&key].clone());
-        }
-        let mut graph = ModuleGraph::default();
-        self.instantiate(&mut graph, source, url, loader)?;
-        self.link(&mut graph)?;
-        let keys = graph.order.clone();
-        for current in &keys {
-            let namespace = graph
-                .namespaces
-                .remove(current)
-                .unwrap_or_else(|| ModuleNamespace::with_key(current.as_str(), BTreeMap::new()));
-            self.module_cache.insert(current.clone(), namespace);
-        }
-        let dep_edges: HashMap<String, Vec<String>> = graph
-            .records
-            .iter()
-            .map(|(k, r)| {
-                (
-                    k.clone(),
-                    r.dependencies
-                        .iter()
-                        .map(|(_, _, _, d)| d.clone())
-                        .collect(),
-                )
-            })
-            .collect();
-        for current in &keys {
-            if let Some(record) = graph.records.remove(current)
-                && !record.evaluated
-                && let (Some(module), Some(scope)) = (record.module, record.scope)
-            {
-                let deps = record
-                    .dependencies
-                    .into_iter()
-                    .map(|(_, _, deferred, dep_key)| (dep_key, deferred))
-                    .collect();
-                self.deferred_modules.insert(
-                    current.clone(),
-                    DeferredModule {
-                        url: record.url,
-                        code: module.code,
-                        scope,
-                        dependencies: deps,
-                        has_tla: module.has_tla,
-                        pending_promise: None,
-                    },
-                );
+            for current in &keys {
+                if let Some(record) = graph.records.remove(current)
+                    && !record.evaluated
+                    && let (Some(module), Some(scope)) = (record.module, record.scope)
+                {
+                    let deps = record
+                        .dependencies
+                        .into_iter()
+                        .map(|(_, _, deferred, dep_key)| (dep_key, deferred))
+                        .collect();
+                    self.cyclic_modules.insert(
+                        current.clone(),
+                        CyclicModule {
+                            url: record.url,
+                            code: module.code,
+                            scope,
+                            dependencies: deps,
+                            has_tla: module.has_tla,
+                            status: ModuleStatus::Linked,
+                            dfs_index: None,
+                            dfs_ancestor_index: None,
+                            cycle_root: None,
+                            async_eval_order: None,
+                            pending_async_deps: 0,
+                            async_parent_modules: Vec::new(),
+                            top_level_capability: None,
+                            evaluation_error: None,
+                        },
+                    );
+                }
             }
         }
-        let mut stack = Vec::new();
-        let mut pending = Vec::new();
-        let eval_result = if defer_phase {
-            self.evaluate_async_transitive(&key, &mut stack, &mut pending)
+        let promises = if defer_phase {
+            let mut async_deps = Vec::new();
+            self.gather_async_transitive(&key, &mut HashSet::default(), &mut async_deps);
+            async_deps
+                .into_iter()
+                .map(|dep| self.evaluate_cyclic_module(&dep))
+                .collect()
         } else {
-            self.evaluate_stored(&key, &mut stack, &mut pending)
+            vec![self.evaluate_cyclic_module(&key)]
         };
-        self.finish_graph_evaluation(eval_result, &mut pending, &stack, Some((&keys, &dep_edges)))?;
-        Ok(self.module_cache[&key].clone())
+        Ok((self.module_cache[&key].clone(), promises))
     }
 
-    fn finish_graph_evaluation(
-        &mut self,
-        eval_result: Result<(), (String, ScriptError)>,
-        pending: &mut Vec<(String, PromiseHandle)>,
-        stack: &[String],
-        graph_info: Option<(&[String], &ModuleDepEdges)>,
-    ) -> Result<(), ScriptError> {
-        let final_result = match eval_result {
-            Ok(()) => self.await_pending_modules(pending),
-            Err(err) => Err(err),
+    fn is_module_scc_evaluated(&self, key: &str) -> bool {
+        let Some(rec) = self.cyclic_modules.get(key) else {
+            return true;
         };
-        if let Err((failing, error)) = final_result {
-            for (k, _) in pending.drain(..) {
-                self.evaluating_modules.remove(&k);
-            }
-            for k in stack {
-                self.evaluating_modules.remove(k);
-            }
-            self.evaluating_modules.remove(&failing);
-            let thrown = self.take_thrown(error);
-            let mut failed = HashSet::default();
-            failed.insert(failing.clone());
-            for ancestor in stack {
-                failed.insert(ancestor.clone());
-            }
-            if let Some((keys, dep_edges)) = graph_info {
-                for current in keys {
-                    if !failed.contains(current)
-                        && !self.deferred_modules.contains_key(current)
-                        && edges_reach(dep_edges, current, &failing)
-                    {
-                        failed.insert(current.clone());
-                    }
-                }
-                for current in keys {
-                    if failed.contains(current) {
-                        self.module_cache.remove(current);
-                        self.deferred_modules.remove(current);
-                        self.module_errors.insert(current.clone(), thrown.clone());
-                    }
-                }
-            } else {
-                for current in &failed {
-                    self.module_cache.remove(current);
-                    self.deferred_modules.remove(current);
-                    self.module_errors.insert(current.clone(), thrown.clone());
-                }
-            }
-            return Err(self.throw_value(thrown));
+        if let Some(root) = &rec.cycle_root {
+            self.cyclic_modules
+                .get(root)
+                .is_none_or(|root_rec| root_rec.status == ModuleStatus::Evaluated)
+        } else {
+            rec.status == ModuleStatus::Evaluated
         }
-        Ok(())
-    }
-
-    fn await_pending_modules(
-        &mut self,
-        pending: &mut Vec<(String, PromiseHandle)>,
-    ) -> Result<(), (String, ScriptError)> {
-        if pending.is_empty() {
-            return Ok(());
-        }
-        let items = std::mem::take(pending);
-        let root_base = self.temp_roots.len();
-        for (_, promise) in &items {
-            self.temp_roots.push(Value::Promise(promise.clone()));
-        }
-        let drained = self.drain_microtasks();
-        self.temp_roots.truncate(root_base);
-        if let Err(err) = drained {
-            for (k, _) in &items {
-                self.evaluating_modules.remove(k);
-                self.deferred_modules.remove(k);
-            }
-            return Err((items[0].0.clone(), err));
-        }
-        let mut first_error: Option<(String, Value)> = None;
-        for (k, promise) in items {
-            let outcome = {
-                let mut data = promise.borrow_mut();
-                match data.outcome.clone() {
-                    PromiseOutcome::Rejected(reason) => {
-                        data.handled = true;
-                        Some(Err(reason))
-                    }
-                    PromiseOutcome::Fulfilled(_) => Some(Ok(())),
-                    PromiseOutcome::Pending => None,
-                }
-            };
-            match outcome {
-                Some(Ok(())) => {
-                    self.evaluating_modules.remove(&k);
-                    self.deferred_modules.remove(&k);
-                }
-                Some(Err(reason)) => {
-                    self.evaluating_modules.remove(&k);
-                    self.deferred_modules.remove(&k);
-                    if first_error.is_none() {
-                        first_error = Some((k, reason));
-                    }
-                }
-                None => {
-                    // stays in evaluating_modules and deferred_modules until its promise settles
-                    if let Some(rec) = self.deferred_modules.get_mut(&k) {
-                        rec.pending_promise = Some(promise);
-                    }
-                }
-            }
-        }
-        if let Some((failing, reason)) = first_error {
-            return Err((failing, self.throw_value(reason)));
-        }
-        Ok(())
     }
 
     fn gather_async_transitive(
@@ -284,14 +256,14 @@ impl ScriptRuntime {
         if !seen.insert(key.to_string()) {
             return;
         }
-        if self.evaluating_modules.contains(key) {
-            return;
-        }
-        let Some(rec) = self.deferred_modules.get(key) else {
+        let Some(rec) = self.cyclic_modules.get(key) else {
             return;
         };
+        if rec.status == ModuleStatus::Evaluating || self.is_module_scc_evaluated(key) {
+            return;
+        }
         if rec.has_tla {
-            if !out.contains(&key.to_string()) {
+            if !out.iter().any(|existing| existing == key) {
                 out.push(key.to_string());
             }
             return;
@@ -301,87 +273,376 @@ impl ScriptRuntime {
         }
     }
 
-    fn evaluate_async_transitive(
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn evaluate_cyclic_module(&mut self, key: &str) -> PromiseHandle {
+        let Some(target) = self.cyclic_modules.get(key).map(|rec| {
+            if matches!(
+                rec.status,
+                ModuleStatus::EvaluatingAsync | ModuleStatus::Evaluated
+            ) {
+                rec.cycle_root.clone().unwrap_or_else(|| key.to_string())
+            } else {
+                key.to_string()
+            }
+        }) else {
+            return self.fulfilled_promise(Value::Undefined);
+        };
+        if let Some(existing) = self
+            .cyclic_modules
+            .get(&target)
+            .and_then(|rec| rec.top_level_capability.clone())
+        {
+            return existing;
+        }
+        let capability = Self::pending_promise();
+        if let Some(rec) = self.cyclic_modules.get_mut(&target) {
+            rec.top_level_capability = Some(capability.clone());
+        }
+        let mut stack = Vec::new();
+        match self.inner_module_evaluation(&target, &mut stack, 0) {
+            Err(error) => {
+                let reason = self.take_thrown(error);
+                for member in stack {
+                    if let Some(rec) = self.cyclic_modules.get_mut(&member) {
+                        rec.status = ModuleStatus::Evaluated;
+                        rec.evaluation_error = Some(reason.clone());
+                        if rec.cycle_root.is_none() {
+                            rec.cycle_root = Some(target.clone());
+                        }
+                    }
+                }
+                if let Some(rec) = self.cyclic_modules.get_mut(&target) {
+                    rec.status = ModuleStatus::Evaluated;
+                    rec.evaluation_error = Some(reason.clone());
+                    if rec.cycle_root.is_none() {
+                        rec.cycle_root = Some(target.clone());
+                    }
+                }
+                self.settle_promise(&capability, PromiseOutcome::Rejected(reason));
+            }
+            Ok(_) => {
+                let still_async = self
+                    .cyclic_modules
+                    .get(&target)
+                    .is_some_and(CyclicModule::is_async_evaluating);
+                if !still_async {
+                    self.settle_promise(&capability, PromiseOutcome::Fulfilled(Value::Undefined));
+                }
+            }
+        }
+        capability
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn inner_module_evaluation(
         &mut self,
         key: &str,
         stack: &mut Vec<String>,
-        pending: &mut Vec<(String, PromiseHandle)>,
-    ) -> Result<(), (String, ScriptError)> {
-        let mut async_deps = Vec::new();
-        self.gather_async_transitive(key, &mut HashSet::default(), &mut async_deps);
-        for dep in async_deps {
-            self.evaluate_stored(&dep, stack, pending)?;
+        mut index: u32,
+    ) -> Result<u32, ScriptError> {
+        let Some(status) = self.cyclic_modules.get(key).map(|rec| rec.status) else {
+            return Ok(index);
+        };
+        match status {
+            ModuleStatus::Evaluated => {
+                if let Some(error) = self.cyclic_modules[key].evaluation_error.clone() {
+                    return Err(self.throw_value(error));
+                }
+                return Ok(index);
+            }
+            ModuleStatus::Evaluating | ModuleStatus::EvaluatingAsync => return Ok(index),
+            ModuleStatus::Linked => {}
+        }
+        {
+            let rec = self
+                .cyclic_modules
+                .get_mut(key)
+                .expect("module checked above");
+            rec.status = ModuleStatus::Evaluating;
+            rec.dfs_index = Some(index);
+            rec.dfs_ancestor_index = Some(index);
+            rec.pending_async_deps = 0;
+        }
+        index += 1;
+        stack.push(key.to_string());
+
+        let deps = self.cyclic_modules[key].dependencies.clone();
+        let mut evaluation_list = Vec::new();
+        for (dep_key, is_deferred) in deps {
+            if is_deferred {
+                let mut additional = Vec::new();
+                self.gather_async_transitive(&dep_key, &mut HashSet::default(), &mut additional);
+                for item in additional {
+                    if !evaluation_list.contains(&item) {
+                        evaluation_list.push(item);
+                    }
+                }
+            } else if !evaluation_list.contains(&dep_key) {
+                evaluation_list.push(dep_key);
+            }
+        }
+
+        for req in evaluation_list {
+            index = self.inner_module_evaluation(&req, stack, index)?;
+            let Some(req_status) = self.cyclic_modules.get(&req).map(|rec| rec.status) else {
+                continue;
+            };
+            let effective_req = if req_status == ModuleStatus::Evaluating {
+                let req_anc = self.cyclic_modules[&req]
+                    .dfs_ancestor_index
+                    .expect("evaluating module has ancestor index");
+                if let Some(cur) = self.cyclic_modules.get_mut(key) {
+                    let prev = cur.dfs_ancestor_index.unwrap_or(req_anc);
+                    cur.dfs_ancestor_index = Some(prev.min(req_anc));
+                }
+                req
+            } else {
+                let root = self.cyclic_modules[&req]
+                    .cycle_root
+                    .clone()
+                    .unwrap_or_else(|| req.clone());
+                if let Some(error) = self
+                    .cyclic_modules
+                    .get(&root)
+                    .and_then(|rec| rec.evaluation_error.clone())
+                {
+                    return Err(self.throw_value(error));
+                }
+                root
+            };
+            if self
+                .cyclic_modules
+                .get(&effective_req)
+                .is_some_and(CyclicModule::is_async_evaluating)
+            {
+                if let Some(cur) = self.cyclic_modules.get_mut(key) {
+                    cur.pending_async_deps += 1;
+                }
+                if let Some(dep_rec) = self.cyclic_modules.get_mut(&effective_req) {
+                    dep_rec.async_parent_modules.push(key.to_string());
+                }
+            }
+        }
+
+        let (pending_async_deps, has_tla) = {
+            let rec = &self.cyclic_modules[key];
+            (rec.pending_async_deps, rec.has_tla)
+        };
+        if pending_async_deps > 0 || has_tla {
+            let order = self.next_async_eval_order;
+            self.next_async_eval_order += 1;
+            if let Some(rec) = self.cyclic_modules.get_mut(key) {
+                rec.async_eval_order = Some(order);
+            }
+            if pending_async_deps == 0 {
+                self.execute_async_module(key)?;
+            }
+        } else {
+            let (code, scope, url) = {
+                let rec = &self.cyclic_modules[key];
+                (rec.code.clone(), rec.scope.clone(), rec.url.clone())
+            };
+            let _ = self.run_module_code_step(code, scope, url)?;
+        }
+
+        let is_scc_root = {
+            let rec = &self.cyclic_modules[key];
+            rec.dfs_ancestor_index == rec.dfs_index
+        };
+        if is_scc_root {
+            loop {
+                let popped = stack.pop().expect("scc root is on stack");
+                if let Some(rec) = self.cyclic_modules.get_mut(&popped) {
+                    rec.cycle_root = Some(key.to_string());
+                    if rec.async_eval_order.is_none() {
+                        rec.status = ModuleStatus::Evaluated;
+                    } else {
+                        rec.status = ModuleStatus::EvaluatingAsync;
+                    }
+                }
+                if popped == key {
+                    break;
+                }
+            }
+        }
+        Ok(index)
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn execute_async_module(&mut self, key: &str) -> Result<(), ScriptError> {
+        let (code, scope, url) = {
+            let rec = &self.cyclic_modules[key];
+            (rec.code.clone(), rec.scope.clone(), rec.url.clone())
+        };
+        let promise = match self.run_module_code_step(code, scope, url) {
+            Ok(Some(promise)) => promise,
+            Ok(None) => self.fulfilled_promise(Value::Undefined),
+            Err(error) => {
+                let reason = self.take_thrown(error);
+                let rejected = self.rejected_promise_value(reason);
+                rejected.borrow_mut().handled = true;
+                rejected
+            }
+        };
+        let on_fulfilled = self.native_function(
+            Native::Promise(Rc::new(promises::PromiseFunction::ModuleAsyncStep(
+                key.to_string(),
+                false,
+            ))),
+            "",
+            1,
+        );
+        let on_rejected = self.native_function(
+            Native::Promise(Rc::new(promises::PromiseFunction::ModuleAsyncStep(
+                key.to_string(),
+                true,
+            ))),
+            "",
+            1,
+        );
+        let derived = self.promise_then(promise, Some(&on_fulfilled), Some(&on_rejected))?;
+        if let Value::Promise(p) = derived {
+            p.borrow_mut().handled = true;
         }
         Ok(())
     }
 
-    fn evaluate_stored(
+    pub(super) fn step_async_module(
         &mut self,
         key: &str,
-        stack: &mut Vec<String>,
-        pending: &mut Vec<(String, PromiseHandle)>,
-    ) -> Result<(), (String, ScriptError)> {
-        if let Some(error_value) = self.module_errors.get(key).cloned() {
-            return Err((key.to_string(), self.throw_value(error_value)));
+        rejected: bool,
+        reason: Value,
+    ) -> Result<Value, ScriptError> {
+        if rejected {
+            self.async_module_execution_rejected(key, reason);
+        } else {
+            self.async_module_execution_fulfilled(key)?;
         }
-        if !self.deferred_modules.contains_key(key) || self.evaluating_modules.contains(key) {
-            return Ok(());
-        }
-        self.evaluating_modules.insert(key.to_string());
-        stack.push(key.to_string());
-        let dependencies = self.deferred_modules[key].dependencies.clone();
-        let mut dep_pending = Vec::new();
-        for (dep_key, is_deferred) in dependencies {
-            let res = if is_deferred {
-                self.evaluate_async_transitive(&dep_key, stack, &mut dep_pending)
-            } else {
-                self.evaluate_stored(&dep_key, stack, &mut dep_pending)
-            };
-            if let Err(err) = res {
-                for (k, _) in dep_pending {
-                    self.evaluating_modules.remove(&k);
-                }
-                self.evaluating_modules.remove(key);
-                stack.pop();
-                return Err(err);
-            }
-        }
-        if !dep_pending.is_empty()
-            && let Err(err) = self.await_pending_modules(&mut dep_pending)
-        {
-            self.evaluating_modules.remove(key);
-            stack.pop();
-            return Err(err);
-        }
-        let Some((code, scope, url)) = self
-            .deferred_modules
+        Ok(Value::Undefined)
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn gather_available_ancestors(&mut self, key: &str, exec_list: &mut Vec<String>) {
+        let parents = self
+            .cyclic_modules
             .get(key)
-            .map(|r| (r.code.clone(), r.scope.clone(), r.url.clone()))
-        else {
-            self.evaluating_modules.remove(key);
-            stack.pop();
-            return Ok(());
-        };
-        match self.run_module_code_step(code, scope, url) {
-            Ok(None) => {
-                self.evaluating_modules.remove(key);
-                self.deferred_modules.remove(key);
-                stack.pop();
-                Ok(())
+            .map(|rec| rec.async_parent_modules.clone())
+            .unwrap_or_default();
+        for parent in parents {
+            if exec_list.contains(&parent) {
+                continue;
             }
-            Ok(Some(promise)) => {
-                if let Some(rec) = self.deferred_modules.get_mut(key) {
-                    rec.pending_promise = Some(promise.clone());
+            let root_has_error = self
+                .cyclic_modules
+                .get(&parent)
+                .and_then(|rec| rec.cycle_root.as_deref())
+                .and_then(|root| self.cyclic_modules.get(root))
+                .is_some_and(|root_rec| root_rec.evaluation_error.is_some());
+            if root_has_error {
+                continue;
+            }
+            let (ready, has_tla) = {
+                let Some(rec) = self.cyclic_modules.get_mut(&parent) else {
+                    continue;
+                };
+                rec.pending_async_deps = rec.pending_async_deps.saturating_sub(1);
+                (rec.pending_async_deps == 0, rec.has_tla)
+            };
+            if ready {
+                exec_list.push(parent.clone());
+                if !has_tla {
+                    self.gather_available_ancestors(&parent, exec_list);
                 }
-                pending.push((key.to_string(), promise));
-                stack.pop();
-                Ok(())
             }
-            Err(error) => {
-                self.evaluating_modules.remove(key);
-                stack.pop();
-                Err((key.to_string(), error))
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn async_module_execution_fulfilled(&mut self, key: &str) -> Result<(), ScriptError> {
+        let cap = {
+            let Some(rec) = self.cyclic_modules.get_mut(key) else {
+                return Ok(());
+            };
+            if rec.status == ModuleStatus::Evaluated {
+                return Ok(());
             }
+            rec.async_eval_order = Some(ASYNC_EVAL_DONE);
+            rec.status = ModuleStatus::Evaluated;
+            rec.top_level_capability.clone()
+        };
+        if let Some(cap) = cap {
+            self.settle_promise(&cap, PromiseOutcome::Fulfilled(Value::Undefined));
+        }
+        let mut exec_list = Vec::new();
+        self.gather_available_ancestors(key, &mut exec_list);
+        exec_list.sort_by_key(|k| {
+            self.cyclic_modules
+                .get(k)
+                .and_then(|rec| rec.async_eval_order)
+                .unwrap_or(u64::MAX)
+        });
+        for item in exec_list {
+            let Some((status, has_tla)) = self
+                .cyclic_modules
+                .get(&item)
+                .map(|rec| (rec.status, rec.has_tla))
+            else {
+                continue;
+            };
+            if status == ModuleStatus::Evaluated {
+                continue;
+            }
+            if has_tla {
+                self.execute_async_module(&item)?;
+            } else {
+                let (code, scope, url) = {
+                    let rec = &self.cyclic_modules[&item];
+                    (rec.code.clone(), rec.scope.clone(), rec.url.clone())
+                };
+                match self.run_module_code_step(code, scope, url) {
+                    Err(error) => {
+                        let reason = self.take_thrown(error);
+                        self.async_module_execution_rejected(&item, reason);
+                    }
+                    Ok(_) => {
+                        let cap = {
+                            let rec = self.cyclic_modules.get_mut(&item).expect("module exists");
+                            rec.async_eval_order = Some(ASYNC_EVAL_DONE);
+                            rec.status = ModuleStatus::Evaluated;
+                            rec.top_level_capability.clone()
+                        };
+                        if let Some(cap) = cap {
+                            self.settle_promise(&cap, PromiseOutcome::Fulfilled(Value::Undefined));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn async_module_execution_rejected(&mut self, key: &str, error: Value) {
+        let (cap, parents) = {
+            let Some(rec) = self.cyclic_modules.get_mut(key) else {
+                return;
+            };
+            if rec.status == ModuleStatus::Evaluated {
+                return;
+            }
+            rec.evaluation_error = Some(error.clone());
+            rec.status = ModuleStatus::Evaluated;
+            rec.async_eval_order = Some(ASYNC_EVAL_DONE);
+            (
+                rec.top_level_capability.clone(),
+                rec.async_parent_modules.clone(),
+            )
+        };
+        if let Some(cap) = cap {
+            self.settle_promise(&cap, PromiseOutcome::Rejected(error.clone()));
+        }
+        for parent in parents {
+            self.async_module_execution_rejected(&parent, error.clone());
         }
     }
 
@@ -389,12 +650,18 @@ impl ScriptRuntime {
         if !seen.insert(key.to_string()) {
             return true;
         }
-        if self.evaluating_modules.contains(key) {
-            return false;
-        }
-        let Some(rec) = self.deferred_modules.get(key) else {
+        let Some(rec) = self.cyclic_modules.get(key) else {
             return true;
         };
+        if self.is_module_scc_evaluated(key) {
+            return true;
+        }
+        if matches!(
+            rec.status,
+            ModuleStatus::Evaluating | ModuleStatus::EvaluatingAsync
+        ) {
+            return false;
+        }
         if rec.has_tla {
             return false;
         }
@@ -406,54 +673,19 @@ impl ScriptRuntime {
         true
     }
 
-    fn sync_settled_async_modules(&mut self) {
-        let keys: Vec<String> = self
-            .deferred_modules
-            .iter()
-            .filter_map(|(k, r)| r.pending_promise.as_ref().map(|_| k.clone()))
-            .collect();
-        for key in keys {
-            let outcome = self
-                .deferred_modules
-                .get(&key)
-                .and_then(|r| r.pending_promise.as_ref())
-                .and_then(|p| {
-                    let mut data = p.borrow_mut();
-                    match data.outcome.clone() {
-                        PromiseOutcome::Fulfilled(_) => Some(Ok(())),
-                        PromiseOutcome::Rejected(reason) => {
-                            data.handled = true;
-                            Some(Err(reason))
-                        }
-                        PromiseOutcome::Pending => None,
-                    }
-                });
-            match outcome {
-                Some(Ok(())) => {
-                    self.evaluating_modules.remove(&key);
-                    self.deferred_modules.remove(&key);
-                }
-                Some(Err(reason)) => {
-                    self.evaluating_modules.remove(&key);
-                    self.deferred_modules.remove(&key);
-                    self.module_cache.remove(&key);
-                    self.module_errors.insert(key, reason);
-                }
-                None => {}
-            }
-        }
-    }
-
     pub(super) fn ensure_deferred_evaluated(&mut self, key: &str) -> Result<(), ScriptError> {
-        self.sync_settled_async_modules();
-        if let Some(error_value) = self.module_errors.get(key).cloned() {
-            return Err(self.throw_value(error_value));
-        }
-        if !self.deferred_modules.contains_key(key) {
-            if self.evaluating_modules.contains(key) {
-                return Err(self.type_error(
-                    "Cannot synchronously evaluate a module that is currently evaluating",
-                ));
+        let Some(rec) = self.cyclic_modules.get(key) else {
+            return Ok(());
+        };
+        if self.is_module_scc_evaluated(key) {
+            let root_key = rec.cycle_root.as_deref().unwrap_or(key);
+            if let Some(error) = self
+                .cyclic_modules
+                .get(root_key)
+                .and_then(|r| r.evaluation_error.clone())
+                .or_else(|| self.cyclic_modules[key].evaluation_error.clone())
+            {
+                return Err(self.throw_value(error));
             }
             return Ok(());
         }
@@ -462,10 +694,127 @@ impl ScriptRuntime {
                 "Cannot synchronously evaluate an async or currently-evaluating module",
             ));
         }
-        let mut stack = Vec::new();
-        let mut pending = Vec::new();
-        let res = self.evaluate_stored(key, &mut stack, &mut pending);
-        self.finish_graph_evaluation(res, &mut pending, &stack, None)
+        let cap = self.evaluate_cyclic_module(key);
+        cap.borrow_mut().handled = true;
+        if let PromiseOutcome::Rejected(reason) = cap.borrow().outcome.clone() {
+            return Err(self.throw_value(reason));
+        }
+        Ok(())
+    }
+
+    pub(super) fn run_pending_dynamic_import(
+        &mut self,
+        pending: &PendingDynamicImport,
+    ) -> Result<Value, ScriptError> {
+        let outcome = (|| -> Result<(ModuleNamespace, Vec<PromiseHandle>), ScriptError> {
+            let Some(base_url) = pending.base_url.clone() else {
+                return Err(runtime_error("dynamic import requires a document URL"));
+            };
+            let specifier_val = Value::String(pending.specifier.clone().into());
+            let normalized = pending.type_attribute.clone().map(|kind| {
+                let with_obj = self.object_from_entries(vec![("type".to_string(), kind)]);
+                self.object_from_entries(vec![("with".to_string(), with_obj)])
+            });
+            let (namespace, eval_promises) = self.dynamic_import_async(
+                base_url,
+                &specifier_val,
+                normalized.as_ref(),
+                pending.defer_phase,
+            )?;
+            if pending.source_phase {
+                return Err(self.throw_error(
+                    "SyntaxError",
+                    "source text modules do not have a source phase representation",
+                ));
+            }
+            Ok((namespace, eval_promises))
+        })();
+        match outcome {
+            Err(error) => {
+                let reason = self.take_thrown(error);
+                self.settle_promise(&pending.result, PromiseOutcome::Rejected(reason));
+            }
+            Ok((namespace, eval_promises)) => {
+                let mut waiting = Vec::new();
+                for promise in eval_promises {
+                    let outcome = promise.borrow().outcome.clone();
+                    match outcome {
+                        PromiseOutcome::Fulfilled(_) => {}
+                        PromiseOutcome::Rejected(reason) => {
+                            promise.borrow_mut().handled = true;
+                            self.settle_promise(&pending.result, PromiseOutcome::Rejected(reason));
+                            return Ok(Value::Undefined);
+                        }
+                        PromiseOutcome::Pending => waiting.push(promise),
+                    }
+                }
+                if waiting.is_empty() {
+                    let ns_val = if pending.defer_phase {
+                        self.deferred_namespace_object(&namespace)
+                    } else {
+                        self.namespace_object(&namespace)
+                    };
+                    self.settle_promise(&pending.result, PromiseOutcome::Fulfilled(ns_val));
+                } else {
+                    let wait = Rc::new(DynamicImportWait {
+                        remaining: Cell::new(waiting.len()),
+                        settled: Cell::new(false),
+                        namespace,
+                        defer_phase: pending.defer_phase,
+                        result: pending.result.clone(),
+                    });
+                    for promise in waiting {
+                        let on_ok = self.native_function(
+                            Native::Promise(Rc::new(
+                                promises::PromiseFunction::DynamicImportFinish(wait.clone(), false),
+                            )),
+                            "",
+                            1,
+                        );
+                        let on_err = self.native_function(
+                            Native::Promise(Rc::new(
+                                promises::PromiseFunction::DynamicImportFinish(wait.clone(), true),
+                            )),
+                            "",
+                            1,
+                        );
+                        let derived = self.promise_then(promise, Some(&on_ok), Some(&on_err))?;
+                        if let Value::Promise(p) = derived {
+                            p.borrow_mut().handled = true;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(Value::Undefined)
+    }
+
+    pub(super) fn finish_dynamic_import_wait(
+        &mut self,
+        wait: &DynamicImportWait,
+        rejected: bool,
+        reason: Value,
+    ) -> Result<Value, ScriptError> {
+        if wait.settled.get() {
+            return Ok(Value::Undefined);
+        }
+        if rejected {
+            wait.settled.set(true);
+            self.settle_promise(&wait.result, PromiseOutcome::Rejected(reason));
+            return Ok(Value::Undefined);
+        }
+        let left = wait.remaining.get().saturating_sub(1);
+        wait.remaining.set(left);
+        if left == 0 {
+            wait.settled.set(true);
+            let ns_val = if wait.defer_phase {
+                self.deferred_namespace_object(&wait.namespace)
+            } else {
+                self.namespace_object(&wait.namespace)
+            };
+            self.settle_promise(&wait.result, PromiseOutcome::Fulfilled(ns_val));
+        }
+        Ok(Value::Undefined)
     }
 
     fn instantiate_synthetic(
@@ -911,24 +1260,4 @@ impl ScriptRuntime {
         }
         Ok(())
     }
-}
-
-fn edges_reach(edges: &HashMap<String, Vec<String>>, start: &str, target: &str) -> bool {
-    let mut visited = HashSet::default();
-    let mut work = vec![start];
-    while let Some(current) = work.pop() {
-        if !visited.insert(current) {
-            continue;
-        }
-        let Some(deps) = edges.get(current) else {
-            continue;
-        };
-        for dep in deps {
-            if dep == target {
-                return true;
-            }
-            work.push(dep.as_str());
-        }
-    }
-    false
 }

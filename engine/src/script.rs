@@ -85,6 +85,7 @@ mod urlpattern;
 mod urls;
 mod viewtransitions;
 mod vm;
+mod wasm_api;
 mod webgl;
 mod websocket;
 mod xhr;
@@ -158,10 +159,266 @@ struct ArrayExtra {
     sparse_len: Option<u32>,
 }
 
+// repr(c) element buffer exposing guaranteed ptr/len offsets for inline jit array ops
+#[repr(C)]
+struct ArrayVec {
+    ptr: std::ptr::NonNull<Value>,
+    len: usize,
+    cap: usize,
+}
+
+impl ArrayVec {
+    #[inline(always)]
+    fn new() -> Self {
+        Self {
+            ptr: std::ptr::NonNull::dangling(),
+            len: 0,
+            cap: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn from_vec(vec: Vec<Value>) -> Self {
+        let mut md = std::mem::ManuallyDrop::new(vec);
+        let ptr = unsafe { std::ptr::NonNull::new_unchecked(md.as_mut_ptr()) };
+        Self {
+            ptr,
+            len: md.len(),
+            cap: md.capacity(),
+        }
+    }
+
+    #[inline(always)]
+    fn into_vec(self) -> Vec<Value> {
+        let md = std::mem::ManuallyDrop::new(self);
+        unsafe { Vec::from_raw_parts(md.ptr.as_ptr(), md.len, md.cap) }
+    }
+
+    #[inline(always)]
+    fn as_slice(&self) -> &[Value] {
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+    }
+
+    #[inline(always)]
+    fn as_mut_slice(&mut self) -> &mut [Value] {
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
+    }
+
+    #[inline(always)]
+    fn capacity(&self) -> usize {
+        self.cap
+    }
+
+    #[inline(always)]
+    fn with_vec<R>(&mut self, f: impl FnOnce(&mut Vec<Value>) -> R) -> R {
+        struct Restore<'a> {
+            dst: &'a mut ArrayVec,
+            vec: std::mem::ManuallyDrop<Vec<Value>>,
+        }
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                self.dst.ptr = unsafe { std::ptr::NonNull::new_unchecked(self.vec.as_mut_ptr()) };
+                self.dst.len = self.vec.len();
+                self.dst.cap = self.vec.capacity();
+            }
+        }
+        let vec = unsafe { Vec::from_raw_parts(self.ptr.as_ptr(), self.len, self.cap) };
+        self.ptr = std::ptr::NonNull::dangling();
+        self.len = 0;
+        self.cap = 0;
+        let mut guard = Restore {
+            dst: self,
+            vec: std::mem::ManuallyDrop::new(vec),
+        };
+        f(&mut guard.vec)
+    }
+
+    #[inline(always)]
+    fn push(&mut self, value: Value) {
+        if self.len < self.cap {
+            unsafe {
+                self.ptr.as_ptr().add(self.len).write(value);
+            }
+            self.len += 1;
+        } else {
+            self.push_grow(value);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_grow(&mut self, value: Value) {
+        self.with_vec(|v| v.push(value));
+    }
+
+    #[inline(always)]
+    fn pop(&mut self) -> Option<Value> {
+        if self.len == 0 {
+            None
+        } else {
+            self.len -= 1;
+            Some(unsafe { self.ptr.as_ptr().add(self.len).read() })
+        }
+    }
+
+    #[inline(always)]
+    fn reserve(&mut self, additional: usize) {
+        if self.cap - self.len < additional {
+            self.with_vec(|v| v.reserve(additional));
+        }
+    }
+
+    #[inline(always)]
+    fn reserve_exact(&mut self, additional: usize) {
+        if self.cap - self.len < additional {
+            self.with_vec(|v| v.reserve_exact(additional));
+        }
+    }
+
+    #[inline]
+    fn truncate(&mut self, new_len: usize) {
+        if new_len >= self.len {
+            return;
+        }
+        let old_len = self.len;
+        self.len = new_len;
+        let ptr = self.ptr.as_ptr();
+        unsafe {
+            for i in new_len..old_len {
+                let slot = ptr.add(i);
+                if !(*slot).is_copy() {
+                    drop_value_slow(std::ptr::read(slot));
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn resize(&mut self, new_len: usize, value: Value) {
+        self.with_vec(|v| v.resize(new_len, value));
+    }
+
+    #[inline]
+    fn remove(&mut self, index: usize) -> Value {
+        self.with_vec(|v| v.remove(index))
+    }
+
+    #[inline]
+    fn extend<I: IntoIterator<Item = Value>>(&mut self, iter: I) {
+        self.with_vec(|v| v.extend(iter));
+    }
+}
+
+impl Default for ArrayVec {
+    #[inline(always)]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for ArrayVec {
+    #[inline]
+    fn drop(&mut self) {
+        if self.cap != 0 {
+            let ptr = self.ptr.as_ptr();
+            let len = self.len;
+            let cap = self.cap;
+            self.len = 0;
+            self.cap = 0;
+            unsafe {
+                for i in 0..len {
+                    let slot = ptr.add(i);
+                    if !(*slot).is_copy() {
+                        std::ptr::read(slot).fast_drop();
+                    }
+                }
+                drop(Vec::from_raw_parts(ptr, 0, cap));
+            }
+        }
+    }
+}
+
+impl Clone for ArrayVec {
+    fn clone(&self) -> Self {
+        if self.len == 0 {
+            return Self::new();
+        }
+        let mut out: Vec<Value> = Vec::with_capacity(self.len);
+        let src = self.ptr.as_ptr();
+        let dst: *mut Value = out.as_mut_ptr();
+        unsafe {
+            for i in 0..self.len {
+                let v = &*src.add(i);
+                if v.is_copy() {
+                    std::ptr::copy_nonoverlapping(v as *const Value, dst.add(i), 1);
+                } else {
+                    std::ptr::write(dst.add(i), v.clone());
+                }
+            }
+            out.set_len(self.len);
+        }
+        Self::from_vec(out)
+    }
+}
+
+impl From<Vec<Value>> for ArrayVec {
+    #[inline(always)]
+    fn from(vec: Vec<Value>) -> Self {
+        Self::from_vec(vec)
+    }
+}
+
+impl std::ops::Deref for ArrayVec {
+    type Target = [Value];
+
+    #[inline(always)]
+    fn deref(&self) -> &[Value] {
+        self.as_slice()
+    }
+}
+
+impl std::ops::DerefMut for ArrayVec {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut [Value] {
+        self.as_mut_slice()
+    }
+}
+
+impl<'a> IntoIterator for &'a ArrayVec {
+    type Item = &'a Value;
+    type IntoIter = std::slice::Iter<'a, Value>;
+
+    #[inline(always)]
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_slice().iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut ArrayVec {
+    type Item = &'a mut Value;
+    type IntoIter = std::slice::IterMut<'a, Value>;
+
+    #[inline(always)]
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_mut_slice().iter_mut()
+    }
+}
+
+impl IntoIterator for ArrayVec {
+    type Item = Value;
+    type IntoIter = std::vec::IntoIter<Value>;
+
+    #[inline(always)]
+    fn into_iter(self) -> Self::IntoIter {
+        self.into_vec().into_iter()
+    }
+}
+
 // an array's elements, with rare prototype, integrity and named properties boxed out of line
+#[repr(C)]
 #[derive(Clone, Default)]
 struct ArrayData {
-    values: Vec<Value>,
+    values: ArrayVec,
     extra: Option<Box<ArrayExtra>>,
 }
 
@@ -234,9 +491,10 @@ enum Integrity {
 }
 
 impl From<Vec<Value>> for ArrayData {
+    #[inline(always)]
     fn from(values: Vec<Value>) -> Self {
         ArrayData {
-            values,
+            values: ArrayVec::from_vec(values),
             extra: None,
         }
     }
@@ -258,15 +516,17 @@ impl IntoIterator for ArrayData {
 }
 
 impl std::ops::Deref for ArrayData {
-    type Target = Vec<Value>;
+    type Target = ArrayVec;
 
-    fn deref(&self) -> &Vec<Value> {
+    #[inline(always)]
+    fn deref(&self) -> &ArrayVec {
         &self.values
     }
 }
 
 impl std::ops::DerefMut for ArrayData {
-    fn deref_mut(&mut self) -> &mut Vec<Value> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut ArrayVec {
         &mut self.values
     }
 }
@@ -916,6 +1176,12 @@ pub struct ScriptRuntime {
     active_module_scopes: Vec<vm::ScopeRef>,
     // active call frames across all nested runs, outermost first
     frames: Vec<vm::Frame>,
+    // lazily initialized inline jit shadow frames, materialized into frames before gc or slow ops
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(target_os = "windows", target_os = "linux")
+    ))]
+    fast_frames: Vec<jit::FastFrame>,
     // shared runtime value stack holding registers and operands of active frames
     vm_stack: Vec<Value>,
     // shared try/finally handler, optional-chain, pending-completion, and array-iter stacks
@@ -1057,10 +1323,10 @@ pub struct ScriptRuntime {
     host_runtime_info: Option<HostRuntimeInfo>,
     bridge: Option<Box<bridge::BridgeState>>,
     module_cache: BTreeMap<String, ModuleNamespace>,
-    module_errors: BTreeMap<String, Value>,
-    deferred_modules: HashMap<String, modules::DeferredModule>,
-    evaluating_modules: HashSet<String>,
+    cyclic_modules: HashMap<String, modules::CyclicModule>,
+    next_async_eval_order: u64,
     crypto_keys: HashMap<usize, CryptoKeyData>,
+    wasm_state: wasm_api::WasmRuntimeState,
     // one import.meta object per module, so what a module stores on it stays there
     import_metas: HashMap<String, ObjectHandle>,
     workers: Vec<WorkerHandle>,
@@ -2057,6 +2323,61 @@ impl ScriptRuntime {
         )
     }
 
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn init_global_window_bindings(
+        global: &Rc<RefCell<Environment>>,
+        location: &LocationHandle,
+        history: &HistoryHandle,
+        local_storage: &StorageHandle,
+        session_storage: &StorageHandle,
+    ) {
+        let mut values = global.borrow_mut();
+        for (name, value) in [
+            ("document", Value::Document),
+            ("window", Value::Window),
+            ("navigator", Value::Navigator),
+            ("crypto", Value::Crypto),
+            ("location", Value::Location(location.clone())),
+            ("history", Value::History(history.clone())),
+            ("structuredClone", Value::builtin(Builtin::StructuredClone)),
+            ("atob", Value::builtin(Builtin::Atob)),
+            ("btoa", Value::builtin(Builtin::Btoa)),
+            (
+                "createImageBitmap",
+                Value::builtin(Builtin::CreateImageBitmap),
+            ),
+            ("postMessage", Value::builtin(Builtin::WindowPostMessage)),
+            ("AbortController", Value::AbortControllerConstructor),
+            ("FormData", Value::FormDataConstructor),
+            ("Blob", Value::BlobConstructor),
+            ("File", Value::FileConstructor),
+            ("Worker", Value::WorkerConstructor),
+            ("Request", Value::RequestConstructor),
+            ("Response", Value::ResponseConstructor),
+            ("Headers", Value::HeadersConstructor),
+            ("localStorage", Value::Storage(local_storage.clone())),
+            ("sessionStorage", Value::Storage(session_storage.clone())),
+            ("caches", Value::CacheStorage(local_storage.clone())),
+            ("indexedDB", Value::IndexedDbFactory(local_storage.clone())),
+            ("fetch", Value::builtin(Builtin::Fetch)),
+            ("setTimeout", Value::builtin(Builtin::SetTimeout)),
+            ("clearTimeout", Value::builtin(Builtin::ClearTimeout)),
+            (
+                "requestAnimationFrame",
+                Value::builtin(Builtin::RequestAnimationFrame),
+            ),
+            (
+                "cancelAnimationFrame",
+                Value::builtin(Builtin::CancelAnimationFrame),
+            ),
+            ("scrollTo", Value::builtin(Builtin::WindowScrollTo)),
+            ("scroll", Value::builtin(Builtin::WindowScrollTo)),
+            ("scrollBy", Value::builtin(Builtin::WindowScrollBy)),
+        ] {
+            values.values.insert(name.to_string(), value);
+        }
+    }
+
     fn with_context(
         document: Rc<RefCell<Document>>,
         resources: Option<ResourceBundle>,
@@ -2069,32 +2390,7 @@ impl ScriptRuntime {
         let heap_id = heap::create_heap();
         let _heap = heap::enter(heap_id);
         let global = Rc::new(RefCell::new(Environment::default()));
-        let (intrinsics, intrinsic_globals) = create_intrinsics();
-        let selection = ranges::new_selection(&intrinsics);
-        {
-            let mut global = global.borrow_mut();
-            for (name, value) in intrinsic_globals {
-                global.hidden.insert(name.to_string());
-                global.values.insert(name.to_string(), value);
-            }
-        }
-        // the value properties nothing may write, delete or redefine
-        for (name, value) in [
-            ("NaN", Value::Number(f64::NAN)),
-            ("Infinity", Value::Number(f64::INFINITY)),
-            ("undefined", Value::Undefined),
-        ] {
-            let property = object::Property {
-                slot: object::Slot::Data(value),
-                enumerable: false,
-                writable: false,
-                configurable: false,
-            };
-            global
-                .borrow_mut()
-                .accessors
-                .insert(name.to_string(), property);
-        }
+        let (intrinsics, selection) = Self::init_realm_intrinsics(&global);
         let local_storage =
             local_storage.unwrap_or_else(|| Rc::new(RefCell::new(StorageData::new())));
         let session_storage =
@@ -2107,116 +2403,13 @@ impl ScriptRuntime {
             length: 0,
             index: 0,
         }));
-        {
-            let mut values = global.borrow_mut();
-            values
-                .values
-                .insert("document".to_string(), Value::Document);
-            values.values.insert("window".to_string(), Value::Window);
-            values
-                .values
-                .insert("navigator".to_string(), Value::Navigator);
-            values.values.insert("crypto".to_string(), Value::Crypto);
-            values
-                .values
-                .insert("location".to_string(), Value::Location(location.clone()));
-            values
-                .values
-                .insert("history".to_string(), Value::History(history.clone()));
-            values.values.insert(
-                "structuredClone".to_string(),
-                Value::builtin(Builtin::StructuredClone),
-            );
-            values
-                .values
-                .insert("atob".to_string(), Value::builtin(Builtin::Atob));
-            values
-                .values
-                .insert("btoa".to_string(), Value::builtin(Builtin::Btoa));
-            values.values.insert(
-                "createImageBitmap".to_string(),
-                Value::builtin(Builtin::CreateImageBitmap),
-            );
-            values.values.insert(
-                "postMessage".to_string(),
-                Value::builtin(Builtin::WindowPostMessage),
-            );
-            values
-                .values
-                .insert("WebAssembly".to_string(), Value::WebAssemblyNamespace);
-            values.values.insert(
-                "AbortController".to_string(),
-                Value::AbortControllerConstructor,
-            );
-            values
-                .values
-                .insert("FormData".to_string(), Value::FormDataConstructor);
-            values
-                .values
-                .insert("Blob".to_string(), Value::BlobConstructor);
-            values
-                .values
-                .insert("File".to_string(), Value::FileConstructor);
-            values
-                .values
-                .insert("Worker".to_string(), Value::WorkerConstructor);
-            values
-                .values
-                .insert("Request".to_string(), Value::RequestConstructor);
-            values
-                .values
-                .insert("Response".to_string(), Value::ResponseConstructor);
-            values
-                .values
-                .insert("Headers".to_string(), Value::HeadersConstructor);
-            values.values.insert(
-                "localStorage".to_string(),
-                Value::Storage(local_storage.clone()),
-            );
-            values.values.insert(
-                "sessionStorage".to_string(),
-                Value::Storage(session_storage.clone()),
-            );
-            values.values.insert(
-                "caches".to_string(),
-                Value::CacheStorage(local_storage.clone()),
-            );
-            values.values.insert(
-                "indexedDB".to_string(),
-                Value::IndexedDbFactory(local_storage.clone()),
-            );
-            values
-                .values
-                .insert("fetch".to_string(), Value::builtin(Builtin::Fetch));
-            values.values.insert(
-                "setTimeout".to_string(),
-                Value::builtin(Builtin::SetTimeout),
-            );
-            values.values.insert(
-                "clearTimeout".to_string(),
-                Value::builtin(Builtin::ClearTimeout),
-            );
-            values.values.insert(
-                "requestAnimationFrame".to_string(),
-                Value::builtin(Builtin::RequestAnimationFrame),
-            );
-            values.values.insert(
-                "cancelAnimationFrame".to_string(),
-                Value::builtin(Builtin::CancelAnimationFrame),
-            );
-            values.values.insert(
-                "scrollTo".to_string(),
-                Value::builtin(Builtin::WindowScrollTo),
-            );
-            values.values.insert(
-                "scroll".to_string(),
-                Value::builtin(Builtin::WindowScrollTo),
-            );
-            values.values.insert(
-                "scrollBy".to_string(),
-                Value::builtin(Builtin::WindowScrollBy),
-            );
-        }
+        Self::init_global_window_bindings(
+            &global,
+            &location,
+            &history,
+            &local_storage,
+            &session_storage,
+        );
         let mut runtime = Self {
             document,
             resources,
@@ -2224,7 +2417,7 @@ impl ScriptRuntime {
             resource_provider,
             base_url,
             global,
-            intrinsics: Box::new(intrinsics),
+            intrinsics,
             active_realm: 0,
             realm_slots: Vec::new(),
             extra_realms: Vec::new(),
@@ -2276,6 +2469,11 @@ impl ScriptRuntime {
             active_microtasks: Vec::new(),
             active_module_scopes: Vec::new(),
             frames: Vec::new(),
+            #[cfg(all(
+                target_arch = "x86_64",
+                any(target_os = "windows", target_os = "linux")
+            ))]
+            fast_frames: Vec::new(),
             vm_stack: Vec::new(),
             vm_handlers: Vec::new(),
             vm_chains: Vec::new(),
@@ -2378,10 +2576,10 @@ impl ScriptRuntime {
             locale: "en-US".to_string(),
             host_runtime_info,
             module_cache: BTreeMap::new(),
-            module_errors: BTreeMap::new(),
-            deferred_modules: HashMap::default(),
-            evaluating_modules: HashSet::default(),
+            cyclic_modules: HashMap::default(),
+            next_async_eval_order: 0,
             crypto_keys: HashMap::default(),
+            wasm_state: wasm_api::WasmRuntimeState::default(),
             import_metas: HashMap::default(),
             workers: Vec::new(),
             worker_sender: None,
@@ -2395,17 +2593,64 @@ impl ScriptRuntime {
             retained_orphans: Vec::new(),
             orphan_recheck_at: 64,
         };
-        runtime.initialize_select_state();
-        runtime.performance = runtime.performance_object();
-        let prototype = runtime.intrinsics.hosts["VisualViewport"].clone();
+        runtime.init_runtime_hosts(heap_id);
+        runtime
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn init_realm_intrinsics(
+        global: &Rc<RefCell<Environment>>,
+    ) -> (Box<Intrinsics>, SelectionHandle) {
+        let (intrinsics, intrinsic_globals) = create_intrinsics();
+        let selection = ranges::new_selection(&intrinsics);
+        Self::init_global_intrinsics(global, intrinsic_globals);
+        (Box::new(intrinsics), selection)
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn init_global_intrinsics(
+        global: &Rc<RefCell<Environment>>,
+        intrinsic_globals: Vec<(&'static str, Value)>,
+    ) {
+        {
+            let mut global = global.borrow_mut();
+            for (name, value) in intrinsic_globals {
+                global.hidden.insert(name.to_string());
+                global.values.insert(name.to_string(), value);
+            }
+        }
+        // the value properties nothing may write, delete or redefine
+        for (name, value) in [
+            ("NaN", Value::Number(f64::NAN)),
+            ("Infinity", Value::Number(f64::INFINITY)),
+            ("undefined", Value::Undefined),
+        ] {
+            let property = object::Property {
+                slot: object::Slot::Data(value),
+                enumerable: false,
+                writable: false,
+                configurable: false,
+            };
+            global
+                .borrow_mut()
+                .accessors
+                .insert(name.to_string(), property);
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn init_runtime_hosts(&mut self, heap_id: u16) {
+        self.initialize_select_state();
+        self.performance = self.performance_object();
+        let prototype = self.intrinsics.hosts["VisualViewport"].clone();
         prototype
             .borrow_mut()
-            .set_prototype(Some(runtime.intrinsics.dom.prototype("EventTarget")));
-        runtime.visual_viewport = Some(runtime.new_event_target(prototype));
-        let prototype = runtime.intrinsics.navigator_apis.media_devices.clone();
-        runtime.media_devices = Some(runtime.new_event_target(prototype));
-        let prototype = runtime.intrinsics.navigator_apis.service_workers.clone();
-        let service_workers = runtime.new_event_target(prototype);
+            .set_prototype(Some(self.intrinsics.dom.prototype("EventTarget")));
+        self.visual_viewport = Some(self.new_event_target(prototype));
+        let prototype = self.intrinsics.navigator_apis.media_devices.clone();
+        self.media_devices = Some(self.new_event_target(prototype));
+        let prototype = self.intrinsics.navigator_apis.service_workers.clone();
+        let service_workers = self.new_event_target(prototype);
         service_workers.borrow_mut().define(
             "controller".to_string(),
             object::Property::data(Value::Null),
@@ -2415,10 +2660,9 @@ impl ScriptRuntime {
             "ready".to_string(),
             object::Property::data(Value::Promise(Self::pending_promise())),
         );
-        runtime.service_workers = Some(service_workers);
-        runtime.custom_registry = runtime.custom_element_registry();
+        self.service_workers = Some(service_workers);
+        self.custom_registry = self.custom_element_registry();
         heap::pin_current(heap_id);
-        runtime
     }
 
     fn initialize_select_state(&mut self) {
@@ -3289,13 +3533,13 @@ impl ScriptRuntime {
         Ok(namespace)
     }
 
-    fn dynamic_import(
+    fn dynamic_import_async(
         &mut self,
         base_url: AppUrl,
         reference: &Value,
         attributes: Option<&Value>,
         defer_phase: bool,
-    ) -> Result<ModuleNamespace, ScriptError> {
+    ) -> Result<(ModuleNamespace, Vec<PromiseHandle>), ScriptError> {
         let reference = reference.string_value();
         let mapped = self.import_map.resolve(&reference, &base_url);
         let url = base_url
@@ -3332,7 +3576,7 @@ impl ScriptRuntime {
                     policies: &policies,
                 };
                 let result =
-                    self.execute_module_graph_with_phase(&source, url, &mut loader, defer_phase);
+                    self.load_and_start_module_graph(&source, url, &mut loader, defer_phase);
                 self.report_refusals();
                 result
             }
@@ -3346,7 +3590,7 @@ impl ScriptRuntime {
                 }
                 let key = format!("json:{url}");
                 if let Some(cached) = self.module_cache.get(&key) {
-                    return Ok(cached.clone());
+                    return Ok((cached.clone(), Vec::new()));
                 }
                 let source = String::from_utf8(resource.body().to_vec())
                     .map_err(|_| runtime_error(format!("module {} is not UTF-8", url.path())))?;
@@ -3355,12 +3599,12 @@ impl ScriptRuntime {
                 values.insert("default".to_string(), value);
                 let ns = ModuleNamespace::with_key(key.as_str(), values);
                 self.module_cache.insert(key, ns.clone());
-                Ok(ns)
+                Ok((ns, Vec::new()))
             }
             Some(DynamicImportType::Text) => {
                 let key = format!("text:{url}");
                 if let Some(cached) = self.module_cache.get(&key) {
-                    return Ok(cached.clone());
+                    return Ok((cached.clone(), Vec::new()));
                 }
                 let source = String::from_utf8(resource.body().to_vec())
                     .map_err(|_| runtime_error(format!("module {} is not UTF-8", url.path())))?;
@@ -3368,7 +3612,7 @@ impl ScriptRuntime {
                 values.insert("default".to_string(), Value::String(source.into()));
                 let ns = ModuleNamespace::with_key(key.as_str(), values);
                 self.module_cache.insert(key, ns.clone());
-                Ok(ns)
+                Ok((ns, Vec::new()))
             }
         }
     }
@@ -5149,570 +5393,404 @@ impl ScriptRuntime {
         Ok(executed)
     }
 
-    fn member(&self, object: Value, property: &str) -> Result<Value, ScriptError> {
-        match object.resolve() {
-            Value::Document => match property {
-                "getElementById" => Ok(Value::builtin(Builtin::DocumentGetElementById)),
-                "querySelector" => Ok(Value::builtin(Builtin::DocumentQuerySelector)),
-                "querySelectorAll" => Ok(Value::builtin(Builtin::DocumentQuerySelectorAll)),
-                "createElement" => Ok(Value::builtin(Builtin::DocumentCreateElement)),
-                "createTextNode" => Ok(Value::builtin(Builtin::DocumentCreateTextNode)),
-                "importNode" => Ok(Value::builtin(Builtin::DocumentImportNode)),
-                "adoptNode" => Ok(Value::builtin(Builtin::DocumentAdoptNode)),
-                "createRange" => Ok(Value::builtin(Builtin::DocumentCreateRange)),
-                "createTreeWalker" => Ok(Value::builtin(Builtin::DocumentCreateTreeWalker)),
-                "getAnimations" => Ok(Value::builtin(Builtin::DocumentGetAnimations)),
-                "createNodeIterator" => Ok(Value::builtin(Builtin::DocumentCreateNodeIterator)),
-                "getSelection" => Ok(Value::builtin(Builtin::DocumentGetSelection)),
-                "documentElement" => Ok(self
-                    .document
-                    .borrow()
-                    .document_element()
-                    .map_or(Value::Null, |node| self.node_value(node))),
-                // with nothing focused the body is the active element
-                "activeElement" => Ok(self
-                    .active_element()
-                    .or_else(|| self.document.borrow().body())
-                    .map_or(Value::Null, |node| self.node_value(node))),
-                _ => Err(runtime_error(format!(
-                    "document has no property {property}"
-                ))),
-            },
-            Value::Window => match property {
-                "document" => Ok(Value::Document),
-                "navigator" => Ok(Value::Navigator),
-                "crypto" => Ok(Value::Crypto),
-                "location" => self
-                    .global
-                    .borrow()
-                    .get("location")
-                    .ok_or_else(|| runtime_error("window location is unavailable")),
-                "screen" => Ok(self.screen()),
-                "innerWidth" => Ok(Value::Number(self.viewport.width as f64)),
-                "innerHeight" => Ok(Value::Number(self.viewport.height as f64)),
-                "performance" => Ok(self.performance.clone()),
-                "visualViewport" => Ok(self
-                    .visual_viewport
-                    .clone()
-                    .map_or(Value::Null, Value::Object)),
-                "customElements" => Ok(self.custom_registry.clone()),
-                "getComputedStyle" => Ok(self.native_function(
-                    Native::Window(geometry::WindowMethod::GetComputedStyle),
-                    "getComputedStyle",
-                    1,
-                )),
-                "matchMedia" => Ok(self.native_function(
-                    Native::Window(geometry::WindowMethod::MatchMedia),
-                    "matchMedia",
-                    1,
-                )),
-                "requestIdleCallback" => Ok(self.native_function(
-                    Native::Window(geometry::WindowMethod::RequestIdleCallback),
-                    "requestIdleCallback",
-                    1,
-                )),
-                "cancelIdleCallback" => Ok(self.native_function(
-                    Native::Window(geometry::WindowMethod::CancelIdleCallback),
-                    "cancelIdleCallback",
-                    1,
-                )),
-                "devicePixelRatio" => Ok(Value::Number(self.viewport.device_pixel_ratio as f64)),
-                "scrollX" | "pageXOffset" => {
-                    Ok(Value::Number(self.document_scroll_offset().0 as f64))
-                }
-                "scrollY" | "pageYOffset" => {
-                    Ok(Value::Number(self.document_scroll_offset().1 as f64))
-                }
-                "history" => self
-                    .global
-                    .borrow()
-                    .get("history")
-                    .ok_or_else(|| runtime_error("window history is unavailable")),
-                "caches" => self
-                    .global
-                    .borrow()
-                    .get("caches")
-                    .ok_or_else(|| runtime_error("window caches is unavailable")),
-                "indexedDB" => self
-                    .global
-                    .borrow()
-                    .get("indexedDB")
-                    .ok_or_else(|| runtime_error("window indexedDB is unavailable")),
-                "getSelection" => Ok(Value::builtin(Builtin::WindowGetSelection)),
-                "WebAssembly" => Ok(Value::WebAssemblyNamespace),
-                "scroll" | "scrollTo" => Ok(Value::builtin(Builtin::WindowScrollTo)),
-                "scrollBy" => Ok(Value::builtin(Builtin::WindowScrollBy)),
-                "alert" if self.worker_sender.is_none() => Ok(Value::builtin(Builtin::WindowAlert)),
-                "open" if self.worker_sender.is_none() => Ok(Value::builtin(Builtin::WindowOpen)),
-                "confirm" if self.worker_sender.is_none() => {
-                    Ok(Value::builtin(Builtin::WindowConfirm))
-                }
-                "prompt" if self.worker_sender.is_none() => {
-                    Ok(Value::builtin(Builtin::WindowPrompt))
-                }
-                // a top-level window is its own self, top and parent, with no frames in it
-                "self" | "window" | "frames" => Ok(Value::Window),
-                "top" | "parent" if self.worker_sender.is_none() => Ok(Value::Window),
-                "opener" | "frameElement" if self.worker_sender.is_none() => Ok(Value::Null),
-                "length" if self.worker_sender.is_none() => Ok(Value::Number(0.0)),
-                "closed" if self.worker_sender.is_none() => Ok(Value::Bool(false)),
-                "name" if self.worker_sender.is_none() => Ok(Value::String("".into())),
-                "origin" => Ok(Value::String(
-                    self.location.borrow().origin().to_string().into(),
-                )),
-                "isSecureContext" => Ok(Value::Bool(true)),
-                "outerWidth" => Ok(Value::Number(self.viewport.width as f64)),
-                "outerHeight" => Ok(Value::Number(self.viewport.height as f64)),
-                "screenX" | "screenY" | "screenLeft" | "screenTop" => Ok(Value::Number(0.0)),
-                "structuredClone" => Ok(Value::builtin(Builtin::StructuredClone)),
-                "postMessage" if self.worker_sender.is_none() => {
-                    Ok(Value::builtin(Builtin::WindowPostMessage))
-                }
-                "atob" => Ok(Value::builtin(Builtin::Atob)),
-                "btoa" => Ok(Value::builtin(Builtin::Btoa)),
-                "createImageBitmap" => Ok(Value::builtin(Builtin::CreateImageBitmap)),
-                "AbortController" => Ok(Value::AbortControllerConstructor),
-                "Worker" => Ok(Value::WorkerConstructor),
-                "fetch" => Ok(Value::builtin(Builtin::Fetch)),
-                "setTimeout" => Ok(Value::builtin(Builtin::SetTimeout)),
-                "clearTimeout" | "clearInterval" => Ok(Value::builtin(Builtin::ClearTimeout)),
-                "setInterval" => Ok(Value::builtin(Builtin::SetInterval)),
-                "queueMicrotask" => Ok(Value::builtin(Builtin::QueueMicrotask)),
-                "requestAnimationFrame" => Ok(Value::builtin(Builtin::RequestAnimationFrame)),
-                "cancelAnimationFrame" => Ok(Value::builtin(Builtin::CancelAnimationFrame)),
-                "importScripts"
-                    if self.worker_sender.is_some()
-                        && matches!(self.worker_script_type, Some(WorkerScriptType::Classic)) =>
-                {
-                    Ok(Value::builtin(Builtin::WorkerGlobalImportScripts))
-                }
-                "postMessage" if self.worker_sender.is_some() => {
-                    Ok(Value::builtin(Builtin::WorkerGlobalPostMessage(
-                        self.worker_sender
-                            .clone()
-                            .expect("worker sender checked above"),
-                    )))
-                }
-                "onmessage" | "onerror" if self.worker_sender.is_some() => {
-                    Ok(self.global.borrow().get(property).unwrap_or(Value::Null))
-                }
-                "ceri" => Ok(self.ceri_object()),
-                "ceriQuery" => Ok(self
-                    .host_runtime_info
-                    .as_ref()
-                    .map(|_| Value::builtin(Builtin::CeriQuery))
-                    .unwrap_or(Value::Undefined)),
-                _ => Err(runtime_error(format!("window has no property {property}"))),
-            },
-            Value::Navigator => match property {
-                "clipboard" => Ok(Value::Clipboard),
-                "language" => Ok(Value::String(self.locale.as_str().into())),
-                "languages" => Ok(Self::new_array(vec![Value::String(
-                    self.locale.as_str().into(),
-                )])),
-                "userAgent" => Ok(Value::String(crate::devtools::user_agent().into())),
-                "appVersion" => Ok(Value::String(
-                    crate::devtools::user_agent()
-                        .trim_start_matches("Mozilla/")
-                        .into(),
-                )),
-                // the names every browser answers with, whatever it is
-                "appName" => Ok(Value::String("Netscape".into())),
-                "appCodeName" => Ok(Value::String("Mozilla".into())),
-                "product" => Ok(Value::String("Gecko".into())),
-                "vendor" | "vendorSub" | "productSub" => Ok(Value::String("".into())),
-                "platform" => Ok(Value::String(
-                    match std::env::consts::OS {
-                        "windows" => "Win32",
-                        "macos" => "MacIntel",
-                        _ => "Linux x86_64",
-                    }
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn member_window(&self, property: &str) -> Result<Value, ScriptError> {
+        match property {
+            "document" => Ok(Value::Document),
+            "navigator" => Ok(Value::Navigator),
+            "crypto" => Ok(Value::Crypto),
+            "location" => self
+                .global
+                .borrow()
+                .get("location")
+                .ok_or_else(|| runtime_error("window location is unavailable")),
+            "screen" => Ok(self.screen()),
+            "innerWidth" => Ok(Value::Number(self.viewport.width as f64)),
+            "innerHeight" => Ok(Value::Number(self.viewport.height as f64)),
+            "performance" => Ok(self.performance.clone()),
+            "visualViewport" => Ok(self
+                .visual_viewport
+                .clone()
+                .map_or(Value::Null, Value::Object)),
+            "customElements" => Ok(self.custom_registry.clone()),
+            "getComputedStyle" => Ok(self.native_function(
+                Native::Window(geometry::WindowMethod::GetComputedStyle),
+                "getComputedStyle",
+                1,
+            )),
+            "matchMedia" => Ok(self.native_function(
+                Native::Window(geometry::WindowMethod::MatchMedia),
+                "matchMedia",
+                1,
+            )),
+            "requestIdleCallback" => Ok(self.native_function(
+                Native::Window(geometry::WindowMethod::RequestIdleCallback),
+                "requestIdleCallback",
+                1,
+            )),
+            "cancelIdleCallback" => Ok(self.native_function(
+                Native::Window(geometry::WindowMethod::CancelIdleCallback),
+                "cancelIdleCallback",
+                1,
+            )),
+            "devicePixelRatio" => Ok(Value::Number(self.viewport.device_pixel_ratio as f64)),
+            "scrollX" | "pageXOffset" => Ok(Value::Number(self.document_scroll_offset().0 as f64)),
+            "scrollY" | "pageYOffset" => Ok(Value::Number(self.document_scroll_offset().1 as f64)),
+            "history" => self
+                .global
+                .borrow()
+                .get("history")
+                .ok_or_else(|| runtime_error("window history is unavailable")),
+            "caches" => self
+                .global
+                .borrow()
+                .get("caches")
+                .ok_or_else(|| runtime_error("window caches is unavailable")),
+            "indexedDB" => self
+                .global
+                .borrow()
+                .get("indexedDB")
+                .ok_or_else(|| runtime_error("window indexedDB is unavailable")),
+            "getSelection" => Ok(Value::builtin(Builtin::WindowGetSelection)),
+            "WebAssembly" => Ok(Value::Object(self.intrinsics.wasm.namespace.clone())),
+            "scroll" | "scrollTo" => Ok(Value::builtin(Builtin::WindowScrollTo)),
+            "scrollBy" => Ok(Value::builtin(Builtin::WindowScrollBy)),
+            "alert" if self.worker_sender.is_none() => Ok(Value::builtin(Builtin::WindowAlert)),
+            "open" if self.worker_sender.is_none() => Ok(Value::builtin(Builtin::WindowOpen)),
+            "confirm" if self.worker_sender.is_none() => Ok(Value::builtin(Builtin::WindowConfirm)),
+            "prompt" if self.worker_sender.is_none() => Ok(Value::builtin(Builtin::WindowPrompt)),
+            // a top-level window is its own self, top and parent, with no frames in it
+            "self" | "window" | "frames" => Ok(Value::Window),
+            "top" | "parent" if self.worker_sender.is_none() => Ok(Value::Window),
+            "opener" | "frameElement" if self.worker_sender.is_none() => Ok(Value::Null),
+            "length" if self.worker_sender.is_none() => Ok(Value::Number(0.0)),
+            "closed" if self.worker_sender.is_none() => Ok(Value::Bool(false)),
+            "name" if self.worker_sender.is_none() => Ok(Value::String("".into())),
+            "origin" => Ok(Value::String(
+                self.location.borrow().origin().to_string().into(),
+            )),
+            "isSecureContext" => Ok(Value::Bool(true)),
+            "outerWidth" => Ok(Value::Number(self.viewport.width as f64)),
+            "outerHeight" => Ok(Value::Number(self.viewport.height as f64)),
+            "screenX" | "screenY" | "screenLeft" | "screenTop" => Ok(Value::Number(0.0)),
+            "structuredClone" => Ok(Value::builtin(Builtin::StructuredClone)),
+            "postMessage" if self.worker_sender.is_none() => {
+                Ok(Value::builtin(Builtin::WindowPostMessage))
+            }
+            "atob" => Ok(Value::builtin(Builtin::Atob)),
+            "btoa" => Ok(Value::builtin(Builtin::Btoa)),
+            "createImageBitmap" => Ok(Value::builtin(Builtin::CreateImageBitmap)),
+            "AbortController" => Ok(Value::AbortControllerConstructor),
+            "Worker" => Ok(Value::WorkerConstructor),
+            "fetch" => Ok(Value::builtin(Builtin::Fetch)),
+            "setTimeout" => Ok(Value::builtin(Builtin::SetTimeout)),
+            "clearTimeout" | "clearInterval" => Ok(Value::builtin(Builtin::ClearTimeout)),
+            "setInterval" => Ok(Value::builtin(Builtin::SetInterval)),
+            "queueMicrotask" => Ok(Value::builtin(Builtin::QueueMicrotask)),
+            "requestAnimationFrame" => Ok(Value::builtin(Builtin::RequestAnimationFrame)),
+            "cancelAnimationFrame" => Ok(Value::builtin(Builtin::CancelAnimationFrame)),
+            "importScripts"
+                if self.worker_sender.is_some()
+                    && matches!(self.worker_script_type, Some(WorkerScriptType::Classic)) =>
+            {
+                Ok(Value::builtin(Builtin::WorkerGlobalImportScripts))
+            }
+            "postMessage" if self.worker_sender.is_some() => {
+                Ok(Value::builtin(Builtin::WorkerGlobalPostMessage(
+                    self.worker_sender
+                        .clone()
+                        .expect("worker sender checked above"),
+                )))
+            }
+            "onmessage" | "onerror" if self.worker_sender.is_some() => {
+                Ok(self.global.borrow().get(property).unwrap_or(Value::Null))
+            }
+            "ceri" => Ok(self.ceri_object()),
+            "ceriQuery" => Ok(self
+                .host_runtime_info
+                .as_ref()
+                .map(|_| Value::builtin(Builtin::CeriQuery))
+                .unwrap_or(Value::Undefined)),
+            _ => Err(runtime_error(format!("window has no property {property}"))),
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn member_navigator(&self, property: &str) -> Value {
+        match property {
+            "clipboard" => Value::Clipboard,
+            "language" => Value::String(self.locale.as_str().into()),
+            "languages" => Self::new_array(vec![Value::String(self.locale.as_str().into())]),
+            "userAgent" => Value::String(crate::devtools::user_agent().into()),
+            "appVersion" => Value::String(
+                crate::devtools::user_agent()
+                    .trim_start_matches("Mozilla/")
                     .into(),
-                )),
-                "onLine" | "cookieEnabled" => Ok(Value::Bool(true)),
-                "webdriver" | "pdfViewerEnabled" => Ok(Value::Bool(false)),
-                "maxTouchPoints" => Ok(Value::Number(0.0)),
-                "permissions" => Ok(Value::Object(
-                    self.intrinsics.navigator_apis.permissions.clone(),
-                )),
-                "storage" => Ok(Value::Object(
-                    self.intrinsics.navigator_apis.storage.clone(),
-                )),
-                "locks" => Ok(Value::Object(self.intrinsics.navigator_apis.locks.clone())),
-                "mediaDevices" => Ok(self
-                    .media_devices
-                    .clone()
-                    .map_or(Value::Undefined, Value::Object)),
-                "serviceWorker" => Ok(self
-                    .service_workers
-                    .clone()
-                    .map_or(Value::Undefined, Value::Object)),
-                "gpu" => Ok(Value::Object(self.intrinsics.navigator_apis.gpu.clone())),
-                "userActivation" => Ok(Value::Object(
-                    self.intrinsics.navigator_apis.user_activation.clone(),
-                )),
-                "sendBeacon" => Ok(self.native_function(
-                    Native::Nav(Rc::new(navigator_apis::NavFunction::SendBeacon)),
-                    "sendBeacon",
-                    1,
-                )),
-                "hardwareConcurrency" => Ok(Value::Number(
-                    std::thread::available_parallelism().map_or(1, |count| count.get()) as f64,
-                )),
-                _ => Ok(Value::Undefined),
-            },
-            Value::Clipboard => match property {
-                "readText" => Ok(Value::builtin(Builtin::ClipboardReadText)),
-                "writeText" => Ok(Value::builtin(Builtin::ClipboardWriteText)),
-                "read" => Ok(Value::builtin(Builtin::ClipboardRead)),
-                "write" => Ok(Value::builtin(Builtin::ClipboardWrite)),
-                _ => Err(runtime_error(format!(
-                    "clipboard has no property {property}"
-                ))),
-            },
-            Value::Crypto => match property {
-                "subtle" => Ok(Value::SubtleCrypto),
-                "getRandomValues" => Ok(Value::builtin(Builtin::CryptoGetRandomValues)),
-                "randomUUID" => Ok(Value::builtin(Builtin::CryptoRandomUuid)),
-                _ => Err(runtime_error(format!("crypto has no property {property}"))),
-            },
-            Value::SubtleCrypto => match property {
-                "digest" => Ok(Value::builtin(Builtin::SubtleDigest)),
-                "importKey" => Ok(Value::builtin(Builtin::SubtleImportKey)),
-                "exportKey" => Ok(Value::builtin(Builtin::SubtleExportKey)),
-                "generateKey" => Ok(Value::builtin(Builtin::SubtleGenerateKey)),
-                "sign" => Ok(Value::builtin(Builtin::SubtleSign)),
-                "verify" => Ok(Value::builtin(Builtin::SubtleVerify)),
-                _ => Err(runtime_error(format!(
-                    "SubtleCrypto has no property {property}"
-                ))),
-            },
-            Value::Element(handle) => {
-                let node = handle.id;
-                let bound =
-                    |builtin: fn(ElementHandle) -> Builtin| Value::builtin(builtin(handle.clone()));
-                let related = |related: Option<NodeId>| {
-                    related.map_or(Value::Null, |related| self.node_value(related))
-                };
-                let is_element = || self.document.borrow().element(node).is_some();
-                let is_named = |name: &str| {
-                    self.document
-                        .borrow()
-                        .element(node)
-                        .is_some_and(|element| element.name == name)
-                };
-                let value = match property {
-                    "nodeType" => Value::Number(match self.document.borrow().kind(node) {
-                        Some(NodeKind::Text(_)) => 3.0,
-                        Some(NodeKind::Comment(_)) => 8.0,
-                        Some(NodeKind::Fragment) => 11.0,
-                        Some(NodeKind::Document) => 9.0,
-                        _ => 1.0,
-                    }),
-                    "nodeName" => Value::String(self.element_node_name(&handle).into()),
-                    "nodeValue" | "data" => self.element_node_value(&handle),
-                    "splitText" if self.is_text_node(&handle) => bound(Builtin::ElementSplitText),
-                    "normalize" => bound(Builtin::ElementNormalize),
-                    "substringData" if self.document.borrow().character_data(node).is_some() => {
-                        bound(Builtin::ElementSubstringData)
-                    }
-                    "appendData" if self.document.borrow().character_data(node).is_some() => {
-                        bound(Builtin::ElementAppendData)
-                    }
-                    "insertData" if self.document.borrow().character_data(node).is_some() => {
-                        bound(Builtin::ElementInsertData)
-                    }
-                    "deleteData" if self.document.borrow().character_data(node).is_some() => {
-                        bound(Builtin::ElementDeleteData)
-                    }
-                    "replaceData" if self.document.borrow().character_data(node).is_some() => {
-                        bound(Builtin::ElementReplaceData)
-                    }
-                    "textContent" => {
-                        Value::String(self.document.borrow().text_content(node).into())
-                    }
-                    "className" if self.is_svg(node) => Value::AnimatedClass(handle.clone()),
-                    "className" => Value::String(
-                        self.element_attribute(&handle, "class")
-                            .unwrap_or_default()
-                            .into(),
-                    ),
-                    "id" => Value::String(
-                        self.element_attribute(&handle, "id")
-                            .unwrap_or_default()
-                            .into(),
-                    ),
-                    "innerHTML" if is_element() => {
-                        Value::String(self.document.borrow().inner_html(node).into())
-                    }
-                    "outerHTML" if is_element() => {
-                        Value::String(self.document.borrow().outer_html(node).into())
-                    }
-                    "childNodes" => self.element_child_nodes(&handle),
-                    "children" => self.element_children(&handle),
-                    "firstChild" => related(self.document.borrow().children(node).first().copied()),
-                    "lastChild" => related(self.document.borrow().children(node).last().copied()),
-                    "firstElementChild" => {
-                        related(self.document.borrow().element_children(node).next())
-                    }
-                    "lastElementChild" => {
-                        related(self.document.borrow().element_children(node).last())
-                    }
-                    "childElementCount" => {
-                        Value::Number(self.document.borrow().element_children(node).count() as f64)
-                    }
-                    "previousSibling" | "nextSibling" => related(
-                        self.document
-                            .borrow()
-                            .sibling(node, property == "nextSibling"),
-                    ),
-                    "previousElementSibling" | "nextElementSibling" => related(
-                        self.document
-                            .borrow()
-                            .element_sibling(node, property == "nextElementSibling"),
-                    ),
-                    "hasChildNodes" => bound(Builtin::ElementHasChildNodes),
-                    "cloneNode" => bound(Builtin::ElementCloneNode),
-                    "isConnected" => Value::Bool(self.document.borrow().is_connected(node)),
-                    "parentNode" => related(self.document.borrow().parent(node)),
-                    "parentElement" => related(self.document.borrow().parent_element(node)),
-                    "files" => self.element_files(&handle),
-                    "value" => {
-                        Value::String(self.element_value(&handle).unwrap_or_default().into())
-                    }
-                    "valueAsNumber" => Value::Number(self.element_value_as_number(node)),
-                    "form" => self.element_form(&handle),
-                    "elements" => self.element_form_elements(&handle),
-                    "defaultValue" => self.element_default_value(&handle),
-                    "selected" => Value::Bool(self.element_selected(&handle)),
-                    "defaultSelected" => Value::Bool(self.element_default_selected(&handle)),
-                    "selectedIndex" => Value::Number(self.select_selected_index(node) as f64),
-                    "multiple" => {
-                        Value::Bool(self.element_attribute(&handle, "multiple").is_some())
-                    }
-                    "options" => self.element_options(&handle, false),
-                    "selectedOptions" => self.element_options(&handle, true),
-                    "index" => Value::Number(
-                        self.option_index(node)
-                            .map(|index| index as f64)
-                            .unwrap_or(-1.0),
-                    ),
-                    "text" => Value::String(self.document.borrow().text_content(node).into()),
-                    "validity" => self.element_validity(&handle),
-                    "willValidate" => Value::Bool(self.is_validation_candidate(node)),
-                    "validationMessage" => Value::String(self.validation_message(node).into()),
-                    "required" => {
-                        Value::Bool(self.element_attribute(&handle, "required").is_some())
-                    }
-                    "maxLength" => Value::Number(
-                        self.control_length_attribute(node, "maxlength")
-                            .map(|length| length as f64)
-                            .unwrap_or(-1.0),
-                    ),
-                    "minLength" => Value::Number(
-                        self.control_length_attribute(node, "minlength")
-                            .map(|length| length as f64)
-                            .unwrap_or(-1.0),
-                    ),
-                    "selectionStart" => self.element_selection_start(&handle)?,
-                    "selectionEnd" => self.element_selection_end(&handle)?,
-                    "selectionDirection" => self.element_selection_direction(&handle)?,
-                    "checked" => Value::Bool(self.element_checked(&handle)),
-                    "defaultChecked" => Value::Bool(self.element_default_checked(&handle)),
-                    "disabled" => {
-                        Value::Bool(self.element_attribute(&handle, "disabled").is_some())
-                    }
-                    "readOnly" => {
-                        Value::Bool(self.element_attribute(&handle, "readonly").is_some())
-                    }
-                    "scrollLeft" => Value::Number(self.scroll_offset(node).0 as f64),
-                    "scrollTop" => Value::Number(self.scroll_offset(node).1 as f64),
-                    "dataset" => Value::Dataset(handle.clone()),
-                    "style" => Value::Style(handle),
-                    "classList" => Value::ClassList(handle),
-                    "querySelector" => bound(Builtin::ElementQuerySelector),
-                    "querySelectorAll" => bound(Builtin::ElementQuerySelectorAll),
-                    "click" => bound(Builtin::ElementClick),
-                    "focus" => bound(Builtin::ElementFocus),
-                    "blur" => bound(Builtin::ElementBlur),
-                    "select" => bound(Builtin::ElementSelect),
-                    "setSelectionRange" => bound(Builtin::ElementSetSelectionRange),
-                    "setRangeText" => bound(Builtin::ElementSetRangeText),
-                    "requestSubmit" if is_named("form") => bound(Builtin::ElementRequestSubmit),
-                    "reset" if is_named("form") => bound(Builtin::ElementReset),
-                    "checkValidity" => bound(Builtin::ElementCheckValidity),
-                    "reportValidity" => bound(Builtin::ElementReportValidity),
-                    "setCustomValidity" => bound(Builtin::ElementSetCustomValidity),
-                    "getContext" if is_named("canvas") => bound(Builtin::CanvasGetContext),
-                    "appendChild" => bound(Builtin::ElementAppendChild),
-                    "append" => bound(Builtin::ElementAppend),
-                    "prepend" => bound(Builtin::ElementPrepend),
-                    "replaceChildren" => bound(Builtin::ElementReplaceChildren),
-                    "before" => bound(Builtin::ElementBefore),
-                    "after" => bound(Builtin::ElementAfter),
-                    "replaceWith" => bound(Builtin::ElementReplaceWith),
-                    "insertAdjacentHTML" => bound(Builtin::ElementInsertAdjacentHtml),
-                    "removeChild" => bound(Builtin::ElementRemoveChild),
-                    "insertBefore" => bound(Builtin::ElementInsertBefore),
-                    "remove" => bound(Builtin::ElementRemove),
-                    "animate" => bound(Builtin::ElementAnimate),
-                    "getAnimations" => bound(Builtin::ElementGetAnimations),
-                    "setAttribute" => bound(Builtin::ElementSetAttribute),
-                    "removeAttribute" => bound(Builtin::ElementRemoveAttribute),
-                    "getAttribute" => bound(Builtin::ElementGetAttribute),
-                    _ => return Err(runtime_error(format!("element has no property {property}"))),
-                };
-                Ok(value)
-            }
-            Value::Validity(node) => {
-                let flags = self.constraint_flags(node.id);
-                match property {
-                    "badInput" => Ok(Value::Bool(flags.bad_input)),
-                    "customError" => Ok(Value::Bool(flags.custom_error)),
-                    "patternMismatch" => Ok(Value::Bool(flags.pattern_mismatch)),
-                    "rangeOverflow" => Ok(Value::Bool(flags.range_overflow)),
-                    "rangeUnderflow" => Ok(Value::Bool(flags.range_underflow)),
-                    "stepMismatch" => Ok(Value::Bool(flags.step_mismatch)),
-                    "tooLong" => Ok(Value::Bool(flags.too_long)),
-                    "tooShort" => Ok(Value::Bool(flags.too_short)),
-                    "typeMismatch" => Ok(Value::Bool(flags.type_mismatch)),
-                    "valid" => Ok(Value::Bool(flags.valid())),
-                    "valueMissing" => Ok(Value::Bool(flags.value_missing)),
-                    _ => Err(runtime_error(format!(
-                        "ValidityState has no property {property}"
-                    ))),
+            ),
+            // the names every browser answers with, whatever it is
+            "appName" => Value::String("Netscape".into()),
+            "appCodeName" => Value::String("Mozilla".into()),
+            "product" => Value::String("Gecko".into()),
+            "vendor" | "vendorSub" | "productSub" => Value::String("".into()),
+            "platform" => Value::String(
+                match std::env::consts::OS {
+                    "windows" => "Win32",
+                    "macos" => "MacIntel",
+                    _ => "Linux x86_64",
                 }
+                .into(),
+            ),
+            "onLine" | "cookieEnabled" => Value::Bool(true),
+            "webdriver" | "pdfViewerEnabled" => Value::Bool(false),
+            "maxTouchPoints" => Value::Number(0.0),
+            "permissions" => Value::Object(self.intrinsics.navigator_apis.permissions.clone()),
+            "storage" => Value::Object(self.intrinsics.navigator_apis.storage.clone()),
+            "locks" => Value::Object(self.intrinsics.navigator_apis.locks.clone()),
+            "mediaDevices" => self
+                .media_devices
+                .clone()
+                .map_or(Value::Undefined, Value::Object),
+            "serviceWorker" => self
+                .service_workers
+                .clone()
+                .map_or(Value::Undefined, Value::Object),
+            "gpu" => Value::Object(self.intrinsics.navigator_apis.gpu.clone()),
+            "userActivation" => {
+                Value::Object(self.intrinsics.navigator_apis.user_activation.clone())
             }
-            Value::Style(handle) => Ok(match property {
-                "getPropertyValue" => Value::builtin(Builtin::StyleGetPropertyValue(handle)),
-                "setProperty" => Value::builtin(Builtin::StyleSetProperty(handle)),
-                "removeProperty" => Value::builtin(Builtin::StyleRemoveProperty(handle)),
-                "cssText" => Value::String(
-                    self.element_attribute(&handle, "style")
-                        .unwrap_or_default()
-                        .into(),
-                ),
-                _ => Value::String(
-                    self.element_style_property(&handle, property)
-                        .unwrap_or_default()
-                        .into(),
-                ),
+            "sendBeacon" => self.native_function(
+                Native::Nav(Rc::new(navigator_apis::NavFunction::SendBeacon)),
+                "sendBeacon",
+                1,
+            ),
+            "hardwareConcurrency" => Value::Number(
+                std::thread::available_parallelism().map_or(1, |count| count.get()) as f64,
+            ),
+            _ => Value::Undefined,
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn member_element(&self, handle: ElementHandle, property: &str) -> Result<Value, ScriptError> {
+        let node = handle.id;
+        let bound = |builtin: fn(ElementHandle) -> Builtin| Value::builtin(builtin(handle.clone()));
+        let related = |related: Option<NodeId>| {
+            related.map_or(Value::Null, |related| self.node_value(related))
+        };
+        let is_element = || self.document.borrow().element(node).is_some();
+        let is_named = |name: &str| {
+            self.document
+                .borrow()
+                .element(node)
+                .is_some_and(|element| element.name == name)
+        };
+        let value = match property {
+            "nodeType" => Value::Number(match self.document.borrow().kind(node) {
+                Some(NodeKind::Text(_)) => 3.0,
+                Some(NodeKind::Comment(_)) => 8.0,
+                Some(NodeKind::Fragment) => 11.0,
+                Some(NodeKind::Document) => 9.0,
+                _ => 1.0,
             }),
-            Value::AnimatedClass(handle) => Ok(match property {
-                "baseVal" | "animVal" => Value::String(
-                    self.element_attribute(&handle, "class")
-                        .unwrap_or_default()
-                        .into(),
-                ),
-                _ => Value::Undefined,
-            }),
-            Value::ClassList(handle) => match property {
-                "add" => Ok(Value::builtin(Builtin::ElementClassListAdd(handle))),
-                "remove" => Ok(Value::builtin(Builtin::ElementClassListRemove(handle))),
-                "contains" => Ok(Value::builtin(Builtin::ElementClassListContains(handle))),
-                "toggle" => Ok(Value::builtin(Builtin::ElementClassListToggle(handle))),
-                "item" => Ok(Value::builtin(Builtin::ElementClassListItem(handle))),
-                "replace" => Ok(Value::builtin(Builtin::ElementClassListReplace(handle))),
-                "supports" => Ok(Value::builtin(Builtin::ElementClassListSupports)),
-                "toString" => Ok(Value::builtin(Builtin::ElementClassListToString(handle))),
-                "length" => Ok(Value::Number(self.class_tokens(&handle).len() as f64)),
-                "value" => Ok(Value::String(
-                    self.element_attribute(&handle, "class")
-                        .unwrap_or_default()
-                        .into(),
-                )),
-                "forEach" => Ok(Value::builtin(Builtin::ElementClassListForEach(handle))),
-                "keys" => Ok(Value::builtin(Builtin::ElementClassListWalk(Box::new((
-                    handle, "keys",
-                ))))),
-                "entries" => Ok(Value::builtin(Builtin::ElementClassListWalk(Box::new((
-                    handle, "entries",
-                ))))),
-                "values" | "@@iterator" => Ok(Value::builtin(Builtin::ElementClassListWalk(
-                    Box::new((handle, "values")),
-                ))),
-                _ => Ok(property
-                    .parse::<usize>()
-                    .ok()
-                    .and_then(|index| self.class_tokens(&handle).into_iter().nth(index))
-                    .unwrap_or(Value::Undefined)),
-            },
-            Value::Location(url) => {
-                let url = url.borrow();
-                match property {
-                    "href" => Ok(Value::String(url.to_string().into())),
-                    "origin" => Ok(Value::String(url.origin().to_string().into())),
-                    "protocol" => Ok(Value::String("https:".to_string().into())),
-                    "host" | "hostname" => Ok(Value::String(url.host().to_string().into())),
-                    "port" => Ok(Value::String(
-                        url.host()
-                            .rsplit_once(':')
-                            .map_or("", |(_, port)| port)
-                            .to_string()
-                            .into(),
-                    )),
-                    "pathname" => Ok(Value::String(url.path().to_string().into())),
-                    "search" => Ok(Value::String(
-                        (if url.query().is_empty() {
-                            String::new()
-                        } else {
-                            format!("?{}", url.query())
-                        })
-                        .into(),
-                    )),
-                    "hash" => Ok(Value::String(
-                        (if url.fragment().is_empty() {
-                            String::new()
-                        } else {
-                            format!("#{}", url.fragment())
-                        })
-                        .into(),
-                    )),
-                    "assign" => Ok(Value::builtin(Builtin::LocationAssign)),
-                    "replace" => Ok(Value::builtin(Builtin::LocationReplace)),
-                    "reload" => Ok(Value::builtin(Builtin::LocationReload)),
-                    _ => Err(runtime_error(format!(
-                        "location has no property {property}"
-                    ))),
-                }
+            "nodeName" => Value::String(self.element_node_name(&handle).into()),
+            "nodeValue" | "data" => self.element_node_value(&handle),
+            "splitText" if self.is_text_node(&handle) => bound(Builtin::ElementSplitText),
+            "normalize" => bound(Builtin::ElementNormalize),
+            "substringData" if self.document.borrow().character_data(node).is_some() => {
+                bound(Builtin::ElementSubstringData)
             }
-            Value::History(history) => match property {
-                "state" => Ok(history.borrow().state.clone()),
-                "length" => Ok(Value::Number(history.borrow().length as f64)),
-                "scrollRestoration" => Ok(Value::String("auto".into())),
-                "pushState" => Ok(Value::builtin(Builtin::HistoryPushState)),
-                "replaceState" => Ok(Value::builtin(Builtin::HistoryReplaceState)),
-                "back" => Ok(Value::builtin(Builtin::HistoryBack)),
-                "forward" => Ok(Value::builtin(Builtin::HistoryForward)),
-                "go" => Ok(Value::builtin(Builtin::HistoryGo)),
-                _ => Err(runtime_error(format!("history has no property {property}"))),
-            },
-            Value::Storage(storage) => match property {
-                "length" => Ok(Value::Number(storage.borrow().values.len() as f64)),
-                "key" => Ok(Value::builtin(Builtin::StorageKey(storage))),
-                "getItem" => Ok(Value::builtin(Builtin::StorageGetItem(storage))),
-                "setItem" => Ok(Value::builtin(Builtin::StorageSetItem(storage))),
-                "removeItem" => Ok(Value::builtin(Builtin::StorageRemoveItem(storage))),
-                "clear" => Ok(Value::builtin(Builtin::StorageClear(storage))),
-                _ => Err(runtime_error(format!("storage has no property {property}"))),
-            },
-            Value::CacheStorage(storage) => match property {
-                "open" => Ok(Value::builtin(Builtin::CacheStorageOpen(storage))),
-                "has" => Ok(Value::builtin(Builtin::CacheStorageHas(storage))),
-                "delete" => Ok(Value::builtin(Builtin::CacheStorageDelete(storage))),
-                "keys" => Ok(Value::builtin(Builtin::CacheStorageKeys(storage))),
-                "match" => Ok(Value::builtin(Builtin::CacheStorageMatch(storage))),
-                _ => Err(runtime_error(format!(
-                    "CacheStorage has no property {property}"
-                ))),
-            },
-            Value::Cache(cache) => match property {
-                "put" => Ok(Value::builtin(Builtin::CachePut(cache))),
-                "match" => Ok(Value::builtin(Builtin::CacheMatch(cache))),
-                "delete" => Ok(Value::builtin(Builtin::CacheDelete(cache))),
-                "keys" => Ok(Value::builtin(Builtin::CacheKeys(cache))),
-                _ => Err(runtime_error(format!("Cache has no property {property}"))),
-            },
+            "appendData" if self.document.borrow().character_data(node).is_some() => {
+                bound(Builtin::ElementAppendData)
+            }
+            "insertData" if self.document.borrow().character_data(node).is_some() => {
+                bound(Builtin::ElementInsertData)
+            }
+            "deleteData" if self.document.borrow().character_data(node).is_some() => {
+                bound(Builtin::ElementDeleteData)
+            }
+            "replaceData" if self.document.borrow().character_data(node).is_some() => {
+                bound(Builtin::ElementReplaceData)
+            }
+            "textContent" => Value::String(self.document.borrow().text_content(node).into()),
+            "className" if self.is_svg(node) => Value::AnimatedClass(handle.clone()),
+            "className" => Value::String(
+                self.element_attribute(&handle, "class")
+                    .unwrap_or_default()
+                    .into(),
+            ),
+            "id" => Value::String(
+                self.element_attribute(&handle, "id")
+                    .unwrap_or_default()
+                    .into(),
+            ),
+            "innerHTML" if is_element() => {
+                Value::String(self.document.borrow().inner_html(node).into())
+            }
+            "outerHTML" if is_element() => {
+                Value::String(self.document.borrow().outer_html(node).into())
+            }
+            "childNodes" => self.element_child_nodes(&handle),
+            "children" => self.element_children(&handle),
+            "firstChild" => related(self.document.borrow().children(node).first().copied()),
+            "lastChild" => related(self.document.borrow().children(node).last().copied()),
+            "firstElementChild" => related(self.document.borrow().element_children(node).next()),
+            "lastElementChild" => related(self.document.borrow().element_children(node).last()),
+            "childElementCount" => {
+                Value::Number(self.document.borrow().element_children(node).count() as f64)
+            }
+            "previousSibling" | "nextSibling" => related(
+                self.document
+                    .borrow()
+                    .sibling(node, property == "nextSibling"),
+            ),
+            "previousElementSibling" | "nextElementSibling" => related(
+                self.document
+                    .borrow()
+                    .element_sibling(node, property == "nextElementSibling"),
+            ),
+            "hasChildNodes" => bound(Builtin::ElementHasChildNodes),
+            "cloneNode" => bound(Builtin::ElementCloneNode),
+            "isConnected" => Value::Bool(self.document.borrow().is_connected(node)),
+            "parentNode" => related(self.document.borrow().parent(node)),
+            "parentElement" => related(self.document.borrow().parent_element(node)),
+            "files" => self.element_files(&handle),
+            "value" => Value::String(self.element_value(&handle).unwrap_or_default().into()),
+            "valueAsNumber" => Value::Number(self.element_value_as_number(node)),
+            "form" => self.element_form(&handle),
+            "elements" => self.element_form_elements(&handle),
+            "defaultValue" => self.element_default_value(&handle),
+            "selected" => Value::Bool(self.element_selected(&handle)),
+            "defaultSelected" => Value::Bool(self.element_default_selected(&handle)),
+            "selectedIndex" => Value::Number(self.select_selected_index(node) as f64),
+            "multiple" => Value::Bool(self.element_attribute(&handle, "multiple").is_some()),
+            "options" => self.element_options(&handle, false),
+            "selectedOptions" => self.element_options(&handle, true),
+            "index" => Value::Number(
+                self.option_index(node)
+                    .map(|index| index as f64)
+                    .unwrap_or(-1.0),
+            ),
+            "text" => Value::String(self.document.borrow().text_content(node).into()),
+            "validity" => self.element_validity(&handle),
+            "willValidate" => Value::Bool(self.is_validation_candidate(node)),
+            "validationMessage" => Value::String(self.validation_message(node).into()),
+            "required" => Value::Bool(self.element_attribute(&handle, "required").is_some()),
+            "maxLength" => Value::Number(
+                self.control_length_attribute(node, "maxlength")
+                    .map(|length| length as f64)
+                    .unwrap_or(-1.0),
+            ),
+            "minLength" => Value::Number(
+                self.control_length_attribute(node, "minlength")
+                    .map(|length| length as f64)
+                    .unwrap_or(-1.0),
+            ),
+            "selectionStart" => self.element_selection_start(&handle)?,
+            "selectionEnd" => self.element_selection_end(&handle)?,
+            "selectionDirection" => self.element_selection_direction(&handle)?,
+            "checked" => Value::Bool(self.element_checked(&handle)),
+            "defaultChecked" => Value::Bool(self.element_default_checked(&handle)),
+            "disabled" => Value::Bool(self.element_attribute(&handle, "disabled").is_some()),
+            "readOnly" => Value::Bool(self.element_attribute(&handle, "readonly").is_some()),
+            "scrollLeft" => Value::Number(self.scroll_offset(node).0 as f64),
+            "scrollTop" => Value::Number(self.scroll_offset(node).1 as f64),
+            "dataset" => Value::Dataset(handle.clone()),
+            "style" => Value::Style(handle),
+            "classList" => Value::ClassList(handle),
+            "querySelector" => bound(Builtin::ElementQuerySelector),
+            "querySelectorAll" => bound(Builtin::ElementQuerySelectorAll),
+            "click" => bound(Builtin::ElementClick),
+            "focus" => bound(Builtin::ElementFocus),
+            "blur" => bound(Builtin::ElementBlur),
+            "select" => bound(Builtin::ElementSelect),
+            "setSelectionRange" => bound(Builtin::ElementSetSelectionRange),
+            "setRangeText" => bound(Builtin::ElementSetRangeText),
+            "requestSubmit" if is_named("form") => bound(Builtin::ElementRequestSubmit),
+            "reset" if is_named("form") => bound(Builtin::ElementReset),
+            "checkValidity" => bound(Builtin::ElementCheckValidity),
+            "reportValidity" => bound(Builtin::ElementReportValidity),
+            "setCustomValidity" => bound(Builtin::ElementSetCustomValidity),
+            "getContext" if is_named("canvas") => bound(Builtin::CanvasGetContext),
+            "appendChild" => bound(Builtin::ElementAppendChild),
+            "append" => bound(Builtin::ElementAppend),
+            "prepend" => bound(Builtin::ElementPrepend),
+            "replaceChildren" => bound(Builtin::ElementReplaceChildren),
+            "before" => bound(Builtin::ElementBefore),
+            "after" => bound(Builtin::ElementAfter),
+            "replaceWith" => bound(Builtin::ElementReplaceWith),
+            "insertAdjacentHTML" => bound(Builtin::ElementInsertAdjacentHtml),
+            "removeChild" => bound(Builtin::ElementRemoveChild),
+            "insertBefore" => bound(Builtin::ElementInsertBefore),
+            "remove" => bound(Builtin::ElementRemove),
+            "animate" => bound(Builtin::ElementAnimate),
+            "getAnimations" => bound(Builtin::ElementGetAnimations),
+            "setAttribute" => bound(Builtin::ElementSetAttribute),
+            "removeAttribute" => bound(Builtin::ElementRemoveAttribute),
+            "getAttribute" => bound(Builtin::ElementGetAttribute),
+            _ => return Err(runtime_error(format!("element has no property {property}"))),
+        };
+        Ok(value)
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn member_location(url: &LocationHandle, property: &str) -> Result<Value, ScriptError> {
+        let url = url.borrow();
+        match property {
+            "href" => Ok(Value::String(url.to_string().into())),
+            "origin" => Ok(Value::String(url.origin().to_string().into())),
+            "protocol" => Ok(Value::String("https:".to_string().into())),
+            "host" | "hostname" => Ok(Value::String(url.host().to_string().into())),
+            "port" => Ok(Value::String(
+                url.host()
+                    .rsplit_once(':')
+                    .map_or("", |(_, port)| port)
+                    .to_string()
+                    .into(),
+            )),
+            "pathname" => Ok(Value::String(url.path().to_string().into())),
+            "search" => Ok(Value::String(
+                (if url.query().is_empty() {
+                    String::new()
+                } else {
+                    format!("?{}", url.query())
+                })
+                .into(),
+            )),
+            "hash" => Ok(Value::String(
+                (if url.fragment().is_empty() {
+                    String::new()
+                } else {
+                    format!("#{}", url.fragment())
+                })
+                .into(),
+            )),
+            "assign" => Ok(Value::builtin(Builtin::LocationAssign)),
+            "replace" => Ok(Value::builtin(Builtin::LocationReplace)),
+            "reload" => Ok(Value::builtin(Builtin::LocationReload)),
+            _ => Err(runtime_error(format!(
+                "location has no property {property}"
+            ))),
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn member_history(history: &HistoryHandle, property: &str) -> Result<Value, ScriptError> {
+        match property {
+            "state" => Ok(history.borrow().state.clone()),
+            "length" => Ok(Value::Number(history.borrow().length as f64)),
+            "scrollRestoration" => Ok(Value::String("auto".into())),
+            "pushState" => Ok(Value::builtin(Builtin::HistoryPushState)),
+            "replaceState" => Ok(Value::builtin(Builtin::HistoryReplaceState)),
+            "back" => Ok(Value::builtin(Builtin::HistoryBack)),
+            "forward" => Ok(Value::builtin(Builtin::HistoryForward)),
+            "go" => Ok(Value::builtin(Builtin::HistoryGo)),
+            _ => Err(runtime_error(format!("history has no property {property}"))),
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn member_indexed_db(value: Value, property: &str) -> Result<Value, ScriptError> {
+        match value {
             Value::IndexedDbFactory(storage) => match property {
                 "open" => Ok(Value::builtin(Builtin::IndexedDbOpen(storage))),
                 "deleteDatabase" => Ok(Value::builtin(Builtin::IndexedDbDeleteDatabase(storage))),
@@ -5845,6 +5923,175 @@ impl ScriptRuntime {
                     "DOMStringList has no property {property}"
                 ))),
             },
+            _ => unreachable!("handled above"),
+        }
+    }
+
+    fn member(&self, object: Value, property: &str) -> Result<Value, ScriptError> {
+        match object.resolve() {
+            Value::Document => match property {
+                "getElementById" => Ok(Value::builtin(Builtin::DocumentGetElementById)),
+                "querySelector" => Ok(Value::builtin(Builtin::DocumentQuerySelector)),
+                "querySelectorAll" => Ok(Value::builtin(Builtin::DocumentQuerySelectorAll)),
+                "createElement" => Ok(Value::builtin(Builtin::DocumentCreateElement)),
+                "createTextNode" => Ok(Value::builtin(Builtin::DocumentCreateTextNode)),
+                "importNode" => Ok(Value::builtin(Builtin::DocumentImportNode)),
+                "adoptNode" => Ok(Value::builtin(Builtin::DocumentAdoptNode)),
+                "createRange" => Ok(Value::builtin(Builtin::DocumentCreateRange)),
+                "createTreeWalker" => Ok(Value::builtin(Builtin::DocumentCreateTreeWalker)),
+                "getAnimations" => Ok(Value::builtin(Builtin::DocumentGetAnimations)),
+                "createNodeIterator" => Ok(Value::builtin(Builtin::DocumentCreateNodeIterator)),
+                "getSelection" => Ok(Value::builtin(Builtin::DocumentGetSelection)),
+                "documentElement" => Ok(self
+                    .document
+                    .borrow()
+                    .document_element()
+                    .map_or(Value::Null, |node| self.node_value(node))),
+                // with nothing focused the body is the active element
+                "activeElement" => Ok(self
+                    .active_element()
+                    .or_else(|| self.document.borrow().body())
+                    .map_or(Value::Null, |node| self.node_value(node))),
+                _ => Err(runtime_error(format!(
+                    "document has no property {property}"
+                ))),
+            },
+            Value::Window => self.member_window(property),
+            Value::Navigator => Ok(self.member_navigator(property)),
+            Value::Clipboard => match property {
+                "readText" => Ok(Value::builtin(Builtin::ClipboardReadText)),
+                "writeText" => Ok(Value::builtin(Builtin::ClipboardWriteText)),
+                "read" => Ok(Value::builtin(Builtin::ClipboardRead)),
+                "write" => Ok(Value::builtin(Builtin::ClipboardWrite)),
+                _ => Err(runtime_error(format!(
+                    "clipboard has no property {property}"
+                ))),
+            },
+            Value::Crypto => match property {
+                "subtle" => Ok(Value::SubtleCrypto),
+                "getRandomValues" => Ok(Value::builtin(Builtin::CryptoGetRandomValues)),
+                "randomUUID" => Ok(Value::builtin(Builtin::CryptoRandomUuid)),
+                _ => Err(runtime_error(format!("crypto has no property {property}"))),
+            },
+            Value::SubtleCrypto => match property {
+                "digest" => Ok(Value::builtin(Builtin::SubtleDigest)),
+                "importKey" => Ok(Value::builtin(Builtin::SubtleImportKey)),
+                "exportKey" => Ok(Value::builtin(Builtin::SubtleExportKey)),
+                "generateKey" => Ok(Value::builtin(Builtin::SubtleGenerateKey)),
+                "sign" => Ok(Value::builtin(Builtin::SubtleSign)),
+                "verify" => Ok(Value::builtin(Builtin::SubtleVerify)),
+                _ => Err(runtime_error(format!(
+                    "SubtleCrypto has no property {property}"
+                ))),
+            },
+            Value::Element(handle) => self.member_element(handle, property),
+            Value::Validity(node) => {
+                let flags = self.constraint_flags(node.id);
+                match property {
+                    "badInput" => Ok(Value::Bool(flags.bad_input)),
+                    "customError" => Ok(Value::Bool(flags.custom_error)),
+                    "patternMismatch" => Ok(Value::Bool(flags.pattern_mismatch)),
+                    "rangeOverflow" => Ok(Value::Bool(flags.range_overflow)),
+                    "rangeUnderflow" => Ok(Value::Bool(flags.range_underflow)),
+                    "stepMismatch" => Ok(Value::Bool(flags.step_mismatch)),
+                    "tooLong" => Ok(Value::Bool(flags.too_long)),
+                    "tooShort" => Ok(Value::Bool(flags.too_short)),
+                    "typeMismatch" => Ok(Value::Bool(flags.type_mismatch)),
+                    "valid" => Ok(Value::Bool(flags.valid())),
+                    "valueMissing" => Ok(Value::Bool(flags.value_missing)),
+                    _ => Err(runtime_error(format!(
+                        "ValidityState has no property {property}"
+                    ))),
+                }
+            }
+            Value::Style(handle) => Ok(match property {
+                "getPropertyValue" => Value::builtin(Builtin::StyleGetPropertyValue(handle)),
+                "setProperty" => Value::builtin(Builtin::StyleSetProperty(handle)),
+                "removeProperty" => Value::builtin(Builtin::StyleRemoveProperty(handle)),
+                "cssText" => Value::String(
+                    self.element_attribute(&handle, "style")
+                        .unwrap_or_default()
+                        .into(),
+                ),
+                _ => Value::String(
+                    self.element_style_property(&handle, property)
+                        .unwrap_or_default()
+                        .into(),
+                ),
+            }),
+            Value::AnimatedClass(handle) => Ok(match property {
+                "baseVal" | "animVal" => Value::String(
+                    self.element_attribute(&handle, "class")
+                        .unwrap_or_default()
+                        .into(),
+                ),
+                _ => Value::Undefined,
+            }),
+            Value::ClassList(handle) => match property {
+                "add" => Ok(Value::builtin(Builtin::ElementClassListAdd(handle))),
+                "remove" => Ok(Value::builtin(Builtin::ElementClassListRemove(handle))),
+                "contains" => Ok(Value::builtin(Builtin::ElementClassListContains(handle))),
+                "toggle" => Ok(Value::builtin(Builtin::ElementClassListToggle(handle))),
+                "item" => Ok(Value::builtin(Builtin::ElementClassListItem(handle))),
+                "replace" => Ok(Value::builtin(Builtin::ElementClassListReplace(handle))),
+                "supports" => Ok(Value::builtin(Builtin::ElementClassListSupports)),
+                "toString" => Ok(Value::builtin(Builtin::ElementClassListToString(handle))),
+                "length" => Ok(Value::Number(self.class_tokens(&handle).len() as f64)),
+                "value" => Ok(Value::String(
+                    self.element_attribute(&handle, "class")
+                        .unwrap_or_default()
+                        .into(),
+                )),
+                "forEach" => Ok(Value::builtin(Builtin::ElementClassListForEach(handle))),
+                "keys" => Ok(Value::builtin(Builtin::ElementClassListWalk(Box::new((
+                    handle, "keys",
+                ))))),
+                "entries" => Ok(Value::builtin(Builtin::ElementClassListWalk(Box::new((
+                    handle, "entries",
+                ))))),
+                "values" | "@@iterator" => Ok(Value::builtin(Builtin::ElementClassListWalk(
+                    Box::new((handle, "values")),
+                ))),
+                _ => Ok(property
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|index| self.class_tokens(&handle).into_iter().nth(index))
+                    .unwrap_or(Value::Undefined)),
+            },
+            Value::Location(url) => Self::member_location(&url, property),
+            Value::History(history) => Self::member_history(&history, property),
+            Value::Storage(storage) => match property {
+                "length" => Ok(Value::Number(storage.borrow().values.len() as f64)),
+                "key" => Ok(Value::builtin(Builtin::StorageKey(storage))),
+                "getItem" => Ok(Value::builtin(Builtin::StorageGetItem(storage))),
+                "setItem" => Ok(Value::builtin(Builtin::StorageSetItem(storage))),
+                "removeItem" => Ok(Value::builtin(Builtin::StorageRemoveItem(storage))),
+                "clear" => Ok(Value::builtin(Builtin::StorageClear(storage))),
+                _ => Err(runtime_error(format!("storage has no property {property}"))),
+            },
+            Value::CacheStorage(storage) => match property {
+                "open" => Ok(Value::builtin(Builtin::CacheStorageOpen(storage))),
+                "has" => Ok(Value::builtin(Builtin::CacheStorageHas(storage))),
+                "delete" => Ok(Value::builtin(Builtin::CacheStorageDelete(storage))),
+                "keys" => Ok(Value::builtin(Builtin::CacheStorageKeys(storage))),
+                "match" => Ok(Value::builtin(Builtin::CacheStorageMatch(storage))),
+                _ => Err(runtime_error(format!(
+                    "CacheStorage has no property {property}"
+                ))),
+            },
+            Value::Cache(cache) => match property {
+                "put" => Ok(Value::builtin(Builtin::CachePut(cache))),
+                "match" => Ok(Value::builtin(Builtin::CacheMatch(cache))),
+                "delete" => Ok(Value::builtin(Builtin::CacheDelete(cache))),
+                "keys" => Ok(Value::builtin(Builtin::CacheKeys(cache))),
+                _ => Err(runtime_error(format!("Cache has no property {property}"))),
+            },
+            value @ (Value::IndexedDbFactory(_)
+            | Value::IndexedDbRequest(_)
+            | Value::IndexedDbDatabase(_)
+            | Value::IndexedDbTransaction(_)
+            | Value::IndexedDbObjectStore(_)
+            | Value::IndexedDbNameList(_)) => Self::member_indexed_db(value, property),
             Value::FormData(form_data) => match property {
                 "append" => Ok(Value::builtin(Builtin::FormDataAppend(form_data))),
                 "delete" => Ok(Value::builtin(Builtin::FormDataDelete(form_data))),
@@ -14353,7 +14600,7 @@ fn populate_clone_containers(
                     for value in values {
                         items.push(value.into_value_with(graph_shells)?);
                     }
-                    arr.borrow_mut().values = items;
+                    arr.borrow_mut().values = items.into();
                 }
             }
             CloneValue::Map(entries) => {
@@ -15358,6 +15605,20 @@ fn decode_storage(bytes: &[u8]) -> io::Result<StorageData> {
     }
 
     let mut storage = StorageData::new();
+    decode_storage_values(&mut reader, &mut storage)?;
+    decode_storage_caches(&mut reader, &mut storage)?;
+    decode_storage_databases(&mut reader, format_version, &mut storage)?;
+    if !reader.is_exhausted() {
+        return Err(storage_invalid("storage file has trailing bytes"));
+    }
+    Ok(storage)
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn decode_storage_values(
+    reader: &mut StorageReader<'_>,
+    storage: &mut StorageData,
+) -> io::Result<()> {
     let value_count = reader.read_count(MAX_STORAGE_VALUES, "localStorage entries")?;
     for _ in 0..value_count {
         let key = reader.read_string(MAX_STORAGE_TEXT_BYTES, "localStorage key")?;
@@ -15368,7 +15629,14 @@ fn decode_storage(bytes: &[u8]) -> io::Result<StorageData> {
             ));
         }
     }
+    Ok(())
+}
 
+#[cfg_attr(debug_assertions, inline(never))]
+fn decode_storage_caches(
+    reader: &mut StorageReader<'_>,
+    storage: &mut StorageData,
+) -> io::Result<()> {
     let cache_order_count = reader.read_count(MAX_CACHE_ENTRIES, "cache names")?;
     for _ in 0..cache_order_count {
         let name = reader.read_string(MAX_CACHE_NAME_BYTES, "cache name")?;
@@ -15388,43 +15656,8 @@ fn decode_storage(bytes: &[u8]) -> io::Result<StorageData> {
         let entry_count = reader.read_count(MAX_CACHE_ENTRIES, "cache entries")?;
         let mut entries = BTreeMap::new();
         for _ in 0..entry_count {
-            let key = reader.read_string(MAX_STORAGE_TEXT_BYTES, "cache entry key")?;
-            let request_url = reader.read_string(MAX_STORAGE_TEXT_BYTES, "cache request URL")?;
-            let request_method =
-                reader.read_string(MAX_STORAGE_HEADER_BYTES, "cache request method")?;
-            let request_headers = read_headers(&mut reader)?;
-            let response_url = reader.read_string(MAX_STORAGE_TEXT_BYTES, "cached response URL")?;
-            let status = reader.read_u16()?;
-            let status_text =
-                reader.read_string(MAX_STORAGE_HEADER_BYTES, "cached response status text")?;
-            let mime_type =
-                reader.read_string(MAX_STORAGE_HEADER_BYTES, "cached response MIME type")?;
-            let headers = read_headers(&mut reader)?;
-            let body = reader.read_bytes(MAX_CACHED_RESPONSE_BYTES, "cached response body")?;
-            let redirected = reader.read_bool()?;
-            let response_type =
-                reader.read_string(MAX_STORAGE_HEADER_BYTES, "cached response type")?;
-            if entries
-                .insert(
-                    key,
-                    CacheEntry {
-                        request_url,
-                        request_method,
-                        request_headers,
-                        response: CachedResponse {
-                            url: response_url,
-                            status,
-                            status_text,
-                            mime_type,
-                            headers,
-                            body,
-                            redirected,
-                            response_type,
-                        },
-                    },
-                )
-                .is_some()
-            {
+            let (key, entry) = decode_cache_entry(reader)?;
+            if entries.insert(key, entry).is_some() {
                 return Err(storage_invalid("duplicate cache entry in storage file"));
             }
         }
@@ -15446,7 +15679,50 @@ fn decode_storage(bytes: &[u8]) -> io::Result<StorageData> {
     {
         return Err(storage_invalid("cache order does not match cache records"));
     }
+    Ok(())
+}
 
+#[cfg_attr(debug_assertions, inline(never))]
+fn decode_cache_entry(reader: &mut StorageReader<'_>) -> io::Result<(String, CacheEntry)> {
+    let key = reader.read_string(MAX_STORAGE_TEXT_BYTES, "cache entry key")?;
+    let request_url = reader.read_string(MAX_STORAGE_TEXT_BYTES, "cache request URL")?;
+    let request_method = reader.read_string(MAX_STORAGE_HEADER_BYTES, "cache request method")?;
+    let request_headers = read_headers(reader)?;
+    let response_url = reader.read_string(MAX_STORAGE_TEXT_BYTES, "cached response URL")?;
+    let status = reader.read_u16()?;
+    let status_text =
+        reader.read_string(MAX_STORAGE_HEADER_BYTES, "cached response status text")?;
+    let mime_type = reader.read_string(MAX_STORAGE_HEADER_BYTES, "cached response MIME type")?;
+    let headers = read_headers(reader)?;
+    let body = reader.read_bytes(MAX_CACHED_RESPONSE_BYTES, "cached response body")?;
+    let redirected = reader.read_bool()?;
+    let response_type = reader.read_string(MAX_STORAGE_HEADER_BYTES, "cached response type")?;
+    Ok((
+        key,
+        CacheEntry {
+            request_url,
+            request_method,
+            request_headers,
+            response: CachedResponse {
+                url: response_url,
+                status,
+                status_text,
+                mime_type,
+                headers,
+                body,
+                redirected,
+                response_type,
+            },
+        },
+    ))
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn decode_storage_databases(
+    reader: &mut StorageReader<'_>,
+    format_version: u32,
+    storage: &mut StorageData,
+) -> io::Result<()> {
     let database_order_count = reader.read_count(MAX_IDB_DATABASES, "database names")?;
     for _ in 0..database_order_count {
         let name = reader.read_string(MAX_IDB_NAME_BYTES, "database name")?;
@@ -15481,81 +15757,8 @@ fn decode_storage(bytes: &[u8]) -> io::Result<StorageData> {
         let store_count = reader.read_count(MAX_IDB_STORES, "object stores")?;
         let mut stores = BTreeMap::new();
         for _ in 0..store_count {
-            let store_name = reader.read_string(MAX_IDB_NAME_BYTES, "object store name")?;
-            let key_path =
-                reader.read_optional_string(MAX_IDB_NAME_BYTES, "object store key path")?;
-            let auto_increment = reader.read_bool()?;
-            let next_key = reader.read_u64()?.max(1);
-            let order_count = reader.read_count(MAX_IDB_RECORDS, "record order")?;
-            let mut order = Vec::with_capacity(order_count);
-            for _ in 0..order_count {
-                let token = reader.read_string(MAX_STORAGE_TEXT_BYTES, "record key token")?;
-                if order.contains(&token) {
-                    return Err(storage_invalid("duplicate record token in storage file"));
-                }
-                order.push(token);
-            }
-            let record_count = reader.read_count(MAX_IDB_RECORDS, "records")?;
-            let mut records = BTreeMap::new();
-            for _ in 0..record_count {
-                let token = reader.read_string(MAX_STORAGE_TEXT_BYTES, "record key token")?;
-                let key = if let Some(runtime) = legacy_value_runtime.as_mut() {
-                    let source = reader.read_string(MAX_STORAGE_VALUE_BYTES, "IndexedDB key")?;
-                    runtime.parse_json(&source).map_err(|error| {
-                        storage_invalid(format!("invalid IndexedDB key: {error}"))
-                    })?
-                } else {
-                    let mut key_context = CloneReadContext::new(MAX_IDB_VALUE_BYTES);
-                    read_clone_value(&mut reader, &mut key_context, 0)?
-                        .into_value()
-                        .map_err(|error| {
-                            storage_invalid(format!("invalid IndexedDB key: {error}"))
-                        })?
-                };
-                indexed_db_key_token(&key)
-                    .map_err(|error| storage_invalid(format!("invalid IndexedDB key: {error}")))
-                    .and_then(|computed| {
-                        if computed == token {
-                            Ok(())
-                        } else {
-                            Err(storage_invalid("IndexedDB key token does not match key"))
-                        }
-                    })?;
-                let value = if let Some(runtime) = legacy_value_runtime.as_mut() {
-                    let source = reader.read_string(MAX_STORAGE_VALUE_BYTES, "IndexedDB value")?;
-                    runtime.parse_json(&source).map_err(|error| {
-                        storage_invalid(format!("invalid IndexedDB value: {error}"))
-                    })?
-                } else {
-                    let mut value_context = CloneReadContext::new(MAX_IDB_VALUE_BYTES);
-                    read_clone_value(&mut reader, &mut value_context, 0)?
-                        .into_value()
-                        .map_err(|error| {
-                            storage_invalid(format!("invalid IndexedDB value: {error}"))
-                        })?
-                };
-                if records
-                    .insert(token, IndexedDbRecord { key, value })
-                    .is_some()
-                {
-                    return Err(storage_invalid(
-                        "duplicate IndexedDB record in storage file",
-                    ));
-                }
-            }
-            if stores
-                .insert(
-                    store_name,
-                    IndexedDbStoreData {
-                        key_path,
-                        auto_increment,
-                        records,
-                        order,
-                        next_key,
-                    },
-                )
-                .is_some()
-            {
+            let (store_name, store) = decode_idb_store(reader, &mut legacy_value_runtime)?;
+            if stores.insert(store_name, store).is_some() {
                 return Err(storage_invalid("duplicate object store in storage file"));
             }
         }
@@ -15615,16 +15818,90 @@ fn decode_storage(bytes: &[u8]) -> io::Result<StorageData> {
             "database order does not match database records",
         ));
     }
-    if !reader.is_exhausted() {
-        return Err(storage_invalid("storage file has trailing bytes"));
-    }
-    Ok(storage)
+    Ok(())
 }
 
-fn storage_json_runtime() -> io::Result<ScriptRuntime> {
+#[cfg_attr(debug_assertions, inline(never))]
+fn decode_idb_store(
+    reader: &mut StorageReader<'_>,
+    legacy_value_runtime: &mut Option<Box<ScriptRuntime>>,
+) -> io::Result<(String, IndexedDbStoreData)> {
+    let store_name = reader.read_string(MAX_IDB_NAME_BYTES, "object store name")?;
+    let key_path = reader.read_optional_string(MAX_IDB_NAME_BYTES, "object store key path")?;
+    let auto_increment = reader.read_bool()?;
+    let next_key = reader.read_u64()?.max(1);
+    let order_count = reader.read_count(MAX_IDB_RECORDS, "record order")?;
+    let mut order = Vec::with_capacity(order_count);
+    for _ in 0..order_count {
+        let token = reader.read_string(MAX_STORAGE_TEXT_BYTES, "record key token")?;
+        if order.contains(&token) {
+            return Err(storage_invalid("duplicate record token in storage file"));
+        }
+        order.push(token);
+    }
+    let record_count = reader.read_count(MAX_IDB_RECORDS, "records")?;
+    let mut records = BTreeMap::new();
+    for _ in 0..record_count {
+        let token = reader.read_string(MAX_STORAGE_TEXT_BYTES, "record key token")?;
+        let key = if let Some(runtime) = legacy_value_runtime.as_mut() {
+            let source = reader.read_string(MAX_STORAGE_VALUE_BYTES, "IndexedDB key")?;
+            runtime
+                .parse_json(&source)
+                .map_err(|error| storage_invalid(format!("invalid IndexedDB key: {error}")))?
+        } else {
+            let mut key_context = CloneReadContext::new(MAX_IDB_VALUE_BYTES);
+            read_clone_value(reader, &mut key_context, 0)?
+                .into_value()
+                .map_err(|error| storage_invalid(format!("invalid IndexedDB key: {error}")))?
+        };
+        indexed_db_key_token(&key)
+            .map_err(|error| storage_invalid(format!("invalid IndexedDB key: {error}")))
+            .and_then(|computed| {
+                if computed == token {
+                    Ok(())
+                } else {
+                    Err(storage_invalid("IndexedDB key token does not match key"))
+                }
+            })?;
+        let value = if let Some(runtime) = legacy_value_runtime.as_mut() {
+            let source = reader.read_string(MAX_STORAGE_VALUE_BYTES, "IndexedDB value")?;
+            runtime
+                .parse_json(&source)
+                .map_err(|error| storage_invalid(format!("invalid IndexedDB value: {error}")))?
+        } else {
+            let mut value_context = CloneReadContext::new(MAX_IDB_VALUE_BYTES);
+            read_clone_value(reader, &mut value_context, 0)?
+                .into_value()
+                .map_err(|error| storage_invalid(format!("invalid IndexedDB value: {error}")))?
+        };
+        if records
+            .insert(token, IndexedDbRecord { key, value })
+            .is_some()
+        {
+            return Err(storage_invalid(
+                "duplicate IndexedDB record in storage file",
+            ));
+        }
+    }
+    Ok((
+        store_name,
+        IndexedDbStoreData {
+            key_path,
+            auto_increment,
+            records,
+            order,
+            next_key,
+        },
+    ))
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn storage_json_runtime() -> io::Result<Box<ScriptRuntime>> {
     let document = Document::parse("<html><body></body></html>")
         .map_err(|error| storage_invalid(format!("could not create storage parser: {error}")))?;
-    Ok(ScriptRuntime::new(Rc::new(RefCell::new(document))))
+    Ok(Box::new(ScriptRuntime::new(Rc::new(RefCell::new(
+        document,
+    )))))
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -18521,6 +18798,11 @@ impl ScriptRuntime {
             active_microtasks: _,
             active_module_scopes: _,
             frames: _,
+            #[cfg(all(
+                target_arch = "x86_64",
+                any(target_os = "windows", target_os = "linux")
+            ))]
+                fast_frames: _,
             vm_stack: _,
             vm_handlers: _,
             vm_chains: _,
@@ -18622,10 +18904,10 @@ impl ScriptRuntime {
             host_runtime_info: _,
             bridge: _,
             module_cache: _,
-            module_errors: _,
-            deferred_modules: _,
-            evaluating_modules: _,
+            cyclic_modules: _,
+            next_async_eval_order: _,
             crypto_keys: _,
+            wasm_state: _,
             import_metas: _,
             workers: _,
             worker_sender: _,
@@ -18822,6 +19104,7 @@ impl ScriptRuntime {
                 gl.borrow().trace(tracer);
             }
         }
+        self.wasm_state.trace(tracer);
     }
 
     #[cfg_attr(debug_assertions, inline(never))]
@@ -18865,14 +19148,8 @@ impl ScriptRuntime {
                 tracer.trace_value(object);
             }
         }
-        for deferred in self.deferred_modules.values() {
-            tracer.mark_scope(deferred.scope.clone());
-            if let Some(promise) = &deferred.pending_promise {
-                tracer.trace_promise(promise);
-            }
-        }
-        for error in self.module_errors.values() {
-            tracer.trace_value(error);
+        for module in self.cyclic_modules.values() {
+            module.trace(tracer);
         }
         for meta in self.import_metas.values() {
             tracer.mark_object(meta.clone());

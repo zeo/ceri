@@ -238,6 +238,11 @@ impl Closure {
         });
     }
 
+    #[inline(always)]
+    pub(super) fn has_meta(&self) -> bool {
+        !self.meta.get().is_null()
+    }
+
     pub(super) fn trace_meta(self: &Rc<Self>, tracer: &mut super::heap::Tracer) {
         let ptr = self.meta.get();
         if ptr.is_null() {
@@ -4841,6 +4846,98 @@ impl ScriptRuntime {
     #[allow(clippy::too_many_arguments)]
     #[cfg_attr(not(debug_assertions), inline(always))]
     #[cfg_attr(debug_assertions, inline(never))]
+    fn run_fast_get_local_prop_op(
+        &mut self,
+        heap_ptr: *const super::heap::Heap,
+        top: usize,
+        code: *const Code,
+        pc: usize,
+        op_pc: usize,
+        block_start: usize,
+        sampling: bool,
+        safepoint_at: &mut u64,
+        depth: u16,
+        index: u16,
+        name: u32,
+        ic: u32,
+    ) -> Result<bool, ScriptError> {
+        use super::object::IcGetHit;
+        let cache = unsafe { (&*code).ics.get_unchecked(ic as usize) };
+        let probe = unsafe {
+            let heap = &*heap_ptr;
+            self.frames
+                .get_unchecked(top)
+                .scope
+                .as_ref()
+                .and_then(|start| heap.scope_at_ref(start, depth))
+                .and_then(|scope| match scope.slots.get(index as usize) {
+                    Some(Value::Binding(cell) | Value::ConstBinding(cell)) => {
+                        let inner = cell.borrow();
+                        if matches!(*inner, Value::Uninitialized) {
+                            return None;
+                        }
+                        match self.ic_get_value(heap, &inner, cache) {
+                            Some(IcGetHit::Value(v)) => Some(Ok(IcGetHit::Value(v))),
+                            Some(IcGetHit::Missing) => Some(Ok(IcGetHit::Missing)),
+                            Some(IcGetHit::Getter(g)) => Some(Err((inner.clone(), Some(g)))),
+                            None => Some(Err((inner.clone(), None))),
+                        }
+                    }
+                    Some(Value::Uninitialized) | None => None,
+                    Some(receiver) => match self.ic_get_value(heap, receiver, cache) {
+                        Some(IcGetHit::Value(v)) => Some(Ok(IcGetHit::Value(v))),
+                        Some(IcGetHit::Missing) => Some(Ok(IcGetHit::Missing)),
+                        Some(IcGetHit::Getter(g)) => Some(Err((receiver.clone(), Some(g)))),
+                        None => Some(Err((receiver.clone(), None))),
+                    },
+                })
+        };
+        match probe {
+            Some(Ok(IcGetHit::Value(value))) => unsafe {
+                push_unchecked(&mut self.vm_stack, value);
+            },
+            Some(Ok(IcGetHit::Missing)) => unsafe {
+                push_unchecked(&mut self.vm_stack, Value::Undefined);
+            },
+            Some(Err((recv, Some(getter)))) => {
+                unsafe { push_unchecked(&mut self.vm_stack, recv) };
+                if self.run_fast_ic_getter_slow(
+                    unsafe { &*heap_ptr },
+                    top,
+                    pc,
+                    op_pc,
+                    block_start,
+                    sampling,
+                    safepoint_at,
+                    getter,
+                )? {
+                    return Ok(true);
+                }
+                reserve_headroom(&mut self.vm_stack, unsafe { (&*code).max_pushes as usize });
+            }
+            Some(Err((recv, None))) => {
+                unsafe { push_unchecked(&mut self.vm_stack, recv) };
+                unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
+                if self.get_prop_slow(name, ic)? {
+                    return Ok(true);
+                }
+                reserve_headroom(&mut self.vm_stack, unsafe { (&*code).max_pushes as usize });
+            }
+            Some(Ok(IcGetHit::Getter(_))) => unreachable!(),
+            None => {
+                unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
+                if self.run_fast_get_local_prop_slow(top, depth, index, name, ic)? {
+                    return Ok(true);
+                }
+                reserve_headroom(&mut self.vm_stack, unsafe { (&*code).max_pushes as usize });
+            }
+        }
+        Ok(false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline(never))]
     fn run_fast_prop_ic_op(
         &mut self,
         heap_ptr: *const super::heap::Heap,
@@ -4959,139 +5056,38 @@ impl ScriptRuntime {
                 name,
                 ic,
             } => {
-                let cache = unsafe { (&*code).ics.get_unchecked(ic as usize) };
-                let probe = unsafe {
-                    let heap = &*heap_ptr;
-                    self.frames
-                        .get_unchecked(top)
-                        .scope
-                        .as_ref()
-                        .and_then(|start| heap.scope_at_ref(start, depth))
-                        .and_then(|scope| match scope.slots.get(index as usize) {
-                            Some(Value::Binding(cell) | Value::ConstBinding(cell)) => {
-                                let inner = cell.borrow();
-                                if matches!(*inner, Value::Uninitialized) {
-                                    return None;
-                                }
-                                match self.ic_get_value(heap, &inner, cache) {
-                                    Some(IcGetHit::Value(v)) => Some(Ok(IcGetHit::Value(v))),
-                                    Some(IcGetHit::Missing) => Some(Ok(IcGetHit::Missing)),
-                                    Some(IcGetHit::Getter(g)) => {
-                                        Some(Err((inner.clone(), Some(g))))
-                                    }
-                                    None => Some(Err((inner.clone(), None))),
-                                }
-                            }
-                            Some(Value::Uninitialized) | None => None,
-                            Some(receiver) => match self.ic_get_value(heap, receiver, cache) {
-                                Some(IcGetHit::Value(v)) => Some(Ok(IcGetHit::Value(v))),
-                                Some(IcGetHit::Missing) => Some(Ok(IcGetHit::Missing)),
-                                Some(IcGetHit::Getter(g)) => Some(Err((receiver.clone(), Some(g)))),
-                                None => Some(Err((receiver.clone(), None))),
-                            },
-                        })
-                };
-                match probe {
-                    Some(Ok(IcGetHit::Value(value))) => unsafe {
-                        push_unchecked(&mut self.vm_stack, value);
-                    },
-                    Some(Ok(IcGetHit::Missing)) => unsafe {
-                        push_unchecked(&mut self.vm_stack, Value::Undefined);
-                    },
-                    Some(Err((recv, Some(getter)))) => {
-                        unsafe { push_unchecked(&mut self.vm_stack, recv) };
-                        if self.run_fast_ic_getter_slow(
-                            unsafe { &*heap_ptr },
-                            top,
-                            pc,
-                            op_pc,
-                            block_start,
-                            sampling,
-                            safepoint_at,
-                            getter,
-                        )? {
-                            return Ok(true);
-                        }
-                        reserve_headroom(&mut self.vm_stack, unsafe {
-                            (&*code).max_pushes as usize
-                        });
-                    }
-                    Some(Err((recv, None))) => {
-                        unsafe { push_unchecked(&mut self.vm_stack, recv) };
-                        unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
-                        if self.get_prop_slow(name, ic)? {
-                            return Ok(true);
-                        }
-                        reserve_headroom(&mut self.vm_stack, unsafe {
-                            (&*code).max_pushes as usize
-                        });
-                    }
-                    Some(Ok(IcGetHit::Getter(_))) => unreachable!(),
-                    None => {
-                        unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
-                        if self.run_fast_get_local_prop_slow(top, depth, index, name, ic)? {
-                            return Ok(true);
-                        }
-                        reserve_headroom(&mut self.vm_stack, unsafe {
-                            (&*code).max_pushes as usize
-                        });
-                    }
+                if self.run_fast_get_local_prop_op(
+                    heap_ptr,
+                    top,
+                    code,
+                    pc,
+                    op_pc,
+                    block_start,
+                    sampling,
+                    safepoint_at,
+                    depth,
+                    index,
+                    name,
+                    ic,
+                )? {
+                    return Ok(true);
                 }
             }
             Op::GetRegMethod { reg, name, ic } => {
-                let receiver = unsafe { self.vm_stack.get_unchecked(reg_base + reg as usize) };
-                if matches!(receiver, Value::Uninitialized) {
-                    unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
-                    return Err(self.tdz_reg_error(top, reg));
-                }
-                let recv = receiver.clone();
-                let cache = unsafe { (&*code).ics.get_unchecked(ic as usize) };
-                match self.ic_get_value(unsafe { &*heap_ptr }, &recv, cache) {
-                    Some(IcGetHit::Value(value)) => unsafe {
-                        push_unchecked(&mut self.vm_stack, recv);
-                        push_unchecked(&mut self.vm_stack, value);
-                    },
-                    Some(IcGetHit::Missing) => unsafe {
-                        push_unchecked(&mut self.vm_stack, recv);
-                        push_unchecked(&mut self.vm_stack, Value::Undefined);
-                    },
-                    Some(IcGetHit::Getter(getter)) => {
-                        let recv2 = recv.clone();
-                        unsafe {
-                            push_unchecked(&mut self.vm_stack, recv);
-                            push_unchecked(&mut self.vm_stack, recv2);
-                        }
-                        if self.run_fast_ic_getter_slow(
-                            unsafe { &*heap_ptr },
-                            top,
-                            pc,
-                            op_pc,
-                            block_start,
-                            sampling,
-                            safepoint_at,
-                            getter,
-                        )? {
-                            return Ok(true);
-                        }
-                        reserve_headroom(&mut self.vm_stack, unsafe {
-                            (&*code).max_pushes as usize
-                        });
-                    }
-                    None => {
-                        let recv2 = recv.clone();
-                        unsafe {
-                            push_unchecked(&mut self.vm_stack, recv);
-                            push_unchecked(&mut self.vm_stack, recv2);
-                        }
-                        unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
-                        if self.get_prop_slow(name, ic)? {
-                            return Ok(true);
-                        }
-                        reserve_headroom(&mut self.vm_stack, unsafe {
-                            (&*code).max_pushes as usize
-                        });
-                    }
-                }
+                return self.run_fast_reg_method_ic_op(
+                    heap_ptr,
+                    top,
+                    code,
+                    reg_base,
+                    pc,
+                    op_pc,
+                    block_start,
+                    sampling,
+                    safepoint_at,
+                    reg,
+                    name,
+                    ic,
+                );
             }
             Op::GetLocalMethod {
                 depth,
@@ -5099,126 +5095,272 @@ impl ScriptRuntime {
                 name,
                 ic,
             } => {
-                let cache = unsafe { (&*code).ics.get_unchecked(ic as usize) };
-                let recv = unsafe {
-                    self.frames
-                        .get_unchecked(top)
-                        .scope
-                        .as_ref()
-                        .and_then(|start| (&*heap_ptr).scope_at_ref(start, depth))
-                        .and_then(|scope| match scope.slots.get(index as usize) {
-                            Some(Value::Binding(cell) | Value::ConstBinding(cell)) => {
-                                let inner = cell.borrow();
-                                (!matches!(*inner, Value::Uninitialized)).then(|| inner.clone())
-                            }
-                            Some(Value::Uninitialized) | None => None,
-                            Some(value) => Some(value.clone()),
-                        })
-                };
-                let recv = match recv {
-                    Some(value) => value,
-                    None => {
-                        unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
-                        self.run_fast_read_local_layout_slow(top, depth, index)?
-                    }
-                };
-                match self.ic_get_value(unsafe { &*heap_ptr }, &recv, cache) {
-                    Some(IcGetHit::Value(value)) => unsafe {
-                        push_unchecked(&mut self.vm_stack, recv);
-                        push_unchecked(&mut self.vm_stack, value);
-                    },
-                    Some(IcGetHit::Missing) => unsafe {
-                        push_unchecked(&mut self.vm_stack, recv);
-                        push_unchecked(&mut self.vm_stack, Value::Undefined);
-                    },
-                    Some(IcGetHit::Getter(getter)) => {
-                        let recv2 = recv.clone();
-                        unsafe {
-                            push_unchecked(&mut self.vm_stack, recv);
-                            push_unchecked(&mut self.vm_stack, recv2);
-                        }
-                        if self.run_fast_ic_getter_slow(
-                            unsafe { &*heap_ptr },
-                            top,
-                            pc,
-                            op_pc,
-                            block_start,
-                            sampling,
-                            safepoint_at,
-                            getter,
-                        )? {
-                            return Ok(true);
-                        }
-                        reserve_headroom(&mut self.vm_stack, unsafe {
-                            (&*code).max_pushes as usize
-                        });
-                    }
-                    None => {
-                        let recv2 = recv.clone();
-                        unsafe {
-                            push_unchecked(&mut self.vm_stack, recv);
-                            push_unchecked(&mut self.vm_stack, recv2);
-                        }
-                        unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
-                        if self.get_prop_slow(name, ic)? {
-                            return Ok(true);
-                        }
-                        reserve_headroom(&mut self.vm_stack, unsafe {
-                            (&*code).max_pushes as usize
-                        });
-                    }
-                }
+                return self.run_fast_local_method_ic_op(
+                    heap_ptr,
+                    top,
+                    code,
+                    pc,
+                    op_pc,
+                    block_start,
+                    sampling,
+                    safepoint_at,
+                    depth,
+                    index,
+                    name,
+                    ic,
+                );
             }
-            Op::SetProp { name, ic } => {
-                let len = self.vm_stack.len();
-                let cache = unsafe { (&*code).ics.get_unchecked(ic as usize) };
-                let hit = len >= 2
-                    && match unsafe { self.vm_stack.get_unchecked(len - 2) } {
-                        Value::Object(handle) => {
-                            let value = unsafe { self.vm_stack.get_unchecked(len - 1).clone() };
-                            unsafe { (&*heap_ptr).object_mut(handle) }.is_some_and(|target| {
-                                target
-                                    .ic_set_fast(handle, unsafe { &*heap_ptr }, cache, value)
-                                    .is_ok()
-                            })
-                        }
-                        _ => false,
-                    };
-                if hit {
-                    let value = pop_fast(&mut self.vm_stack);
-                    let old = std::mem::replace(
-                        unsafe { self.vm_stack.get_unchecked_mut(len - 2) },
-                        value,
-                    );
-                    old.fast_drop();
-                } else {
-                    unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
-                    self.set_prop_slow(name, ic)?;
-                    reserve_headroom(&mut self.vm_stack, unsafe { (&*code).max_pushes as usize });
-                }
+            Op::SetProp { name, ic } | Op::SetPropPop { name, ic } => {
+                self.run_fast_set_prop_ic_op(
+                    heap_ptr,
+                    top,
+                    code,
+                    pc,
+                    matches!(op, Op::SetPropPop { .. }),
+                    name,
+                    ic,
+                )?;
             }
-            Op::SetPropPop { name, ic } => {
-                let value = pop_fast(&mut self.vm_stack);
-                let object = pop_fast(&mut self.vm_stack);
-                let cache = unsafe { (&*code).ics.get_unchecked(ic as usize) };
-                let missed = match &object {
+            Op::GetIndex | Op::GetRegIndex { .. } | Op::SetIndex | Op::SetIndexPop => {
+                return self.run_fast_index_op(heap_ptr, top, code, reg_base, pc, op);
+            }
+            _ => unreachable!(),
+        }
+        Ok(false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn run_fast_reg_method_ic_op(
+        &mut self,
+        heap_ptr: *const super::heap::Heap,
+        top: usize,
+        code: *const Code,
+        reg_base: usize,
+        pc: usize,
+        op_pc: usize,
+        block_start: usize,
+        sampling: bool,
+        safepoint_at: &mut u64,
+        reg: u16,
+        name: u32,
+        ic: u32,
+    ) -> Result<bool, ScriptError> {
+        use super::object::IcGetHit;
+        let receiver = unsafe { self.vm_stack.get_unchecked(reg_base + reg as usize) };
+        if matches!(receiver, Value::Uninitialized) {
+            unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
+            return Err(self.tdz_reg_error(top, reg));
+        }
+        let recv = receiver.clone();
+        let cache = unsafe { (&*code).ics.get_unchecked(ic as usize) };
+        match self.ic_get_value(unsafe { &*heap_ptr }, &recv, cache) {
+            Some(IcGetHit::Value(value)) => unsafe {
+                push_unchecked(&mut self.vm_stack, recv);
+                push_unchecked(&mut self.vm_stack, value);
+            },
+            Some(IcGetHit::Missing) => unsafe {
+                push_unchecked(&mut self.vm_stack, recv);
+                push_unchecked(&mut self.vm_stack, Value::Undefined);
+            },
+            Some(IcGetHit::Getter(getter)) => {
+                let recv2 = recv.clone();
+                unsafe {
+                    push_unchecked(&mut self.vm_stack, recv);
+                    push_unchecked(&mut self.vm_stack, recv2);
+                }
+                if self.run_fast_ic_getter_slow(
+                    unsafe { &*heap_ptr },
+                    top,
+                    pc,
+                    op_pc,
+                    block_start,
+                    sampling,
+                    safepoint_at,
+                    getter,
+                )? {
+                    return Ok(true);
+                }
+                reserve_headroom(&mut self.vm_stack, unsafe { (&*code).max_pushes as usize });
+            }
+            None => {
+                let recv2 = recv.clone();
+                unsafe {
+                    push_unchecked(&mut self.vm_stack, recv);
+                    push_unchecked(&mut self.vm_stack, recv2);
+                }
+                unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
+                if self.get_prop_slow(name, ic)? {
+                    return Ok(true);
+                }
+                reserve_headroom(&mut self.vm_stack, unsafe { (&*code).max_pushes as usize });
+            }
+        }
+        Ok(false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn run_fast_local_method_ic_op(
+        &mut self,
+        heap_ptr: *const super::heap::Heap,
+        top: usize,
+        code: *const Code,
+        pc: usize,
+        op_pc: usize,
+        block_start: usize,
+        sampling: bool,
+        safepoint_at: &mut u64,
+        depth: u16,
+        index: u16,
+        name: u32,
+        ic: u32,
+    ) -> Result<bool, ScriptError> {
+        use super::object::IcGetHit;
+        let cache = unsafe { (&*code).ics.get_unchecked(ic as usize) };
+        let recv = unsafe {
+            self.frames
+                .get_unchecked(top)
+                .scope
+                .as_ref()
+                .and_then(|start| (&*heap_ptr).scope_at_ref(start, depth))
+                .and_then(|scope| match scope.slots.get(index as usize) {
+                    Some(Value::Binding(cell) | Value::ConstBinding(cell)) => {
+                        let inner = cell.borrow();
+                        (!matches!(*inner, Value::Uninitialized)).then(|| inner.clone())
+                    }
+                    Some(Value::Uninitialized) | None => None,
+                    Some(value) => Some(value.clone()),
+                })
+        };
+        let recv = match recv {
+            Some(value) => value,
+            None => {
+                unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
+                self.run_fast_read_local_layout_slow(top, depth, index)?
+            }
+        };
+        match self.ic_get_value(unsafe { &*heap_ptr }, &recv, cache) {
+            Some(IcGetHit::Value(value)) => unsafe {
+                push_unchecked(&mut self.vm_stack, recv);
+                push_unchecked(&mut self.vm_stack, value);
+            },
+            Some(IcGetHit::Missing) => unsafe {
+                push_unchecked(&mut self.vm_stack, recv);
+                push_unchecked(&mut self.vm_stack, Value::Undefined);
+            },
+            Some(IcGetHit::Getter(getter)) => {
+                let recv2 = recv.clone();
+                unsafe {
+                    push_unchecked(&mut self.vm_stack, recv);
+                    push_unchecked(&mut self.vm_stack, recv2);
+                }
+                if self.run_fast_ic_getter_slow(
+                    unsafe { &*heap_ptr },
+                    top,
+                    pc,
+                    op_pc,
+                    block_start,
+                    sampling,
+                    safepoint_at,
+                    getter,
+                )? {
+                    return Ok(true);
+                }
+                reserve_headroom(&mut self.vm_stack, unsafe { (&*code).max_pushes as usize });
+            }
+            None => {
+                let recv2 = recv.clone();
+                unsafe {
+                    push_unchecked(&mut self.vm_stack, recv);
+                    push_unchecked(&mut self.vm_stack, recv2);
+                }
+                unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
+                if self.get_prop_slow(name, ic)? {
+                    return Ok(true);
+                }
+                reserve_headroom(&mut self.vm_stack, unsafe { (&*code).max_pushes as usize });
+            }
+        }
+        Ok(false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn run_fast_set_prop_ic_op(
+        &mut self,
+        heap_ptr: *const super::heap::Heap,
+        top: usize,
+        code: *const Code,
+        pc: usize,
+        pop: bool,
+        name: u32,
+        ic: u32,
+    ) -> Result<(), ScriptError> {
+        let cache = unsafe { (&*code).ics.get_unchecked(ic as usize) };
+        if !pop {
+            let len = self.vm_stack.len();
+            let hit = len >= 2
+                && match unsafe { self.vm_stack.get_unchecked(len - 2) } {
                     Value::Object(handle) => {
-                        let heap = unsafe { &*heap_ptr };
-                        match unsafe { heap.object_mut(handle) } {
-                            Some(target) => target.ic_set_fast(handle, heap, cache, value),
-                            None => Err(value),
-                        }
+                        let value = unsafe { self.vm_stack.get_unchecked(len - 1).clone() };
+                        unsafe { (&*heap_ptr).object_mut(handle) }.is_some_and(|target| {
+                            target
+                                .ic_set_fast(handle, unsafe { &*heap_ptr }, cache, value)
+                                .is_ok()
+                        })
                     }
-                    _ => Err(value),
+                    _ => false,
                 };
-                if let Err(value) = missed {
-                    unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
-                    self.set_prop_slow_with(object, value, name, ic, false)?;
-                    reserve_headroom(&mut self.vm_stack, unsafe { (&*code).max_pushes as usize });
-                } else {
-                    object.fast_drop();
+            if hit {
+                let value = pop_fast(&mut self.vm_stack);
+                let old =
+                    std::mem::replace(unsafe { self.vm_stack.get_unchecked_mut(len - 2) }, value);
+                old.fast_drop();
+            } else {
+                unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
+                self.set_prop_slow(name, ic)?;
+                reserve_headroom(&mut self.vm_stack, unsafe { (&*code).max_pushes as usize });
+            }
+            return Ok(());
+        }
+        let value = pop_fast(&mut self.vm_stack);
+        let object = pop_fast(&mut self.vm_stack);
+        let missed = match &object {
+            Value::Object(handle) => {
+                let heap = unsafe { &*heap_ptr };
+                match unsafe { heap.object_mut(handle) } {
+                    Some(target) => target.ic_set_fast(handle, heap, cache, value),
+                    None => Err(value),
                 }
             }
+            _ => Err(value),
+        };
+        if let Err(value) = missed {
+            unsafe { self.frames.get_unchecked_mut(top) }.pc = pc;
+            self.set_prop_slow_with(object, value, name, ic, false)?;
+            reserve_headroom(&mut self.vm_stack, unsafe { (&*code).max_pushes as usize });
+        } else {
+            object.fast_drop();
+        }
+        Ok(())
+    }
+
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn run_fast_index_op(
+        &mut self,
+        heap_ptr: *const super::heap::Heap,
+        top: usize,
+        code: *const Code,
+        reg_base: usize,
+        pc: usize,
+        op: Op,
+    ) -> Result<bool, ScriptError> {
+        match op {
             Op::GetIndex => {
                 let len = self.vm_stack.len();
                 if len >= 2
@@ -7579,6 +7721,34 @@ impl ScriptRuntime {
         op: Op,
     ) -> Result<(), ScriptError> {
         match op {
+            Op::NewObject
+            | Op::MakeObject(_)
+            | Op::NewArray
+            | Op::MakeArray(_)
+            | Op::ArrayPush
+            | Op::DefineField(_)
+            | Op::Closure(_) => self.jit_exec_object_alloc_op(heap, top, code_ptr, op),
+            Op::GetIndex | Op::GetRegIndex { .. } | Op::SetIndex | Op::SetIndexPop => {
+                self.jit_exec_index_op(heap, top, reg_base, code_ptr, op)
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(target_os = "windows", target_os = "linux")
+    ))]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn jit_exec_object_alloc_op(
+        &mut self,
+        heap: &super::heap::Heap,
+        top: usize,
+        code_ptr: *const Code,
+        op: Op,
+    ) -> Result<(), ScriptError> {
+        match op {
             Op::NewObject => {
                 let object = heap.alloc_object_fast(JsObject::with_prototype(
                     Some(self.intrinsics.object_prototype.clone()),
@@ -7685,6 +7855,26 @@ impl ScriptRuntime {
                 let function = self.function_object(closure);
                 self.vm_stack.push(function);
             }
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        any(target_os = "windows", target_os = "linux")
+    ))]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn jit_exec_index_op(
+        &mut self,
+        heap: &super::heap::Heap,
+        top: usize,
+        reg_base: usize,
+        code_ptr: *const Code,
+        op: Op,
+    ) -> Result<(), ScriptError> {
+        match op {
             Op::GetIndex => {
                 let len = self.vm_stack.len();
                 if len >= 2

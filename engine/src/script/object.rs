@@ -110,7 +110,7 @@ fn key_bloom_mask(key: &str) -> u64 {
         h ^= u64::from(bytes[len >> 1]) << 24;
     }
     let mixed = h.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    (1u64 << (mixed & 63)) | (1u64 << ((mixed >> 6) & 63))
+    (1u64 << (mixed >> 58)) | (1u64 << ((mixed >> 52) & 63))
 }
 
 pub(super) type KeyMap<V> =
@@ -339,6 +339,7 @@ pub(super) enum ObjectClass {
     TypedArrayProto(super::TypedArrayHandle),
     // what an iterator helper such as map or take hands back
     IteratorHelper(Rc<RefCell<super::iterator_helpers::HelperState>>),
+    Wasm(Rc<super::wasm_api::WasmObject>),
 }
 
 type AttrTransitions = Vec<(Rc<str>, u8, Weak<Shape>)>;
@@ -1044,14 +1045,16 @@ impl Drop for Properties {
             unsafe {
                 for i in 0..len {
                     let slot = ptr.add(i);
-                    match &*slot {
-                        Slot::Data(v) if v.is_copy() => {}
-                        Slot::Data(Value::String(_)) => {
-                            if let Slot::Data(Value::String(s)) = std::ptr::read(slot) {
-                                drop(s);
-                            }
+                    let tag = *(slot as *const u8);
+                    if tag <= super::VALUE_TAG_ARRAY_ITER {
+                        continue;
+                    }
+                    if tag == super::VALUE_TAG_STRING {
+                        if let Slot::Data(Value::String(s)) = std::ptr::read(slot) {
+                            drop(s);
                         }
-                        _ => std::ptr::drop_in_place(slot),
+                    } else {
+                        std::ptr::drop_in_place(slot);
                     }
                 }
                 drop(Vec::from_raw_parts(ptr, 0, cap));
@@ -1433,21 +1436,189 @@ impl JsObject {
         if self.orphan {
             return None;
         }
-        match &self.prototype {
-            None => Some(Value::Undefined),
-            Some(proto) => {
-                // safety: non-reentrant read of prototype inside run_fast
-                let borrowed = unsafe { heap.object_ref(proto)? };
-                if borrowed.prototype.is_none()
-                    && !borrowed.orphan
-                    && (borrowed.jit_flags & JIT_FLAG_ORDINARY) != 0
-                    && borrowed.shape.position(key).is_none()
-                {
-                    Some(Value::Undefined)
-                } else {
-                    None
-                }
+        let mut proto = self.prototype.as_ref();
+        for _ in 0..6 {
+            let Some(handle) = proto else {
+                return Some(Value::Undefined);
+            };
+            // safety: non-reentrant read of plain prototype chain objects inside run_fast
+            let borrowed = unsafe { heap.object_ref(handle)? };
+            if (borrowed.jit_flags & JIT_FLAG_NO_PROTO_IC) != 0 {
+                return None;
             }
+            if let Some(index) = borrowed.shape.position(key) {
+                return match borrowed.properties.get(index)? {
+                    Slot::Data(value) => Some(value.resolve()),
+                    Slot::Accessor(_) => None,
+                };
+            }
+            if borrowed.orphan {
+                return None;
+            }
+            proto = borrowed.prototype.as_ref();
+        }
+        None
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub(super) fn record_get_ic_fast(&self, heap: &super::heap::Heap, key: &str, ic: &PropIc) {
+        if ic.is_megamorphic() || self.shape.own || (self.jit_flags & JIT_FLAG_NO_PROTO_IC) != 0 {
+            return;
+        }
+        let shape_ptr = Rc::as_ptr(&self.shape);
+        if let Some(index) = self.shape.position(key) {
+            let Ok(index_u16) = u16::try_from(index) else {
+                return;
+            };
+            let attrs = self.shape.attrs[index];
+            let entry = if (attrs & ATTR_ACCESSOR) != 0 {
+                IcEntry::OwnAccessor {
+                    shape: ShapePin::new(&self.shape),
+                    index: index_u16,
+                }
+            } else {
+                IcEntry::OwnData {
+                    shape: ShapePin::new(&self.shape),
+                    index: index_u16,
+                    writable: (attrs & ATTR_WRITABLE) != 0,
+                }
+            };
+            ic.replace_or_insert(
+                |existing| match existing {
+                    IcEntry::OwnData { shape, .. } | IcEntry::OwnAccessor { shape, .. } => {
+                        shape.matches(shape_ptr)
+                    }
+                    _ => false,
+                },
+                entry,
+            );
+            return;
+        }
+        if matches!(self.class, ObjectClass::String(_)) {
+            return;
+        }
+        let Some(first_proto) = self.prototype.clone() else {
+            if !self.orphan {
+                ic.replace_or_insert(
+                    |existing| {
+                        matches!(existing, IcEntry::Missing { receiver, .. } if receiver.matches(shape_ptr))
+                    },
+                    IcEntry::Missing {
+                        receiver: ShapePin::new(&self.shape),
+                        proto: None,
+                    },
+                );
+            }
+            return;
+        };
+        let mut skipped: [Option<(ObjectWeak, ShapePin)>; 6] = [const { None }; 6];
+        let mut current = first_proto;
+        for depth in 0..6 {
+            // safety: non-reentrant read of prototype chain inside leaf helper
+            let Some(object) = (unsafe { heap.object_ref(&current) }) else {
+                return;
+            };
+            if object.shape.own || (object.jit_flags & JIT_FLAG_NO_PROTO_IC) != 0 {
+                return;
+            }
+            if let Some(index) = object.shape.position(key) {
+                let Ok(index_u16) = u16::try_from(index) else {
+                    return;
+                };
+                let accessor = (object.shape.attrs[index] & ATTR_ACCESSOR) != 0;
+                let entry = if depth == 0 {
+                    if accessor {
+                        IcEntry::ProtoAccessor {
+                            receiver: ShapePin::new(&self.shape),
+                            holder: current.downgrade(),
+                            holder_shape: ShapePin::new(&object.shape),
+                            index: index_u16,
+                        }
+                    } else {
+                        IcEntry::ProtoData {
+                            receiver: Some(ShapePin::new(&self.shape)),
+                            holder: current.downgrade(),
+                            holder_shape: ShapePin::new(&object.shape),
+                            index: index_u16,
+                        }
+                    }
+                } else {
+                    let hops = skipped[..depth]
+                        .iter_mut()
+                        .filter_map(Option::take)
+                        .collect();
+                    IcEntry::DeepProto {
+                        receiver: ShapePin::new(&self.shape),
+                        chain: Box::new(DeepProtoChain {
+                            skipped: hops,
+                            holder: current.downgrade(),
+                            holder_shape: ShapePin::new(&object.shape),
+                            index: index_u16,
+                            accessor,
+                        }),
+                    }
+                };
+                ic.replace_or_insert(
+                    |existing| match existing {
+                        IcEntry::ProtoData {
+                            receiver: Some(receiver),
+                            ..
+                        }
+                        | IcEntry::ProtoAccessor { receiver, .. }
+                        | IcEntry::DeepProto { receiver, .. }
+                        | IcEntry::Missing { receiver, .. }
+                        | IcEntry::DeepMissing { receiver, .. } => receiver.matches(shape_ptr),
+                        _ => false,
+                    },
+                    entry,
+                );
+                return;
+            }
+            if object.prototype.is_none() {
+                if !object.orphan && !self.orphan {
+                    let entry = if depth == 0 {
+                        IcEntry::Missing {
+                            receiver: ShapePin::new(&self.shape),
+                            proto: Some(Box::new(ProtoGuard {
+                                holder: current.downgrade(),
+                                shape: ShapePin::new(&object.shape),
+                            })),
+                        }
+                    } else {
+                        let mut hops: Vec<(ObjectWeak, ShapePin)> = Vec::with_capacity(depth + 1);
+                        for slot in &mut skipped[..depth] {
+                            if let Some(pair) = slot.take() {
+                                hops.push(pair);
+                            }
+                        }
+                        hops.push((current.downgrade(), ShapePin::new(&object.shape)));
+                        IcEntry::DeepMissing {
+                            receiver: ShapePin::new(&self.shape),
+                            chain: Box::new(DeepMissingChain { chain: hops }),
+                        }
+                    };
+                    ic.replace_or_insert(
+                        |existing| match existing {
+                            IcEntry::ProtoData {
+                                receiver: Some(receiver),
+                                ..
+                            }
+                            | IcEntry::ProtoAccessor { receiver, .. }
+                            | IcEntry::DeepProto { receiver, .. }
+                            | IcEntry::Missing { receiver, .. }
+                            | IcEntry::DeepMissing { receiver, .. } => receiver.matches(shape_ptr),
+                            _ => false,
+                        },
+                        entry,
+                    );
+                }
+                return;
+            }
+            skipped[depth] = Some((current.downgrade(), ShapePin::new(&object.shape)));
+            let Some(next) = object.prototype.clone() else {
+                return;
+            };
+            current = next;
         }
     }
 

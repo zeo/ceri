@@ -514,6 +514,7 @@ pub(super) struct StreamInterfaces {
     encoder: ObjectHandle,
     decoder: ObjectHandle,
     compression: ObjectHandle,
+    decompression: ObjectHandle,
     count_strategy: ObjectHandle,
     byte_strategy: ObjectHandle,
     byte_controller: ObjectHandle,
@@ -818,6 +819,7 @@ pub(super) fn create(
         encoder,
         decoder,
         compression,
+        decompression,
         count_strategy,
         byte_strategy,
         byte_controller,
@@ -2186,6 +2188,7 @@ pub(super) enum PairKind {
     Encoder,
     Decoder(Value),
     Compression,
+    Decompression,
 }
 
 fn write_state(sink: Sink, high_water_mark: f64, size: Option<Value>) -> Writable {
@@ -2208,25 +2211,73 @@ fn write_state(sink: Sink, high_water_mark: f64, size: Option<Value>) -> Writabl
 }
 
 fn gunzip(data: &[u8]) -> Option<Vec<u8>> {
-    let [0x1f, 0x8b, 8, flags, ..] = *data else {
+    if data.is_empty() {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while pos < data.len() {
+        let member = &data[pos..];
+        let [0x1f, 0x8b, 8, flags, ..] = *member else {
+            return None;
+        };
+        if flags & 0xe0 != 0 || member.len() < 18 {
+            return None;
+        }
+        let mut at = 10;
+        if flags & 4 != 0 {
+            let extra = usize::from(u16::from_le_bytes([*member.get(at)?, *member.get(at + 1)?]));
+            at = at.checked_add(2)?.checked_add(extra)?;
+        }
+        for flag in [8, 16] {
+            if flags & flag != 0 {
+                at = at.checked_add(member.get(at..)?.iter().position(|&byte| byte == 0)? + 1)?;
+            }
+        }
+        if flags & 2 != 0 {
+            let header_crc = u16::from_le_bytes([*member.get(at)?, *member.get(at + 1)?]);
+            if (crate::png::crc32(&member[..at]) as u16) != header_crc {
+                return None;
+            }
+            at = at.checked_add(2)?;
+        }
+        let remaining_budget = MAX_INFLATED_BYTES.checked_sub(out.len())?;
+        let (chunk, used) = crate::inflate::inflate(member.get(at..)?, remaining_budget).ok()?;
+        let trailer_at = at.checked_add(used)?;
+        let trailer = member.get(trailer_at..trailer_at.checked_add(8)?)?;
+        let expected_crc = u32::from_le_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]);
+        let expected_size = u32::from_le_bytes([trailer[4], trailer[5], trailer[6], trailer[7]]);
+        if crate::png::crc32(&chunk) != expected_crc || (chunk.len() as u32) != expected_size {
+            return None;
+        }
+        out.extend_from_slice(&chunk);
+        pos = pos.checked_add(trailer_at)?.checked_add(8)?;
+    }
+    Some(out)
+}
+
+fn decompress_zlib_exact(data: &[u8]) -> Option<Vec<u8>> {
+    let [method, flags, ..] = *data else {
         return None;
     };
-    let mut at = 10;
-    if flags & 4 != 0 {
-        let extra = usize::from(u16::from_le_bytes([*data.get(at)?, *data.get(at + 1)?]));
-        at += 2 + extra;
+    if method & 0x0f != 8
+        || method >> 4 > 7
+        || (u16::from(method) << 8 | u16::from(flags)) % 31 != 0
+        || flags & 0x20 != 0
+    {
+        return None;
     }
-    for flag in [8, 16] {
-        if flags & flag != 0 {
-            at += data.get(at..)?.iter().position(|&byte| byte == 0)? + 1;
-        }
+    let (output, used) = crate::inflate::inflate(&data[2..], MAX_INFLATED_BYTES).ok()?;
+    let trailer_end = 2usize.checked_add(used)?.checked_add(4)?;
+    if trailer_end != data.len() {
+        return None;
     }
-    if flags & 2 != 0 {
-        at += 2;
+    let trailer = &data[2 + used..trailer_end];
+    let expected = u32::from_be_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]);
+    if crate::inflate::adler32(&output) != expected {
+        return None;
     }
-    crate::inflate::inflate(data.get(at..)?, MAX_INFLATED_BYTES)
-        .ok()
-        .map(|(bytes, _)| bytes)
+    Some(output)
 }
 
 const MAX_INFLATED_BYTES: usize = 256 * 1024 * 1024;
@@ -2876,6 +2927,7 @@ impl ScriptRuntime {
             PairKind::Encoder => self.intrinsics.streams.encoder.clone(),
             PairKind::Decoder(_) => self.intrinsics.streams.decoder.clone(),
             PairKind::Compression => self.intrinsics.streams.compression.clone(),
+            PairKind::Decompression => self.intrinsics.streams.decompression.clone(),
         });
         let pair = Pair {
             readable: readable_value,
@@ -2967,6 +3019,11 @@ impl ScriptRuntime {
                 Ok(Value::Undefined)
             }
             Transformer::Compress { input, .. } => {
+                if matches!(chunk, Value::Undefined) {
+                    return Err(self.type_error(
+                        "The provided value is not of type '(ArrayBuffer or ArrayBufferView)'",
+                    ));
+                }
                 let bytes = self.buffer_source_bytes(&chunk)?;
                 input.borrow_mut().extend(bytes);
                 Ok(Value::Undefined)
@@ -2998,7 +3055,20 @@ impl ScriptRuntime {
                 flush: Some(flush),
                 ..
             } => self.call_function(flush.clone(), object.clone(), vec![controller]),
-            Transformer::Script { .. } | Transformer::Encode(_) => Ok(Value::Undefined),
+            Transformer::Script { .. } => Ok(Value::Undefined),
+            Transformer::Encode(pending) => {
+                if pending.borrow_mut().take().is_some() {
+                    let bytes = vec![0xef, 0xbf, 0xbd];
+                    let array = typed::new_typed(
+                        typed::ElementKind::Uint8,
+                        Rc::new(RefCell::new(bytes.into())),
+                        0,
+                        3,
+                    );
+                    self.transform_enqueue(state, array)?;
+                }
+                Ok(Value::Undefined)
+            }
             Transformer::Decode(decoder) => {
                 let decode = self.get_property(decoder, "decode")?;
                 let text = self.call_function(decode, decoder.clone(), Vec::new())?;
@@ -3022,12 +3092,11 @@ impl ScriptRuntime {
                             .map(<[u8]>::to_vec)
                     }
                     (Compression::Gzip, true) => gunzip(&input),
-                    (Compression::Deflate, true) => {
-                        crate::inflate::zlib_decompress(&input, MAX_INFLATED_BYTES).ok()
-                    }
+                    (Compression::Deflate, true) => decompress_zlib_exact(&input),
                     (Compression::DeflateRaw, true) => {
                         crate::inflate::inflate(&input, MAX_INFLATED_BYTES)
                             .ok()
+                            .filter(|(_, used)| *used == input.len())
                             .map(|(bytes, _)| bytes)
                     }
                 };
@@ -3654,7 +3723,11 @@ impl ScriptRuntime {
                     (1.0, None),
                     (0.0, None),
                     prototype,
-                    PairKind::Compression,
+                    if *decompress {
+                        PairKind::Decompression
+                    } else {
+                        PairKind::Compression
+                    },
                 );
                 self.start_pair(&state)?;
                 Ok(pair)

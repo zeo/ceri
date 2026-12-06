@@ -246,6 +246,7 @@ pub(super) enum Native {
     AudioConstructor(super::audio::AudioClass),
     // an audio context announcing that it resumed, suspended or closed
     AudioStateChange(u32),
+    Wasm(super::wasm_api::WasmMember),
     HostCreateRealm,
     HostEvalScript(u16),
     HostDetachArrayBuffer,
@@ -338,6 +339,7 @@ impl Native {
             || matches!(self, Native::Promise(function)
                 if matches!(**function, super::promises::PromiseFunction::Constructor))
             || matches!(self, Native::Stream(function) if function.is_constructor())
+            || matches!(self, Native::Wasm(member) if member.is_constructor())
     }
 }
 
@@ -476,6 +478,7 @@ pub(super) struct Intrinsics {
     pub(super) shapes: super::geometry_values::ShapeInterfaces,
     pub(super) urls: super::urls::UrlInterfaces,
     pub(super) audio: super::audio::AudioInterfaces,
+    pub(super) wasm: super::wasm_api::WasmInterfaces,
 }
 
 fn plain(prototype: &ObjectHandle) -> ObjectHandle {
@@ -614,7 +617,7 @@ impl Intrinsics {
                 return Some(theirs.clone());
             }
         }
-        None
+        self.wasm.matching_prototype(proto, &other.wasm)
     }
 
     pub(super) fn collect_roots(&self, out: &mut Vec<ObjectHandle>) {
@@ -675,6 +678,7 @@ impl Intrinsics {
         }
         out.extend(self.typed_prototypes.iter().cloned());
         out.extend(self.typed_constructors.iter().cloned());
+        self.wasm.collect_roots(out);
     }
 }
 
@@ -795,22 +799,126 @@ pub(super) fn create_intrinsics_for_realm(
     create_intrinsics_inner(buffer_objects, buffer_flags, true)
 }
 
-fn create_intrinsics_inner(
-    buffer_objects: Rc<RefCell<BufferObjectMap>>,
-    buffer_flags: Rc<RefCell<BufferFlagMap>>,
-    track_objects: bool,
-) -> (Intrinsics, Vec<(&'static str, Value)>, Vec<ObjectHandle>) {
-    let object_prototype = new_object(JsObject::with_prototype(None, ObjectClass::Ordinary));
-    let function_prototype = new_object(JsObject::with_prototype(
-        Some(object_prototype.clone()),
-        ObjectClass::Native(Rc::new(Native::FunctionPrototype)),
-    ));
-    let build = Builder {
-        function_prototype: function_prototype.clone(),
-        tracked: track_objects.then(|| RefCell::new(vec![function_prototype.clone()])),
-    };
-    let mut globals = Vec::new();
+struct PrimitiveIntrinsics {
+    error: ObjectHandle,
+    error_prototype: ObjectHandle,
+    type_error_prototype: ObjectHandle,
+    range_error_prototype: ObjectHandle,
+    syntax_error_prototype: ObjectHandle,
+    reference_error_prototype: ObjectHandle,
+    eval_error_prototype: ObjectHandle,
+    uri_error_prototype: ObjectHandle,
+    aggregate_error_prototype: ObjectHandle,
+    suppressed_error_prototype: ObjectHandle,
+    dom_exception_prototype: ObjectHandle,
+    boolean_prototype: ObjectHandle,
+    number_prototype: ObjectHandle,
+    eval_function: ObjectHandle,
+    string_prototype: ObjectHandle,
+    typed_om: super::typed_om::StyleOmInterfaces,
+    webgl: super::webgl::WebGlInterfaces,
+}
 
+struct IterArrayIntrinsics {
+    iterator_prototype: ObjectHandle,
+    async_iterator_prototype: ObjectHandle,
+    array_prototype: ObjectHandle,
+    array_constructor: ObjectHandle,
+    array_values: Value,
+    array_iterator_prototype: ObjectHandle,
+    generator_prototype: ObjectHandle,
+    generator_function_prototype: ObjectHandle,
+    async_generator_prototype: ObjectHandle,
+    async_generator_function_prototype: ObjectHandle,
+    async_function_prototype: ObjectHandle,
+}
+
+struct PromiseRegExpIntrinsics {
+    promise_prototype: ObjectHandle,
+    promise_constructor: ObjectHandle,
+    regexp_prototype: ObjectHandle,
+    regexp_constructor: ObjectHandle,
+    regexp_string_iterator_prototype: ObjectHandle,
+}
+
+struct CollectionDateIntrinsics {
+    collection_iterator_prototype: ObjectHandle,
+    set_iterator_prototype: ObjectHandle,
+    string_iterator_prototype: ObjectHandle,
+    map_prototype: ObjectHandle,
+    set_prototype: ObjectHandle,
+    weak_map_prototype: ObjectHandle,
+    weak_set_prototype: ObjectHandle,
+    weak_ref_prototype: ObjectHandle,
+    registry_prototype: ObjectHandle,
+    date_prototype: ObjectHandle,
+    temporal: super::temporal::TemporalInterfaces,
+}
+
+struct TypedBufferIntrinsics {
+    typed_prototypes: Vec<ObjectHandle>,
+    typed_constructors: Vec<ObjectHandle>,
+    array_buffer_prototype: ObjectHandle,
+    array_buffer_constructor: ObjectHandle,
+    shared_array_buffer_prototype: ObjectHandle,
+    shared_array_buffer_constructor: ObjectHandle,
+    data_view_prototype: ObjectHandle,
+    bigint_prototype: ObjectHandle,
+    text_encoder_prototype: ObjectHandle,
+    text_decoder_prototype: ObjectHandle,
+}
+
+struct IntlHostIntrinsics {
+    intl_prototypes: Vec<ObjectHandle>,
+    hosts: HashMap<&'static str, ObjectHandle>,
+    perf_observers: super::perf_observers::PerfInterfaces,
+    segmenters: super::segmenter::SegmenterInterfaces,
+    locales: super::locale::LocaleInterfaces,
+    display_names: super::displaynames::DisplayInterfaces,
+    duration_formats: super::durationformat::DurationInterfaces,
+    offscreen: super::offscreen::OffscreenInterfaces,
+    url_patterns: super::urlpattern::PatternInterfaces,
+    xpath: super::xpath::XPathInterfaces,
+    disposables: super::disposables::DisposableInterfaces,
+}
+
+struct DomWebApiIntrinsics {
+    dom: super::interfaces::DomInterfaces,
+    events: super::events::EventInterfaces,
+    ranges: super::ranges::RangeInterfaces,
+    observers: super::observers::ObserverInterfaces,
+    xhr: super::xhr::XhrInterfaces,
+    sockets: super::sockets::SocketInterfaces,
+    event_sources: super::eventsource::SourceInterfaces,
+    notices: super::notifications::NoticeInterfaces,
+    channels: super::broadcast::ChannelInterfaces,
+    readers: super::filereader::ReaderInterfaces,
+    traversal: super::traversal::TraversalInterfaces,
+    helpers: super::iterator_helpers::HelperInterfaces,
+    paths: super::path2d::PathInterfaces,
+    cssom: super::cssom::CssomInterfaces,
+    font_faces: super::fontfaces::FontInterfaces,
+}
+
+struct PlatformWebApiIntrinsics {
+    navigator_apis: super::navigator_apis::NavigatorInterfaces,
+    streams: super::streams::StreamInterfaces,
+    animations: super::animations::AnimInterfaces,
+    shapes: super::geometry_values::ShapeInterfaces,
+    matrices: super::matrices::MatrixInterfaces,
+    ports: super::messaging::PortInterfaces,
+    urls: super::urls::UrlInterfaces,
+    audio: super::audio::AudioInterfaces,
+    wasm: super::wasm_api::WasmInterfaces,
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn init_object_function_symbol(
+    build: &Builder,
+    object_prototype: &ObjectHandle,
+    function_prototype: &ObjectHandle,
+    globals: &mut Vec<(&'static str, Value)>,
+) -> (ObjectHandle, Value, ObjectHandle) {
     for (key, native, length) in [
         ("hasOwnProperty", Native::ObjectHasOwnProperty, 1),
         ("isPrototypeOf", Native::ObjectIsPrototypeOf, 1),
@@ -827,15 +935,15 @@ fn create_intrinsics_inner(
         ("__lookupGetter__", Native::ObjectLookupGetter, 1),
         ("__lookupSetter__", Native::ObjectLookupSetter, 1),
     ] {
-        build.method(&object_prototype, key, native, length);
+        build.method(object_prototype, key, native, length);
     }
     build.getter(
-        &object_prototype,
+        object_prototype,
         "__proto__",
         Native::ObjectProtoGetter,
         Some(Native::ObjectProtoSetter),
     );
-    let object = build.constructor(Native::ObjectConstructor, "Object", 1, &object_prototype);
+    let object = build.constructor(Native::ObjectConstructor, "Object", 1, object_prototype);
     for (key, native, length) in [
         ("create", Native::ObjectCreate, 2),
         ("defineProperty", Native::ObjectDefineProperty, 3),
@@ -887,7 +995,7 @@ fn create_intrinsics_inner(
         ("bind", Native::FunctionBind, 1),
         ("toString", Native::FunctionToString, 0),
     ] {
-        build.method(&function_prototype, key, native, length);
+        build.method(function_prototype, key, native, length);
     }
     function_prototype.borrow_mut().define(
         "@@hasInstance".to_string(),
@@ -949,12 +1057,12 @@ fn create_intrinsics_inner(
         Native::FunctionConstructor,
         "Function",
         1,
-        &function_prototype,
+        function_prototype,
     );
     let function_ctor = function.clone();
     globals.push(("Function", Value::Object(function)));
 
-    let symbol_prototype = plain(&object_prototype);
+    let symbol_prototype = plain(object_prototype);
     build.method(&symbol_prototype, "toString", Native::SymbolToString, 0);
     build.method(&symbol_prototype, "valueOf", Native::SymbolValueOf, 0);
     let symbol_to_primitive = build.function(Native::SymbolToPrimitive, "[Symbol.toPrimitive]", 1);
@@ -1004,8 +1112,16 @@ fn create_intrinsics_inner(
         );
     }
     globals.push(("Symbol", Value::Object(symbol)));
+    (function_ctor, throw_type_error, symbol_prototype)
+}
 
-    let error_prototype = plain(&object_prototype);
+#[cfg_attr(debug_assertions, inline(never))]
+fn init_errors_and_primitives(
+    build: &Builder,
+    object_prototype: &ObjectHandle,
+    globals: &mut Vec<(&'static str, Value)>,
+) -> Box<PrimitiveIntrinsics> {
+    let error_prototype = plain(object_prototype);
     build.value(
         &error_prototype,
         "name",
@@ -1142,11 +1258,11 @@ fn create_intrinsics_inner(
     ] {
         globals.push((name, Value::Object(build.function(native, name, 1))));
     }
-    let css = plain(&object_prototype);
+    let css = plain(object_prototype);
     build.method(&css, "escape", Native::CssEscape, 1);
     build.method(&css, "supports", Native::CssSupports, 1);
-    let typed_om = super::typed_om::create(&build, &object_prototype, &css, &mut globals);
-    let webgl = super::webgl::create(&build, &object_prototype, &mut globals);
+    let typed_om = super::typed_om::create(build, object_prototype, &css, globals);
+    let webgl = super::webgl::create(build, object_prototype, globals);
     globals.push(("CSS", Value::Object(css)));
     globals.push((
         "isNaN",
@@ -1191,9 +1307,38 @@ fn create_intrinsics_inner(
     build.method(&string, "raw", Native::StringRaw, 1);
     globals.push(("String", Value::Object(string)));
 
-    let iterator_prototype = plain(&object_prototype);
+    Box::new(PrimitiveIntrinsics {
+        error,
+        error_prototype,
+        type_error_prototype,
+        range_error_prototype,
+        syntax_error_prototype,
+        reference_error_prototype,
+        eval_error_prototype,
+        uri_error_prototype,
+        aggregate_error_prototype,
+        suppressed_error_prototype,
+        dom_exception_prototype,
+        boolean_prototype,
+        number_prototype,
+        eval_function,
+        string_prototype,
+        typed_om,
+        webgl,
+    })
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn init_iterators_arrays_generators(
+    build: &Builder,
+    object_prototype: &ObjectHandle,
+    function_prototype: &ObjectHandle,
+    function_ctor: ObjectHandle,
+    globals: &mut Vec<(&'static str, Value)>,
+) -> Box<IterArrayIntrinsics> {
+    let iterator_prototype = plain(object_prototype);
     build.method(&iterator_prototype, "@@iterator", Native::IteratorSelf, 0);
-    let async_iterator_prototype = plain(&object_prototype);
+    let async_iterator_prototype = plain(object_prototype);
     build.method(
         &async_iterator_prototype,
         "@@asyncIterator",
@@ -1201,7 +1346,7 @@ fn create_intrinsics_inner(
         0,
     );
 
-    let array_prototype = plain(&object_prototype);
+    let array_prototype = plain(object_prototype);
     array_prototype.borrow_mut().define(
         "length".to_string(),
         Property {
@@ -1288,7 +1433,7 @@ fn create_intrinsics_inner(
         "@@toStringTag",
         Value::String("Generator".to_string().into()),
     );
-    let generator_function_prototype = plain(&function_prototype);
+    let generator_function_prototype = plain(function_prototype);
     generator_function_prototype.borrow_mut().define(
         "prototype".to_string(),
         Property {
@@ -1342,7 +1487,7 @@ fn create_intrinsics_inner(
         "@@toStringTag",
         Value::String("AsyncGenerator".to_string().into()),
     );
-    let async_generator_function_prototype = plain(&function_prototype);
+    let async_generator_function_prototype = plain(function_prototype);
     async_generator_function_prototype.borrow_mut().define(
         "prototype".to_string(),
         Property {
@@ -1371,7 +1516,7 @@ fn create_intrinsics_inner(
             ..Property::hidden(Value::Object(async_generator_function))
         },
     );
-    let async_function_prototype = plain(&function_prototype);
+    let async_function_prototype = plain(function_prototype);
     build.value(
         &async_function_prototype,
         "@@toStringTag",
@@ -1394,7 +1539,29 @@ fn create_intrinsics_inner(
         },
     );
 
-    let promise_prototype = plain(&object_prototype);
+    Box::new(IterArrayIntrinsics {
+        iterator_prototype,
+        async_iterator_prototype,
+        array_prototype,
+        array_constructor,
+        array_values,
+        array_iterator_prototype,
+        generator_prototype,
+        generator_function_prototype,
+        async_generator_prototype,
+        async_generator_function_prototype,
+        async_function_prototype,
+    })
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn init_promise_regexp_builtins(
+    build: &Builder,
+    object_prototype: &ObjectHandle,
+    iterator_prototype: &ObjectHandle,
+    globals: &mut Vec<(&'static str, Value)>,
+) -> Box<PromiseRegExpIntrinsics> {
+    let promise_prototype = plain(object_prototype);
     build.value(
         &promise_prototype,
         "@@toStringTag",
@@ -1448,7 +1615,7 @@ fn create_intrinsics_inner(
         None,
     );
     globals.push(("Promise", Value::Object(promise_constructor.clone())));
-    let regexp_string_iterator_prototype = plain(&iterator_prototype);
+    let regexp_string_iterator_prototype = plain(iterator_prototype);
     build.method(
         &regexp_string_iterator_prototype,
         "next",
@@ -1460,7 +1627,7 @@ fn create_intrinsics_inner(
         "@@toStringTag",
         Value::String("RegExp String Iterator".to_string().into()),
     );
-    let regexp_prototype = plain(&object_prototype);
+    let regexp_prototype = plain(object_prototype);
     for (key, method, length) in super::regexp::REGEXP_METHODS {
         build.method(&regexp_prototype, key, Native::RegExp(*method), *length);
     }
@@ -1483,7 +1650,7 @@ fn create_intrinsics_inner(
     let regexp_constructor = regexp.clone();
     globals.push(("RegExp", Value::Object(regexp)));
 
-    let math = plain(&object_prototype);
+    let math = plain(object_prototype);
     for (key, function, length) in super::numbers::MATH_FUNCTIONS {
         build.method(&math, key, Native::Math(*function), *length);
     }
@@ -1494,7 +1661,7 @@ fn create_intrinsics_inner(
     build.value(&math, "@@toStringTag", Value::String("Math".into()));
     globals.push(("Math", Value::Object(math)));
 
-    let json = plain(&object_prototype);
+    let json = plain(object_prototype);
     build.method(&json, "parse", Native::JsonParse, 2);
     build.method(&json, "stringify", Native::JsonStringify, 3);
     build.method(&json, "rawJSON", Native::JsonRawJson, 1);
@@ -1502,21 +1669,37 @@ fn create_intrinsics_inner(
     build.value(&json, "@@toStringTag", Value::String("JSON".into()));
     globals.push(("JSON", Value::Object(json)));
 
-    let atomics = plain(&object_prototype);
+    let atomics = plain(object_prototype);
     for (key, op, length) in super::atomics::ATOMICS_METHODS {
         build.method(&atomics, key, Native::Atomics(*op), *length);
     }
     build.value(&atomics, "@@toStringTag", Value::String("Atomics".into()));
     globals.push(("Atomics", Value::Object(atomics)));
 
-    let console = plain(&object_prototype);
+    let console = plain(object_prototype);
     for (key, method) in super::console::CONSOLE_METHODS {
         build.method(&console, key, Native::Console(*method), 0);
     }
     globals.push(("console", Value::Object(console)));
 
+    Box::new(PromiseRegExpIntrinsics {
+        promise_prototype,
+        promise_constructor,
+        regexp_prototype,
+        regexp_constructor,
+        regexp_string_iterator_prototype,
+    })
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn init_collections_and_dates(
+    build: &Builder,
+    object_prototype: &ObjectHandle,
+    iterator_prototype: &ObjectHandle,
+    globals: &mut Vec<(&'static str, Value)>,
+) -> Box<CollectionDateIntrinsics> {
     use super::collections::{CollectionKind, CollectionMethod as C, IterationKind};
-    let collection_iterator_prototype = plain(&iterator_prototype);
+    let collection_iterator_prototype = plain(iterator_prototype);
     build.method(
         &collection_iterator_prototype,
         "next",
@@ -1528,7 +1711,7 @@ fn create_intrinsics_inner(
         "@@toStringTag",
         Value::String("Map Iterator".into()),
     );
-    let set_iterator_prototype = plain(&iterator_prototype);
+    let set_iterator_prototype = plain(iterator_prototype);
     build.method(
         &set_iterator_prototype,
         "next",
@@ -1540,7 +1723,7 @@ fn create_intrinsics_inner(
         "@@toStringTag",
         Value::String("Set Iterator".into()),
     );
-    let string_iterator_prototype = plain(&iterator_prototype);
+    let string_iterator_prototype = plain(iterator_prototype);
     build.method(
         &string_iterator_prototype,
         "next",
@@ -1553,7 +1736,7 @@ fn create_intrinsics_inner(
         Value::String("String Iterator".into()),
     );
 
-    let map_prototype = plain(&object_prototype);
+    let map_prototype = plain(object_prototype);
     for (key, method, length) in [
         ("get", C::Get(CollectionKind::Map), 1),
         ("set", C::Set(CollectionKind::Map), 2),
@@ -1604,7 +1787,7 @@ fn create_intrinsics_inner(
     build.method(&map, "groupBy", Native::Collection(C::GroupBy(true)), 2);
     globals.push(("Map", Value::Object(map)));
 
-    let set_prototype = plain(&object_prototype);
+    let set_prototype = plain(object_prototype);
     for (key, method, length) in [
         ("add", C::Add(CollectionKind::Set), 1),
         ("has", C::Has(CollectionKind::Set), 1),
@@ -1650,7 +1833,7 @@ fn create_intrinsics_inner(
     build.getter(&set, "@@species", Native::IteratorSelf, None);
     globals.push(("Set", Value::Object(set)));
 
-    let weak_map_prototype = plain(&object_prototype);
+    let weak_map_prototype = plain(object_prototype);
     for (key, method, length) in [
         ("get", C::Get(CollectionKind::WeakMap), 1),
         ("set", C::Set(CollectionKind::WeakMap), 2),
@@ -1678,7 +1861,7 @@ fn create_intrinsics_inner(
     );
     globals.push(("WeakMap", Value::Object(weak_map)));
 
-    let weak_set_prototype = plain(&object_prototype);
+    let weak_set_prototype = plain(object_prototype);
     for (key, method, length) in [
         ("add", C::Add(CollectionKind::WeakSet), 1),
         ("has", C::Has(CollectionKind::WeakSet), 1),
@@ -1699,7 +1882,7 @@ fn create_intrinsics_inner(
     );
     globals.push(("WeakSet", Value::Object(weak_set)));
 
-    let weak_ref_prototype = plain(&object_prototype);
+    let weak_ref_prototype = plain(object_prototype);
     build.method(
         &weak_ref_prototype,
         "deref",
@@ -1718,7 +1901,7 @@ fn create_intrinsics_inner(
         &weak_ref_prototype,
     );
     globals.push(("WeakRef", Value::Object(weak_ref)));
-    let registry_prototype = plain(&object_prototype);
+    let registry_prototype = plain(object_prototype);
     build.method(
         &registry_prototype,
         "register",
@@ -1748,7 +1931,7 @@ fn create_intrinsics_inner(
         Value::Object(build.function(Native::ReportError, "reportError", 1)),
     ));
 
-    let date_prototype = plain(&object_prototype);
+    let date_prototype = plain(object_prototype);
     for (key, method, length) in super::dates::DATE_METHODS {
         build.method(&date_prototype, key, Native::Date(*method), *length);
     }
@@ -1778,11 +1961,32 @@ fn create_intrinsics_inner(
     );
     build.method(&date, "UTC", Native::Date(super::dates::DateMethod::Utc), 7);
     globals.push(("Date", Value::Object(date)));
-    let temporal =
-        super::temporal::create(&build, &object_prototype, &date_prototype, &mut globals);
+    let temporal = super::temporal::create(build, object_prototype, &date_prototype, globals);
 
+    Box::new(CollectionDateIntrinsics {
+        collection_iterator_prototype,
+        set_iterator_prototype,
+        string_iterator_prototype,
+        map_prototype,
+        set_prototype,
+        weak_map_prototype,
+        weak_set_prototype,
+        weak_ref_prototype,
+        registry_prototype,
+        date_prototype,
+        temporal,
+    })
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn init_typed_buffers_and_codecs(
+    build: &Builder,
+    object_prototype: &ObjectHandle,
+    array_prototype: &ObjectHandle,
+    globals: &mut Vec<(&'static str, Value)>,
+) -> Box<TypedBufferIntrinsics> {
     use super::typed::{ELEMENT_KINDS, TYPED_METHODS, TypedMethod as T, VIEW_ACCESSORS};
-    let typed_prototype = plain(&object_prototype);
+    let typed_prototype = plain(object_prototype);
     for (key, method, length) in TYPED_METHODS {
         build.method(&typed_prototype, key, Native::Typed(*method), *length);
     }
@@ -1844,7 +2048,7 @@ fn create_intrinsics_inner(
         globals.push((name, Value::Object(constructor)));
         typed_prototypes.push(prototype);
     }
-    let array_buffer_prototype = plain(&object_prototype);
+    let array_buffer_prototype = plain(object_prototype);
     build.getter(
         &array_buffer_prototype,
         "byteLength",
@@ -1890,7 +2094,7 @@ fn create_intrinsics_inner(
     let array_buffer_constructor = array_buffer.clone();
     globals.push(("ArrayBuffer", Value::Object(array_buffer)));
 
-    let shared_array_buffer_prototype = plain(&object_prototype);
+    let shared_array_buffer_prototype = plain(object_prototype);
     for (key, member) in [
         ("byteLength", T::SharedBufferByteLength),
         ("maxByteLength", T::SharedBufferMaxByteLength),
@@ -1933,7 +2137,7 @@ fn create_intrinsics_inner(
     );
     let shared_array_buffer_constructor = shared_array_buffer.clone();
     globals.push(("SharedArrayBuffer", Value::Object(shared_array_buffer)));
-    let data_view_prototype = plain(&object_prototype);
+    let data_view_prototype = plain(object_prototype);
     for (key, method) in [
         ("buffer", T::ViewBuffer),
         ("byteLength", T::ViewByteLength),
@@ -1968,7 +2172,7 @@ fn create_intrinsics_inner(
     );
     globals.push(("DataView", Value::Object(data_view)));
 
-    let bigint_prototype = plain(&object_prototype);
+    let bigint_prototype = plain(object_prototype);
     build.method(&bigint_prototype, "toString", Native::BigIntToString, 0);
     build.method(
         &bigint_prototype,
@@ -1988,7 +2192,7 @@ fn create_intrinsics_inner(
     globals.push(("BigInt", Value::Object(bigint)));
 
     use super::encoding::CodecMethod as E;
-    let text_encoder_prototype = plain(&object_prototype);
+    let text_encoder_prototype = plain(object_prototype);
     build.method(
         &text_encoder_prototype,
         "encode",
@@ -2014,7 +2218,7 @@ fn create_intrinsics_inner(
         &text_encoder_prototype,
     );
     globals.push(("TextEncoder", Value::Object(text_encoder)));
-    let text_decoder_prototype = plain(&object_prototype);
+    let text_decoder_prototype = plain(object_prototype);
     build.method(
         &text_decoder_prototype,
         "decode",
@@ -2036,8 +2240,29 @@ fn create_intrinsics_inner(
     );
     globals.push(("TextDecoder", Value::Object(text_decoder)));
 
+    Box::new(TypedBufferIntrinsics {
+        typed_prototypes,
+        typed_constructors,
+        array_buffer_prototype,
+        array_buffer_constructor,
+        shared_array_buffer_prototype,
+        shared_array_buffer_constructor,
+        data_view_prototype,
+        bigint_prototype,
+        text_encoder_prototype,
+        text_decoder_prototype,
+    })
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn init_intl_and_hosts(
+    build: &Builder,
+    object_prototype: &ObjectHandle,
+    iterator_prototype: &ObjectHandle,
+    globals: &mut Vec<(&'static str, Value)>,
+) -> Box<IntlHostIntrinsics> {
     use super::intl::IntlMethod as I;
-    let intl = plain(&object_prototype);
+    let intl = plain(object_prototype);
     build.value(&intl, "@@toStringTag", Value::String("Intl".into()));
     build.method(
         &intl,
@@ -2058,7 +2283,7 @@ fn create_intrinsics_inner(
         ),
         ("ListFormat", I::ListFormatConstructor, "format"),
     ] {
-        let prototype = plain(&object_prototype);
+        let prototype = plain(object_prototype);
         match (name, extra) {
             ("NumberFormat" | "DateTimeFormat", _) => build.getter(
                 &prototype,
@@ -2128,13 +2353,13 @@ fn create_intrinsics_inner(
     }
     let mut hosts = HashMap::default();
     for name in HOST_INTERFACES {
-        let prototype = plain(&object_prototype);
+        let prototype = plain(object_prototype);
         build.value(&prototype, "@@toStringTag", Value::String((*name).into()));
         let constructor = build.constructor(Native::IllegalConstructor, name, 0, &prototype);
         globals.push((name, Value::Object(constructor)));
         hosts.insert(*name, prototype);
     }
-    let transfer = plain(&object_prototype);
+    let transfer = plain(object_prototype);
     build.value(
         &transfer,
         "@@toStringTag",
@@ -2164,20 +2389,19 @@ fn create_intrinsics_inner(
             None,
         );
     }
-    let perf_observers = super::perf_observers::create(&build, &object_prototype, &mut globals);
-    let segmenters =
-        super::segmenter::create(&build, &object_prototype, &iterator_prototype, &intl);
-    let locales = super::locale::create(&build, &object_prototype, &intl);
-    let display_names = super::displaynames::create(&build, &object_prototype, &intl);
-    let duration_formats = super::durationformat::create(&build, &object_prototype, &intl);
-    let offscreen = super::offscreen::create(&build, &object_prototype, &mut globals);
-    let url_patterns = super::urlpattern::create(&build, &object_prototype, &mut globals);
-    let xpath = super::xpath::create(&build, &object_prototype, &mut globals);
-    let (disposables, disposable_globals) = super::disposables::create(&build, &object_prototype);
+    let perf_observers = super::perf_observers::create(build, object_prototype, globals);
+    let segmenters = super::segmenter::create(build, object_prototype, iterator_prototype, &intl);
+    let locales = super::locale::create(build, object_prototype, &intl);
+    let display_names = super::displaynames::create(build, object_prototype, &intl);
+    let duration_formats = super::durationformat::create(build, object_prototype, &intl);
+    let offscreen = super::offscreen::create(build, object_prototype, globals);
+    let url_patterns = super::urlpattern::create(build, object_prototype, globals);
+    let xpath = super::xpath::create(build, object_prototype, globals);
+    let (disposables, disposable_globals) = super::disposables::create(build, object_prototype);
     globals.extend(disposable_globals);
     globals.push(("Intl", Value::Object(intl)));
 
-    let reflect = plain(&object_prototype);
+    let reflect = plain(object_prototype);
     for (key, method, length) in super::reflect::REFLECT_METHODS {
         build.method(&reflect, key, Native::Reflect(*method), *length);
     }
@@ -2198,76 +2422,187 @@ fn create_intrinsics_inner(
 
     globals.push(("globalThis", Value::Window));
 
-    let dom = super::interfaces::create(&build, &object_prototype, &mut globals);
-    let events = super::events::create(&build, &object_prototype, &mut globals);
-    let ranges = super::ranges::create(&build, &object_prototype, &mut globals);
-    let observers = super::observers::create(&build, &object_prototype, &mut globals);
-    let xhr = super::xhr::create(&build, &dom.prototype("EventTarget"), &mut globals);
-    let sockets = super::sockets::create(&build, &dom.prototype("EventTarget"), &mut globals);
-    let event_sources =
-        super::eventsource::create(&build, &dom.prototype("EventTarget"), &mut globals);
-    let notices = super::notifications::create(&build, &dom.prototype("EventTarget"), &mut globals);
-    let channels = super::broadcast::create(&build, &dom.prototype("EventTarget"), &mut globals);
-    let readers = super::filereader::create(&build, &dom.prototype("EventTarget"), &mut globals);
-    let traversal = super::traversal::create(&build, &object_prototype, &mut globals);
-    let helpers = super::iterator_helpers::create(&build, &iterator_prototype, &mut globals);
-    super::markup::create(&build, &object_prototype, &mut globals);
-    let paths = super::path2d::create(&build, &object_prototype, &mut globals);
-    let cssom = super::cssom::create(&build, &object_prototype, &mut globals);
+    Box::new(IntlHostIntrinsics {
+        intl_prototypes,
+        hosts,
+        perf_observers,
+        segmenters,
+        locales,
+        display_names,
+        duration_formats,
+        offscreen,
+        url_patterns,
+        xpath,
+        disposables,
+    })
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn init_dom_web_apis(
+    build: &Builder,
+    object_prototype: &ObjectHandle,
+    iterator_prototype: &ObjectHandle,
+    globals: &mut Vec<(&'static str, Value)>,
+) -> Box<DomWebApiIntrinsics> {
+    let dom = super::interfaces::create(build, object_prototype, globals);
+    let events = super::events::create(build, object_prototype, globals);
+    let ranges = super::ranges::create(build, object_prototype, globals);
+    let observers = super::observers::create(build, object_prototype, globals);
+    let xhr = super::xhr::create(build, &dom.prototype("EventTarget"), globals);
+    let sockets = super::sockets::create(build, &dom.prototype("EventTarget"), globals);
+    let event_sources = super::eventsource::create(build, &dom.prototype("EventTarget"), globals);
+    let notices = super::notifications::create(build, &dom.prototype("EventTarget"), globals);
+    let channels = super::broadcast::create(build, &dom.prototype("EventTarget"), globals);
+    let readers = super::filereader::create(build, &dom.prototype("EventTarget"), globals);
+    let traversal = super::traversal::create(build, object_prototype, globals);
+    let helpers = super::iterator_helpers::create(build, iterator_prototype, globals);
+    super::markup::create(build, object_prototype, globals);
+    let paths = super::path2d::create(build, object_prototype, globals);
+    let cssom = super::cssom::create(build, object_prototype, globals);
     let font_faces = super::fontfaces::create(
-        &build,
-        &object_prototype,
+        build,
+        object_prototype,
         &dom.prototype("EventTarget"),
-        &mut globals,
+        globals,
     );
-    let navigator_apis = super::navigator_apis::create(
-        &build,
-        &object_prototype,
-        &dom.prototype("EventTarget"),
-        &mut globals,
-    );
+    Box::new(DomWebApiIntrinsics {
+        dom,
+        events,
+        ranges,
+        observers,
+        xhr,
+        sockets,
+        event_sources,
+        notices,
+        channels,
+        readers,
+        traversal,
+        helpers,
+        paths,
+        cssom,
+        font_faces,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(debug_assertions, inline(never))]
+fn init_platform_web_apis(
+    build: &Builder,
+    object_prototype: &ObjectHandle,
+    async_iterator_prototype: &ObjectHandle,
+    event_target_prototype: &ObjectHandle,
+    error_prototype: &ObjectHandle,
+    error: &ObjectHandle,
+    hosts: &HashMap<&'static str, ObjectHandle>,
+    globals: &mut Vec<(&'static str, Value)>,
+) -> Box<PlatformWebApiIntrinsics> {
+    let navigator_apis =
+        super::navigator_apis::create(build, object_prototype, event_target_prototype, globals);
     navigator_apis
         .locks
         .borrow_mut()
         .set_prototype(Some(hosts["LockManager"].clone()));
-    let streams = super::streams::create(
-        &build,
-        &object_prototype,
-        &async_iterator_prototype,
-        &mut globals,
-    );
-    let animations = super::animations::create(&build, &dom.prototype("EventTarget"), &mut globals);
+    let streams =
+        super::streams::create(build, object_prototype, async_iterator_prototype, globals);
+    let animations = super::animations::create(build, event_target_prototype, globals);
     let clipboard_item = build.constructor(
         Native::ClipboardItemConstructor,
         "ClipboardItem",
         1,
-        &plain(&object_prototype),
+        &plain(object_prototype),
     );
     globals.push(("ClipboardItem", Value::Object(clipboard_item)));
-    let shapes = super::geometry_values::create(&build, &object_prototype, &mut globals);
-    let matrices = super::matrices::create(
+    let shapes = super::geometry_values::create(build, object_prototype, globals);
+    let matrices =
+        super::matrices::create(build, object_prototype, &shapes.point_read_only, globals);
+    let ports = super::messaging::create(build, event_target_prototype, object_prototype, globals);
+    let urls = super::urls::create(build, object_prototype, globals);
+    let audio = super::audio::create(build, event_target_prototype, object_prototype, globals);
+    let wasm = super::wasm_api::create(build, object_prototype, error_prototype, error, globals);
+    Box::new(PlatformWebApiIntrinsics {
+        navigator_apis,
+        streams,
+        animations,
+        shapes,
+        matrices,
+        ports,
+        urls,
+        audio,
+        wasm,
+    })
+}
+
+fn create_intrinsics_inner(
+    buffer_objects: Rc<RefCell<BufferObjectMap>>,
+    buffer_flags: Rc<RefCell<BufferFlagMap>>,
+    track_objects: bool,
+) -> (Intrinsics, Vec<(&'static str, Value)>, Vec<ObjectHandle>) {
+    let object_prototype = new_object(JsObject::with_prototype(None, ObjectClass::Ordinary));
+    let function_prototype = new_object(JsObject::with_prototype(
+        Some(object_prototype.clone()),
+        ObjectClass::Native(Rc::new(Native::FunctionPrototype)),
+    ));
+    let build = Builder {
+        function_prototype: function_prototype.clone(),
+        tracked: track_objects.then(|| RefCell::new(vec![function_prototype.clone()])),
+    };
+    let mut globals = Vec::new();
+
+    let (function_ctor, throw_type_error, symbol_prototype) =
+        init_object_function_symbol(&build, &object_prototype, &function_prototype, &mut globals);
+    let prim = init_errors_and_primitives(&build, &object_prototype, &mut globals);
+    let iter_arr = init_iterators_arrays_generators(
         &build,
         &object_prototype,
-        &shapes.point_read_only,
+        &function_prototype,
+        function_ctor,
         &mut globals,
     );
-    let ports = super::messaging::create(
+    let prom_re = init_promise_regexp_builtins(
         &build,
-        &dom.prototype("EventTarget"),
         &object_prototype,
+        &iter_arr.iterator_prototype,
         &mut globals,
     );
-    let urls = super::urls::create(&build, &object_prototype, &mut globals);
-    let audio = super::audio::create(
+    let coll = init_collections_and_dates(
         &build,
-        &dom.prototype("EventTarget"),
         &object_prototype,
+        &iter_arr.iterator_prototype,
+        &mut globals,
+    );
+    let typed = init_typed_buffers_and_codecs(
+        &build,
+        &object_prototype,
+        &iter_arr.array_prototype,
+        &mut globals,
+    );
+    let intl = init_intl_and_hosts(
+        &build,
+        &object_prototype,
+        &iter_arr.iterator_prototype,
+        &mut globals,
+    );
+    let dom_web = init_dom_web_apis(
+        &build,
+        &object_prototype,
+        &iter_arr.iterator_prototype,
+        &mut globals,
+    );
+    let event_target_prototype = dom_web.dom.prototype("EventTarget");
+    let platform = init_platform_web_apis(
+        &build,
+        &object_prototype,
+        &iter_arr.async_iterator_prototype,
+        &event_target_prototype,
+        &prim.error_prototype,
+        &prim.error,
+        &intl.hosts,
         &mut globals,
     );
     let object_proto_shape = object_prototype.borrow().shape_id();
-    let array_proto_shape = array_prototype.borrow().shape_id();
-    let regexp_proto_shape = regexp_prototype.borrow().shape_id();
-    let regexp_ctor_shape = regexp_constructor.borrow().shape_id();
+    let array_proto_shape = iter_arr.array_prototype.borrow().shape_id();
+    let regexp_proto_shape = prom_re.regexp_prototype.borrow().shape_id();
+    let regexp_ctor_shape = prom_re.regexp_constructor.borrow().shape_id();
     let data_descriptor_shape =
         super::object::Shape::from_keys(&["value", "writable", "enumerable", "configurable"]);
     let accessor_descriptor_shape =
@@ -2279,98 +2614,99 @@ fn create_intrinsics_inner(
         data_descriptor_shape,
         accessor_descriptor_shape,
         function_prototype,
-        async_function_prototype,
-        generator_function_prototype,
-        async_generator_function_prototype,
-        generator_prototype,
-        async_generator_prototype,
-        array_prototype,
-        array_constructor,
-        eval_function,
-        string_prototype,
-        number_prototype,
-        boolean_prototype,
+        async_function_prototype: iter_arr.async_function_prototype,
+        generator_function_prototype: iter_arr.generator_function_prototype,
+        async_generator_function_prototype: iter_arr.async_generator_function_prototype,
+        generator_prototype: iter_arr.generator_prototype,
+        async_generator_prototype: iter_arr.async_generator_prototype,
+        array_prototype: iter_arr.array_prototype,
+        array_constructor: iter_arr.array_constructor,
+        eval_function: prim.eval_function,
+        string_prototype: prim.string_prototype,
+        number_prototype: prim.number_prototype,
+        boolean_prototype: prim.boolean_prototype,
         symbol_prototype,
         throw_type_error,
-        error_prototype,
-        type_error_prototype,
-        range_error_prototype,
-        syntax_error_prototype,
-        reference_error_prototype,
-        eval_error_prototype,
-        uri_error_prototype,
-        aggregate_error_prototype,
-        suppressed_error_prototype,
-        dom_exception_prototype,
-        promise_prototype,
-        promise_constructor,
-        regexp_prototype,
-        regexp_constructor,
+        error_prototype: prim.error_prototype,
+        type_error_prototype: prim.type_error_prototype,
+        range_error_prototype: prim.range_error_prototype,
+        syntax_error_prototype: prim.syntax_error_prototype,
+        reference_error_prototype: prim.reference_error_prototype,
+        eval_error_prototype: prim.eval_error_prototype,
+        uri_error_prototype: prim.uri_error_prototype,
+        aggregate_error_prototype: prim.aggregate_error_prototype,
+        suppressed_error_prototype: prim.suppressed_error_prototype,
+        dom_exception_prototype: prim.dom_exception_prototype,
+        promise_prototype: prom_re.promise_prototype,
+        promise_constructor: prom_re.promise_constructor,
+        regexp_prototype: prom_re.regexp_prototype,
+        regexp_constructor: prom_re.regexp_constructor,
         regexp_proto_shape,
         regexp_ctor_shape,
-        regexp_string_iterator_prototype,
-        array_values,
-        iterator_prototype,
-        array_iterator_prototype,
-        map_prototype,
-        set_prototype,
-        weak_map_prototype,
-        weak_set_prototype,
-        weak_ref_prototype,
-        registry_prototype,
-        collection_iterator_prototype,
-        set_iterator_prototype,
-        string_iterator_prototype,
-        date_prototype,
-        typed_prototypes,
-        typed_constructors,
-        array_buffer_prototype,
-        array_buffer_constructor,
-        shared_array_buffer_prototype,
-        shared_array_buffer_constructor,
+        regexp_string_iterator_prototype: prom_re.regexp_string_iterator_prototype,
+        array_values: iter_arr.array_values,
+        iterator_prototype: iter_arr.iterator_prototype,
+        array_iterator_prototype: iter_arr.array_iterator_prototype,
+        map_prototype: coll.map_prototype,
+        set_prototype: coll.set_prototype,
+        weak_map_prototype: coll.weak_map_prototype,
+        weak_set_prototype: coll.weak_set_prototype,
+        weak_ref_prototype: coll.weak_ref_prototype,
+        registry_prototype: coll.registry_prototype,
+        collection_iterator_prototype: coll.collection_iterator_prototype,
+        set_iterator_prototype: coll.set_iterator_prototype,
+        string_iterator_prototype: coll.string_iterator_prototype,
+        date_prototype: coll.date_prototype,
+        typed_prototypes: typed.typed_prototypes,
+        typed_constructors: typed.typed_constructors,
+        array_buffer_prototype: typed.array_buffer_prototype,
+        array_buffer_constructor: typed.array_buffer_constructor,
+        shared_array_buffer_prototype: typed.shared_array_buffer_prototype,
+        shared_array_buffer_constructor: typed.shared_array_buffer_constructor,
         buffer_objects,
         buffer_flags,
-        data_view_prototype,
-        text_encoder_prototype,
-        text_decoder_prototype,
-        bigint_prototype,
-        intl_prototypes,
-        dom,
-        events,
-        ranges,
-        observers,
-        xhr,
-        sockets,
-        event_sources,
-        notices,
-        channels,
-        readers,
-        ports,
-        traversal,
-        streams,
-        navigator_apis,
-        paths,
-        matrices,
-        segmenters,
-        locales,
-        display_names,
-        duration_formats,
-        offscreen,
-        url_patterns,
-        xpath,
-        typed_om,
-        webgl,
-        temporal,
-        hosts,
-        perf_observers,
-        disposables,
-        cssom,
-        font_faces,
-        helpers,
-        animations,
-        shapes,
-        urls,
-        audio,
+        data_view_prototype: typed.data_view_prototype,
+        text_encoder_prototype: typed.text_encoder_prototype,
+        text_decoder_prototype: typed.text_decoder_prototype,
+        bigint_prototype: typed.bigint_prototype,
+        intl_prototypes: intl.intl_prototypes,
+        dom: dom_web.dom,
+        events: dom_web.events,
+        ranges: dom_web.ranges,
+        observers: dom_web.observers,
+        xhr: dom_web.xhr,
+        sockets: dom_web.sockets,
+        event_sources: dom_web.event_sources,
+        notices: dom_web.notices,
+        channels: dom_web.channels,
+        readers: dom_web.readers,
+        ports: platform.ports,
+        traversal: dom_web.traversal,
+        streams: platform.streams,
+        navigator_apis: platform.navigator_apis,
+        paths: dom_web.paths,
+        matrices: platform.matrices,
+        segmenters: intl.segmenters,
+        locales: intl.locales,
+        display_names: intl.display_names,
+        duration_formats: intl.duration_formats,
+        offscreen: intl.offscreen,
+        url_patterns: intl.url_patterns,
+        xpath: intl.xpath,
+        typed_om: prim.typed_om,
+        webgl: prim.webgl,
+        temporal: coll.temporal,
+        hosts: intl.hosts,
+        perf_observers: intl.perf_observers,
+        disposables: intl.disposables,
+        cssom: dom_web.cssom,
+        font_faces: dom_web.font_faces,
+        helpers: dom_web.helpers,
+        animations: platform.animations,
+        shapes: platform.shapes,
+        urls: platform.urls,
+        audio: platform.audio,
+        wasm: platform.wasm,
     };
     let tracked = build
         .tracked
@@ -3681,6 +4017,7 @@ impl ScriptRuntime {
             }
             Native::Audio(member) => self.call_audio(*member, this, arguments),
             Native::AudioStateChange(id) => self.deliver_audio_state(*id),
+            Native::Wasm(member) => self.call_wasm(member, this, arguments),
             Native::FetchAbort(id) => self.abort_fetch(*id),
             Native::Source(member) => self.call_source(*member, this),
             Native::SourceReconnect(id) => self.reconnect_source(*id),
@@ -4077,6 +4414,42 @@ impl ScriptRuntime {
     }
 
     #[cfg_attr(debug_assertions, inline(never))]
+    fn call_object_set_prototype_of(
+        &mut self,
+        first: Value,
+        arguments: &[Value],
+    ) -> Result<Value, ScriptError> {
+        if matches!(first, Value::Undefined | Value::Null) {
+            return Err(self.type_error("Object.setPrototypeOf called on null or undefined"));
+        }
+        let prototype = match argument(arguments, 1) {
+            Value::Object(prototype) => Some(prototype),
+            Value::Array(array) => Some(self.array_prototype_wrapper(&array)),
+            Value::TypedArray(array) => Some(self.typed_prototype_wrapper(&array)),
+            Value::Null => None,
+            _ => {
+                return Err(self.type_error("Object prototype may only be an Object or null"));
+            }
+        };
+        if let Value::Array(array) = &first {
+            if !self.set_array_prototype(array, prototype) {
+                return Err(self.type_error("#<Array> is not extensible"));
+            }
+            return Ok(first);
+        }
+        if let Value::TypedArray(array) = &first {
+            let object = super::typed_object(array);
+            self.set_object_prototype(&object, prototype)?;
+            return Ok(first);
+        }
+        let target = self.wrapper_object(&first).map(Value::Object);
+        if let Value::Object(object) = target.as_ref().unwrap_or(&first) {
+            self.set_object_prototype(object, prototype)?;
+        }
+        Ok(first)
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
     fn call_object_native(
         &mut self,
         native: &Native,
@@ -4088,27 +4461,14 @@ impl ScriptRuntime {
             Native::ObjectConstructor => {
                 self.construct_native(Native::ObjectConstructor, arguments, Value::Undefined, None)
             }
-            Native::ObjectCreate => {
-                let prototype = match &first {
-                    Value::Object(prototype) => Some(prototype.clone()),
-                    Value::Array(array) => Some(self.array_prototype_wrapper(array)),
-                    Value::TypedArray(array) => Some(self.typed_prototype_wrapper(array)),
-                    Value::Null => None,
-                    _ => {
-                        return Err(
-                            self.type_error("Object prototype may only be an Object or null")
-                        );
-                    }
-                };
-                let object = Value::Object(new_object(JsObject::with_prototype(
-                    prototype,
-                    ObjectClass::Ordinary,
-                )));
-                let properties = argument(&arguments, 1);
-                if !matches!(properties, Value::Undefined) {
-                    self.define_properties(&object, &properties)?;
-                }
-                Ok(object)
+            Native::ObjectCreate
+            | Native::ObjectGetOwnPropertyNames
+            | Native::ObjectGetOwnPropertySymbols
+            | Native::ObjectGetOwnPropertyDescriptor
+            | Native::ObjectGetOwnPropertyDescriptors
+            | Native::ObjectKeys
+            | Native::ObjectFromEntries => {
+                self.call_object_descriptors_and_entries(native, first, &arguments)
             }
             Native::ObjectDefineProperty => {
                 if is_primitive(&first) {
@@ -4131,16 +4491,64 @@ impl ScriptRuntime {
                 }
                 Ok(Self::prototype_value(self.prototype_of_value(&first)?))
             }
-            Native::ObjectSetPrototypeOf => {
-                if matches!(first, Value::Undefined | Value::Null) {
-                    return Err(
-                        self.type_error("Object.setPrototypeOf called on null or undefined")
-                    );
+            Native::ObjectSetPrototypeOf => self.call_object_set_prototype_of(first, &arguments),
+            Native::ObjectIs => Ok(Value::Bool(same_value(&first, &argument(&arguments, 1)))),
+            Native::ObjectIsExtensible => {
+                if is_primitive(&first) {
+                    return Ok(Value::Bool(false));
                 }
-                let prototype = match argument(&arguments, 1) {
-                    Value::Object(prototype) => Some(prototype),
-                    Value::Array(array) => Some(self.array_prototype_wrapper(&array)),
-                    Value::TypedArray(array) => Some(self.typed_prototype_wrapper(&array)),
+                Ok(Value::Bool(self.is_extensible_value(&first)?))
+            }
+            Native::ObjectHasOwn => {
+                let target = self.coerce_object(first)?;
+                let key = self.coerce_key(argument(&arguments, 1))?;
+                Ok(Value::Bool(self.own_property_of(&target, &key)?.is_some()))
+            }
+            Native::ObjectHasOwnProperty => {
+                let key = self.coerce_key(first)?;
+                let target = self.coerce_object(this)?;
+                Ok(Value::Bool(self.own_property_of(&target, &key)?.is_some()))
+            }
+            Native::ObjectPropertyIsEnumerable => {
+                let key = self.coerce_key(first)?;
+                let target = self.coerce_object(this)?;
+                Ok(Value::Bool(
+                    self.own_property_of(&target, &key)?
+                        .is_some_and(|property| property.enumerable),
+                ))
+            }
+            Native::ObjectToString => Ok(Value::String(self.object_to_string(&this)?.into())),
+            Native::ObjectToLocaleString => {
+                let method = self.get_property(&this, "toString")?;
+                self.call_function(method, this, Vec::new())
+            }
+            Native::ObjectValueOf => self.coerce_object(this),
+            Native::ObjectIsPrototypeOf
+            | Native::ObjectProtoGetter
+            | Native::ObjectProtoSetter
+            | Native::ObjectDefineGetter
+            | Native::ObjectDefineSetter
+            | Native::ObjectLookupGetter
+            | Native::ObjectLookupSetter => {
+                self.call_object_proto_and_legacy(native, this, first, &arguments)
+            }
+            _ => unreachable!("unexpected object native"),
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn call_object_descriptors_and_entries(
+        &mut self,
+        native: &Native,
+        first: Value,
+        arguments: &[Value],
+    ) -> Result<Value, ScriptError> {
+        match native {
+            Native::ObjectCreate => {
+                let prototype = match &first {
+                    Value::Object(prototype) => Some(prototype.clone()),
+                    Value::Array(array) => Some(self.array_prototype_wrapper(array)),
+                    Value::TypedArray(array) => Some(self.typed_prototype_wrapper(array)),
                     Value::Null => None,
                     _ => {
                         return Err(
@@ -4148,22 +4556,15 @@ impl ScriptRuntime {
                         );
                     }
                 };
-                if let Value::Array(array) = &first {
-                    if !self.set_array_prototype(array, prototype) {
-                        return Err(self.type_error("#<Array> is not extensible"));
-                    }
-                    return Ok(first);
+                let object = Value::Object(new_object(JsObject::with_prototype(
+                    prototype,
+                    ObjectClass::Ordinary,
+                )));
+                let properties = argument(arguments, 1);
+                if !matches!(properties, Value::Undefined) {
+                    self.define_properties(&object, &properties)?;
                 }
-                if let Value::TypedArray(array) = &first {
-                    let object = super::typed_object(array);
-                    self.set_object_prototype(&object, prototype)?;
-                    return Ok(first);
-                }
-                let target = self.wrapper_object(&first).map(Value::Object);
-                if let Value::Object(object) = target.as_ref().unwrap_or(&first) {
-                    self.set_object_prototype(object, prototype)?;
-                }
-                Ok(first)
+                Ok(object)
             }
             Native::ObjectGetOwnPropertyNames | Native::ObjectGetOwnPropertySymbols => {
                 let symbols = matches!(native, Native::ObjectGetOwnPropertySymbols);
@@ -4191,7 +4592,7 @@ impl ScriptRuntime {
             }
             Native::ObjectGetOwnPropertyDescriptor => {
                 let target = self.coerce_object(first)?;
-                let key = self.coerce_key(argument(&arguments, 1))?;
+                let key = self.coerce_key(argument(arguments, 1))?;
                 Ok(match self.own_property_of(&target, &key)? {
                     Some(property) => self.descriptor_value(&property),
                     None => Value::Undefined,
@@ -4239,23 +4640,19 @@ impl ScriptRuntime {
                 })?;
                 Ok(Value::Object(result))
             }
-            Native::ObjectIs => Ok(Value::Bool(same_value(&first, &argument(&arguments, 1)))),
-            Native::ObjectIsExtensible => {
-                if is_primitive(&first) {
-                    return Ok(Value::Bool(false));
-                }
-                Ok(Value::Bool(self.is_extensible_value(&first)?))
-            }
-            Native::ObjectHasOwn => {
-                let target = self.coerce_object(first)?;
-                let key = self.coerce_key(argument(&arguments, 1))?;
-                Ok(Value::Bool(self.own_property_of(&target, &key)?.is_some()))
-            }
-            Native::ObjectHasOwnProperty => {
-                let key = self.coerce_key(first)?;
-                let target = self.coerce_object(this)?;
-                Ok(Value::Bool(self.own_property_of(&target, &key)?.is_some()))
-            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn call_object_proto_and_legacy(
+        &mut self,
+        native: &Native,
+        this: Value,
+        first: Value,
+        arguments: &[Value],
+    ) -> Result<Value, ScriptError> {
+        match native {
             Native::ObjectIsPrototypeOf => {
                 if is_primitive(&first) {
                     return Ok(Value::Bool(false));
@@ -4276,20 +4673,6 @@ impl ScriptRuntime {
                 }
                 Ok(Value::Bool(false))
             }
-            Native::ObjectPropertyIsEnumerable => {
-                let key = self.coerce_key(first)?;
-                let target = self.coerce_object(this)?;
-                Ok(Value::Bool(
-                    self.own_property_of(&target, &key)?
-                        .is_some_and(|property| property.enumerable),
-                ))
-            }
-            Native::ObjectToString => Ok(Value::String(self.object_to_string(&this)?.into())),
-            Native::ObjectToLocaleString => {
-                let method = self.get_property(&this, "toString")?;
-                self.call_function(method, this, Vec::new())
-            }
-            Native::ObjectValueOf => self.coerce_object(this),
             Native::ObjectProtoGetter => {
                 let target = self.coerce_object(this)?;
                 Ok(Self::prototype_value(self.prototype_of_value(&target)?))
@@ -4323,7 +4706,7 @@ impl ScriptRuntime {
             Native::ObjectDefineGetter | Native::ObjectDefineSetter => {
                 let getter = matches!(native, Native::ObjectDefineGetter);
                 let target = self.coerce_object(this)?;
-                let accessor = argument(&arguments, 1);
+                let accessor = argument(arguments, 1);
                 if !is_callable(&accessor) {
                     return Err(self.type_error(if getter {
                         "Getter must be a function"
@@ -4331,7 +4714,7 @@ impl ScriptRuntime {
                         "Setter must be a function"
                     }));
                 }
-                let key = self.coerce_key(argument(&arguments, 0))?;
+                let key = self.coerce_key(argument(arguments, 0))?;
                 let descriptor = self.new_plain_object();
                 {
                     let mut object = descriptor.borrow_mut();
@@ -4345,7 +4728,7 @@ impl ScriptRuntime {
             Native::ObjectLookupGetter | Native::ObjectLookupSetter => {
                 let getter = matches!(native, Native::ObjectLookupGetter);
                 let mut target = self.coerce_object(this)?;
-                let key = self.coerce_key(argument(&arguments, 0))?;
+                let key = self.coerce_key(argument(arguments, 0))?;
                 loop {
                     if let Some(property) = self.own_property_of(&target, &key)? {
                         return Ok(match property.slot {
@@ -4362,7 +4745,7 @@ impl ScriptRuntime {
                     };
                 }
             }
-            _ => unreachable!("unexpected object native"),
+            _ => unreachable!(),
         }
     }
 
@@ -5811,6 +6194,7 @@ impl ScriptRuntime {
                 self.construct_url_search_params(arguments, new_target)
             }
             Native::AudioConstructor(class) => self.construct_audio(class, arguments, new_target),
+            Native::Wasm(member) => self.construct_wasm(&member, arguments, new_target),
             Native::Codec(method) => {
                 self.call_codec(method, Value::Undefined, arguments, Some(new_target))
             }

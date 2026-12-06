@@ -439,6 +439,461 @@ impl ScriptRuntime {
         Ok(output)
     }
 
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn call_string_regexp_protocol(
+        &mut self,
+        method: StringMethod,
+        this: &Value,
+        arguments: &[Value],
+    ) -> Result<Option<Value>, ScriptError> {
+        use StringMethod as M;
+        if matches!(this, Value::Undefined | Value::Null) {
+            return Err(self.type_error(format!(
+                "String.prototype.{method:?} called on null or undefined"
+            )));
+        }
+        let Some(pattern) = arguments.first() else {
+            return Ok(None);
+        };
+        if super::operations::is_primitive(pattern) {
+            return Ok(None);
+        }
+        let heap = unsafe { &*super::heap::heap_ptr(self.heap_id) };
+        if matches!(method, M::Split)
+            && let Some(data) = self.intrinsic_regexp_split(heap, pattern)
+        {
+            let subject = self.this_js_str(this, method)?;
+            let limit = match arguments.get(1) {
+                None | Some(Value::Undefined) => u32::MAX as usize,
+                Some(limit) => self.coerce_uint32(limit.clone())? as usize,
+            };
+            return self
+                .regexp_split_str_fast(heap, &data, &subject, limit)
+                .map(Some);
+        }
+        if let Some((slot_idx, rx_method)) = match method {
+            M::Replace => Some((5, super::regexp::RegExpMethod::Replace)),
+            M::Match => Some((3, super::regexp::RegExpMethod::Match)),
+            M::Search => Some((6, super::regexp::RegExpMethod::Search)),
+            _ => None,
+        } && self.plain_regexp_data(heap, pattern).is_some()
+            && self.regexp_proto_slot_intact(heap, slot_idx, rx_method)
+        {
+            let mut forwarded = Vec::with_capacity(arguments.len());
+            forwarded.push(this.clone());
+            forwarded.extend(arguments.iter().skip(1).cloned());
+            return self
+                .call_regexp(rx_method, pattern.clone(), forwarded, None)
+                .map(Some);
+        }
+        let pattern = pattern.clone();
+        if let M::ReplaceAll | M::MatchAll = method
+            && self.is_regexp(&pattern)?
+        {
+            let flags = self.get_property(&pattern, "flags")?;
+            if matches!(flags, Value::Undefined | Value::Null) {
+                return Err(self.type_error("RegExp flags cannot be null or undefined"));
+            }
+            let flags = self.coerce_string(flags)?;
+            if !flags.contains('g') {
+                return Err(
+                    self.type_error(format!("{method:?} must be called with a global RegExp"))
+                );
+            }
+        }
+        let symbol = match method {
+            M::Match => "@@match",
+            M::MatchAll => "@@matchAll",
+            M::Replace | M::ReplaceAll => "@@replace",
+            M::Search => "@@search",
+            _ => "@@split",
+        };
+        let protocol = self.get_property(&pattern, symbol)?;
+        if !matches!(protocol, Value::Undefined | Value::Null) {
+            if !is_callable(&protocol) {
+                return Err(
+                    self.type_error(format!("Symbol protocol for {method:?} is not a function"))
+                );
+            }
+            let mut forwarded = Vec::with_capacity(arguments.len());
+            forwarded.push(this.clone());
+            forwarded.extend(arguments.iter().skip(1).cloned());
+            return self.call_function(protocol, pattern, forwarded).map(Some);
+        }
+        Ok(None)
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn call_string_replace(
+        &mut self,
+        method: StringMethod,
+        text: JsStr,
+        arguments: &[Value],
+    ) -> Result<Value, ScriptError> {
+        use StringMethod as M;
+        let search_str = self.arg_js_str(arguments.first())?;
+        let replacement = argument(arguments, 1);
+        let functional = is_callable(&replacement);
+        let replacement = if functional {
+            replacement
+        } else {
+            let rep_str: JsStr = match &replacement {
+                Value::String(s) => s.clone(),
+                other => self.coerce_string(other.clone())?.into(),
+            };
+            if text.is_ascii()
+                && search_str.is_ascii()
+                && !search_str.is_empty()
+                && !rep_str.contains('$')
+            {
+                let hay: &str = &text;
+                let needle: &str = &search_str;
+                return Ok(if matches!(method, M::Replace) {
+                    match hay.find(needle) {
+                        None => Value::String(text),
+                        Some(pos) => {
+                            let mut out =
+                                String::with_capacity(hay.len() - needle.len() + rep_str.len());
+                            out.push_str(&hay[..pos]);
+                            out.push_str(&rep_str);
+                            out.push_str(&hay[pos + needle.len()..]);
+                            Value::String(out.into())
+                        }
+                    }
+                } else if !hay.contains(needle) {
+                    Value::String(text)
+                } else {
+                    Value::String(hay.replace(needle, &rep_str).into())
+                });
+            }
+            Value::String(rep_str)
+        };
+        let search = units(&search_str);
+        let subject = units(&text);
+        let mut positions = Vec::new();
+        match method {
+            M::Replace => positions.extend(find_units(&subject, &search, 0)),
+            _ => {
+                let step = search.len().max(1);
+                let mut from = 0;
+                while let Some(position) = find_units(&subject, &search, from) {
+                    positions.push(position);
+                    from = position + step;
+                }
+            }
+        }
+        if positions.is_empty() {
+            return Ok(Value::String(text));
+        }
+        let mut output = Vec::with_capacity(subject.len());
+        let mut last = 0;
+        for position in positions {
+            output.extend_from_slice(&subject[last..position]);
+            let replaced = self.template_replacement(
+                &replacement,
+                &search,
+                position,
+                &subject,
+                &[],
+                Value::Undefined,
+            )?;
+            output.extend(replaced);
+            last = position + search.len();
+        }
+        output.extend_from_slice(&subject[last..]);
+        Ok(Value::String(from_units(&output).into()))
+    }
+
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn call_string_search(
+        &mut self,
+        method: StringMethod,
+        text: JsStr,
+        arguments: &[Value],
+    ) -> Result<Value, ScriptError> {
+        use StringMethod as M;
+        if let M::Includes | M::StartsWith | M::EndsWith = method
+            && let Some(first @ Value::Object(_)) = arguments.first()
+            && self.is_regexp(first)?
+        {
+            return Err(self.type_error(format!(
+                "First argument to String.prototype.{method:?} must not be a regular expression"
+            )));
+        }
+        let search_str = self.arg_js_str(arguments.first())?;
+        if text.is_ascii() && search_str.is_ascii() {
+            let length = text.len();
+            let hay: &str = &text;
+            let needle: &str = &search_str;
+            return Ok(match method {
+                M::Includes | M::IndexOf => {
+                    let from = self.string_integer(arguments.get(1), 0.0)?;
+                    let from = from.clamp(0.0, length as f64) as usize;
+                    let found = hay[from..].find(needle).map(|off| from + off);
+                    if matches!(method, M::Includes) {
+                        Value::Bool(found.is_some())
+                    } else {
+                        Value::Number(found.map_or(-1.0, |index| index as f64))
+                    }
+                }
+                M::LastIndexOf => {
+                    let from = match arguments.get(1) {
+                        None | Some(Value::Undefined) => length as f64,
+                        Some(Value::Number(number)) => {
+                            if number.is_nan() {
+                                length as f64
+                            } else {
+                                number.trunc()
+                            }
+                        }
+                        Some(position) => {
+                            let number = self.coerce_number(position.clone())?;
+                            if number.is_nan() {
+                                length as f64
+                            } else {
+                                number.trunc()
+                            }
+                        }
+                    };
+                    let from = from.clamp(0.0, length as f64) as usize;
+                    let found = if needle.len() > length {
+                        None
+                    } else {
+                        let last = (length - needle.len()).min(from);
+                        hay[..last + needle.len()].rfind(needle)
+                    };
+                    Value::Number(found.map_or(-1.0, |index| index as f64))
+                }
+                M::StartsWith => {
+                    let from = self.string_integer(arguments.get(1), 0.0)?;
+                    let start = from.clamp(0.0, length as f64) as usize;
+                    Value::Bool(hay[start..].starts_with(needle))
+                }
+                _ => {
+                    let end = self.string_integer(arguments.get(1), length as f64)?;
+                    let end = end.clamp(0.0, length as f64) as usize;
+                    Value::Bool(hay[..end].ends_with(needle))
+                }
+            });
+        }
+        let search = units(&search_str);
+        let haystack = units(&text);
+        let length = haystack.len();
+        Ok(match method {
+            M::Includes | M::IndexOf => {
+                let from = self.string_integer(arguments.get(1), 0.0)?;
+                let from = from.clamp(0.0, length as f64) as usize;
+                let found = find_units(&haystack, &search, from);
+                if matches!(method, M::Includes) {
+                    Value::Bool(found.is_some())
+                } else {
+                    Value::Number(found.map_or(-1.0, |index| index as f64))
+                }
+            }
+            M::LastIndexOf => {
+                let from = match arguments.get(1) {
+                    None | Some(Value::Undefined) => length as f64,
+                    Some(position) => {
+                        let number = self.coerce_number(position.clone())?;
+                        if number.is_nan() {
+                            length as f64
+                        } else {
+                            number.trunc()
+                        }
+                    }
+                };
+                let from = from.clamp(0.0, length as f64) as usize;
+                Value::Number(
+                    rfind_units(&haystack, &search, from).map_or(-1.0, |index| index as f64),
+                )
+            }
+            M::StartsWith => {
+                let from = self.string_integer(arguments.get(1), 0.0)?;
+                let start = from.clamp(0.0, length as f64) as usize;
+                Value::Bool(haystack[start..].starts_with(&search))
+            }
+            _ => {
+                let end = self.string_integer(arguments.get(1), length as f64)?;
+                let end = end.clamp(0.0, length as f64) as usize;
+                Value::Bool(haystack[..end].ends_with(&search))
+            }
+        })
+    }
+
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn call_string_split(
+        &mut self,
+        text: JsStr,
+        arguments: &[Value],
+    ) -> Result<Value, ScriptError> {
+        let limit = match arguments.get(1) {
+            None | Some(Value::Undefined) => u32::MAX as usize,
+            Some(limit) => self.coerce_uint32(limit.clone())? as usize,
+        };
+        let separator_arg = arguments.first();
+        let sep_str = match separator_arg {
+            None | Some(Value::Undefined) => None,
+            Some(Value::String(s)) => Some(s.clone()),
+            Some(other) => Some(self.coerce_string(other.clone())?.into()),
+        };
+        if limit == 0 {
+            return Ok(Self::new_array(Vec::new()));
+        }
+        let parts: Vec<Value> = match sep_str {
+            None => vec![Value::String(text)],
+            Some(sep_str) => {
+                if text.is_ascii() && sep_str.is_ascii() {
+                    if sep_str.is_empty() {
+                        text.as_bytes()
+                            .iter()
+                            .take(limit)
+                            .enumerate()
+                            .map(|(i, _)| Value::String(JsStr::new(&text[i..i + 1])))
+                            .collect()
+                    } else {
+                        let mut parts = Vec::new();
+                        let hay: &str = &text;
+                        let needle: &str = &sep_str;
+                        let mut last = 0;
+                        while let Some(off) = hay[last..].find(needle) {
+                            let pos = last + off;
+                            parts.push(Value::String(JsStr::new(&hay[last..pos])));
+                            if parts.len() == limit {
+                                break;
+                            }
+                            last = pos + needle.len();
+                        }
+                        if parts.len() < limit {
+                            if last == 0 {
+                                parts.push(Value::String(text));
+                            } else {
+                                parts.push(Value::String(JsStr::new(&hay[last..])));
+                            }
+                        }
+                        parts
+                    }
+                } else {
+                    let separator = units(&sep_str);
+                    let subject = units(&text);
+                    if separator.is_empty() {
+                        subject
+                            .iter()
+                            .take(limit)
+                            .map(|unit| Value::String(from_units(&[*unit]).into()))
+                            .collect()
+                    } else {
+                        let mut parts = Vec::new();
+                        let mut last = 0;
+                        while let Some(position) = find_units(&subject, &separator, last) {
+                            parts.push(Value::String(from_units(&subject[last..position]).into()));
+                            if parts.len() == limit {
+                                break;
+                            }
+                            last = position + separator.len();
+                        }
+                        if parts.len() < limit {
+                            parts.push(Value::String(from_units(&subject[last..]).into()));
+                        }
+                        parts
+                    }
+                }
+            }
+        };
+        if parts.len() > MAX_RUNTIME_ARRAY_LENGTH {
+            return Err(self.range_error("string split exceeds the deterministic array limit"));
+        }
+        Ok(Self::new_array(parts))
+    }
+
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn call_string_slice_pad(
+        &mut self,
+        method: StringMethod,
+        text: JsStr,
+        arguments: &[Value],
+    ) -> Result<Value, ScriptError> {
+        use StringMethod as M;
+        Ok(match method {
+            M::PadStart | M::PadEnd => {
+                let target = self.string_integer(arguments.first(), 0.0)?;
+                let length = utf16_length(&text);
+                let filler = match arguments.get(1) {
+                    None | Some(Value::Undefined) => vec![u16::from(b' ')],
+                    Some(filler) => units(&self.coerce_string(filler.clone())?),
+                };
+                if target <= length as f64 || filler.is_empty() {
+                    return Ok(Value::String(text));
+                }
+                let needed = target as usize - length;
+                if target as usize > MAX_RUNTIME_STRING_UNITS {
+                    return Err(self.range_error("Invalid string length"));
+                }
+                let padding: Vec<u16> = filler.iter().copied().cycle().take(needed).collect();
+                let padding = from_units(&padding);
+                Value::String(
+                    if matches!(method, M::PadStart) {
+                        format!("{padding}{text}")
+                    } else {
+                        format!("{text}{padding}")
+                    }
+                    .into(),
+                )
+            }
+            M::Repeat => {
+                let count = self.string_integer(arguments.first(), 0.0)?;
+                if !(0.0..f64::INFINITY).contains(&count) {
+                    return Err(self
+                        .range_error(format!("Invalid count value: {}", number_to_string(count))));
+                }
+                if (count as usize).saturating_mul(utf16_length(&text)) > MAX_RUNTIME_STRING_UNITS {
+                    return Err(self.range_error("Invalid string length"));
+                }
+                Value::String(text.repeat(count as usize).into())
+            }
+            M::Slice | M::Substring | M::Substr => {
+                let length = utf16_length(&text) as f64;
+                let start = self.string_integer(arguments.first(), 0.0)?;
+                let (start, end) = match method {
+                    M::Slice => {
+                        let end = self.string_integer(arguments.get(1), length)?;
+                        let resolve = |value: f64| {
+                            if value < 0.0 {
+                                (length + value).max(0.0)
+                            } else {
+                                value.min(length)
+                            }
+                        };
+                        (resolve(start), resolve(end))
+                    }
+                    M::Substring => {
+                        let end = self.string_integer(arguments.get(1), length)?;
+                        let start = start.clamp(0.0, length);
+                        let end = end.clamp(0.0, length);
+                        (start.min(end), start.max(end))
+                    }
+                    _ => {
+                        let start = if start < 0.0 {
+                            (length + start).max(0.0)
+                        } else {
+                            start.min(length)
+                        };
+                        let count = self.string_integer(arguments.get(1), length)?;
+                        let end = (start + count.max(0.0)).min(length);
+                        (start, end)
+                    }
+                };
+                if start >= end {
+                    return Ok(Value::String(JsStr::new("")));
+                }
+                Value::String(utf16_slice_js(&text, start as usize, end as usize))
+            }
+            _ => unreachable!(),
+        })
+    }
+
     pub(super) fn call_string_method_slice(
         &mut self,
         method: StringMethod,
@@ -447,74 +902,10 @@ impl ScriptRuntime {
     ) -> Result<Value, ScriptError> {
         use StringMethod as M;
         // regular-expression aware methods hand a pattern its own symbol protocol first
-        if let M::Match | M::MatchAll | M::Replace | M::ReplaceAll | M::Search | M::Split = method {
-            if matches!(this, Value::Undefined | Value::Null) {
-                return Err(self.type_error(format!(
-                    "String.prototype.{method:?} called on null or undefined"
-                )));
-            }
-            if let Some(pattern) = arguments.first()
-                && !super::operations::is_primitive(pattern)
-            {
-                let heap = unsafe { &*super::heap::heap_ptr(self.heap_id) };
-                if matches!(method, M::Split)
-                    && let Some(data) = self.intrinsic_regexp_split(heap, pattern)
-                {
-                    let subject = self.this_js_str(this, method)?;
-                    let limit = match arguments.get(1) {
-                        None | Some(Value::Undefined) => u32::MAX as usize,
-                        Some(limit) => self.coerce_uint32(limit.clone())? as usize,
-                    };
-                    return self.regexp_split_str_fast(heap, &data, &subject, limit);
-                }
-                if let Some((slot_idx, rx_method)) = match method {
-                    M::Replace => Some((5, super::regexp::RegExpMethod::Replace)),
-                    M::Match => Some((3, super::regexp::RegExpMethod::Match)),
-                    M::Search => Some((6, super::regexp::RegExpMethod::Search)),
-                    _ => None,
-                } && self.plain_regexp_data(heap, pattern).is_some()
-                    && self.regexp_proto_slot_intact(heap, slot_idx, rx_method)
-                {
-                    let mut forwarded = Vec::with_capacity(arguments.len());
-                    forwarded.push(this.clone());
-                    forwarded.extend(arguments.iter().skip(1).cloned());
-                    return self.call_regexp(rx_method, pattern.clone(), forwarded, None);
-                }
-                let pattern = pattern.clone();
-                if let M::ReplaceAll | M::MatchAll = method
-                    && self.is_regexp(&pattern)?
-                {
-                    let flags = self.get_property(&pattern, "flags")?;
-                    if matches!(flags, Value::Undefined | Value::Null) {
-                        return Err(self.type_error("RegExp flags cannot be null or undefined"));
-                    }
-                    let flags = self.coerce_string(flags)?;
-                    if !flags.contains('g') {
-                        return Err(self.type_error(format!(
-                            "{method:?} must be called with a global RegExp"
-                        )));
-                    }
-                }
-                let symbol = match method {
-                    M::Match => "@@match",
-                    M::MatchAll => "@@matchAll",
-                    M::Replace | M::ReplaceAll => "@@replace",
-                    M::Search => "@@search",
-                    _ => "@@split",
-                };
-                let protocol = self.get_property(&pattern, symbol)?;
-                if !matches!(protocol, Value::Undefined | Value::Null) {
-                    if !is_callable(&protocol) {
-                        return Err(self.type_error(format!(
-                            "Symbol protocol for {method:?} is not a function"
-                        )));
-                    }
-                    let mut forwarded = Vec::with_capacity(arguments.len());
-                    forwarded.push(this.clone());
-                    forwarded.extend(arguments.iter().skip(1).cloned());
-                    return self.call_function(protocol, pattern, forwarded);
-                }
-            }
+        if let M::Match | M::MatchAll | M::Replace | M::ReplaceAll | M::Search | M::Split = method
+            && let Some(res) = self.call_string_regexp_protocol(method, this, arguments)?
+        {
+            return Ok(res);
         }
         let text = self.this_js_str(this, method)?;
         Ok(match method {
@@ -579,113 +970,7 @@ impl ScriptRuntime {
                 Value::String(result.into())
             }
             M::Includes | M::StartsWith | M::EndsWith | M::IndexOf | M::LastIndexOf => {
-                if let M::Includes | M::StartsWith | M::EndsWith = method
-                    && let Some(first @ Value::Object(_)) = arguments.first()
-                    && self.is_regexp(first)?
-                {
-                    return Err(self.type_error(format!(
-                        "First argument to String.prototype.{method:?} must not be a regular expression"
-                    )));
-                }
-                let search_str = self.arg_js_str(arguments.first())?;
-                if text.is_ascii() && search_str.is_ascii() {
-                    let length = text.len();
-                    let hay: &str = &text;
-                    let needle: &str = &search_str;
-                    return Ok(match method {
-                        M::Includes | M::IndexOf => {
-                            let from = self.string_integer(arguments.get(1), 0.0)?;
-                            let from = from.clamp(0.0, length as f64) as usize;
-                            let found = hay[from..].find(needle).map(|off| from + off);
-                            if matches!(method, M::Includes) {
-                                Value::Bool(found.is_some())
-                            } else {
-                                Value::Number(found.map_or(-1.0, |index| index as f64))
-                            }
-                        }
-                        M::LastIndexOf => {
-                            let from = match arguments.get(1) {
-                                None | Some(Value::Undefined) => length as f64,
-                                Some(Value::Number(number)) => {
-                                    if number.is_nan() {
-                                        length as f64
-                                    } else {
-                                        number.trunc()
-                                    }
-                                }
-                                Some(position) => {
-                                    let number = self.coerce_number(position.clone())?;
-                                    if number.is_nan() {
-                                        length as f64
-                                    } else {
-                                        number.trunc()
-                                    }
-                                }
-                            };
-                            let from = from.clamp(0.0, length as f64) as usize;
-                            let found = if needle.len() > length {
-                                None
-                            } else {
-                                let last = (length - needle.len()).min(from);
-                                hay[..last + needle.len()].rfind(needle)
-                            };
-                            Value::Number(found.map_or(-1.0, |index| index as f64))
-                        }
-                        M::StartsWith => {
-                            let from = self.string_integer(arguments.get(1), 0.0)?;
-                            let start = from.clamp(0.0, length as f64) as usize;
-                            Value::Bool(hay[start..].starts_with(needle))
-                        }
-                        _ => {
-                            let end = self.string_integer(arguments.get(1), length as f64)?;
-                            let end = end.clamp(0.0, length as f64) as usize;
-                            Value::Bool(hay[..end].ends_with(needle))
-                        }
-                    });
-                }
-                let search = units(&search_str);
-                let haystack = units(&text);
-                let length = haystack.len();
-                match method {
-                    M::Includes | M::IndexOf => {
-                        let from = self.string_integer(arguments.get(1), 0.0)?;
-                        let from = from.clamp(0.0, length as f64) as usize;
-                        let found = find_units(&haystack, &search, from);
-                        if matches!(method, M::Includes) {
-                            Value::Bool(found.is_some())
-                        } else {
-                            Value::Number(found.map_or(-1.0, |index| index as f64))
-                        }
-                    }
-                    M::LastIndexOf => {
-                        let from = match arguments.get(1) {
-                            None | Some(Value::Undefined) => length as f64,
-                            Some(position) => {
-                                let number = self.coerce_number(position.clone())?;
-                                if number.is_nan() {
-                                    length as f64
-                                } else {
-                                    number.trunc()
-                                }
-                            }
-                        };
-                        let from = from.clamp(0.0, length as f64) as usize;
-                        Value::Number(
-                            rfind_units(&haystack, &search, from)
-                                .map_or(-1.0, |index| index as f64),
-                        )
-                    }
-                    M::StartsWith => {
-                        let from = self.string_integer(arguments.get(1), 0.0)?;
-                        let start = from.clamp(0.0, length as f64) as usize;
-                        Value::Bool(haystack[start..].starts_with(&search))
-                    }
-                    _ => {
-                        let end = self.string_integer(arguments.get(1), length as f64)?;
-                        let end = end.clamp(0.0, length as f64) as usize;
-                        Value::Bool(haystack[..end].ends_with(&search))
-                    }
-                }
+                self.call_string_search(method, text, arguments)?
             }
             M::Normalize => {
                 let form = match arguments.first() {
@@ -711,116 +996,10 @@ impl ScriptRuntime {
                     std::cmp::Ordering::Greater => 1.0,
                 })
             }
-            M::PadStart | M::PadEnd => {
-                let target = self.string_integer(arguments.first(), 0.0)?;
-                let length = utf16_length(&text);
-                let filler = match arguments.get(1) {
-                    None | Some(Value::Undefined) => vec![u16::from(b' ')],
-                    Some(filler) => units(&self.coerce_string(filler.clone())?),
-                };
-                if target <= length as f64 || filler.is_empty() {
-                    return Ok(Value::String(text));
-                }
-                let needed = target as usize - length;
-                if target as usize > MAX_RUNTIME_STRING_UNITS {
-                    return Err(self.range_error("Invalid string length"));
-                }
-                let padding: Vec<u16> = filler.iter().copied().cycle().take(needed).collect();
-                let padding = from_units(&padding);
-                Value::String(
-                    if matches!(method, M::PadStart) {
-                        format!("{padding}{text}")
-                    } else {
-                        format!("{text}{padding}")
-                    }
-                    .into(),
-                )
+            M::PadStart | M::PadEnd | M::Repeat | M::Slice | M::Substring | M::Substr => {
+                self.call_string_slice_pad(method, text, arguments)?
             }
-            M::Repeat => {
-                let count = self.string_integer(arguments.first(), 0.0)?;
-                if !(0.0..f64::INFINITY).contains(&count) {
-                    return Err(self
-                        .range_error(format!("Invalid count value: {}", number_to_string(count))));
-                }
-                if (count as usize).saturating_mul(utf16_length(&text)) > MAX_RUNTIME_STRING_UNITS {
-                    return Err(self.range_error("Invalid string length"));
-                }
-                Value::String(text.repeat(count as usize).into())
-            }
-            M::Replace | M::ReplaceAll => {
-                let search_str = self.arg_js_str(arguments.first())?;
-                let replacement = argument(arguments, 1);
-                let functional = is_callable(&replacement);
-                let replacement = if functional {
-                    replacement
-                } else {
-                    let rep_str: JsStr = match &replacement {
-                        Value::String(s) => s.clone(),
-                        other => self.coerce_string(other.clone())?.into(),
-                    };
-                    if text.is_ascii()
-                        && search_str.is_ascii()
-                        && !search_str.is_empty()
-                        && !rep_str.contains('$')
-                    {
-                        let hay: &str = &text;
-                        let needle: &str = &search_str;
-                        return Ok(if matches!(method, M::Replace) {
-                            match hay.find(needle) {
-                                None => Value::String(text),
-                                Some(pos) => {
-                                    let mut out = String::with_capacity(
-                                        hay.len() - needle.len() + rep_str.len(),
-                                    );
-                                    out.push_str(&hay[..pos]);
-                                    out.push_str(&rep_str);
-                                    out.push_str(&hay[pos + needle.len()..]);
-                                    Value::String(out.into())
-                                }
-                            }
-                        } else if !hay.contains(needle) {
-                            Value::String(text)
-                        } else {
-                            Value::String(hay.replace(needle, &rep_str).into())
-                        });
-                    }
-                    Value::String(rep_str)
-                };
-                let search = units(&search_str);
-                let subject = units(&text);
-                let mut positions = Vec::new();
-                match method {
-                    M::Replace => positions.extend(find_units(&subject, &search, 0)),
-                    _ => {
-                        let step = search.len().max(1);
-                        let mut from = 0;
-                        while let Some(position) = find_units(&subject, &search, from) {
-                            positions.push(position);
-                            from = position + step;
-                        }
-                    }
-                }
-                if positions.is_empty() {
-                    return Ok(Value::String(text));
-                }
-                let mut output = Vec::with_capacity(subject.len());
-                let mut last = 0;
-                for position in positions {
-                    output.extend_from_slice(&subject[last..position]);
-                    let replaced = self.template_replacement(
-                        &replacement,
-                        &search,
-                        position,
-                        &subject,
-                        &[],
-                        Value::Undefined,
-                    )?;
-                    output.extend(replaced);
-                    last = position + search.len();
-                }
-                output.extend_from_slice(&subject[last..]);
-                Value::String(from_units(&output).into())
-            }
+            M::Replace | M::ReplaceAll => self.call_string_replace(method, text, arguments)?,
             M::Match | M::MatchAll | M::Search => {
                 // a string pattern becomes a regular expression, as RegExp(pattern) would
                 let pattern = match arguments.first() {
@@ -844,126 +1023,7 @@ impl ScriptRuntime {
                 }
                 self.call_function(protocol, regexp, vec![Value::String(text)])?
             }
-            M::Slice | M::Substring | M::Substr => {
-                let length = utf16_length(&text) as f64;
-                let start = self.string_integer(arguments.first(), 0.0)?;
-                let (start, end) = match method {
-                    M::Slice => {
-                        let end = self.string_integer(arguments.get(1), length)?;
-                        let resolve = |value: f64| {
-                            if value < 0.0 {
-                                (length + value).max(0.0)
-                            } else {
-                                value.min(length)
-                            }
-                        };
-                        (resolve(start), resolve(end))
-                    }
-                    M::Substring => {
-                        let end = self.string_integer(arguments.get(1), length)?;
-                        let start = start.clamp(0.0, length);
-                        let end = end.clamp(0.0, length);
-                        (start.min(end), start.max(end))
-                    }
-                    _ => {
-                        let start = if start < 0.0 {
-                            (length + start).max(0.0)
-                        } else {
-                            start.min(length)
-                        };
-                        let count = self.string_integer(arguments.get(1), length)?;
-                        let end = (start + count.max(0.0)).min(length);
-                        (start, end)
-                    }
-                };
-                if start >= end {
-                    return Ok(Value::String(JsStr::new("")));
-                }
-                Value::String(utf16_slice_js(&text, start as usize, end as usize))
-            }
-            M::Split => {
-                let limit = match arguments.get(1) {
-                    None | Some(Value::Undefined) => u32::MAX as usize,
-                    Some(limit) => self.coerce_uint32(limit.clone())? as usize,
-                };
-                let separator_arg = arguments.first();
-                let sep_str = match separator_arg {
-                    None | Some(Value::Undefined) => None,
-                    Some(Value::String(s)) => Some(s.clone()),
-                    Some(other) => Some(self.coerce_string(other.clone())?.into()),
-                };
-                if limit == 0 {
-                    return Ok(Self::new_array(Vec::new()));
-                }
-                let parts: Vec<Value> = match sep_str {
-                    None => vec![Value::String(text)],
-                    Some(sep_str) => {
-                        if text.is_ascii() && sep_str.is_ascii() {
-                            if sep_str.is_empty() {
-                                text.as_bytes()
-                                    .iter()
-                                    .take(limit)
-                                    .enumerate()
-                                    .map(|(i, _)| Value::String(JsStr::new(&text[i..i + 1])))
-                                    .collect()
-                            } else {
-                                let mut parts = Vec::new();
-                                let hay: &str = &text;
-                                let needle: &str = &sep_str;
-                                let mut last = 0;
-                                while let Some(off) = hay[last..].find(needle) {
-                                    let pos = last + off;
-                                    parts.push(Value::String(JsStr::new(&hay[last..pos])));
-                                    if parts.len() == limit {
-                                        break;
-                                    }
-                                    last = pos + needle.len();
-                                }
-                                if parts.len() < limit {
-                                    if last == 0 {
-                                        parts.push(Value::String(text));
-                                    } else {
-                                        parts.push(Value::String(JsStr::new(&hay[last..])));
-                                    }
-                                }
-                                parts
-                            }
-                        } else {
-                            let separator = units(&sep_str);
-                            let subject = units(&text);
-                            if separator.is_empty() {
-                                subject
-                                    .iter()
-                                    .take(limit)
-                                    .map(|unit| Value::String(from_units(&[*unit]).into()))
-                                    .collect()
-                            } else {
-                                let mut parts = Vec::new();
-                                let mut last = 0;
-                                while let Some(position) = find_units(&subject, &separator, last) {
-                                    parts.push(Value::String(
-                                        from_units(&subject[last..position]).into(),
-                                    ));
-                                    if parts.len() == limit {
-                                        break;
-                                    }
-                                    last = position + separator.len();
-                                }
-                                if parts.len() < limit {
-                                    parts.push(Value::String(from_units(&subject[last..]).into()));
-                                }
-                                parts
-                            }
-                        }
-                    }
-                };
-                if parts.len() > MAX_RUNTIME_ARRAY_LENGTH {
-                    return Err(
-                        self.range_error("string split exceeds the deterministic array limit")
-                    );
-                }
-                Self::new_array(parts)
-            }
+            M::Split => self.call_string_split(text, arguments)?,
             M::ToLowerCase => {
                 if text.is_ascii() && !text.bytes().any(|b| b.is_ascii_uppercase()) {
                     Value::String(text)
