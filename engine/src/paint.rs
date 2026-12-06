@@ -999,11 +999,58 @@ impl Canvas {
                                 let active_pixels = &mut row_pixels.as_chunks_mut::<4>().0
                                     [active.start as usize..active.end as usize];
                                 let unit_scale = ramp.scale == 1.0;
-                                for (pixel_x, pixel) in active.zip(active_pixels) {
+                                if let Some(table) = table
+                                    && table.valid.is_empty()
+                                    && unit_scale
+                                {
+                                    let rgba = &table.rgba;
+                                    let len = rgba.len();
+                                    let steps_per = table.steps_per_offset;
+                                    let corner_x = ramp.corner.0;
+                                    let base_x = active.start;
+                                    for (i, pixel) in active_pixels.iter_mut().enumerate() {
+                                        let px = base_x + i as u32;
+                                        let x = px as f32 + 0.5 - corner_x;
+                                        let dx = (x - center.0) / radii.0;
+                                        let d2 = dx * dx + dy2;
+                                        let color = if last >= 0.0 && d2 >= last_sq_hi {
+                                            at_or_after_last
+                                        } else {
+                                            let dist = d2.sqrt();
+                                            if dist < first {
+                                                before_first
+                                            } else if dist >= last {
+                                                at_or_after_last
+                                            } else {
+                                                let step = ((dist - first) * steps_per) as usize;
+                                                if step < len {
+                                                    let c = rgba[step];
+                                                    Color {
+                                                        red: c[0],
+                                                        green: c[1],
+                                                        blue: c[2],
+                                                        alpha: c[3],
+                                                    }
+                                                } else {
+                                                    ramp.sample(dist)
+                                                }
+                                            }
+                                        };
+                                        if color.alpha == 255 {
+                                            *pixel = [color.red, color.green, color.blue, 255];
+                                        } else if color.alpha != 0 {
+                                            blend_rgba(pixel, color);
+                                        }
+                                    }
+                                    continue;
+                                }
+                                let base_x = active.start;
+                                for (i, pixel) in active_pixels.iter_mut().enumerate() {
+                                    let px = base_x + i as u32;
                                     let x = if unit_scale {
-                                        pixel_x as f32 + 0.5 - ramp.corner.0
+                                        px as f32 + 0.5 - ramp.corner.0
                                     } else {
-                                        (pixel_x as f32 + 0.5 - ramp.corner.0) / ramp.scale
+                                        (px as f32 + 0.5 - ramp.corner.0) / ramp.scale
                                     };
                                     let dx = (x - center.0) / radii.0;
                                     let d2 = dx * dx + dy2;
@@ -1068,8 +1115,7 @@ impl Canvas {
                                     let step0 = ((o0 - first) * table.steps_per_offset) as usize;
                                     let step1 = ((o1 - first) * table.steps_per_offset) as usize;
                                     if step0 == step1
-                                        && let Some(color) =
-                                            table.colors.get(step0).copied().flatten()
+                                        && let Some(color) = table.get(step0)
                                     {
                                         if color.alpha != 0 {
                                             let run = unmasked.start as usize * 4
@@ -1080,21 +1126,65 @@ impl Canvas {
                                     }
                                     let unmasked_pixels = &mut row_pixels.as_chunks_mut::<4>().0
                                         [unmasked.start as usize..unmasked.end as usize];
-                                    let colors = &table.colors;
                                     let steps_per = table.steps_per_offset;
-                                    for (pixel_x, pixel) in unmasked.zip(unmasked_pixels) {
-                                        let x = if unit_scale {
-                                            pixel_x as f32 + 0.5 - ramp.corner.0
+                                    let len = table.rgba.len();
+                                    if table.valid.is_empty()
+                                        && unit_scale
+                                        && step0 < len
+                                        && step1 < len
+                                    {
+                                        let rgba = &table.rgba;
+                                        let last_idx = len - 1;
+                                        let corner_x = ramp.corner.0;
+                                        let start_x = start.0;
+                                        let axis_x = axis.0;
+                                        let base_x = unmasked.start;
+                                        if table.all_opaque {
+                                            for (i, pixel) in unmasked_pixels.iter_mut().enumerate()
+                                            {
+                                                let px = base_x + i as u32;
+                                                let x = px as f32 + 0.5 - corner_x;
+                                                let offset = (x - start_x) * axis_x + y_term;
+                                                let step = ((offset - first) * steps_per) as usize;
+                                                *pixel = rgba[step.min(last_idx)];
+                                            }
                                         } else {
-                                            (pixel_x as f32 + 0.5 - ramp.corner.0) / ramp.scale
+                                            for (i, pixel) in unmasked_pixels.iter_mut().enumerate()
+                                            {
+                                                let px = base_x + i as u32;
+                                                let x = px as f32 + 0.5 - corner_x;
+                                                let offset = (x - start_x) * axis_x + y_term;
+                                                let step = ((offset - first) * steps_per) as usize;
+                                                let c = rgba[step.min(last_idx)];
+                                                if c[3] == 255 {
+                                                    *pixel = c;
+                                                } else if c[3] != 0 {
+                                                    blend_rgba(
+                                                        pixel,
+                                                        Color {
+                                                            red: c[0],
+                                                            green: c[1],
+                                                            blue: c[2],
+                                                            alpha: c[3],
+                                                        },
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                    let base_x = unmasked.start;
+                                    for (i, pixel) in unmasked_pixels.iter_mut().enumerate() {
+                                        let px = base_x + i as u32;
+                                        let x = if unit_scale {
+                                            px as f32 + 0.5 - ramp.corner.0
+                                        } else {
+                                            (px as f32 + 0.5 - ramp.corner.0) / ramp.scale
                                         };
                                         let offset = (x - start.0) * axis.0 + y_term;
                                         let step = ((offset - first) * steps_per) as usize;
-                                        let color = colors
-                                            .get(step)
-                                            .copied()
-                                            .flatten()
-                                            .unwrap_or_else(|| ramp.sample(offset));
+                                        let color =
+                                            table.get(step).unwrap_or_else(|| ramp.sample(offset));
                                         if color.alpha == 255 {
                                             *pixel = [color.red, color.green, color.blue, 255];
                                         } else if color.alpha != 0 {
@@ -2751,28 +2841,62 @@ impl Canvas {
             };
             let start = row as usize * stride + bounds.left as usize * 4;
             let end = row as usize * stride + bounds.right as usize * 4;
-            for (column, (target, source)) in self.pixels[start..end]
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(source_row.as_chunks::<4>().0.iter())
-                .enumerate()
-            {
-                if source[3] == 0 {
-                    continue;
-                }
-                let px = bounds.left + column as u32;
-                let factor = if unmasked.contains(&px) {
-                    factor
+            let dst_pixels = self.pixels[start..end].as_chunks_mut::<4>().0;
+            let src_pixels = source_row.as_chunks::<4>().0;
+            if unmasked_all {
+                if factor == 256 {
+                    for (target, source) in dst_pixels.iter_mut().zip(src_pixels) {
+                        let alpha = u32::from(source[3]);
+                        if alpha == 0 {
+                            continue;
+                        }
+                        if alpha == 255 {
+                            *target = *source;
+                            continue;
+                        }
+                        let inverse = 255 - alpha;
+                        for (t, &s) in target.iter_mut().zip(source) {
+                            let prod = u32::from(*t) * inverse;
+                            let div = (prod + 1 + (prod >> 8)) >> 8;
+                            *t = (u32::from(s) + div).min(255) as u8;
+                        }
+                    }
                 } else {
-                    let center = (px as f32 + 0.5, row as f32 + 0.5);
-                    (factor as f32 * mask_coverage(&self.masks, center)).round() as u32
-                };
-                let alpha = (u32::from(source[3]) * factor) >> 8;
-                let inverse = 255 - alpha;
-                for (target, source) in target.iter_mut().zip(source) {
-                    let faded = (u32::from(*source) * factor) >> 8;
-                    *target = (faded + u32::from(*target) * inverse / 255).min(255) as u8;
+                    for (target, source) in dst_pixels.iter_mut().zip(src_pixels) {
+                        if source[3] == 0 {
+                            continue;
+                        }
+                        let alpha = (u32::from(source[3]) * factor) >> 8;
+                        let inverse = 255 - alpha;
+                        for (t, &s) in target.iter_mut().zip(source) {
+                            let faded = (u32::from(s) * factor) >> 8;
+                            let prod = u32::from(*t) * inverse;
+                            let div = (prod + 1 + (prod >> 8)) >> 8;
+                            *t = (faded + div).min(255) as u8;
+                        }
+                    }
+                }
+            } else {
+                for (column, (target, source)) in dst_pixels.iter_mut().zip(src_pixels).enumerate()
+                {
+                    if source[3] == 0 {
+                        continue;
+                    }
+                    let px = bounds.left + column as u32;
+                    let factor = if unmasked.contains(&px) {
+                        factor
+                    } else {
+                        let center = (px as f32 + 0.5, row as f32 + 0.5);
+                        (factor as f32 * mask_coverage(&self.masks, center)).round() as u32
+                    };
+                    let alpha = (u32::from(source[3]) * factor) >> 8;
+                    let inverse = 255 - alpha;
+                    for (t, &s) in target.iter_mut().zip(source) {
+                        let faded = (u32::from(s) * factor) >> 8;
+                        let prod = u32::from(*t) * inverse;
+                        let div = (prod + 1 + (prod >> 8)) >> 8;
+                        *t = (faded + div).min(255) as u8;
+                    }
                 }
             }
         }
@@ -4440,10 +4564,12 @@ struct Ramp {
 }
 
 // a ramp's colors at even steps between its first and last stop, each as at its step's middle,
-// or none where a stop falls inside the step and the color is worked out exactly
+// with valid empty when no stop falls strictly inside any step
 struct RampTable {
     steps_per_offset: f32,
-    colors: Box<[Option<Color>]>,
+    rgba: Box<[[u8; 4]]>,
+    valid: Box<[u8]>,
+    all_opaque: bool,
 }
 
 impl RampTable {
@@ -4459,19 +4585,47 @@ impl RampTable {
             return None;
         }
         let steps_per_offset = count / span;
-        let colors = (0..count as usize)
-            .map(|step| {
-                let (low, high) = (
-                    first + step as f32 / steps_per_offset,
-                    first + (step + 1) as f32 / steps_per_offset,
-                );
-                let inside = ramp.stops.iter().any(|stop| low < stop.0 && stop.0 < high);
-                (!inside).then(|| ramp.sample(first + (step as f32 + 0.5) / steps_per_offset))
-            })
-            .collect();
+        let n = count as usize;
+        let mut rgba = Vec::with_capacity(n);
+        let mut valid_flags = Vec::new();
+        let mut all_opaque = true;
+        for step in 0..n {
+            let (low, high) = (
+                first + step as f32 / steps_per_offset,
+                first + (step + 1) as f32 / steps_per_offset,
+            );
+            let inside = ramp.stops.iter().any(|stop| low < stop.0 && stop.0 < high);
+            if inside {
+                if valid_flags.is_empty() {
+                    valid_flags.resize(n, 1_u8);
+                }
+                valid_flags[step] = 0;
+                rgba.push([0, 0, 0, 0]);
+            } else {
+                let c = ramp.sample(first + (step as f32 + 0.5) / steps_per_offset);
+                all_opaque &= c.alpha == 255;
+                rgba.push([c.red, c.green, c.blue, c.alpha]);
+            }
+        }
         Some(Self {
             steps_per_offset,
-            colors,
+            rgba: rgba.into_boxed_slice(),
+            valid: valid_flags.into_boxed_slice(),
+            all_opaque,
+        })
+    }
+
+    #[inline(always)]
+    fn get(&self, step: usize) -> Option<Color> {
+        let c = *self.rgba.get(step)?;
+        if !self.valid.is_empty() && self.valid[step] == 0 {
+            return None;
+        }
+        Some(Color {
+            red: c[0],
+            green: c[1],
+            blue: c[2],
+            alpha: c[3],
         })
     }
 }
@@ -4571,12 +4725,7 @@ impl Ramp {
             at_or_after_last
         } else if let Some(table) = table {
             let step = ((offset - first) * table.steps_per_offset) as usize;
-            table
-                .colors
-                .get(step)
-                .copied()
-                .flatten()
-                .unwrap_or_else(|| self.sample(offset))
+            table.get(step).unwrap_or_else(|| self.sample(offset))
         } else {
             self.sample(offset)
         }
@@ -4603,12 +4752,7 @@ impl Ramp {
         match table {
             Some(table) if (first..last).contains(&offset) => {
                 let step = ((offset - first) * table.steps_per_offset) as usize;
-                table
-                    .colors
-                    .get(step)
-                    .copied()
-                    .flatten()
-                    .unwrap_or_else(|| self.sample(offset))
+                table.get(step).unwrap_or_else(|| self.sample(offset))
             }
             _ => self.sample(offset),
         }
@@ -9811,12 +9955,13 @@ fn paint_prose_selection(
             } else {
                 run.font_size.max(1.0)
             };
-            // the highlight spans from the first selected glyph to the last
-            let prefix_width = width_within_run(run, selected_start, &fonts);
-            let end_width = width_within_run(run, selected_end, &fonts);
-            let selected_width = (end_width - prefix_width).max(0.0);
+            // the highlight spans the visual cluster range, reversing on rtl runs and keeping
+            // ligated indic syllables atomic
+            let (vis_left, vis_right) =
+                crate::layout::run_selection_span(run, selected_start, selected_end, &fonts);
+            let selected_width = (vis_right - vis_left).max(0.0);
             let area = Rect {
-                x: run.x + offset.0 + prefix_width,
+                x: run.x + offset.0 + vis_left,
                 y: run.y + offset.1,
                 width: selected_width,
                 height,
@@ -9903,6 +10048,35 @@ fn paint_control_selection(
     if layout_box.control_text_origin.is_none() || start == end {
         return;
     }
+    let fonts = crate::font::active_fonts();
+    let has_offsets = layout_box.text.iter().any(|r| r.source_len > 0);
+    if has_offsets {
+        for run in &layout_box.text {
+            let run_start = run.node_offset;
+            let run_end = run_start + run.source_len;
+            let selected_start = start.max(run_start);
+            let selected_end = end.min(run_end);
+            if selected_start >= selected_end {
+                continue;
+            }
+            let (from, to) = crate::layout::run_selection_span(
+                run,
+                selected_start - run_start,
+                selected_end - run_start,
+                &fonts,
+            );
+            fill_rect_optional(
+                canvas,
+                run.x + offset.0 + from,
+                run.y + offset.1,
+                (to - from).max(0.0),
+                run.font_size.max(1.0),
+                layout_box.selection.unwrap_or(SELECTION_BACKGROUND),
+                clip,
+            );
+        }
+        return;
+    }
     for (line_index, (line_start, line_end)) in control_line_ranges(value, &layout_box.text)
         .iter()
         .enumerate()
@@ -9915,10 +10089,12 @@ fn paint_control_selection(
         if selected_start >= selected_end {
             continue;
         }
-        let selected_start_char = utf16_char_offset(&run.text, selected_start - line_start);
-        let selected_end_char = utf16_char_offset(&run.text, selected_end - line_start);
-        let from = width_of_characters(run, selected_start_char);
-        let to = width_of_characters(run, selected_end_char);
+        let (from, to) = crate::layout::run_selection_span(
+            run,
+            selected_start - line_start,
+            selected_end - line_start,
+            &fonts,
+        );
         fill_rect_optional(
             canvas,
             run.x + offset.0 + from,
@@ -9981,6 +10157,25 @@ fn control_line_ranges(value: &str, lines: &[TextRun]) -> Vec<(usize, usize)> {
 }
 
 fn control_text_position(layout_box: &LayoutBox, value: &str, offset: usize) -> Option<(f32, f32)> {
+    let fonts = crate::font::active_fonts();
+    if layout_box.text.iter().any(|r| r.source_len > 0) {
+        let hit = layout_box
+            .text
+            .iter()
+            .find(|r| offset >= r.node_offset && offset < r.node_offset + r.source_len)
+            .or_else(|| {
+                layout_box
+                    .text
+                    .iter()
+                    .find(|r| offset >= r.node_offset && offset <= r.node_offset + r.source_len)
+            })
+            .or_else(|| layout_box.text.last())?;
+        let local = offset.saturating_sub(hit.node_offset).min(hit.source_len);
+        return Some((
+            hit.x + crate::layout::run_caret_x(hit, local, &fonts),
+            hit.y,
+        ));
+    }
     let ranges = control_line_ranges(value, &layout_box.text);
     let mut line_index = ranges.len().saturating_sub(1);
     for (index, (_, line_end)) in ranges.iter().enumerate() {
@@ -9992,8 +10187,10 @@ fn control_text_position(layout_box: &LayoutBox, value: &str, offset: usize) -> 
     let (line_start, line_end) = ranges.get(line_index).copied()?;
     let run = layout_box.text.get(line_index)?;
     let line_offset = offset.saturating_sub(line_start).min(line_end - line_start);
-    let character_offset = utf16_char_offset(&run.text, line_offset);
-    Some((run.x + width_of_characters(run, character_offset), run.y))
+    Some((
+        run.x + crate::layout::run_caret_x(run, line_offset, &fonts),
+        run.y,
+    ))
 }
 
 // the width of a run's first characters as the font draws them
@@ -12832,6 +13029,7 @@ mod tests {
                 end: 2,
                 continued: false,
             }],
+            fonts: None,
         };
 
         let canvas = paint(&document);
@@ -13541,6 +13739,7 @@ mod tests {
             },
             images: Vec::new(),
             prose_selections: Vec::new(),
+            fonts: None,
         };
         let canvas = paint(&document);
         assert!(canvas.non_background_pixels() > 0);
@@ -13717,6 +13916,7 @@ mod tests {
             },
             images: Vec::new(),
             prose_selections: Vec::new(),
+            fonts: None,
         };
         let canvas = paint(&document);
         let selection_index = ((20 * canvas.width() + 9) * 4) as usize;

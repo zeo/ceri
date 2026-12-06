@@ -3,7 +3,10 @@
 
 use crate::dom::{Document, NodeId};
 use crate::layout::{LayoutDocument, TextRun};
-use crate::text::{next_word_boundary, previous_word_boundary, word_at};
+use crate::text::{
+    next_grapheme_boundary, next_word_boundary, previous_grapheme_boundary, previous_word_boundary,
+    word_at,
+};
 
 struct Segment {
     start: usize,
@@ -86,15 +89,9 @@ impl ProseText {
     pub(crate) fn step_character(&self, position: usize, forward: bool) -> usize {
         let index = self.index_of(position);
         let next = if forward {
-            let wide = index + 1 < self.units.len()
-                && is_high_surrogate(self.units[index])
-                && is_low_surrogate(self.units[index + 1]);
-            (index + if wide { 2 } else { 1 }).min(self.units.len())
+            next_grapheme_boundary(&self.units, index)
         } else {
-            let wide = index >= 2
-                && is_low_surrogate(self.units[index - 1])
-                && is_high_surrogate(self.units[index - 2]);
-            index.saturating_sub(if wide { 2 } else { 1 })
+            previous_grapheme_boundary(&self.units, index)
         };
         self.position_at(next)
     }
@@ -202,12 +199,4 @@ pub(crate) fn word_around(
         .collect::<Vec<_>>();
     let (start, end) = word_at(&units, offset);
     Some((node_start + start, node_start + end))
-}
-
-fn is_high_surrogate(unit: u16) -> bool {
-    (0xd800..0xdc00).contains(&unit)
-}
-
-fn is_low_surrogate(unit: u16) -> bool {
-    (0xdc00..0xe000).contains(&unit)
 }

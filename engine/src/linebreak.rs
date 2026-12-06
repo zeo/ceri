@@ -375,6 +375,261 @@ fn decide(pair: Pair) -> Option<Break> {
     Some(Break::Allowed)
 }
 
+// strips invisible soft hyphens so unbroken runs measure and paint without them
+pub(crate) fn strip_soft_hyphens(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains('\u{00AD}') {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    std::borrow::Cow::Owned(text.chars().filter(|&ch| ch != '\u{00AD}').collect())
+}
+
+fn is_combining_or_extend(ch: char) -> bool {
+    let cp = ch as u32;
+    matches!(
+        cp,
+        0x0300..=0x036F
+            | 0x0483..=0x0489
+            | 0x0591..=0x05BD
+            | 0x05BF
+            | 0x05C1..=0x05C2
+            | 0x05C4..=0x05C5
+            | 0x05C7
+            | 0x0610..=0x061A
+            | 0x064B..=0x065F
+            | 0x0670
+            | 0x06D6..=0x06DC
+            | 0x06DF..=0x06E4
+            | 0x06E7..=0x06E8
+            | 0x06EA..=0x06ED
+            | 0x0900..=0x0903
+            | 0x093A..=0x094F
+            | 0x0951..=0x0957
+            | 0x0962..=0x0963
+            | 0x0981..=0x0983
+            | 0x09BC..=0x09CD
+            | 0x09D7
+            | 0x0A01..=0x0A03
+            | 0x0A3C..=0x0A51
+            | 0x0A81..=0x0A83
+            | 0x0ABC..=0x0ACD
+            | 0x0B01..=0x0B03
+            | 0x0B3C..=0x0B4D
+            | 0x0B82..=0x0BCD
+            | 0x0C00..=0x0C04
+            | 0x0C3C..=0x0C4D
+            | 0x0C81..=0x0C83
+            | 0x0CBC..=0x0CCD
+            | 0x0D00..=0x0D03
+            | 0x0D3B..=0x0D4D
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x200C..=0x200D
+            | 0x20D0..=0x20FF
+            | 0xFE00..=0xFE0F
+            | 0xFE20..=0xFE2F
+            | 0x1F3FB..=0x1F3FF
+            | 0xE0100..=0xE01EF
+    ) || matches!(line_break_class(ch), CM | Zwj)
+}
+
+fn is_indic_virama(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x094D | 0x09CD | 0x0A4D | 0x0ACD | 0x0B4D | 0x0BCD | 0x0C4D | 0x0CCD | 0x0D4D
+    )
+}
+
+fn is_indic_consonant(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x0915..=0x0939 | 0x0958..=0x095F | 0x0995..=0x09B9 | 0x0A15..=0x0A39
+    )
+}
+
+// returns byte end offsets of grapheme clusters in `text`, keeping combining marks, indic virama
+// conjuncts, zwj sequences, and regional indicator pairs intact
+pub(crate) fn grapheme_boundaries(text: &str) -> Vec<usize> {
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    if chars.is_empty() {
+        return Vec::new();
+    }
+    let mut ends = Vec::with_capacity(chars.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let mut j = i + 1;
+        let first = chars[i].1;
+        if (0x1F1E6..=0x1F1FF).contains(&(first as u32))
+            && j < chars.len()
+            && (0x1F1E6..=0x1F1FF).contains(&(chars[j].1 as u32))
+        {
+            j += 1;
+        }
+        while j < chars.len() {
+            let prev = chars[j - 1].1;
+            let cur = chars[j].1;
+            if is_combining_or_extend(cur)
+                || prev == '\u{200D}'
+                || (is_indic_virama(prev) && is_indic_consonant(cur))
+                || (prev == '\r' && cur == '\n')
+            {
+                j += 1;
+            } else {
+                break;
+            }
+        }
+        let end = chars.get(j).map_or(text.len(), |&(b, _)| b);
+        ends.push(end);
+        i = j;
+    }
+    ends
+}
+
+fn is_ascii_vowel(b: u8) -> bool {
+    matches!(b, b'a' | b'e' | b'i' | b'o' | b'u' | b'y')
+}
+
+fn is_onset_pair(a: u8, b: u8) -> bool {
+    matches!(
+        (a, b),
+        (b'b', b'l' | b'r')
+            | (b'c', b'h' | b'k' | b'l' | b'r')
+            | (b'd', b'r')
+            | (b'f', b'l' | b'r')
+            | (b'g', b'h' | b'l' | b'r')
+            | (b'p', b'h' | b'l' | b'r')
+            | (b'q', b'u')
+            | (
+                b's',
+                b'c' | b'h' | b'k' | b'l' | b'm' | b'n' | b'p' | b't' | b'w'
+            )
+            | (b't', b'h' | b'r' | b'w')
+            | (b'w', b'h' | b'r')
+    )
+}
+
+// returns sorted byte offsets inside `word` where a hyphenation break may occur; explicit
+// u+00ad soft hyphens take priority per css text 3, with english syllable boundaries under auto
+pub(crate) fn hyphenation_points(word: &str, auto: bool) -> Vec<usize> {
+    if word.contains('\u{00AD}') {
+        let mut points = Vec::new();
+        for (idx, ch) in word.char_indices() {
+            if ch == '\u{00AD}' {
+                let after = idx + ch.len_utf8();
+                let before_visible = word[..idx].chars().any(|c| c != '\u{00AD}');
+                let after_visible = word[after..].chars().any(|c| c != '\u{00AD}');
+                if before_visible && after_visible {
+                    points.push(after);
+                }
+            }
+        }
+        return points;
+    }
+    if !auto {
+        return Vec::new();
+    }
+    let bytes = word.as_bytes();
+    let mut start = 0;
+    while start < bytes.len() && !bytes[start].is_ascii_alphabetic() {
+        start += 1;
+    }
+    let mut end = bytes.len();
+    while end > start && !bytes[end - 1].is_ascii_alphabetic() {
+        end -= 1;
+    }
+    let len = end - start;
+    if len < 5 || !bytes[start..end].iter().all(u8::is_ascii_alphabetic) {
+        return Vec::new();
+    }
+    let lower: Vec<u8> = bytes[start..end]
+        .iter()
+        .map(u8::to_ascii_lowercase)
+        .collect();
+    let mut cuts = vec![false; len];
+
+    // common morphological prefixes and suffixes
+    const PREFIXES: &[&[u8]] = &[
+        b"counter", b"super", b"inter", b"extra", b"hyper", b"micro", b"multi", b"trans", b"ultra",
+        b"under", b"over", b"anti", b"auto", b"semi", b"post", b"non", b"pre", b"dis", b"sub",
+        b"un", b"re",
+    ];
+    for prefix in PREFIXES {
+        let p = prefix.len();
+        if len >= p + 3 && lower.starts_with(prefix) {
+            cuts[p] = true;
+            break;
+        }
+    }
+    const SUFFIXES: &[&[u8]] = &[
+        b"graphy", b"tion", b"sion", b"ment", b"ness", b"able", b"ible", b"logy", b"less", b"ful",
+        b"ing", b"ize", b"ise", b"ity", b"ous", b"ive", b"phy", b"est", b"ly",
+    ];
+    for suffix in SUFFIXES {
+        let s = suffix.len();
+        if len >= s + 3 && lower.ends_with(suffix) {
+            cuts[len - s] = true;
+            break;
+        }
+    }
+
+    // locate vowel nuclei and place syllable breaks across inter-vocalic consonant runs
+    let mut i = 0;
+    while i < len {
+        while i < len && !is_ascii_vowel(lower[i]) {
+            i += 1;
+        }
+        while i < len && is_ascii_vowel(lower[i]) {
+            i += 1;
+        }
+        let cons_start = i;
+        while i < len && !is_ascii_vowel(lower[i]) {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        let cons_len = i - cons_start;
+        // do not split right before a silent final 'e'
+        if i == len - 1 && lower[i] == b'e' {
+            continue;
+        }
+        let cut = match cons_len {
+            0 => None,
+            1 => {
+                // v-cv when vowel before is not short lone starter or follows prefix
+                Some(cons_start)
+            }
+            2 => {
+                let (c0, c1) = (lower[cons_start], lower[cons_start + 1]);
+                if is_onset_pair(c0, c1) && cons_start >= 2 {
+                    Some(cons_start)
+                } else {
+                    Some(cons_start + 1)
+                }
+            }
+            _ => {
+                let (c1, c2) = (lower[i - 2], lower[i - 1]);
+                if is_onset_pair(c1, c2) {
+                    Some(i - 2)
+                } else {
+                    Some(cons_start + 1)
+                }
+            }
+        };
+        if let Some(pos) = cut {
+            cuts[pos] = true;
+        }
+    }
+
+    // enforce css hyphenate-limit-chars minimum of 2 characters before and after a break
+    let mut points = Vec::new();
+    for (pos, &allowed) in cuts.iter().enumerate() {
+        if allowed && pos >= 2 && len - pos >= 2 {
+            points.push(start + pos);
+        }
+    }
+    points
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

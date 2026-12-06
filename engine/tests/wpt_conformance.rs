@@ -1,8 +1,8 @@
 // self-contained wpt-style css and dom conformance suite exercising the public engine pipeline
 
 use ceri_engine::{
-    Browser, Canvas, Document, EngineHost, InputEvent, LayoutDocument, ResourceBundle, Size,
-    Stylesheet, layout,
+    Browser, Canvas, Document, EngineHost, InputEvent, KeyModifiers, LayoutDocument, PointerButton,
+    ResourceBundle, Size, Stylesheet, layout,
 };
 use std::sync::Arc;
 
@@ -6261,5 +6261,1589 @@ mod overflow_rounded_positioned_clip {
         assert_eq!(&pixel_at(&canvas, 90, 45)[..3], &[255, 0, 0]);
         assert_eq!(&pixel_at(&canvas, 90, 175)[..3], &[255, 0, 0]);
         assert_eq!(text_of(&mut host, "out"), "BODY,BODY,tall,tall");
+    }
+}
+
+mod subgrid_and_orthogonal_writing_modes {
+    use super::*;
+
+    #[test]
+    fn subgrid_implicit_track_bridging_positive_and_negative_lines() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #g1 {
+                display: grid;
+                grid-template-columns: [a] 60px [b] 60px [c];
+                grid-auto-columns: 40px;
+                column-gap: 10px;
+                width: 300px;
+            }
+            #sg1 {
+                grid-column: 2 / span 3;
+                display: grid;
+                grid-template-columns: subgrid;
+            }
+            #g2 {
+                display: grid;
+                grid-template-columns: [e1] 50px [e2] 50px [e3];
+                grid-auto-columns: 30px;
+                column-gap: 10px;
+                width: 300px;
+            }
+            #sg2 {
+                grid-column: -4 / span 3;
+                display: grid;
+                grid-template-columns: subgrid;
+            }
+            #named { grid-column: e1 / e2; }
+            .box { height: 20px; }
+        </style></head><body>
+            <div id="g1">
+                <div id="sg1">
+                    <div id="i1" class="box"></div>
+                    <div id="i2" class="box"></div>
+                    <div id="i3" class="box"></div>
+                </div>
+            </div>
+            <div id="g2">
+                <div id="sg2">
+                    <div id="neg" class="box" style="grid-column: 1;"></div>
+                    <div id="named" class="box"></div>
+                </div>
+            </div>
+            <div id="out"></div>
+            <script>
+                const r = id => {
+                    const b = document.getElementById(id).getBoundingClientRect();
+                    return `${Math.round(b.left)}:${Math.round(b.width)}`;
+                };
+                document.getElementById("out").textContent = [
+                    r("sg1"), r("i1"), r("i2"), r("i3"), r("sg2"), r("neg"), r("named")
+                ].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // g1 tracks: 60 (0..60), 60 (70..130), 40 (140..180), 40 (190..230); sg1 spans 2..5 => 70..230 (w=160)
+        // g2 shift=1: implicit 30 (0..30), e1..e2 50 (40..90), e2..e3 50 (100..150); sg2 spans 0..3 => 0..150
+        assert_eq!(
+            text_of(&mut host, "out"),
+            "70:160,70:60,140:40,190:40,0:150,0:30,40:50"
+        );
+    }
+
+    #[test]
+    fn subgrid_indefinite_span_from_explicit_line_names() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #parent {
+                display: grid;
+                grid-template-columns: 50px 70px 90px;
+                column-gap: 10px;
+                width: 300px;
+            }
+            #sub {
+                display: grid;
+                grid-template-columns: subgrid [a] [b] [c];
+            }
+            #left { grid-column: a / b; height: 20px; }
+            #right { grid-column: b / c; height: 20px; }
+        </style></head><body>
+            <div id="parent">
+                <div id="sub">
+                    <div id="left"></div>
+                    <div id="right"></div>
+                </div>
+            </div>
+            <div id="out"></div>
+            <script>
+                const r = id => {
+                    const b = document.getElementById(id).getBoundingClientRect();
+                    return `${Math.round(b.left)}:${Math.round(b.width)}`;
+                };
+                document.getElementById("out").textContent = [r("sub"), r("left"), r("right")].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // 3 explicit line names => span 2 => tracks 50 + 10 + 70 = 130
+        assert_eq!(text_of(&mut host, "out"), "0:130,0:50,60:70");
+    }
+
+    #[test]
+    fn subgrid_nested_three_level_intrinsic_track_sizing() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #root {
+                display: grid;
+                grid-template-columns: auto auto;
+                column-gap: 10px;
+                width: max-content;
+            }
+            #lvl1 {
+                grid-column: 1 / span 2;
+                display: grid;
+                grid-template-columns: subgrid;
+                margin: 0 4px;
+                padding: 0 6px;
+            }
+            #lvl2 {
+                grid-column: 1 / span 2;
+                display: grid;
+                grid-template-columns: subgrid;
+                padding: 0 5px;
+            }
+            #leaf1 { width: 80px; height: 20px; }
+            #leaf2 { width: 110px; height: 20px; }
+        </style></head><body>
+            <div id="root">
+                <div id="lvl1">
+                    <div id="lvl2">
+                        <div id="leaf1"></div>
+                        <div id="leaf2"></div>
+                    </div>
+                </div>
+            </div>
+            <div id="out"></div>
+            <script>
+                const r = id => {
+                    const b = document.getElementById(id).getBoundingClientRect();
+                    return `${Math.round(b.left)}:${Math.round(b.width)}`;
+                };
+                document.getElementById("out").textContent = [
+                    r("root"), r("lvl1"), r("lvl2"), r("leaf1"), r("leaf2")
+                ].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // outer edges = 4+6+5 = 15 on each side; col0 = 15+80 = 95, col1 = 110+15 = 125; total = 95+10+125 = 230
+        assert_eq!(
+            text_of(&mut host, "out"),
+            "0:230,4:222,10:210,15:80,105:110"
+        );
+    }
+
+    #[test]
+    fn subgrid_nested_gap_overrides_single_and_multi_level() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #root {
+                display: grid;
+                grid-template-columns: auto auto;
+                column-gap: 10px;
+                width: max-content;
+            }
+            #outer_sub {
+                grid-column: 1 / span 2;
+                grid-row: 1;
+                display: grid;
+                grid-template-columns: subgrid;
+                column-gap: 30px;
+            }
+            #inner_sub {
+                grid-column: 1 / span 2;
+                display: grid;
+                grid-template-columns: subgrid;
+                column-gap: 0px;
+            }
+            #inherit_sub {
+                grid-column: 1 / span 2;
+                grid-row: 2;
+                display: grid;
+                grid-template-columns: subgrid;
+                column-gap: normal;
+            }
+            .w60 { width: 60px; height: 20px; }
+            .w40 { width: 40px; height: 20px; }
+        </style></head><body>
+            <div id="root">
+                <div id="outer_sub">
+                    <div id="inner_sub">
+                        <div id="in1" class="w60"></div>
+                        <div id="in2" class="w60"></div>
+                    </div>
+                </div>
+                <div id="inherit_sub">
+                    <div id="ih1" class="w40"></div>
+                    <div id="ih2" class="w40"></div>
+                </div>
+            </div>
+            <div id="out"></div>
+            <script>
+                const r = id => {
+                    const b = document.getElementById(id).getBoundingClientRect();
+                    return `${Math.round(b.left)}:${Math.round(b.width)}`;
+                };
+                const gapIn = Math.round(
+                    document.getElementById("in2").getBoundingClientRect().left
+                    - document.getElementById("in1").getBoundingClientRect().right
+                );
+                const gapIh = Math.round(
+                    document.getElementById("ih2").getBoundingClientRect().left
+                    - document.getElementById("ih1").getBoundingClientRect().right
+                );
+                document.getElementById("out").textContent = [
+                    r("root"), r("in1"), r("in2"), r("ih1"), r("ih2"), gapIn, gapIh
+                ].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // inner_sub gap=0 vs root gap=10 => half_diff=-5 on each internal edge
+        // in1 contributes 60-5=55, in2 contributes 60-5=55 (total root = 55+10+55=120)
+        // in1 gets [0..60], in2 gets [60..120] => gap=0; inherit_sub gets [0..55], [65..120] => gap=10
+        assert_eq!(
+            text_of(&mut host, "out"),
+            "0:120,0:60,60:60,0:40,65:40,0,25"
+        );
+    }
+
+    #[test]
+    fn subgrid_row_only_containing_nested_col_subgrid_intrinsic_width() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #outer {
+                display: grid;
+                grid-template-columns: auto;
+                grid-template-rows: auto auto;
+                width: max-content;
+            }
+            #row_sub {
+                grid-row: 1 / span 2;
+                display: grid;
+                grid-template-rows: subgrid;
+                grid-template-columns: auto auto;
+                column-gap: 10px;
+            }
+            #col_sub {
+                grid-column: 1 / span 2;
+                display: grid;
+                grid-template-columns: subgrid;
+            }
+            #a { width: 70px; height: 24px; }
+            #b { width: 90px; height: 24px; }
+        </style></head><body>
+            <div id="outer">
+                <div id="row_sub">
+                    <div id="col_sub">
+                        <div id="a"></div>
+                        <div id="b"></div>
+                    </div>
+                </div>
+            </div>
+            <div id="out"></div>
+            <script>
+                const w = id => Math.round(document.getElementById(id).getBoundingClientRect().width);
+                const l = id => Math.round(document.getElementById(id).getBoundingClientRect().left);
+                document.getElementById("out").textContent = [
+                    w("outer"), w("row_sub"), l("a"), w("a"), l("b"), w("b")
+                ].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "170,170,0,70,80,90");
+    }
+
+    #[test]
+    fn subgrid_clamping_overflow_items_and_mixed_row_col_subgrids() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #parent {
+                display: grid;
+                grid-template-columns: 60px 80px;
+                grid-template-rows: 30px 30px;
+                gap: 10px;
+                width: 200px;
+            }
+            #sub {
+                grid-column: 1 / 3;
+                grid-row: 1 / 3;
+                display: grid;
+                grid-template-columns: subgrid;
+                grid-template-rows: subgrid;
+            }
+            #hi { grid-column: 6; grid-row: 1; }
+            #lo { grid-column: -6; grid-row: 2; }
+            #ov { grid-column: 1 / span 5; grid-row: 2; }
+        </style></head><body>
+            <div id="parent">
+                <div id="sub">
+                    <div id="hi"></div>
+                    <div id="lo"></div>
+                    <div id="ov"></div>
+                </div>
+            </div>
+            <div id="out"></div>
+            <script>
+                const r = id => {
+                    const b = document.getElementById(id).getBoundingClientRect();
+                    return `${Math.round(b.left)}:${Math.round(b.width)}:${Math.round(b.top)}`;
+                };
+                document.getElementById("out").textContent = [r("sub"), r("hi"), r("lo"), r("ov")].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // hi clamps to track 1 (70..150, w=80), lo clamps to track 0 (0..60, w=60), ov clamps to 0..150 (w=150)
+        assert_eq!(
+            text_of(&mut host, "out"),
+            "0:150:0,70:80:0,0:60:40,0:150:40"
+        );
+    }
+
+    #[test]
+    fn orthogonal_vertical_child_in_horizontal_row_flex_definite_and_auto_height() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            .flex { display: flex; width: 360px; font: 16px/20px sans-serif; }
+            #short { height: 60px; }
+            #tall { height: 240px; }
+            .vert { writing-mode: vertical-rl; }
+            .sib { width: 40px; height: 20px; flex: none; }
+        </style></head><body>
+            <div id="short" class="flex">
+                <div id="v_short" class="vert">one two three four five six seven eight</div>
+                <div id="s_short" class="sib"></div>
+            </div>
+            <div id="tall" class="flex">
+                <div id="v_tall" class="vert">one two three four five six seven eight</div>
+                <div id="s_tall" class="sib"></div>
+            </div>
+            <div id="out"></div>
+            <script>
+                const r = id => document.getElementById(id).getBoundingClientRect();
+                const vs = r("v_short"), ss = r("s_short"), vt = r("v_tall"), st = r("s_tall");
+                document.getElementById("out").textContent = [
+                    vs.width > vt.width,
+                    vs.width >= 40,
+                    Math.round(ss.left) >= Math.round(vs.right),
+                    Math.round(st.left) >= Math.round(vt.right)
+                ].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "true,true,true,true");
+    }
+
+    #[test]
+    fn orthogonal_vertical_child_in_horizontal_column_flex_non_stretch() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #col {
+                display: flex;
+                flex-direction: column;
+                align-items: flex-start;
+                width: 300px;
+                font: 16px/20px sans-serif;
+            }
+            #v_start { writing-mode: vertical-rl; height: 80px; }
+            #v_stretch { writing-mode: vertical-rl; height: 80px; align-self: stretch; }
+        </style></head><body>
+            <div id="col">
+                <div id="v_start">hello</div>
+                <div id="v_stretch">hello</div>
+            </div>
+            <div id="out"></div>
+            <script>
+                const ws = Math.round(document.getElementById("v_start").getBoundingClientRect().width);
+                const wt = Math.round(document.getElementById("v_stretch").getBoundingClientRect().width);
+                document.getElementById("out").textContent = `${ws < 100},${wt}`;
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "true,300");
+    }
+
+    #[test]
+    fn orthogonal_vertical_child_in_horizontal_grid_definite_row_track() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            .grid {
+                display: grid;
+                grid-template-columns: auto 40px;
+                width: 360px;
+                font: 16px/20px sans-serif;
+            }
+            #g_short { grid-template-rows: 60px; }
+            #g_tall { grid-template-rows: 240px; }
+            .vert { writing-mode: vertical-rl; }
+        </style></head><body>
+            <div id="g_short" class="grid">
+                <div id="v1" class="vert">alpha beta gamma delta epsilon zeta</div>
+                <div id="b1"></div>
+            </div>
+            <div id="g_tall" class="grid">
+                <div id="v2" class="vert">alpha beta gamma delta epsilon zeta</div>
+                <div id="b2"></div>
+            </div>
+            <div id="out"></div>
+            <script>
+                const r = id => document.getElementById(id).getBoundingClientRect();
+                const v1 = r("v1"), b1 = r("b1"), v2 = r("v2"), b2 = r("b2");
+                document.getElementById("out").textContent = [
+                    v1.width > v2.width,
+                    Math.round(b1.left) >= Math.round(v1.right),
+                    Math.round(b2.left) >= Math.round(v2.right),
+                    Math.round(v1.height) <= 60
+                ].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "true,true,true,true");
+    }
+
+    #[test]
+    fn orthogonal_horizontal_child_in_vertical_flex_and_vertical_grid() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #vgrid {
+                writing-mode: vertical-rl;
+                display: grid;
+                grid-template-rows: 90px;
+                grid-template-columns: auto;
+                height: 220px;
+                font: 16px/20px sans-serif;
+            }
+            #h_in_vgrid { writing-mode: horizontal-tb; }
+            #vflex {
+                writing-mode: vertical-rl;
+                display: flex;
+                height: 180px;
+                font: 16px/20px sans-serif;
+            }
+            #h_fixed { writing-mode: horizontal-tb; width: 80px; }
+            #h_auto { writing-mode: horizontal-tb; }
+        </style></head><body>
+            <div id="vgrid">
+                <div id="h_in_vgrid">one two three four five six seven eight</div>
+            </div>
+            <div id="vflex">
+                <div id="h_fixed">one two three four five</div>
+                <div id="h_auto">hi</div>
+            </div>
+            <div id="out"></div>
+            <script>
+                const r = id => document.getElementById(id).getBoundingClientRect();
+                const hg = r("h_in_vgrid"), hf = r("h_fixed"), ha = r("h_auto");
+                document.getElementById("out").textContent = [
+                    Math.round(hg.width),
+                    hg.height >= 40,
+                    Math.round(hf.width),
+                    hf.height >= 40,
+                    ha.width < 120
+                ].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "90,true,80,true,true");
+    }
+}
+
+mod text_wrap_hyphens_and_anywhere {
+    use super::*;
+    use synth_ttf::build;
+
+    fn mono_latin_ttf() -> Vec<u8> {
+        let mut cmap = Vec::new();
+        let mut glyphs = vec![(500_u16, None)];
+        let chars: Vec<char> = (' '..='~').collect();
+        for (idx, ch) in chars.into_iter().enumerate() {
+            let gid = (idx + 1) as u16;
+            cmap.push((ch as u16, gid));
+            let rect = if ch == ' ' {
+                None
+            } else if ch == '-' {
+                Some((50, 200, 450, 320))
+            } else {
+                Some((50, 0, 450, 600))
+            };
+            glyphs.push((500, rect));
+        }
+        build(&cmap, &glyphs, None, None, None)
+    }
+
+    #[test]
+    fn css_supports_text_wrap_hyphens_and_overflow_wrap() {
+        let html = r#"<!doctype html><html><head><style>
+            #at { width: 10px; }
+            @supports (text-wrap: balance) and (text-wrap: pretty) and (text-wrap-style: balance) and (hyphens: auto) and (overflow-wrap: anywhere) {
+                #at { width: 77px; }
+            }
+        </style></head><body>
+            <div id="at"></div>
+            <div id="out"></div>
+            <script>
+                const s = (p, v) => CSS.supports(p, v);
+                document.getElementById("out").textContent = [
+                    s("text-wrap", "balance"),
+                    s("text-wrap", "pretty"),
+                    s("text-wrap", "wrap balance"),
+                    s("text-wrap", "nowrap"),
+                    s("text-wrap", "bogus"),
+                    s("text-wrap-style", "balance"),
+                    s("text-wrap-style", "pretty"),
+                    s("text-wrap-style", "nowrap"),
+                    s("text-wrap-mode", "wrap"),
+                    s("hyphens", "none"),
+                    s("hyphens", "manual"),
+                    s("hyphens", "auto"),
+                    s("-webkit-hyphens", "auto"),
+                    s("hyphens", "bogus"),
+                    s("overflow-wrap", "anywhere"),
+                    s("overflow-wrap", "break-word"),
+                    Math.round(document.getElementById("at").getBoundingClientRect().width)
+                ].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        assert_eq!(
+            text_of(&mut host, "out"),
+            "true,true,true,true,false,true,true,false,true,true,true,true,true,false,true,true,77"
+        );
+    }
+
+    #[test]
+    fn text_wrap_balance_equalizes_multiline_headline_widths_and_preserves_line_count() {
+        let html = r#"<!doctype html><html><head><style>
+            @font-face { font-family: "WptMono"; src: url(/fonts/mono.ttf); }
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            .box { width: 185px; font: 20px/24px "WptMono"; }
+            #auto { text-wrap: auto; }
+            #bal { text-wrap: balance; text-align: center; }
+            #reset { text-wrap: balance; white-space: normal; }
+            span { color: #cc0000; }
+        </style></head><body>
+            <div id="auto" class="box">This is a <span>headline</span> title</div>
+            <div id="bal" class="box">This is a <span>headline</span> title</div>
+            <div id="reset" class="box">This is a <span>headline</span> title</div>
+        </body></html>"#;
+
+        let mut host = open_host_with_font(html, "/fonts/mono.ttf", mono_latin_ttf(), VIEWPORT);
+        let _ = render_frame(&mut host);
+        let layout = host.browser().layout(VIEWPORT).expect("layout");
+        let doc = host.browser().document().expect("doc");
+        let doc = doc.borrow();
+
+        let line_widths = |id: &str| -> Vec<f32> {
+            let node = doc.find_element_by_id(id).expect(id);
+            let mut rows: Vec<(f32, f32, f32)> = Vec::new();
+            for (r, _) in layout.text_runs_in(node) {
+                if let Some(row) = rows.iter_mut().find(|row| (row.0 - r.y).abs() < 1.0) {
+                    row.1 = row.1.min(r.x);
+                    row.2 = row.2.max(r.x + r.width);
+                } else {
+                    rows.push((r.y, r.x, r.x + r.width));
+                }
+            }
+            rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+            rows.into_iter().map(|(_, l, r)| r - l).collect()
+        };
+
+        let auto_w = line_widths("auto");
+        let bal_w = line_widths("bal");
+        let reset_w = line_widths("reset");
+        assert_eq!(auto_w.len(), 2, "greedy should be 2 lines: {auto_w:?}");
+        assert_eq!(bal_w.len(), 2, "balanced keeps 2 lines: {bal_w:?}");
+        let auto_spread = (auto_w[0] - auto_w[1]).abs();
+        let bal_spread = (bal_w[0] - bal_w[1]).abs();
+        assert!(
+            bal_spread < auto_spread * 0.5,
+            "balance should reduce width spread: auto={auto_w:?} ({auto_spread}) vs bal={bal_w:?} ({bal_spread})"
+        );
+        // white-space: normal resets text-wrap-style back to auto
+        assert!(
+            (reset_w[0] - auto_w[0]).abs() < 1.0 && (reset_w[1] - auto_w[1]).abs() < 1.0,
+            "white-space shorthand should reset text-wrap-style: reset={reset_w:?} auto={auto_w:?}"
+        );
+    }
+
+    #[test]
+    fn text_wrap_pretty_avoids_single_word_orphan_without_adding_lines() {
+        let html = r#"<!doctype html><html><head><style>
+            @font-face { font-family: "WptMono"; src: url(/fonts/mono.ttf); }
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            .box { width: 205px; font: 20px/24px "WptMono"; }
+            #auto { text-wrap: auto; }
+            #pretty { text-wrap: pretty; }
+        </style></head><body>
+            <div id="auto" class="box">The quick brown fox jumps over the lazy dog</div>
+            <div id="pretty" class="box">The quick brown fox jumps over the lazy dog</div>
+        </body></html>"#;
+
+        let mut host = open_host_with_font(html, "/fonts/mono.ttf", mono_latin_ttf(), VIEWPORT);
+        let _ = render_frame(&mut host);
+        let layout = host.browser().layout(VIEWPORT).expect("layout");
+        let doc = host.browser().document().expect("doc");
+        let doc = doc.borrow();
+
+        let lines_of = |id: &str| -> Vec<String> {
+            let node = doc.find_element_by_id(id).expect(id);
+            let mut rows: Vec<(f32, String)> = Vec::new();
+            for (r, text) in layout.text_runs_in(node) {
+                if let Some(row) = rows.iter_mut().find(|row| (row.0 - r.y).abs() < 1.0) {
+                    row.1.push_str(&text);
+                } else {
+                    rows.push((r.y, text));
+                }
+            }
+            rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+            rows.into_iter()
+                .map(|(_, s)| s.trim().to_string())
+                .collect()
+        };
+
+        let auto_lines = lines_of("auto");
+        let pretty_lines = lines_of("pretty");
+        assert_eq!(auto_lines.len(), 3, "auto lines: {auto_lines:?}");
+        assert_eq!(
+            pretty_lines.len(),
+            auto_lines.len(),
+            "pretty keeps same line count: {pretty_lines:?}"
+        );
+        assert_eq!(auto_lines.last().unwrap().split_whitespace().count(), 1);
+        assert!(
+            pretty_lines.last().unwrap().split_whitespace().count() >= 2,
+            "pretty should avoid 1-word orphan last line: {pretty_lines:?}"
+        );
+    }
+
+    #[test]
+    fn text_wrap_balance_respects_line_cap_and_forced_br_paragraphs() {
+        let html = r#"<!doctype html><html><head><style>
+            @font-face { font-family: "WptMono"; src: url(/fonts/mono.ttf); }
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #brbox { width: 185px; font: 20px/24px "WptMono"; text-wrap: balance; }
+            #longbox { width: 120px; font: 20px/24px "WptMono"; text-wrap: balance; }
+        </style></head><body>
+            <div id="brbox">This is a headline title<br>Another short heading line</div>
+            <div id="longbox">one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen</div>
+        </body></html>"#;
+
+        let mut host = open_host_with_font(html, "/fonts/mono.ttf", mono_latin_ttf(), VIEWPORT);
+        let _ = render_frame(&mut host);
+        let layout = host.browser().layout(VIEWPORT).expect("layout");
+        let doc = host.browser().document().expect("doc");
+        let doc = doc.borrow();
+
+        let count_lines = |id: &str| -> Vec<(f32, f32)> {
+            let node = doc.find_element_by_id(id).expect(id);
+            let mut rows: Vec<(f32, f32, f32)> = Vec::new();
+            for (r, _) in layout.text_runs_in(node) {
+                if let Some(row) = rows.iter_mut().find(|row| (row.0 - r.y).abs() < 1.0) {
+                    row.1 = row.1.min(r.x);
+                    row.2 = row.2.max(r.x + r.width);
+                } else {
+                    rows.push((r.y, r.x, r.x + r.width));
+                }
+            }
+            rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+            rows.into_iter().map(|(y, l, r)| (y, r - l)).collect()
+        };
+
+        let br_lines = count_lines("brbox");
+        assert_eq!(
+            br_lines.len(),
+            4,
+            "two balanced 2-line paragraphs across <br>: {br_lines:?}"
+        );
+        // optimal balanced split of the first headline is 90px / 140px
+        assert!(
+            (br_lines[0].1 - br_lines[1].1).abs() <= 55.0 && br_lines[0].1 < 120.0,
+            "first paragraph balanced: {br_lines:?}"
+        );
+        assert!(
+            (br_lines[2].1 - br_lines[3].1).abs() <= 20.0,
+            "second paragraph balanced: {br_lines:?}"
+        );
+
+        let long_lines = count_lines("longbox");
+        assert!(
+            long_lines.len() > 6,
+            "long paragraph above 6-line cap falls back cleanly: {}",
+            long_lines.len()
+        );
+    }
+
+    #[test]
+    fn soft_hyphen_u00ad_hyphens_none_vs_manual_rendering_and_breaking() {
+        let html = r#"<!doctype html><html><head><style>
+            @font-face { font-family: "WptMono"; src: url(/fonts/mono.ttf); }
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            body { background: #ffffff; font: 20px/24px "WptMono"; color: #000000; }
+            .wide { display: inline-block; }
+            #man { position: absolute; left: 10px; top: 40px; width: 70px; hyphens: manual; }
+            #none { position: absolute; left: 120px; top: 40px; width: 70px; hyphens: none; }
+        </style></head><body>
+            <span id="plain" class="wide">international</span>
+            <span id="soft" class="wide">in&shy;ter&shy;na&shy;tion&shy;al</span>
+            <div id="man">in&shy;ter&shy;na&shy;tion&shy;al</div>
+            <div id="none">in&shy;ter&shy;na&shy;tion&shy;al</div>
+            <div id="out"></div>
+            <script>
+                const r = id => document.getElementById(id).getBoundingClientRect();
+                document.getElementById("out").textContent = [
+                    Math.round(r("plain").width),
+                    Math.round(r("soft").width),
+                    Math.round(r("man").height),
+                    Math.round(r("none").height)
+                ].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host_with_font(html, "/fonts/mono.ttf", mono_latin_ttf(), VIEWPORT);
+        let canvas = render_frame(&mut host);
+        // 13 chars * 10px = 130px; soft hyphen is invisible unbroken; width 70 fits "inter-" (60px) on line 1
+        assert_eq!(text_of(&mut host, "out"), "130,130,72,24");
+
+        let layout = host.browser().layout(VIEWPORT).expect("layout");
+        let doc = host.browser().document().expect("doc");
+        let doc = doc.borrow();
+        let man_node = doc.find_element_by_id("man").expect("man");
+        let none_node = doc.find_element_by_id("none").expect("none");
+        let man_runs: Vec<String> = layout
+            .text_runs_in(man_node)
+            .into_iter()
+            .map(|(_, t)| t)
+            .collect();
+        let none_runs: Vec<String> = layout
+            .text_runs_in(none_node)
+            .into_iter()
+            .map(|(_, t)| t)
+            .collect();
+        assert_eq!(man_runs, vec!["inter-", "nation-", "al"]);
+        assert_eq!(none_runs, vec!["international"]);
+        // visible '-' at end of line 1 of #man: x = 10 + 5*10 + 2 = 62, y near baseline - 5
+        let hyphen_dark = (44..64).any(|y| pixel_at(&canvas, 65, y)[0] < 40);
+        assert!(hyphen_dark, "visible hyphen should paint at line break");
+    }
+
+    #[test]
+    fn hyphens_auto_breaks_long_english_words_and_reduces_min_content() {
+        let html = r#"<!doctype html><html><head><style>
+            @font-face { font-family: "WptMono"; src: url(/fonts/mono.ttf); }
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            body { font: 20px/24px "WptMono"; }
+            #auto_box { width: 90px; hyphens: auto; }
+            #man_box { width: 90px; hyphens: manual; }
+            #min_auto { width: min-content; hyphens: auto; }
+            #min_none { width: min-content; hyphens: none; }
+        </style></head><body>
+            <div id="auto_box">internationalization</div>
+            <div id="man_box">internationalization</div>
+            <div id="min_auto">documentation</div>
+            <div id="min_none">documentation</div>
+            <div id="out"></div>
+            <script>
+                const r = id => document.getElementById(id).getBoundingClientRect();
+                document.getElementById("out").textContent = [
+                    r("auto_box").height >= 48,
+                    Math.round(r("man_box").height),
+                    r("min_auto").width < r("min_none").width,
+                    Math.round(r("min_none").width)
+                ].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host_with_font(html, "/fonts/mono.ttf", mono_latin_ttf(), VIEWPORT);
+        let _ = render_frame(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "true,24,true,130");
+    }
+
+    #[test]
+    fn overflow_wrap_anywhere_vs_break_word_min_content_sizing() {
+        let html = r#"<!doctype html><html><head><style>
+            @font-face { font-family: "WptMono"; src: url(/fonts/mono.ttf); }
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            body { font: 20px/24px "WptMono"; }
+            .mc { width: min-content; }
+            #mc_norm { overflow-wrap: normal; }
+            #mc_bw { overflow-wrap: break-word; }
+            #mc_any { overflow-wrap: anywhere; }
+            #fixed_bw { width: 60px; overflow-wrap: break-word; }
+        </style></head><body>
+            <div id="mc_norm" class="mc">supercalifragilistic</div>
+            <div id="mc_bw" class="mc">supercalifragilistic</div>
+            <div id="mc_any" class="mc">supercalifragilistic</div>
+            <div id="fixed_bw">supercalifragilistic</div>
+            <div id="out"></div>
+            <script>
+                const r = id => document.getElementById(id).getBoundingClientRect();
+                document.getElementById("out").textContent = [
+                    Math.round(r("mc_norm").width),
+                    Math.round(r("mc_bw").width),
+                    Math.round(r("mc_any").width),
+                    r("fixed_bw").height >= 72
+                ].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host_with_font(html, "/fonts/mono.ttf", mono_latin_ttf(), VIEWPORT);
+        let _ = render_frame(&mut host);
+        // 20 chars * 10px = 200px for normal and break-word, 10px for anywhere; fixed_bw wraps to 4 lines (96px)
+        assert_eq!(text_of(&mut host, "out"), "200,200,10,true");
+    }
+
+    #[test]
+    fn overflow_wrap_anywhere_keeps_combining_and_indic_grapheme_clusters_intact() {
+        let ttf = build(
+            &[
+                (b'e' as u16, 1),
+                (0x0301, 2),
+                (0x0915, 3),
+                (0x094D, 4),
+                (0x0937, 5),
+            ],
+            &[
+                (500, None),
+                (600, Some((50, 0, 550, 500))),
+                (0, Some((200, 550, 400, 700))),
+                (600, Some((50, 0, 550, 500))),
+                (300, Some((50, 0, 250, 200))),
+                (600, Some((50, 0, 550, 500))),
+            ],
+            None,
+            None,
+            None,
+        );
+        let html = r#"<!doctype html><html><head><style>
+            @font-face { font-family: "WptClust"; src: url(/fonts/clust.ttf); }
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            body { font: 20px/24px "WptClust"; }
+            #comb { width: 15px; overflow-wrap: anywhere; }
+            #indic { width: 35px; overflow-wrap: anywhere; }
+            #mc_indic { width: min-content; overflow-wrap: anywhere; }
+        </style></head><body>
+            <div id="comb">e&#x0301;e&#x0301;e&#x0301;</div>
+            <div id="indic">&#x0915;&#x094D;&#x0937;&#x0915;&#x094D;&#x0937;</div>
+            <div id="mc_indic">&#x0915;&#x094D;&#x0937;&#x0915;&#x094D;&#x0937;</div>
+            <div id="out"></div>
+            <script>
+                document.getElementById("out").textContent = Math.round(
+                    document.getElementById("mc_indic").getBoundingClientRect().width
+                );
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host_with_font(html, "/fonts/clust.ttf", ttf, VIEWPORT);
+        let _ = render_frame(&mut host);
+        let layout = host.browser().layout(VIEWPORT).expect("layout");
+        let doc = host.browser().document().expect("doc");
+        let doc = doc.borrow();
+        let runs_of = |id: &str| -> Vec<String> {
+            let node = doc.find_element_by_id(id).expect(id);
+            layout
+                .text_runs_in(node)
+                .into_iter()
+                .map(|(_, t)| t)
+                .collect()
+        };
+        assert_eq!(runs_of("comb"), vec!["e\u{0301}", "e\u{0301}", "e\u{0301}"]);
+        assert_eq!(
+            runs_of("indic"),
+            vec!["\u{0915}\u{094D}\u{0937}", "\u{0915}\u{094D}\u{0937}"]
+        );
+        // min-content keeps full 3-char indic conjunct (600+300+600 = 1500 upm -> 30px at 20px font)
+        assert_eq!(text_of(&mut host, "out"), "30");
+    }
+}
+
+mod bidi_and_indic_caret_selection {
+    use super::*;
+    use synth_ttf::{anchor, build, cov_f1, gdef_classes, ot_layout, push_u16};
+
+    type LigatureSet<'a> = (u16, &'a [(u16, &'a [u16])]);
+
+    fn lig_sub_f1(sets: &[LigatureSet<'_>]) -> Vec<u8> {
+        let firsts: Vec<u16> = sets.iter().map(|&(f, _)| f).collect();
+        let cov = cov_f1(&firsts);
+        let mut set_bytes = Vec::new();
+        let mut set_offs = Vec::new();
+        let mut rel = 6 + cov.len() + sets.len() * 2;
+        for &(_, ligs) in sets {
+            set_offs.push(rel as u16);
+            let mut ls = Vec::new();
+            push_u16(&mut ls, ligs.len() as u16);
+            let mut lrel = 2 + ligs.len() * 2;
+            let mut lbytes = Vec::new();
+            for &(lig_gid, comps) in ligs {
+                push_u16(&mut ls, lrel as u16);
+                let mut lt = Vec::new();
+                push_u16(&mut lt, lig_gid);
+                push_u16(&mut lt, (comps.len() + 1) as u16);
+                for &c in comps {
+                    push_u16(&mut lt, c);
+                }
+                lrel += lt.len();
+                lbytes.extend(lt);
+            }
+            ls.extend(lbytes);
+            rel += ls.len();
+            set_bytes.extend(ls);
+        }
+        let mut out = Vec::new();
+        push_u16(&mut out, 1);
+        push_u16(&mut out, (6 + sets.len() * 2) as u16);
+        push_u16(&mut out, sets.len() as u16);
+        for off in set_offs {
+            push_u16(&mut out, off);
+        }
+        out.extend(cov);
+        out.extend(set_bytes);
+        out
+    }
+
+    fn single_sub_f2(pairs: &[(u16, u16)]) -> Vec<u8> {
+        let from: Vec<u16> = pairs.iter().map(|&(a, _)| a).collect();
+        let cov = cov_f1(&from);
+        let mut out = Vec::new();
+        push_u16(&mut out, 2);
+        push_u16(&mut out, (6 + pairs.len() * 2) as u16);
+        push_u16(&mut out, pairs.len() as u16);
+        for &(_, to) in pairs {
+            push_u16(&mut out, to);
+        }
+        out.extend(cov);
+        out
+    }
+
+    fn mark_to_base_f1(
+        mark_gid: u16,
+        base_gid: u16,
+        mark_anchor: (i16, i16),
+        base_anchor: (i16, i16),
+    ) -> Vec<u8> {
+        let mc = cov_f1(&[mark_gid]);
+        let bc = cov_f1(&[base_gid]);
+        let mut ma = Vec::new();
+        push_u16(&mut ma, 1);
+        push_u16(&mut ma, 0);
+        push_u16(&mut ma, 6);
+        ma.extend(anchor(mark_anchor.0, mark_anchor.1));
+        let mut ba = Vec::new();
+        push_u16(&mut ba, 1);
+        push_u16(&mut ba, 4);
+        ba.extend(anchor(base_anchor.0, base_anchor.1));
+        let o1 = 12_u16;
+        let o2 = o1 + mc.len() as u16;
+        let o3 = o2 + bc.len() as u16;
+        let o4 = o3 + ma.len() as u16;
+        let mut out = Vec::new();
+        push_u16(&mut out, 1);
+        push_u16(&mut out, o1);
+        push_u16(&mut out, o2);
+        push_u16(&mut out, 1);
+        push_u16(&mut out, o3);
+        push_u16(&mut out, o4);
+        out.extend(mc);
+        out.extend(bc);
+        out.extend(ma);
+        out.extend(ba);
+        out
+    }
+
+    fn bidi_hebrew_latin_ttf() -> Vec<u8> {
+        // 1000 upm: every glyph adv 500 (so at 80px font each char is 40px wide)
+        let mut cmap = Vec::new();
+        let mut glyphs = vec![(500_u16, None)];
+        let chars: Vec<char> = (' '..='~')
+            .chain(['\u{05E9}', '\u{05DC}', '\u{05D5}', '\u{05DD}'])
+            .collect();
+        for (idx, ch) in chars.into_iter().enumerate() {
+            let gid = (idx + 1) as u16;
+            cmap.push((ch as u16, gid));
+            let rect = if ch == ' ' {
+                None
+            } else {
+                Some((50, 0, 450, 500))
+            };
+            glyphs.push((500, rect));
+        }
+        build(&cmap, &glyphs, None, None, None)
+    }
+
+    fn indic_conjunct_reph_matra_ttf() -> Vec<u8> {
+        // at 100px font, ka(1) 600, ssa(2) 600, halant(3) 400, ra(4) 600, matra_i(5) 400,
+        // ka_half(6) 400, kssa(7) 700, reph(8) 0: kssa 70px, ki 100px, rka 60px
+        let gdef = gdef_classes(&[0, 1, 1, 3, 1, 1, 1, 2, 3]);
+        let rphf = lig_sub_f1(&[(4, &[(8, &[3])])]);
+        let half = lig_sub_f1(&[(1, &[(6, &[3])])]);
+        let pres = lig_sub_f1(&[(6, &[(7, &[2])])]);
+        let gsub = ot_layout(
+            *b"dev2",
+            &[
+                (*b"rphf", vec![0]),
+                (*b"half", vec![1]),
+                (*b"pres", vec![2]),
+            ],
+            &[(4, 0, vec![rphf]), (4, 0, vec![half]), (4, 0, vec![pres])],
+        );
+        let abvm = mark_to_base_f1(8, 1, (100, 0), (300, 450));
+        let gpos = ot_layout(*b"dev2", &[(*b"abvm", vec![0])], &[(4, 0, vec![abvm])]);
+        build(
+            &[
+                (0x0915, 1),
+                (0x0937, 2),
+                (0x094D, 3),
+                (0x0930, 4),
+                (0x093F, 5),
+            ],
+            &[
+                (500, None),
+                (600, Some((100, 0, 500, 300))),
+                (600, Some((100, 0, 500, 300))),
+                (400, Some((0, 0, 200, 100))),
+                (600, Some((100, 0, 500, 300))),
+                (400, Some((0, 0, 300, 450))),
+                (400, Some((0, 0, 350, 300))),
+                (700, Some((50, 0, 650, 300))),
+                (0, Some((0, 0, 200, 150))),
+            ],
+            Some(gdef),
+            Some(gsub),
+            Some(gpos),
+        )
+    }
+
+    #[test]
+    fn rtl_hebrew_prose_caret_hit_testing_and_selection_visual_rects() {
+        let html = r#"<!doctype html><html><head><style>
+            @font-face { font-family: "WptBidi"; src: url(/fonts/bidi.ttf); }
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            #p {
+                position: absolute; left: 20px; top: 20px; width: 200px;
+                direction: rtl;
+                font: 80px/80px "WptBidi";
+                color: #000000;
+            }
+            #p::selection { background: #ff0000; }
+        </style></head><body>
+            <p id="p">&#x05E9;&#x05DC;&#x05D5;&#x05DD;</p>
+        </body></html>"#;
+
+        let mut host =
+            open_host_with_font(html, "/fonts/bidi.ttf", bidi_hebrew_latin_ttf(), VIEWPORT);
+        let _ = render_frame(&mut host);
+        let layout = host.browser().layout(VIEWPORT).expect("layout");
+        let text_node = {
+            let doc = host.browser().document().expect("doc");
+            let doc = doc.borrow();
+            let p = doc.find_element_by_id("p").expect("p");
+            doc.children(p)[0]
+        };
+
+        // 4 hebrew chars * 40px = 160px right-aligned inside [20..220] => run spans x=[60..220]
+        // logical char 0 ('ש') is rightmost [180..220], char 3 ('ם') is leftmost [60..100]
+        let (n0, off0, c0) = layout.caret_at_point(215.0, 50.0).expect("right edge hit");
+        let (n1, off1, c1) = layout
+            .caret_at_point(185.0, 50.0)
+            .expect("left half of char 0");
+        let (n2, off2, c2) = layout.caret_at_point(142.0, 50.0).expect("mid hit");
+        let (n4, off4, c4) = layout.caret_at_point(65.0, 50.0).expect("left edge hit");
+        assert_eq!((n0, off0), (text_node, 0));
+        assert_eq!((n1, off1), (text_node, 1));
+        assert_eq!((n2, off2), (text_node, 2));
+        assert_eq!((n4, off4), (text_node, 4));
+        assert!(
+            c0.x > c1.x && c1.x > c2.x && c2.x > c4.x,
+            "RTL carets move leftward: c0={} c1={} c2={} c4={}",
+            c0.x,
+            c1.x,
+            c2.x,
+            c4.x
+        );
+
+        // logical 0..2 ("של") must highlight right half [140..220], 2..4 ("ום") left half [60..140]
+        let r02 = layout.prose_selection_rects(&[(text_node, 0, 2, false)]);
+        let r24 = layout.prose_selection_rects(&[(text_node, 2, 4, false)]);
+        assert_eq!(r02.len(), 1);
+        assert_eq!(r24.len(), 1);
+        assert!((r02[0].x - 140.0).abs() < 1.5 && (r02[0].width - 80.0).abs() < 1.5);
+        assert!((r24[0].x - 60.0).abs() < 1.5 && (r24[0].width - 80.0).abs() < 1.5);
+
+        // pointer drag from right edge (x=215 -> offset 0) to middle (x=142 -> offset 2) paints red on right half only
+        host.input(InputEvent::PointerDown {
+            x: 215.0,
+            y: 50.0,
+            button: PointerButton::Primary,
+        })
+        .unwrap();
+        host.input(InputEvent::PointerMove { x: 142.0, y: 50.0 })
+            .unwrap();
+        host.input(InputEvent::PointerUp {
+            x: 142.0,
+            y: 50.0,
+            button: PointerButton::Primary,
+        })
+        .unwrap();
+        let canvas = render_frame(&mut host);
+        // top strip of line (y=25) has selection background #ff0000 on right half (x=180), white on left half (x=100)
+        assert_eq!(&pixel_at(&canvas, 180, 25)[..3], &[255, 0, 0]);
+        assert_eq!(&pixel_at(&canvas, 100, 25)[..3], &[255, 255, 255]);
+    }
+
+    #[test]
+    fn mixed_ltr_rtl_cross_inline_bidi_caret_and_selection_rects() {
+        let html = r#"<!doctype html><html><head><style>
+            @font-face { font-family: "WptBidi"; src: url(/fonts/bidi.ttf); }
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            #p {
+                position: absolute; left: 20px; top: 20px; width: 360px;
+                font: 40px/40px "WptBidi";
+                color: #000000;
+            }
+            #p::selection, #rtl::selection { background: #00aa00; }
+        </style></head><body>
+            <p id="p">Hi <span id="rtl">&#x05E9;&#x05DC;&#x05D5;&#x05DD;</span> ok</p>
+            <div id="out"></div>
+        </body></html>"#;
+
+        let mut host =
+            open_host_with_font(html, "/fonts/bidi.ttf", bidi_hebrew_latin_ttf(), VIEWPORT);
+        let _ = render_frame(&mut host);
+        let layout = host.browser().layout(VIEWPORT).expect("layout");
+        let (t_hi, t_rtl, t_ok) = {
+            let doc = host.browser().document().expect("doc");
+            let doc = doc.borrow();
+            let p = doc.find_element_by_id("p").expect("p");
+            let kids = doc.children(p);
+            let rtl_span = doc.find_element_by_id("rtl").expect("rtl");
+            (kids[0], doc.children(rtl_span)[0], kids[2])
+        };
+
+        // at 40px font each char = 20px: first span at x=[20..80], rtl span at x=[80..160], tail at x=[160..220]
+        assert_eq!(
+            layout.prose_text_offset_at(25.0, 35.0, false),
+            Some((t_hi, 0))
+        );
+        assert_eq!(
+            layout.prose_text_offset_at(45.0, 35.0, false),
+            Some((t_hi, 1))
+        );
+        // inside rtl span [80..160]: right edge x=156 -> offset 0, middle x=122 -> offset 2, left edge x=84 -> offset 4
+        assert_eq!(
+            layout.prose_text_offset_at(156.0, 35.0, false),
+            Some((t_rtl, 0))
+        );
+        assert_eq!(
+            layout.prose_text_offset_at(122.0, 35.0, false),
+            Some((t_rtl, 2))
+        );
+        assert_eq!(
+            layout.prose_text_offset_at(84.0, 35.0, false),
+            Some((t_rtl, 4))
+        );
+        assert_eq!(
+            layout.prose_text_offset_at(215.0, 35.0, false),
+            Some((t_ok, 3))
+        );
+
+        // drag from 'i' (x=45 -> t_hi offset 1) to middle of rtl (x=122 -> t_rtl offset 2)
+        host.input(InputEvent::PointerDown {
+            x: 45.0,
+            y: 35.0,
+            button: PointerButton::Primary,
+        })
+        .unwrap();
+        host.input(InputEvent::PointerMove { x: 122.0, y: 35.0 })
+            .unwrap();
+        host.input(InputEvent::PointerUp {
+            x: 122.0,
+            y: 35.0,
+            button: PointerButton::Primary,
+        })
+        .unwrap();
+        let canvas = render_frame(&mut host);
+        // right half of rtl span [120..160] painted green, left half [80..120] stays white
+        assert_eq!(&pixel_at(&canvas, 140, 23)[..3], &[0, 170, 0]);
+        assert_eq!(&pixel_at(&canvas, 95, 23)[..3], &[255, 255, 255]);
+    }
+
+    #[test]
+    fn indic_devanagari_conjunct_reph_and_matra_cluster_hit_testing_and_selection() {
+        let html = r#"<!doctype html><html><head><style>
+            @font-face { font-family: "WptDevaHit"; src: url(/fonts/devahit.ttf); }
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            #d {
+                position: absolute; left: 20px; top: 20px; width: 360px;
+                font: 100px/100px "WptDevaHit";
+                color: #000000;
+            }
+            #d::selection { background: #0000ff; }
+        </style></head><body>
+            <div id="d">&#x0915;&#x094D;&#x0937;&#x0915;&#x093F;&#x0930;&#x094D;&#x0915;</div>
+        </body></html>"#;
+
+        let mut host = open_host_with_font(
+            html,
+            "/fonts/devahit.ttf",
+            indic_conjunct_reph_matra_ttf(),
+            VIEWPORT,
+        );
+        let _ = render_frame(&mut host);
+        let layout = host.browser().layout(VIEWPORT).expect("layout");
+        let text_node = {
+            let doc = host.browser().document().expect("doc");
+            let doc = doc.borrow();
+            let d = doc.find_element_by_id("d").expect("d");
+            doc.children(d)[0]
+        };
+
+        // cluster 0 ("क्ष", utf16 0..3): x=[20..90] (mid=55)
+        // cluster 1 ("कि", utf16 3..5): x=[90..190] (mid=140)
+        // cluster 2 ("र्क", utf16 5..8): x=[190..250] (mid=220)
+        assert_eq!(
+            layout.prose_text_offset_at(35.0, 60.0, false),
+            Some((text_node, 0))
+        );
+        assert_eq!(
+            layout.prose_text_offset_at(75.0, 60.0, false),
+            Some((text_node, 3))
+        );
+        assert_eq!(
+            layout.prose_text_offset_at(110.0, 60.0, false),
+            Some((text_node, 3))
+        );
+        assert_eq!(
+            layout.prose_text_offset_at(165.0, 60.0, false),
+            Some((text_node, 5))
+        );
+        assert_eq!(
+            layout.prose_text_offset_at(205.0, 60.0, false),
+            Some((text_node, 5))
+        );
+        assert_eq!(
+            layout.prose_text_offset_at(240.0, 60.0, false),
+            Some((text_node, 8))
+        );
+
+        let r0 = layout.prose_selection_rects(&[(text_node, 0, 3, false)]);
+        let r1 = layout.prose_selection_rects(&[(text_node, 3, 5, false)]);
+        let r2 = layout.prose_selection_rects(&[(text_node, 5, 8, false)]);
+        assert!((r0[0].x - 20.0).abs() < 1.5 && (r0[0].width - 70.0).abs() < 1.5);
+        assert!((r1[0].x - 90.0).abs() < 1.5 && (r1[0].width - 100.0).abs() < 1.5);
+        assert!((r2[0].x - 190.0).abs() < 1.5 && (r2[0].width - 60.0).abs() < 1.5);
+
+        // drag across cluster 1 ("कि", x=100 -> offset 3 to x=180 -> offset 5) highlights [90..190] in blue
+        host.input(InputEvent::PointerDown {
+            x: 100.0,
+            y: 60.0,
+            button: PointerButton::Primary,
+        })
+        .unwrap();
+        host.input(InputEvent::PointerMove { x: 180.0, y: 60.0 })
+            .unwrap();
+        host.input(InputEvent::PointerUp {
+            x: 180.0,
+            y: 60.0,
+            button: PointerButton::Primary,
+        })
+        .unwrap();
+        let canvas = render_frame(&mut host);
+        assert_eq!(&pixel_at(&canvas, 140, 24)[..3], &[0, 0, 255]);
+        assert_eq!(&pixel_at(&canvas, 50, 24)[..3], &[255, 255, 255]);
+        assert_eq!(&pixel_at(&canvas, 220, 24)[..3], &[255, 255, 255]);
+    }
+
+    #[test]
+    fn indic_devanagari_keyboard_caret_steps_by_whole_grapheme_clusters() {
+        let html = r#"<!doctype html><html><head><style>
+            @font-face { font-family: "WptDevaKey"; src: url(/fonts/devakey.ttf); }
+            * { margin: 0; padding: 0; }
+            #d {
+                position: absolute; left: 20px; top: 20px; width: 360px;
+                font: 100px/100px "WptDevaKey";
+            }
+        </style></head><body>
+            <div id="d">&#x0915;&#x094D;&#x0937;&#x0915;&#x093F;&#x0930;&#x094D;&#x0915;</div>
+            <div id="out" style="display:none"></div>
+            <script>
+                document.addEventListener("selectionchange", () => {
+                    const s = window.getSelection().toString();
+                    document.getElementById("out").textContent = `${s}|${s.length}`;
+                });
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host_with_font(
+            html,
+            "/fonts/devakey.ttf",
+            indic_conjunct_reph_matra_ttf(),
+            VIEWPORT,
+        );
+        let _ = render_frame(&mut host);
+        // click at start (offset 0)
+        host.input(InputEvent::PointerDown {
+            x: 25.0,
+            y: 60.0,
+            button: PointerButton::Primary,
+        })
+        .unwrap();
+        host.input(InputEvent::PointerUp {
+            x: 25.0,
+            y: 60.0,
+            button: PointerButton::Primary,
+        })
+        .unwrap();
+        let shift = KeyModifiers {
+            shift: true,
+            ..Default::default()
+        };
+        // step 1: entire conjunct "क्ष" (0..3)
+        host.input(InputEvent::KeyDownWithModifiers {
+            key: "ArrowRight".to_string(),
+            modifiers: shift,
+        })
+        .unwrap();
+        let _ = render_frame(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "\u{0915}\u{094D}\u{0937}|3");
+
+        // step 2: adds "कि" (0..5)
+        host.input(InputEvent::KeyDownWithModifiers {
+            key: "ArrowRight".to_string(),
+            modifiers: shift,
+        })
+        .unwrap();
+        let _ = render_frame(&mut host);
+        assert_eq!(
+            text_of(&mut host, "out"),
+            "\u{0915}\u{094D}\u{0937}\u{0915}\u{093F}|5"
+        );
+
+        // step 3: adds "र्क" (0..8)
+        host.input(InputEvent::KeyDownWithModifiers {
+            key: "ArrowRight".to_string(),
+            modifiers: shift,
+        })
+        .unwrap();
+        let _ = render_frame(&mut host);
+        assert_eq!(
+            text_of(&mut host, "out"),
+            "\u{0915}\u{094D}\u{0937}\u{0915}\u{093F}\u{0930}\u{094D}\u{0915}|8"
+        );
+
+        // step back 1: removes whole "र्क" (0..5)
+        host.input(InputEvent::KeyDownWithModifiers {
+            key: "ArrowLeft".to_string(),
+            modifiers: shift,
+        })
+        .unwrap();
+        let _ = render_frame(&mut host);
+        assert_eq!(
+            text_of(&mut host, "out"),
+            "\u{0915}\u{094D}\u{0937}\u{0915}\u{093F}|5"
+        );
+
+        // step back 2: removes whole "कि" (0..3)
+        host.input(InputEvent::KeyDownWithModifiers {
+            key: "ArrowLeft".to_string(),
+            modifiers: shift,
+        })
+        .unwrap();
+        let _ = render_frame(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "\u{0915}\u{094D}\u{0937}|3");
+
+        // step back 3: removes whole "क्ष" (empty)
+        host.input(InputEvent::KeyDownWithModifiers {
+            key: "ArrowLeft".to_string(),
+            modifiers: shift,
+        })
+        .unwrap();
+        let _ = render_frame(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "|0");
+    }
+
+    #[test]
+    fn rtl_and_mixed_bidi_input_control_caret_hit_testing_and_selection_paint() {
+        let html = r#"<!doctype html><html><head><style>
+            @font-face { font-family: "WptBidiIn"; src: url(/fonts/bidiin.ttf); }
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            body { background: #ffffff; }
+            input {
+                position: absolute; left: 20px; width: 220px; height: 50px;
+                border: none; padding: 0; background: #ffffff; color: #000000;
+                font: 40px/40px "WptBidiIn";
+            }
+            #rtl_in { top: 20px; direction: rtl; }
+            #rtl_in::selection { background: #ff0000; }
+            #mix_in { top: 90px; direction: ltr; }
+        </style></head><body>
+            <input id="rtl_in" value="&#x05E9;&#x05DC;&#x05D5;&#x05DD;">
+            <input id="mix_in" value="ab &#x05E9;&#x05DC;&#x05D5;&#x05DD; cd">
+            <script>
+                const el = document.getElementById("rtl_in");
+                el.focus();
+                el.setSelectionRange(0, 2);
+            </script>
+        </body></html>"#;
+
+        let mut host =
+            open_host_with_font(html, "/fonts/bidiin.ttf", bidi_hebrew_latin_ttf(), VIEWPORT);
+        let canvas = render_frame(&mut host);
+        let layout = host.browser().layout(VIEWPORT).expect("layout");
+        let (rtl_node, mix_node) = {
+            let doc = host.browser().document().expect("doc");
+            let doc = doc.borrow();
+            (
+                doc.find_element_by_id("rtl_in").expect("rtl_in"),
+                doc.find_element_by_id("mix_in").expect("mix_in"),
+            )
+        };
+
+        // rtl_in: right-aligned 4 chars * 20px = 80px in [20..240] => x=[160..240]
+        let (n_r, off_r, c_r) = layout.caret_at_point(236.0, 40.0).expect("rtl right");
+        let (n_m, off_m, c_m) = layout.caret_at_point(202.0, 40.0).expect("rtl mid");
+        let (n_l, off_l, c_l) = layout.caret_at_point(164.0, 40.0).expect("rtl left");
+        assert_eq!((n_r, off_r), (rtl_node, 0));
+        assert_eq!((n_m, off_m), (rtl_node, 2));
+        assert_eq!((n_l, off_l), (rtl_node, 4));
+        assert!(c_r.x > c_m.x && c_m.x > c_l.x);
+
+        // selection (0, 2) on rtl_in paints #ff0000 on right half [200..240], white on left half [160..200]
+        let right_sel = (22..68).any(|y| pixel_at(&canvas, 220, y)[..3] == [255, 0, 0]);
+        let left_sel = (22..68).any(|y| pixel_at(&canvas, 175, y)[..3] == [255, 0, 0]);
+        assert!(
+            right_sel,
+            "RTL input selection 0..2 should highlight right half"
+        );
+        assert!(
+            !left_sel,
+            "RTL input selection 0..2 should leave left half unselected"
+        );
+
+        // mix_in at y=[90..140]: "ab " [20..80], rtl [80..160], " cd" [160..220]
+        assert_eq!(
+            layout.control_text_offset_at(25.0, 110.0),
+            Some((mix_node, 0))
+        );
+        assert_eq!(
+            layout.control_text_offset_at(155.0, 110.0),
+            Some((mix_node, 3))
+        );
+        assert_eq!(
+            layout.control_text_offset_at(122.0, 110.0),
+            Some((mix_node, 5))
+        );
+        assert_eq!(
+            layout.control_text_offset_at(85.0, 110.0),
+            Some((mix_node, 7))
+        );
+        assert_eq!(
+            layout.control_text_offset_at(215.0, 110.0),
+            Some((mix_node, 10))
+        );
+    }
+
+    #[test]
+    fn arabic_joining_rtl_prose_caret_and_selection_preserves_shaping() {
+        // arabic beh (0x0628): isolated gid 1 (adv 1000), init gid 2 (adv 400), medi gid 3 (adv 300), fina gid 4 (adv 600)
+        // at 100px font, three behs shape to [init(40px), medi(30px), fina(60px)] = 130px total (vs 300px unshaped)
+        let init_sub = single_sub_f2(&[(1, 2)]);
+        let medi_sub = single_sub_f2(&[(1, 3)]);
+        let fina_sub = single_sub_f2(&[(1, 4)]);
+        let gsub = ot_layout(
+            *b"arab",
+            &[
+                (*b"init", vec![0]),
+                (*b"medi", vec![1]),
+                (*b"fina", vec![2]),
+            ],
+            &[
+                (1, 0, vec![init_sub]),
+                (1, 0, vec![medi_sub]),
+                (1, 0, vec![fina_sub]),
+            ],
+        );
+        let ttf = build(
+            &[(0x0628, 1)],
+            &[
+                (500, None),
+                (1000, Some((50, 0, 950, 400))),
+                (400, Some((20, 0, 380, 400))),
+                (300, Some((20, 0, 280, 400))),
+                (600, Some((20, 0, 580, 400))),
+            ],
+            None,
+            Some(gsub),
+            None,
+        );
+        let html = r#"<!doctype html><html><head><style>
+            @font-face { font-family: "WptArab"; src: url(/fonts/arab.ttf); }
+            * { margin: 0; padding: 0; }
+            #a {
+                position: absolute; left: 20px; top: 20px; width: 200px;
+                direction: rtl;
+                font: 100px/100px "WptArab";
+            }
+        </style></head><body>
+            <div id="a">&#x0628;&#x0628;&#x0628;</div>
+        </body></html>"#;
+
+        let mut host = open_host_with_font(html, "/fonts/arab.ttf", ttf, VIEWPORT);
+        let _ = render_frame(&mut host);
+        let layout = host.browser().layout(VIEWPORT).expect("layout");
+        let text_node = {
+            let doc = host.browser().document().expect("doc");
+            let doc = doc.borrow();
+            let a = doc.find_element_by_id("a").expect("a");
+            doc.children(a)[0]
+        };
+
+        // right-aligned 130px run inside [20..220] => x=[90..220]
+        // rtl visual spans: char 0 (init, 40px) [180..220], char 1 (medi, 30px) [150..180], char 2 (fina, 60px) [90..150]
+        let r0 = layout.prose_selection_rects(&[(text_node, 0, 1, false)]);
+        let r1 = layout.prose_selection_rects(&[(text_node, 1, 2, false)]);
+        let r2 = layout.prose_selection_rects(&[(text_node, 2, 3, false)]);
+        assert!(
+            (r0[0].x - 180.0).abs() < 1.5 && (r0[0].width - 40.0).abs() < 1.5,
+            "init form rect: {:?}",
+            r0[0]
+        );
+        assert!(
+            (r1[0].x - 150.0).abs() < 1.5 && (r1[0].width - 30.0).abs() < 1.5,
+            "medi form rect: {:?}",
+            r1[0]
+        );
+        assert!(
+            (r2[0].x - 90.0).abs() < 1.5 && (r2[0].width - 60.0).abs() < 1.5,
+            "fina form rect: {:?}",
+            r2[0]
+        );
+        assert_eq!(
+            layout.prose_text_offset_at(210.0, 60.0, false),
+            Some((text_node, 0))
+        );
+        assert_eq!(
+            layout.prose_text_offset_at(170.0, 60.0, false),
+            Some((text_node, 1))
+        );
+        assert_eq!(
+            layout.prose_text_offset_at(140.0, 60.0, false),
+            Some((text_node, 2))
+        );
+        assert_eq!(
+            layout.prose_text_offset_at(100.0, 60.0, false),
+            Some((text_node, 3))
+        );
     }
 }

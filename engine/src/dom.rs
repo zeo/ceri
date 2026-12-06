@@ -4,26 +4,39 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::rc::{Rc, Weak};
 
-// a node in one document arena; the generation tells a reused slot apart from a freed node
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct NodeId {
-    index: u32,
-    generation: u32,
+// a node in one document arena, packed as (index << 32) | generation so equality, hashing and
+// ordering match (index, generation) in one u64
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct NodeId(u64);
+
+impl fmt::Debug for NodeId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NodeId")
+            .field("index", &(self.0 >> 32))
+            .field("generation", &(self.0 as u32))
+            .finish()
+    }
 }
 
 impl NodeId {
+    #[inline]
+    const fn new(index: u32, generation: u32) -> Self {
+        Self(((index as u64) << 32) | (generation as u64))
+    }
+
+    #[inline]
     pub fn raw(self) -> u64 {
-        (u64::from(self.generation) << 32) | u64::from(self.index)
+        ((self.0 as u32 as u64) << 32) | (self.0 >> 32)
     }
 
     #[inline]
     pub(crate) fn index(self) -> usize {
-        self.index as usize
+        (self.0 >> 32) as usize
     }
 
     #[inline]
     pub(crate) fn generation(self) -> u32 {
-        self.generation
+        self.0 as u32
     }
 }
 
@@ -707,10 +720,7 @@ impl Document {
         let mut document = Self {
             slots: Vec::new(),
             free: Vec::new(),
-            root: NodeId {
-                index: 0,
-                generation: 0,
-            },
+            root: NodeId::new(0, 0),
             identity: Identity(next_stamp()),
             version: 0,
             stamp: next_stamp(),
@@ -903,20 +913,14 @@ impl Document {
         let id = if let Some(index) = self.free.pop() {
             let slot = &mut self.slots[index as usize];
             slot.node = Some(node);
-            NodeId {
-                index,
-                generation: slot.generation,
-            }
+            NodeId::new(index, slot.generation)
         } else {
             let index = u32::try_from(self.slots.len()).expect("node arena exceeds u32 slots");
             self.slots.push(Slot {
                 generation: 0,
                 node: Some(node),
             });
-            NodeId {
-                index,
-                generation: 0,
-            }
+            NodeId::new(index, 0)
         };
         if orphan {
             self.orphans.push(id);
@@ -924,9 +928,10 @@ impl Document {
         id
     }
 
+    #[inline]
     fn data(&self, id: NodeId) -> Option<&NodeData> {
-        let slot = self.slots.get(id.index as usize)?;
-        if slot.generation != id.generation {
+        let slot = self.slots.get(id.index())?;
+        if slot.generation != id.generation() {
             return None;
         }
         slot.node.as_ref()
@@ -936,20 +941,20 @@ impl Document {
     // where the node and the chain above it are stamped as written
     fn data_mut(&mut self, id: NodeId) -> Option<&mut NodeData> {
         self.mark_written(id)?;
-        self.slots[id.index as usize].node.as_mut()
+        self.slots[id.index()].node.as_mut()
     }
 
     fn mark_written(&mut self, id: NodeId) -> Option<()> {
         let stamp = self.writing_stamp();
         let mut above = self.data(id)?.parent;
-        let data = self.slots[id.index as usize].node.as_mut()?;
+        let data = self.slots[id.index()].node.as_mut()?;
         data.written = stamp;
         // a chain already stamped at this stamp was stamped all the way up
         if std::mem::replace(&mut data.written_within, stamp) != stamp {
             while let Some(data) = above.and_then(|node| {
                 self.slots
-                    .get_mut(node.index as usize)
-                    .filter(|slot| slot.generation == node.generation)?
+                    .get_mut(node.index())
+                    .filter(|slot| slot.generation == node.generation())?
                     .node
                     .as_mut()
             }) {
@@ -1388,8 +1393,7 @@ impl Document {
         }
         // a refused style attribute reads as empty, so script edits start from nothing
         let unblocked = attribute == "style" && self.blocked_styles.remove(&id);
-        let NodeKind::Element(element) = &mut self.slots[id.index as usize].node.as_mut()?.kind
-        else {
+        let NodeKind::Element(element) = &mut self.slots[id.index()].node.as_mut()?.kind else {
             return None;
         };
         if unblocked {
@@ -2214,18 +2218,17 @@ impl Document {
             if let Some(root) = self.shadow_roots.remove(&node) {
                 self.shadow_hosts.remove(&root);
             }
-            let slot = &mut self.slots[node.index as usize];
+            let slot = &mut self.slots[node.index()];
             slot.node = None;
             slot.generation = slot.generation.wrapping_add(1);
-            self.free.push(node.index);
+            self.free.push(node.index() as u32);
         }
         self.version += 1;
         freed
     }
 
-    // a node, everything below it and the contents of templates among them
-    pub fn subtree(&self, root: NodeId) -> Vec<NodeId> {
-        let mut nodes = Vec::with_capacity(8);
+    // visits a node, everything below it and template contents, pruning any branch visit returns false on
+    pub(crate) fn walk_subtree(&self, root: NodeId, mut visit: impl FnMut(NodeId) -> bool) {
         let mut pending = Vec::with_capacity(8);
         pending.push(root);
         let has_templates = !self.template_contents.is_empty();
@@ -2234,17 +2237,34 @@ impl Document {
             let Some(data) = self.data(current) else {
                 continue;
             };
+            if !visit(current) {
+                continue;
+            }
             if !data.children.is_empty() {
                 pending.extend_from_slice(&data.children);
             }
-            if has_templates && let Some(content) = self.template_contents.get(&current).copied() {
+            if has_templates
+                && matches!(&data.kind, NodeKind::Element(el) if el.name == "template")
+                && let Some(content) = self.template_contents.get(&current).copied()
+            {
                 pending.push(content);
             }
-            if has_shadows && let Some(shadow) = self.shadow_roots.get(&current).copied() {
+            if has_shadows
+                && matches!(data.kind, NodeKind::Element(_))
+                && let Some(shadow) = self.shadow_roots.get(&current).copied()
+            {
                 pending.push(shadow);
             }
-            nodes.push(current);
         }
+    }
+
+    // a node, everything below it and the contents of templates among them
+    pub fn subtree(&self, root: NodeId) -> Vec<NodeId> {
+        let mut nodes = Vec::with_capacity(8);
+        self.walk_subtree(root, |node| {
+            nodes.push(node);
+            true
+        });
         nodes
     }
 
@@ -4038,6 +4058,7 @@ fn decode_entity(entity: &str) -> Option<char> {
         "lt" => Some('<'),
         "nbsp" => Some('\u{a0}'),
         "quot" => Some('"'),
+        "shy" => Some('\u{ad}'),
         _ => {
             let number = entity
                 .strip_prefix("#x")

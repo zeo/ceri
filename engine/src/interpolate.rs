@@ -618,17 +618,7 @@ fn affine_of(list: &str) -> Option<[f32; 6]> {
 }
 
 fn is_pixels(length: crate::css::Length) -> bool {
-    match length {
-        crate::css::Length::Terms(terms) => {
-            terms.em == 0.0
-                && terms.rem == 0.0
-                && terms.percent == 0.0
-                && terms.viewport_width == 0.0
-                && terms.viewport_height == 0.0
-                && terms.zero_width == 0.0
-        }
-        _ => false,
-    }
+    matches!(length, crate::css::Length::Px(_))
 }
 
 // rotation, then a shear, then scale, the factoring CSS uses to blend 2D matrices

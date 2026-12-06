@@ -343,6 +343,73 @@ pub(crate) enum OverflowWrap {
     BreakWord,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TextWrapStyle {
+    #[default]
+    Auto = 0,
+    Balance = 1,
+    Pretty = 2,
+    Stable = 3,
+}
+
+impl TextWrapStyle {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "balance" => Some(Self::Balance),
+            "pretty" => Some(Self::Pretty),
+            "stable" => Some(Self::Stable),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Hyphens {
+    None = 0,
+    #[default]
+    Manual = 1,
+    Auto = 2,
+}
+
+impl Hyphens {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "none" => Some(Self::None),
+            "manual" => Some(Self::Manual),
+            "auto" => Some(Self::Auto),
+            _ => None,
+        }
+    }
+}
+
+fn parse_text_wrap_shorthand(value: &str) -> Option<(bool, TextWrapStyle)> {
+    let mut mode: Option<bool> = None;
+    let mut style: Option<TextWrapStyle> = None;
+    let mut count = 0usize;
+    for token in value.split_ascii_whitespace() {
+        count += 1;
+        if count > 2 {
+            return None;
+        }
+        match token.to_ascii_lowercase().as_str() {
+            "wrap" if mode.is_none() => mode = Some(true),
+            "nowrap" if mode.is_none() => mode = Some(false),
+            "auto" if style.is_none() => style = Some(TextWrapStyle::Auto),
+            "balance" if style.is_none() => style = Some(TextWrapStyle::Balance),
+            "pretty" if style.is_none() => style = Some(TextWrapStyle::Pretty),
+            "stable" if style.is_none() => style = Some(TextWrapStyle::Stable),
+            _ => return None,
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    Some((mode.unwrap_or(true), style.unwrap_or(TextWrapStyle::Auto)))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum VerticalAlign {
     Baseline,
@@ -1147,7 +1214,14 @@ impl Color {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Length {
     Auto,
-    Terms(LengthTerms),
+    Px(f32),
+    Percent(f32),
+    Em(f32),
+    Rem(f32),
+    Vw(f32),
+    Vh(f32),
+    Ch(f32),
+    Calc(TermsList),
     Clamp(TermsList),
     Smallest(TermsList),
     Largest(TermsList),
@@ -1158,8 +1232,15 @@ impl PartialEq for Length {
     fn eq(&self, other: &Self) -> bool {
         match (*self, *other) {
             (Self::Auto, Self::Auto) => true,
-            (Self::Terms(a), Self::Terms(b)) => a == b,
-            (Self::Clamp(a), Self::Clamp(b))
+            (Self::Px(a), Self::Px(b))
+            | (Self::Percent(a), Self::Percent(b))
+            | (Self::Em(a), Self::Em(b))
+            | (Self::Rem(a), Self::Rem(b))
+            | (Self::Vw(a), Self::Vw(b))
+            | (Self::Vh(a), Self::Vh(b))
+            | (Self::Ch(a), Self::Ch(b)) => a == b,
+            (Self::Calc(a), Self::Calc(b))
+            | (Self::Clamp(a), Self::Clamp(b))
             | (Self::Smallest(a), Self::Smallest(b))
             | (Self::Largest(a), Self::Largest(b)) => a.0 == b.0,
             _ => false,
@@ -1289,59 +1370,145 @@ impl LengthTerms {
 }
 
 impl Length {
+    pub(crate) fn from_terms(terms: LengthTerms) -> Self {
+        let non_zero = usize::from(terms.px != 0.0)
+            + usize::from(terms.em != 0.0)
+            + usize::from(terms.rem != 0.0)
+            + usize::from(terms.percent != 0.0)
+            + usize::from(terms.viewport_width != 0.0)
+            + usize::from(terms.viewport_height != 0.0)
+            + usize::from(terms.zero_width != 0.0);
+        if non_zero == 0 {
+            Self::Px(0.0)
+        } else if non_zero == 1 {
+            if terms.px != 0.0 {
+                Self::Px(terms.px)
+            } else if terms.percent != 0.0 {
+                Self::Percent(terms.percent)
+            } else if terms.em != 0.0 {
+                Self::Em(terms.em)
+            } else if terms.rem != 0.0 {
+                Self::Rem(terms.rem)
+            } else if terms.viewport_width != 0.0 {
+                Self::Vw(terms.viewport_width)
+            } else if terms.viewport_height != 0.0 {
+                Self::Vh(terms.viewport_height)
+            } else {
+                Self::Ch(terms.zero_width)
+            }
+        } else {
+            let clean = |v: f32| if v == 0.0 { 0.0 } else { v };
+            Self::Calc(TermsList::new(vec![LengthTerms {
+                px: clean(terms.px),
+                em: clean(terms.em),
+                rem: clean(terms.rem),
+                percent: clean(terms.percent),
+                viewport_width: clean(terms.viewport_width),
+                viewport_height: clean(terms.viewport_height),
+                zero_width: clean(terms.zero_width),
+            }]))
+        }
+    }
+
+    pub(crate) fn as_terms(self) -> Option<LengthTerms> {
+        Some(match self {
+            Self::Px(px) => LengthTerms {
+                px,
+                ..LengthTerms::default()
+            },
+            Self::Percent(percent) => LengthTerms {
+                percent,
+                ..LengthTerms::default()
+            },
+            Self::Em(em) => LengthTerms {
+                em,
+                ..LengthTerms::default()
+            },
+            Self::Rem(rem) => LengthTerms {
+                rem,
+                ..LengthTerms::default()
+            },
+            Self::Vw(viewport_width) => LengthTerms {
+                viewport_width,
+                ..LengthTerms::default()
+            },
+            Self::Vh(viewport_height) => LengthTerms {
+                viewport_height,
+                ..LengthTerms::default()
+            },
+            Self::Ch(zero_width) => LengthTerms {
+                zero_width,
+                ..LengthTerms::default()
+            },
+            Self::Calc(list) => *list.terms().first()?,
+            Self::Auto | Self::Clamp(_) | Self::Smallest(_) | Self::Largest(_) => return None,
+        })
+    }
+
+    #[inline]
+    pub(crate) fn hash_key(self) -> u64 {
+        let f = |v: f32| if v == 0.0 { 0_u32 } else { v.to_bits() };
+        match self {
+            Self::Auto => 0,
+            Self::Px(v) => (1_u64 << 32) | u64::from(f(v)),
+            Self::Percent(v) => (2_u64 << 32) | u64::from(f(v)),
+            Self::Em(v) => (3_u64 << 32) | u64::from(f(v)),
+            Self::Rem(v) => (4_u64 << 32) | u64::from(f(v)),
+            Self::Vw(v) => (5_u64 << 32) | u64::from(f(v)),
+            Self::Vh(v) => (6_u64 << 32) | u64::from(f(v)),
+            Self::Ch(v) => (7_u64 << 32) | u64::from(f(v)),
+            Self::Calc(l) => (8_u64 << 32) | u64::from(l.0),
+            Self::Clamp(l) => (9_u64 << 32) | u64::from(l.0),
+            Self::Smallest(l) => (10_u64 << 32) | u64::from(l.0),
+            Self::Largest(l) => (11_u64 << 32) | u64::from(l.0),
+        }
+    }
+
     // a percentage needs a definite basis, which an auto-height parent does not give
     #[inline]
     pub(crate) fn has_percent(self) -> bool {
         match self {
-            Self::Auto => false,
-            Self::Terms(terms) => terms.percent != 0.0,
-            Self::Clamp(list) | Self::Smallest(list) | Self::Largest(list) => {
+            Self::Percent(v) => v != 0.0,
+            Self::Auto
+            | Self::Px(_)
+            | Self::Em(_)
+            | Self::Rem(_)
+            | Self::Vw(_)
+            | Self::Vh(_)
+            | Self::Ch(_) => false,
+            Self::Calc(list) | Self::Clamp(list) | Self::Smallest(list) | Self::Largest(list) => {
                 list.terms().iter().any(|terms| terms.percent != 0.0)
             }
         }
     }
 
     pub(crate) const fn px(value: f32) -> Self {
-        Self::Terms(LengthTerms {
-            px: value,
-            em: 0.0,
-            rem: 0.0,
-            percent: 0.0,
-            viewport_width: 0.0,
-            viewport_height: 0.0,
-            zero_width: 0.0,
-        })
+        Self::Px(value)
     }
 
     pub(crate) const fn percent(value: f32) -> Self {
-        Self::Terms(LengthTerms {
-            px: 0.0,
-            em: 0.0,
-            rem: 0.0,
-            percent: value,
-            viewport_width: 0.0,
-            viewport_height: 0.0,
-            zero_width: 0.0,
-        })
+        if value == 0.0 {
+            Self::Px(0.0)
+        } else {
+            Self::Percent(value)
+        }
     }
 
     pub(crate) const fn em(value: f32) -> Self {
-        Self::Terms(LengthTerms {
-            px: 0.0,
-            em: value,
-            rem: 0.0,
-            percent: 0.0,
-            viewport_width: 0.0,
-            viewport_height: 0.0,
-            zero_width: 0.0,
-        })
+        if value == 0.0 {
+            Self::Px(0.0)
+        } else {
+            Self::Em(value)
+        }
     }
 
     #[inline(always)]
     pub(crate) fn resolve(self, containing: f32, font_size: f32) -> Option<f32> {
         match self {
+            Self::Px(px) => Some(px),
             Self::Auto => None,
-            Self::Terms(terms) => Some(terms.resolve(containing, font_size)),
+            Self::Percent(percent) => Some(percent * containing / 100.0),
+            Self::Em(em) => Some(em * font_size),
             other => other.resolve_function(containing, font_size),
         }
     }
@@ -1350,7 +1517,15 @@ impl Length {
     #[inline(never)]
     fn resolve_function(self, containing: f32, font_size: f32) -> Option<f32> {
         match self {
-            Self::Auto | Self::Terms(_) => unreachable!(),
+            Self::Auto | Self::Px(_) | Self::Percent(_) | Self::Em(_) => unreachable!(),
+            Self::Rem(rem) => Some(rem * layout_environment().root_font_size),
+            Self::Vw(vw) => Some(vw * layout_environment().viewport.width / 100.0),
+            Self::Vh(vh) => Some(vh * layout_environment().viewport.height / 100.0),
+            Self::Ch(ch) => Some(ch * zero_advance(font_size)),
+            Self::Calc(list) => list
+                .terms()
+                .first()
+                .map(|terms| terms.resolve(containing, font_size)),
             Self::Clamp(list) => match *list.terms() {
                 [minimum, preferred, maximum] => {
                     let minimum = minimum.resolve(containing, font_size);
@@ -1382,28 +1557,10 @@ impl Length {
         }
     }
 
+    #[inline]
     fn hash_bits(self, hasher: &mut impl std::hash::Hasher) {
         use std::hash::Hash;
-        std::mem::discriminant(&self).hash(hasher);
-        match self {
-            Self::Auto => {}
-            Self::Terms(t) => {
-                // adding 0.0 normalizes -0.0 so equal lengths always land in one bucket
-                [
-                    (t.px + 0.0).to_bits(),
-                    (t.em + 0.0).to_bits(),
-                    (t.rem + 0.0).to_bits(),
-                    (t.percent + 0.0).to_bits(),
-                    (t.viewport_width + 0.0).to_bits(),
-                    (t.viewport_height + 0.0).to_bits(),
-                    (t.zero_width + 0.0).to_bits(),
-                ]
-                .hash(hasher);
-            }
-            Self::Clamp(list) | Self::Smallest(list) | Self::Largest(list) => {
-                list.0.hash(hasher);
-            }
-        }
+        self.hash_key().hash(hasher);
     }
 }
 
@@ -2202,6 +2359,8 @@ pub(crate) struct InheritedText {
     pub(crate) space_collapse: SpaceCollapse,
     // whether lines wrap at all (text-wrap-mode)
     pub(crate) wrap: bool,
+    pub(crate) text_wrap_style: TextWrapStyle,
+    pub(crate) hyphens: Hyphens,
     pub(crate) word_break: crate::linebreak::WordBreak,
     pub(crate) overflow_wrap: OverflowWrap,
     pub(crate) rtl: bool,
@@ -2240,6 +2399,8 @@ impl Default for InheritedText {
             line_height: Length::Auto,
             space_collapse: SpaceCollapse::Collapse,
             wrap: true,
+            text_wrap_style: TextWrapStyle::Auto,
+            hyphens: Hyphens::Manual,
             word_break: crate::linebreak::WordBreak::Normal,
             overflow_wrap: OverflowWrap::Normal,
             rtl: false,
@@ -2309,6 +2470,8 @@ impl InheritedText {
             line_height,
             space_collapse,
             wrap,
+            text_wrap_style,
+            hyphens,
             word_break,
             overflow_wrap,
             rtl,
@@ -2344,6 +2507,8 @@ impl InheritedText {
             && *text_fill == style.text_fill
             && *space_collapse == style.space_collapse
             && *wrap == style.wrap
+            && *text_wrap_style == style.text_wrap_style
+            && *hyphens == style.hyphens
             && *word_break == style.word_break
             && *overflow_wrap == style.overflow_wrap
             && *rtl == style.rtl
@@ -2388,7 +2553,9 @@ impl InheritedText {
             | (u64::from(self.decoration.underline) << 49)
             | (u64::from(self.decoration.overline) << 50)
             | (u64::from(self.decoration.line_through) << 51)
-            | ((self.decoration.style as u64) << 52);
+            | ((self.decoration.style as u64) << 52)
+            | ((self.text_wrap_style as u64) << 55)
+            | ((self.hyphens as u64) << 57);
         packed.hash(&mut h);
         if matches!(
             self.list_style_type,
@@ -2399,14 +2566,8 @@ impl InheritedText {
         if self.page_name != 0 {
             self.page_name.hash(&mut h);
         }
-        if let Length::Terms(t) = self.line_height {
-            (t.px.to_bits(), t.em.to_bits(), t.percent.to_bits()).hash(&mut h);
-        } else {
-            std::mem::discriminant(&self.line_height).hash(&mut h);
-        }
-        if let Length::Terms(t) = self.letter_spacing {
-            (t.px.to_bits(), t.em.to_bits()).hash(&mut h);
-        }
+        self.line_height.hash_key().hash(&mut h);
+        self.letter_spacing.hash_key().hash(&mut h);
         if let Some(c) = self.text_fill {
             (c.red, c.green, c.blue, c.alpha).hash(&mut h);
         }
@@ -2494,6 +2655,8 @@ pub(crate) fn inherited_text(style: &Style) -> InheritedText {
         line_height: style.line_height,
         space_collapse: style.space_collapse,
         wrap: style.wrap,
+        text_wrap_style: style.text_wrap_style,
+        hyphens: style.hyphens,
         word_break: style.word_break,
         overflow_wrap: style.overflow_wrap,
         rtl: style.rtl,
@@ -4385,6 +4548,8 @@ pub(crate) struct Style {
     pub line_height_absolute: bool,
     pub space_collapse: SpaceCollapse,
     pub wrap: bool,
+    pub text_wrap_style: TextWrapStyle,
+    pub hyphens: Hyphens,
     pub word_break: crate::linebreak::WordBreak,
     pub overflow_wrap: OverflowWrap,
     // direction: rtl
@@ -4635,6 +4800,8 @@ impl Style {
             line_height_absolute: false,
             space_collapse: parent_text.space_collapse,
             wrap: parent_text.wrap,
+            text_wrap_style: parent_text.text_wrap_style,
+            hyphens: parent_text.hyphens,
             word_break: parent_text.word_break,
             overflow_wrap: parent_text.overflow_wrap,
             rtl: parent_text.rtl,
@@ -4753,6 +4920,7 @@ pub struct Stylesheet {
     has_bidi_properties: bool,
     has_generated_content: bool,
     has_css_counters: bool,
+    has_subgrid: bool,
     // a number no differently parsed sheet has
     identity: u64,
     // the compounds that carry :hover, or none where one sits inside another pseudo-class
@@ -6235,6 +6403,7 @@ impl Stylesheet {
             })
         });
         let has_css_counters = rules_use_css_counters(&rules);
+        let has_subgrid = rules_use_subgrid(&rules);
         let styled_pseudo = styled_pseudo_elements(&rules);
         Ok(Self {
             identity: next_identity(),
@@ -6264,6 +6433,7 @@ impl Stylesheet {
             has_bidi_properties,
             has_generated_content,
             has_css_counters,
+            has_subgrid,
             shadow_sheets: RefCell::default(),
             styled_pseudo_elements: styled_pseudo,
             font_faces,
@@ -6352,6 +6522,7 @@ impl Stylesheet {
             })
         });
         let has_css_counters = rules_use_css_counters(&rules);
+        let has_subgrid = rules_use_subgrid(&rules);
         let styled_pseudo = styled_pseudo_elements(&rules);
         (
             Self {
@@ -6382,6 +6553,7 @@ impl Stylesheet {
                 has_bidi_properties,
                 has_generated_content,
                 has_css_counters,
+                has_subgrid,
                 shadow_sheets: RefCell::default(),
                 styled_pseudo_elements: styled_pseudo,
                 font_faces,
@@ -6396,6 +6568,10 @@ impl Stylesheet {
 
     pub(crate) fn has_css_counters(&self) -> bool {
         self.has_css_counters
+    }
+
+    pub(crate) fn has_subgrid(&self) -> bool {
+        self.has_subgrid
     }
 
     pub(crate) fn has_bidi_properties(&self) -> bool {
@@ -7672,11 +7848,12 @@ impl Stylesheet {
         let hidden = element
             .and_then(|element| element.attr("hidden"))
             .is_some_and(|hidden| !hidden.eq_ignore_ascii_case("until-found"));
-        let cascaded = self.cascaded_values(
+        let cascaded = self.cascaded_values_with_memo(
             context.document,
             context.node,
             context.pseudo,
             context.state,
+            true,
         );
         let custom_properties =
             inherited_custom_properties(context.state, context.document, context.node);
@@ -7714,6 +7891,7 @@ impl Stylesheet {
             let hash = key.hash_key();
             (hash, key)
         });
+        let mut inputs = Some(inputs);
         if let Some((hash, ref ckey)) = cascade_key {
             let hit = STYLE_MEMO.with(|memo| {
                 let mut memo = memo.borrow_mut();
@@ -7727,7 +7905,7 @@ impl Stylesheet {
                 memo.entries
                     .entry(key)
                     .or_insert_with(|| Vec::with_capacity(1))
-                    .push((inputs.clone(), shared.clone(), None, false));
+                    .push((inputs.take().unwrap(), shared.clone(), None, false));
                 Some(shared)
             });
             if let Some(style) = hit {
@@ -7746,6 +7924,7 @@ impl Stylesheet {
                 return style;
             }
         }
+        let inputs = inputs.unwrap();
         let outer = ANIMATION_WAKE.with(std::cell::Cell::take);
         let reported = moment_reports();
         let mut shareable = cascade_key.is_some();
@@ -7816,6 +7995,60 @@ impl Stylesheet {
         )
     }
 
+    #[cfg_attr(debug_assertions, inline(never))]
+    #[allow(clippy::too_many_arguments)]
+    fn apply_css_wide_keyword(
+        &self,
+        style: &mut Style,
+        name: &str,
+        hidden: bool,
+        context: &StyleContext<'_>,
+        property: &str,
+        keyword: &str,
+        shareable: &mut bool,
+    ) {
+        let initial = || {
+            Style::default_for(
+                "",
+                16.0,
+                Color::BLACK,
+                FontWeight::NORMAL,
+                Default::default(),
+            )
+        };
+        let inherited = || {
+            let mut base = Style::default_for(
+                name,
+                context.parent_font_size,
+                context.parent_color,
+                context.parent_weight,
+                *context.parent_text,
+            );
+            if hidden {
+                base.display = Display::None;
+            }
+            base
+        };
+        let from = if keyword == "initial" {
+            initial()
+        } else {
+            inherited()
+        };
+        if !reset_inherited_property(style, &from, property) {
+            let from = match keyword {
+                "inherit" => {
+                    *shareable = false;
+                    self.parent_style(context)
+                }
+                "revert" | "revert-layer" => Some(from),
+                _ => Some(initial()),
+            };
+            if let Some(from) = from {
+                reset_property(style, &from, property);
+            }
+        }
+    }
+
     fn compute_style_with(
         &self,
         context: &StyleContext<'_>,
@@ -7853,13 +8086,14 @@ impl Stylesheet {
         let custom_properties = custom_properties.unwrap_or(&empty_properties);
         // motion state belongs to the element itself, not to its generated boxes
         let own = pseudo.is_none().then_some(node);
-        let mut animation_builder = AnimationBuilder::default();
+        let mut animation_builder: Option<AnimationBuilder> = None;
         let mut base_values = BTreeMap::new();
         // declarations apply in cascade order, with writing-mode/direction and color resolved first
         let mut values: Vec<(u8, Specificity, usize, &str, &str)> =
             Vec::with_capacity(cascaded.len());
         let mut has_animation = false;
         let mut all_index = None;
+        let mut sorted = true;
         for (property, (rank, order, value)) in cascaded.iter() {
             let prop = property.as_str();
             if prop.starts_with("--") {
@@ -7878,69 +8112,63 @@ impl Stylesheet {
                 }
                 _ => 2,
             };
+            if sorted
+                && let Some(&(prev_p, prev_r, prev_o, _, _)) = values.last()
+                && (priority, *rank, *order) < (prev_p, prev_r, prev_o)
+            {
+                sorted = false;
+            }
             values.push((priority, *rank, *order, prop, value.as_str()));
         }
         let needs_base = !state.reduced_motion && has_animation;
-        let inherited = style;
-        let initial = || {
-            Style::default_for(
-                "",
-                16.0,
-                Color::BLACK,
-                FontWeight::NORMAL,
-                Default::default(),
-            )
-        };
+        if has_animation {
+            animation_builder = Some(AnimationBuilder::default());
+        }
         // all resets every declaration beneath it, so only those that outrank it remain
         if let Some(index) = all_index {
             let (_, rank, order, _, value) = values.swap_remove(index);
-            style = match css_wide_keyword(value) {
-                Some("initial") => initial(),
-                Some(_) => Style::default_for(
-                    "",
-                    parent_font_size,
-                    parent_color,
-                    parent_weight,
-                    parent_text_value,
-                ),
-                None => style,
-            };
+            apply_all_reset(
+                &mut style,
+                value,
+                parent_font_size,
+                parent_color,
+                parent_weight,
+                parent_text_value,
+            );
             values.retain(|&(_, other_rank, other_order, _, _)| {
                 (other_rank, other_order) > (rank, order)
             });
+            sorted = false;
         }
-        if values.len() > 1 {
-            values.sort_unstable_by_key(|&(priority, rank, order, _, _)| (priority, rank, order));
+        if !sorted && values.len() > 1 {
+            if values.len() == 2 {
+                if (values[1].0, values[1].1, values[1].2) < (values[0].0, values[0].1, values[0].2)
+                {
+                    values.swap(0, 1);
+                }
+            } else {
+                values
+                    .sort_unstable_by_key(|&(priority, rank, order, _, _)| (priority, rank, order));
+            }
         }
         for (_, _, _, property, value) in values {
             let Some(value) = resolve_custom_value(value, custom_properties) else {
                 continue;
             };
             if let Some(keyword) = css_wide_keyword(&value) {
-                if has_animation && animation_builder.apply(property, &value) {
+                if let Some(builder) = animation_builder.as_mut()
+                    && builder.apply(property, &value)
+                {
                     continue;
                 }
-                let from = if keyword == "initial" {
-                    initial()
-                } else {
-                    inherited
-                };
-                if !reset_inherited_property(&mut style, &from, property) {
-                    let from = match keyword {
-                        "inherit" => {
-                            *shareable = false;
-                            self.parent_style(context)
-                        }
-                        "revert" | "revert-layer" => Some(inherited),
-                        _ => Some(initial()),
-                    };
-                    if let Some(from) = from {
-                        reset_property(&mut style, &from, property);
-                    }
-                }
+                self.apply_css_wide_keyword(
+                    &mut style, name, hidden, context, property, keyword, shareable,
+                );
                 continue;
             }
-            if has_animation && animation_builder.apply(property, &value) {
+            if let Some(builder) = animation_builder.as_mut()
+                && builder.apply(property, &value)
+            {
                 continue;
             }
             apply_declaration(&mut style, property, &value);
@@ -7984,7 +8212,7 @@ impl Stylesheet {
             }
         }
         // animated values win over the normal cascade, as the animation origin requires
-        let animation = animation_builder.finish();
+        let animation = animation_builder.and_then(AnimationBuilder::finish);
         if let Some(animation) = animation.filter(|a| !state.reduced_motion && a.duration > 0) {
             *shareable = false;
             let started = own
@@ -8935,15 +9163,16 @@ impl Stylesheet {
         if (written.len() + extra_roots.len()).saturating_mul(16) < entries.len() {
             let mut visited = crate::hashing::HashSet::default();
             for root in written.into_iter().chain(extra_roots) {
-                if !visited.insert(root) {
-                    continue;
-                }
-                for node in document.subtree(root) {
+                document.walk_subtree(root, |node| {
+                    if !visited.insert(node) {
+                        return false;
+                    }
                     entries.remove(&(node, None));
                     for &pseudo in seen_pseudos {
                         entries.remove(&(node, Some(pseudo)));
                     }
-                }
+                    true
+                });
             }
             return;
         }
@@ -9065,6 +9294,18 @@ impl Stylesheet {
         pseudo: Option<PseudoElement>,
         state: &StyleState,
     ) -> Rc<Cascade> {
+        let memo_live = STYLE_MEMO.with(|memo| memo.borrow().is_some());
+        self.cascaded_values_with_memo(document, node, pseudo, state, memo_live)
+    }
+
+    fn cascaded_values_with_memo(
+        &self,
+        document: &Document,
+        node: NodeId,
+        pseudo: Option<PseudoElement>,
+        state: &StyleState,
+        memo_live: bool,
+    ) -> Rc<Cascade> {
         let cascade = || Rc::new(self.cascade(document, node, pseudo, state));
         // a shadow tree's sheet is its style elements' text, which no version follows
         if !self.follows_versions() {
@@ -9075,7 +9316,7 @@ impl Stylesheet {
             crate::profile::count("style: cascade unkept, shadow roots");
             return cascade();
         }
-        if !STYLE_MEMO.with(|memo| memo.borrow().is_some()) {
+        if !memo_live {
             crate::profile::count("style: cascade unkept, outside a style pass");
             return cascade();
         }
@@ -11566,16 +11807,8 @@ fn parse_translate(value: &str) -> Option<(Length, Length)> {
 }
 
 fn add_lengths(left: Length, right: Length) -> Option<Length> {
-    match (left, right) {
-        (Length::Terms(left), Length::Terms(right)) => Some(Length::Terms(LengthTerms {
-            px: left.px + right.px,
-            em: left.em + right.em,
-            rem: left.rem + right.rem,
-            percent: left.percent + right.percent,
-            viewport_width: left.viewport_width + right.viewport_width,
-            viewport_height: left.viewport_height + right.viewport_height,
-            zero_width: left.zero_width + right.zero_width,
-        })),
+    match (left.as_terms(), right.as_terms()) {
+        (Some(left), Some(right)) => Some(Length::from_terms(left.plus(right))),
         _ => None,
     }
 }
@@ -11856,6 +12089,59 @@ fn rules_use_css_counters(rules: &[Rule]) -> bool {
                     || decl.value.to_ascii_lowercase().contains("attr(")))
         })
     })
+}
+
+fn rules_use_subgrid(rules: &[Rule]) -> bool {
+    rules.iter().any(|rule| {
+        rule.declarations.iter().any(|decl| {
+            matches!(
+                decl.property.as_str(),
+                "grid-template-columns" | "grid-template-rows" | "grid-template" | "grid"
+            ) && (decl
+                .value
+                .as_bytes()
+                .windows(7)
+                .any(|w| w.eq_ignore_ascii_case(b"subgrid"))
+                || decl
+                    .value
+                    .as_bytes()
+                    .windows(4)
+                    .any(|w| w.eq_ignore_ascii_case(b"var("))
+                || decl.value.trim().eq_ignore_ascii_case("inherit"))
+        })
+    })
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn apply_all_reset(
+    style: &mut Style,
+    value: &str,
+    parent_font_size: f32,
+    parent_color: Color,
+    parent_weight: FontWeight,
+    parent_text_value: InheritedText,
+) {
+    match css_wide_keyword(value) {
+        Some("initial") => {
+            *style = Style::default_for(
+                "",
+                16.0,
+                Color::BLACK,
+                FontWeight::NORMAL,
+                Default::default(),
+            );
+        }
+        Some(_) => {
+            *style = Style::default_for(
+                "",
+                parent_font_size,
+                parent_color,
+                parent_weight,
+                parent_text_value,
+            );
+        }
+        None => {}
+    }
 }
 
 fn strip_content_alt_text(value: &str) -> &str {
@@ -12961,11 +13247,8 @@ fn parse_column_width(value: &str) -> Option<Length> {
         return Some(Length::Auto);
     }
     let len = parse_length(trimmed)?;
-    if let Length::Terms(t) = len
-        && t.px < 0.0
-        && t.em == 0.0
-        && t.rem == 0.0
-        && t.percent == 0.0
+    if let Length::Px(px) = len
+        && px < 0.0
     {
         return None;
     }
@@ -14639,9 +14922,16 @@ fn reset_inherited_property(style: &mut Style, from: &Style, property: &str) -> 
         "white-space" => {
             style.space_collapse = from.space_collapse;
             style.wrap = from.wrap;
+            style.text_wrap_style = from.text_wrap_style;
         }
         "white-space-collapse" => style.space_collapse = from.space_collapse,
-        "text-wrap" | "text-wrap-mode" => style.wrap = from.wrap,
+        "text-wrap" => {
+            style.wrap = from.wrap;
+            style.text_wrap_style = from.text_wrap_style;
+        }
+        "text-wrap-mode" => style.wrap = from.wrap,
+        "text-wrap-style" => style.text_wrap_style = from.text_wrap_style,
+        "hyphens" | "-webkit-hyphens" | "-moz-hyphens" => style.hyphens = from.hyphens,
         "word-break" => style.word_break = from.word_break,
         "overflow-wrap" | "word-wrap" => style.overflow_wrap = from.overflow_wrap,
         "direction" => style.rtl = from.rtl,
@@ -15070,7 +15360,11 @@ const SUPPORTED_PROPERTIES: &[&str] = &[
     "word-wrap",
     "overflow-wrap",
     "word-break",
+    "text-wrap",
     "text-wrap-mode",
+    "text-wrap-style",
+    "hyphens",
+    "-webkit-hyphens",
     "white-space-collapse",
     "white-space",
     "align-content",
@@ -15347,10 +15641,7 @@ fn length_token(token: &str, percent: bool) -> bool {
     if token.parse::<f64>().is_ok() || (!percent && token.ends_with('%')) {
         return false;
     }
-    matches!(
-        parse_length(token),
-        Some(Length::Terms(_) | Length::Clamp(..) | Length::Smallest(..) | Length::Largest(..))
-    )
+    matches!(parse_length(token), Some(len) if len != Length::Auto)
 }
 
 fn number_token(token: &str) -> Option<f64> {
@@ -15657,6 +15948,36 @@ pub(crate) fn supports_declaration(property: &str, value: &str) -> bool {
             CSS_WIDE_KEYWORDS.contains(&lower.as_str())
                 || lower.contains("var(")
                 || UnicodeBidi::parse(&lower).is_some()
+        }
+        "text-wrap" => {
+            let lower = value.trim().to_ascii_lowercase();
+            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
+                || lower.contains("var(")
+                || parse_text_wrap_shorthand(&lower).is_some()
+        }
+        "text-wrap-mode" => {
+            let lower = value.trim().to_ascii_lowercase();
+            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
+                || lower.contains("var(")
+                || matches!(lower.as_str(), "wrap" | "nowrap")
+        }
+        "text-wrap-style" => {
+            let lower = value.trim().to_ascii_lowercase();
+            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
+                || lower.contains("var(")
+                || TextWrapStyle::parse(&lower).is_some()
+        }
+        "hyphens" | "-webkit-hyphens" => {
+            let lower = value.trim().to_ascii_lowercase();
+            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
+                || lower.contains("var(")
+                || Hyphens::parse(&lower).is_some()
+        }
+        "overflow-wrap" | "word-wrap" => {
+            let lower = value.trim().to_ascii_lowercase();
+            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
+                || lower.contains("var(")
+                || matches!(lower.as_str(), "normal" | "break-word" | "anywhere")
         }
         "mix-blend-mode" => {
             let lower = value.trim().to_ascii_lowercase();
@@ -16423,17 +16744,20 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
             }
         }
         "white-space" => {
-            let (collapse, wrap) = match value.trim().to_ascii_lowercase().as_str() {
-                "normal" => (SpaceCollapse::Collapse, true),
-                "nowrap" => (SpaceCollapse::Collapse, false),
-                "pre" => (SpaceCollapse::Preserve, false),
-                "pre-wrap" => (SpaceCollapse::Preserve, true),
-                "pre-line" => (SpaceCollapse::PreserveBreaks, true),
-                "break-spaces" => (SpaceCollapse::BreakSpaces, true),
-                _ => (style.space_collapse, style.wrap),
+            let (collapse, wrap, reset_style) = match value.trim().to_ascii_lowercase().as_str() {
+                "normal" => (SpaceCollapse::Collapse, true, true),
+                "nowrap" => (SpaceCollapse::Collapse, false, true),
+                "pre" => (SpaceCollapse::Preserve, false, true),
+                "pre-wrap" => (SpaceCollapse::Preserve, true, true),
+                "pre-line" => (SpaceCollapse::PreserveBreaks, true, true),
+                "break-spaces" => (SpaceCollapse::BreakSpaces, true, true),
+                _ => (style.space_collapse, style.wrap, false),
             };
             style.space_collapse = collapse;
             style.wrap = wrap;
+            if reset_style {
+                style.text_wrap_style = TextWrapStyle::Auto;
+            }
         }
         "white-space-collapse" => {
             style.space_collapse = match value.trim().to_ascii_lowercase().as_str() {
@@ -16444,17 +16768,25 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
                 _ => style.space_collapse,
             };
         }
-        "text-wrap-mode" | "text-wrap" => {
-            match value
-                .split_ascii_whitespace()
-                .next()
-                .unwrap_or("")
-                .to_ascii_lowercase()
-                .as_str()
-            {
-                "nowrap" => style.wrap = false,
-                "wrap" | "balance" | "pretty" | "stable" => style.wrap = true,
-                _ => {}
+        "text-wrap-mode" => match value.trim().to_ascii_lowercase().as_str() {
+            "nowrap" => style.wrap = false,
+            "wrap" => style.wrap = true,
+            _ => {}
+        },
+        "text-wrap-style" => {
+            if let Some(wrap_style) = TextWrapStyle::parse(value) {
+                style.text_wrap_style = wrap_style;
+            }
+        }
+        "text-wrap" => {
+            if let Some((wrap, wrap_style)) = parse_text_wrap_shorthand(value) {
+                style.wrap = wrap;
+                style.text_wrap_style = wrap_style;
+            }
+        }
+        "hyphens" | "-webkit-hyphens" | "-moz-hyphens" => {
+            if let Some(hyphens) = Hyphens::parse(value) {
+                style.hyphens = hyphens;
             }
         }
         "word-break" => {
@@ -16897,10 +17229,7 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
             }
         }
         "object-position" => {
-            let centre = Length::Terms(LengthTerms {
-                percent: 50.0,
-                ..LengthTerms::default()
-            });
+            let centre = Length::percent(50.0);
             style.object_position =
                 parse_background_position(value).filter(|&position| position != (centre, centre));
         }
@@ -17397,7 +17726,7 @@ pub(crate) fn parse_length(value: &str) -> Option<Length> {
         .strip_prefix("calc(")
         .and_then(|rest| rest.strip_suffix(')'))
     {
-        return parse_length_sum(expression).map(Length::Terms);
+        return parse_length_sum(expression).map(Length::from_terms);
     }
     if let Some(arguments) = value
         .strip_prefix("clamp(")
@@ -17420,7 +17749,7 @@ pub(crate) fn parse_length(value: &str) -> Option<Length> {
         let terms = parse_length_arguments(arguments, 2)?;
         return Some(Length::Largest(TermsList::new(terms)));
     }
-    parse_length_unit(value).map(Length::Terms)
+    parse_length_unit(value).map(Length::from_terms)
 }
 
 fn parse_length_arguments(arguments: &str, expected: usize) -> Option<Vec<LengthTerms>> {
@@ -19546,17 +19875,7 @@ fn parse_gap_length(value: &str) -> Option<Length> {
     let length = parse_length(value)?;
     match length {
         Length::Auto => None,
-        Length::Terms(terms)
-            if terms.em == 0.0
-                && terms.rem == 0.0
-                && terms.percent == 0.0
-                && terms.viewport_width == 0.0
-                && terms.viewport_height == 0.0
-                && terms.zero_width == 0.0
-                && terms.px < 0.0 =>
-        {
-            None
-        }
+        Length::Px(px) if px < 0.0 => None,
         other => Some(other),
     }
 }
@@ -19665,8 +19984,8 @@ fn parse_individual_transform(
             parse_length(y)?,
             0.0,
         )),
-        ("translate", [x, y, z]) => match parse_length(z)? {
-            Length::Terms(terms) => Some(TransformOp::Translate(
+        ("translate", [x, y, z]) => match parse_length(z)?.as_terms() {
+            Some(terms) => Some(TransformOp::Translate(
                 parse_length(x)?,
                 parse_length(y)?,
                 terms.px,
@@ -19697,9 +20016,7 @@ fn parse_individual_transform(
 }
 
 fn parse_perspective_px(value: &str) -> Option<f32> {
-    let Length::Terms(terms) = parse_length(value)? else {
-        return None;
-    };
+    let terms = parse_length(value)?.as_terms()?;
     if terms.percent != 0.0
         || terms.viewport_width != 0.0
         || terms.viewport_height != 0.0
@@ -19862,12 +20179,7 @@ fn parse_background_size(value: &str) -> Option<BackgroundSize> {
 
 // keywords become percentages; one value centers the other axis
 pub(crate) fn parse_background_position(value: &str) -> Option<(Length, Length)> {
-    let percent = |amount: f32| {
-        Length::Terms(LengthTerms {
-            percent: amount,
-            ..LengthTerms::default()
-        })
-    };
+    let percent = Length::percent;
     let words = split_words(value.trim());
     if words.is_empty() || words.len() > 2 {
         return None;
@@ -20431,16 +20743,10 @@ mod tests {
         assert_eq!(Color::parse("#42d3b4"), Some(Color::opaque(66, 211, 180)));
         assert_eq!(Color::parse("#abc"), Some(Color::opaque(170, 187, 204)));
         assert_eq!(parse_length("2em"), Some(Length::em(2.0)));
-        assert_eq!(
-            parse_length("68%"),
-            Some(Length::Terms(LengthTerms {
-                percent: 68.0,
-                ..LengthTerms::default()
-            }))
-        );
+        assert_eq!(parse_length("68%"), Some(Length::percent(68.0)));
         assert_eq!(
             parse_length("calc(100% - 20px)"),
-            Some(Length::Terms(LengthTerms {
+            Some(Length::from_terms(LengthTerms {
                 px: -20.0,
                 percent: 100.0,
                 ..LengthTerms::default()

@@ -4,9 +4,9 @@ use crate::bidi::{
 };
 use crate::border::{BorderSide, BorderStyle, CornerLengths};
 use crate::css::{
-    AlignContent, AlignItems, Color, Display, Edges, FontWeight, InheritedText, JustifyContent,
-    Length, LengthTerms, Overflow, Position, PseudoElement, SharedText, Style, StyleContext,
-    StyleState, Stylesheet, TextAlign, UnicodeBidi, inherited_text,
+    AlignContent, AlignItems, Color, Display, Edges, FontWeight, Hyphens, InheritedText,
+    JustifyContent, Length, Overflow, Position, PseudoElement, SharedText, Style, StyleContext,
+    StyleState, Stylesheet, TextAlign, TextWrapStyle, UnicodeBidi, inherited_text,
 };
 use crate::css::{
     BreakEdge, BreakInside, BulletKind, Clear, ColumnFill, ContentResult, ContentSize,
@@ -18,7 +18,9 @@ use crate::font::{FontStack, FontStyle};
 use crate::grid::{Breadth, GridLine, GridPlacement, TrackList, TrackSize, Tracks};
 use crate::hashing::HashMap;
 use crate::image::Image;
-use crate::linebreak::{WordBreak, break_opportunities};
+use crate::linebreak::{
+    WordBreak, break_opportunities, grapheme_boundaries, hyphenation_points, strip_soft_hyphens,
+};
 use crate::media::ContainerSize;
 use crate::range::RangeBounds;
 use std::rc::Rc;
@@ -213,6 +215,21 @@ pub(crate) enum BoxFlowMeta {
     SelfCollapsing(f32),
 }
 
+#[derive(Clone)]
+pub(crate) struct LayoutFonts(pub(crate) Rc<crate::font::FontSet>);
+
+impl std::fmt::Debug for LayoutFonts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LayoutFonts")
+    }
+}
+
+impl PartialEq for LayoutFonts {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct LayoutDocument {
     pub viewport: Size,
@@ -220,6 +237,8 @@ pub struct LayoutDocument {
     pub(crate) images: Vec<ImageLayer>,
     // prose ranges to highlight, keyed by the DOM text node that owns the run
     pub(crate) prose_selections: Vec<ProseSpan>,
+    // fonts active when this layout was built, so hit-testing sees loaded @font-face faces
+    pub(crate) fonts: Option<LayoutFonts>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -412,9 +431,37 @@ struct InlineLine {
     bidi: Option<ParagraphBidi>,
     // text-overflow: ellipsis on a block that clips its overflow
     ellipsis: bool,
+    // buffered breakable items when text-wrap-style is balance or pretty
+    balance: Option<Box<BalanceBuffer>>,
     fragments: Vec<InlineFragment>,
     // inline-block and replaced boxes already placed by a flushed line
     placed: Vec<LayoutBox>,
+}
+
+struct BalanceItem {
+    space_before: Option<InlineFragment>,
+    fragments: Vec<InlineFragment>,
+    breakable: bool,
+}
+
+struct BalanceBuffer {
+    style: TextWrapStyle,
+    items: Vec<BalanceItem>,
+    pending_opening_edges: Vec<InlineFragment>,
+}
+
+impl BalanceBuffer {
+    fn new(style: TextWrapStyle) -> Self {
+        Self {
+            style,
+            items: Vec::new(),
+            pending_opening_edges: Vec::new(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.items.is_empty() && self.pending_opening_edges.is_empty()
+    }
 }
 
 struct ParagraphBidi {
@@ -486,6 +533,10 @@ impl InlineLine {
         self.fragments
             .iter()
             .any(|fragment| fragment.edge.is_none())
+            || self
+                .balance
+                .as_ref()
+                .is_some_and(|buf| !buf.items.is_empty())
     }
 
     // the text just before any element edges, which owns a collapsed space that follows it
@@ -521,8 +572,7 @@ impl InlineLine {
     // padding on that side
     fn push_edge(&mut self, decoration: usize, opening: bool, width: f32) {
         let level = self.take_edge_level();
-        self.used += width;
-        self.fragments.push(InlineFragment {
+        let frag = InlineFragment {
             text: String::new(),
             width,
             font_size: 0.0,
@@ -542,7 +592,19 @@ impl InlineLine {
             leading: 0.0,
             baseline: 0.0,
             shift: LineShift::Raise(0.0),
-        });
+        };
+        if let Some(ref mut buf) = self.balance {
+            if opening {
+                buf.pending_opening_edges.push(frag);
+            } else if let Some(last) = buf.items.last_mut() {
+                last.fragments.push(frag);
+            } else {
+                buf.pending_opening_edges.push(frag);
+            }
+            return;
+        }
+        self.used += width;
+        self.fragments.push(frag);
     }
 
     fn available(&self, content_width: f32) -> f32 {
@@ -1775,6 +1837,7 @@ pub fn layout_with_state(
         root,
         images: Vec::new(),
         prose_selections: Vec::new(),
+        fonts: Some(LayoutFonts(crate::font::active_fonts())),
     }
 }
 
@@ -2892,181 +2955,188 @@ fn resolve_anchor_positioning(
 
     let targets = std::mem::take(&mut ctx.targets);
     for target in targets {
-        let Some((base_style, parent_style)) = style_of_box(
-            ctx.document,
-            ctx.stylesheet,
-            ctx.style_state,
-            ctx.root_font,
-            target.node,
-            target.generated,
-        ) else {
-            continue;
-        };
-        let Some(base_handle) = base_style.anchor else {
-            continue;
-        };
-        let base_data = (*base_handle.data()).clone();
-
-        let mut candidates: Vec<(Style, crate::css::AnchorStyleData)> =
-            Vec::with_capacity(1 + base_data.try_fallbacks.len());
-        candidates.push((base_style, base_data.clone()));
-
-        for fallback in &base_data.try_fallbacks {
-            let mut cand_style = base_style;
-            let mut cand_data = base_data.clone();
-            let valid = match fallback {
-                crate::css::PositionTryFallback::Area(area) => {
-                    cand_data.position_area = Some(*area);
-                    cand_data.resolved_area_override = None;
-                    cand_style.anchor = crate::css::intern_anchor_style(cand_data.clone());
-                    true
-                }
-                crate::css::PositionTryFallback::Option { name, tactics } => {
-                    let applied = match name {
-                        Some(rule_name) => {
-                            if ctx
-                                .stylesheet
-                                .apply_position_try(&mut cand_style, rule_name)
-                            {
-                                cand_data = cand_style
-                                    .anchor
-                                    .map(|h| (*h.data()).clone())
-                                    .unwrap_or_default();
-                                true
-                            } else {
-                                false
-                            }
-                        }
-                        None => true,
-                    };
-                    if applied {
-                        for &tactic in tactics {
-                            crate::css::apply_try_tactic(
-                                &mut cand_style,
-                                &mut cand_data,
-                                tactic,
-                                target.cb_wm,
-                                target.cb_rtl,
-                            );
-                        }
-                        cand_style.anchor = crate::css::intern_anchor_style(cand_data.clone());
-                    }
-                    applied
-                }
-            };
-            if valid {
-                candidates.push((cand_style, cand_data));
-            }
-        }
-
-        let order = base_data.try_order;
-        let mut ordered_indices: Vec<usize> = (0..candidates.len()).collect();
-        if order != crate::css::PositionTryOrder::Normal && candidates.len() > 1 {
-            let font_size = base_style
-                .font_size
-                .resolve(parent_style.font_size, parent_style.font_size)
-                .unwrap_or(parent_style.font_size)
-                .max(0.0);
-            let scores: Vec<f32> = candidates
-                .iter()
-                .map(|(style, data)| {
-                    let (imcb, _, _, _) =
-                        evaluate_candidate_imcb(&mut ctx, &target, style, data, font_size);
-                    match order {
-                        crate::css::PositionTryOrder::Normal => 0.0,
-                        crate::css::PositionTryOrder::MostWidth => imcb.width,
-                        crate::css::PositionTryOrder::MostHeight => imcb.height,
-                        crate::css::PositionTryOrder::MostBlockSize => {
-                            if target.cb_wm.is_vertical() {
-                                imcb.width
-                            } else {
-                                imcb.height
-                            }
-                        }
-                        crate::css::PositionTryOrder::MostInlineSize => {
-                            if target.cb_wm.is_vertical() {
-                                imcb.height
-                            } else {
-                                imcb.width
-                            }
-                        }
-                    }
-                })
-                .collect();
-            ordered_indices.sort_by(|&a, &b| {
-                scores[b]
-                    .partial_cmp(&scores[a])
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then_with(|| a.cmp(&b))
-            });
-        }
-
-        let mut base_result: Option<(LayoutBox, bool, Option<usize>)> = None;
-        let mut chosen: Option<(LayoutBox, bool, Option<usize>)> = None;
-        for idx in ordered_indices {
-            let (cand_style, cand_data) = &candidates[idx];
-            if let Some(res) =
-                layout_anchor_candidate(&mut ctx, &target, &parent_style, *cand_style, cand_data)
-            {
-                if res.1 {
-                    chosen = Some(res);
-                    break;
-                }
-                if idx == 0 {
-                    base_result = Some(res);
-                }
-            }
-        }
-        let Some((mut final_box, fits, anchor_idx)) = chosen.or_else(|| {
-            base_result.or_else(|| {
-                let (s, d) = &candidates[0];
-                layout_anchor_candidate(&mut ctx, &target, &parent_style, *s, d)
-            })
-        }) else {
-            continue;
-        };
-
-        let vis = base_data.visibility;
-        let requires_default_anchor = matches!(
-            base_data.position_anchor,
-            crate::css::PositionAnchor::Named(_)
-        ) || base_data.position_area.is_some();
-        let hide = (vis.anchors_valid && requires_default_anchor && anchor_idx.is_none())
-            || (vis.anchors_visible
-                && anchor_idx.is_some_and(|i| !ctx.anchors[i].visible_in_scroll))
-            || (vis.no_overflow && !fits);
-        if hide {
-            hide_layout_subtree(&mut final_box);
-        }
-
-        // update chained anchor record with final visual rect before parent offset removal
-        let final_vis_rect = final_box.rect;
-        if let Some(existing) = ctx
-            .anchors
-            .iter_mut()
-            .find(|record| record.node == target.node && target.generated.is_none())
-        {
-            existing.rect = final_vis_rect;
-        }
-
-        if target.position != Position::Fixed
-            && !target.top_layer
-            && target.parent_vis_offset != (0.0, 0.0)
-        {
-            translate_layout_box(
-                &mut final_box,
-                -target.parent_vis_offset.0,
-                -target.parent_vis_offset.1,
-            );
-        }
-        final_box.position = target.position;
-        if target.top_layer {
-            final_box.top_layer = true;
-            final_box.z_index = i32::MAX;
-            final_box.creates_stacking_context = true;
-        }
-        replace_at_path(root, &target.path, final_box);
+        resolve_single_anchor_target(root, &mut ctx, target);
     }
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn resolve_single_anchor_target(
+    root: &mut LayoutBox,
+    ctx: &mut AnchorPassContext<'_>,
+    target: AnchoredTarget,
+) {
+    let Some((base_style, parent_style)) = style_of_box(
+        ctx.document,
+        ctx.stylesheet,
+        ctx.style_state,
+        ctx.root_font,
+        target.node,
+        target.generated,
+    ) else {
+        return;
+    };
+    let Some(base_handle) = base_style.anchor else {
+        return;
+    };
+    let base_data = (*base_handle.data()).clone();
+
+    let mut candidates: Vec<(Box<Style>, crate::css::AnchorStyleData)> =
+        Vec::with_capacity(1 + base_data.try_fallbacks.len());
+    candidates.push((Box::new(base_style), base_data.clone()));
+
+    for fallback in &base_data.try_fallbacks {
+        let mut cand_style = Box::new(base_style);
+        let mut cand_data = base_data.clone();
+        let valid = match fallback {
+            crate::css::PositionTryFallback::Area(area) => {
+                cand_data.position_area = Some(*area);
+                cand_data.resolved_area_override = None;
+                cand_style.anchor = crate::css::intern_anchor_style(cand_data.clone());
+                true
+            }
+            crate::css::PositionTryFallback::Option { name, tactics } => {
+                let applied = match name {
+                    Some(rule_name) => {
+                        if ctx
+                            .stylesheet
+                            .apply_position_try(&mut cand_style, rule_name)
+                        {
+                            cand_data = cand_style
+                                .anchor
+                                .map(|h| (*h.data()).clone())
+                                .unwrap_or_default();
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    None => true,
+                };
+                if applied {
+                    for &tactic in tactics {
+                        crate::css::apply_try_tactic(
+                            &mut cand_style,
+                            &mut cand_data,
+                            tactic,
+                            target.cb_wm,
+                            target.cb_rtl,
+                        );
+                    }
+                    cand_style.anchor = crate::css::intern_anchor_style(cand_data.clone());
+                }
+                applied
+            }
+        };
+        if valid {
+            candidates.push((cand_style, cand_data));
+        }
+    }
+
+    let order = base_data.try_order;
+    let mut ordered_indices: Vec<usize> = (0..candidates.len()).collect();
+    if order != crate::css::PositionTryOrder::Normal && candidates.len() > 1 {
+        let font_size = base_style
+            .font_size
+            .resolve(parent_style.font_size, parent_style.font_size)
+            .unwrap_or(parent_style.font_size)
+            .max(0.0);
+        let scores: Vec<f32> = candidates
+            .iter()
+            .map(|(style, data)| {
+                let (imcb, _, _, _) = evaluate_candidate_imcb(ctx, &target, style, data, font_size);
+                match order {
+                    crate::css::PositionTryOrder::Normal => 0.0,
+                    crate::css::PositionTryOrder::MostWidth => imcb.width,
+                    crate::css::PositionTryOrder::MostHeight => imcb.height,
+                    crate::css::PositionTryOrder::MostBlockSize => {
+                        if target.cb_wm.is_vertical() {
+                            imcb.width
+                        } else {
+                            imcb.height
+                        }
+                    }
+                    crate::css::PositionTryOrder::MostInlineSize => {
+                        if target.cb_wm.is_vertical() {
+                            imcb.height
+                        } else {
+                            imcb.width
+                        }
+                    }
+                }
+            })
+            .collect();
+        ordered_indices.sort_by(|&a, &b| {
+            scores[b]
+                .partial_cmp(&scores[a])
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.cmp(&b))
+        });
+    }
+
+    let mut base_result: Option<(LayoutBox, bool, Option<usize>)> = None;
+    let mut chosen: Option<(LayoutBox, bool, Option<usize>)> = None;
+    for idx in ordered_indices {
+        let (cand_style, cand_data) = &candidates[idx];
+        if let Some(res) =
+            layout_anchor_candidate(ctx, &target, &parent_style, **cand_style, cand_data)
+        {
+            if res.1 {
+                chosen = Some(res);
+                break;
+            }
+            if idx == 0 {
+                base_result = Some(res);
+            }
+        }
+    }
+    let Some((mut final_box, fits, anchor_idx)) = chosen.or_else(|| {
+        base_result.or_else(|| {
+            let (s, d) = &candidates[0];
+            layout_anchor_candidate(ctx, &target, &parent_style, **s, d)
+        })
+    }) else {
+        return;
+    };
+
+    let vis = base_data.visibility;
+    let requires_default_anchor = matches!(
+        base_data.position_anchor,
+        crate::css::PositionAnchor::Named(_)
+    ) || base_data.position_area.is_some();
+    let hide = (vis.anchors_valid && requires_default_anchor && anchor_idx.is_none())
+        || (vis.anchors_visible && anchor_idx.is_some_and(|i| !ctx.anchors[i].visible_in_scroll))
+        || (vis.no_overflow && !fits);
+    if hide {
+        hide_layout_subtree(&mut final_box);
+    }
+
+    // update chained anchor record with final visual rect before parent offset removal
+    let final_vis_rect = final_box.rect;
+    if let Some(existing) = ctx
+        .anchors
+        .iter_mut()
+        .find(|record| record.node == target.node && target.generated.is_none())
+    {
+        existing.rect = final_vis_rect;
+    }
+
+    if target.position != Position::Fixed
+        && !target.top_layer
+        && target.parent_vis_offset != (0.0, 0.0)
+    {
+        translate_layout_box(
+            &mut final_box,
+            -target.parent_vis_offset.0,
+            -target.parent_vis_offset.1,
+        );
+    }
+    final_box.position = target.position;
+    if target.top_layer {
+        final_box.top_layer = true;
+        final_box.z_index = i32::MAX;
+        final_box.creates_stacking_context = true;
+    }
+    replace_at_path(root, &target.path, final_box);
 }
 
 fn layout_document_children(
@@ -3132,6 +3202,7 @@ fn layout_document_children(
                 rtl: false,
                 bidi: None,
                 ellipsis: false,
+                balance: None,
                 fragments: Vec::new(),
                 placed: Vec::new(),
             };
@@ -3256,31 +3327,185 @@ impl LayoutDocument {
         &self.root
     }
 
+    fn active_fonts(&self) -> Rc<crate::font::FontSet> {
+        self.fonts
+            .as_ref()
+            .map_or_else(crate::font::active_fonts, |f| f.0.clone())
+    }
+
     // maps a point inside a text control to a UTF-16 offset in its value
     pub fn control_text_offset_at(&self, x: f32, y: f32) -> Option<(NodeId, usize)> {
         let mut found = None;
         collect_control_at(&self.root, x, y, (0.0, 0.0), &mut found);
         let (node, runs, origin, (x, y)) = found?;
-        let mut offset = 0;
-        let mut line = None;
-        for run in &runs {
-            let top = run.y + origin.1;
-            let bottom = top + run.font_size.max(1.0);
-            if y >= top && y < bottom {
-                line = Some((offset, run.clone()));
-                break;
-            }
-            offset += run.text.encode_utf16().count();
+        let (run, base) = control_run_at(&runs, origin, x, y)?;
+        let fonts = self.active_fonts();
+        Some((node, base + run_offset_at_x(&run, x - origin.0, &fonts)))
+    }
+
+    // maps a viewport point to a caret target (node, utf-16 offset, visual 1px caret rect) across
+    // both text controls and prose, respecting uax 9 bidi runs and shaped indic clusters
+    pub fn caret_at_point(&self, x: f32, y: f32) -> Option<(NodeId, usize, Rect)> {
+        let fonts = self.active_fonts();
+        let mut control = None;
+        collect_control_at(&self.root, x, y, (0.0, 0.0), &mut control);
+        if let Some((node, runs, origin, (lx, ly))) = control
+            && let Some((run, base)) = control_run_at(&runs, origin, lx, ly)
+        {
+            let local_offset = run_offset_at_x(&run, lx - origin.0, &fonts);
+            let cx = run.x + origin.0 + run_caret_x(&run, local_offset, &fonts);
+            let rect = Rect {
+                x: cx,
+                y: run.y + origin.1,
+                width: 1.0,
+                height: run.font_size.max(1.0),
+            };
+            return Some((node, base + local_offset, rect));
         }
-        let (base, run) = line.or_else(|| {
-            let last = runs.last()?;
-            let base = runs[..runs.len() - 1]
+        let runs = self
+            .prose_runs()
+            .into_iter()
+            .filter_map(|run| run.local(x, y).map(|point| (run, point)))
+            .collect::<Vec<_>>();
+        let within_line = |(run, (_, py)): &&(ProseRun, (f32, f32))| {
+            *py >= run.run.y && *py < run.run.y + run.line_height()
+        };
+        let mut line = runs
+            .iter()
+            .filter(|entry| {
+                within_line(entry) && contains_point(entry.0.box_rect, entry.1.0, entry.1.1)
+            })
+            .collect::<Vec<_>>();
+        if line.is_empty() {
+            let nearest = runs
                 .iter()
-                .map(|run| run.text.encode_utf16().count())
-                .sum();
-            Some((base, last.clone()))
-        })?;
-        Some((node, base + offset_within_run(&run, x - origin.0)))
+                .min_by(|(left, (_, left_y)), (right, (_, right_y))| {
+                    left.vertical_distance(*left_y)
+                        .total_cmp(&right.vertical_distance(*right_y))
+                })?;
+            line = runs
+                .iter()
+                .filter(|(run, _)| {
+                    run.run.y == nearest.0.run.y && run.box_node == nearest.0.box_node
+                })
+                .collect();
+        }
+        let (hit, (lx, _)) =
+            line.into_iter()
+                .min_by(|(left, (left_x, _)), (right, (right_x, _))| {
+                    left.horizontal_distance(*left_x)
+                        .total_cmp(&right.horizontal_distance(*right_x))
+                })?;
+        let local_index = run_offset_at_x(&hit.run, *lx, &fonts);
+        let cx = hit.run.x + run_caret_x(&hit.run, local_index, &fonts);
+        let rect = Rect {
+            x: cx,
+            y: hit.run.y,
+            width: 1.0,
+            height: hit.line_height(),
+        };
+        Some((hit.node, hit.run.node_offset_at(local_index), rect))
+    }
+
+    // visual caret rect for a dom prose (node, utf16_offset) across ltr, rtl, and indic clusters
+    pub fn caret_rect_for_prose(&self, node: NodeId, offset: usize) -> Option<Rect> {
+        let fonts = self.active_fonts();
+        let runs: Vec<ProseRun> = self
+            .prose_runs()
+            .into_iter()
+            .filter(|r| r.node == node)
+            .collect();
+        let hit = runs
+            .iter()
+            .find(|r| {
+                let start = r.run.node_offset;
+                let end = start + r.run.source_len;
+                offset >= start && offset < end
+            })
+            .or_else(|| {
+                runs.iter().find(|r| {
+                    let start = r.run.node_offset;
+                    let end = start + r.run.source_len;
+                    offset >= start && offset <= end
+                })
+            })
+            .or_else(|| runs.last())?;
+        let length = hit.run.text.encode_utf16().count();
+        let prefix = hit.run.prefix_units();
+        let local = if offset <= hit.run.node_offset {
+            prefix.min(length)
+        } else if offset - hit.run.node_offset >= hit.run.source_len {
+            length
+        } else {
+            (prefix + offset - hit.run.node_offset).min(length)
+        };
+        let cx = hit.run.x + run_caret_x(&hit.run, local, &fonts);
+        Some(Rect {
+            x: cx,
+            y: hit.run.y,
+            width: 1.0,
+            height: hit.line_height(),
+        })
+    }
+
+    // visual highlight rects for prose selections across ltr, rtl, and complex-script clusters
+    pub fn prose_selection_rects(&self, spans: &[(NodeId, usize, usize, bool)]) -> Vec<Rect> {
+        let fonts = self.active_fonts();
+        let mut rects = Vec::new();
+        let prose_runs = self.prose_runs();
+        for &(node, start, end, continued) in spans {
+            for prose in &prose_runs {
+                if prose.node != node || prose.run.text.trim().is_empty() {
+                    continue;
+                }
+                let Some((sel_start, sel_end)) = prose.run.selected_units(start, end, continued)
+                else {
+                    continue;
+                };
+                let (left, right) = run_selection_span(&prose.run, sel_start, sel_end, &fonts);
+                let width = (right - left).max(0.0);
+                if width > 0.0 {
+                    rects.push(Rect {
+                        x: prose.run.x + left,
+                        y: prose.run.y,
+                        width,
+                        height: prose.line_height(),
+                    });
+                }
+            }
+        }
+        rects
+    }
+
+    // flattened text runs inside target and its descendants for geometry inspection
+    pub fn text_runs_in(&self, target: NodeId) -> Vec<(Rect, String)> {
+        fn walk(
+            layout_box: &LayoutBox,
+            target: NodeId,
+            inside: bool,
+            out: &mut Vec<(Rect, String)>,
+        ) {
+            let here = inside || layout_box.node == target;
+            if here {
+                for run in &layout_box.text {
+                    out.push((
+                        Rect {
+                            x: run.x,
+                            y: run.y,
+                            width: run.width,
+                            height: run.font_size,
+                        },
+                        run.text.clone(),
+                    ));
+                }
+            }
+            for child in &layout_box.children {
+                walk(child, target, here, out);
+            }
+        }
+        let mut out = Vec::new();
+        walk(&self.root, target, false, &mut out);
+        out
     }
 
     // maps a point over prose to the DOM text node and UTF-16 offset it lands on;
@@ -3321,7 +3546,8 @@ impl LayoutDocument {
                     left.horizontal_distance(*left_x)
                         .total_cmp(&right.horizontal_distance(*right_x))
                 })?;
-        let index = offset_within_run(&hit.run, *x);
+        let fonts = self.active_fonts();
+        let index = run_offset_at_x(&hit.run, *x, &fonts);
         Some((hit.node, hit.run.node_offset_at(index)))
     }
 
@@ -3391,27 +3617,356 @@ impl ProseRun {
     }
 }
 
-fn offset_within_run(run: &TextRun, x: f32) -> usize {
-    // boundaries are measured as the run draws, so kerning and ligatures move them too
-    let mut offset = 0;
-    let mut previous = 0.0;
-    let mut prefix = String::new();
-    for character in run.text.chars() {
-        prefix.push(character);
-        let width = measure_text(
-            &prefix,
-            run.font_stack,
-            run.font_size,
-            run.font,
-            run.letter_spacing,
-        );
-        if x < run.x + (previous + width) / 2.0 {
-            return offset;
-        }
-        previous = width;
-        offset += character.len_utf16();
+// a shaped cluster inside a text run, pairing its logical utf-16 span with its visual x range
+// relative to run.x (accounting for rtl visual reversal and opentype ligatures/indic reordering)
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct RunCluster {
+    pub(crate) utf16_start: usize,
+    pub(crate) utf16_end: usize,
+    pub(crate) visual_left: f32,
+    pub(crate) visual_right: f32,
+}
+
+pub(crate) fn run_clusters(run: &TextRun, fonts: &crate::font::FontSet) -> Vec<RunCluster> {
+    if run.text.is_empty() {
+        return Vec::new();
     }
-    offset
+    let grapheme_ends = grapheme_boundaries(&run.text);
+    if fonts.is_builtin() {
+        let mut logical: Vec<(usize, usize, f32, f32)> = Vec::with_capacity(grapheme_ends.len());
+        let unit_adv = crate::font::builtin_advance(run.font_size) + run.letter_spacing;
+        let mut byte_start = 0;
+        let mut u16_pos = 0;
+        let mut x = 0.0_f32;
+        for byte_end in grapheme_ends {
+            let slice = &run.text[byte_start..byte_end];
+            let mut n_chars = 0usize;
+            let mut u16_len = 0usize;
+            for ch in slice.chars() {
+                n_chars += 1;
+                u16_len += ch.len_utf16();
+            }
+            let adv = n_chars as f32 * unit_adv;
+            logical.push((u16_pos, u16_pos + u16_len, x, x + adv));
+            x += adv;
+            u16_pos += u16_len;
+            byte_start = byte_end;
+        }
+        let total = x;
+        return logical
+            .into_iter()
+            .map(|(u0, u1, l0, l1)| {
+                let (visual_left, visual_right) = if run.rtl {
+                    ((total - l1).max(0.0), (total - l0).max(0.0))
+                } else {
+                    (l0, l1)
+                };
+                RunCluster {
+                    utf16_start: u0,
+                    utf16_end: u1,
+                    visual_left,
+                    visual_right,
+                }
+            })
+            .collect();
+    }
+
+    let shaped_text: std::borrow::Cow<'_, str> = if run.rtl {
+        std::borrow::Cow::Owned(run.text.chars().map(mirrored).collect())
+    } else {
+        std::borrow::Cow::Borrowed(run.text.as_str())
+    };
+    let characters: Vec<char> = shaped_text.chars().collect();
+    let mut char_utf16 = Vec::with_capacity(characters.len() + 1);
+    let mut u16_acc = 0usize;
+    for &ch in &characters {
+        char_utf16.push(u16_acc);
+        u16_acc += ch.len_utf16();
+    }
+    char_utf16.push(u16_acc);
+
+    // map each char index to its grapheme cluster id so combining marks without gsub stay atomic
+    let mut char_grapheme = vec![0usize; characters.len()];
+    {
+        let mut ci = 0usize;
+        let mut byte_pos = 0usize;
+        for (gid, &byte_end) in grapheme_ends.iter().enumerate() {
+            let count = run.text[byte_pos..byte_end].chars().count();
+            for _ in 0..count {
+                if ci < char_grapheme.len() {
+                    char_grapheme[ci] = gid;
+                    ci += 1;
+                }
+            }
+            byte_pos = byte_end;
+        }
+    }
+
+    let features = run.font.features.overrides(run.letter_spacing == 0.0);
+    let mut faces: Vec<Option<crate::font::ChosenFace>> = Vec::with_capacity(characters.len());
+    for (index, &ch) in characters.iter().enumerate() {
+        let face =
+            if (crate::color_glyph::is_variation_selector(ch) || ch == '\u{200D}') && index > 0 {
+                faces[index - 1].clone()
+            } else {
+                fonts.face_for(ch, run.font_stack, run.font)
+            };
+        faces.push(face);
+    }
+
+    let mut raw_glyphs: Vec<(usize, f32, f32)> = Vec::with_capacity(characters.len());
+    let mut x = 0.0_f32;
+    let mut seg_start = 0;
+    while seg_start < characters.len() {
+        let chosen = faces[seg_start].clone();
+        let mut seg_end = seg_start + 1;
+        while seg_end < characters.len() {
+            let same = match (&chosen, &faces[seg_end]) {
+                (Some(l), Some(r)) => {
+                    Rc::ptr_eq(&l.face, &r.face)
+                        && l.synthetic_bold == r.synthetic_bold
+                        && l.synthetic_italic == r.synthetic_italic
+                }
+                (None, None) => true,
+                _ => false,
+            };
+            if !same {
+                break;
+            }
+            seg_end += 1;
+        }
+        let mut visible = Vec::with_capacity(seg_end - seg_start);
+        let mut visible_to_char = Vec::with_capacity(seg_end - seg_start);
+        for (offset, &ch) in characters[seg_start..seg_end].iter().enumerate() {
+            if !crate::color_glyph::is_variation_selector(ch) {
+                visible.push(ch);
+                visible_to_char.push(seg_start + offset);
+            }
+        }
+        match chosen {
+            Some(chosen) => {
+                let scale = run.font_size / chosen.face.units_per_em();
+                for shaped in crate::shaping::Shaper::new(&chosen.face).shape(&visible, &features) {
+                    let ci = visible_to_char
+                        .get(shaped.cluster)
+                        .copied()
+                        .unwrap_or(seg_start);
+                    let adv = shaped.advance * scale + run.letter_spacing;
+                    raw_glyphs.push((ci, x, x + adv));
+                    x += adv;
+                }
+            }
+            None => {
+                let adv = crate::font::builtin_advance(run.font_size) + run.letter_spacing;
+                for &ci in &visible_to_char {
+                    raw_glyphs.push((ci, x, x + adv));
+                    x += adv;
+                }
+            }
+        }
+        seg_start = seg_end;
+    }
+    let total = x;
+    if raw_glyphs.is_empty() {
+        return vec![RunCluster {
+            utf16_start: 0,
+            utf16_end: u16_acc,
+            visual_left: 0.0,
+            visual_right: 0.0,
+        }];
+    }
+
+    // merge glyphs sharing the same opentype cluster index, then coalesce inside grapheme clusters
+    raw_glyphs.sort_by_key(|&(ci, _, _)| ci);
+    let mut by_cluster: Vec<(usize, usize, f32, f32)> = Vec::new();
+    for (ci, g0, g1) in raw_glyphs {
+        if let Some(last) = by_cluster.last_mut()
+            && last.0 == ci
+        {
+            last.2 = last.2.min(g0);
+            last.3 = last.3.max(g1);
+        } else {
+            by_cluster.push((ci, ci + 1, g0, g1));
+        }
+    }
+    for i in 0..by_cluster.len() {
+        let next_ci = by_cluster
+            .get(i + 1)
+            .map_or(characters.len(), |&(next, _, _, _)| next);
+        by_cluster[i].1 = next_ci.max(by_cluster[i].0 + 1);
+    }
+    if let Some(first) = by_cluster.first_mut() {
+        first.0 = 0;
+    }
+
+    let mut merged: Vec<(usize, usize, f32, f32)> = Vec::with_capacity(by_cluster.len());
+    for (c0, c1, l0, l1) in by_cluster {
+        if let Some(prev) = merged.last_mut()
+            && prev.1 > 0
+            && c0 < char_grapheme.len()
+            && char_grapheme[prev.1 - 1] == char_grapheme[c0]
+        {
+            prev.1 = c1;
+            prev.2 = prev.2.min(l0);
+            prev.3 = prev.3.max(l1);
+        } else {
+            merged.push((c0, c1, l0, l1));
+        }
+    }
+
+    merged
+        .into_iter()
+        .map(|(c0, c1, l0, l1)| {
+            let u0 = char_utf16[c0.min(characters.len())];
+            let u1 = char_utf16[c1.min(characters.len())];
+            let (visual_left, visual_right) = if run.rtl {
+                ((total - l1).max(0.0), (total - l0).max(0.0))
+            } else {
+                (l0, l1)
+            };
+            RunCluster {
+                utf16_start: u0,
+                utf16_end: u1,
+                visual_left,
+                visual_right,
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn run_offset_at_x(run: &TextRun, x: f32, fonts: &crate::font::FontSet) -> usize {
+    let clusters = run_clusters(run, fonts);
+    if clusters.is_empty() {
+        return 0;
+    }
+    let local_x = x - run.x;
+    if run.rtl {
+        if local_x >= clusters[0].visual_right {
+            return clusters[0].utf16_start;
+        }
+        for cluster in &clusters {
+            if local_x >= cluster.visual_left {
+                let mid = (cluster.visual_left + cluster.visual_right) * 0.5;
+                return if local_x >= mid {
+                    cluster.utf16_start
+                } else {
+                    cluster.utf16_end
+                };
+            }
+        }
+        clusters.last().map_or(0, |c| c.utf16_end)
+    } else {
+        if local_x <= clusters[0].visual_left {
+            return clusters[0].utf16_start;
+        }
+        for cluster in &clusters {
+            if local_x <= cluster.visual_right {
+                let mid = (cluster.visual_left + cluster.visual_right) * 0.5;
+                return if local_x < mid {
+                    cluster.utf16_start
+                } else {
+                    cluster.utf16_end
+                };
+            }
+        }
+        clusters.last().map_or(0, |c| c.utf16_end)
+    }
+}
+
+pub(crate) fn run_caret_x(run: &TextRun, utf16_offset: usize, fonts: &crate::font::FontSet) -> f32 {
+    let clusters = run_clusters(run, fonts);
+    if clusters.is_empty() {
+        return 0.0;
+    }
+    for cluster in &clusters {
+        if utf16_offset < cluster.utf16_end {
+            return if run.rtl {
+                cluster.visual_right
+            } else {
+                cluster.visual_left
+            };
+        }
+    }
+    let last = clusters.last().expect("non-empty clusters");
+    if run.rtl {
+        last.visual_left
+    } else {
+        last.visual_right
+    }
+}
+
+pub(crate) fn run_selection_span(
+    run: &TextRun,
+    utf16_start: usize,
+    utf16_end: usize,
+    fonts: &crate::font::FontSet,
+) -> (f32, f32) {
+    if utf16_start >= utf16_end {
+        return (0.0, 0.0);
+    }
+    let clusters = run_clusters(run, fonts);
+    let mut left = f32::INFINITY;
+    let mut right = f32::NEG_INFINITY;
+    for cluster in &clusters {
+        if cluster.utf16_end > utf16_start && cluster.utf16_start < utf16_end {
+            left = left.min(cluster.visual_left);
+            right = right.max(cluster.visual_right);
+        }
+    }
+    if left <= right {
+        (left, right)
+    } else {
+        (0.0, 0.0)
+    }
+}
+
+fn control_run_at(
+    runs: &[TextRun],
+    origin: (f32, f32),
+    x: f32,
+    y: f32,
+) -> Option<(TextRun, usize)> {
+    let has_offsets = runs.iter().any(|r| r.source_len > 0);
+    let mut acc = 0usize;
+    let mut with_bases: Vec<(usize, &TextRun)> = Vec::with_capacity(runs.len());
+    for run in runs {
+        let base = if has_offsets { run.node_offset } else { acc };
+        with_bases.push((base, run));
+        acc += run.text.encode_utf16().count();
+    }
+    let mut line_runs: Vec<(usize, &TextRun)> = with_bases
+        .iter()
+        .copied()
+        .filter(|&(_, run)| {
+            let top = run.y + origin.1;
+            let bottom = top + run.font_size.max(1.0);
+            y >= top && y < bottom
+        })
+        .collect();
+    if line_runs.is_empty()
+        && let Some(&(_, last)) = with_bases.last()
+    {
+        line_runs = with_bases
+            .iter()
+            .copied()
+            .filter(|&(_, run)| (run.y - last.y).abs() <= 0.5)
+            .collect();
+    }
+    let lx = x - origin.0;
+    let (base, hit) = line_runs.into_iter().min_by(|&(_, a), &(_, b)| {
+        let da = if lx < a.x {
+            a.x - lx
+        } else {
+            (lx - (a.x + a.width)).max(0.0)
+        };
+        let db = if lx < b.x {
+            b.x - lx
+        } else {
+            (lx - (b.x + b.width)).max(0.0)
+        };
+        da.total_cmp(&db)
+    })?;
+    Some((hit.clone(), base))
 }
 
 // a text control under the point: its runs, visual offset and the point in its own space
@@ -3750,21 +4305,6 @@ fn scrollbar_for(
     if style.overflow != Overflow::Auto {
         return Scrollbar::Native;
     }
-    let matched = |pseudo: PseudoElement| {
-        let context = StyleContext {
-            document,
-            node,
-            pseudo: Some(pseudo),
-            parent_font_size: font_size,
-            parent_color: style.color,
-            parent_weight: style.font_weight,
-            parent_text: SharedText::of(&inherited_text(style)),
-            state,
-        };
-        (stylesheet.styles_pseudo(pseudo)
-            && !stylesheet.declared_values(context.clone()).is_empty())
-        .then(|| stylesheet.style_for(context))
-    };
     let thin = match style.scrollbar_width {
         ScrollbarWidth::None => return Scrollbar::Hidden,
         ScrollbarWidth::Thin => true,
@@ -3776,6 +4316,38 @@ fn scrollbar_for(
             colors: style.scrollbar_color,
         };
     }
+    if !stylesheet.styles_pseudo(PseudoElement::Scrollbar) {
+        return Scrollbar::Native;
+    }
+    styled_scrollbar_for(stylesheet, (document, node), style, font_size, state)
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn styled_scrollbar_for(
+    stylesheet: &Stylesheet,
+    (document, node): (&Document, NodeId),
+    style: &Style,
+    font_size: f32,
+    state: &StyleState,
+) -> Scrollbar {
+    let parent_text = SharedText::of(&inherited_text(style));
+    let matched = |pseudo: PseudoElement| {
+        if !stylesheet.styles_pseudo(pseudo) {
+            return None;
+        }
+        let context = StyleContext {
+            document,
+            node,
+            pseudo: Some(pseudo),
+            parent_font_size: font_size,
+            parent_color: style.color,
+            parent_weight: style.font_weight,
+            parent_text: parent_text.clone(),
+            state,
+        };
+        (!stylesheet.declared_values(context.clone()).is_empty())
+            .then(|| stylesheet.style_for(context))
+    };
     let Some(bar) = matched(PseudoElement::Scrollbar) else {
         return Scrollbar::Native;
     };
@@ -5660,9 +6232,7 @@ fn drop_reached_answers(kept: &mut KeptAnswers, document: &Document, stylesheet:
         };
         let mut stale = crate::hashing::HashSet::default();
         for &root in &roots {
-            if !stale.contains(&root) {
-                stale.extend(document.subtree(root));
-            }
+            document.walk_subtree(root, |node| stale.insert(node));
         }
         forget(&mut kept.boxes, |(node, _), _| stale.contains(node));
         forget(&mut kept.widths, |(node, ..), _| stale.contains(node));
@@ -5702,8 +6272,8 @@ fn drop_reached_answers(kept: &mut KeptAnswers, document: &Document, stylesheet:
             let mut stale = crate::hashing::HashSet::default();
             for (parent, only) in parents {
                 for &sibling in document.children(parent) {
-                    if Some(sibling) != only && !stale.contains(&sibling) {
-                        stale.extend(document.subtree(sibling));
+                    if Some(sibling) != only {
+                        document.walk_subtree(sibling, |node| stale.insert(node));
                     }
                 }
             }
@@ -5791,36 +6361,41 @@ fn layout_element_rc(mut input: ElementLayoutInput<'_, '_>) -> Option<Rc<LayoutB
         input.node.node,
         input.node.generated.map(|(pseudo, _)| pseudo),
     );
-    let Some((pass, stamp, works)) = KEPT.with(|kept| {
-        let kept = kept.borrow();
-        kept.pass.map(|(pass, stamp)| (pass, stamp, kept.works))
-    }) else {
-        return layout_element_fresh(input).map(Rc::new);
-    };
     let (document, node) = (input.node.document, input.node.node);
     // probe the cache before computing style so hits skip style_for entirely
-    let known = KEPT.with(|kept| {
+    let lookup = KEPT.with(|kept| {
         let mut kept_map = kept.borrow_mut();
-        let entry = kept_map
+        let (pass, stamp) = kept_map.pass?;
+        let works = kept_map.works;
+        let hit = kept_map
             .boxes
-            .get_mut(&key)?
-            .iter_mut()
-            .find(|entry| entry.inputs.matches_query(&inputs))?;
-        let earlier = entry.pass != pass;
-        if earlier && !document.unwritten_since(node, entry.stamp) {
-            crate::profile::count("kept: answer written since");
-            return None;
-        }
-        if earlier {
-            crate::profile::count("kept: answer taken");
-        }
-        entry.pass = pass;
-        entry.used = works;
-        if entry.refers {
-            crate::svg::note_reference_read();
-        }
-        Some((entry.answer.clone(), earlier))
+            .get_mut(&key)
+            .and_then(|entries| {
+                entries
+                    .iter_mut()
+                    .find(|entry| entry.inputs.matches_query(&inputs))
+            })
+            .and_then(|entry| {
+                let earlier = entry.pass != pass;
+                if earlier && !document.unwritten_since(node, entry.stamp) {
+                    crate::profile::count("kept: answer written since");
+                    return None;
+                }
+                if earlier {
+                    crate::profile::count("kept: answer taken");
+                }
+                entry.pass = pass;
+                entry.used = works;
+                if entry.refers {
+                    crate::svg::note_reference_read();
+                }
+                Some((entry.answer.clone(), earlier))
+            });
+        Some((pass, stamp, works, hit))
     });
+    let Some((pass, stamp, works, known)) = lookup else {
+        return layout_element_fresh(input).map(Rc::new);
+    };
     if let Some((layout, earlier)) = known {
         if cfg!(feature = "recheck") {
             let reported = crate::css::moment_reports();
@@ -6295,6 +6870,11 @@ fn layout_element_with_gutter(
                                 style_state,
                                 parent: parent.clone(),
                                 containing_width,
+                                containing_height: style
+                                    .writing_mode
+                                    .is_vertical()
+                                    .then_some(containing_height)
+                                    .flatten(),
                                 own_width: true,
                                 definite: true,
                                 pre_style: None,
@@ -6707,12 +7287,25 @@ fn layout_element_with_gutter(
         Some(area) if !establishes_formatting_context(style) => (area, false),
         _ => (acquire_float_area(), true),
     };
+    let ellipsis = style.text_overflow_ellipsis && style.overflow_axes()[0].clips();
+    let balance = (matches!(
+        style.text_wrap_style,
+        TextWrapStyle::Balance | TextWrapStyle::Pretty
+    ) && style.wrap
+        && !ellipsis
+        && matches!(
+            style.space_collapse,
+            SpaceCollapse::Collapse | SpaceCollapse::PreserveBreaks
+        )
+        && content_width > 0.0)
+        .then(|| Box::new(BalanceBuffer::new(style.text_wrap_style)));
     let mut line = InlineLine {
         trailing_space: false,
         trailing_space_level: u8::from(style.rtl),
         rtl: style.rtl,
         bidi: None,
-        ellipsis: style.text_overflow_ellipsis && style.overflow_axes()[0].clips(),
+        ellipsis,
+        balance,
         y: content_y,
         used: 0.0,
         height: line_height,
@@ -6781,33 +7374,114 @@ fn layout_element_with_gutter(
         } else {
             style.color
         };
+        let control_font = font_style(style, font_size);
+        let value_u16: Vec<u16> = value.encode_utf16().collect();
+        let mut u16_cursor = 0usize;
+        let dir_auto = element_dir_auto(node);
         for (line_index, value_line) in value_lines.iter().enumerate() {
-            text.push(TextRun {
-                text: value_line.clone(),
-                x: content_x,
-                y: content_y
-                    + line_index as f32 * line_height
-                    + half_leading(line_height, style.font_family, font_size),
-                width: measure_text(
+            let line_start_u16 = u16_cursor;
+            let line_u16_len = value_line.encode_utf16().count();
+            u16_cursor = (u16_cursor + line_u16_len).min(value_u16.len());
+            if value_u16.get(u16_cursor) == Some(&(b'\n' as u16)) {
+                u16_cursor += 1;
+            }
+            let run_y = content_y
+                + line_index as f32 * line_height
+                + half_leading(line_height, style.font_family, font_size);
+            let base_rtl = style.rtl || (dir_auto && first_strong_direction(value_line) == Some(1));
+            let has_bidi = base_rtl || crate::dom::text_has_bidi_trigger(value_line);
+            if !has_bidi || value_line.is_empty() {
+                let width = measure_text(
                     value_line,
                     style.font_family,
                     font_size,
-                    font_style(style, font_size),
+                    control_font,
                     letter_spacing,
-                ),
-                font_size,
-                letter_spacing,
-                font_stack: style.font_family,
-                color,
-                font: font_style(style, font_size),
-                node: None,
-                node_offset: 0,
-                source_len: 0,
-                rtl: false,
-                writing_mode: crate::css::WritingMode::HorizontalTb,
-                text_orientation: crate::css::TextOrientation::Mixed,
-                decoration: Default::default(),
-            });
+                );
+                let run_x = if base_rtl {
+                    content_x + (content_width - width).max(0.0)
+                } else {
+                    content_x
+                };
+                text.push(TextRun {
+                    text: value_line.clone(),
+                    x: run_x,
+                    y: run_y,
+                    width,
+                    font_size,
+                    letter_spacing,
+                    font_stack: style.font_family,
+                    color,
+                    font: control_font,
+                    node: None,
+                    node_offset: line_start_u16,
+                    source_len: line_u16_len,
+                    rtl: base_rtl,
+                    writing_mode: crate::css::WritingMode::HorizontalTb,
+                    text_orientation: crate::css::TextOrientation::Mixed,
+                    decoration: Default::default(),
+                });
+            } else {
+                // split control line into uax 9 bidi runs in visual order while preserving value offsets
+                let (_, levels) = resolve_levels(value_line, Some(u8::from(base_rtl)));
+                let chars: Vec<(usize, char)> = value_line.char_indices().collect();
+                let mut logical_runs: Vec<(String, usize, usize, u8, f32)> = Vec::new();
+                let mut idx = 0;
+                let mut sub_u16 = 0;
+                while idx < chars.len() {
+                    let level = levels[idx];
+                    let start_byte = chars[idx].0;
+                    let start_u16 = sub_u16;
+                    while idx < chars.len() && levels[idx] == level {
+                        sub_u16 += chars[idx].1.len_utf16();
+                        idx += 1;
+                    }
+                    let end_byte = chars.get(idx).map_or(value_line.len(), |&(b, _)| b);
+                    let sub_text = value_line[start_byte..end_byte].to_string();
+                    let w = measure_text(
+                        &sub_text,
+                        style.font_family,
+                        font_size,
+                        control_font,
+                        letter_spacing,
+                    );
+                    logical_runs.push((sub_text, start_u16, sub_u16 - start_u16, level, w));
+                }
+                let run_levels: Vec<u8> = logical_runs.iter().map(|r| r.3).collect();
+                let order = visual_order(&run_levels);
+                let total_w: f32 = logical_runs.iter().map(|r| r.4).sum();
+                let free = (content_width - total_w).max(0.0);
+                let align_x = match (style.text_align, base_rtl) {
+                    (TextAlign::Left, _) | (TextAlign::Start, false) | (TextAlign::End, true) => {
+                        0.0
+                    }
+                    (TextAlign::Center, _) => free * 0.5,
+                    _ => free,
+                };
+                let mut cursor_x = content_x + align_x;
+                for run_idx in order {
+                    let (sub_text, start_u16, len_u16, level, w) = &logical_runs[run_idx];
+                    text.push(TextRun {
+                        text: sub_text.clone(),
+                        x: cursor_x,
+                        y: run_y,
+                        width: *w,
+                        font_size,
+                        letter_spacing,
+                        font_stack: style.font_family,
+                        color,
+                        font: control_font,
+                        node: None,
+                        node_offset: line_start_u16 + *start_u16,
+                        source_len: *len_u16,
+                        rtl: *level % 2 == 1,
+                        writing_mode: crate::css::WritingMode::HorizontalTb,
+                        text_orientation: crate::css::TextOrientation::Mixed,
+                        decoration: Default::default(),
+                    });
+                    cursor_x += *w;
+                }
+            }
         }
         line.y = content_y + value_lines.len() as f32 * line_height;
     }
@@ -7855,6 +8529,16 @@ fn layout_text_item(
         content_width: width,
         ..context
     };
+    let balance = (matches!(
+        context.text.text_wrap_style,
+        TextWrapStyle::Balance | TextWrapStyle::Pretty
+    ) && context.text.wrap
+        && matches!(
+            context.text.space_collapse,
+            SpaceCollapse::Collapse | SpaceCollapse::PreserveBreaks
+        )
+        && width > 0.0)
+        .then(|| Box::new(BalanceBuffer::new(context.text.text_wrap_style)));
     let mut line = InlineLine {
         y: 0.0,
         used: 0.0,
@@ -7871,6 +8555,7 @@ fn layout_text_item(
         rtl: context.text.rtl,
         bidi: None,
         ellipsis: false,
+        balance,
         fragments: Vec::new(),
         placed: Vec::new(),
     };
@@ -7955,6 +8640,8 @@ fn text_extents(value: &str, text: &InheritedText, measure: &dyn Fn(&str) -> f32
         vec![value]
     };
     let shown = |line: &str| {
+        let stripped = strip_soft_hyphens(line);
+        let line = stripped.as_ref();
         if preserve {
             return measure(line);
         }
@@ -7974,26 +8661,56 @@ fn text_extents(value: &str, text: &InheritedText, measure: &dyn Fn(&str) -> f32
         return (widest, widest);
     }
     if text.overflow_wrap == OverflowWrap::Anywhere {
-        let widest_character = value
-            .chars()
-            .filter(|character| !character.is_whitespace())
-            .map(|character| measure(character.encode_utf8(&mut [0; 4])))
-            .fold(0.0, f32::max);
-        return (widest_character, widest);
+        let stripped = strip_soft_hyphens(value);
+        let text_str = stripped.as_ref();
+        let mut widest_cluster = 0.0_f32;
+        let mut start = 0;
+        for end in grapheme_boundaries(text_str) {
+            let cluster = &text_str[start..end];
+            if !cluster.chars().all(char::is_whitespace) {
+                widest_cluster = widest_cluster.max(measure(cluster));
+            }
+            start = end;
+        }
+        return (widest_cluster, widest);
     }
+    let measure_segment = |segment: &str| -> f32 {
+        if text.hyphens != Hyphens::None {
+            let points = hyphenation_points(segment, text.hyphens == Hyphens::Auto);
+            if !points.is_empty() {
+                let mut widest_piece = 0.0_f32;
+                let mut prev = 0;
+                for pt in points {
+                    let piece = strip_soft_hyphens(&segment[prev..pt]);
+                    let mut with_hyphen = String::with_capacity(piece.len() + 1);
+                    with_hyphen.push_str(&piece);
+                    with_hyphen.push('-');
+                    widest_piece = widest_piece.max(measure(&with_hyphen));
+                    prev = pt;
+                }
+                let tail = strip_soft_hyphens(&segment[prev..]);
+                return widest_piece.max(measure(&tail));
+            }
+        }
+        measure(&strip_soft_hyphens(segment))
+    };
     let mut narrowest = 0.0_f32;
     for word in value.split_ascii_whitespace() {
         let simple = !may_break_inside(word) && text.word_break != WordBreak::BreakAll;
         if simple {
-            narrowest = narrowest.max(measure(word));
+            narrowest = narrowest.max(measure_segment(word));
             continue;
         }
         let mut start = 0;
         for (offset, _) in break_opportunities(word, text.word_break) {
-            narrowest = narrowest.max(measure(&word[start..offset]));
+            // soft hyphens are handled exclusively by the hyphens mode
+            if word[..offset].ends_with('\u{00AD}') {
+                continue;
+            }
+            narrowest = narrowest.max(measure_segment(&word[start..offset]));
             start = offset;
         }
-        narrowest = narrowest.max(measure(&word[start..]));
+        narrowest = narrowest.max(measure_segment(&word[start..]));
     }
     (narrowest, widest)
 }
@@ -8583,6 +9300,11 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
                     + item.border.right
                     + item.margin.left
                     + item.margin.right;
+                let ortho_height = if row && !vertical && item.style.writing_mode.is_vertical() {
+                    available_cross
+                } else {
+                    None
+                };
                 (intrinsic_width(
                     MaxContentInput {
                         node: child,
@@ -8590,6 +9312,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
                         style_state,
                         parent: child_parent.clone(),
                         containing_width: content_width,
+                        containing_height: ortho_height,
                         own_width: false,
                         definite: true,
                         pre_style: Some((item.style.clone(), item.style_momentary)),
@@ -8628,22 +9351,40 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         let mut get_min = |item: &FlexItem<'_>| -> f32 {
             *min_content.get_or_insert_with(|| intrinsic_width_of(item, true))
         };
-        item.base =
-            match resolve_main(item.style.flex_basis).or_else(|| resolve_main(main_property)) {
-                Some(size) => to_content(size),
-                None if row && item.style.content_size[0] == ContentSize::Min => get_min(item),
-                None if row => intrinsic_width_of(item, false),
-                None => {
-                    let cross =
-                        (content_width - item.cross_margins(row) - item.cross_inner(row)).max(0.0);
-                    let measured = lay_out(item, None, Some(cross));
-                    let base = measured
-                        .as_ref()
-                        .map_or(0.0, |layout| (layout.rect.height - inner).max(0.0));
-                    item.layout = measured;
-                    base
-                }
-            };
+        item.base = match resolve_main(item.style.flex_basis)
+            .or_else(|| resolve_main(main_property))
+        {
+            Some(size) => to_content(size),
+            None if row && item.style.content_size[0] == ContentSize::Min => get_min(item),
+            None if row => intrinsic_width_of(item, false),
+            None => {
+                let cross = if item.style.width != Length::Auto {
+                    None
+                } else if vertical && available_cross.is_none() {
+                    if item.style.writing_mode.is_vertical() {
+                        None
+                    } else {
+                        let avail =
+                            (content_width - item.cross_margins(row) - item.cross_inner(row))
+                                .max(0.0);
+                        Some(intrinsic_width_of(item, false).min(avail))
+                    }
+                } else if !vertical
+                    && item.style.writing_mode.is_vertical()
+                    && item.align(style.align_items) != AlignItems::Stretch
+                {
+                    None
+                } else {
+                    Some((content_width - item.cross_margins(row) - item.cross_inner(row)).max(0.0))
+                };
+                let measured = lay_out(item, None, cross);
+                let base = measured
+                    .as_ref()
+                    .map_or(0.0, |layout| (layout.rect.height - inner).max(0.0));
+                item.layout = measured;
+                base
+            }
+        };
         let min_property = if row {
             item.style.min_width
         } else {
@@ -8757,12 +9498,21 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
                     intrinsic_width_of(item, false).min(available)
                 })
             }
+            None if !row && vertical && !item.style.writing_mode.is_vertical() => {
+                let available =
+                    (content_width - item.cross_margins(row) - item.cross_inner(row)).max(0.0);
+                Some(intrinsic_width_of(item, false).min(available))
+            }
             None => None,
         };
         let reuse = !row
             && available_cross.is_some()
             && item.layout.is_some()
             && explicit_cross.is_none()
+            && item.style.width == Length::Auto
+            && !(!vertical
+                && item.style.writing_mode.is_vertical()
+                && item.align(style.align_items) != AlignItems::Stretch)
             && cross
                 == Some(
                     (available_cross.unwrap_or(content_width)
@@ -9355,8 +10105,8 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         .iter()
         .map(|item| {
             [
-                resolve_grid_placement(item.style.grid_column, &columns),
-                resolve_grid_placement(item.style.grid_row, &rows),
+                resolve_item_grid_placement(item, 0, &columns),
+                resolve_item_grid_placement(item, 1, &rows),
             ]
         })
         .collect::<Vec<_>>();
@@ -9446,6 +10196,19 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
     };
     // an item's outer min-content or max-content width, measured lazily per axis demand; its
     // grid area is what the tracks being sized make, so a percentage width counts as auto
+    let ortho_height_for = |item: &GridItem<'_>| -> Option<f32> {
+        item.style.writing_mode.is_vertical().then(|| {
+            definite_track_span_size(
+                &row_tracks,
+                &row_collapsed,
+                item.area[1],
+                row_gap,
+                content_height,
+                font_size,
+            )
+            .or(content_height)
+        })?
+    };
     let mut cached_intrinsic: Vec<(Option<f32>, Option<f32>)> = vec![(None, None); items.len()];
     let measure_grid_intrinsic = |item: &GridItem<'_>, minimum: bool| -> f32 {
         match &item.source {
@@ -9460,6 +10223,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
                     style_state,
                     parent: child_parent.clone(),
                     containing_width: content_width,
+                    containing_height: ortho_height_for(item),
                     own_width: true,
                     definite: false,
                     pre_style: Some((item.style.clone(), item.style_momentary)),
@@ -9490,6 +10254,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
                     text_context,
                     &child_parent,
                     content_width,
+                    ortho_height_for(&items[index]),
                     font_size,
                     (stylesheet, style_state),
                     need,
@@ -9511,6 +10276,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
                     0,
                     item.area[0].0,
                     (start_mbp, end_mbp),
+                    column_gap,
                     &mut path,
                     &mut contributors,
                 );
@@ -9540,6 +10306,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
                     text_context,
                     &child_parent,
                     content_width,
+                    ortho_height_for(&items[*index]),
                     font_size,
                     (stylesheet, style_state),
                     need,
@@ -9553,6 +10320,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
                         owner.text_context,
                         &owner.child_parent,
                         content_width,
+                        None,
                         owner.font_size,
                         (stylesheet, style_state),
                         need,
@@ -9744,7 +10512,8 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
                     .flatten()
                     .unwrap_or(0.0),
         );
-        item.layout = lay_out(item, origin, cell_width, None, None);
+        let ortho_height = ortho_height_for(item);
+        item.layout = lay_out(item, origin, cell_width, ortho_height, None);
     }
 
     let row_contributors = if has_row_subgrid {
@@ -9761,6 +10530,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
                     1,
                     item.area[1].0,
                     (start_mbp, end_mbp),
+                    row_gap,
                     &mut path,
                     &mut contributors,
                 );
@@ -9934,6 +10704,12 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
                 child = lay_out(item, origin, cell_width, Some(cell_height), Some(target))
                     .unwrap_or(child);
             }
+        } else if item.style.writing_mode.is_vertical()
+            && item.style.height == Length::Auto
+            && ortho_height_for(item).is_none_or(|h| (h - cell_height).abs() > 0.01)
+            && child.rect.height + item.margin.top + item.margin.bottom > cell_height + 0.01
+        {
+            child = lay_out(item, origin, cell_width, Some(cell_height), None).unwrap_or(child);
         } else if [
             item.style.height,
             item.style.min_height,
@@ -11761,6 +12537,7 @@ fn layout_multicol_element(
         rtl: style.rtl,
         bidi: None,
         ellipsis: style.text_overflow_ellipsis && style.overflow_axes()[0].clips(),
+        balance: None,
         y: 0.0,
         used: 0.0,
         height: line_height,
@@ -12455,6 +13232,7 @@ fn paginate_document(
             root,
             images: full.images.clone(),
             prose_selections: Vec::new(),
+            fonts: full.fonts.clone(),
         }
     };
 
@@ -12761,8 +13539,8 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         .iter()
         .map(|item| {
             [
-                resolve_grid_placement(item.style.grid_column, &columns),
-                resolve_grid_placement(item.style.grid_row, &rows),
+                resolve_item_grid_placement(item, 0, &columns),
+                resolve_item_grid_placement(item, 1, &rows),
             ]
         })
         .collect::<Vec<_>>();
@@ -12848,9 +13626,57 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         }
     };
 
+    // orthogonal horizontal children take their definite row track span width, or shrink-wrap when
+    // the vertical grid has auto width
+    let ortho_width_for = |item: &GridItem<'_>| -> (Option<f32>, Option<f32>) {
+        if item.style.writing_mode.is_vertical() {
+            return (None, None);
+        }
+        if let Some(definite_w) = definite_track_span_size(
+            &row_tracks,
+            &row_collapsed,
+            item.area[1],
+            row_gap,
+            explicit_width,
+            font_size,
+        ) {
+            return (Some(definite_w), None);
+        }
+        if explicit_width.is_none()
+            && item.style.width == Length::Auto
+            && let Some(subject) = item.source.subject()
+        {
+            let max_w = intrinsic_width(
+                MaxContentInput {
+                    node: subject,
+                    stylesheet,
+                    style_state,
+                    parent: child_parent.clone(),
+                    containing_width: content_width,
+                    containing_height: None,
+                    own_width: true,
+                    definite: false,
+                    pre_style: Some((item.style.clone(), item.style_momentary)),
+                },
+                false,
+            );
+            let inner = item.margin.left
+                + item.margin.right
+                + item.padding.left
+                + item.padding.right
+                + item.border.left
+                + item.border.right;
+            let outer = max_w.min(content_width);
+            let content = (outer - inner).max(0.0);
+            return (Some(outer), Some(content));
+        }
+        (None, None)
+    };
+
     // measure items once to size inline (column) tracks along Y
     for item in &mut items {
-        item.layout = lay_out(item, None, None, (None, None));
+        let (cell_w, override_w) = ortho_width_for(item);
+        item.layout = lay_out(item, cell_w, None, (override_w, None));
     }
     let col_items: Vec<(usize, usize)> = items.iter().map(|item| item.area[0]).collect();
     let mut column_sizes = size_grid_tracks(
@@ -12937,7 +13763,8 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         } else {
             None
         };
-        item.layout = lay_out(item, None, Some(cell_height), (None, override_h));
+        let (cell_w, override_w) = ortho_width_for(item);
+        item.layout = lay_out(item, cell_w, Some(cell_height), (override_w, override_h));
     }
     let row_items: Vec<(usize, usize)> = items.iter().map(|item| item.area[1]).collect();
     let mut row_sizes = size_grid_tracks(
@@ -13229,7 +14056,6 @@ struct PreparedSubgrid<'a> {
     padding: ResolvedEdges,
     border: ResolvedEdges,
     gaps: [f32; 2],
-    parent_gaps: [f32; 2],
     subgridded: [bool; 2],
     counts: [usize; 2],
     explicit_cols: ExplicitTracks,
@@ -13255,6 +14081,72 @@ fn is_subgrid_item(item: &GridItem<'_>, axis: usize) -> bool {
         } else {
             item.style.grid_template_rows.is_subgrid()
         }
+}
+
+fn resolve_item_grid_placement(
+    item: &GridItem<'_>,
+    axis: usize,
+    lines: &ExplicitTracks,
+) -> (Option<i32>, usize) {
+    let placement = if axis == 0 {
+        item.style.grid_column
+    } else {
+        item.style.grid_row
+    };
+    let (start, mut span) = resolve_grid_placement(placement, lines);
+    // a subgrid with indefinite span takes its span from its explicit subgrid line names
+    let indefinite_span = (placement.start == GridLine::Auto || placement.end == GridLine::Auto)
+        && !matches!(placement.start, GridLine::Span(_))
+        && !matches!(placement.end, GridLine::Span(_));
+    if indefinite_span && is_subgrid_item(item, axis) {
+        let list = if axis == 0 {
+            item.style.grid_template_columns.list()
+        } else {
+            item.style.grid_template_rows.list()
+        };
+        if list.subgrid_lines >= 2 {
+            let line_span = list.subgrid_lines - 1;
+            if let Some(end_line) = start
+                && placement.start == GridLine::Auto
+            {
+                return (Some(end_line + span as i32 - line_span as i32), line_span);
+            }
+            span = line_span;
+        }
+    }
+    (start, span)
+}
+
+fn definite_track_span_size(
+    tracks: &[TrackSize],
+    collapsed: &[bool],
+    (start, span): (usize, usize),
+    gap: f32,
+    available: Option<f32>,
+    font_size: f32,
+) -> Option<f32> {
+    let mut total = 0.0_f32;
+    let mut visible = 0_usize;
+    for track_index in start..start + span {
+        if collapsed.get(track_index).copied().unwrap_or(false) {
+            continue;
+        }
+        let track = tracks.get(track_index)?;
+        let min = match track.min {
+            Breadth::Length(len) => fixed_breadth(len, available, font_size)?,
+            _ => return None,
+        };
+        let max = match track.max {
+            Breadth::Length(len) => fixed_breadth(len, available, font_size)?,
+            _ => return None,
+        };
+        if (max - min).abs() > 0.001 {
+            return None;
+        }
+        total += min;
+        visible += 1;
+    }
+    Some(total + gap * visible.saturating_sub(1) as f32)
 }
 
 fn slice_line_names(
@@ -13331,6 +14223,7 @@ fn grid_item_width_contribution(
     text_context: InlineContext,
     child_parent: &ParentStyle,
     content_width: f32,
+    containing_height: Option<f32>,
     font_size: f32,
     style_ctx: (&Stylesheet, &StyleState),
     [need_floor, need_min, need_max]: [bool; 3],
@@ -13349,6 +14242,7 @@ fn grid_item_width_contribution(
                 style_state,
                 parent: child_parent.clone(),
                 containing_width: content_width,
+                containing_height,
                 own_width: true,
                 definite: false,
                 pre_style: Some((item.style.clone(), item.style_momentary)),
@@ -13463,11 +14357,13 @@ fn collect_subgrid_contributors(
     axis: usize,
     parent_start: usize,
     outer_edges: (f32, f32),
+    root_gap: f32,
     path: &mut Vec<usize>,
     out: &mut Vec<TrackContributor>,
 ) {
     let span = sub.counts[axis].max(1);
-    let half_diff = (sub.gaps[axis] - sub.parent_gaps[axis]) * 0.5;
+    // nested subgrids telescope internal edge shifts relative to the root grid's gap
+    let half_diff = (sub.gaps[axis] - root_gap) * 0.5;
     if span == 1 {
         let edge_total = (outer_edges.0 + outer_edges.1).max(0.0);
         if edge_total > 0.0 {
@@ -13520,6 +14416,7 @@ fn collect_subgrid_contributors(
                 axis,
                 parent_start + local_start,
                 (add_start + own_start, add_end + own_end),
+                root_gap,
                 path,
                 out,
             );
@@ -13806,12 +14703,12 @@ fn prepare_subgrid_item<'a>(
                 if subgridded[0] {
                     clamp_subgrid_placement(child.style.grid_column, &explicit_cols)
                 } else {
-                    resolve_grid_placement(child.style.grid_column, &explicit_cols)
+                    resolve_item_grid_placement(child, 0, &explicit_cols)
                 },
                 if subgridded[1] {
                     clamp_subgrid_placement(child.style.grid_row, &explicit_rows)
                 } else {
-                    resolve_grid_placement(child.style.grid_row, &explicit_rows)
+                    resolve_item_grid_placement(child, 1, &explicit_rows)
                 },
             ]
         })
@@ -13871,7 +14768,6 @@ fn prepare_subgrid_item<'a>(
         padding: item.padding,
         border: item.border,
         gaps,
-        parent_gaps,
         subgridded,
         counts,
         explicit_cols,
@@ -13954,6 +14850,7 @@ fn resolve_subgrid_own_columns(
                 0,
                 item.area[0].0,
                 (start_mbp, end_mbp),
+                sub.gaps[0],
                 &mut path,
                 &mut contributors,
             );
@@ -13982,6 +14879,7 @@ fn resolve_subgrid_own_columns(
                 sub.text_context,
                 &sub.child_parent,
                 content_width,
+                None,
                 sub.font_size,
                 (env.stylesheet, env.style_state),
                 need,
@@ -13995,6 +14893,7 @@ fn resolve_subgrid_own_columns(
                     owner.text_context,
                     &owner.child_parent,
                     content_width,
+                    None,
                     owner.font_size,
                     (env.stylesheet, env.style_state),
                     need,
@@ -14094,6 +14993,7 @@ fn prepare_subgrid_for_rows(
                     sub.text_context,
                     &sub.child_parent,
                     cell_width,
+                    None,
                     sub.font_size,
                     (env.stylesheet, env.style_state),
                     [false, true, true],
@@ -14256,6 +15156,7 @@ fn finalize_subgrid(
                         sub.text_context,
                         &sub.child_parent,
                         cell_width,
+                        None,
                         sub.font_size,
                         (env.stylesheet, env.style_state),
                         [false, true, true],
@@ -14329,6 +15230,7 @@ fn finalize_subgrid(
                     1,
                     item.area[1].0,
                     (start_mbp, end_mbp),
+                    sub.gaps[1],
                     &mut path,
                     &mut contributors,
                 );
@@ -15306,49 +16208,39 @@ fn collapsed_border_strips(
 
 // a table, laid out by the automatic table layout algorithm (or the fixed one) of CSS 2.1
 // with separated borders, or collapsed borders with per-edge conflict resolution
-fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
-    let GridLayoutInput {
-        content_height,
-        height_bounds: _,
-        explicit_width: _,
-        width_bounds: _,
-        parent_opacity,
-        parent_text,
-        node,
-        style,
-        stylesheet,
-        style_state,
-        margin,
-        padding,
-        border,
-        rect,
-        content_x,
-        content_y,
-        content_width,
-        font_size,
-        viewport,
-        containing_block,
-        inherited_containing_block,
-        mode,
-        track_viewport,
-    } = input;
-    let child_parent = ParentStyle {
-        font_size,
-        color: style.color,
-        weight: style.font_weight,
-        text: parent_text.child(style),
-        opacity: 1.0,
-    };
-    let box_opacity = style.opacity * parent_opacity;
-    let item_block = if style.position == Position::Static {
-        inherited_containing_block
-    } else {
-        containing_block
-    };
-    let style_of = |child: Subject<'_>, parent: &ParentStyle| {
-        stylesheet.style_for_rc(child.style_context(parent, style_state))
-    };
-    let parent_of = |child_style: &Style, base: &ParentStyle| ParentStyle {
+struct TableStructure<'a> {
+    captions: Vec<(Subject<'a>, Rc<Style>)>,
+    positioned: Vec<Subject<'a>>,
+    table_columns: Vec<TableColumnSlot>,
+    col_groups: Vec<(Rc<Style>, std::ops::Range<usize>)>,
+    groups: Vec<TableGroupEntry<'a>>,
+    rows: Vec<TableRow<'a>>,
+    group_order: Vec<usize>,
+}
+
+struct TableCellGrid<'a> {
+    cells: Vec<TableCellSlot<'a>>,
+    row_has_rowspan: Vec<bool>,
+    row_metas: Vec<Option<TableRowMeta>>,
+    row_auto_cached: Vec<Option<(TableAutoRowMeta, bool)>>,
+    row_cell_ranges: Vec<std::ops::Range<usize>>,
+    row_refers: Vec<bool>,
+    skipped_cells: Vec<bool>,
+    column_count: usize,
+    max_borders: [f32; 4],
+    ends_at: Vec<f32>,
+    starts_at: Vec<f32>,
+    use_collapsed_grid: bool,
+    collapsed_grid: Option<CollapsedBorderGrid>,
+    auto_inputs: Option<TableAutoRowInputs>,
+    auto_anywhere: Option<TableAutoRowInputs>,
+    auto_meta_eligible: bool,
+}
+
+type TableKeptPass = Option<(u64, u64, u64)>;
+
+fn table_child_parent(child_style: &Style, base: &ParentStyle, font_size: f32) -> ParentStyle {
+    ParentStyle {
         font_size: child_style
             .font_size
             .resolve(font_size, font_size)
@@ -15358,16 +16250,41 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
         weight: child_style.font_weight,
         text: base.text.child(child_style),
         opacity: 1.0,
-    };
+    }
+}
 
-    // captions, columns, then row groups in header, body, footer order, each with its rows and cells
+fn table_col_width_of(table_columns: &[TableColumnSlot], column: usize) -> Option<Length> {
+    let slot = table_columns.get(column)?;
+    slot.col_style
+        .as_ref()
+        .filter(|s| s.width != Length::Auto)
+        .map(|s| s.width)
+        .or_else(|| {
+            slot.group_style
+                .as_ref()
+                .filter(|s| s.width != Length::Auto)
+                .map(|s| s.width)
+        })
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn collect_table_structure<'a>(
+    node: Subject<'a>,
+    stylesheet: &'a Stylesheet,
+    style_state: &'a StyleState,
+    child_parent: &ParentStyle,
+    font_size: f32,
+) -> TableStructure<'a> {
+    let style_of = |child: Subject<'a>, parent: &ParentStyle| {
+        stylesheet.style_for_rc(child.style_context(parent, style_state))
+    };
     let mut captions = Vec::new();
     let mut positioned = Vec::new();
     let mut table_columns: Vec<TableColumnSlot> = Vec::new();
     let mut col_groups: Vec<(Rc<Style>, std::ops::Range<usize>)> = Vec::new();
-    let mut groups: Vec<TableGroupEntry<'_>> = Vec::new();
-    let mut rows: Vec<TableRow<'_>> = Vec::new();
-    let anonymous_group = |groups: &mut Vec<TableGroupEntry<'_>>| {
+    let mut groups: Vec<TableGroupEntry<'a>> = Vec::new();
+    let mut rows: Vec<TableRow<'a>> = Vec::new();
+    let anonymous_group = |groups: &mut Vec<TableGroupEntry<'a>>| {
         if !matches!(groups.last(), Some((None, _))) {
             groups.push((None, 1));
         }
@@ -15376,14 +16293,14 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
     node.for_each_child(
         &NO_GENERATED_CONTENT,
         stylesheet,
-        &child_parent,
+        child_parent,
         style_state,
         |child| {
             let Child::Element(child) = child else {
                 return;
             };
             let before_child = crate::css::moment_reports();
-            let child_style = style_of(child, &child_parent);
+            let child_style = style_of(child, child_parent);
             let child_momentary = crate::css::moment_reports() != before_child;
             if child_style.display == Display::None {
                 return;
@@ -15405,7 +16322,7 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
                 }
                 Display::TableColumnGroup => {
                     let cg_start = table_columns.len();
-                    let cg_parent = parent_of(&child_style, &child_parent);
+                    let cg_parent = table_child_parent(&child_style, child_parent, font_size);
                     let mut had_cols = false;
                     child.for_each_child(
                         &NO_GENERATED_CONTENT,
@@ -15449,7 +16366,7 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
                         Display::TableFooterGroup => 2,
                         _ => 1,
                     };
-                    let group_parent = parent_of(&child_style, &child_parent);
+                    let group_parent = table_child_parent(&child_style, child_parent, font_size);
                     groups.push((Some((child, child_style)), kind));
                     let group = groups.len() - 1;
                     let mut loose: Option<usize> = None;
@@ -15502,7 +16419,6 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
                     });
                 }
                 _ => {
-                    // anything else becomes a cell of an anonymous row
                     let group = anonymous_group(&mut groups);
                     let reuse = rows
                         .last()
@@ -15522,7 +16438,6 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
             }
         },
     );
-    // headers first and footers last, keeping document order otherwise
     let mut group_order = (0..groups.len()).collect::<Vec<_>>();
     group_order.sort_by_key(|group| groups[*group].1);
     rows.sort_by_key(|row| {
@@ -15531,35 +16446,50 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
             .position(|group| *group == row.group)
             .unwrap_or(0)
     });
+    TableStructure {
+        captions,
+        positioned,
+        table_columns,
+        col_groups,
+        groups,
+        rows,
+        group_order,
+    }
+}
 
-    let kept_pass = content_height
-        .is_none()
-        .then(|| {
-            KEPT.with(|kept| {
-                let kept = kept.borrow();
-                kept.pass.map(|(pass, stamp)| (pass, stamp, kept.works))
-            })
-        })
-        .flatten();
-    let zero_font = crate::css::zero_font();
-    let environment = crate::css::layout_environment();
+#[cfg_attr(debug_assertions, inline(never))]
+#[allow(clippy::too_many_arguments)]
+fn collect_table_cells<'a>(
+    style: &Style,
+    stylesheet: &'a Stylesheet,
+    style_state: &'a StyleState,
+    child_parent: &ParentStyle,
+    font_size: f32,
+    content_width: f32,
+    kept_pass: TableKeptPass,
+    zero_font: (crate::font::FontStack, crate::font::FontStyle),
+    environment: crate::css::LayoutEnvironment,
+    structure: &mut TableStructure<'a>,
+) -> TableCellGrid<'a> {
+    let style_of = |child: Subject<'a>, parent: &ParentStyle| {
+        stylesheet.style_for_rc(child.style_context(parent, style_state))
+    };
     let font_size_bits = font_size.to_bits();
     let has_side_border = |s: &Style| s.border.iter().any(|side| side.style != BorderStyle::None);
     let non_cell_border = style.border_collapse
         && (has_side_border(style)
-            || groups
+            || structure
+                .groups
                 .iter()
                 .any(|(g, _)| g.as_ref().is_some_and(|(_, s)| has_side_border(s)))
-            || rows
+            || structure
+                .rows
                 .iter()
                 .any(|r| r.node.as_ref().is_some_and(|(_, s)| has_side_border(s)))
-            || table_columns.iter().any(|c| {
+            || structure.table_columns.iter().any(|c| {
                 c.col_style.as_deref().is_some_and(has_side_border)
                     || c.group_style.as_deref().is_some_and(has_side_border)
             }));
-    // fixed-layout tables only inspect row 0 for column widths, so unwritten rows after row 0
-    // reuse their cached column count and border widths without styling their cells; auto-layout
-    // tables reuse cached per-row metadata and cell intrinsic widths for unwritten rows
     let fixed_meta_eligible =
         !non_cell_border && style.table_fixed && style.width != Length::Auto && kept_pass.is_some();
     let auto_meta_eligible = !non_cell_border
@@ -15579,7 +16509,7 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
         ..inputs.clone()
     });
 
-    let row_count = rows.len();
+    let row_count = structure.rows.len();
     let mut occupied: Vec<Vec<bool>> = vec![Vec::new(); row_count];
     let mut row_has_rowspan = vec![false; row_count];
     let mut row_metas: Vec<Option<TableRowMeta>> = vec![None; row_count];
@@ -15587,7 +16517,7 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
     let mut row_cell_ranges: Vec<std::ops::Range<usize>> = vec![0..0; row_count];
     let mut row_refers = vec![false; row_count];
     let mut skipped_cells = vec![false; row_count];
-    let mut cells: Vec<TableCellSlot<'_>> = Vec::new();
+    let mut cells: Vec<TableCellSlot<'a>> = Vec::new();
     let mut column_count: usize = 0;
     let mut max_borders = [0.0_f32; 4];
     let mut any_cell_hidden = false;
@@ -15601,9 +16531,9 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
     } else {
         Vec::new()
     };
-    let row_groups: Vec<usize> = rows.iter().map(|row| row.group).collect();
+    let row_groups: Vec<usize> = structure.rows.iter().map(|row| row.group).collect();
 
-    for (row_index, row) in rows.iter_mut().enumerate() {
+    for (row_index, row) in structure.rows.iter_mut().enumerate() {
         let cached_meta = if fixed_meta_eligible
             && row_index > 0
             && !row_has_rowspan[row_index]
@@ -15619,7 +16549,7 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
                         (!entry.answer.meta.has_rowspan
                             && entry.inputs.matches_meta(
                                 font_size_bits,
-                                &child_parent,
+                                child_parent,
                                 zero_font,
                                 environment,
                             )
@@ -15700,7 +16630,7 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
         if let Some((row_node, ref row_style)) = row.node {
             let before_cells = crate::css::moment_reports();
             let before_refers = crate::svg::reference_reads();
-            let row_parent = parent_of(row_style, &child_parent);
+            let row_parent = table_child_parent(row_style, child_parent, font_size);
             row_node.for_each_child(
                 &NO_GENERATED_CONTENT,
                 stylesheet,
@@ -15738,8 +16668,6 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
             while occupied[row_index].get(column).copied().unwrap_or(false) {
                 column += 1;
             }
-            // a td shown as anything but a cell sits inside a cell made for it, which spans
-            // nothing
             let spans = cell_style.display == Display::TableCell;
             let columns = if spans {
                 table_span(cell, "colspan", 1000)
@@ -15824,7 +16752,7 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
         }
         row_metas[row_index] = Some(fresh_meta);
     }
-    column_count = column_count.max(table_columns.len());
+    column_count = column_count.max(structure.table_columns.len());
 
     let has_cell_conflict = style.border_collapse
         && (any_cell_hidden
@@ -15834,15 +16762,14 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
         && row_count > 0
         && column_count > 0
         && (non_cell_border || has_cell_conflict);
-    // materialize any skipped rows before resolving collapsed border conflicts across the grid
     if use_collapsed_grid && skipped_cells.iter().any(|&skipped| skipped) {
         let mut rebuilt_cells = Vec::with_capacity(cells.len());
         let mut rebuilt_ranges = vec![0..0; row_count];
         for row_index in 0..row_count {
             let start = rebuilt_cells.len();
             if skipped_cells[row_index] {
-                if let Some((row_node, ref row_style)) = rows[row_index].node {
-                    let row_parent = parent_of(row_style, &child_parent);
+                if let Some((row_node, ref row_style)) = structure.rows[row_index].node {
+                    let row_parent = table_child_parent(row_style, child_parent, font_size);
                     let mut column = 0;
                     for cell in row_node.children(
                         &NO_GENERATED_CONTENT,
@@ -15900,95 +16827,67 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
     let collapsed_grid = use_collapsed_grid.then(|| {
         resolve_collapsed_borders(
             style,
-            &groups,
-            &rows,
-            &table_columns,
-            &col_groups,
+            &structure.groups,
+            &structure.rows,
+            &structure.table_columns,
+            &structure.col_groups,
             &cells,
             row_count,
             column_count,
         )
     });
-    let col_width_of = |column: usize| -> Option<Length> {
-        let slot = table_columns.get(column)?;
-        slot.col_style
-            .as_ref()
-            .filter(|s| s.width != Length::Auto)
-            .map(|s| s.width)
-            .or_else(|| {
-                slot.group_style
-                    .as_ref()
-                    .filter(|s| s.width != Length::Auto)
-                    .map(|s| s.width)
-            })
-    };
+    TableCellGrid {
+        cells,
+        row_has_rowspan,
+        row_metas,
+        row_auto_cached,
+        row_cell_ranges,
+        row_refers,
+        skipped_cells,
+        column_count,
+        max_borders,
+        ends_at,
+        starts_at,
+        use_collapsed_grid,
+        collapsed_grid,
+        auto_inputs,
+        auto_anywhere,
+        auto_meta_eligible,
+    }
+}
 
-    // collapsed borders share their width between neighbours, so two that meet overlap by
-    // the narrower and a border that meets none keeps its room; separated ones keep spacing
-    let (spacing_x, spacing_y) = if style.border_collapse {
-        (
-            -max_borders[3].min(max_borders[1]),
-            -max_borders[0].min(max_borders[2]),
-        )
-    } else {
-        style.border_spacing
-    };
-    let edge_x = spacing_x.max(0.0);
-    let edge_y = spacing_y.max(0.0);
-    // the room between each row and the next: collapsed rows overlap by the narrower of the
-    // borders that meet there, the widest under the one and the widest over the other
-    let row_gaps = if let Some(ref grid) = collapsed_grid {
-        (1..row_count).map(|below| grid.h_widths[below]).collect()
-    } else if !style.border_collapse {
-        vec![spacing_y; row_count.saturating_sub(1)]
-    } else {
-        (1..row_count)
-            .map(|below| -ends_at[below].min(starts_at[below]))
-            .collect()
-    };
-    let top_edge_y = collapsed_grid
-        .as_ref()
-        .map_or(edge_y, |grid| grid.h_widths[0]);
-    let bottom_edge_y = collapsed_grid
-        .as_ref()
-        .map_or(edge_y, |grid| grid.h_widths[row_count]);
-    let gaps = |rows: std::ops::Range<usize>| {
-        row_gaps[rows.start.min(row_gaps.len())..(rows.end.max(1) - 1).min(row_gaps.len())]
-            .iter()
-            .sum::<f32>()
-    };
-
-    let effective_content_width = if use_collapsed_grid {
-        content_width + border.left + border.right
-    } else {
-        content_width
-    };
-    let effective_content_height = if use_collapsed_grid {
-        content_height.map(|height| height + border.top + border.bottom)
-    } else {
-        content_height
-    };
-    let spacing_total = if let Some(ref grid) = collapsed_grid {
-        grid.v_widths.iter().sum::<f32>()
-    } else {
-        edge_x * 2.0 + spacing_x * column_count.saturating_sub(1) as f32
-    };
-    let (table_width, mut column_widths) = if style.table_fixed && style.width != Length::Auto {
-        // a fixed table is as wide as it is told to be, whatever its cells hold, and reads
-        // column widths from <col>/<colgroup> first and then the first row without measuring cells
+#[cfg_attr(debug_assertions, inline(never))]
+#[allow(clippy::too_many_arguments)]
+fn resolve_table_column_widths(
+    style: &Style,
+    stylesheet: &Stylesheet,
+    style_state: &StyleState,
+    child_parent: &ParentStyle,
+    font_size: f32,
+    effective_content_width: f32,
+    spacing_x: f32,
+    spacing_total: f32,
+    kept_pass: TableKeptPass,
+    structure: &TableStructure<'_>,
+    grid: &TableCellGrid<'_>,
+) -> (f32, Vec<f32>) {
+    let column_count = grid.column_count;
+    let use_collapsed_grid = grid.use_collapsed_grid;
+    if style.table_fixed && style.width != Length::Auto {
         let table_width = effective_content_width;
         let available = (table_width - spacing_total).max(0.0);
         let mut widths = vec![None; column_count];
         let mut col_shared = vec![false; column_count];
         for column in 0..column_count {
-            if let Some(len) = col_width_of(column)
+            if let Some(len) = table_col_width_of(&structure.table_columns, column)
                 && let Some(width) = len.resolve(available, font_size)
             {
                 widths[column] = Some(width.max(0.0));
                 col_shared[column] = len.has_percent();
             }
         }
-        for cell in cells
+        for cell in grid
+            .cells
             .iter()
             .filter(|cell| cell.row == 0 && cell.columns == 1)
         {
@@ -16021,11 +16920,9 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
         } else {
             0.0
         };
-        // with every column given a width and room left over, the columns sized in lengths
-        // grow in proportion, and those sized as a share of the table keep it
         let shared = |column: usize| {
             col_shared[column]
-                || cells.iter().any(|cell| {
+                || grid.cells.iter().any(|cell| {
                     cell.row == 0
                         && cell.columns == 1
                         && cell.column == column
@@ -16050,339 +16947,287 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
                 None => share,
             })
             .collect();
-        (table_width, column_widths)
-    } else {
-        // column widths from the cells' minimum and maximum content widths
-        let intrinsic = |cell: &TableCellSlot<'_>, minimum: bool| {
-            let width = intrinsic_width(
-                MaxContentInput {
-                    node: cell.node,
-                    stylesheet,
-                    style_state,
-                    parent: child_parent.clone(),
-                    containing_width: effective_content_width,
-                    // a width in percent is a share of the table, set once the table is as wide
-                    // as it will be, so the cell counts by its content alone
-                    own_width: !cell.style.width.has_percent(),
-                    definite: true,
-                    pre_style: None,
-                },
-                minimum,
-            );
-            if use_collapsed_grid {
-                let edges = used_border(&cell.style);
-                (width - edges.left - edges.right).max(0.0)
-            } else {
-                width
-            }
+        return (table_width, column_widths);
+    }
+
+    let row_count = structure.rows.len();
+    let intrinsic = |cell: &TableCellSlot<'_>, minimum: bool| {
+        let width = intrinsic_width(
+            MaxContentInput {
+                node: cell.node,
+                stylesheet,
+                style_state,
+                parent: child_parent.clone(),
+                containing_width: effective_content_width,
+                containing_height: None,
+                own_width: !cell.style.width.has_percent(),
+                definite: true,
+                pre_style: None,
+            },
+            minimum,
+        );
+        if use_collapsed_grid {
+            let edges = used_border(&cell.style);
+            (width - edges.left - edges.right).max(0.0)
+        } else {
+            width
+        }
+    };
+    let mut auto_cells: Vec<TableAutoCellMeta> = Vec::with_capacity(grid.cells.len());
+    for row_index in 0..row_count {
+        if grid.skipped_cells[row_index]
+            && let Some((ref auto_meta, _)) = grid.row_auto_cached[row_index]
+        {
+            auto_cells.extend_from_slice(&auto_meta.cells);
+            continue;
+        }
+        let range = grid.row_cell_ranges[row_index].clone();
+        let can_cache = grid.auto_meta_eligible
+            && !use_collapsed_grid
+            && !grid.row_has_rowspan[row_index]
+            && structure.rows[row_index].node.is_some()
+            && grid.row_metas[row_index].is_some_and(|meta| !meta.has_rowspan);
+        let (reported, looked_up, percents) = if can_cache {
+            (
+                crate::css::moment_reports(),
+                crate::svg::reference_reads(),
+                PERCENT_READS.with(std::cell::Cell::get),
+            )
+        } else {
+            (0, 0, 0)
         };
-        let mut auto_cells: Vec<TableAutoCellMeta> = Vec::with_capacity(cells.len());
-        for row_index in 0..row_count {
-            if skipped_cells[row_index]
-                && let Some((ref auto_meta, _)) = row_auto_cached[row_index]
-            {
-                auto_cells.extend_from_slice(&auto_meta.cells);
-                continue;
-            }
-            let range = row_cell_ranges[row_index].clone();
-            let can_cache = auto_meta_eligible
-                && !use_collapsed_grid
-                && !row_has_rowspan[row_index]
-                && rows[row_index].node.is_some()
-                && row_metas[row_index].is_some_and(|meta| !meta.has_rowspan);
-            let (reported, looked_up, percents) = if can_cache {
-                (
-                    crate::css::moment_reports(),
-                    crate::svg::reference_reads(),
-                    PERCENT_READS.with(std::cell::Cell::get),
-                )
+        let mut row_auto = Vec::with_capacity(range.len());
+        for cell in &grid.cells[range] {
+            let minimum = intrinsic(cell, true);
+            let maximum = intrinsic(cell, false);
+            let percent_share = if cell.columns == 1 && cell.style.width.has_percent() {
+                let at = |basis: f32| cell.style.width.resolve(basis, font_size).unwrap_or(0.0);
+                at(1.0) - at(0.0)
             } else {
-                (0, 0, 0)
+                0.0
             };
-            let mut row_auto = Vec::with_capacity(range.len());
-            for cell in &cells[range] {
-                let minimum = intrinsic(cell, true);
-                let maximum = intrinsic(cell, false);
-                let percent_share = if cell.columns == 1 && cell.style.width.has_percent() {
-                    let at = |basis: f32| cell.style.width.resolve(basis, font_size).unwrap_or(0.0);
-                    at(1.0) - at(0.0)
-                } else {
-                    0.0
-                };
-                let meta = TableAutoCellMeta {
-                    column: cell.column,
-                    columns: cell.columns,
-                    min_width: minimum,
-                    max_width: maximum,
-                    percent_share,
-                    has_explicit_width: cell.columns == 1 && cell.style.width != Length::Auto,
-                };
-                row_auto.push(meta);
-                auto_cells.push(meta);
+            let meta = TableAutoCellMeta {
+                column: cell.column,
+                columns: cell.columns,
+                min_width: minimum,
+                max_width: maximum,
+                percent_share,
+                has_explicit_width: cell.columns == 1 && cell.style.width != Length::Auto,
+            };
+            row_auto.push(meta);
+            auto_cells.push(meta);
+        }
+        if can_cache
+            && let Some((row_node, _)) = structure.rows[row_index].node
+            && let Some((pass, stamp, works)) = kept_pass
+            && let Some(fresh_meta) = grid.row_metas[row_index]
+            && let (Some(inputs), Some(anywhere)) = (&grid.auto_inputs, &grid.auto_anywhere)
+        {
+            let momentary =
+                structure.rows[row_index].momentary || crate::css::moment_reports() != reported;
+            let refers = grid.row_refers[row_index] || crate::svg::reference_reads() != looked_up;
+            let reads_percent = PERCENT_READS.with(std::cell::Cell::get) != percents;
+            let fresh_auto = TableAutoRowMeta {
+                meta: fresh_meta,
+                cells: Rc::from(row_auto),
+                reads_percent,
+            };
+            if let Some((ref cached, earlier)) = grid.row_auto_cached[row_index] {
+                assert_eq!(
+                    fresh_auto, *cached,
+                    "kept auto table row metadata went stale for row {row_index}"
+                );
+                assert!(
+                    !earlier || !momentary,
+                    "kept auto table row stands for one moment only: {:?}",
+                    row_node.node
+                );
             }
-            if can_cache
-                && let Some((row_node, _)) = rows[row_index].node
-                && let Some((pass, stamp, works)) = kept_pass
-                && let Some(fresh_meta) = row_metas[row_index]
-                && let (Some(inputs), Some(anywhere)) = (&auto_inputs, &auto_anywhere)
-            {
-                let momentary =
-                    rows[row_index].momentary || crate::css::moment_reports() != reported;
-                let refers = row_refers[row_index] || crate::svg::reference_reads() != looked_up;
-                let reads_percent = PERCENT_READS.with(std::cell::Cell::get) != percents;
-                let fresh_auto = TableAutoRowMeta {
-                    meta: fresh_meta,
-                    cells: Rc::from(row_auto),
-                    reads_percent,
-                };
-                if let Some((ref cached, earlier)) = row_auto_cached[row_index] {
-                    assert_eq!(
-                        fresh_auto, *cached,
-                        "kept auto table row metadata went stale for row {row_index}"
-                    );
-                    assert!(
-                        !earlier || !momentary,
-                        "kept auto table row stands for one moment only: {:?}",
-                        row_node.node
-                    );
-                }
-                KEPT.with(|kept| {
-                    let mut kept = kept.borrow_mut();
-                    kept.worked = true;
-                    keep_answer(
-                        &mut kept.table_auto_rows,
-                        row_node.node,
-                        Kept {
-                            inputs: if reads_percent {
-                                inputs.clone()
-                            } else {
-                                anywhere.clone()
-                            },
-                            answer: fresh_auto,
-                            pass,
-                            used: works,
-                            stamp,
-                            momentary,
-                            refers,
+            KEPT.with(|kept| {
+                let mut kept = kept.borrow_mut();
+                kept.worked = true;
+                keep_answer(
+                    &mut kept.table_auto_rows,
+                    row_node.node,
+                    Kept {
+                        inputs: if reads_percent {
+                            inputs.clone()
+                        } else {
+                            anywhere.clone()
                         },
-                    );
-                });
-            }
-        }
-        let mut column_min = vec![0.0_f32; column_count];
-        let mut column_max = vec![0.0_f32; column_count];
-        // the share of the table a column was given by a cell or <col>/<colgroup>
-        let mut column_share = vec![0.0_f32; column_count];
-        let mut column_sized = vec![false; column_count];
-        for column in 0..column_count {
-            if let Some(len) = col_width_of(column) {
-                column_sized[column] = true;
-                if len.has_percent() {
-                    let at = |basis: f32| len.resolve(basis, font_size).unwrap_or(0.0);
-                    let pct = at(1.0) - at(0.0);
-                    if pct > 0.0 {
-                        column_share[column] = column_share[column].max(pct);
-                    }
-                } else if let Some(width) = len.resolve(effective_content_width, font_size) {
-                    column_max[column] = column_max[column].max(width.max(0.0));
-                }
-            }
-        }
-        for cell in &auto_cells {
-            if cell.columns == 1 {
-                if cell.percent_share > 0.0 {
-                    column_share[cell.column] = column_share[cell.column].max(cell.percent_share);
-                }
-                if cell.has_explicit_width {
-                    column_sized[cell.column] = true;
-                }
-            }
-        }
-        let mut by_span = (0..auto_cells.len()).collect::<Vec<_>>();
-        by_span.sort_by_key(|index| auto_cells[*index].columns);
-        for index in by_span {
-            let cell = &auto_cells[index];
-            let (minimum, maximum) = (cell.min_width, cell.max_width.max(cell.min_width));
-            let range = cell.column..cell.column + cell.columns;
-            let gaps = if let Some(ref grid) = collapsed_grid {
-                grid.v_widths[cell.column + 1..cell.column + cell.columns]
-                    .iter()
-                    .sum::<f32>()
-            } else {
-                spacing_x * (cell.columns - 1) as f32
-            };
-            let have_min = column_min[range.clone()].iter().sum::<f32>() + gaps;
-            let have_max = column_max[range.clone()].iter().sum::<f32>() + gaps;
-            let share = |extra: f32| (extra / cell.columns as f32).max(0.0);
-            let (min_share, max_share) = (share(minimum - have_min), share(maximum - have_max));
-            for column in range {
-                column_min[column] += min_share;
-                column_max[column] += max_share;
-                column_max[column] = column_max[column].max(column_min[column]);
-            }
-        }
-        let sum_min = column_min.iter().sum::<f32>();
-        let sum_max = column_max.iter().sum::<f32>();
-        let table_width = if style.width == Length::Auto {
-            (sum_max + spacing_total)
-                .min(effective_content_width)
-                .max(sum_min + spacing_total)
-        } else {
-            effective_content_width.max(sum_min + spacing_total)
-        };
-        let available = (table_width - spacing_total).max(0.0);
-        // a column given a share of the table takes it, down to its narrowest content, and
-        // the others divide what is left by their widest and narrowest content
-        let mut widths = column_share
-            .iter()
-            .zip(&column_min)
-            .map(|(share, minimum)| (*share > 0.0).then(|| (available * share).max(*minimum)))
-            .collect::<Vec<_>>();
-        let left = available - widths.iter().flatten().sum::<f32>();
-        let open = |column: &usize| widths[*column].is_none();
-        let sum = |sizes: &[f32]| {
-            (0..column_count)
-                .filter(open)
-                .map(|at| sizes[at])
-                .sum::<f32>()
-        };
-        let (least, most) = (sum(&column_min), sum(&column_max));
-        let count = (0..column_count).filter(open).count().max(1) as f32;
-        // room past what every column asks for goes to the columns no cell gave a width,
-        // while there are any
-        let sized = |column: usize| column_sized[column];
-        let unsized_columns = (0..column_count)
-            .filter(open)
-            .filter(|column| !sized(*column))
-            .collect::<Vec<_>>();
-        let unsized_most = unsized_columns
-            .iter()
-            .map(|column| column_max[*column])
-            .sum::<f32>();
-        let ratio = if most > least {
-            ((left - least) / (most - least)).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        for column in 0..column_count {
-            if widths[column].is_some() {
-                continue;
-            }
-            let (minimum, maximum) = (column_min[column], column_max[column]);
-            widths[column] = Some(if left >= most && !unsized_columns.is_empty() {
-                if sized(column) {
-                    maximum
-                } else if unsized_most > 0.0 {
-                    maximum + (left - most) * maximum / unsized_most
-                } else {
-                    (left - most) / unsized_columns.len() as f32
-                }
-            } else if left >= most && most > 0.0 {
-                maximum + (left - most) * maximum / most
-            } else if left >= most {
-                (left - most) / count
-            } else {
-                minimum + (maximum - minimum) * ratio
+                        answer: fresh_auto,
+                        pass,
+                        used: works,
+                        stamp,
+                        momentary,
+                        refers,
+                    },
+                );
             });
         }
-        (
-            table_width,
-            widths.into_iter().flatten().collect::<Vec<_>>(),
-        )
-    };
-    if column_widths.is_empty() {
-        column_widths.push(0.0);
     }
-    let mut column_x = Vec::with_capacity(column_count.max(1));
-    let mut vx = Vec::new();
-    if let Some(ref grid) = collapsed_grid {
-        vx.reserve(column_count + 1);
-        let mut x = 0.0;
-        for (column, width) in column_widths.iter().take(column_count).enumerate() {
-            vx.push(x);
-            let left = x + grid.v_widths[column];
-            column_x.push(left);
-            x = left + width;
-        }
-        vx.push(x);
-    } else {
-        let mut x = edge_x;
-        for width in &column_widths {
-            column_x.push(x);
-            x += width + spacing_x;
+    let mut column_min = vec![0.0_f32; column_count];
+    let mut column_max = vec![0.0_f32; column_count];
+    let mut column_share = vec![0.0_f32; column_count];
+    let mut column_sized = vec![false; column_count];
+    for column in 0..column_count {
+        if let Some(len) = table_col_width_of(&structure.table_columns, column) {
+            column_sized[column] = true;
+            if len.has_percent() {
+                let at = |basis: f32| len.resolve(basis, font_size).unwrap_or(0.0);
+                let pct = at(1.0) - at(0.0);
+                if pct > 0.0 {
+                    column_share[column] = column_share[column].max(pct);
+                }
+            } else if let Some(width) = len.resolve(effective_content_width, font_size) {
+                column_max[column] = column_max[column].max(width.max(0.0));
+            }
         }
     }
-    let span_width = |cell: &TableCellSlot<'_>| {
-        if collapsed_grid.is_some() {
-            (vx[cell.column + cell.columns] - column_x[cell.column]).max(0.0)
-        } else {
-            column_widths[cell.column..cell.column + cell.columns]
+    for cell in &auto_cells {
+        if cell.columns == 1 {
+            if cell.percent_share > 0.0 {
+                column_share[cell.column] = column_share[cell.column].max(cell.percent_share);
+            }
+            if cell.has_explicit_width {
+                column_sized[cell.column] = true;
+            }
+        }
+    }
+    let mut by_span = (0..auto_cells.len()).collect::<Vec<_>>();
+    by_span.sort_by_key(|index| auto_cells[*index].columns);
+    for index in by_span {
+        let cell = &auto_cells[index];
+        let (minimum, maximum) = (cell.min_width, cell.max_width.max(cell.min_width));
+        let range = cell.column..cell.column + cell.columns;
+        let gaps = if let Some(ref cgrid) = grid.collapsed_grid {
+            cgrid.v_widths[cell.column + 1..cell.column + cell.columns]
                 .iter()
                 .sum::<f32>()
-                + spacing_x * (cell.columns - 1) as f32
+        } else {
+            spacing_x * (cell.columns - 1) as f32
+        };
+        let have_min = column_min[range.clone()].iter().sum::<f32>() + gaps;
+        let have_max = column_max[range.clone()].iter().sum::<f32>() + gaps;
+        let share = |extra: f32| (extra / cell.columns as f32).max(0.0);
+        let (min_share, max_share) = (share(minimum - have_min), share(maximum - have_max));
+        for column in range {
+            column_min[column] += min_share;
+            column_max[column] += max_share;
+            column_max[column] = column_max[column].max(column_min[column]);
         }
+    }
+    let sum_min = column_min.iter().sum::<f32>();
+    let sum_max = column_max.iter().sum::<f32>();
+    let table_width = if style.width == Length::Auto {
+        (sum_max + spacing_total)
+            .min(effective_content_width)
+            .max(sum_min + spacing_total)
+    } else {
+        effective_content_width.max(sum_min + spacing_total)
     };
-
-    let free = effective_content_width - table_width;
-    let margin_shift = if mode == LayoutMode::Flow && free > 0.0 {
-        match (
-            style.margin.left == Length::Auto,
-            style.margin.right == Length::Auto,
-        ) {
-            (true, true) => free / 2.0,
-            (true, false) => free,
-            _ => 0.0,
-        }
+    let available = (table_width - spacing_total).max(0.0);
+    let mut widths = column_share
+        .iter()
+        .zip(&column_min)
+        .map(|(share, minimum)| (*share > 0.0).then(|| (available * share).max(*minimum)))
+        .collect::<Vec<_>>();
+    let left = available - widths.iter().flatten().sum::<f32>();
+    let open = |column: &usize| widths[*column].is_none();
+    let sum = |sizes: &[f32]| {
+        (0..column_count)
+            .filter(open)
+            .map(|at| sizes[at])
+            .sum::<f32>()
+    };
+    let (least, most) = (sum(&column_min), sum(&column_max));
+    let count = (0..column_count).filter(open).count().max(1) as f32;
+    let sized = |column: usize| column_sized[column];
+    let unsized_columns = (0..column_count)
+        .filter(open)
+        .filter(|column| !sized(*column))
+        .collect::<Vec<_>>();
+    let unsized_most = unsized_columns
+        .iter()
+        .map(|column| column_max[*column])
+        .sum::<f32>();
+    let ratio = if most > least {
+        ((left - least) / (most - least)).clamp(0.0, 1.0)
     } else {
         0.0
     };
-    let table_x = if use_collapsed_grid {
-        rect.x + padding.left + margin_shift
-    } else {
-        content_x + margin_shift
-    };
-    let table_y_origin = if use_collapsed_grid {
-        rect.y + padding.top
-    } else {
-        content_y
-    };
-    let mut cursor_y = table_y_origin;
-    let mut children: Vec<Rc<LayoutBox>> = Vec::new();
-    let caption_box = |caption: &(Subject<'_>, Rc<Style>), y: f32| {
-        layout_element_rc(ElementLayoutInput {
-            node: caption.0,
-            containing_x: table_x,
-            containing_y: y,
-            containing_width: table_width,
-            containing_height: None,
-            size_override: (None, None),
-            floats: None,
-            list_ordinal: 1,
-            parent: child_parent.clone(),
-            context: LayoutContext {
-                viewport,
-                containing_block: item_block,
-                mode: LayoutMode::Flow,
-                stylesheet,
-                style_state,
-                track_viewport,
-            },
-            pre_style: None,
-        })
-    };
-    if !style.caption_bottom {
-        for caption in &captions {
-            if let Some(laid_out) = caption_box(caption, cursor_y) {
-                cursor_y = laid_out.rect.bottom() + laid_out.margin.bottom;
-                children.push(laid_out);
+    for column in 0..column_count {
+        if widths[column].is_some() {
+            continue;
+        }
+        let (minimum, maximum) = (column_min[column], column_max[column]);
+        widths[column] = Some(if left >= most && !unsized_columns.is_empty() {
+            if sized(column) {
+                maximum
+            } else if unsized_most > 0.0 {
+                maximum + (left - most) * maximum / unsized_most
+            } else {
+                (left - most) / unsized_columns.len() as f32
             }
+        } else if left >= most && most > 0.0 {
+            maximum + (left - most) * maximum / most
+        } else if left >= most {
+            (left - most) / count
+        } else {
+            minimum + (maximum - minimum) * ratio
+        });
+    }
+    (
+        table_width,
+        widths.into_iter().flatten().collect::<Vec<_>>(),
+    )
+}
+
+struct TableRowLayoutCtx<'a> {
+    node: Subject<'a>,
+    style: &'a Style,
+    stylesheet: &'a Stylesheet,
+    style_state: &'a StyleState,
+    child_parent: &'a ParentStyle,
+    font_size: f32,
+    box_opacity: f32,
+    viewport: Size,
+    item_block: ContainingBlock,
+    track_viewport: bool,
+    use_collapsed_grid: bool,
+    table_x: f32,
+    edge_x: f32,
+    table_width: f32,
+    spacing_x: f32,
+    column_widths: &'a [f32],
+    column_x: &'a [f32],
+    vx: &'a [f32],
+    kept_pass: TableKeptPass,
+    zero_font: (crate::font::FontStack, crate::font::FontStyle),
+    environment: crate::css::LayoutEnvironment,
+}
+
+impl TableRowLayoutCtx<'_> {
+    fn span_width(&self, cell: &TableCellSlot<'_>) -> f32 {
+        if self.use_collapsed_grid {
+            (self.vx[cell.column + cell.columns] - self.column_x[cell.column]).max(0.0)
+        } else {
+            self.column_widths[cell.column..cell.column + cell.columns]
+                .iter()
+                .sum::<f32>()
+                + self.spacing_x * (cell.columns - 1) as f32
         }
     }
-    let grid_top = cursor_y;
 
-    let inner_left = table_x + edge_x;
-    let inner_width = (table_width - edge_x * 2.0).max(0.0);
-    let section_box = |subject: Subject<'_>, section_style: &Style, top: f32, height: f32| {
+    fn section_box(
+        &self,
+        subject: Subject<'_>,
+        section_style: &Style,
+        top: f32,
+        height: f32,
+    ) -> LayoutBox {
+        let inner_left = self.table_x + self.edge_x;
+        let inner_width = (self.table_width - self.edge_x * 2.0).max(0.0);
         let rect = Rect {
             x: inner_left,
             y: top,
@@ -16393,8 +17238,8 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
             subject.node,
             rect,
             Vec::new(),
-            (font_size, section_style.cursor),
-            box_opacity * section_style.opacity,
+            (self.font_size, section_style.cursor),
+            self.box_opacity * section_style.opacity,
         );
         section.tag = subject.name().to_string();
         section.background = section_style.background;
@@ -16409,13 +17254,17 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
             creates_stacking_context(section_style) || section.opacity < 1.0;
         section.has_anchor_data = section_style.anchor.is_some();
         section
-    };
+    }
 
-    // cells laid out at their final row positions reuse kept Rc boxes without shifting
-    let lay_out_cell = |cell: &TableCellSlot<'_>, cell_x: f32, cell_y: f32| {
-        let width = span_width(cell);
-        let inner_padding = resolve_edges(cell.style.padding, width, font_size);
-        let edges = if use_collapsed_grid {
+    fn lay_out_cell(
+        &self,
+        cell: &TableCellSlot<'_>,
+        cell_x: f32,
+        cell_y: f32,
+    ) -> Option<Rc<LayoutBox>> {
+        let width = self.span_width(cell);
+        let inner_padding = resolve_edges(cell.style.padding, width, self.font_size);
+        let edges = if self.use_collapsed_grid {
             ResolvedEdges::default()
         } else {
             used_border(&cell.style)
@@ -16435,19 +17284,20 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
             ),
             floats: None,
             list_ordinal: 1,
-            parent: child_parent.clone(),
+            parent: self.child_parent.clone(),
             context: LayoutContext {
-                viewport,
-                containing_block: item_block,
+                viewport: self.viewport,
+                containing_block: self.item_block,
                 mode: LayoutMode::Flow,
-                stylesheet,
-                style_state,
-                track_viewport,
+                stylesheet: self.stylesheet,
+                style_state: self.style_state,
+                track_viewport: self.track_viewport,
             },
             pre_style: None,
         });
-        // in the collapsed border grid, resolved edge strips paint borders instead of each cell
-        if use_collapsed_grid && let Some(ref mut cell_box) = laid_out {
+        if self.use_collapsed_grid
+            && let Some(ref mut cell_box) = laid_out
+        {
             let orig_b = cell_box.border.widths;
             if !cell_box.border.is_none()
                 || orig_b.left != 0.0
@@ -16477,273 +17327,353 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
             }
         }
         laid_out
+    }
+
+    fn caption_box(&self, caption: &(Subject<'_>, Rc<Style>), y: f32) -> Option<Rc<LayoutBox>> {
+        layout_element_rc(ElementLayoutInput {
+            node: caption.0,
+            containing_x: self.table_x,
+            containing_y: y,
+            containing_width: self.table_width,
+            containing_height: None,
+            size_override: (None, None),
+            floats: None,
+            list_ordinal: 1,
+            parent: self.child_parent.clone(),
+            context: LayoutContext {
+                viewport: self.viewport,
+                containing_block: self.item_block,
+                mode: LayoutMode::Flow,
+                stylesheet: self.stylesheet,
+                style_state: self.style_state,
+                track_viewport: self.track_viewport,
+            },
+            pre_style: None,
+        })
+    }
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+#[allow(clippy::too_many_arguments)]
+fn layout_cached_table_row<'a>(
+    ctx: &TableRowLayoutCtx<'a>,
+    row_node: Subject<'a>,
+    row_style: &Style,
+    row_index: usize,
+    row_momentary: bool,
+    row_skipped: bool,
+    row_cells_slice: &[TableCellSlot<'a>],
+    row_meta: Option<TableRowMeta>,
+    base_height: f32,
+    y: f32,
+    columns_bits: &SharedColumns,
+) -> Rc<LayoutBox> {
+    let build_row = |row_top: f32| -> Rc<LayoutBox> {
+        let lazy_cells: Vec<TableCellSlot<'a>>;
+        let active_cells = if row_skipped {
+            let row_parent = table_child_parent(row_style, ctx.child_parent, ctx.font_size);
+            let mut column = 0;
+            let mut built_cells = Vec::new();
+            row_node.for_each_child(
+                &NO_GENERATED_CONTENT,
+                ctx.stylesheet,
+                &row_parent,
+                ctx.style_state,
+                |cell| {
+                    let Child::Element(cell) = cell else {
+                        return;
+                    };
+                    let cell_style = ctx
+                        .stylesheet
+                        .style_for_rc(cell.style_context(&row_parent, ctx.style_state));
+                    if cell_style.display == Display::None || cell_style.position.is_out_of_flow() {
+                        return;
+                    }
+                    let spans = cell_style.display == Display::TableCell;
+                    let columns = if spans {
+                        table_span(cell, "colspan", 1000)
+                    } else {
+                        1
+                    };
+                    built_cells.push(TableCellSlot {
+                        node: cell,
+                        style: cell_style,
+                        row: row_index,
+                        column,
+                        rows: 1,
+                        columns,
+                        layout: None,
+                    });
+                    column += columns;
+                },
+            );
+            lazy_cells = built_cells;
+            &lazy_cells[..]
+        } else {
+            row_cells_slice
+        };
+        let mut height = base_height;
+        let mut laid = Vec::with_capacity(active_cells.len());
+        for cell in active_cells {
+            let cell_x = ctx.table_x + ctx.column_x[cell.column];
+            let cell_box = ctx.lay_out_cell(cell, cell_x, row_top);
+            if let Some(ref layout) = cell_box {
+                height = height.max(layout.rect.height);
+            }
+            laid.push(cell_box);
+        }
+        let mut finished = Vec::with_capacity(laid.len());
+        for (cell, cell_box) in active_cells.iter().zip(laid) {
+            let Some(mut laid_out) = cell_box else {
+                continue;
+            };
+            let cell_padding =
+                resolve_edges(cell.style.padding, ctx.span_width(cell), ctx.font_size);
+            let content_top = laid_out.rect.y + laid_out.border.widths.top + cell_padding.top;
+            let child_shift_y = laid_out.child_shift.1;
+            let content_bottom = laid_out
+                .children
+                .iter()
+                .map(|child| child.rect.bottom() + child_shift_y + child.margin.bottom)
+                .chain(laid_out.text.iter().map(|run| run.y + run.font_size * 1.25))
+                .fold(content_top, f32::max);
+            let inner_bottom = laid_out.rect.y + height.max(laid_out.rect.height)
+                - laid_out.border.widths.bottom
+                - cell_padding.bottom;
+            let free = inner_bottom - content_bottom;
+            let own_cell = cell.style.display == Display::TableCell;
+            let grow_height = own_cell && height > laid_out.rect.height;
+            let vertical_shift = if own_cell && free > 0.01 {
+                match cell.style.vertical_align {
+                    VerticalAlign::Middle => free / 2.0,
+                    VerticalAlign::Bottom => free,
+                    _ => 0.0,
+                }
+            } else {
+                0.0
+            };
+            if grow_height || vertical_shift != 0.0 {
+                let laid = Rc::make_mut(&mut laid_out);
+                if grow_height {
+                    laid.rect.height = height;
+                }
+                if vertical_shift != 0.0 {
+                    if !laid.children.is_empty() {
+                        laid.child_shift.1 += vertical_shift;
+                        laid.has_child_shift = true;
+                    }
+                    for run in &mut laid.text {
+                        run.y += vertical_shift;
+                    }
+                }
+            }
+            if laid_out.has_child_shift {
+                flush_child_shifts(Rc::make_mut(&mut laid_out), (0.0, 0.0));
+            }
+            finished.push(laid_out);
+        }
+        let mut row_box = ctx.section_box(row_node, row_style, row_top, height);
+        row_box.children = finished;
+        let flags = child_flags(&row_box.children);
+        row_box.has_child_shift = false;
+        row_box.has_sticky = row_box.position == Position::Sticky || flags.has_sticky;
+        row_box.has_stacking_descendant = flags.has_stacking_descendant;
+        row_box.has_backdrop_filter = flags.has_backdrop_filter;
+        row_box.has_blend_descendant = flags.has_blend_descendant;
+        row_box.has_blend_subtree =
+            row_box.mix_blend_mode != crate::css::BlendMode::Normal || flags.has_blend_subtree;
+        row_box.has_auto_visibility = flags.has_auto_visibility;
+        row_box.has_anchor_data |= flags.has_anchor_data;
+        Rc::new(row_box)
     };
-    let mut row_heights = rows
+    if let Some((pass, stamp, works)) = ctx.kept_pass {
+        let row_inputs = TableRowInputs {
+            numbers: [
+                ctx.table_x,
+                ctx.edge_x,
+                ctx.table_width,
+                y,
+                ctx.spacing_x,
+                ctx.font_size,
+                ctx.box_opacity,
+                ctx.viewport.width,
+                ctx.viewport.height,
+                ctx.item_block.x,
+                ctx.item_block.y,
+                ctx.item_block.width,
+                ctx.item_block.height,
+            ]
+            .map(f32::to_bits),
+            columns: columns_bits.clone(),
+            color: ctx.child_parent.color,
+            weight: ctx.child_parent.weight,
+            text: ctx.child_parent.text.clone(),
+            zero_font: ctx.zero_font,
+            environment: ctx.environment,
+        };
+        let known = if row_momentary {
+            None
+        } else {
+            KEPT.with(|kept| {
+                kept_answer(
+                    &mut kept.borrow_mut().table_rows,
+                    (&row_node.node, &row_inputs),
+                    (pass, works),
+                    |since| row_node.document.unwritten_since(row_node.node, since),
+                )
+            })
+        };
+        if let Some((cached, earlier)) = known {
+            if cfg!(feature = "recheck") {
+                let reported = crate::css::moment_reports();
+                let fresh = build_row(y);
+                assert!(
+                    *fresh == *cached.layout,
+                    "a kept table row went stale: {:?}",
+                    row_node.node
+                );
+                assert!(
+                    !earlier || reported == crate::css::moment_reports(),
+                    "a kept table row stands for one moment only: {:?}",
+                    row_node.node
+                );
+            }
+            cached.layout
+        } else {
+            let (reported, looked_up) =
+                (crate::css::moment_reports(), crate::svg::reference_reads());
+            let built = build_row(y);
+            let momentary = row_momentary || crate::css::moment_reports() != reported;
+            let refers = crate::svg::reference_reads() != looked_up;
+            let meta = row_meta.unwrap_or(TableRowMeta {
+                columns: 0,
+                all_border_max: [0.0; 4],
+                cell_border_tb: [0.0; 2],
+                has_rowspan: true,
+                has_hidden_border: false,
+            });
+            KEPT.with(|kept| {
+                let mut kept = kept.borrow_mut();
+                kept.worked = true;
+                keep_answer(
+                    &mut kept.table_rows,
+                    row_node.node,
+                    Kept {
+                        inputs: row_inputs,
+                        answer: KeptTableRow {
+                            layout: built.clone(),
+                            meta,
+                        },
+                        pass,
+                        used: works,
+                        stamp,
+                        momentary,
+                        refers,
+                    },
+                );
+            });
+            built
+        }
+    } else {
+        build_row(y)
+    }
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+#[allow(clippy::too_many_arguments)]
+fn layout_table_rows_and_sections<'a>(
+    ctx: &TableRowLayoutCtx<'a>,
+    structure: &TableStructure<'a>,
+    grid: &mut TableCellGrid<'a>,
+    row_gaps: &[f32],
+    top_edge_y: f32,
+    bottom_edge_y: f32,
+    content_height: Option<f32>,
+    effective_content_height: Option<f32>,
+    table_y_origin: f32,
+) -> (Vec<Rc<LayoutBox>>, f32) {
+    let row_count = structure.rows.len();
+    let gaps = |rows: std::ops::Range<usize>| {
+        row_gaps[rows.start.min(row_gaps.len())..(rows.end.max(1) - 1).min(row_gaps.len())]
+            .iter()
+            .sum::<f32>()
+    };
+    let mut cursor_y = table_y_origin;
+    let mut children: Vec<Rc<LayoutBox>> = Vec::new();
+    if !ctx.style.caption_bottom {
+        for caption in &structure.captions {
+            if let Some(laid_out) = ctx.caption_box(caption, cursor_y) {
+                cursor_y = laid_out.rect.bottom() + laid_out.margin.bottom;
+                children.push(laid_out);
+            }
+        }
+    }
+    let grid_top = cursor_y;
+    let mut row_heights = structure
+        .rows
         .iter()
         .map(|row| {
             row.node
                 .as_ref()
-                .and_then(|(_, row_style)| resolve_height(row_style.height, None, font_size))
+                .and_then(|(_, row_style)| resolve_height(row_style.height, None, ctx.font_size))
                 .unwrap_or(0.0)
         })
         .collect::<Vec<_>>();
     let mut row_y = Vec::with_capacity(row_count);
     let mut spans_ending: Vec<Vec<usize>> = Vec::new();
     let mut built_rows: Vec<Option<Rc<LayoutBox>>> = vec![None; row_count];
-    let columns_bits = SharedColumns(column_widths.iter().map(|w| w.to_bits()).collect());
+    let columns_bits = SharedColumns(ctx.column_widths.iter().map(|w| w.to_bits()).collect());
     let mut cell_cursor = 0;
     let mut y = grid_top + top_edge_y;
     for row_index in 0..row_count {
         row_y.push(y);
         let row_start = cell_cursor;
-        while cell_cursor < cells.len() && cells[cell_cursor].row == row_index {
+        while cell_cursor < grid.cells.len() && grid.cells[cell_cursor].row == row_index {
             cell_cursor += 1;
         }
         let row_end = cell_cursor;
-        if !use_collapsed_grid
+        if !ctx.use_collapsed_grid
             && content_height.is_none()
-            && !row_has_rowspan[row_index]
-            && let Some((row_node, ref row_style)) = rows[row_index].node
+            && !grid.row_has_rowspan[row_index]
+            && let Some((row_node, ref row_style)) = structure.rows[row_index].node
         {
-            let row_cells_slice = &cells[row_start..row_end];
-            let base_height = row_heights[row_index];
-            let row_skipped = skipped_cells[row_index];
-            let build_row = |row_top: f32| -> Rc<LayoutBox> {
-                let lazy_cells: Vec<TableCellSlot<'_>>;
-                let active_cells = if row_skipped {
-                    let row_parent = parent_of(row_style, &child_parent);
-                    let mut column = 0;
-                    let mut built_cells = Vec::new();
-                    row_node.for_each_child(
-                        &NO_GENERATED_CONTENT,
-                        stylesheet,
-                        &row_parent,
-                        style_state,
-                        |cell| {
-                            let Child::Element(cell) = cell else {
-                                return;
-                            };
-                            let cell_style = style_of(cell, &row_parent);
-                            if cell_style.display == Display::None
-                                || cell_style.position.is_out_of_flow()
-                            {
-                                return;
-                            }
-                            let spans = cell_style.display == Display::TableCell;
-                            let columns = if spans {
-                                table_span(cell, "colspan", 1000)
-                            } else {
-                                1
-                            };
-                            built_cells.push(TableCellSlot {
-                                node: cell,
-                                style: cell_style,
-                                row: row_index,
-                                column,
-                                rows: 1,
-                                columns,
-                                layout: None,
-                            });
-                            column += columns;
-                        },
-                    );
-                    lazy_cells = built_cells;
-                    &lazy_cells[..]
-                } else {
-                    row_cells_slice
-                };
-                let mut height = base_height;
-                let mut laid = Vec::with_capacity(active_cells.len());
-                for cell in active_cells {
-                    let cell_x = table_x + column_x[cell.column];
-                    let cell_box = lay_out_cell(cell, cell_x, row_top);
-                    if let Some(ref layout) = cell_box {
-                        height = height.max(layout.rect.height);
-                    }
-                    laid.push(cell_box);
-                }
-                let mut finished = Vec::with_capacity(laid.len());
-                for (cell, cell_box) in active_cells.iter().zip(laid) {
-                    let Some(mut laid_out) = cell_box else {
-                        continue;
-                    };
-                    let cell_padding =
-                        resolve_edges(cell.style.padding, span_width(cell), font_size);
-                    let content_top =
-                        laid_out.rect.y + laid_out.border.widths.top + cell_padding.top;
-                    let child_shift_y = laid_out.child_shift.1;
-                    let content_bottom = laid_out
-                        .children
-                        .iter()
-                        .map(|child| child.rect.bottom() + child_shift_y + child.margin.bottom)
-                        .chain(laid_out.text.iter().map(|run| run.y + run.font_size * 1.25))
-                        .fold(content_top, f32::max);
-                    let inner_bottom = laid_out.rect.y + height.max(laid_out.rect.height)
-                        - laid_out.border.widths.bottom
-                        - cell_padding.bottom;
-                    let free = inner_bottom - content_bottom;
-                    let own_cell = cell.style.display == Display::TableCell;
-                    let grow_height = own_cell && height > laid_out.rect.height;
-                    let vertical_shift = if own_cell && free > 0.01 {
-                        match cell.style.vertical_align {
-                            VerticalAlign::Middle => free / 2.0,
-                            VerticalAlign::Bottom => free,
-                            _ => 0.0,
-                        }
-                    } else {
-                        0.0
-                    };
-                    if grow_height || vertical_shift != 0.0 {
-                        let laid = Rc::make_mut(&mut laid_out);
-                        if grow_height {
-                            laid.rect.height = height;
-                        }
-                        if vertical_shift != 0.0 {
-                            if !laid.children.is_empty() {
-                                laid.child_shift.1 += vertical_shift;
-                                laid.has_child_shift = true;
-                            }
-                            for run in &mut laid.text {
-                                run.y += vertical_shift;
-                            }
-                        }
-                    }
-                    // flush cell shifts once so cached rows carry no deferred shifts into finalize_scroll
-                    if laid_out.has_child_shift {
-                        flush_child_shifts(Rc::make_mut(&mut laid_out), (0.0, 0.0));
-                    }
-                    finished.push(laid_out);
-                }
-                let mut row_box = section_box(row_node, row_style, row_top, height);
-                row_box.children = finished;
-                let flags = child_flags(&row_box.children);
-                row_box.has_child_shift = false;
-                row_box.has_sticky = row_box.position == Position::Sticky || flags.has_sticky;
-                row_box.has_stacking_descendant = flags.has_stacking_descendant;
-                row_box.has_backdrop_filter = flags.has_backdrop_filter;
-                row_box.has_blend_descendant = flags.has_blend_descendant;
-                row_box.has_blend_subtree = row_box.mix_blend_mode != crate::css::BlendMode::Normal
-                    || flags.has_blend_subtree;
-                row_box.has_auto_visibility = flags.has_auto_visibility;
-                row_box.has_anchor_data |= flags.has_anchor_data;
-                Rc::new(row_box)
-            };
-            let row_box = if let Some((pass, stamp, works)) = kept_pass {
-                let row_inputs = TableRowInputs {
-                    numbers: [
-                        table_x,
-                        edge_x,
-                        table_width,
-                        y,
-                        spacing_x,
-                        font_size,
-                        box_opacity,
-                        viewport.width,
-                        viewport.height,
-                        item_block.x,
-                        item_block.y,
-                        item_block.width,
-                        item_block.height,
-                    ]
-                    .map(f32::to_bits),
-                    columns: columns_bits.clone(),
-                    color: child_parent.color,
-                    weight: child_parent.weight,
-                    text: child_parent.text.clone(),
-                    zero_font,
-                    environment,
-                };
-                let known = if rows[row_index].momentary {
-                    None
-                } else {
-                    KEPT.with(|kept| {
-                        kept_answer(
-                            &mut kept.borrow_mut().table_rows,
-                            (&row_node.node, &row_inputs),
-                            (pass, works),
-                            |since| row_node.document.unwritten_since(row_node.node, since),
-                        )
-                    })
-                };
-                if let Some((cached, earlier)) = known {
-                    if cfg!(feature = "recheck") {
-                        let reported = crate::css::moment_reports();
-                        let fresh = build_row(y);
-                        assert!(
-                            *fresh == *cached.layout,
-                            "a kept table row went stale: {:?}",
-                            row_node.node
-                        );
-                        assert!(
-                            !earlier || reported == crate::css::moment_reports(),
-                            "a kept table row stands for one moment only: {:?}",
-                            row_node.node
-                        );
-                    }
-                    cached.layout
-                } else {
-                    let (reported, looked_up) =
-                        (crate::css::moment_reports(), crate::svg::reference_reads());
-                    let built = build_row(y);
-                    let momentary =
-                        rows[row_index].momentary || crate::css::moment_reports() != reported;
-                    let refers = crate::svg::reference_reads() != looked_up;
-                    let meta = row_metas[row_index].unwrap_or(TableRowMeta {
-                        columns: 0,
-                        all_border_max: [0.0; 4],
-                        cell_border_tb: [0.0; 2],
-                        has_rowspan: true,
-                        has_hidden_border: false,
-                    });
-                    KEPT.with(|kept| {
-                        let mut kept = kept.borrow_mut();
-                        kept.worked = true;
-                        keep_answer(
-                            &mut kept.table_rows,
-                            row_node.node,
-                            Kept {
-                                inputs: row_inputs,
-                                answer: KeptTableRow {
-                                    layout: built.clone(),
-                                    meta,
-                                },
-                                pass,
-                                used: works,
-                                stamp,
-                                momentary,
-                                refers,
-                            },
-                        );
-                    });
-                    built
-                }
-            } else {
-                build_row(y)
-            };
+            let row_box = layout_cached_table_row(
+                ctx,
+                row_node,
+                row_style,
+                row_index,
+                structure.rows[row_index].momentary,
+                grid.skipped_cells[row_index],
+                &grid.cells[row_start..row_end],
+                grid.row_metas[row_index],
+                row_heights[row_index],
+                y,
+                &columns_bits,
+            );
             row_heights[row_index] = row_box.rect.height;
             built_rows[row_index] = Some(row_box);
             y += row_heights[row_index] + row_gaps.get(row_index).copied().unwrap_or(0.0);
             continue;
         }
         for index in row_start..row_end {
-            let cell_x = table_x + column_x[cells[index].column];
-            let laid = lay_out_cell(&cells[index], cell_x, y);
+            let cell_x = ctx.table_x + ctx.column_x[grid.cells[index].column];
+            let laid = ctx.lay_out_cell(&grid.cells[index], cell_x, y);
             let height = laid.as_ref().map_or(0.0, |layout| layout.rect.height);
-            cells[index].layout = laid;
-            if cells[index].rows == 1 {
+            grid.cells[index].layout = laid;
+            if grid.cells[index].rows == 1 {
                 row_heights[row_index] = row_heights[row_index].max(height);
             } else {
                 if spans_ending.is_empty() {
                     spans_ending = vec![Vec::new(); row_count];
                 }
-                let end_row = cells[index].row + cells[index].rows - 1;
+                let end_row = grid.cells[index].row + grid.cells[index].rows - 1;
                 spans_ending[end_row].push(index);
             }
         }
         if !spans_ending.is_empty() && !spans_ending[row_index].is_empty() {
-            spans_ending[row_index].sort_by_key(|index| cells[*index].rows);
+            spans_ending[row_index].sort_by_key(|index| grid.cells[*index].rows);
             for &index in &spans_ending[row_index] {
-                let cell = &cells[index];
+                let cell = &grid.cells[index];
                 let height = cell
                     .layout
                     .as_ref()
@@ -16759,7 +17689,6 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
     }
     let rows_total =
         row_heights.iter().sum::<f32>() + top_edge_y + bottom_edge_y + gaps(0..row_count);
-    // a taller specified table height grows its rows evenly
     if let Some(height) = effective_content_height
         && height > rows_total
         && row_count > 0
@@ -16780,7 +17709,7 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
     } else {
         0.0
     };
-    let hy = if collapsed_grid.is_some() {
+    let hy = if grid.collapsed_grid.is_some() {
         let mut lines = Vec::with_capacity(row_count + 1);
         lines.push(grid_top);
         for row in 0..row_count {
@@ -16791,9 +17720,8 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
         Vec::new()
     };
 
-    // cells take their row span's height and place their content by vertical-align
     let mut cell_boxes: Vec<Vec<Rc<LayoutBox>>> = vec![Vec::new(); row_count];
-    for cell in &mut cells {
+    for cell in &mut grid.cells {
         let Some(mut laid_out) = cell.layout.take() else {
             continue;
         };
@@ -16801,9 +17729,7 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
             .iter()
             .sum::<f32>()
             + gaps(cell.row..cell.row + cell.rows);
-        // the free space is measured from the content, which an explicit cell height leaves
-        // at the top of a taller box
-        let cell_padding = resolve_edges(cell.style.padding, span_width(cell), font_size);
+        let cell_padding = resolve_edges(cell.style.padding, ctx.span_width(cell), ctx.font_size);
         let content_top = laid_out.rect.y + laid_out.border.widths.top + cell_padding.top;
         let child_shift_y = laid_out.child_shift.1;
         let content_bottom = laid_out
@@ -16816,8 +17742,6 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
             - laid_out.border.widths.bottom
             - cell_padding.bottom;
         let free = inner_bottom - content_bottom;
-        // a cell element displayed as a flex, grid or block box sits in an anonymous cell, so it
-        // keeps its own height and lays out its own content, as in blink
         let own_cell = cell.style.display == Display::TableCell;
         let grow_height = own_cell && height > laid_out.rect.height;
         let vertical_shift = if own_cell && free > 0.01 {
@@ -16829,7 +17753,7 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
         } else {
             0.0
         };
-        let target = (table_x + column_x[cell.column], row_y[cell.row]);
+        let target = (ctx.table_x + ctx.column_x[cell.column], row_y[cell.row]);
         let offset = (target.0 - laid_out.rect.x, target.1 - laid_out.rect.y);
         if grow_height || vertical_shift != 0.0 || offset != (0.0, 0.0) {
             let laid = Rc::make_mut(&mut laid_out);
@@ -16850,25 +17774,26 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
         cell_boxes[cell.row].push(laid_out);
     }
 
-    // rows and groups are boxes of their own, so their backgrounds paint under the cells
-    let mut grouped_rows: Vec<Vec<Rc<LayoutBox>>> = (0..groups.len()).map(|_| Vec::new()).collect();
-    for (index, (row, cells_here)) in rows.iter().zip(cell_boxes).enumerate() {
+    let mut grouped_rows: Vec<Vec<Rc<LayoutBox>>> =
+        (0..structure.groups.len()).map(|_| Vec::new()).collect();
+    for (index, (row, cells_here)) in structure.rows.iter().zip(cell_boxes).enumerate() {
         if let Some(row_box) = built_rows[index].take() {
             grouped_rows[row.group].push(row_box);
             continue;
         }
         match row.node {
             Some((row_node, ref row_style)) => {
-                let (box_top, box_height) = if let Some(ref grid) = collapsed_grid {
-                    let top = if starts_at[index] > 0.0 || (index == 0 && grid.h_widths[0] > 0.0) {
-                        hy[index]
-                    } else {
-                        row_y[index]
-                    };
-                    let bottom = if index + 1 < row_count && ends_at[index + 1] > 0.0 {
-                        hy[index + 1] + grid.h_widths[index + 1]
+                let (box_top, box_height) = if let Some(ref cgrid) = grid.collapsed_grid {
+                    let top =
+                        if grid.starts_at[index] > 0.0 || (index == 0 && cgrid.h_widths[0] > 0.0) {
+                            hy[index]
+                        } else {
+                            row_y[index]
+                        };
+                    let bottom = if index + 1 < row_count && grid.ends_at[index + 1] > 0.0 {
+                        hy[index + 1] + cgrid.h_widths[index + 1]
                     } else if index + 1 == row_count {
-                        hy[row_count] + grid.h_widths[row_count]
+                        hy[row_count] + cgrid.h_widths[row_count]
                     } else {
                         hy[index + 1]
                     };
@@ -16876,7 +17801,7 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
                 } else {
                     (row_y[index], row_heights[index])
                 };
-                let mut row_box = section_box(row_node, row_style, box_top, box_height);
+                let mut row_box = ctx.section_box(row_node, row_style, box_top, box_height);
                 row_box.children = cells_here;
                 let flags = child_flags(&row_box.children);
                 row_box.has_child_shift = flags.has_child_shift;
@@ -16895,12 +17820,12 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
             }
         }
     }
-    for group in group_order {
+    for &group in &structure.group_order {
         let contents = std::mem::take(&mut grouped_rows[group]);
         if contents.is_empty() {
             continue;
         }
-        match groups[group].0 {
+        match structure.groups[group].0 {
             Some((group_node, ref group_style)) => {
                 let top = contents
                     .iter()
@@ -16910,7 +17835,7 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
                     .iter()
                     .map(|row| row.rect.bottom())
                     .fold(f32::NEG_INFINITY, f32::max);
-                let mut group_box = section_box(group_node, group_style, top, bottom - top);
+                let mut group_box = ctx.section_box(group_node, group_style, top, bottom - top);
                 group_box.children = contents;
                 let flags = child_flags(&group_box.children);
                 group_box.has_child_shift = flags.has_child_shift;
@@ -16928,26 +17853,235 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
             None => children.extend(contents),
         }
     }
-    if let Some(ref grid) = collapsed_grid {
+    if let Some(ref cgrid) = grid.collapsed_grid {
         children.extend(collapsed_border_strips(
-            node.node,
-            grid,
-            table_x,
-            &vx,
+            ctx.node.node,
+            cgrid,
+            ctx.table_x,
+            ctx.vx,
             &hy,
-            (font_size, style.cursor),
-            box_opacity,
+            (ctx.font_size, ctx.style.cursor),
+            ctx.box_opacity,
         ));
     }
     cursor_y = grid_top + grid_height;
-    if style.caption_bottom {
-        for caption in &captions {
-            if let Some(laid_out) = caption_box(caption, cursor_y) {
+    if ctx.style.caption_bottom {
+        for caption in &structure.captions {
+            if let Some(laid_out) = ctx.caption_box(caption, cursor_y) {
                 cursor_y = laid_out.rect.bottom() + laid_out.margin.bottom;
                 children.push(laid_out);
             }
         }
     }
+    (children, cursor_y)
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
+    let GridLayoutInput {
+        content_height,
+        height_bounds: _,
+        explicit_width: _,
+        width_bounds: _,
+        parent_opacity,
+        parent_text,
+        node,
+        style,
+        stylesheet,
+        style_state,
+        margin,
+        padding,
+        border,
+        rect,
+        content_x,
+        content_y,
+        content_width,
+        font_size,
+        viewport,
+        containing_block,
+        inherited_containing_block,
+        mode,
+        track_viewport,
+    } = input;
+    let child_parent = ParentStyle {
+        font_size,
+        color: style.color,
+        weight: style.font_weight,
+        text: parent_text.child(style),
+        opacity: 1.0,
+    };
+    let box_opacity = style.opacity * parent_opacity;
+    let item_block = if style.position == Position::Static {
+        inherited_containing_block
+    } else {
+        containing_block
+    };
+    let mut structure =
+        collect_table_structure(node, stylesheet, style_state, &child_parent, font_size);
+    let kept_pass = content_height
+        .is_none()
+        .then(|| {
+            KEPT.with(|kept| {
+                let kept = kept.borrow();
+                kept.pass.map(|(pass, stamp)| (pass, stamp, kept.works))
+            })
+        })
+        .flatten();
+    let zero_font = crate::css::zero_font();
+    let environment = crate::css::layout_environment();
+    let mut grid = collect_table_cells(
+        style,
+        stylesheet,
+        style_state,
+        &child_parent,
+        font_size,
+        content_width,
+        kept_pass,
+        zero_font,
+        environment,
+        &mut structure,
+    );
+    let row_count = structure.rows.len();
+    let column_count = grid.column_count;
+    let use_collapsed_grid = grid.use_collapsed_grid;
+
+    let (spacing_x, spacing_y) = if style.border_collapse {
+        (
+            -grid.max_borders[3].min(grid.max_borders[1]),
+            -grid.max_borders[0].min(grid.max_borders[2]),
+        )
+    } else {
+        style.border_spacing
+    };
+    let edge_x = spacing_x.max(0.0);
+    let edge_y = spacing_y.max(0.0);
+    let row_gaps: Vec<f32> = if let Some(ref cgrid) = grid.collapsed_grid {
+        (1..row_count).map(|below| cgrid.h_widths[below]).collect()
+    } else if !style.border_collapse {
+        vec![spacing_y; row_count.saturating_sub(1)]
+    } else {
+        (1..row_count)
+            .map(|below| -grid.ends_at[below].min(grid.starts_at[below]))
+            .collect()
+    };
+    let top_edge_y = grid
+        .collapsed_grid
+        .as_ref()
+        .map_or(edge_y, |cgrid| cgrid.h_widths[0]);
+    let bottom_edge_y = grid
+        .collapsed_grid
+        .as_ref()
+        .map_or(edge_y, |cgrid| cgrid.h_widths[row_count]);
+
+    let effective_content_width = if use_collapsed_grid {
+        content_width + border.left + border.right
+    } else {
+        content_width
+    };
+    let effective_content_height = if use_collapsed_grid {
+        content_height.map(|height| height + border.top + border.bottom)
+    } else {
+        content_height
+    };
+    let spacing_total = if let Some(ref cgrid) = grid.collapsed_grid {
+        cgrid.v_widths.iter().sum::<f32>()
+    } else {
+        edge_x * 2.0 + spacing_x * column_count.saturating_sub(1) as f32
+    };
+    let (table_width, mut column_widths) = resolve_table_column_widths(
+        style,
+        stylesheet,
+        style_state,
+        &child_parent,
+        font_size,
+        effective_content_width,
+        spacing_x,
+        spacing_total,
+        kept_pass,
+        &structure,
+        &grid,
+    );
+    if column_widths.is_empty() {
+        column_widths.push(0.0);
+    }
+    let mut column_x = Vec::with_capacity(column_count.max(1));
+    let mut vx = Vec::new();
+    if let Some(ref cgrid) = grid.collapsed_grid {
+        vx.reserve(column_count + 1);
+        let mut x = 0.0;
+        for (column, width) in column_widths.iter().take(column_count).enumerate() {
+            vx.push(x);
+            let left = x + cgrid.v_widths[column];
+            column_x.push(left);
+            x = left + width;
+        }
+        vx.push(x);
+    } else {
+        let mut x = edge_x;
+        for width in &column_widths {
+            column_x.push(x);
+            x += width + spacing_x;
+        }
+    }
+
+    let free = effective_content_width - table_width;
+    let margin_shift = if mode == LayoutMode::Flow && free > 0.0 {
+        match (
+            style.margin.left == Length::Auto,
+            style.margin.right == Length::Auto,
+        ) {
+            (true, true) => free / 2.0,
+            (true, false) => free,
+            _ => 0.0,
+        }
+    } else {
+        0.0
+    };
+    let table_x = if use_collapsed_grid {
+        rect.x + padding.left + margin_shift
+    } else {
+        content_x + margin_shift
+    };
+    let table_y_origin = if use_collapsed_grid {
+        rect.y + padding.top
+    } else {
+        content_y
+    };
+    let row_ctx = TableRowLayoutCtx {
+        node,
+        style,
+        stylesheet,
+        style_state,
+        child_parent: &child_parent,
+        font_size,
+        box_opacity,
+        viewport,
+        item_block,
+        track_viewport,
+        use_collapsed_grid,
+        table_x,
+        edge_x,
+        table_width,
+        spacing_x,
+        column_widths: &column_widths,
+        column_x: &column_x,
+        vx: &vx,
+        kept_pass,
+        zero_font,
+        environment,
+    };
+    let (children, cursor_y) = layout_table_rows_and_sections(
+        &row_ctx,
+        &structure,
+        &mut grid,
+        &row_gaps,
+        top_edge_y,
+        bottom_edge_y,
+        content_height,
+        effective_content_height,
+        table_y_origin,
+    );
+    let positioned = structure.positioned;
 
     // an auto-width table shrinks to its columns, and auto margins center what is left
     let final_content_height = effective_content_height
@@ -17355,6 +18489,7 @@ struct MaxContentInput<'a> {
     style_state: &'a StyleState,
     parent: ParentStyle,
     containing_width: f32,
+    containing_height: Option<f32>,
     // false measures what the content needs, ignoring the element's own width
     own_width: bool,
     // whether containing_width is the box's own containing block; inside another box's
@@ -17372,6 +18507,7 @@ fn max_content_width(input: MaxContentInput<'_>) -> f32 {
 #[derive(Clone, PartialEq)]
 struct IntrinsicInputs {
     containing_width: u32,
+    containing_height: u32,
     definite: bool,
     font_size: u32,
     weight: FontWeight,
@@ -17393,6 +18529,7 @@ fn intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
     );
     let inputs = IntrinsicInputs {
         containing_width: input.containing_width.to_bits(),
+        containing_height: input.containing_height.map_or(u32::MAX, f32::to_bits),
         definite: input.definite,
         font_size: input.parent.font_size.to_bits(),
         weight: input.parent.weight,
@@ -17411,6 +18548,7 @@ fn intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
     // is kept for every width at once
     let anywhere = IntrinsicInputs {
         containing_width: u32::MAX,
+        containing_height: u32::MAX,
         definite: false,
         ..inputs.clone()
     };
@@ -17478,6 +18616,7 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
         style_state,
         parent,
         containing_width,
+        containing_height,
         own_width,
         definite,
         pre_style,
@@ -17555,18 +18694,22 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
         return extras + width;
     }
     if style.writing_mode.is_vertical() {
+        if containing_height.is_some() {
+            PERCENT_READS.with(|reads| reads.set(reads.get() + 1));
+        }
+        let height_limit = containing_height.unwrap_or(600.0);
         let block = ContainingBlock {
             x: 0.0,
             y: 0.0,
             width: containing_width,
-            height: 600.0,
+            height: height_limit,
         };
         if let Some(measured) = layout_element_rc(ElementLayoutInput {
             node,
             containing_x: 0.0,
             containing_y: 0.0,
             containing_width,
-            containing_height: None,
+            containing_height,
             size_override: (None, None),
             floats: None,
             list_ordinal: 1,
@@ -17574,7 +18717,7 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
             context: LayoutContext {
                 viewport: Size {
                     width: containing_width.max(1.0),
-                    height: 600.0,
+                    height: height_limit.max(1.0),
                 },
                 containing_block: block,
                 mode: LayoutMode::Flow,
@@ -17627,61 +18770,113 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
     // a grid with columns of its own is as wide as they are: each the length it names, or
     // the widest of the items that land in it, taken in turn
     let columns = style.grid_template_columns.list();
-    if matches!(style.display, Display::Grid | Display::InlineGrid)
-        && columns.repeat.is_none()
-        && !columns.tracks.is_empty()
-    {
-        let breadth = |track: &crate::grid::TrackSize| if minimum { track.min } else { track.max };
-        let mut widths = vec![0.0_f32; columns.tracks.len()];
-        let mut placed = 0;
-        for child in &children {
-            let Child::Element(child) = *child else {
-                continue;
-            };
-            let before_style = crate::css::moment_reports();
-            let child_style =
-                stylesheet.style_for_rc(child.style_context(&child_parent, style_state));
-            let child_momentary = crate::css::moment_reports() != before_style;
-            if child_style.display == Display::None || child_style.position.is_out_of_flow() {
-                continue;
-            }
-            let column = placed % widths.len();
-            placed += 1;
-            if matches!(
-                breadth(&columns.tracks[column]),
-                crate::grid::Breadth::Length(_)
-            ) {
-                continue;
-            }
-            let width = intrinsic_width(
-                MaxContentInput {
-                    node: child,
-                    stylesheet,
-                    style_state,
-                    parent: child_parent.clone(),
-                    containing_width,
-                    own_width: true,
-                    definite: false,
-                    pre_style: Some((child_style, child_momentary)),
-                },
+    if matches!(style.display, Display::Grid | Display::InlineGrid) && !columns.subgrid {
+        let may_have_subgrid = stylesheet.has_subgrid()
+            || children.iter().any(|child| {
+                matches!(
+                    child,
+                    Child::Element(el) if el.element().is_some_and(|e| e.attr("style").is_some())
+                )
+            });
+        if may_have_subgrid
+            && children.iter().any(|child| {
+                let Child::Element(child) = *child else {
+                    return false;
+                };
+                let child_style =
+                    stylesheet.style_for_rc(child.style_context(&child_parent, style_state));
+                matches!(child_style.display, Display::Grid | Display::InlineGrid)
+                    && child_style.display != Display::None
+                    && !child_style.position.is_out_of_flow()
+                    && child_style.content_visibility != ContentVisibility::Hidden
+                    && child_style.grid_template_columns.is_subgrid()
+            })
+        {
+            let total = measure_grid_subgrid_intrinsic_width(
+                &style,
+                stylesheet,
+                style_state,
+                &child_parent,
+                &children,
+                containing_width,
+                font_size,
                 minimum,
             );
-            widths[column] = widths[column].max(width);
+            return extras + bounded(total);
         }
-        let gap = style.gap.resolve(0.0, font_size).unwrap_or(0.0).max(0.0);
-        let total = columns
-            .tracks
-            .iter()
-            .zip(&widths)
-            .map(|(track, width)| match breadth(track) {
-                crate::grid::Breadth::Length(length) => {
-                    length.resolve(0.0, font_size).unwrap_or(0.0).max(0.0)
+        if columns.repeat.is_none() && !columns.tracks.is_empty() {
+            let breadth =
+                |track: &crate::grid::TrackSize| if minimum { track.min } else { track.max };
+            let gap = style.gap.resolve(0.0, font_size).unwrap_or(0.0).max(0.0);
+            if columns
+                .tracks
+                .iter()
+                .all(|track| matches!(breadth(track), crate::grid::Breadth::Length(_)))
+            {
+                let total = columns
+                    .tracks
+                    .iter()
+                    .map(|track| match breadth(track) {
+                        crate::grid::Breadth::Length(length) => {
+                            length.resolve(0.0, font_size).unwrap_or(0.0).max(0.0)
+                        }
+                        _ => 0.0,
+                    })
+                    .sum::<f32>()
+                    + gap * (columns.tracks.len() - 1) as f32;
+                return extras + bounded(total);
+            }
+            let mut widths = vec![0.0_f32; columns.tracks.len()];
+            let mut placed = 0;
+            for child in &children {
+                let Child::Element(child) = *child else {
+                    continue;
+                };
+                let before_style = crate::css::moment_reports();
+                let child_style =
+                    stylesheet.style_for_rc(child.style_context(&child_parent, style_state));
+                let child_momentary = crate::css::moment_reports() != before_style;
+                if child_style.display == Display::None || child_style.position.is_out_of_flow() {
+                    continue;
                 }
-                _ => *width,
-            })
-            .sum::<f32>()
-            + gap * (widths.len() - 1) as f32;
-        return extras + bounded(total);
+                let column = placed % widths.len();
+                placed += 1;
+                if matches!(
+                    breadth(&columns.tracks[column]),
+                    crate::grid::Breadth::Length(_)
+                ) {
+                    continue;
+                }
+                let width = intrinsic_width(
+                    MaxContentInput {
+                        node: child,
+                        stylesheet,
+                        style_state,
+                        parent: child_parent.clone(),
+                        containing_width,
+                        containing_height: None,
+                        own_width: true,
+                        definite: false,
+                        pre_style: Some((child_style, child_momentary)),
+                    },
+                    minimum,
+                );
+                widths[column] = widths[column].max(width);
+            }
+            let total = columns
+                .tracks
+                .iter()
+                .zip(&widths)
+                .map(|(track, width)| match breadth(track) {
+                    crate::grid::Breadth::Length(length) => {
+                        length.resolve(0.0, font_size).unwrap_or(0.0).max(0.0)
+                    }
+                    _ => *width,
+                })
+                .sum::<f32>()
+                + gap * (widths.len() - 1) as f32;
+            return extras + bounded(total);
+        }
     }
     let mut joined = String::new();
     let mut after_element = false;
@@ -17751,6 +18946,7 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
                         style_state,
                         parent: child_parent.clone(),
                         containing_width,
+                        containing_height: None,
                         own_width: true,
                         definite: false,
                         pre_style: Some((child_style, child_momentary)),
@@ -17831,6 +19027,281 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
         inline += gap * (flex_items - 1) as f32;
     }
     extras + bounded(inline.max(widest_block))
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+#[allow(clippy::too_many_arguments)]
+fn measure_grid_subgrid_intrinsic_width(
+    style: &Style,
+    stylesheet: &Stylesheet,
+    style_state: &StyleState,
+    child_parent: &ParentStyle,
+    children: &[Child<'_>],
+    containing_width: f32,
+    font_size: f32,
+    minimum: bool,
+) -> f32 {
+    let column_gap = style.gap.resolve(0.0, font_size).unwrap_or(0.0).max(0.0);
+    let row_gap = style
+        .row_gap
+        .resolve(0.0, font_size)
+        .unwrap_or(0.0)
+        .max(0.0);
+    let mut sources: Vec<StyledSource<'_>> = Vec::new();
+    let mut run: Vec<(Option<NodeId>, &str)> = Vec::new();
+    for &child in children {
+        match child {
+            Child::Text(text_node, value) => run.push((text_node, value)),
+            Child::Element(child) => {
+                let before_style = crate::css::moment_reports();
+                let child_style =
+                    stylesheet.style_for_rc(child.style_context(child_parent, style_state));
+                let child_momentary = crate::css::moment_reports() != before_style;
+                if child_style.display == Display::None {
+                    continue;
+                }
+                if run.iter().any(|(_, value)| !value.trim().is_empty()) {
+                    sources.push((FlexSource::Text(std::mem::take(&mut run)), None));
+                }
+                run.clear();
+                if child_style.position.is_out_of_flow() {
+                    continue;
+                }
+                sources.push((
+                    FlexSource::Element(child),
+                    Some((child_style, child_momentary)),
+                ));
+            }
+        }
+    }
+    if run.iter().any(|(_, value)| !value.trim().is_empty()) {
+        sources.push((FlexSource::Text(run), None));
+    }
+    let mut anonymous_style: Option<Rc<Style>> = None;
+    let mut items = sources
+        .into_iter()
+        .map(|(source, child_style)| {
+            let (child_style, style_momentary) = child_style.unwrap_or_else(|| {
+                let anon = anonymous_style.get_or_insert_with(|| {
+                    let mut anon = *style;
+                    anon.margin = Edges::zero();
+                    anon.padding = Edges::zero();
+                    anon.width = Length::Auto;
+                    anon.height = Length::Auto;
+                    anon.border = [BorderSide::INITIAL; 4];
+                    anon.order = 0;
+                    anon.align_self = None;
+                    anon.justify_self = None;
+                    anon.grid_column = GridPlacement::AUTO;
+                    anon.grid_row = GridPlacement::AUTO;
+                    Rc::new(anon)
+                });
+                (anon.clone(), false)
+            });
+            let child_font_size = child_style
+                .font_size
+                .resolve(font_size, font_size)
+                .unwrap_or(font_size)
+                .max(0.0);
+            let margin = resolve_margins(child_style.margin, containing_width, child_font_size);
+            let padding = resolve_edges(child_style.padding, containing_width, child_font_size);
+            let border = used_border(&child_style);
+            GridItem {
+                source,
+                style: child_style,
+                style_momentary,
+                margin,
+                padding,
+                border,
+                area: [(0, 1); 2],
+                width: None,
+                layout: None,
+            }
+        })
+        .collect::<Vec<_>>();
+    if items.iter().any(|item| item.style.order != 0) {
+        items.sort_by_key(|item| item.style.order);
+    }
+    let text_context = InlineContext {
+        font_size,
+        line_height: used_line_height(style, font_size),
+        color: text_color(style),
+        weight: style.font_weight,
+        text: *child_parent.text,
+        opacity: 1.0,
+        content_width: containing_width,
+        content_x: 0.0,
+        align: style.text_align,
+        raise: 0.0,
+    };
+    let areas = style.grid_template_areas.map();
+    let mut columns = explicit_grid_tracks(
+        &style.grid_template_columns.list(),
+        None,
+        column_gap,
+        font_size,
+    );
+    let mut rows = explicit_grid_tracks(&style.grid_template_rows.list(), None, row_gap, font_size);
+    let auto_columns = implicit_track_sizes(style.grid_auto_columns);
+    let auto_rows = implicit_track_sizes(style.grid_auto_rows);
+    columns.pad_to(areas.columns, &auto_columns);
+    rows.pad_to(areas.rows, &auto_rows);
+    for area in &areas.areas {
+        rows.names
+            .push((area.rows.0, format!("{}-start", area.name)));
+        rows.names.push((area.rows.1, format!("{}-end", area.name)));
+        columns
+            .names
+            .push((area.columns.0, format!("{}-start", area.name)));
+        columns
+            .names
+            .push((area.columns.1, format!("{}-end", area.name)));
+    }
+    let placements = items
+        .iter()
+        .map(|item| {
+            [
+                resolve_item_grid_placement(item, 0, &columns),
+                resolve_item_grid_placement(item, 1, &rows),
+            ]
+        })
+        .collect::<Vec<_>>();
+    let (placed, counts, shift) = place_grid_items(
+        &placements,
+        [columns.tracks.len(), rows.tracks.len()],
+        style.grid_auto_flow_column,
+        style.grid_auto_flow_dense,
+        [false, false],
+    );
+    for (item, area) in items.iter_mut().zip(placed) {
+        item.area = area;
+    }
+    let mut column_tracks = columns.all_tracks(counts[0], shift[0], &auto_columns);
+    if minimum {
+        // treat cyclic percentage breadths as auto under a min-content constraint
+        let sanitize = |breadth: Breadth| match breadth {
+            Breadth::Length(len) if len.has_percent() => Breadth::Auto,
+            Breadth::FitContent(len) if len.has_percent() => Breadth::Auto,
+            other => other,
+        };
+        for track in &mut column_tracks {
+            track.min = sanitize(track.min);
+            track.max = sanitize(track.max);
+        }
+    }
+    let column_collapsed = collapsed_tracks(&columns, counts[0], shift[0], &items, 0);
+    let subgrid_env = SubgridEnv {
+        stylesheet,
+        style_state,
+        viewport: Size {
+            width: containing_width.max(1.0),
+            height: 600.0,
+        },
+        containing_block: ContainingBlock {
+            x: 0.0,
+            y: 0.0,
+            width: containing_width,
+            height: 600.0,
+        },
+        track_viewport: false,
+    };
+    let subgrids: Vec<Option<Box<PreparedSubgrid<'_>>>> = items
+        .iter()
+        .map(|item| {
+            if !is_subgrid_item(item, 0) {
+                return None;
+            }
+            let FlexSource::Element(child_node) = item.source else {
+                return None;
+            };
+            let sub_row = is_subgrid_item(item, 1);
+            let col_names = slice_line_names(&columns.names, shift[0], item.area[0]);
+            let row_names = if sub_row {
+                slice_line_names(&rows.names, shift[1], item.area[1])
+            } else {
+                Vec::new()
+            };
+            Some(Box::new(prepare_subgrid_item(
+                child_node,
+                item,
+                child_parent,
+                [true, sub_row],
+                [item.area[0].1, item.area[1].1],
+                [column_gap, row_gap],
+                (col_names, row_names),
+                containing_width,
+                None,
+                &subgrid_env,
+            )))
+        })
+        .collect();
+    let mut contributors = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        if let Some(sub) = subgrids[index].as_deref()
+            && sub.subgridded[0]
+        {
+            let start_mbp = sub.margin.left + sub.border.left + sub.padding.left;
+            let end_mbp = sub.margin.right + sub.border.right + sub.padding.right;
+            let mut path = vec![index];
+            collect_subgrid_contributors(
+                sub,
+                0,
+                item.area[0].0,
+                (start_mbp, end_mbp),
+                column_gap,
+                &mut path,
+                &mut contributors,
+            );
+        } else {
+            contributors.push(TrackContributor::Direct(index, item.area[0]));
+        }
+    }
+    let spans = contributors
+        .iter()
+        .map(TrackContributor::span)
+        .collect::<Vec<_>>();
+    let mut caches: Vec<(Option<f32>, Option<f32>)> = vec![(None, None); contributors.len()];
+    let sizes = size_grid_tracks(
+        GridAxis {
+            tracks: &column_tracks,
+            collapsed: &column_collapsed,
+            available: if minimum { Some(0.0) } else { None },
+            gap: column_gap,
+            font_size,
+            stretch: false,
+        },
+        &spans,
+        &mut |contrib_index, need| match &contributors[contrib_index] {
+            TrackContributor::Direct(index, _) => grid_item_width_contribution(
+                &items[*index],
+                text_context,
+                child_parent,
+                containing_width,
+                None,
+                font_size,
+                (stylesheet, style_state),
+                need,
+                &mut caches[contrib_index],
+            ),
+            TrackContributor::SubgridEdge(_, size) => [*size, *size, *size],
+            TrackContributor::SubgridLeaf { path, extra, .. } => {
+                let (owner, leaf) = lookup_subgrid_leaf(&subgrids, path);
+                let raw = grid_item_width_contribution(
+                    leaf,
+                    owner.text_context,
+                    &owner.child_parent,
+                    containing_width,
+                    None,
+                    owner.font_size,
+                    (stylesheet, style_state),
+                    need,
+                    &mut caches[contrib_index],
+                );
+                raw.map(|value| (value + *extra).max(0.0))
+            }
+        },
+    );
+    grid_tracks_total(&sizes, &column_collapsed, column_gap)
 }
 
 // one axis of the explicit grid, with auto repeats expanded
@@ -19856,6 +21327,10 @@ impl TextPlacer {
         let mut pieces = Vec::new();
         let mut start = 0;
         for (offset, _) in break_opportunities(word, self.context.text.word_break) {
+            // soft hyphens are handled by hyphenation rather than plain line breaks
+            if word[..offset].ends_with('\u{00AD}') {
+                continue;
+            }
             pieces.push(&word[start..offset]);
             start = offset;
         }
@@ -20033,6 +21508,358 @@ impl TextPlacer {
         );
     }
 
+    fn make_fragment(
+        &self,
+        shown: String,
+        width: f32,
+        offset: usize,
+        source_len: usize,
+        level: u8,
+        transparent: bool,
+    ) -> InlineFragment {
+        let (mut color, mut decoration) = self.context.glyph_paint();
+        let node = if transparent {
+            color = Color::transparent();
+            decoration = Default::default();
+            None
+        } else {
+            self.source.node
+        };
+        InlineFragment {
+            text: shown,
+            width,
+            font_size: self.context.font_size,
+            letter_spacing: self.letter_spacing,
+            font_stack: self.context.text.family,
+            color,
+            font: self.font,
+            node,
+            node_offset: if transparent { 0 } else { offset },
+            source_len: if transparent { 0 } else { source_len },
+            rtl: false,
+            decoration,
+            line_height: self.context.line_height,
+            atomic: None,
+            edge: None,
+            level,
+            leading: self.leading,
+            baseline: line_extent(
+                self.context.line_height,
+                self.context.text.family,
+                self.context.font_size,
+            )
+            .0,
+            shift: LineShift::Raise(self.context.raise),
+        }
+    }
+
+    fn build_segmented_fragments(
+        &self,
+        word: &str,
+        word_width: f32,
+        offset: usize,
+        source_len: usize,
+        base_level: u8,
+    ) -> Vec<InlineFragment> {
+        let Some(levels) = &self.levels else {
+            return vec![self.make_fragment(
+                word.to_string(),
+                word_width,
+                offset,
+                source_len,
+                base_level,
+                false,
+            )];
+        };
+        let rel = offset.saturating_sub(self.source.offset);
+        let mut chars = word.char_indices();
+        let Some((first_byte, first_ch)) = chars.next() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let mut run_byte_start = first_byte;
+        let mut run_utf16_start = 0usize;
+        let mut run_utf16_len = first_ch.len_utf16();
+        let mut run_level = levels.get(rel).copied().unwrap_or(base_level);
+        let mut utf16_pos = run_utf16_len;
+        let mut split = false;
+        for (byte_idx, ch) in chars {
+            let lvl = levels.get(rel + utf16_pos).copied().unwrap_or(base_level);
+            let ulen = ch.len_utf16();
+            if lvl != run_level {
+                split = true;
+                let sub = &word[run_byte_start..byte_idx];
+                let width = self.measure(sub);
+                out.push(self.make_fragment(
+                    sub.to_string(),
+                    width,
+                    offset + run_utf16_start,
+                    run_utf16_len,
+                    run_level,
+                    false,
+                ));
+                run_byte_start = byte_idx;
+                run_utf16_start = utf16_pos;
+                run_utf16_len = ulen;
+                run_level = lvl;
+            } else {
+                run_utf16_len += ulen;
+            }
+            utf16_pos += ulen;
+        }
+        if !split {
+            out.push(self.make_fragment(
+                word.to_string(),
+                word_width,
+                offset,
+                source_len,
+                run_level,
+                false,
+            ));
+        } else {
+            let sub = &word[run_byte_start..];
+            let width = self.measure(sub);
+            out.push(self.make_fragment(
+                sub.to_string(),
+                width,
+                offset + run_utf16_start,
+                run_utf16_len,
+                run_level,
+                false,
+            ));
+        }
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_balance_item(
+        &self,
+        shown: &str,
+        width: f32,
+        offset: usize,
+        source_len: usize,
+        space_before: Option<InlineFragment>,
+        breakable: bool,
+        line: &mut InlineLine,
+    ) {
+        let base_level = line.base_level();
+        let mut fragments = Vec::new();
+        if let Some(ref mut buf) = line.balance
+            && !buf.pending_opening_edges.is_empty()
+        {
+            fragments.append(&mut buf.pending_opening_edges);
+        }
+        fragments
+            .extend(self.build_segmented_fragments(shown, width, offset, source_len, base_level));
+        if let Some(ref mut buf) = line.balance {
+            buf.items.push(BalanceItem {
+                space_before,
+                fragments,
+                breakable,
+            });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn place_balanced(
+        &self,
+        word: &str,
+        visible: &str,
+        word_width: f32,
+        offset: usize,
+        source_len: usize,
+        space_before: bool,
+        breakable: bool,
+        line: &mut InlineLine,
+    ) {
+        let content_width = self.context.content_width;
+        let space_frag = if space_before && line.has_content() {
+            let level = self.space_level_at(offset, line);
+            Some(self.make_fragment(" ".to_string(), self.space, offset, 0, level, true))
+        } else {
+            None
+        };
+        if !line.overflows(word_width, content_width) {
+            self.push_balance_item(
+                visible, word_width, offset, source_len, space_frag, breakable, line,
+            );
+            return;
+        }
+        // split a single word wider than the container before buffering for dp line balancing
+        if self.context.text.hyphens != Hyphens::None {
+            let mut rem_word = word;
+            let mut rem_offset = offset;
+            let mut cur_space = space_frag;
+            let mut cur_breakable = breakable;
+            let mut split_any = false;
+            loop {
+                let rem_vis = strip_soft_hyphens(rem_word);
+                let rem_w = self.measure(&rem_vis);
+                if !line.overflows(rem_w, content_width) {
+                    if split_any {
+                        self.push_balance_item(
+                            &rem_vis,
+                            rem_w,
+                            rem_offset,
+                            rem_word.encode_utf16().count(),
+                            cur_space,
+                            cur_breakable,
+                            line,
+                        );
+                        return;
+                    }
+                    break;
+                }
+                let pts = hyphenation_points(rem_word, self.context.text.hyphens == Hyphens::Auto);
+                let mut best: Option<(usize, String, f32)> = None;
+                for pt in pts {
+                    let prefix_vis = strip_soft_hyphens(&rem_word[..pt]);
+                    let mut cand = String::with_capacity(prefix_vis.len() + 1);
+                    cand.push_str(&prefix_vis);
+                    cand.push('-');
+                    let w = self.measure(&cand);
+                    if !line.overflows(w, content_width) {
+                        best = Some((pt, cand, w));
+                    } else if best.is_some() {
+                        break;
+                    }
+                }
+                let Some((pt, cand, cand_w)) = best else {
+                    if split_any {
+                        self.push_balance_item(
+                            &rem_vis,
+                            rem_w,
+                            rem_offset,
+                            rem_word.encode_utf16().count(),
+                            cur_space,
+                            cur_breakable,
+                            line,
+                        );
+                        return;
+                    }
+                    break;
+                };
+                let prefix_u16 = rem_word[..pt].encode_utf16().count();
+                self.push_balance_item(
+                    &cand,
+                    cand_w,
+                    rem_offset,
+                    prefix_u16,
+                    cur_space.take(),
+                    cur_breakable,
+                    line,
+                );
+                split_any = true;
+                cur_breakable = true;
+                rem_word = &rem_word[pt..];
+                rem_offset += prefix_u16;
+            }
+            if !split_any {
+                if self.context.text.overflow_wrap != OverflowWrap::Normal {
+                    let bounds = grapheme_boundaries(visible);
+                    if bounds.len() > 1 {
+                        let mut piece = String::new();
+                        let mut piece_offset = offset;
+                        let mut start = 0;
+                        let mut cur_space = cur_space;
+                        let mut cur_breakable = breakable;
+                        for end in bounds {
+                            let cluster = &visible[start..end];
+                            let mut cand = piece.clone();
+                            cand.push_str(cluster);
+                            if !piece.is_empty()
+                                && line.overflows(self.measure(&cand), content_width)
+                            {
+                                let w = self.measure(&piece);
+                                let len = piece.encode_utf16().count();
+                                self.push_balance_item(
+                                    &std::mem::take(&mut piece),
+                                    w,
+                                    piece_offset,
+                                    len,
+                                    cur_space.take(),
+                                    cur_breakable,
+                                    line,
+                                );
+                                piece_offset += len;
+                                cur_breakable = true;
+                            }
+                            piece.push_str(cluster);
+                            start = end;
+                        }
+                        if !piece.is_empty() {
+                            let w = self.measure(&piece);
+                            let len = piece.encode_utf16().count();
+                            self.push_balance_item(
+                                &piece,
+                                w,
+                                piece_offset,
+                                len,
+                                cur_space,
+                                cur_breakable,
+                                line,
+                            );
+                        }
+                        return;
+                    }
+                }
+                self.push_balance_item(
+                    visible, word_width, offset, source_len, cur_space, breakable, line,
+                );
+            }
+            return;
+        }
+        if self.context.text.overflow_wrap != OverflowWrap::Normal {
+            let bounds = grapheme_boundaries(visible);
+            if bounds.len() > 1 {
+                let mut piece = String::new();
+                let mut piece_offset = offset;
+                let mut start = 0;
+                let mut cur_space = space_frag;
+                let mut cur_breakable = breakable;
+                for end in bounds {
+                    let cluster = &visible[start..end];
+                    let mut cand = piece.clone();
+                    cand.push_str(cluster);
+                    if !piece.is_empty() && line.overflows(self.measure(&cand), content_width) {
+                        let w = self.measure(&piece);
+                        let len = piece.encode_utf16().count();
+                        self.push_balance_item(
+                            &std::mem::take(&mut piece),
+                            w,
+                            piece_offset,
+                            len,
+                            cur_space.take(),
+                            cur_breakable,
+                            line,
+                        );
+                        piece_offset += len;
+                        cur_breakable = true;
+                    }
+                    piece.push_str(cluster);
+                    start = end;
+                }
+                if !piece.is_empty() {
+                    let w = self.measure(&piece);
+                    let len = piece.encode_utf16().count();
+                    self.push_balance_item(
+                        &piece,
+                        w,
+                        piece_offset,
+                        len,
+                        cur_space,
+                        cur_breakable,
+                        line,
+                    );
+                }
+                return;
+            }
+        }
+        self.push_balance_item(
+            visible, word_width, offset, source_len, space_frag, breakable, line,
+        );
+    }
+
     fn place(&mut self, unit: TextUnit<'_>, text: &mut Vec<TextRun>, line: &mut InlineLine) {
         let TextUnit {
             text: source_text,
@@ -20045,13 +21872,29 @@ impl TextPlacer {
             transform => std::borrow::Cow::Owned(transform.apply(source_text)),
         };
         let word = transformed.as_ref();
-        let word_width = self.measure(word);
+        let visible_cow = strip_soft_hyphens(word);
+        let visible = visible_cow.as_ref();
+        let word_width = self.measure(visible);
+        let source_len = source_text.encode_utf16().count();
+        if line.balance.is_some() {
+            self.place_balanced(
+                word,
+                visible,
+                word_width,
+                offset,
+                source_len,
+                space_before,
+                breakable,
+                line,
+            );
+            return;
+        }
         let (content_x, content_width) = (self.context.content_x, self.context.content_width);
         if !line.has_content() {
             line.fit_to_floats(content_x, content_width);
             line.make_room(word_width, content_x, content_width);
         }
-        let after_opening = line
+        let mut after_opening = line
             .fragments
             .last()
             .is_some_and(|fragment| matches!(fragment.edge, Some((_, true))));
@@ -20069,17 +21912,96 @@ impl TextPlacer {
             ),
             _ => self.space,
         };
+        let mut active_word = word;
+        let mut active_offset = offset;
+        let mut active_breakable = breakable;
+        let mut active_visible_owned: Option<String> = None;
+        let mut active_width = word_width;
+        let mut active_source_len = source_len;
+
+        // hyphenate overflowing words at explicit u+00ad or automatic syllable breaks
         if self.context.text.wrap
-            && breakable
+            && self.context.text.hyphens != Hyphens::None
+            && line.overflows(line.used + space_width + active_width, content_width)
+        {
+            let auto = self.context.text.hyphens == Hyphens::Auto;
+            let mut did_hyphenate = false;
+            loop {
+                let rem_vis = strip_soft_hyphens(active_word);
+                let rem_w = self.measure(&rem_vis);
+                if !line.overflows(line.used + space_width + rem_w, content_width) {
+                    active_width = rem_w;
+                    active_source_len = active_word.encode_utf16().count();
+                    if did_hyphenate {
+                        active_visible_owned = Some(rem_vis.into_owned());
+                    }
+                    break;
+                }
+                let pts = hyphenation_points(active_word, auto);
+                let mut best: Option<(usize, String, f32)> = None;
+                for pt in pts {
+                    let prefix_vis = strip_soft_hyphens(&active_word[..pt]);
+                    let mut cand = String::with_capacity(prefix_vis.len() + 1);
+                    cand.push_str(&prefix_vis);
+                    cand.push('-');
+                    let cand_w = self.measure(&cand);
+                    if !line.overflows(line.used + space_width + cand_w, content_width) {
+                        best = Some((pt, cand, cand_w));
+                    } else if best.is_some() {
+                        break;
+                    }
+                }
+                if let Some((pt, cand, cand_w)) = best {
+                    let prefix_u16 = active_word[..pt].encode_utf16().count();
+                    if space_width > 0.0 {
+                        let space_level = self.space_level_at(active_offset, line);
+                        self.push_at_level(
+                            " ".to_string(),
+                            space_width,
+                            active_offset,
+                            0,
+                            space_level,
+                            line,
+                        );
+                        space_width = 0.0;
+                        after_opening = false;
+                    }
+                    self.push_segmented(&cand, cand_w, active_offset, prefix_u16, line);
+                    flush_line(line, text, content_x, content_width, self.context.align);
+                    active_word = &active_word[pt..];
+                    active_offset += prefix_u16;
+                    active_breakable = false;
+                    did_hyphenate = true;
+                    continue;
+                }
+                if line.has_content() && active_breakable {
+                    flush_line(line, text, content_x, content_width, self.context.align);
+                    space_width = 0.0;
+                    after_opening = false;
+                    active_breakable = false;
+                    continue;
+                }
+                active_width = rem_w;
+                active_source_len = active_word.encode_utf16().count();
+                if did_hyphenate {
+                    active_visible_owned = Some(rem_vis.into_owned());
+                }
+                break;
+            }
+        }
+        let active_visible = active_visible_owned.as_deref().unwrap_or(visible);
+
+        if self.context.text.wrap
+            && active_breakable
             && line.has_content()
-            && line.overflows(line.used + space_width + word_width, content_width)
+            && line.overflows(line.used + space_width + active_width, content_width)
         {
             flush_line(line, text, content_x, content_width, self.context.align);
             // the space that broke the line is not drawn at the start of the next
             space_width = 0.0;
         }
         if space_width > 0.0 && after_opening {
-            let space_level = self.space_level_at(offset, line);
+            let space_level = self.space_level_at(active_offset, line);
             let same_level = line.text_before_edges().map(|previous| {
                 if self.levels.is_none() || previous.level == space_level {
                     previous.text.push(' ');
@@ -20149,65 +22071,89 @@ impl TextPlacer {
                 space_width = 0.0;
             }
         }
-        let source_len = source_text.encode_utf16().count();
-        // a word too wide for any line breaks between its characters when overflow-wrap allows
+        // a word too wide for any line breaks between grapheme clusters when overflow-wrap allows
         if self.context.text.wrap
             && self.context.text.overflow_wrap != OverflowWrap::Normal
-            && line.overflows(word_width, content_width)
-            && word.chars().nth(1).is_some()
+            && line.overflows(active_width, content_width)
         {
-            if space_width > 0.0 {
-                let space_level = self.space_level_at(offset, line);
-                self.push_at_level(" ".to_string(), space_width, offset, 0, space_level, line);
-            }
-            let mut piece = String::new();
-            let mut piece_offset = offset;
-            for character in word.chars() {
-                let mut candidate = piece.clone();
-                candidate.push(character);
-                if !piece.is_empty()
-                    && line.overflows(line.used + self.measure(&candidate), content_width)
-                {
-                    let width = self.measure(&piece);
-                    let length = piece.encode_utf16().count();
-                    self.push_segmented(
-                        &std::mem::take(&mut piece),
-                        width,
-                        piece_offset,
-                        length,
+            let bounds = grapheme_boundaries(active_visible);
+            if bounds.len() > 1 {
+                if space_width > 0.0 {
+                    let space_level = self.space_level_at(active_offset, line);
+                    self.push_at_level(
+                        " ".to_string(),
+                        space_width,
+                        active_offset,
+                        0,
+                        space_level,
                         line,
                     );
-                    piece_offset += length;
-                    flush_line(line, text, content_x, content_width, self.context.align);
                 }
-                piece.push(character);
+                let mut piece = String::new();
+                let mut piece_offset = active_offset;
+                let mut start = 0;
+                for end in bounds {
+                    let cluster = &active_visible[start..end];
+                    let mut candidate = piece.clone();
+                    candidate.push_str(cluster);
+                    if !piece.is_empty()
+                        && line.overflows(line.used + self.measure(&candidate), content_width)
+                    {
+                        let width = self.measure(&piece);
+                        let length = piece.encode_utf16().count();
+                        self.push_segmented(
+                            &std::mem::take(&mut piece),
+                            width,
+                            piece_offset,
+                            length,
+                            line,
+                        );
+                        piece_offset += length;
+                        flush_line(line, text, content_x, content_width, self.context.align);
+                    }
+                    piece.push_str(cluster);
+                    start = end;
+                }
+                if !piece.is_empty() {
+                    let width = self.measure(&piece);
+                    let length = piece.encode_utf16().count();
+                    self.push_segmented(&piece, width, piece_offset, length, line);
+                }
+                return;
             }
-            if !piece.is_empty() {
-                let width = self.measure(&piece);
-                let length = piece.encode_utf16().count();
-                self.push_segmented(&piece, width, piece_offset, length, line);
-            }
-            return;
         }
         if self.levels.is_some() {
             if space_width > 0.0 {
-                let space_level = self.space_level_at(offset, line);
-                self.push_at_level(" ".to_string(), space_width, offset, 0, space_level, line);
+                let space_level = self.space_level_at(active_offset, line);
+                self.push_at_level(
+                    " ".to_string(),
+                    space_width,
+                    active_offset,
+                    0,
+                    space_level,
+                    line,
+                );
             }
-            self.push_segmented(word, word_width, offset, source_len, line);
+            self.push_segmented(
+                active_visible,
+                active_width,
+                active_offset,
+                active_source_len,
+                line,
+            );
             return;
         }
         let shown = if space_width > 0.0 {
-            format!(" {word}")
+            format!(" {active_visible}")
         } else {
-            word.to_string()
+            active_visible.to_string()
         };
         let width = if space_width > 0.0 {
             self.measure(&shown)
         } else {
-            word_width
+            active_width
         };
-        self.push(shown, width, offset, source_len, line);
+        self.push(shown, width, active_offset, active_source_len, line);
     }
 
     fn space_level_at(&self, offset: usize, line: &InlineLine) -> u8 {
@@ -20389,6 +22335,7 @@ fn append_atomic(
                 style_state,
                 parent: parent.clone(),
                 containing_width: context.content_width,
+                containing_height: None,
                 own_width: true,
                 definite: true,
                 pre_style: None,
@@ -20438,6 +22385,115 @@ fn append_atomic(
     }
     let outer_width = laid_out.rect.width + laid_out.margin.left + laid_out.margin.right;
     let outer_height = laid_out.rect.height + laid_out.margin.top + laid_out.margin.bottom;
+    let control = matches!(node.name(), "input" | "textarea" | "select" | "button");
+    let clipped = style.display == Display::InlineBlock && style.overflow.clips() && !control;
+    let baseline = (!clipped && !node.replaced())
+        .then(|| match style.display {
+            Display::InlineBlock => last_baseline(&laid_out),
+            Display::InlineFlex => laid_out
+                .children
+                .iter()
+                .find(|child| !child.position.is_out_of_flow())
+                .map(|item| first_baseline(item).unwrap_or(item.rect.y + item.rect.height))
+                .or_else(|| first_baseline(&laid_out)),
+            _ => first_baseline(&laid_out),
+        })
+        .flatten()
+        .map_or(outer_height, |baseline| {
+            laid_out.margin.top + baseline - laid_out.rect.y
+        });
+    let themed = !style.appearance_none
+        && node.name() == "input"
+        && node.element().is_some_and(|element| {
+            element.attr("type").is_some_and(|kind| {
+                ["checkbox", "radio", "range"]
+                    .iter()
+                    .any(|themed| kind.eq_ignore_ascii_case(themed))
+            })
+        });
+    let baseline = if themed {
+        outer_height - laid_out.margin.bottom
+    } else {
+        baseline
+    };
+    let line_height = used_line_height(style, font_size);
+    let shift = vertical_shift(
+        style.vertical_align,
+        &context,
+        (outer_height, baseline),
+        (font_size, line_height),
+    );
+    let atomic_level = line.take_atomic_level();
+    let atomic_frag = InlineFragment {
+        text: String::new(),
+        width: outer_width,
+        font_size,
+        letter_spacing: 0.0,
+        font_stack: context.text.family,
+        color: Color::transparent(),
+        font: FontStyle::NORMAL,
+        node: None,
+        node_offset: 0,
+        source_len: 0,
+        rtl: false,
+        decoration: Default::default(),
+        line_height: outer_height,
+        atomic: Some(Box::new(laid_out)),
+        edge: None,
+        level: atomic_level,
+        leading: 0.0,
+        baseline,
+        shift,
+    };
+    if line.balance.is_some() {
+        let space_before = if line.trailing_space && line.has_content() {
+            let font = context.font();
+            let space = measure_text(" ", context.text.family, context.font_size, font, 0.0);
+            let space_level = if line.bidi.is_some() {
+                line.trailing_space_level
+            } else {
+                line.base_level()
+            };
+            Some(InlineFragment {
+                text: " ".to_string(),
+                width: space,
+                font_size: context.font_size,
+                letter_spacing: 0.0,
+                font_stack: context.text.family,
+                color: Color::transparent(),
+                font,
+                node: None,
+                node_offset: 0,
+                source_len: 0,
+                rtl: false,
+                decoration: Default::default(),
+                line_height: context.line_height,
+                atomic: None,
+                edge: None,
+                level: space_level,
+                leading: half_leading(context.line_height, context.text.family, context.font_size),
+                baseline: line_extent(context.line_height, context.text.family, context.font_size)
+                    .0,
+                shift: LineShift::Raise(context.raise),
+            })
+        } else {
+            None
+        };
+        line.trailing_space = false;
+        if let Some(ref mut buf) = line.balance {
+            let mut fragments = Vec::new();
+            if !buf.pending_opening_edges.is_empty() {
+                fragments.append(&mut buf.pending_opening_edges);
+            }
+            fragments.push(atomic_frag);
+            buf.items.push(BalanceItem {
+                space_before,
+                fragments,
+                breakable: true,
+            });
+        }
+        return;
+    }
     if !line.has_content() {
         line.fit_to_floats(context.content_x, context.content_width);
         line.make_room(outer_width, context.content_x, context.content_width);
@@ -20510,78 +22566,301 @@ fn append_atomic(
             context.align,
         );
     }
-    // a replaced box, an inline-block that clips or a box with no line of text sits on its
-    // bottom margin edge; inline-block takes its last line, the other inline boxes their first
-    // a text control keeps the baseline of its text however it clips, and a flex container
-    // takes the baseline of its first item, which without a line of text is its bottom edge
-    let control = matches!(node.name(), "input" | "textarea" | "select" | "button");
-    let clipped = style.display == Display::InlineBlock && style.overflow.clips() && !control;
-    let baseline = (!clipped && !node.replaced())
-        .then(|| match style.display {
-            Display::InlineBlock => last_baseline(&laid_out),
-            Display::InlineFlex => laid_out
-                .children
-                .iter()
-                .find(|child| !child.position.is_out_of_flow())
-                .map(|item| first_baseline(item).unwrap_or(item.rect.y + item.rect.height))
-                .or_else(|| first_baseline(&laid_out)),
-            _ => first_baseline(&laid_out),
-        })
-        .flatten()
-        .map_or(outer_height, |baseline| {
-            laid_out.margin.top + baseline - laid_out.rect.y
-        });
-    // chrome's themed checkbox, radio and slider sit on their border edge, their bottom
-    // margin hanging below the baseline
-    let themed = !style.appearance_none
-        && node.name() == "input"
-        && node.element().is_some_and(|element| {
-            element.attr("type").is_some_and(|kind| {
-                ["checkbox", "radio", "range"]
-                    .iter()
-                    .any(|themed| kind.eq_ignore_ascii_case(themed))
-            })
-        });
-    let baseline = if themed {
-        outer_height - laid_out.margin.bottom
-    } else {
-        baseline
-    };
-    let line_height = used_line_height(style, font_size);
-    let shift = vertical_shift(
-        style.vertical_align,
-        &context,
-        (outer_height, baseline),
-        (font_size, line_height),
-    );
-    let atomic_level = line.take_atomic_level();
     line.used += outer_width;
     line.height = line.height.max(outer_height);
     line.trailing_space = false;
-    line.fragments.push(InlineFragment {
-        text: String::new(),
-        width: outer_width,
-        font_size,
-        letter_spacing: 0.0,
-        font_stack: context.text.family,
-        color: Color::transparent(),
-        font: FontStyle::NORMAL,
-        node: None,
-        node_offset: 0,
-        source_len: 0,
-        rtl: false,
-        decoration: Default::default(),
-        line_height: outer_height,
-        atomic: Some(Box::new(laid_out)),
-        edge: None,
-        level: atomic_level,
-        leading: 0.0,
-        baseline,
-        shift,
-    });
+    line.fragments.push(atomic_frag);
+}
+
+struct BalanceToken {
+    space: Option<InlineFragment>,
+    space_width: f32,
+    fragments: Vec<InlineFragment>,
+    width: f32,
+}
+
+fn greedy_balance_lines(tokens: &[BalanceToken], available: f32, slop: f32) -> Vec<(usize, usize)> {
+    let mut lines = Vec::new();
+    let mut start = 0;
+    let mut used = 0.0_f32;
+    for (i, tok) in tokens.iter().enumerate() {
+        let add = if i == start {
+            tok.width
+        } else {
+            tok.space_width + tok.width
+        };
+        if i > start && used + add > available + slop {
+            lines.push((start, i));
+            start = i;
+            used = tok.width;
+        } else {
+            used += add;
+        }
+    }
+    if start < tokens.len() {
+        lines.push((start, tokens.len()));
+    }
+    lines
+}
+
+// exact dp line balancing across `line_count` lines, minimizing squared deviation from mean width
+fn dp_balance_lines(
+    tokens: &[BalanceToken],
+    line_count: usize,
+    available: f32,
+    slop: f32,
+) -> Vec<(usize, usize)> {
+    let n = tokens.len();
+    let total_words: f32 = tokens.iter().map(|t| t.width).sum();
+    let total_spaces: f32 = tokens.iter().skip(1).map(|t| t.space_width).sum();
+    let avg_space = if n > 1 {
+        total_spaces / (n - 1) as f32
+    } else {
+        0.0
+    };
+    let ideal = ((total_words + total_spaces - avg_space * (line_count - 1) as f32)
+        / line_count as f32)
+        .clamp(0.0, available);
+
+    let mut dp = vec![vec![f32::INFINITY; n + 1]; line_count + 1];
+    let mut prev = vec![vec![0usize; n + 1]; line_count + 1];
+    dp[0][0] = 0.0;
+
+    for l in 1..=line_count {
+        for end in l..=n {
+            let mut w = 0.0_f32;
+            let mut best_cost = f32::INFINITY;
+            let mut best_start = l - 1;
+            for start in (l - 1..end).rev() {
+                if start + 1 < end {
+                    w += tokens[start + 1].space_width;
+                }
+                w += tokens[start].width;
+                if w > available + slop && end - start > 1 {
+                    break;
+                }
+                let base = dp[l - 1][start];
+                if !base.is_finite() {
+                    continue;
+                }
+                let diff = w - ideal;
+                // tiny preference for fuller earlier lines breaks symmetric ties cleanly
+                let bias = (available - w).max(0.0) * 0.001 * (line_count - l) as f32;
+                let cost = base + diff * diff + bias;
+                if cost < best_cost {
+                    best_cost = cost;
+                    best_start = start;
+                }
+            }
+            dp[l][end] = best_cost;
+            prev[l][end] = best_start;
+        }
+    }
+    if !dp[line_count][n].is_finite() {
+        return greedy_balance_lines(tokens, available, slop);
+    }
+    let mut out = Vec::with_capacity(line_count);
+    let mut cur = n;
+    for l in (1..=line_count).rev() {
+        let start = prev[l][cur];
+        out.push((start, cur));
+        cur = start;
+    }
+    out.reverse();
+    out
+}
+
+// dp optimization for text-wrap: pretty that minimizes raggedness and penalizes short single-word
+// orphan last lines without increasing line count above `max_lines`
+fn dp_pretty_lines(
+    tokens: &[BalanceToken],
+    offset: usize,
+    max_lines: usize,
+    available: f32,
+    slop: f32,
+) -> Vec<(usize, usize)> {
+    let slice = &tokens[offset..];
+    let n = slice.len();
+    if n <= 1 || max_lines <= 1 {
+        return vec![(offset, tokens.len())];
+    }
+    let mut dp = vec![vec![f32::INFINITY; n + 1]; max_lines + 1];
+    let mut prev = vec![vec![0usize; n + 1]; max_lines + 1];
+    dp[0][0] = 0.0;
+    let orphan_penalty = (available * 0.85) * (available * 0.85);
+
+    for l in 1..=max_lines {
+        for end in l..=n {
+            let is_last_line = end == n;
+            let mut w = 0.0_f32;
+            let mut best_cost = f32::INFINITY;
+            let mut best_start = l - 1;
+            for start in (l - 1..end).rev() {
+                if start + 1 < end {
+                    w += slice[start + 1].space_width;
+                }
+                w += slice[start].width;
+                if w > available + slop && end - start > 1 {
+                    break;
+                }
+                let base = dp[l - 1][start];
+                if !base.is_finite() {
+                    continue;
+                }
+                let slack = (available - w).max(0.0);
+                let line_cost = if is_last_line {
+                    let short_orphan = end - start == 1 && w < available * 0.45;
+                    slack * slack * 0.15 + if short_orphan { orphan_penalty } else { 0.0 }
+                } else {
+                    slack * slack
+                };
+                let cost = base + line_cost;
+                if cost < best_cost {
+                    best_cost = cost;
+                    best_start = start;
+                }
+            }
+            dp[l][end] = best_cost;
+            prev[l][end] = best_start;
+        }
+    }
+    let mut best_l = 0;
+    let mut best_total = f32::INFINITY;
+    for (l, row) in dp.iter().enumerate().skip(1).take(max_lines) {
+        if row[n] < best_total {
+            best_total = row[n];
+            best_l = l;
+        }
+    }
+    if best_l == 0 {
+        return greedy_balance_lines(slice, available, slop)
+            .into_iter()
+            .map(|(a, b)| (a + offset, b + offset))
+            .collect();
+    }
+    let mut out = Vec::with_capacity(best_l);
+    let mut cur = n;
+    for l in (1..=best_l).rev() {
+        let start = prev[l][cur];
+        out.push((start + offset, cur + offset));
+        cur = start;
+    }
+    out.reverse();
+    out
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn flush_balanced_paragraph(
+    line: &mut InlineLine,
+    text: &mut Vec<TextRun>,
+    content_x: f32,
+    content_width: f32,
+    align: TextAlign,
+) {
+    let Some(mut buf) = line.balance.take() else {
+        return;
+    };
+    let wrap_style = buf.style;
+    let items = std::mem::take(&mut buf.items);
+    let trailing_edges = std::mem::take(&mut buf.pending_opening_edges);
+    if items.is_empty() {
+        line.balance = Some(buf);
+        return;
+    }
+    // coalesce non-breakable adjacent items into atomic breakable tokens
+    let mut tokens: Vec<BalanceToken> = Vec::with_capacity(items.len());
+    for item in items {
+        let item_w: f32 = item.fragments.iter().map(|f| f.width).sum();
+        if !item.breakable
+            && let Some(prev) = tokens.last_mut()
+        {
+            if let Some(sp) = item.space_before {
+                prev.width += sp.width;
+                prev.fragments.push(sp);
+            }
+            prev.width += item_w;
+            prev.fragments.extend(item.fragments);
+        } else {
+            let space_width = item.space_before.as_ref().map_or(0.0, |f| f.width);
+            tokens.push(BalanceToken {
+                space: item.space_before,
+                space_width,
+                fragments: item.fragments,
+                width: item_w,
+            });
+        }
+    }
+    if !trailing_edges.is_empty()
+        && let Some(last) = tokens.last_mut()
+    {
+        last.width += trailing_edges.iter().map(|f| f.width).sum::<f32>();
+        last.fragments.extend(trailing_edges);
+    }
+    line.fit_to_floats(content_x, content_width);
+    let available = line.available(content_width);
+    let slop = 1.0 / 64.0 / crate::font::device_scale();
+    let greedy = greedy_balance_lines(&tokens, available, slop);
+    let g = greedy.len();
+    let no_floats = line.left == 0.0 && line.right == 0.0;
+    let chosen = if g <= 1 || !no_floats || tokens.len() > 256 {
+        greedy
+    } else if wrap_style == TextWrapStyle::Balance {
+        if g <= 6 {
+            dp_balance_lines(&tokens, g, available, slop)
+        } else {
+            greedy
+        }
+    } else if g <= 8 && tokens.len() <= 128 {
+        dp_pretty_lines(&tokens, 0, g, available, slop)
+    } else {
+        let split = g - 4;
+        let mut combined = greedy[..split].to_vec();
+        let tail_start = greedy[split].0;
+        combined.extend(dp_pretty_lines(&tokens, tail_start, 4, available, slop));
+        combined
+    };
+
+    let mut token_slots: Vec<Option<BalanceToken>> = tokens.into_iter().map(Some).collect();
+    for (start, end) in chosen {
+        line.fit_to_floats(content_x, content_width);
+        for (idx, slot) in token_slots[start..end].iter_mut().enumerate() {
+            let Some(tok) = slot.take() else {
+                continue;
+            };
+            if idx > 0
+                && let Some(sp) = tok.space
+            {
+                line.used += sp.width;
+                line.height = line.height.max(sp.line_height);
+                line.fragments.push(sp);
+            }
+            for frag in tok.fragments {
+                line.used += frag.width;
+                line.height = line.height.max(frag.line_height);
+                line.fragments.push(frag);
+            }
+        }
+        flush_line_inner(line, text, content_x, content_width, align);
+    }
+    line.trailing_space = false;
+    line.balance = Some(buf);
 }
 
 fn flush_line(
+    line: &mut InlineLine,
+    text: &mut Vec<TextRun>,
+    content_x: f32,
+    content_width: f32,
+    align: TextAlign,
+) {
+    if line.balance.as_ref().is_some_and(|buf| !buf.is_empty()) {
+        flush_balanced_paragraph(line, text, content_x, content_width, align);
+        return;
+    }
+    flush_line_inner(line, text, content_x, content_width, align);
+}
+
+fn flush_line_inner(
     line: &mut InlineLine,
     text: &mut Vec<TextRun>,
     content_x: f32,
@@ -21087,6 +23366,7 @@ fn place_float(input: InlineElementInput<'_>, style: &Style, line: &mut InlineLi
                     style_state,
                     parent: parent.clone(),
                     containing_width: content_width,
+                    containing_height: None,
                     own_width: true,
                     definite: true,
                     pre_style: None,
@@ -21538,7 +23818,7 @@ pub(crate) fn repaint_motion(
         viewport,
         root_font_size: root_font,
     });
-    let mut styles = HashMap::default();
+    let mut styles: HashMap<NodeId, Box<Style>> = HashMap::default();
     {
         let _styles = crate::css::memoize_styles();
         for &node in nodes {
@@ -21550,17 +23830,17 @@ pub(crate) fn repaint_motion(
                 return None;
             }
             let (last_style, _) = stylesheet.computed_style(document, node, last_state)?;
-            styles.insert(node, last_style);
+            styles.insert(node, Box::new(last_style));
         }
     }
     // the wake belongs to the frame drawn now, not the last one
     crate::css::take_animation_wake();
-    let mut moved = HashMap::default();
+    let mut moved: HashMap<NodeId, Box<(Style, Style, f32)>> = HashMap::default();
     {
         let _styles = crate::css::memoize_styles();
         for (node, last_style) in styles {
             let (next_style, font_size) = stylesheet.computed_style(document, node, next_state)?;
-            moved.insert(node, (last_style, next_style, font_size));
+            moved.insert(node, Box::new((*last_style, next_style, font_size)));
         }
     }
     let mut ancestors = crate::hashing::HashSet::default();
@@ -21574,7 +23854,7 @@ pub(crate) fn repaint_motion(
 fn patch_motion(
     layout: &mut LayoutBox,
     document: &Document,
-    moved: &HashMap<NodeId, (Style, Style, f32)>,
+    moved: &HashMap<NodeId, Box<(Style, Style, f32)>>,
     ancestors: &crate::hashing::HashSet<NodeId>,
 ) -> bool {
     // a field moves only when it holds what the last style gives it
@@ -21586,11 +23866,12 @@ fn patch_motion(
             last == next
         }
     }
-    if let Some((last, next, font_size)) = moved.get(&layout.node)
+    if let Some(entry) = moved.get(&layout.node)
         && document
             .element(layout.node)
             .is_some_and(|element| element.name == layout.tag)
     {
+        let (last, next, font_size) = (&entry.0, &entry.1, &entry.2);
         let styles = [last, next];
         let width = layout.rect.width;
         let widths = layout.border.widths;
@@ -21695,15 +23976,9 @@ fn root_font_size(
 fn used_line_height(style: &Style, font_size: f32) -> f32 {
     let scale = crate::font::device_scale();
     let units = match style.line_height {
-        Length::Terms(terms)
-            if terms
-                == (LengthTerms {
-                    em: terms.em,
-                    ..LengthTerms::default()
-                }) =>
-        {
+        Length::Em(em) => {
             let font_size = (font_size * scale * 64.0).round() / 64.0;
-            (font_size * (terms.em * 100.0) / 100.0 * 64.0).trunc()
+            (font_size * (em * 100.0) / 100.0 * 64.0).trunc()
         }
         length => (length
             .resolve(font_size, font_size)
@@ -21722,8 +23997,12 @@ fn editor_line_height(style: &Style, font_size: f32, line_height: f32) -> f32 {
     let scale = crate::font::device_scale();
     let line_pixels = (line_height * scale).floor();
     let resets = font_size * scale >= line_pixels
-        || matches!(style.height, Length::Terms(terms) if terms.percent != 0.0
-            || style.height.resolve(0.0, font_size).is_some_and(|height| height * scale > line_pixels));
+        || (style.height.as_terms().is_some()
+            && (style.height.has_percent()
+                || style
+                    .height
+                    .resolve(0.0, font_size)
+                    .is_some_and(|height| height * scale > line_pixels)));
     if resets {
         normal_line_height(style.font_family, font_size)
     } else {
@@ -25003,6 +27282,7 @@ mod tests {
             rtl: false,
             bidi: None,
             ellipsis: false,
+            balance: None,
             fragments: Vec::new(),
             placed: Vec::new(),
         };

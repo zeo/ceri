@@ -313,16 +313,7 @@ fn parse_number(value: &str) -> Option<f32> {
 
 fn parse_pixels(value: &str) -> Option<f32> {
     match parse_length(value)? {
-        Length::Terms(terms)
-            if terms.em == 0.0
-                && terms.rem == 0.0
-                && terms.percent == 0.0
-                && terms.viewport_width == 0.0
-                && terms.viewport_height == 0.0
-                && terms.zero_width == 0.0 =>
-        {
-            Some(terms.px)
-        }
+        Length::Px(px) => Some(px),
         _ => None,
     }
 }

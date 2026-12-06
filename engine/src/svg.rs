@@ -450,11 +450,7 @@ impl Presentation {
             self.stroke_opacity.to_bits()
         };
         (f_op, s_op).hash(h);
-        if let Length::Terms(t) = self.stroke_width {
-            (t.px.to_bits(), t.em.to_bits(), t.percent.to_bits()).hash(h);
-        } else {
-            std::mem::discriminant(&self.stroke_width).hash(h);
-        }
+        self.stroke_width.hash_key().hash(h);
     }
 }
 

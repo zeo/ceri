@@ -170,6 +170,36 @@ pub(crate) fn previous_word_boundary(units: &[u16], offset: usize) -> usize {
     characters.get(index).map(|(start, _)| *start).unwrap_or(0)
 }
 
+fn grapheme_utf16_boundaries(units: &[u16]) -> Vec<usize> {
+    let text = String::from_utf16_lossy(units);
+    let byte_ends = crate::linebreak::grapheme_boundaries(&text);
+    let mut out = Vec::with_capacity(byte_ends.len() + 1);
+    out.push(0);
+    let mut byte_pos = 0;
+    let mut utf16_pos = 0;
+    for end in byte_ends {
+        for ch in text[byte_pos..end].chars() {
+            utf16_pos += ch.len_utf16();
+        }
+        byte_pos = end;
+        out.push(utf16_pos.min(units.len()));
+    }
+    out
+}
+
+pub(crate) fn next_grapheme_boundary(units: &[u16], offset: usize) -> usize {
+    let bounds = grapheme_utf16_boundaries(units);
+    bounds
+        .into_iter()
+        .find(|&b| b > offset)
+        .unwrap_or(units.len())
+}
+
+pub(crate) fn previous_grapheme_boundary(units: &[u16], offset: usize) -> usize {
+    let bounds = grapheme_utf16_boundaries(units);
+    bounds.into_iter().rfind(|&b| b < offset).unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
