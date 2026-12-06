@@ -340,6 +340,130 @@ impl ListStyleType {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WritingMode {
+    #[default]
+    HorizontalTb,
+    VerticalRl,
+    VerticalLr,
+}
+
+impl WritingMode {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "horizontal-tb" | "lr" | "lr-tb" | "rl" | "rl-tb" => Some(Self::HorizontalTb),
+            "vertical-rl" | "tb" | "tb-rl" => Some(Self::VerticalRl),
+            "vertical-lr" => Some(Self::VerticalLr),
+            _ => None,
+        }
+    }
+
+    pub const fn is_vertical(self) -> bool {
+        !matches!(self, Self::HorizontalTb)
+    }
+
+    pub const fn is_horizontal(self) -> bool {
+        matches!(self, Self::HorizontalTb)
+    }
+
+    pub const fn is_vertical_rl(self) -> bool {
+        matches!(self, Self::VerticalRl)
+    }
+
+    pub const fn inline_start_side(self, rtl: bool) -> usize {
+        match self {
+            Self::HorizontalTb => {
+                if rtl {
+                    1
+                } else {
+                    3
+                }
+            }
+            Self::VerticalRl | Self::VerticalLr => {
+                if rtl {
+                    2
+                } else {
+                    0
+                }
+            }
+        }
+    }
+
+    pub const fn inline_end_side(self, rtl: bool) -> usize {
+        match self {
+            Self::HorizontalTb => {
+                if rtl {
+                    3
+                } else {
+                    1
+                }
+            }
+            Self::VerticalRl | Self::VerticalLr => {
+                if rtl {
+                    0
+                } else {
+                    2
+                }
+            }
+        }
+    }
+
+    pub const fn block_start_side(self) -> usize {
+        match self {
+            Self::HorizontalTb => 0,
+            Self::VerticalRl => 1,
+            Self::VerticalLr => 3,
+        }
+    }
+
+    pub const fn block_end_side(self) -> usize {
+        match self {
+            Self::HorizontalTb => 2,
+            Self::VerticalRl => 3,
+            Self::VerticalLr => 1,
+        }
+    }
+
+    // top-left=0, top-right=1, bottom-right=2, bottom-left=3
+    pub const fn corner_index(self, rtl: bool, block_end: bool, inline_end: bool) -> usize {
+        let block = if block_end {
+            self.block_end_side()
+        } else {
+            self.block_start_side()
+        };
+        let inline = if inline_end {
+            self.inline_end_side(rtl)
+        } else {
+            self.inline_start_side(rtl)
+        };
+        match (block, inline) {
+            (0, 3) | (3, 0) => 0,
+            (0, 1) | (1, 0) => 1,
+            (2, 1) | (1, 2) => 2,
+            _ => 3,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TextOrientation {
+    #[default]
+    Mixed,
+    Upright,
+    Sideways,
+}
+
+impl TextOrientation {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "mixed" => Some(Self::Mixed),
+            "upright" => Some(Self::Upright),
+            "sideways" | "sideways-right" => Some(Self::Sideways),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Float {
     None,
@@ -1262,11 +1386,11 @@ impl Matching {
 }
 
 // a cascade compared by identity, held so its address is not taken by another
-pub(crate) struct CascadeIdentity(Rc<Cascade>);
+pub(crate) struct CascadeIdentity(Rc<Cascade>, WritingMode, bool, bool);
 
 impl PartialEq for CascadeIdentity {
     fn eq(&self, other: &Self) -> bool {
-        Rc::ptr_eq(&self.0, &other.0)
+        Rc::ptr_eq(&self.0, &other.0) && self.1 == other.1 && self.2 == other.2
     }
 }
 // a cascade and the inline style it was made with
@@ -1674,6 +1798,8 @@ pub(crate) struct InheritedText {
     pub(crate) word_break: crate::linebreak::WordBreak,
     pub(crate) overflow_wrap: OverflowWrap,
     pub(crate) rtl: bool,
+    pub(crate) writing_mode: WritingMode,
+    pub(crate) text_orientation: TextOrientation,
     pub(crate) italic: bool,
     pub(crate) font_variations: crate::font::FontVariations,
     pub(crate) optical_sizing: bool,
@@ -1709,6 +1835,8 @@ impl Default for InheritedText {
             word_break: crate::linebreak::WordBreak::Normal,
             overflow_wrap: OverflowWrap::Normal,
             rtl: false,
+            writing_mode: WritingMode::HorizontalTb,
+            text_orientation: TextOrientation::Mixed,
             italic: false,
             font_variations: crate::font::FontVariations::default(),
             optical_sizing: true,
@@ -1775,6 +1903,8 @@ impl InheritedText {
             word_break,
             overflow_wrap,
             rtl,
+            writing_mode,
+            text_orientation,
             italic,
             font_variations,
             optical_sizing,
@@ -1807,6 +1937,8 @@ impl InheritedText {
             && *word_break == style.word_break
             && *overflow_wrap == style.overflow_wrap
             && *rtl == style.rtl
+            && *writing_mode == style.writing_mode
+            && *text_orientation == style.text_orientation
             && *italic == style.italic
             && *font_variations == style.font_variations
             && *optical_sizing == style.optical_sizing
@@ -1815,27 +1947,93 @@ impl InheritedText {
     }
 }
 
+impl InheritedText {
+    fn fast_hash(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = crate::hashing::Fast::default();
+        self.family.hash(&mut h);
+        self.font_variations.hash(&mut h);
+        self.font_features.hash(&mut h);
+        let packed = (self.transform as u64)
+            | ((self.visibility as u64) << 3)
+            | ((self.cursor as u64) << 6)
+            | ((self.text_align as u64) << 12)
+            | ((self.space_collapse as u64) << 16)
+            | ((self.word_break as u64) << 19)
+            | ((self.overflow_wrap as u64) << 22)
+            | ((self.writing_mode as u64) << 25)
+            | ((self.text_orientation as u64) << 28)
+            | ((self.list_style_type as u64) << 31)
+            | (u64::from(self.drag_region) << 38)
+            | (u64::from(self.pointer_events) << 39)
+            | (u64::from(self.selectable) << 40)
+            | (u64::from(self.keep_colors) << 41)
+            | (u64::from(self.list_inside) << 42)
+            | (u64::from(self.border_collapse) << 43)
+            | (u64::from(self.caption_bottom) << 44)
+            | (u64::from(self.wrap) << 45)
+            | (u64::from(self.rtl) << 46)
+            | (u64::from(self.italic) << 47)
+            | (u64::from(self.optical_sizing) << 48)
+            | (u64::from(self.decoration.underline) << 49)
+            | (u64::from(self.decoration.overline) << 50)
+            | (u64::from(self.decoration.line_through) << 51)
+            | ((self.decoration.style as u64) << 52);
+        packed.hash(&mut h);
+        if let Length::Terms(t) = self.line_height {
+            (t.px.to_bits(), t.em.to_bits(), t.percent.to_bits()).hash(&mut h);
+        } else {
+            std::mem::discriminant(&self.line_height).hash(&mut h);
+        }
+        if let Length::Terms(t) = self.letter_spacing {
+            (t.px.to_bits(), t.em.to_bits()).hash(&mut h);
+        }
+        if let Some(c) = self.text_fill {
+            (c.red, c.green, c.blue, c.alpha).hash(&mut h);
+        }
+        if let Some(c) = self.decoration.color {
+            (c.red, c.green, c.blue, c.alpha).hash(&mut h);
+        }
+        if let Some(c) = self.accent_color {
+            (c.red, c.green, c.blue, c.alpha).hash(&mut h);
+        }
+        h.finish()
+    }
+}
+
 impl SharedText {
     pub(crate) fn of(text: &InheritedText) -> Self {
-        const KEPT_TEXTS: usize = 64;
+        const BUCKETS: usize = 256;
+        type Slot = (u64, Option<Rc<InheritedText>>);
         thread_local! {
-            static TEXTS: RefCell<Vec<Rc<InheritedText>>> = const { RefCell::new(Vec::new()) };
+            // 2-way set-associative interning table avoids linear scans over InheritedText::eq
+            static TEXTS: RefCell<Box<[Slot]>> = RefCell::new(
+                (0..BUCKETS * 2)
+                    .map(|_| (0, None))
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice(),
+            );
         }
+        let hash = text.fast_hash();
+        let base = ((hash as usize) & (BUCKETS - 1)) * 2;
         TEXTS.with(|texts| {
             let mut texts = texts.borrow_mut();
-            if let Some(at) = texts.iter().position(|known| **known == *text) {
-                if at != 0 {
-                    texts.swap(0, at);
-                }
-                return Self(Rc::clone(&texts[0]));
+            if texts[base].0 == hash
+                && let Some(ref known) = texts[base].1
+                && **known == *text
+            {
+                return Self(Rc::clone(known));
+            }
+            if texts[base + 1].0 == hash
+                && let Some(ref known) = texts[base + 1].1
+                && **known == *text
+            {
+                texts.swap(base, base + 1);
+                return Self(Rc::clone(texts[base].1.as_ref().expect("just matched")));
             }
             let shared = Rc::new(*text);
-            if texts.len() >= KEPT_TEXTS {
-                texts.pop();
-            }
-            texts.push(Rc::clone(&shared));
-            let last = texts.len() - 1;
-            texts.swap(0, last);
+            texts[base + 1] = texts[base].clone();
+            texts[base] = (hash, Some(Rc::clone(&shared)));
             Self(shared)
         })
     }
@@ -1875,6 +2073,8 @@ pub(crate) fn inherited_text(style: &Style) -> InheritedText {
         word_break: style.word_break,
         overflow_wrap: style.overflow_wrap,
         rtl: style.rtl,
+        writing_mode: style.writing_mode,
+        text_orientation: style.text_orientation,
         italic: style.italic,
         font_variations: style.font_variations,
         optical_sizing: style.optical_sizing,
@@ -2587,6 +2787,8 @@ pub(crate) struct Style {
     pub overflow_wrap: OverflowWrap,
     // direction: rtl
     pub rtl: bool,
+    pub writing_mode: WritingMode,
+    pub text_orientation: TextOrientation,
     // font-style italic or oblique
     pub italic: bool,
     pub font_variations: crate::font::FontVariations,
@@ -2796,6 +2998,8 @@ impl Style {
             word_break: parent_text.word_break,
             overflow_wrap: parent_text.overflow_wrap,
             rtl: parent_text.rtl,
+            writing_mode: parent_text.writing_mode,
+            text_orientation: parent_text.text_orientation,
             italic: parent_text.italic,
             font_variations: parent_text.font_variations,
             optical_sizing: parent_text.optical_sizing,
@@ -2889,6 +3093,8 @@ pub struct Stylesheet {
     custom_prop_index: RuleIndex,
     // indexed pseudo-element rules that declare content, so most elements skip ::before/::after cascades
     generated_content_index: RuleIndex,
+    // indexed rules that declare writing-mode or direction, so ancestors skip full cascades
+    writing_mode_index: RuleIndex,
     // (rule_index, selector_index) pairs for ::slotted() and ::part() selectors
     slotted_selectors: Vec<(u32, u16)>,
     part_selectors: Vec<(u32, u16)>,
@@ -2897,6 +3103,7 @@ pub struct Stylesheet {
     has_animations: bool,
     has_container_queries: bool,
     has_auto_content_visibility: bool,
+    has_logical_properties: bool,
     // a number no differently parsed sheet has
     identity: u64,
     // the compounds that carry :hover, or none where one sits inside another pseudo-class
@@ -3133,8 +3340,10 @@ fn is_zero_duration_list(value: &str) -> bool {
 fn rule_declares_transition(rule: &Rule) -> bool {
     rule.declarations.iter().any(|declaration| {
         declaration.property == "transition"
-            || (declaration.property == "transition-duration"
-                && !is_zero_duration_list(&declaration.value))
+            || (matches!(
+                declaration.property.as_str(),
+                "transition-duration" | "transition-delay"
+            ) && !is_zero_duration_list(&declaration.value))
     })
 }
 
@@ -4337,6 +4546,25 @@ impl Stylesheet {
                 .iter()
                 .any(|declaration| declaration.property == "content-visibility")
         });
+        let writing_rules: Vec<usize> = rules
+            .iter()
+            .enumerate()
+            .filter(|(_, rule)| {
+                rule.declarations.iter().any(|declaration| {
+                    declaration.property == "writing-mode" || declaration.property == "direction"
+                })
+            })
+            .map(|(index, _)| index)
+            .collect();
+        let writing_mode_index = RuleIndex::build_subset(&rules, &writing_rules);
+        let has_logical_properties = rules.iter().any(|rule| {
+            rule.declarations.iter().any(|declaration| {
+                let p = declaration.property.as_str();
+                logical_corner_index(p, WritingMode::HorizontalTb, false).is_some()
+                    || map_logical_single(p, WritingMode::HorizontalTb, false).is_some()
+                    || map_logical_pair(p, WritingMode::HorizontalTb, false).is_some()
+            })
+        });
         let styled_pseudo = styled_pseudo_elements(&rules);
         Ok(Self {
             identity: next_identity(),
@@ -4354,6 +4582,7 @@ impl Stylesheet {
             motion_index,
             custom_prop_index,
             generated_content_index,
+            writing_mode_index,
             slotted_selectors,
             part_selectors,
             has_custom_properties,
@@ -4361,6 +4590,7 @@ impl Stylesheet {
             has_animations,
             has_container_queries,
             has_auto_content_visibility,
+            has_logical_properties,
             shadow_sheets: RefCell::default(),
             styled_pseudo_elements: styled_pseudo,
             font_faces,
@@ -4413,6 +4643,25 @@ impl Stylesheet {
                 .iter()
                 .any(|declaration| declaration.property == "content-visibility")
         });
+        let writing_rules: Vec<usize> = rules
+            .iter()
+            .enumerate()
+            .filter(|(_, rule)| {
+                rule.declarations.iter().any(|declaration| {
+                    declaration.property == "writing-mode" || declaration.property == "direction"
+                })
+            })
+            .map(|(index, _)| index)
+            .collect();
+        let writing_mode_index = RuleIndex::build_subset(&rules, &writing_rules);
+        let has_logical_properties = rules.iter().any(|rule| {
+            rule.declarations.iter().any(|declaration| {
+                let p = declaration.property.as_str();
+                logical_corner_index(p, WritingMode::HorizontalTb, false).is_some()
+                    || map_logical_single(p, WritingMode::HorizontalTb, false).is_some()
+                    || map_logical_pair(p, WritingMode::HorizontalTb, false).is_some()
+            })
+        });
         let styled_pseudo = styled_pseudo_elements(&rules);
         (
             Self {
@@ -4431,6 +4680,7 @@ impl Stylesheet {
                 motion_index,
                 custom_prop_index,
                 generated_content_index,
+                writing_mode_index,
                 slotted_selectors,
                 part_selectors,
                 has_custom_properties,
@@ -4438,6 +4688,7 @@ impl Stylesheet {
                 has_animations,
                 has_container_queries,
                 has_auto_content_visibility,
+                has_logical_properties,
                 shadow_sheets: RefCell::default(),
                 styled_pseudo_elements: styled_pseudo,
                 font_faces,
@@ -4448,11 +4699,13 @@ impl Stylesheet {
     }
 
     // the animated values of an element at the current clock, blended between keyframes
-    pub(crate) fn animated_values(
+    fn animated_values_for(
         &self,
         animation: &Animation,
         now: u64,
         base: &BTreeMap<String, String>,
+        writing_mode: WritingMode,
+        rtl: bool,
     ) -> Vec<(String, String)> {
         let Some(keyframes) = self
             .keyframes
@@ -4464,7 +4717,7 @@ impl Stylesheet {
         if animation.duration == 0 || keyframes.stops.is_empty() {
             return Vec::new();
         }
-        let keyframes = with_synthesized_endpoints(keyframes, base);
+        let keyframes = with_synthesized_endpoints(keyframes, base, writing_mode, rtl);
         let keyframes = &keyframes;
         if keyframes.stops.len() < 2 {
             return Vec::new();
@@ -5347,15 +5600,31 @@ impl Stylesheet {
         let own = pseudo.is_none().then_some(node);
         let mut animation_builder = AnimationBuilder::default();
         let mut base_values = BTreeMap::new();
-        // declarations apply in cascade order, so a later shorthand overrides an earlier
-        // longhand and the reverse; color comes first for currentColor
-        let mut values = cascaded
-            .iter()
-            .filter(|(property, _)| !property.starts_with("--"))
-            .collect::<Vec<_>>();
-        let has_animation = values
-            .iter()
-            .any(|(property, _)| *property == "animation" || *property == "animation-name");
+        // declarations apply in cascade order, with writing-mode/direction and color resolved first
+        let mut values: Vec<(u8, Specificity, usize, &str, &str)> =
+            Vec::with_capacity(cascaded.len());
+        let mut has_animation = false;
+        let mut all_index = None;
+        for (property, (rank, order, value)) in cascaded.iter() {
+            let prop = property.as_str();
+            if prop.starts_with("--") {
+                continue;
+            }
+            let priority = match prop {
+                "writing-mode" | "direction" | "text-orientation" => 0,
+                "color" => 1,
+                "animation" | "animation-name" => {
+                    has_animation = true;
+                    2
+                }
+                "all" => {
+                    all_index = Some(values.len());
+                    2
+                }
+                _ => 2,
+            };
+            values.push((priority, *rank, *order, prop, value.as_str()));
+        }
         let needs_base = !state.reduced_motion && has_animation;
         let inherited = style;
         let initial = || {
@@ -5368,8 +5637,8 @@ impl Stylesheet {
             )
         };
         // all resets every declaration beneath it, so only those that outrank it remain
-        if let Some(index) = values.iter().position(|(property, _)| *property == "all") {
-            let (_, &(rank, order, ref value)) = values.swap_remove(index);
+        if let Some(index) = all_index {
+            let (_, rank, order, _, value) = values.swap_remove(index);
             style = match css_wide_keyword(value) {
                 Some("initial") => initial(),
                 Some(_) => Style::default_for(
@@ -5381,14 +5650,14 @@ impl Stylesheet {
                 ),
                 None => style,
             };
-            values.retain(|(_, (other_rank, other_order, _))| {
-                (*other_rank, *other_order) > (rank, order)
+            values.retain(|&(_, other_rank, other_order, _, _)| {
+                (other_rank, other_order) > (rank, order)
             });
         }
-        values.sort_unstable_by_key(|(property, (rank, order, _))| {
-            (*property != "color", *rank, *order)
-        });
-        for (property, (_, _, value)) in values {
+        if values.len() > 1 {
+            values.sort_unstable_by_key(|&(priority, rank, order, _, _)| (priority, rank, order));
+        }
+        for (_, _, _, property, value) in values {
             let Some(value) = resolve_custom_value(value, custom_properties) else {
                 continue;
             };
@@ -5421,12 +5690,11 @@ impl Stylesheet {
             }
             apply_declaration(&mut style, property, &value);
             if needs_base {
-                if let Some(expanded) = expand_shorthand_entries(property, &value) {
-                    for (longhand, part) in expanded {
-                        base_values.insert(longhand.to_string(), part);
-                    }
+                for (longhand, part) in
+                    expand_declaration_for_motion(property, &value, style.writing_mode, style.rtl)
+                {
+                    base_values.insert(longhand, part);
                 }
-                base_values.insert(property.clone(), value.into_owned());
             }
         }
         // a running transition replaces the declared value while it is in flight
@@ -5485,7 +5753,13 @@ impl Stylesheet {
                 );
                 note_animation_wake(delay);
             }
-            for (property, value) in self.animated_values(&animation, now, &base_values) {
+            for (property, value) in self.animated_values_for(
+                &animation,
+                now,
+                &base_values,
+                style.writing_mode,
+                style.rtl,
+            ) {
                 let Some(value) = resolve_custom_value(&value, custom_properties) else {
                     continue;
                 };
@@ -5717,12 +5991,221 @@ impl Stylesheet {
     // the kept cascade of an element, which stays the same object while nothing a selector
     // reads of it has changed, so a caller can tell an unchanged element by it
     pub(crate) fn cascade_identity(&self, context: StyleContext<'_>) -> CascadeIdentity {
-        CascadeIdentity(self.cascaded_values(
+        let cascade = self.cascaded_values(
             context.document,
             context.node,
             context.pseudo,
             context.state,
-        ))
+        );
+        let (mode, rtl) =
+            self.resolve_writing_context(context.document, context.node, context.state, &cascade);
+        let has_logical = (self.has_logical_properties
+            || context
+                .document
+                .element(context.node)
+                .is_some_and(|element| element.attr("style").is_some()))
+            && cascade.keys().any(|property| {
+                let p = property.as_str();
+                logical_corner_index(p, mode, rtl).is_some()
+                    || map_logical_single(p, mode, rtl).is_some()
+                    || map_logical_pair(p, mode, rtl).is_some()
+            });
+        CascadeIdentity(cascade, mode, rtl, has_logical)
+    }
+
+    fn resolve_writing_context(
+        &self,
+        document: &Document,
+        node: NodeId,
+        state: &StyleState,
+        self_cascade: &Cascade,
+    ) -> (WritingMode, bool) {
+        type ContextStamp = (u64, u64, u64, u8, Option<NodeId>, u32, u32, ColorScheme);
+        struct WritingContextCache {
+            stamp: ContextStamp,
+            entries: HashMap<NodeId, (WritingMode, bool)>,
+        }
+        thread_local! {
+            static WRITING_CONTEXTS: RefCell<WritingContextCache> = RefCell::new(WritingContextCache {
+                stamp: (0, 0, 0, 0, None, 0, 0, ColorScheme::Light),
+                entries: HashMap::default(),
+            });
+        }
+        fn apply_cascade(
+            cascade: &Cascade,
+            document: &Document,
+            node: NodeId,
+            state: &StyleState,
+            mode: &mut Option<WritingMode>,
+            rtl: &mut Option<bool>,
+        ) {
+            let wm_raw = mode
+                .is_none()
+                .then(|| cascade.get("writing-mode").map(|(_, _, raw)| raw.as_str()))
+                .flatten();
+            let dir_raw = rtl
+                .is_none()
+                .then(|| cascade.get("direction").map(|(_, _, raw)| raw.as_str()))
+                .flatten();
+            if wm_raw.is_none() && dir_raw.is_none() {
+                return;
+            }
+            let props = inherited_custom_properties(state, document, node);
+            let resolve_val = |raw: &str| -> Option<String> {
+                match props {
+                    Some(map) => resolve_custom_value(raw, map).map(Cow::into_owned),
+                    None => {
+                        let empty = BTreeMap::new();
+                        resolve_custom_value(raw, &empty).map(Cow::into_owned)
+                    }
+                }
+            };
+            if let Some(raw) = wm_raw
+                && let Some(val) = resolve_val(raw)
+            {
+                if css_wide_keyword(&val).is_some_and(|keyword| keyword == "initial") {
+                    *mode = Some(WritingMode::HorizontalTb);
+                } else if let Some(parsed) = WritingMode::parse(&val) {
+                    *mode = Some(parsed);
+                }
+            }
+            if let Some(raw) = dir_raw
+                && let Some(val) = resolve_val(raw)
+            {
+                match val.trim().to_ascii_lowercase().as_str() {
+                    "rtl" => *rtl = Some(true),
+                    "ltr" | "initial" => *rtl = Some(false),
+                    _ => {}
+                }
+            }
+        }
+        let use_cache = state.container_sizes.is_empty();
+        let stamp = (
+            document.identity(),
+            document.change_stamp(),
+            self.identity,
+            active_state_flags(state),
+            state.hovered,
+            state.viewport_width.to_bits(),
+            state.viewport_height.to_bits(),
+            state.color_scheme,
+        );
+        if use_cache {
+            let hit = WRITING_CONTEXTS.with(|cache| {
+                let mut cache = cache.borrow_mut();
+                if cache.stamp != stamp {
+                    cache.stamp = stamp;
+                    cache.entries.clear();
+                    return None;
+                }
+                cache.entries.get(&node).copied()
+            });
+            if let Some(cached) = hit {
+                return cached;
+            }
+        }
+        let mut mode: Option<WritingMode> = None;
+        let mut rtl: Option<bool> = None;
+        apply_cascade(self_cascade, document, node, state, &mut mode, &mut rtl);
+        let result = if let (Some(mode), Some(rtl)) = (mode, rtl) {
+            (mode, rtl)
+        } else {
+            let mut current = document.parent_element(node);
+            let writing_buckets = self.writing_mode_index.buckets(None);
+            let active_flags = if writing_buckets.is_some() {
+                stamp.3
+            } else {
+                0
+            };
+            let has_shadow = document.has_shadow_roots();
+            while let Some(ancestor) = current {
+                if mode.is_some() && rtl.is_some() {
+                    break;
+                }
+                if use_cache {
+                    let anc_hit = WRITING_CONTEXTS
+                        .with(|cache| cache.borrow().entries.get(&ancestor).copied());
+                    if let Some((anc_mode, anc_rtl)) = anc_hit {
+                        mode.get_or_insert(anc_mode);
+                        rtl.get_or_insert(anc_rtl);
+                        break;
+                    }
+                }
+                if has_shadow {
+                    let anc_cascade = self.cascaded_values(document, ancestor, None, state);
+                    apply_cascade(&anc_cascade, document, ancestor, state, &mut mode, &mut rtl);
+                    current = document.parent_element(ancestor);
+                    continue;
+                }
+                let Some(element) = document.element(ancestor) else {
+                    current = document.parent_element(ancestor);
+                    continue;
+                };
+                let has_inline_wm = element.attr("style").is_some_and(|inline| {
+                    let bytes = inline.as_bytes();
+                    bytes.windows(9).any(|w| {
+                        w.eq_ignore_ascii_case(b"direction") || w.eq_ignore_ascii_case(b"writing-m")
+                    })
+                });
+                let mut matched_rule = false;
+                if !has_inline_wm && let Some(buckets) = writing_buckets {
+                    let is_root = is_root_element(document, ancestor, state);
+                    let elem_bloom = element.class_bloom();
+                    let ancestors = ancestor_bloom(document, ancestor);
+                    buckets.for_each_candidate(element, is_root, |entry| {
+                        if matched_rule
+                            || !entry.passes_prefilter(elem_bloom, ancestors, active_flags)
+                        {
+                            return;
+                        }
+                        if let Some(rule) = self.rules.get(entry.rule as usize)
+                            && rule.applies(document, ancestor, state)
+                        {
+                            let selector = &rule.selectors[entry.selector_index()];
+                            let hit = if rule.scopes == 0 {
+                                selector.matches_checked(document, ancestor, None, state)
+                            } else {
+                                match_scoped_rule(
+                                    &self.scope_chains[rule.scopes as usize - 1],
+                                    selector,
+                                    document,
+                                    ancestor,
+                                    None,
+                                    state,
+                                )
+                                .is_some()
+                            };
+                            if hit {
+                                matched_rule = true;
+                            }
+                        }
+                    });
+                }
+                if has_inline_wm || matched_rule {
+                    let anc_cascade = self.cascaded_values(document, ancestor, None, state);
+                    apply_cascade(&anc_cascade, document, ancestor, state, &mut mode, &mut rtl);
+                } else if rtl.is_none()
+                    && let Some(dir) = element.attr("dir")
+                {
+                    if dir.eq_ignore_ascii_case("rtl") {
+                        rtl = Some(true);
+                    } else if dir.eq_ignore_ascii_case("ltr") {
+                        rtl = Some(false);
+                    }
+                }
+                current = document.parent_element(ancestor);
+            }
+            (
+                mode.unwrap_or(WritingMode::HorizontalTb),
+                rtl.unwrap_or(false),
+            )
+        };
+        if use_cache {
+            WRITING_CONTEXTS.with(|cache| {
+                cache.borrow_mut().entries.insert(node, result);
+            });
+        }
+        result
     }
     pub(crate) fn declared_values(&self, context: StyleContext<'_>) -> BTreeMap<String, String> {
         let values = self.cascaded_values(
@@ -8496,7 +8979,11 @@ fn parse_attribute_value(source: &str, cursor: &mut usize) -> Result<String, Str
 }
 
 // css fills a missing 0% or 100% keyframe with the element's own value for that property
-fn normalize_keyframe_declarations(declarations: &[Declaration]) -> Vec<Declaration> {
+fn normalize_keyframe_declarations(
+    declarations: &[Declaration],
+    writing_mode: WritingMode,
+    rtl: bool,
+) -> Vec<Declaration> {
     let mut normalized: Vec<Declaration> = Vec::with_capacity(declarations.len());
     let mut put = |property: String, value: String| {
         if let Some(existing) = normalized
@@ -8513,25 +9000,30 @@ fn normalize_keyframe_declarations(declarations: &[Declaration]) -> Vec<Declarat
         }
     };
     for declaration in declarations {
-        if let Some(expanded) = expand_shorthand_entries(&declaration.property, &declaration.value)
-        {
-            for (longhand, value) in expanded {
-                put(longhand.to_string(), value);
-            }
-        } else {
-            put(declaration.property.clone(), declaration.value.clone());
+        for (longhand, value) in expand_declaration_for_motion(
+            &declaration.property,
+            &declaration.value,
+            writing_mode,
+            rtl,
+        ) {
+            put(longhand, value);
         }
     }
     normalized
 }
 
-fn with_synthesized_endpoints(keyframes: &Keyframes, base: &BTreeMap<String, String>) -> Keyframes {
+fn with_synthesized_endpoints(
+    keyframes: &Keyframes,
+    base: &BTreeMap<String, String>,
+    writing_mode: WritingMode,
+    rtl: bool,
+) -> Keyframes {
     let mut stops: Vec<KeyframeStop> = keyframes
         .stops
         .iter()
         .map(|stop| KeyframeStop {
             progress: stop.progress,
-            declarations: normalize_keyframe_declarations(&stop.declarations),
+            declarations: normalize_keyframe_declarations(&stop.declarations, writing_mode, rtl),
         })
         .collect();
     let animated: Vec<String> = {
@@ -8671,19 +9163,23 @@ fn add_lengths(left: Length, right: Length) -> Option<Length> {
 // transition: <property> <duration> [timing] [delay], repeated for each comma separated entry
 #[derive(Clone, Copy, Debug)]
 struct ParsedTransitionItem {
-    property: Option<AnimatableProperty>,
+    properties: [Option<AnimatableProperty>; 2],
     duration: u64,
     delay: u64,
     timing: Timing,
 }
 
-fn parse_transition_shorthand_items(value: &str) -> Vec<ParsedTransitionItem> {
+fn parse_transition_shorthand_items(
+    value: &str,
+    mode: WritingMode,
+    rtl: bool,
+) -> Vec<ParsedTransitionItem> {
     if value.trim().eq_ignore_ascii_case("none") {
         return Vec::new();
     }
     let mut items = Vec::new();
     for entry in split_top_level(value) {
-        let mut property: Option<Option<AnimatableProperty>> = None;
+        let mut properties: Option<[Option<AnimatableProperty>; 2]> = None;
         let mut durations = Vec::new();
         let mut timing = Timing::EASE;
         for token in split_words(entry) {
@@ -8695,17 +9191,17 @@ fn parse_transition_shorthand_items(value: &str) -> Vec<ParsedTransitionItem> {
             } else if matches!(lowered.as_str(), "normal" | "allow-discrete") {
                 continue;
             } else if lowered == "none" {
-                property = Some(None);
-            } else if let Some(parsed) = AnimatableProperty::parse(&lowered) {
-                property = Some(Some(parsed));
-            } else if property.is_none() {
-                property = Some(None);
+                properties = Some([None, None]);
+            } else if let Some(resolved) = resolve_transition_targets(&lowered, mode, rtl) {
+                properties = Some(resolved);
+            } else if properties.is_none() {
+                properties = Some([None, None]);
             }
         }
         // a missing property means all, as the shorthand's initial value does
-        let property = property.unwrap_or(Some(AnimatableProperty::All));
+        let properties = properties.unwrap_or([Some(AnimatableProperty::All), None]);
         items.push(ParsedTransitionItem {
-            property,
+            properties,
             duration: durations.first().copied().unwrap_or(0),
             delay: durations.get(1).copied().unwrap_or(0),
             timing,
@@ -8718,23 +9214,22 @@ fn parse_transition_shorthand_items(value: &str) -> Vec<ParsedTransitionItem> {
 fn parse_transitions(value: &str) -> [Option<Transition>; MAX_TRANSITIONS] {
     let mut transitions = [None; MAX_TRANSITIONS];
     let mut next = 0;
-    for item in parse_transition_shorthand_items(value) {
-        let Some(property) = item.property else {
-            continue;
-        };
+    for item in parse_transition_shorthand_items(value, WritingMode::HorizontalTb, false) {
         if item.duration == 0 && item.delay == 0 {
             continue;
         }
-        if next >= transitions.len() {
-            break;
+        for property in item.properties.into_iter().flatten() {
+            if next >= transitions.len() {
+                break;
+            }
+            transitions[next] = Some(Transition {
+                property,
+                duration: item.duration,
+                delay: item.delay,
+                timing: item.timing,
+            });
+            next += 1;
         }
-        transitions[next] = Some(Transition {
-            property,
-            duration: item.duration,
-            delay: item.delay,
-            timing: item.timing,
-        });
-        next += 1;
     }
     transitions
 }
@@ -9836,6 +10331,8 @@ fn reset_inherited_property(style: &mut Style, from: &Style, property: &str) -> 
         "word-break" => style.word_break = from.word_break,
         "overflow-wrap" | "word-wrap" => style.overflow_wrap = from.overflow_wrap,
         "direction" => style.rtl = from.rtl,
+        "writing-mode" => style.writing_mode = from.writing_mode,
+        "text-orientation" => style.text_orientation = from.text_orientation,
         _ if crate::svg::PROPERTIES.contains(&property) => {
             crate::svg::reset_property(&mut style.svg, &from.svg, property)
         }
@@ -9845,6 +10342,19 @@ fn reset_inherited_property(style: &mut Style, from: &Style, property: &str) -> 
 }
 
 fn reset_property(style: &mut Style, from: &Style, property: &str) {
+    if let Some(corner) = logical_corner_index(property, style.writing_mode, style.rtl) {
+        style.border_radius[corner] = from.border_radius[corner];
+        return;
+    }
+    if let Some(physical) = map_logical_single(property, style.writing_mode, style.rtl) {
+        reset_property(style, from, physical);
+        return;
+    }
+    if let Some([first, second]) = map_logical_pair(property, style.writing_mode, style.rtl) {
+        reset_property(style, from, first);
+        reset_property(style, from, second);
+        return;
+    }
     let sides = |style: &mut Style, copy: fn(&mut BorderSide, &BorderSide)| {
         for (side, from) in style.border.iter_mut().zip(&from.border) {
             copy(side, from);
@@ -9852,22 +10362,30 @@ fn reset_property(style: &mut Style, from: &Style, property: &str) {
     };
     match property {
         "display" => style.display = from.display,
+        "float" => style.float = from.float,
+        "clear" => style.clear = from.clear,
         "position" => style.position = from.position,
         "z-index" => style.z_index = from.z_index,
         "inset" => style.inset = from.inset,
+        "top" => style.inset.top = from.inset.top,
+        "right" => style.inset.right = from.inset.right,
+        "bottom" => style.inset.bottom = from.inset.bottom,
+        "left" => style.inset.left = from.inset.left,
         "overflow" => {
             style.overflow = from.overflow;
             style.overflow_x = from.overflow_x;
             style.overflow_y = from.overflow_y;
         }
+        "overflow-x" => style.overflow_x = from.overflow_x,
+        "overflow-y" => style.overflow_y = from.overflow_y,
         "content-visibility" => style.content_visibility = from.content_visibility,
         "contain-intrinsic-size" => style.contain_intrinsic = from.contain_intrinsic,
-        "contain-intrinsic-width" | "contain-intrinsic-inline-size" => {
+        "contain-intrinsic-width" => {
             let mut axes = style.contain_intrinsic_axes();
             axes[0] = from.contain_intrinsic_axes()[0];
             style.contain_intrinsic = ContainIntrinsicSize::intern(axes);
         }
-        "contain-intrinsic-height" | "contain-intrinsic-block-size" => {
+        "contain-intrinsic-height" => {
             let mut axes = style.contain_intrinsic_axes();
             axes[1] = from.contain_intrinsic_axes()[1];
             style.contain_intrinsic = ContainIntrinsicSize::intern(axes);
@@ -9886,7 +10404,15 @@ fn reset_property(style: &mut Style, from: &Style, property: &str) {
         "max-height" => style.max_height = from.max_height,
         "box-sizing" => style.box_sizing = from.box_sizing,
         "margin" => style.margin = from.margin,
+        "margin-top" => style.margin.top = from.margin.top,
+        "margin-right" => style.margin.right = from.margin.right,
+        "margin-bottom" => style.margin.bottom = from.margin.bottom,
+        "margin-left" => style.margin.left = from.margin.left,
         "padding" => style.padding = from.padding,
+        "padding-top" => style.padding.top = from.padding.top,
+        "padding-right" => style.padding.right = from.padding.right,
+        "padding-bottom" => style.padding.bottom = from.padding.bottom,
+        "padding-left" => style.padding.left = from.padding.left,
         "background" => {
             style.background = from.background;
             style.backgrounds = from.backgrounds;
@@ -9898,7 +10424,27 @@ fn reset_property(style: &mut Style, from: &Style, property: &str) {
         "border-color" => sides(style, |side, from| side.color = from.color),
         "border-width" => sides(style, |side, from| side.width = from.width),
         "border-style" => sides(style, |side, from| side.style = from.style),
+        "border-top" => style.border[0] = from.border[0],
+        "border-right" => style.border[1] = from.border[1],
+        "border-bottom" => style.border[2] = from.border[2],
+        "border-left" => style.border[3] = from.border[3],
+        "border-top-width" => style.border[0].width = from.border[0].width,
+        "border-right-width" => style.border[1].width = from.border[1].width,
+        "border-bottom-width" => style.border[2].width = from.border[2].width,
+        "border-left-width" => style.border[3].width = from.border[3].width,
+        "border-top-style" => style.border[0].style = from.border[0].style,
+        "border-right-style" => style.border[1].style = from.border[1].style,
+        "border-bottom-style" => style.border[2].style = from.border[2].style,
+        "border-left-style" => style.border[3].style = from.border[3].style,
+        "border-top-color" => style.border[0].color = from.border[0].color,
+        "border-right-color" => style.border[1].color = from.border[1].color,
+        "border-bottom-color" => style.border[2].color = from.border[2].color,
+        "border-left-color" => style.border[3].color = from.border[3].color,
         "border-radius" => style.border_radius = from.border_radius,
+        "border-top-left-radius" => style.border_radius[0] = from.border_radius[0],
+        "border-top-right-radius" => style.border_radius[1] = from.border_radius[1],
+        "border-bottom-right-radius" => style.border_radius[2] = from.border_radius[2],
+        "border-bottom-left-radius" => style.border_radius[3] = from.border_radius[3],
         "outline" => style.outline = from.outline,
         "box-shadow" => style.shadows = from.shadows,
         "filter" => {
@@ -10233,6 +10779,62 @@ const SUPPORTED_PROPERTIES: &[&str] = &[
     "contain-intrinsic-height",
     "contain-intrinsic-inline-size",
     "contain-intrinsic-block-size",
+    "writing-mode",
+    "text-orientation",
+    "inline-size",
+    "block-size",
+    "min-inline-size",
+    "max-inline-size",
+    "min-block-size",
+    "max-block-size",
+    "margin-inline",
+    "margin-inline-start",
+    "margin-inline-end",
+    "margin-block",
+    "margin-block-start",
+    "margin-block-end",
+    "padding-inline",
+    "padding-inline-start",
+    "padding-inline-end",
+    "padding-block",
+    "padding-block-start",
+    "padding-block-end",
+    "inset-inline",
+    "inset-inline-start",
+    "inset-inline-end",
+    "inset-block",
+    "inset-block-start",
+    "inset-block-end",
+    "border-inline",
+    "border-inline-width",
+    "border-inline-style",
+    "border-inline-color",
+    "border-inline-start",
+    "border-inline-start-width",
+    "border-inline-start-style",
+    "border-inline-start-color",
+    "border-inline-end",
+    "border-inline-end-width",
+    "border-inline-end-style",
+    "border-inline-end-color",
+    "border-block",
+    "border-block-width",
+    "border-block-style",
+    "border-block-color",
+    "border-block-start",
+    "border-block-start-width",
+    "border-block-start-style",
+    "border-block-start-color",
+    "border-block-end",
+    "border-block-end-width",
+    "border-block-end-style",
+    "border-block-end-color",
+    "border-start-start-radius",
+    "border-start-end-radius",
+    "border-end-start-radius",
+    "border-end-end-radius",
+    "overflow-inline",
+    "overflow-block",
     "width",
     "z-index",
 ];
@@ -10334,11 +10936,35 @@ fn numeric_grammar_accepts(property: &str, value: &str) -> Option<bool> {
             ],
             true,
         ),
-        "margin-top" | "margin-right" | "margin-bottom" | "margin-left" | "top" | "right"
-        | "bottom" | "left" | "inset-block-start" | "inset-block-end" | "inset-inline-start"
+        "margin-top"
+        | "margin-right"
+        | "margin-bottom"
+        | "margin-left"
+        | "margin-inline-start"
+        | "margin-inline-end"
+        | "margin-block-start"
+        | "margin-block-end"
+        | "top"
+        | "right"
+        | "bottom"
+        | "left"
+        | "inset-block-start"
+        | "inset-block-end"
+        | "inset-inline-start"
         | "inset-inline-end" => sides(1, &["auto"], true),
+        "margin-inline" | "margin-block" | "inset-inline" | "inset-block" => {
+            sides(2, &["auto"], true)
+        }
         "margin" | "inset" => sides(4, &["auto"], true),
-        "padding-top" | "padding-right" | "padding-bottom" | "padding-left" => sides(1, &[], true),
+        "padding-top"
+        | "padding-right"
+        | "padding-bottom"
+        | "padding-left"
+        | "padding-inline-start"
+        | "padding-inline-end"
+        | "padding-block-start"
+        | "padding-block-end" => sides(1, &[], true),
+        "padding-inline" | "padding-block" => sides(2, &[], true),
         "padding" => sides(4, &[], true),
         "gap" => sides(2, &["normal"], true),
         "row-gap" | "column-gap" => sides(1, &["normal"], true),
@@ -10373,10 +10999,15 @@ fn numeric_grammar_accepts(property: &str, value: &str) -> Option<bool> {
             true,
         ),
         "border-width" => sides(4, &border, false),
+        "border-inline-width" | "border-block-width" => sides(2, &border, false),
         "border-top-width"
         | "border-right-width"
         | "border-bottom-width"
         | "border-left-width"
+        | "border-inline-start-width"
+        | "border-inline-end-width"
+        | "border-block-start-width"
+        | "border-block-end-width"
         | "outline-width" => sides(1, &border, false),
         "opacity" | "fill-opacity" | "stroke-opacity" => match &tokens[..] {
             [token] => {
@@ -10495,6 +11126,18 @@ pub(crate) fn supports_declaration(property: &str, value: &str) -> bool {
                 || lower.contains("var(")
                 || lower == "none"
                 || parse_perspective_px(&lower).is_some()
+        }
+        "writing-mode" => {
+            let lower = value.trim().to_ascii_lowercase();
+            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
+                || lower.contains("var(")
+                || WritingMode::parse(&lower).is_some()
+        }
+        "text-orientation" => {
+            let lower = value.trim().to_ascii_lowercase();
+            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
+                || lower.contains("var(")
+                || TextOrientation::parse(&lower).is_some()
         }
         _ => true,
     }
@@ -10806,15 +11449,43 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
         }
         "float" => {
             style.float = match ascii_lower(value).as_ref() {
-                "left" | "inline-start" => Float::Left,
-                "right" | "inline-end" => Float::Right,
+                "left" => Float::Left,
+                "right" => Float::Right,
+                "inline-start" => {
+                    if style.rtl {
+                        Float::Right
+                    } else {
+                        Float::Left
+                    }
+                }
+                "inline-end" => {
+                    if style.rtl {
+                        Float::Left
+                    } else {
+                        Float::Right
+                    }
+                }
                 _ => Float::None,
             };
         }
         "clear" => {
             style.clear = match ascii_lower(value).as_ref() {
-                "left" | "inline-start" => Clear::Left,
-                "right" | "inline-end" => Clear::Right,
+                "left" => Clear::Left,
+                "right" => Clear::Right,
+                "inline-start" => {
+                    if style.rtl {
+                        Clear::Right
+                    } else {
+                        Clear::Left
+                    }
+                }
+                "inline-end" => {
+                    if style.rtl {
+                        Clear::Left
+                    } else {
+                        Clear::Right
+                    }
+                }
                 "both" => Clear::Both,
                 _ => Clear::None,
             };
@@ -10870,14 +11541,14 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
                 style.contain_intrinsic = ContainIntrinsicSize::intern(pair);
             }
         }
-        "contain-intrinsic-width" | "contain-intrinsic-inline-size" => {
+        "contain-intrinsic-width" => {
             if let Some(axis) = parse_contain_intrinsic_one(value) {
                 let mut axes = style.contain_intrinsic_axes();
                 axes[0] = axis;
                 style.contain_intrinsic = ContainIntrinsicSize::intern(axes);
             }
         }
-        "contain-intrinsic-height" | "contain-intrinsic-block-size" => {
+        "contain-intrinsic-height" => {
             if let Some(axis) = parse_contain_intrinsic_one(value) {
                 let mut axes = style.contain_intrinsic_axes();
                 axes[1] = axis;
@@ -10930,6 +11601,16 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
             "ltr" => style.rtl = false,
             _ => {}
         },
+        "writing-mode" => {
+            if let Some(mode) = WritingMode::parse(value) {
+                style.writing_mode = mode;
+            }
+        }
+        "text-orientation" => {
+            if let Some(orientation) = TextOrientation::parse(value) {
+                style.text_orientation = orientation;
+            }
+        }
         "white-space" => {
             let (collapse, wrap) = match value.trim().to_ascii_lowercase().as_str() {
                 "normal" => (SpaceCollapse::Collapse, true),
@@ -11572,7 +12253,41 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
             crate::svg::apply_property(&mut style.svg, property, value, current);
         }
         _ => {
-            crate::border::apply(style, property, value, &parse_color);
+            if crate::border::apply(style, property, value, &parse_color) {
+                return;
+            }
+            apply_logical_declaration(style, property, value);
+        }
+    }
+}
+
+#[inline(never)]
+fn apply_logical_declaration(style: &mut Style, property: &str, value: &str) {
+    if let Some(corner) = logical_corner_index(property, style.writing_mode, style.rtl) {
+        crate::border::apply_logical_corner(style, corner, value, style.writing_mode.is_vertical());
+        return;
+    }
+    if let Some(physical) = map_logical_single(property, style.writing_mode, style.rtl) {
+        apply_declaration(style, physical, value);
+        return;
+    }
+    if let Some([first, second]) = map_logical_pair(property, style.writing_mode, style.rtl) {
+        if matches!(property, "border-inline" | "border-block") {
+            apply_declaration(style, first, value);
+            apply_declaration(style, second, value);
+        } else {
+            let words = split_words(value);
+            match words.as_slice() {
+                [both] => {
+                    apply_declaration(style, first, both);
+                    apply_declaration(style, second, both);
+                }
+                [start, end] => {
+                    apply_declaration(style, first, start);
+                    apply_declaration(style, second, end);
+                }
+                _ => {}
+            }
         }
     }
 }
@@ -12324,10 +13039,13 @@ fn is_border_width_word(word: &str) -> bool {
 fn extract_border_side_parts(value: &str) -> Option<(String, String)> {
     let mut width: Option<String> = None;
     let mut color: Option<String> = None;
+    let mut visible_style = false;
     let mut seen_any = false;
     for word in split_words(value) {
         seen_any = true;
         if is_border_style_word(word) {
+            visible_style =
+                !word.eq_ignore_ascii_case("none") && !word.eq_ignore_ascii_case("hidden");
             continue;
         }
         if is_border_width_word(word) {
@@ -12341,8 +13059,13 @@ fn extract_border_side_parts(value: &str) -> Option<(String, String)> {
     if !seen_any {
         return None;
     }
+    let resolved_width = if visible_style {
+        width.unwrap_or_else(|| "3px".to_string())
+    } else {
+        "0px".to_string()
+    };
     Some((
-        width.unwrap_or_else(|| "3px".to_string()),
+        resolved_width,
         color.unwrap_or_else(|| "currentcolor".to_string()),
     ))
 }
@@ -12381,7 +13104,7 @@ fn extract_flex_parts(value: &str) -> Option<(String, String, String)> {
     }
     let mut numbers = Vec::new();
     let mut basis: Option<&str> = None;
-    for word in value.split_ascii_whitespace() {
+    for word in split_words(value) {
         if let Some(number) = parse_number(word) {
             numbers.push(number);
         } else if word.eq_ignore_ascii_case("content") {
@@ -12711,7 +13434,527 @@ fn extract_longhand_from_shorthand(shorthand: &str, value: &str, longhand: &str)
     }
 }
 
-fn parse_transition_property_list(value: &str) -> Vec<Option<AnimatableProperty>> {
+const MARGIN_SIDES: [&str; 4] = ["margin-top", "margin-right", "margin-bottom", "margin-left"];
+const PADDING_SIDES: [&str; 4] = [
+    "padding-top",
+    "padding-right",
+    "padding-bottom",
+    "padding-left",
+];
+const INSET_SIDES: [&str; 4] = ["top", "right", "bottom", "left"];
+const BORDER_SIDES: [&str; 4] = ["border-top", "border-right", "border-bottom", "border-left"];
+const BORDER_WIDTH_SIDES: [&str; 4] = [
+    "border-top-width",
+    "border-right-width",
+    "border-bottom-width",
+    "border-left-width",
+];
+const BORDER_STYLE_SIDES: [&str; 4] = [
+    "border-top-style",
+    "border-right-style",
+    "border-bottom-style",
+    "border-left-style",
+];
+const BORDER_COLOR_SIDES: [&str; 4] = [
+    "border-top-color",
+    "border-right-color",
+    "border-bottom-color",
+    "border-left-color",
+];
+const BORDER_CORNER_PROPS: [&str; 4] = [
+    "border-top-left-radius",
+    "border-top-right-radius",
+    "border-bottom-right-radius",
+    "border-bottom-left-radius",
+];
+const BORDER_CORNER_ANIM: [AnimatableProperty; 4] = [
+    AnimatableProperty::BorderTopLeftRadius,
+    AnimatableProperty::BorderTopRightRadius,
+    AnimatableProperty::BorderBottomRightRadius,
+    AnimatableProperty::BorderBottomLeftRadius,
+];
+
+fn logical_corner_index(property: &str, mode: WritingMode, rtl: bool) -> Option<usize> {
+    match property {
+        "border-start-start-radius" => Some(mode.corner_index(rtl, false, false)),
+        "border-start-end-radius" => Some(mode.corner_index(rtl, false, true)),
+        "border-end-start-radius" => Some(mode.corner_index(rtl, true, false)),
+        "border-end-end-radius" => Some(mode.corner_index(rtl, true, true)),
+        _ => None,
+    }
+}
+
+fn map_logical_single(property: &str, mode: WritingMode, rtl: bool) -> Option<&'static str> {
+    let vertical = mode.is_vertical();
+    let is = mode.inline_start_side(rtl);
+    let ie = mode.inline_end_side(rtl);
+    let bs = mode.block_start_side();
+    let be = mode.block_end_side();
+    Some(match property {
+        "inline-size" => {
+            if vertical {
+                "height"
+            } else {
+                "width"
+            }
+        }
+        "block-size" => {
+            if vertical {
+                "width"
+            } else {
+                "height"
+            }
+        }
+        "min-inline-size" => {
+            if vertical {
+                "min-height"
+            } else {
+                "min-width"
+            }
+        }
+        "max-inline-size" => {
+            if vertical {
+                "max-height"
+            } else {
+                "max-width"
+            }
+        }
+        "min-block-size" => {
+            if vertical {
+                "min-width"
+            } else {
+                "min-height"
+            }
+        }
+        "max-block-size" => {
+            if vertical {
+                "max-width"
+            } else {
+                "max-height"
+            }
+        }
+        "contain-intrinsic-inline-size" => {
+            if vertical {
+                "contain-intrinsic-height"
+            } else {
+                "contain-intrinsic-width"
+            }
+        }
+        "contain-intrinsic-block-size" => {
+            if vertical {
+                "contain-intrinsic-width"
+            } else {
+                "contain-intrinsic-height"
+            }
+        }
+        "overflow-inline" => {
+            if vertical {
+                "overflow-y"
+            } else {
+                "overflow-x"
+            }
+        }
+        "overflow-block" => {
+            if vertical {
+                "overflow-x"
+            } else {
+                "overflow-y"
+            }
+        }
+        "margin-inline-start" => MARGIN_SIDES[is],
+        "margin-inline-end" => MARGIN_SIDES[ie],
+        "margin-block-start" => MARGIN_SIDES[bs],
+        "margin-block-end" => MARGIN_SIDES[be],
+        "padding-inline-start" => PADDING_SIDES[is],
+        "padding-inline-end" => PADDING_SIDES[ie],
+        "padding-block-start" => PADDING_SIDES[bs],
+        "padding-block-end" => PADDING_SIDES[be],
+        "inset-inline-start" => INSET_SIDES[is],
+        "inset-inline-end" => INSET_SIDES[ie],
+        "inset-block-start" => INSET_SIDES[bs],
+        "inset-block-end" => INSET_SIDES[be],
+        "border-inline-start" => BORDER_SIDES[is],
+        "border-inline-end" => BORDER_SIDES[ie],
+        "border-block-start" => BORDER_SIDES[bs],
+        "border-block-end" => BORDER_SIDES[be],
+        "border-inline-start-width" => BORDER_WIDTH_SIDES[is],
+        "border-inline-end-width" => BORDER_WIDTH_SIDES[ie],
+        "border-block-start-width" => BORDER_WIDTH_SIDES[bs],
+        "border-block-end-width" => BORDER_WIDTH_SIDES[be],
+        "border-inline-start-style" => BORDER_STYLE_SIDES[is],
+        "border-inline-end-style" => BORDER_STYLE_SIDES[ie],
+        "border-block-start-style" => BORDER_STYLE_SIDES[bs],
+        "border-block-end-style" => BORDER_STYLE_SIDES[be],
+        "border-inline-start-color" => BORDER_COLOR_SIDES[is],
+        "border-inline-end-color" => BORDER_COLOR_SIDES[ie],
+        "border-block-start-color" => BORDER_COLOR_SIDES[bs],
+        "border-block-end-color" => BORDER_COLOR_SIDES[be],
+        _ => return None,
+    })
+}
+
+fn map_logical_pair(property: &str, mode: WritingMode, rtl: bool) -> Option<[&'static str; 2]> {
+    let is = mode.inline_start_side(rtl);
+    let ie = mode.inline_end_side(rtl);
+    let bs = mode.block_start_side();
+    let be = mode.block_end_side();
+    Some(match property {
+        "margin-inline" => [MARGIN_SIDES[is], MARGIN_SIDES[ie]],
+        "margin-block" => [MARGIN_SIDES[bs], MARGIN_SIDES[be]],
+        "padding-inline" => [PADDING_SIDES[is], PADDING_SIDES[ie]],
+        "padding-block" => [PADDING_SIDES[bs], PADDING_SIDES[be]],
+        "inset-inline" => [INSET_SIDES[is], INSET_SIDES[ie]],
+        "inset-block" => [INSET_SIDES[bs], INSET_SIDES[be]],
+        "border-inline" => [BORDER_SIDES[is], BORDER_SIDES[ie]],
+        "border-block" => [BORDER_SIDES[bs], BORDER_SIDES[be]],
+        "border-inline-width" => [BORDER_WIDTH_SIDES[is], BORDER_WIDTH_SIDES[ie]],
+        "border-block-width" => [BORDER_WIDTH_SIDES[bs], BORDER_WIDTH_SIDES[be]],
+        "border-inline-style" => [BORDER_STYLE_SIDES[is], BORDER_STYLE_SIDES[ie]],
+        "border-block-style" => [BORDER_STYLE_SIDES[bs], BORDER_STYLE_SIDES[be]],
+        "border-inline-color" => [BORDER_COLOR_SIDES[is], BORDER_COLOR_SIDES[ie]],
+        "border-block-color" => [BORDER_COLOR_SIDES[bs], BORDER_COLOR_SIDES[be]],
+        _ => return None,
+    })
+}
+
+fn expand_declaration_for_motion(
+    property: &str,
+    value: &str,
+    mode: WritingMode,
+    rtl: bool,
+) -> Vec<(String, String)> {
+    if let Some(corner) = logical_corner_index(property, mode, rtl) {
+        let formatted = if mode.is_vertical() {
+            let words = split_words(value);
+            if words.len() == 2 {
+                format!("{} {}", words[1], words[0])
+            } else {
+                value.trim().to_string()
+            }
+        } else {
+            value.trim().to_string()
+        };
+        return vec![(BORDER_CORNER_PROPS[corner].to_string(), formatted)];
+    }
+    if let Some(physical) = map_logical_single(property, mode, rtl) {
+        return expand_declaration_for_motion(physical, value, mode, rtl);
+    }
+    if let Some([first, second]) = map_logical_pair(property, mode, rtl) {
+        let mut out = Vec::new();
+        if matches!(property, "border-inline" | "border-block") {
+            out.extend(expand_declaration_for_motion(first, value, mode, rtl));
+            out.extend(expand_declaration_for_motion(second, value, mode, rtl));
+        } else {
+            let words = split_words(value);
+            if let Some(&start) = words.first() {
+                let end = *words.get(1).unwrap_or(&start);
+                out.extend(expand_declaration_for_motion(first, start, mode, rtl));
+                out.extend(expand_declaration_for_motion(second, end, mode, rtl));
+            }
+        }
+        return out;
+    }
+    if let Some(expanded) = expand_shorthand_entries(property, value) {
+        let mut out: Vec<(String, String)> = expanded
+            .into_iter()
+            .map(|(longhand, part)| (longhand.to_string(), part))
+            .collect();
+        out.push((property.to_string(), value.to_string()));
+        return out;
+    }
+    vec![(property.to_string(), value.to_string())]
+}
+
+fn resolve_transition_targets(
+    name: &str,
+    mode: WritingMode,
+    rtl: bool,
+) -> Option<[Option<AnimatableProperty>; 2]> {
+    if let Some(parsed) = AnimatableProperty::parse(name) {
+        return Some([Some(parsed), None]);
+    }
+    if let Some(corner) = logical_corner_index(name, mode, rtl) {
+        return Some([Some(BORDER_CORNER_ANIM[corner]), None]);
+    }
+    if let Some(physical) = map_logical_single(name, mode, rtl) {
+        return AnimatableProperty::parse(physical).map(|parsed| [Some(parsed), None]);
+    }
+    if let Some([first, second]) = map_logical_pair(name, mode, rtl) {
+        let a = AnimatableProperty::parse(first);
+        let b = AnimatableProperty::parse(second);
+        if a.is_some() || b.is_some() {
+            return Some([a, b]);
+        }
+    }
+    None
+}
+
+// returns (logical_side_name, logical_pair_name) for a physical side index (0=top,1=right,2=bottom,3=left)
+fn logical_axis_for_side(side: usize, mode: WritingMode, rtl: bool) -> (bool, bool) {
+    if side == mode.inline_start_side(rtl) {
+        (true, false)
+    } else if side == mode.inline_end_side(rtl) {
+        (true, true)
+    } else if side == mode.block_start_side() {
+        (false, false)
+    } else {
+        (false, true)
+    }
+}
+
+fn covering_logical_properties(
+    physical: &str,
+    mode: WritingMode,
+    rtl: bool,
+) -> ([&'static str; 4], usize) {
+    let vertical = mode.is_vertical();
+    let mut out = [""; 4];
+    let mut len = 0;
+    let mut push = |name: &'static str| {
+        out[len] = name;
+        len += 1;
+    };
+    match physical {
+        "width" => push(if vertical {
+            "block-size"
+        } else {
+            "inline-size"
+        }),
+        "height" => push(if vertical {
+            "inline-size"
+        } else {
+            "block-size"
+        }),
+        "min-width" => push(if vertical {
+            "min-block-size"
+        } else {
+            "min-inline-size"
+        }),
+        "max-width" => push(if vertical {
+            "max-block-size"
+        } else {
+            "max-inline-size"
+        }),
+        "min-height" => push(if vertical {
+            "min-inline-size"
+        } else {
+            "min-block-size"
+        }),
+        "max-height" => push(if vertical {
+            "max-inline-size"
+        } else {
+            "max-block-size"
+        }),
+        "margin-top" | "margin-right" | "margin-bottom" | "margin-left" => {
+            let side = MARGIN_SIDES
+                .iter()
+                .position(|&s| s == physical)
+                .unwrap_or(0);
+            match logical_axis_for_side(side, mode, rtl) {
+                (true, false) => {
+                    push("margin-inline-start");
+                    push("margin-inline");
+                }
+                (true, true) => {
+                    push("margin-inline-end");
+                    push("margin-inline");
+                }
+                (false, false) => {
+                    push("margin-block-start");
+                    push("margin-block");
+                }
+                (false, true) => {
+                    push("margin-block-end");
+                    push("margin-block");
+                }
+            }
+        }
+        "padding-top" | "padding-right" | "padding-bottom" | "padding-left" => {
+            let side = PADDING_SIDES
+                .iter()
+                .position(|&s| s == physical)
+                .unwrap_or(0);
+            match logical_axis_for_side(side, mode, rtl) {
+                (true, false) => {
+                    push("padding-inline-start");
+                    push("padding-inline");
+                }
+                (true, true) => {
+                    push("padding-inline-end");
+                    push("padding-inline");
+                }
+                (false, false) => {
+                    push("padding-block-start");
+                    push("padding-block");
+                }
+                (false, true) => {
+                    push("padding-block-end");
+                    push("padding-block");
+                }
+            }
+        }
+        "top" | "right" | "bottom" | "left" => {
+            let side = INSET_SIDES.iter().position(|&s| s == physical).unwrap_or(0);
+            match logical_axis_for_side(side, mode, rtl) {
+                (true, false) => {
+                    push("inset-inline-start");
+                    push("inset-inline");
+                }
+                (true, true) => {
+                    push("inset-inline-end");
+                    push("inset-inline");
+                }
+                (false, false) => {
+                    push("inset-block-start");
+                    push("inset-block");
+                }
+                (false, true) => {
+                    push("inset-block-end");
+                    push("inset-block");
+                }
+            }
+        }
+        "border-top-width" | "border-right-width" | "border-bottom-width" | "border-left-width" => {
+            let side = BORDER_WIDTH_SIDES
+                .iter()
+                .position(|&s| s == physical)
+                .unwrap_or(0);
+            match logical_axis_for_side(side, mode, rtl) {
+                (true, false) => {
+                    push("border-inline-start-width");
+                    push("border-inline-width");
+                    push("border-inline-start");
+                    push("border-inline");
+                }
+                (true, true) => {
+                    push("border-inline-end-width");
+                    push("border-inline-width");
+                    push("border-inline-end");
+                    push("border-inline");
+                }
+                (false, false) => {
+                    push("border-block-start-width");
+                    push("border-block-width");
+                    push("border-block-start");
+                    push("border-block");
+                }
+                (false, true) => {
+                    push("border-block-end-width");
+                    push("border-block-width");
+                    push("border-block-end");
+                    push("border-block");
+                }
+            }
+        }
+        "border-top-color" | "border-right-color" | "border-bottom-color" | "border-left-color" => {
+            let side = BORDER_COLOR_SIDES
+                .iter()
+                .position(|&s| s == physical)
+                .unwrap_or(0);
+            match logical_axis_for_side(side, mode, rtl) {
+                (true, false) => {
+                    push("border-inline-start-color");
+                    push("border-inline-color");
+                    push("border-inline-start");
+                    push("border-inline");
+                }
+                (true, true) => {
+                    push("border-inline-end-color");
+                    push("border-inline-color");
+                    push("border-inline-end");
+                    push("border-inline");
+                }
+                (false, false) => {
+                    push("border-block-start-color");
+                    push("border-block-color");
+                    push("border-block-start");
+                    push("border-block");
+                }
+                (false, true) => {
+                    push("border-block-end-color");
+                    push("border-block-color");
+                    push("border-block-end");
+                    push("border-block");
+                }
+            }
+        }
+        "border-top-left-radius"
+        | "border-top-right-radius"
+        | "border-bottom-right-radius"
+        | "border-bottom-left-radius" => {
+            let target = BORDER_CORNER_PROPS
+                .iter()
+                .position(|&s| s == physical)
+                .unwrap_or(0);
+            for (name, block_end, inline_end) in [
+                ("border-start-start-radius", false, false),
+                ("border-start-end-radius", false, true),
+                ("border-end-start-radius", true, false),
+                ("border-end-end-radius", true, true),
+            ] {
+                if mode.corner_index(rtl, block_end, inline_end) == target {
+                    push(name);
+                    break;
+                }
+            }
+        }
+        _ => {}
+    }
+    (out, len)
+}
+
+fn extract_longhand_from_logical(
+    winner: &str,
+    value: &str,
+    physical: &str,
+    mode: WritingMode,
+    rtl: bool,
+) -> Option<String> {
+    if logical_corner_index(winner, mode, rtl).is_some() {
+        if mode.is_vertical() {
+            let words = split_words(value);
+            if words.len() == 2 {
+                return Some(format!("{} {}", words[1], words[0]));
+            }
+        }
+        return Some(value.trim().to_string());
+    }
+    if let Some(mapped) = map_logical_single(winner, mode, rtl) {
+        if mapped == physical {
+            if physical.ends_with("-width") {
+                return Some(normalize_border_width_token(value).into_owned());
+            }
+            return Some(value.trim().to_string());
+        }
+        return extract_longhand_from_shorthand(mapped, value, physical);
+    }
+    if let Some([first, second]) = map_logical_pair(winner, mode, rtl) {
+        if matches!(winner, "border-inline" | "border-block") {
+            return extract_longhand_from_shorthand("border", value, physical);
+        }
+        let words = split_words(value);
+        let start = *words.first()?;
+        let end = *words.get(1).unwrap_or(&start);
+        let picked = if physical == first {
+            start
+        } else if physical == second {
+            end
+        } else {
+            return None;
+        };
+        if physical.ends_with("-width") {
+            return Some(normalize_border_width_token(picked).into_owned());
+        }
+        return Some(picked.to_string());
+    }
+    None
+}
+
+fn parse_transition_property_list(
+    value: &str,
+    mode: WritingMode,
+    rtl: bool,
+) -> Vec<[Option<AnimatableProperty>; 2]> {
     let trimmed = value.trim();
     if trimmed.eq_ignore_ascii_case("none") {
         return Vec::new();
@@ -12721,9 +13964,9 @@ fn parse_transition_property_list(value: &str) -> Vec<Option<AnimatableProperty>
         .map(|part| {
             let lowered = part.trim().to_ascii_lowercase();
             if lowered == "none" {
-                None
+                [None, None]
             } else {
-                AnimatableProperty::parse(&lowered)
+                resolve_transition_targets(&lowered, mode, rtl).unwrap_or([None, None])
             }
         })
         .collect()
@@ -12749,7 +13992,10 @@ fn parse_timing_list(value: &str) -> Vec<Timing> {
 // an element without its own entry reads its nearest ancestor's properties
 impl CascadeIdentity {
     pub(crate) fn ptr(&self) -> usize {
-        Rc::as_ptr(&self.0) as usize
+        // cascade pointers are at least 8-byte aligned, so the low 3 bits hold writing-mode and rtl
+        let raw = Rc::as_ptr(&self.0) as usize;
+        debug_assert_eq!(raw & 7, 0);
+        raw | ((self.1 as usize) << 1) | usize::from(self.2)
     }
 
     fn all_cutoff(&self) -> Option<(Specificity, usize)> {
@@ -12794,6 +14040,19 @@ impl CascadeIdentity {
                 best = Some((shorthand, rank, order, value));
             }
         }
+        if self.3 {
+            let (logical_list, logical_len) = covering_logical_properties(property, self.1, self.2);
+            for &logical in &logical_list[..logical_len] {
+                if let Some((rank, order, value)) =
+                    self.raw_entry(logical, cutoff, custom_properties)
+                    && best
+                        .as_ref()
+                        .is_none_or(|(_, br, bo, _)| (rank, order) > (*br, *bo))
+                {
+                    best = Some((logical, rank, order, value));
+                }
+            }
+        }
         let Some((winner, _, _, resolved)) = best else {
             return initial_animatable_value(property).map(Cow::Borrowed);
         };
@@ -12820,7 +14079,9 @@ impl CascadeIdentity {
             }
             return Some(resolved);
         }
-        extract_longhand_from_shorthand(winner, &resolved, property).map(Cow::Owned)
+        extract_longhand_from_shorthand(winner, &resolved, property)
+            .or_else(|| extract_longhand_from_logical(winner, &resolved, property, self.1, self.2))
+            .map(Cow::Owned)
     }
 
     pub(crate) fn transitions(
@@ -12852,22 +14113,22 @@ impl CascadeIdentity {
         }
         let (mut props, mut durations, mut timings, mut delays) = match shorthand {
             Some((_, _, value)) => {
-                let items = parse_transition_shorthand_items(&value);
-                let props = items.iter().map(|item| item.property).collect::<Vec<_>>();
+                let items = parse_transition_shorthand_items(&value, self.1, self.2);
+                let props = items.iter().map(|item| item.properties).collect::<Vec<_>>();
                 let durations = items.iter().map(|item| item.duration).collect::<Vec<_>>();
                 let timings = items.iter().map(|item| item.timing).collect::<Vec<_>>();
                 let delays = items.iter().map(|item| item.delay).collect::<Vec<_>>();
                 (props, durations, timings, delays)
             }
             None => (
-                vec![Some(AnimatableProperty::All)],
+                vec![[Some(AnimatableProperty::All), None]],
                 vec![0],
                 vec![Timing::EASE],
                 vec![0],
             ),
         };
         if let Some((_, _, value)) = prop_entry {
-            props = parse_transition_property_list(&value);
+            props = parse_transition_property_list(&value, self.1, self.2);
         }
         if let Some((_, _, value)) = dur_entry {
             durations = parse_duration_list(&value);
@@ -12887,26 +14148,23 @@ impl CascadeIdentity {
         if delays.is_empty() {
             delays.push(0);
         }
-        let mut collected = Vec::with_capacity(props.len().min(MAX_TRANSITIONS));
-        for (index, property) in props.into_iter().enumerate() {
-            let Some(property) = property else {
-                continue;
-            };
+        let mut collected = Vec::with_capacity(props.len());
+        for (index, targets) in props.into_iter().enumerate() {
             let duration = durations[index % durations.len()];
             let timing = timings[index % timings.len()];
             let delay = delays[index % delays.len()];
-            collected.push(Transition {
-                property,
-                duration,
-                delay,
-                timing,
-            });
-            if collected.len() >= MAX_TRANSITIONS {
-                break;
+            for property in targets.into_iter().flatten() {
+                collected.push(Transition {
+                    property,
+                    duration,
+                    delay,
+                    timing,
+                });
             }
         }
-        // reverse so the last matching css transition entry wins in sample_transitions
+        // reverse before truncating so the last matching css transition entries win
         collected.reverse();
+        collected.truncate(MAX_TRANSITIONS);
         let mut out = [None; MAX_TRANSITIONS];
         for (slot, item) in out.iter_mut().zip(collected) {
             *slot = Some(item);
@@ -13647,7 +14905,7 @@ fn parse_flex_shorthand(value: &str) -> Option<(f32, f32, Length)> {
     }
     let mut numbers = Vec::new();
     let mut basis = None;
-    for word in value.split_ascii_whitespace() {
+    for word in split_words(value) {
         if let Some(number) = parse_number(word) {
             numbers.push(number);
         } else if word.eq_ignore_ascii_case("content") {
@@ -15742,5 +17000,69 @@ mod tests {
             (list[2].property, list[2].duration, list[2].delay),
             (AnimatableProperty::Margin, 100, 10)
         );
+    }
+
+    #[test]
+    fn border_none_flex_calc_delay_indexing_and_transition_tail_truncation() {
+        let sheet = Stylesheet::parse(
+            "
+            #none { border: none; border-top: hidden; flex: 1 0 calc(50% - 10px); }
+            #delayed { transition-property: width; transition-duration: 0s; transition-delay: 200ms; }
+            #zero { transition-property: width; transition-duration: 0s; transition-delay: 0s; }
+            #many {
+                transition-property: width, height, margin-top, margin-right, margin-bottom,
+                    margin-left, padding-top, padding-right, padding-bottom, padding-left,
+                    top, right, bottom, left, opacity;
+                transition-duration: 100ms;
+            }
+            ",
+        )
+        .unwrap();
+        assert!(sheet.has_transitions());
+        let delayed_only = Stylesheet::parse(
+            "#d { transition-property: width; transition-duration: 0s; transition-delay: 150ms; }",
+        )
+        .unwrap();
+        assert!(delayed_only.has_transitions());
+        let zero_only = Stylesheet::parse(
+            "#z { transition-property: width; transition-duration: 0s; transition-delay: 0s; }",
+        )
+        .unwrap();
+        assert!(!zero_only.has_transitions());
+
+        let doc = Document::parse_markup(
+            "<div id='none'></div><div id='delayed'></div><div id='many'></div>",
+        )
+        .unwrap();
+        let state = StyleState::default();
+        let none_el = doc.find_element_by_id("none").unwrap();
+        let none_id = sheet.cascade_identity(document_context(&doc, none_el, &state));
+        assert_eq!(
+            none_id.value("border-bottom-width", None).as_deref(),
+            Some("0px")
+        );
+        assert_eq!(
+            none_id.value("border-top-width", None).as_deref(),
+            Some("0px")
+        );
+        assert_eq!(none_id.value("flex-grow", None).as_deref(), Some("1"));
+        assert_eq!(none_id.value("flex-shrink", None).as_deref(), Some("0"));
+        assert_eq!(
+            none_id.value("flex-basis", None).as_deref(),
+            Some("calc(50% - 10px)")
+        );
+        let none_style = sheet.style_for(document_context(&doc, none_el, &state));
+        assert_eq!(none_style.flex_grow, 1.0);
+        assert_eq!(none_style.flex_shrink, 0.0);
+        assert_eq!(none_style.flex_basis.resolve(200.0, 16.0), Some(90.0));
+
+        // 15 properties must reverse before truncating to MAX_TRANSITIONS so the last 12 win
+        let many_el = doc.find_element_by_id("many").unwrap();
+        let many_id = sheet.cascade_identity(document_context(&doc, many_el, &state));
+        let many_list: Vec<_> = many_id.transitions(None).into_iter().flatten().collect();
+        assert_eq!(many_list.len(), MAX_TRANSITIONS);
+        assert_eq!(many_list[0].property, AnimatableProperty::Opacity);
+        assert_eq!(many_list[1].property, AnimatableProperty::Left);
+        assert_eq!(many_list[2].property, AnimatableProperty::Bottom);
     }
 }

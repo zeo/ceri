@@ -160,6 +160,17 @@ fn parse_corner(value: &str) -> Option<(Length, Length)> {
     }
 }
 
+pub(crate) fn apply_logical_corner(style: &mut Style, corner: usize, value: &str, vertical: bool) {
+    if let Some((first, second)) = parse_corner(value) {
+        // logical corner radii specify inline-axis radius first, block-axis second
+        style.border_radius[corner] = if vertical {
+            (second, first)
+        } else {
+            (first, second)
+        };
+    }
+}
+
 const SIDES: [&str; 4] = ["top", "right", "bottom", "left"];
 
 // the border, border-radius and outline properties; false when the property is another one

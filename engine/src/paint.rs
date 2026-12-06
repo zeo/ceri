@@ -3361,11 +3361,21 @@ fn subtree_extent(layout_box: &LayoutBox, ancestor_offset: (f32, f32)) -> Extent
 
 fn text_run_ink(run: &TextRun, offset: (f32, f32)) -> Rect {
     let builtin_height = text_advance(run.font_size) / 6.0 * 7.0;
-    let base = Rect {
-        x: run.x + offset.0,
-        y: run.y + offset.1,
-        width: run.width,
-        height: (run.font_size * 1.5).max(builtin_height),
+    let cross = (run.font_size * 1.5).max(builtin_height);
+    let base = if run.writing_mode.is_vertical() {
+        Rect {
+            x: run.x + offset.0,
+            y: run.y + offset.1,
+            width: cross,
+            height: run.width,
+        }
+    } else {
+        Rect {
+            x: run.x + offset.0,
+            y: run.y + offset.1,
+            width: run.width,
+            height: cross,
+        }
     };
     let stroke = run.decoration.stroke.width.max(0.0);
     // glyphs, accents and italic slants can slightly overhang their advance box
@@ -9008,24 +9018,33 @@ fn paint_cached_backdrop_multi(
                 None,
             );
             let width = (bounds[2] - bounds[0]) as usize;
+            let height = (bounds[3] - bounds[1]) as usize;
+            // an opaque base fill guarantees every pixel in the backdrop stays opaque after blending
             let opaque = whole.width as usize >= width
-                && whole.height >= bounds[3] - bounds[1]
-                && (0..(bounds[3] - bounds[1]) as usize).all(|row| {
-                    whole.pixels[row * whole.bytes_per_row()..][..width * 4]
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .all(|pixel| pixel[3] == 255)
-                });
-            let pixels = opaque.then(|| {
-                (0..(bounds[3] - bounds[1]) as usize)
-                    .flat_map(|row| {
+                && whole.height as usize >= height
+                && (layout_box.background.alpha == 255
+                    || (0..height).all(|row| {
                         whole.pixels[row * whole.bytes_per_row()..][..width * 4]
+                            .as_chunks::<4>()
+                            .0
                             .iter()
-                            .copied()
-                    })
-                    .collect()
+                            .all(|pixel| pixel[3] == 255)
+                    }));
+            let pixels = opaque.then(|| {
+                if whole.width as usize == width && whole.height as usize == height {
+                    std::mem::take(&mut whole.pixels)
+                } else {
+                    let row_stride = whole.bytes_per_row();
+                    let mut copied = Vec::with_capacity(height * width * 4);
+                    for row in 0..height {
+                        copied.extend_from_slice(&whole.pixels[row * row_stride..][..width * 4]);
+                    }
+                    copied
+                }
             });
+            if !whole.pixels.is_empty() {
+                recycle_layer(whole.pixels);
+            }
             if pixels.is_some() || backdrop.as_ref().is_none_or(|kept| kept.pixels.is_none()) {
                 *backdrop = Some(Backdrop {
                     key: BackdropKey {
@@ -10144,6 +10163,10 @@ fn background_placement(
 }
 
 fn paint_text(canvas: &mut Canvas, run: &TextRun, clip: Option<Rect>, offset: (f32, f32)) {
+    if run.writing_mode.is_vertical() {
+        paint_vertical_text(canvas, run, clip, offset);
+        return;
+    }
     if let Some(clip) = clip {
         let mut bounds = Rect {
             x: run.x + offset.0,
@@ -10180,6 +10203,151 @@ fn paint_text(canvas: &mut Canvas, run: &TextRun, clip: Option<Rect>, offset: (f
     if run.decoration.has_lines() {
         paint_decoration_lines(canvas, run, clip, offset);
     }
+}
+
+#[cold]
+#[inline(never)]
+fn paint_vertical_text(canvas: &mut Canvas, run: &TextRun, clip: Option<Rect>, offset: (f32, f32)) {
+    let strip = (run.font_size * 1.35).max(text_advance(run.font_size) / 6.0 * 7.0);
+    if let Some(clip) = clip {
+        let bounds = text_run_ink(run, offset);
+        if intersect_clip(Some(clip), bounds).is_none() {
+            return;
+        }
+    }
+    let _profile = crate::profile::scope("paint: text");
+    if run.text_orientation == crate::css::TextOrientation::Upright {
+        let fonts = crate::font::active_fonts();
+        let step = run.font_size + run.letter_spacing;
+        for (index, ch) in run.text.chars().enumerate() {
+            let mut single = String::with_capacity(ch.len_utf8());
+            single.push(ch);
+            let char_w = if fonts.is_builtin() {
+                text_advance(run.font_size)
+            } else {
+                fonts.measure(&single, run.font_stack, run.font_size, run.font)
+            };
+            let cell = TextRun {
+                text: single,
+                x: run.x + ((strip - char_w) / 2.0).max(0.0),
+                y: run.y + index as f32 * step,
+                width: char_w,
+                writing_mode: crate::css::WritingMode::HorizontalTb,
+                text_orientation: crate::css::TextOrientation::Mixed,
+                decoration: crate::css::TextDecoration {
+                    underline: false,
+                    overline: false,
+                    line_through: false,
+                    ..run.decoration
+                },
+                ..run.clone()
+            };
+            paint_text(canvas, &cell, clip, offset);
+        }
+        if run.decoration.has_lines() {
+            let thickness = run
+                .decoration
+                .thickness
+                .unwrap_or((run.font_size / 14.0).max(1.0));
+            let color = run.decoration.color.unwrap_or(run.color);
+            let x = if run.writing_mode.is_vertical_rl() {
+                run.x + offset.0 + strip
+            } else {
+                run.x + offset.0
+            };
+            fill_rect_optional(
+                canvas,
+                x,
+                run.y + offset.1,
+                thickness,
+                run.width,
+                color,
+                clip,
+            );
+        }
+        return;
+    }
+    // sideways vertical text renders horizontally into a scratch surface and rotates 90deg clockwise
+    let pad = (run.font_size * 0.4).ceil().max(4.0)
+        + run.decoration.stroke.width.max(0.0)
+        + run
+            .decoration
+            .shadow
+            .map_or(0.0, |s| s.blur.max(0.0) * 2.0 + s.x.abs().max(s.y.abs()));
+    let scratch_w = (run.width + pad * 2.0).ceil().clamp(1.0, 4096.0);
+    let scratch_h = (strip + pad * 2.0).ceil().clamp(1.0, 512.0);
+    let scale = canvas.scale();
+    let mut scratch = Canvas::transparent(
+        Rect {
+            x: 0.0,
+            y: 0.0,
+            width: scratch_w,
+            height: scratch_h,
+        },
+        scale,
+    );
+    let horizontal = TextRun {
+        x: pad,
+        y: pad,
+        writing_mode: crate::css::WritingMode::HorizontalTb,
+        text_orientation: crate::css::TextOrientation::Mixed,
+        ..run.clone()
+    };
+    paint_text(&mut scratch, &horizontal, None, (0.0, 0.0));
+    let pad_dev = (pad * scale).round() as i32;
+    let strip_dev = (strip * scale).round() as i32;
+    let base_dx = ((run.x + offset.0 - canvas.shift.0) * scale).round() as i32;
+    let base_dy = ((run.y + offset.1 - canvas.shift.1) * scale).round() as i32;
+    let (clip_l, clip_t, clip_r, clip_b) = match clip {
+        Some(c) => (
+            ((c.x - canvas.shift.0) * scale).floor().max(0.0) as i32,
+            ((c.y - canvas.shift.1) * scale).floor().max(0.0) as i32,
+            (((c.x + c.width) - canvas.shift.0) * scale)
+                .ceil()
+                .clamp(0.0, canvas.width as f32) as i32,
+            (((c.y + c.height) - canvas.shift.1) * scale)
+                .ceil()
+                .clamp(0.0, canvas.height as f32) as i32,
+        ),
+        None => (0, 0, canvas.width as i32, canvas.height as i32),
+    };
+    let stride = scratch.width as usize * 4;
+    for py in 0..scratch.height {
+        let row = &scratch.pixels[py as usize * stride..(py as usize + 1) * stride];
+        let dest_x = base_dx + strip_dev - 1 - (py as i32 - pad_dev);
+        if dest_x < clip_l || dest_x >= clip_r {
+            continue;
+        }
+        for (px, rgba) in row.as_chunks::<4>().0.iter().enumerate() {
+            let alpha = rgba[3];
+            if alpha == 0 {
+                continue;
+            }
+            let dest_y = base_dy + (px as i32 - pad_dev);
+            if dest_y < clip_t || dest_y >= clip_b {
+                continue;
+            }
+            // unpremultiply scratch pixels before straight-alpha blend_pixel
+            let color = if alpha == 255 {
+                Color {
+                    red: rgba[0],
+                    green: rgba[1],
+                    blue: rgba[2],
+                    alpha: 255,
+                }
+            } else {
+                let a = u16::from(alpha);
+                Color {
+                    red: ((u16::from(rgba[0]) * 255 + a / 2) / a).min(255) as u8,
+                    green: ((u16::from(rgba[1]) * 255 + a / 2) / a).min(255) as u8,
+                    blue: ((u16::from(rgba[2]) * 255 + a / 2) / a).min(255) as u8,
+                    alpha,
+                }
+            };
+            canvas.blend_pixel(dest_x as u32, dest_y as u32, color);
+        }
+    }
+    recycle_layer(scratch.pixels);
 }
 
 #[derive(PartialEq)]
@@ -12004,6 +12172,8 @@ mod tests {
                     node_offset: 0,
                     source_len: 6,
                     rtl: false,
+                    writing_mode: crate::css::WritingMode::HorizontalTb,
+                    text_orientation: crate::css::TextOrientation::Mixed,
                     decoration: Default::default(),
                 }],
                 control_value: None,
@@ -12712,6 +12882,8 @@ mod tests {
                     node_offset: 0,
                     source_len: 0,
                     rtl: false,
+                    writing_mode: crate::css::WritingMode::HorizontalTb,
+                    text_orientation: crate::css::TextOrientation::Mixed,
                     decoration: Default::default(),
                 }],
                 control_value: None,
@@ -12863,6 +13035,8 @@ mod tests {
                         node_offset: 0,
                         source_len: 0,
                         rtl: false,
+                        writing_mode: crate::css::WritingMode::HorizontalTb,
+                        text_orientation: crate::css::TextOrientation::Mixed,
                         decoration: Default::default(),
                     },
                     TextRun {
@@ -12879,6 +13053,8 @@ mod tests {
                         node_offset: 0,
                         source_len: 0,
                         rtl: false,
+                        writing_mode: crate::css::WritingMode::HorizontalTb,
+                        text_orientation: crate::css::TextOrientation::Mixed,
                         decoration: Default::default(),
                     },
                 ],

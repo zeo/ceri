@@ -308,7 +308,10 @@ fn parse_shadow_item<'a>(item: &'a str, allow_inset_and_spread: bool) -> Option<
         if allow_inset_and_spread && word.eq_ignore_ascii_case("inset") && !inset {
             inset = true;
         } else if let Some(length) = parse_length_token(word) {
-            if length_count >= max_lengths {
+            if length_count >= max_lengths
+                || length.1 == "%"
+                || (length_count == 2 && length.0 < 0.0)
+            {
                 return None;
             }
             lengths[length_count] = length;
@@ -850,6 +853,37 @@ mod tests {
         assert_eq!(
             at("border-radius", "10px", "20px 30px / 4px 8px", 0.5),
             "15px 20px 15px 20px / 7px 9px 7px 9px"
+        );
+    }
+
+    #[test]
+    fn shadows_reject_percentage_lengths_and_negative_blur() {
+        // percentage lengths and negative blur are invalid in css shadows and fall back to discrete
+        assert_eq!(
+            at("box-shadow", "10% 2px #000000", "20% 4px #ff0000", 0.25),
+            "10% 2px #000000"
+        );
+        assert_eq!(
+            at("box-shadow", "10% 2px #000000", "20% 4px #ff0000", 0.75),
+            "20% 4px #ff0000"
+        );
+        assert_eq!(
+            at(
+                "text-shadow",
+                "0px 2px 5% #000000",
+                "4px 6px 10% #ff0000",
+                0.25
+            ),
+            "0px 2px 5% #000000"
+        );
+        assert_eq!(
+            at(
+                "box-shadow",
+                "0px 2px -4px #000000",
+                "4px 6px 4px #ff0000",
+                0.25
+            ),
+            "0px 2px -4px #000000"
         );
     }
 }

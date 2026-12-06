@@ -1636,6 +1636,9 @@ impl Document {
     }
 
     pub fn shadow_root(&self, host: NodeId) -> Option<NodeId> {
+        if self.shadow_roots.is_empty() {
+            return None;
+        }
         self.shadow_roots.get(&host).copied()
     }
 
@@ -1875,6 +1878,9 @@ impl Document {
     }
 
     pub fn template_content(&self, id: NodeId) -> Option<NodeId> {
+        if self.template_contents.is_empty() {
+            return None;
+        }
         self.template_contents.get(&id).copied()
     }
 
@@ -2116,15 +2122,24 @@ impl Document {
 
     // a node, everything below it and the contents of templates among them
     pub fn subtree(&self, root: NodeId) -> Vec<NodeId> {
-        let mut nodes = Vec::new();
-        let mut pending = vec![root];
+        let mut nodes = Vec::with_capacity(8);
+        let mut pending = Vec::with_capacity(8);
+        pending.push(root);
+        let has_templates = !self.template_contents.is_empty();
+        let has_shadows = !self.shadow_roots.is_empty();
         while let Some(current) = pending.pop() {
             let Some(data) = self.data(current) else {
                 continue;
             };
-            pending.extend(data.children.iter().copied());
-            pending.extend(self.template_content(current));
-            pending.extend(self.shadow_root(current));
+            if !data.children.is_empty() {
+                pending.extend_from_slice(&data.children);
+            }
+            if has_templates && let Some(content) = self.template_contents.get(&current).copied() {
+                pending.push(content);
+            }
+            if has_shadows && let Some(shadow) = self.shadow_roots.get(&current).copied() {
+                pending.push(shadow);
+            }
             nodes.push(current);
         }
         nodes

@@ -56,6 +56,8 @@ pub struct TextRun {
     pub font: FontStyle,
     // drawn right to left, with its glyphs shaped in logical order
     pub rtl: bool,
+    pub writing_mode: crate::css::WritingMode,
+    pub text_orientation: crate::css::TextOrientation,
     pub(crate) decoration: crate::css::TextDecoration,
     // DOM text node that produced this run, so prose can be selected by pointer;
     // node_offset is where the word starts, past any leading space in text
@@ -494,34 +496,35 @@ struct FloatArea {
 }
 
 impl FloatArea {
-    fn crossing(&self, top: f32, height: f32) -> Vec<(Rect, Float)> {
-        let bottom = top + height.max(1.0);
-        self.placed
-            .borrow()
-            .iter()
-            .filter(|(rect, _)| rect.y < bottom && rect.bottom() > top)
-            .copied()
-            .collect()
-    }
-
     // how far floats reach into a band of a content box from its left and right
     fn insets(&self, top: f32, height: f32, content_x: f32, content_width: f32) -> (f32, f32) {
-        self.crossing(top, height).into_iter().fold(
-            (0.0_f32, 0.0_f32),
-            |(left, right), (rect, side)| {
+        let placed = self.placed.borrow();
+        if placed.is_empty() {
+            return (0.0, 0.0);
+        }
+        let bottom = top + height.max(1.0);
+        placed
+            .iter()
+            .filter(|(rect, _)| rect.y < bottom && rect.bottom() > top)
+            .fold((0.0_f32, 0.0_f32), |(left, right), &(rect, side)| {
                 if side == Float::Left {
                     (left.max(rect.x + rect.width - content_x), right)
                 } else {
                     (left, right.max(content_x + content_width - rect.x))
                 }
-            },
-        )
+            })
     }
 
     // the nearest float bottom below a band's top, where the band can widen
     fn next_bottom(&self, top: f32, height: f32) -> Option<f32> {
-        self.crossing(top, height)
-            .into_iter()
+        let placed = self.placed.borrow();
+        if placed.is_empty() {
+            return None;
+        }
+        let bottom = top + height.max(1.0);
+        placed
+            .iter()
+            .filter(|(rect, _)| rect.y < bottom && rect.bottom() > top)
             .map(|(rect, _)| rect.bottom())
             .filter(|bottom| *bottom > top)
             .min_by(f32::total_cmp)
@@ -529,8 +532,14 @@ impl FloatArea {
 
     // the top a box must move to so that it sits below the floats it clears
     fn clearance(&self, clear: Clear) -> Option<f32> {
-        self.placed
-            .borrow()
+        if clear == Clear::None {
+            return None;
+        }
+        let placed = self.placed.borrow();
+        if placed.is_empty() {
+            return None;
+        }
+        placed
             .iter()
             .filter(|(_, side)| match clear {
                 Clear::None => false,
@@ -562,6 +571,7 @@ fn establishes_formatting_context(style: &Style) -> bool {
         || style.position.is_out_of_flow()
         || style.overflow.clips()
         || style.content_visibility != ContentVisibility::Visible
+        || style.writing_mode.is_vertical()
         || !matches!(
             style.display,
             Display::Block | Display::Inline | Display::ListItem
@@ -1033,11 +1043,15 @@ impl<'a> Subject<'a> {
         };
         items.extend(generated_box(PseudoElement::Before, &generated[0]));
         if !self.document.has_shadow_roots() {
-            for &child in self.document.children(self.node) {
+            let raw = self.document.children(self.node);
+            items.reserve(raw.len() + usize::from(generated[1].is_some()));
+            let has_top_layer = HAS_TOP_LAYER.with(std::cell::Cell::get);
+            for &child in raw {
                 match self.document.kind(child) {
                     Some(NodeKind::Text(text)) => items.push(Child::Text(Some(child), text)),
                     Some(NodeKind::Element(_))
-                        if !TOP_LAYER.with(|layer| layer.borrow().contains(&child)) =>
+                        if !has_top_layer
+                            || !TOP_LAYER.with(|layer| layer.borrow().contains(&child)) =>
                     {
                         items.push(Child::Element(Subject::new(self.document, child)))
                     }
@@ -1215,6 +1229,8 @@ struct FlexLayoutInput<'a> {
     content_height: Option<f32>,
     // min-height and max-height of the content box, which bound an auto height
     height_bounds: (f32, f32),
+    explicit_width: Option<f32>,
+    width_bounds: (f32, f32),
     parent_opacity: f32,
     parent_text: SharedText,
     node: Subject<'a>,
@@ -1253,6 +1269,8 @@ struct GridItem<'a> {
 struct GridLayoutInput<'a> {
     content_height: Option<f32>,
     height_bounds: (f32, f32),
+    explicit_width: Option<f32>,
+    width_bounds: (f32, f32),
     parent_opacity: f32,
     parent_text: SharedText,
     node: Subject<'a>,
@@ -1351,6 +1369,7 @@ thread_local! {
         std::cell::RefCell::default();
     // the top layer of the layout in progress, whose elements leave their place in the tree
     static TOP_LAYER: std::cell::RefCell<Vec<NodeId>> = std::cell::RefCell::default();
+    static HAS_TOP_LAYER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 // the query containers the last layout sized, for container queries in the next style pass
@@ -1366,6 +1385,7 @@ pub fn layout_with_state(
 ) -> LayoutDocument {
     let _profile = crate::profile::scope("layout");
     CONTAINERS.with(|containers| containers.borrow_mut().clear());
+    HAS_TOP_LAYER.with(|flag| flag.set(!style_state.top_layer.is_empty()));
     TOP_LAYER.with(|layer| layer.borrow_mut().clone_from(&style_state.top_layer));
     let _viewport_environment = crate::css::use_layout_environment(crate::css::LayoutEnvironment {
         viewport,
@@ -4591,7 +4611,7 @@ fn layout_element_with_gutter(
             )
         }
     };
-    let content_width = style
+    let specified_width = style
         .width
         .resolve(containing_width, font_size)
         .map(inner_width)
@@ -4611,47 +4631,56 @@ fn layout_element_with_gutter(
                 .zip(explicit_height)
                 .map(|(ratio, height)| height * ratio)
         })
-        .or_else(|| (!skip_contents).then_some(control_size.0).flatten())
+        .or_else(|| (!skip_contents).then_some(control_size.0).flatten());
+    let explicit_width = size_override
+        .0
+        .or(specified_width)
+        .map(|width| width.min(max_width).max(min_width).max(0.0));
+    let content_width = specified_width
         .or_else(|| {
             // an out-of-flow box with an auto width shrinks to fit the room its insets leave,
             // as fit-content does in flow
-            (mode != LayoutMode::Flow || style.content_size[0] != ContentSize::None).then(|| {
-                if skip_contents {
-                    return resolve_contain_intrinsic(
-                        style,
-                        0,
-                        node.document,
-                        node.own(),
-                        font_size,
-                    )
-                    .unwrap_or(0.0);
-                }
-                let measure = |minimum: bool| {
-                    intrinsic_width(
-                        MaxContentInput {
-                            node,
-                            stylesheet,
-                            style_state,
-                            parent: parent.clone(),
-                            containing_width,
-                            own_width: true,
-                            definite: true,
-                        },
-                        minimum,
-                    )
-                };
-                let room = if mode == LayoutMode::Flow {
-                    containing_width
-                } else {
-                    position_block.width - inset.left.unwrap_or(0.0) - inset.right.unwrap_or(0.0)
-                };
-                let width = match style.content_size[0] {
-                    ContentSize::Max => measure(false),
-                    ContentSize::Min => measure(true),
-                    _ => measure(false).min(room.max(measure(true))),
-                };
-                width - horizontal_extras
-            })
+            (!style.writing_mode.is_vertical()
+                && (mode != LayoutMode::Flow || style.content_size[0] != ContentSize::None))
+                .then(|| {
+                    if skip_contents {
+                        return resolve_contain_intrinsic(
+                            style,
+                            0,
+                            node.document,
+                            node.own(),
+                            font_size,
+                        )
+                        .unwrap_or(0.0);
+                    }
+                    let measure = |minimum: bool| {
+                        intrinsic_width(
+                            MaxContentInput {
+                                node,
+                                stylesheet,
+                                style_state,
+                                parent: parent.clone(),
+                                containing_width,
+                                own_width: true,
+                                definite: true,
+                            },
+                            minimum,
+                        )
+                    };
+                    let room = if mode == LayoutMode::Flow {
+                        containing_width
+                    } else {
+                        position_block.width
+                            - inset.left.unwrap_or(0.0)
+                            - inset.right.unwrap_or(0.0)
+                    };
+                    let width = match style.content_size[0] {
+                        ContentSize::Max => measure(false),
+                        ContentSize::Min => measure(true),
+                        _ => measure(false).min(room.max(measure(true))),
+                    };
+                    width - horizontal_extras
+                })
         })
         .unwrap_or((containing_width - horizontal_extras).max(0.0))
         .max(0.0);
@@ -4683,6 +4712,7 @@ fn layout_element_with_gutter(
             .map(|height| height.min(max_height).max(min_height))
     });
     let content_width = (content_width - gutter).max(0.0);
+    let explicit_width = explicit_width.map(|width| (width - gutter).max(0.0));
     let border_box_width = content_width + horizontal_inner + gutter;
     // a block child of a block lets the margins of its first and last children through an
     // edge with no border or padding, where they collapse with its own
@@ -4871,6 +4901,8 @@ fn layout_element_with_gutter(
         return finish_rendered(layout_flex_element(FlexLayoutInput {
             content_height: explicit_height,
             height_bounds: (min_height, max_height),
+            explicit_width,
+            width_bounds: (min_width, max_width),
             parent_opacity: parent.opacity,
             parent_text: parent.text.clone(),
             node,
@@ -4896,6 +4928,8 @@ fn layout_element_with_gutter(
         return finish_rendered(layout_table_element(GridLayoutInput {
             content_height: explicit_height,
             height_bounds: (min_height, max_height),
+            explicit_width,
+            width_bounds: (min_width, max_width),
             parent_opacity: parent.opacity,
             parent_text: parent.text.clone(),
             node,
@@ -4921,6 +4955,8 @@ fn layout_element_with_gutter(
         return finish_rendered(layout_grid_element(GridLayoutInput {
             content_height: explicit_height,
             height_bounds: (min_height, max_height),
+            explicit_width,
+            width_bounds: (min_width, max_width),
             parent_opacity: parent.opacity,
             parent_text: parent.text.clone(),
             node,
@@ -4941,6 +4977,36 @@ fn layout_element_with_gutter(
             mode,
             track_viewport,
         }));
+    }
+    if style.writing_mode.is_vertical() {
+        return finish_rendered(layout_vertical_block_element(
+            GridLayoutInput {
+                content_height: explicit_height,
+                height_bounds: (min_height, max_height),
+                explicit_width,
+                width_bounds: (min_width, max_width),
+                parent_opacity: parent.opacity,
+                parent_text: parent.text.clone(),
+                node,
+                style,
+                stylesheet,
+                style_state,
+                margin,
+                padding,
+                border,
+                rect,
+                content_x,
+                content_y,
+                content_width,
+                font_size,
+                viewport,
+                containing_block: descendant_block,
+                inherited_containing_block: containing_block,
+                mode,
+                track_viewport,
+            },
+            containing_height,
+        ));
     }
     let line_height = used_line_height(style, font_size);
     // a box that starts a formatting context keeps a float area of its own
@@ -5044,6 +5110,8 @@ fn layout_element_with_gutter(
                 node_offset: 0,
                 source_len: 0,
                 rtl: false,
+                writing_mode: crate::css::WritingMode::HorizontalTb,
+                text_orientation: crate::css::TextOrientation::Mixed,
                 decoration: Default::default(),
             });
         }
@@ -5074,25 +5142,31 @@ fn layout_element_with_gutter(
     };
     let generated = node.generated_content(stylesheet, style_state);
     // an ordered list counts its items from start, or down from the item count when reversed
-    let list_attribute =
-        |attribute: &str| node.element().and_then(|element| element.attr(attribute));
-    let reversed_list = name == "ol" && list_attribute("reversed").is_some();
-    let mut list_counter = list_attribute("start")
-        .and_then(|value| value.trim().parse::<i32>().ok())
-        .unwrap_or_else(|| {
-            if reversed_list {
-                node.document
-                    .element_children(node.node)
-                    .filter(|child| {
-                        node.document
-                            .element(*child)
-                            .is_some_and(|element| element.name == "li")
-                    })
-                    .count() as i32
-            } else {
-                1
-            }
-        });
+    let reversed_list = name == "ol"
+        && node
+            .element()
+            .is_some_and(|element| element.attr("reversed").is_some());
+    let mut list_counter = if name == "ol" {
+        node.element()
+            .and_then(|element| element.attr("start"))
+            .and_then(|value| value.trim().parse::<i32>().ok())
+            .unwrap_or_else(|| {
+                if reversed_list {
+                    node.document
+                        .element_children(node.node)
+                        .filter(|child| {
+                            node.document
+                                .element(*child)
+                                .is_some_and(|element| element.name == "li")
+                        })
+                        .count() as i32
+                } else {
+                    1
+                }
+            })
+    } else {
+        1
+    };
     let mut marker_style = std::borrow::Cow::Borrowed(style);
     if style.display == Display::ListItem
         && let Some(marker) = pseudo_style(PseudoElement::Marker)
@@ -6127,13 +6201,14 @@ fn vertical_shift(
 }
 
 // resolves flexible lengths for one line, as CSS Flexbox section 9.7 describes
-fn resolve_flexible_lengths(items: &mut [&mut FlexItem<'_>], available: f32, gaps: f32, row: bool) {
+fn resolve_flexible_lengths(items: &mut [FlexItem<'_>], available: f32, gaps: f32, row: bool) {
     let used: f32 = items
         .iter()
         .map(|item| item.outer_hypothetical(row))
         .sum::<f32>()
         + gaps;
     let growing = used < available;
+    let mut all_frozen = true;
     for item in items.iter_mut() {
         let factor = if growing {
             item.style.flex_grow
@@ -6144,6 +6219,10 @@ fn resolve_flexible_lengths(items: &mut [&mut FlexItem<'_>], available: f32, gap
         item.frozen = factor == 0.0
             || (growing && item.base > item.hypothetical)
             || (!growing && item.base < item.hypothetical);
+        all_frozen &= item.frozen;
+    }
+    if all_frozen {
+        return;
     }
     let initial_free = available
         - gaps
@@ -6154,6 +6233,8 @@ fn resolve_flexible_lengths(items: &mut [&mut FlexItem<'_>], available: f32, gap
                 size + item.main_inner(row) + item.main_margins(row)
             })
             .sum::<f32>();
+    let mut stack_violations = [0.0_f32; 16];
+    let mut heap_violations = Vec::new();
     loop {
         if items.iter().all(|item| item.frozen) {
             break;
@@ -6206,23 +6287,29 @@ fn resolve_flexible_lengths(items: &mut [&mut FlexItem<'_>], available: f32, gap
             }
         }
         // clamp to min and max, then freeze the side that violated most
+        let violations: &mut [f32] = if items.len() <= stack_violations.len() {
+            &mut stack_violations[..items.len()]
+        } else {
+            heap_violations.resize(items.len(), 0.0);
+            &mut heap_violations
+        };
         let mut total_violation = 0.0;
-        let mut violations = Vec::with_capacity(items.len());
-        for item in items.iter_mut() {
+        for (item, slot) in items.iter_mut().zip(violations.iter_mut()) {
             if item.frozen {
-                violations.push(0.0);
+                *slot = 0.0;
                 continue;
             }
             let clamped = item
                 .target
                 .min(item.max_main)
-                .max(item.min_main.min(item.max_main));
-            let clamped = clamped.max(0.0);
-            violations.push(clamped - item.target);
-            total_violation += clamped - item.target;
+                .max(item.min_main.min(item.max_main))
+                .max(0.0);
+            let delta = clamped - item.target;
+            *slot = delta;
+            total_violation += delta;
             item.target = clamped;
         }
-        for (item, violation) in items.iter_mut().zip(violations) {
+        for (item, &violation) in items.iter_mut().zip(violations.iter()) {
             if item.frozen {
                 continue;
             }
@@ -6245,6 +6332,8 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
     let FlexLayoutInput {
         content_height,
         height_bounds,
+        explicit_width,
+        width_bounds,
         parent_opacity,
         parent_text,
         node,
@@ -6265,7 +6354,31 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         mode,
         track_viewport,
     } = input;
-    let row = style.flex_direction.is_row();
+    let logical_row = style.flex_direction.is_row();
+    let vertical = style.writing_mode.is_vertical();
+    // physical main axis: row follows inline axis (X in horizontal-tb, Y in vertical-*)
+    let row = if vertical { !logical_row } else { logical_row };
+    let wrap_reverse = style.flex_wrap == crate::css::FlexWrap::WrapReverse;
+    let main_reverse = match (style.writing_mode, logical_row) {
+        (crate::css::WritingMode::HorizontalTb, true) => {
+            style.flex_direction.is_reverse() ^ style.rtl
+        }
+        (crate::css::WritingMode::HorizontalTb, false) => style.flex_direction.is_reverse(),
+        (crate::css::WritingMode::VerticalRl | crate::css::WritingMode::VerticalLr, true) => {
+            style.flex_direction.is_reverse() ^ style.rtl
+        }
+        (crate::css::WritingMode::VerticalRl, false) => !style.flex_direction.is_reverse(),
+        (crate::css::WritingMode::VerticalLr, false) => style.flex_direction.is_reverse(),
+    };
+    let cross_reverse = match (style.writing_mode, logical_row) {
+        (crate::css::WritingMode::HorizontalTb, true) => wrap_reverse,
+        (crate::css::WritingMode::HorizontalTb, false) => wrap_reverse ^ style.rtl,
+        (crate::css::WritingMode::VerticalRl, true) => !wrap_reverse,
+        (crate::css::WritingMode::VerticalLr, true) => wrap_reverse,
+        (crate::css::WritingMode::VerticalRl | crate::css::WritingMode::VerticalLr, false) => {
+            wrap_reverse ^ style.rtl
+        }
+    };
     let child_text = parent_text.child(style);
     let child_parent = ParentStyle {
         font_size,
@@ -6293,24 +6406,43 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
     } else {
         containing_block
     };
-    let main_gap = if row { style.gap } else { style.row_gap }
-        .resolve(content_width, font_size)
-        .unwrap_or(0.0)
-        .max(0.0);
-    let cross_gap = if row { style.row_gap } else { style.gap }
-        .resolve(content_width, font_size)
-        .unwrap_or(0.0)
-        .max(0.0);
-    let available_main = if row {
-        Some(content_width)
-    } else {
-        content_height
-    };
-    let available_cross = if row {
-        content_height
+    let available_width = if vertical {
+        explicit_width
     } else {
         Some(content_width)
     };
+    let gap_ref_main = if !vertical {
+        content_width
+    } else if row {
+        explicit_width.unwrap_or(content_width)
+    } else {
+        content_height.unwrap_or(0.0)
+    };
+    let gap_ref_cross = if !vertical {
+        content_width
+    } else if row {
+        content_height.unwrap_or(0.0)
+    } else {
+        explicit_width.unwrap_or(content_width)
+    };
+    let main_gap = if logical_row {
+        style.gap
+    } else {
+        style.row_gap
+    }
+    .resolve(gap_ref_main, font_size)
+    .unwrap_or(0.0)
+    .max(0.0);
+    let cross_gap = if logical_row {
+        style.row_gap
+    } else {
+        style.gap
+    }
+    .resolve(gap_ref_cross, font_size)
+    .unwrap_or(0.0)
+    .max(0.0);
+    let available_main = if row { available_width } else { content_height };
+    let available_cross = if row { content_height } else { available_width };
 
     // the items, element children and runs of text, in order-modified document order
     let generated = node.generated_content(stylesheet, style_state);
@@ -6383,21 +6515,27 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         let child_border = used_border(&child_style);
         let auto = |length: Length| length == Length::Auto;
         let edges = child_style.margin;
-        let auto_margins = if row {
-            [
+        let (ms, me, cs, ce) = if row {
+            (
                 auto(edges.left),
                 auto(edges.right),
                 auto(edges.top),
                 auto(edges.bottom),
-            ]
+            )
         } else {
-            [
+            (
                 auto(edges.top),
                 auto(edges.bottom),
                 auto(edges.left),
                 auto(edges.right),
-            ]
+            )
         };
+        let auto_margins = [
+            if main_reverse { me } else { ms },
+            if main_reverse { ms } else { me },
+            if cross_reverse { ce } else { cs },
+            if cross_reverse { cs } else { ce },
+        ];
         items.push(FlexItem {
             source,
             style: child_style,
@@ -6416,7 +6554,9 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
             layout: None,
         });
     }
-    items.sort_by_key(|item| item.style.order);
+    if items.iter().any(|item| item.style.order != 0) {
+        items.sort_by_key(|item| item.style.order);
+    }
 
     // lays an item out with a content-box main size and, when known, a cross size
     let lay_out =
@@ -6573,37 +6713,36 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         item.target = item.hypothetical;
     }
 
-    // collect items into lines
+    // collect items into contiguous line ranges
     let wrap = style.flex_wrap != crate::css::FlexWrap::NoWrap;
-    let mut lines: Vec<Vec<usize>> = Vec::new();
+    let mut lines: Vec<std::ops::Range<usize>> = Vec::with_capacity(1);
     match available_main.filter(|_| wrap) {
         Some(limit) => {
-            let mut current = Vec::new();
+            let mut start = 0_usize;
             let mut used = 0.0;
             for (index, item) in items.iter().enumerate() {
                 let outer = item.outer_hypothetical(row);
-                let gap = if current.is_empty() { 0.0 } else { main_gap };
-                if !current.is_empty() && used + gap + outer > limit {
-                    lines.push(std::mem::take(&mut current));
-                    used = 0.0;
-                    current.push(index);
-                    used += outer;
+                let gap = if index == start { 0.0 } else { main_gap };
+                if index > start && used + gap + outer > limit {
+                    lines.push(start..index);
+                    start = index;
+                    used = outer;
                 } else {
-                    current.push(index);
                     used += gap + outer;
                 }
             }
-            if !current.is_empty() {
-                lines.push(current);
+            if start < items.len() {
+                lines.push(start..items.len());
             }
         }
-        None => lines.push((0..items.len()).collect()),
+        None => lines.push(0..items.len()),
     }
 
     // resolve flexible lengths line by line
-    let line_main_size = |items: &[FlexItem<'_>], line: &[usize]| {
-        line.iter()
-            .map(|&index| items[index].outer_hypothetical(row))
+    let line_main_size = |items: &[FlexItem<'_>], line: &std::ops::Range<usize>| {
+        items[line.clone()]
+            .iter()
+            .map(|item| item.outer_hypothetical(row))
             .sum::<f32>()
             + main_gap * line.len().saturating_sub(1) as f32
     };
@@ -6612,22 +6751,16 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         .map(|line| line_main_size(&items, line))
         .fold(0.0, f32::max);
     let container_main = available_main.unwrap_or(if row {
-        content_main
+        content_main.min(width_bounds.1).max(width_bounds.0)
     } else {
         content_main.min(height_bounds.1).max(height_bounds.0)
     });
     // a column whose min-height or max-height moved its height flexes its items into it
     let main_definite = available_main.is_some() || container_main != content_main;
-    for line in &lines {
-        let gaps = main_gap * line.len().saturating_sub(1) as f32;
-        let mut line_items = items
-            .iter_mut()
-            .enumerate()
-            .filter(|(index, _)| line.contains(index))
-            .map(|(_, item)| item)
-            .collect::<Vec<_>>();
-        if main_definite {
-            resolve_flexible_lengths(&mut line_items, container_main, gaps, row);
+    if main_definite {
+        for line in &lines {
+            let gaps = main_gap * line.len().saturating_sub(1) as f32;
+            resolve_flexible_lengths(&mut items[line.clone()], container_main, gaps, row);
         }
     }
 
@@ -6637,17 +6770,21 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         let explicit_cross = if row {
             resolve_height(item.style.height, available_cross, item.font_size)
         } else {
-            item.style.width.resolve(content_width, item.font_size)
+            item.style
+                .width
+                .resolve(available_width.unwrap_or(content_width), item.font_size)
         };
         let cross = match explicit_cross {
             Some(_) => None,
-            None if !row => {
+            None if !row && available_cross.is_some() => {
                 // a column item without a width is stretched or shrinks to its content
                 let stretch = item.align(style.align_items) == AlignItems::Stretch
                     && !item.auto_margins[2]
                     && !item.auto_margins[3];
-                let available =
-                    (content_width - item.cross_margins(row) - item.cross_inner(row)).max(0.0);
+                let available = (available_cross.unwrap_or(content_width)
+                    - item.cross_margins(row)
+                    - item.cross_inner(row))
+                .max(0.0);
                 Some(if stretch {
                     available
                 } else {
@@ -6657,10 +6794,16 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
             None => None,
         };
         let reuse = !row
+            && available_cross.is_some()
             && item.layout.is_some()
             && explicit_cross.is_none()
             && cross
-                == Some((content_width - item.cross_margins(row) - item.cross_inner(row)).max(0.0))
+                == Some(
+                    (available_cross.unwrap_or(content_width)
+                        - item.cross_margins(row)
+                        - item.cross_inner(row))
+                    .max(0.0),
+                )
             && (item.target - item.base).abs() <= 0.01;
         if !reuse {
             item.layout = lay_out(item, Some(item.target), cross);
@@ -6671,14 +6814,17 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
     let mut line_cross = lines
         .iter()
         .map(|line| {
-            line.iter()
-                .map(|&index| items[index].laid_cross(row) + items[index].cross_margins(row))
+            items[line.clone()]
+                .iter()
+                .map(|item| item.laid_cross(row) + item.cross_margins(row))
                 .fold(0.0, f32::max)
         })
         .collect::<Vec<_>>();
     let bound_cross = |cross: f32| {
         if row {
             cross.min(height_bounds.1).max(height_bounds.0)
+        } else if vertical {
+            cross.min(width_bounds.1).max(width_bounds.0)
         } else {
             cross
         }
@@ -6716,20 +6862,12 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
     } else {
         (0.0, 0.0)
     };
-    let wrap_reverse = style.flex_wrap == crate::css::FlexWrap::WrapReverse;
-    let line_order = if wrap_reverse {
-        (0..lines.len()).rev().collect::<Vec<_>>()
-    } else {
-        (0..lines.len()).collect::<Vec<_>>()
-    };
 
     let mut children = Vec::with_capacity(items.len());
-    for line_index in line_order {
-        let line = &lines[line_index];
+    for (line_index, line) in lines.iter().enumerate() {
         let cross_size = line_cross[line_index];
         // stretched items take the line's cross size
-        for &index in line {
-            let item = &mut items[index];
+        for item in &mut items[line.clone()] {
             let explicit_cross = if row {
                 item.style.height != Length::Auto
             } else {
@@ -6739,28 +6877,32 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
                 && !explicit_cross
                 && !item.auto_margins[2]
                 && !item.auto_margins[3];
-            if stretch && row {
+            if stretch && (row || (vertical && available_cross.is_none())) {
                 let inner = item.cross_inner(row);
                 let cross = (cross_size - item.cross_margins(row) - inner).max(0.0);
-                let already = item
-                    .layout
-                    .as_ref()
-                    .is_some_and(|layout| (layout.rect.height - inner - cross).abs() <= 0.01);
+                let already = item.layout.as_ref().is_some_and(|layout| {
+                    let current = if row {
+                        layout.rect.height
+                    } else {
+                        layout.rect.width
+                    };
+                    (current - inner - cross).abs() <= 0.01
+                });
                 if !already {
                     item.layout = lay_out(item, Some(item.target), Some(cross));
                 }
             }
         }
-        let used = line
+        let used = items[line.clone()]
             .iter()
-            .map(|&index| items[index].outer_target(row))
+            .map(|item| item.outer_target(row))
             .sum::<f32>()
             + main_gap * line.len().saturating_sub(1) as f32;
         let mut free = container_main - used;
-        let auto_count = line
+        let auto_count = items[line.clone()]
             .iter()
-            .map(|&index| {
-                let margins = items[index].auto_margins;
+            .map(|item| {
+                let margins = item.auto_margins;
                 usize::from(margins[0]) + usize::from(margins[1])
             })
             .sum::<usize>();
@@ -6774,27 +6916,37 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         };
         let (start, between) = justify_offsets(style.justify_content, free, line.len());
         // in a row, baseline-aligned items share the lowest of their baselines
-        let line_baseline = line
+        let line_baseline = items[line.clone()]
             .iter()
-            .map(|&index| &items[index])
-            .filter(|item| row && item.align(style.align_items) == AlignItems::Baseline)
+            .filter(|item| {
+                row && !vertical && item.align(style.align_items) == AlignItems::Baseline
+            })
             .filter_map(|item| Some(item.margin.top + baseline_offset(item.layout.as_ref()?)))
             .fold(0.0_f32, f32::max);
         let mut cursor = start;
-        for &index in line {
-            let item = &mut items[index];
+        for item in &mut items[line.clone()] {
             let Some(mut child) = item.layout.take() else {
                 continue;
             };
-            let (main_start_margin, main_end_margin) = if row {
+            let (phys_ms, phys_me) = if row {
                 (item.margin.left, item.margin.right)
             } else {
                 (item.margin.top, item.margin.bottom)
             };
-            let (cross_start_margin, cross_end_margin) = if row {
+            let (main_start_margin, main_end_margin) = if main_reverse {
+                (phys_me, phys_ms)
+            } else {
+                (phys_ms, phys_me)
+            };
+            let (phys_cs, phys_ce) = if row {
                 (item.margin.top, item.margin.bottom)
             } else {
                 (item.margin.left, item.margin.right)
+            };
+            let (cross_start_margin, cross_end_margin) = if cross_reverse {
+                (phys_ce, phys_cs)
+            } else {
+                (phys_cs, phys_ce)
             };
             let start_auto = if item.auto_margins[0] {
                 auto_share
@@ -6821,7 +6973,11 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
                 (true, true) => ((cross_size - outer_cross) / 2.0).max(0.0),
                 (true, false) => (cross_size - outer_cross).max(0.0),
                 (false, true) => 0.0,
-                (false, false) if row && item.align(style.align_items) == AlignItems::Baseline => {
+                (false, false)
+                    if row
+                        && !vertical
+                        && item.align(style.align_items) == AlignItems::Baseline =>
+                {
                     line_baseline - cross_start_margin - baseline_offset(&child)
                 }
                 (false, false) => {
@@ -6830,12 +6986,17 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
             };
             let main_position = cursor + start_auto + main_start_margin;
             // a reversed axis runs from the main end
-            let main_position = if style.flex_direction.is_reverse() {
+            let main_position = if main_reverse {
                 container_main - main_position - main_size
             } else {
                 main_position
             };
             let cross_position = cross_cursor + cross_offset + cross_start_margin;
+            let cross_position = if cross_reverse {
+                container_cross - cross_position - cross_box
+            } else {
+                cross_position
+            };
             let (desired_x, desired_y) = if row {
                 (content_x + main_position, content_y + cross_position)
             } else {
@@ -6858,6 +7019,14 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
     }
     let content_height = if row { container_cross } else { container_main };
     let rect = Rect {
+        width: if vertical {
+            let horizontal_inner = padding.left + padding.right + border.left + border.right;
+            let gutter = (rect.width - (content_width + horizontal_inner)).max(0.0);
+            let final_width = if row { container_main } else { container_cross };
+            final_width + horizontal_inner + gutter
+        } else {
+            rect.width
+        },
         height: content_height + padding.top + padding.bottom + border.top + border.bottom,
         ..rect
     };
@@ -6986,10 +7155,15 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
 }
 
 fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
+    if input.style.writing_mode.is_vertical() {
+        return layout_vertical_grid_element(input);
+    }
     let _profile = crate::profile::scope("layout: grid");
     let GridLayoutInput {
         content_height,
         height_bounds,
+        explicit_width: _,
+        width_bounds: _,
         parent_opacity,
         parent_text,
         node,
@@ -7125,7 +7299,9 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
             }
         })
         .collect::<Vec<_>>();
-    items.sort_by_key(|item| item.style.order);
+    if items.iter().any(|item| item.style.order != 0) {
+        items.sort_by_key(|item| item.style.order);
+    }
 
     // the explicit grid, then every item's area in it
     let areas = style.grid_template_areas.map();
@@ -7237,7 +7413,12 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         .any(|sub| sub.as_ref().is_some_and(|sub| sub.subgridded[1]));
 
     let justify = |item: &GridItem<'_>| {
-        auto_margin_alignment(item.style.margin.left, item.style.margin.right)
+        let (start_m, end_m) = if style.rtl {
+            (item.style.margin.right, item.style.margin.left)
+        } else {
+            (item.style.margin.left, item.style.margin.right)
+        };
+        auto_margin_alignment(start_m, end_m)
             .unwrap_or(item.style.justify_self.unwrap_or(style.justify_items))
     };
     let align = |item: &GridItem<'_>| {
@@ -7642,20 +7823,33 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
     };
 
     // baseline-aligned items in a row share the lowest of their baselines
-    let mut row_baselines = vec![0.0_f32; row_sizes.len()];
-    for item in &items {
-        if let Some(child) = &item.layout
-            && align(item) == AlignItems::Baseline
-        {
-            let row = &mut row_baselines[item.area[1].0];
-            *row = row.max(item.margin.top + baseline_offset(child));
+    let has_baseline = items
+        .iter()
+        .any(|item| item.layout.is_some() && align(item) == AlignItems::Baseline);
+    let mut row_baselines = if has_baseline {
+        vec![0.0_f32; row_sizes.len()]
+    } else {
+        Vec::new()
+    };
+    if has_baseline {
+        for item in &items {
+            if let Some(child) = &item.layout
+                && align(item) == AlignItems::Baseline
+            {
+                let row = &mut row_baselines[item.area[1].0];
+                *row = row.max(item.margin.top + baseline_offset(child));
+            }
         }
     }
     let mut children = Vec::with_capacity(items.len());
     for (index, item) in items.iter_mut().enumerate() {
-        let cell_x = column_offsets[item.area[0].0];
-        let cell_y = row_offsets[item.area[1].0];
         let cell_width = span_size(&column_offsets, &column_sizes, item.area[0]);
+        let cell_x = if style.rtl {
+            content_width - (column_offsets[item.area[0].0] + cell_width)
+        } else {
+            column_offsets[item.area[0].0]
+        };
+        let cell_y = row_offsets[item.area[1].0];
         let cell_height = span_size(&row_offsets, &row_sizes, item.area[1]);
         if has_subgrid && let Some(sub) = subgrids[index].as_deref_mut() {
             let col_slice = sub.subgridded[0].then(|| make_col_slice(item.area[0]));
@@ -7733,8 +7927,12 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         }
         let free_x = cell_width - child.rect.width - item.margin.left - item.margin.right;
         let free_y = cell_height - child.rect.height - item.margin.top - item.margin.bottom;
-        let desired_x =
-            content_x + cell_x + item.margin.left + align_offset(justify(item), free_x, 0.0);
+        let justify_offset = align_offset(justify(item), free_x, 0.0);
+        let desired_x = if style.rtl {
+            content_x + cell_x + cell_width - item.margin.right - child.rect.width - justify_offset
+        } else {
+            content_x + cell_x + item.margin.left + justify_offset
+        };
         let desired_y = if item_align == AlignItems::Baseline {
             content_y + cell_y + row_baselines[item.area[1].0] - baseline_offset(&child)
         } else {
@@ -7777,6 +7975,1615 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         radii: resolve_corner_radii(style.border_radius, rect.width, rect.height, font_size),
         opacity: box_opacity,
         shadows: resolve_shadows(style.shadows, content_width, font_size),
+        filters,
+        border: BoxBorder::of(style),
+        outline: box_outline(style),
+        text: Vec::new(),
+        control_value: None,
+        control_selection: None,
+        control_focused: false,
+        control_text_origin: None,
+        children,
+        position: style.position,
+        visual_offset: (0.0, 0.0),
+        z_index: positioned_z_index(style),
+        creates_stacking_context: creates_stacking_context(style) || box_opacity < 1.0,
+        sticky_inset: (style.position == Position::Sticky).then(|| Box::new(style.inset)),
+        font_size,
+        overflow: style.overflow,
+        overflow_axes: style.overflow_axes(),
+        visible: style.visibility == Visibility::Visible,
+        pointer_events: style.pointer_events,
+        selectable: style.selectable,
+        cursor: style.cursor,
+        floated: false,
+        inline: false,
+        control: None,
+        selection: None,
+        selection_color: None,
+        scroll_content: Size::default(),
+        scroll_offset: (0.0, 0.0),
+        svg: None,
+        stable_gutter: style.scrollbar_gutter,
+        row_baseline: None,
+        scrollbar: scrollbar_for(
+            stylesheet,
+            (node.document, node.node),
+            style,
+            font_size,
+            style_state,
+        ),
+        margin,
+        child_shift: (0.0, 0.0),
+        has_child_shift,
+        has_sticky,
+        has_stacking_descendant,
+        has_backdrop_filter,
+        has_auto_visibility,
+    };
+    if mode != LayoutMode::Flow {
+        position_layout_box(
+            &mut layout,
+            style,
+            mode,
+            if mode == LayoutMode::Fixed {
+                viewport_block(viewport)
+            } else {
+                inherited_containing_block
+            },
+            font_size,
+        );
+    }
+    apply_relative_offset(&mut layout, style, inherited_containing_block, font_size);
+    apply_transform(&mut layout, style, font_size);
+    let positioned_block = padding_block(&layout);
+    append_positioned_to(
+        &mut layout,
+        positioned,
+        PositionedLayoutContext {
+            containing_block: if style.position == Position::Static
+                && style.content_visibility == ContentVisibility::Visible
+                && !style.transform_style_3d
+                && style.perspective.is_none()
+            {
+                inherited_containing_block
+            } else {
+                positioned_block
+            },
+            viewport: viewport_block(viewport),
+            viewport_size: viewport,
+            parent: child_parent,
+            stylesheet,
+            style_state,
+            track_viewport,
+        },
+    );
+    apply_perspective(&mut layout, style, font_size);
+    finalize_scroll(&mut layout, padding, style_state);
+    layout
+}
+
+pub(crate) fn vertical_char_upright(
+    character: char,
+    orientation: crate::css::TextOrientation,
+) -> bool {
+    match orientation {
+        crate::css::TextOrientation::Upright => !character.is_ascii_whitespace(),
+        crate::css::TextOrientation::Sideways => false,
+        crate::css::TextOrientation::Mixed => matches!(
+            character as u32,
+            0x3000..=0x30FF
+                | 0x3400..=0x4DBF
+                | 0x4E00..=0x9FFF
+                | 0xAC00..=0xD7AF
+                | 0xF900..=0xFAFF
+                | 0xFF00..=0xFFEF
+        ),
+    }
+}
+
+fn measure_vertical_segment(
+    text: &str,
+    upright: bool,
+    font_stack: FontStack,
+    font_size: f32,
+    font: FontStyle,
+    letter_spacing: f32,
+) -> f32 {
+    if upright {
+        let count = text.chars().count();
+        if count == 0 {
+            0.0
+        } else {
+            count as f32 * font_size + count.saturating_sub(1) as f32 * letter_spacing
+        }
+    } else {
+        measure_text(text, font_stack, font_size, font, letter_spacing)
+    }
+}
+
+struct VerticalFloat {
+    block_start: f32,
+    block_end: f32,
+    side: Float,
+    inline_extent: f32,
+}
+
+enum VerticalItem {
+    Space(f32),
+    Text {
+        run: TextRun,
+        inline_advance: f32,
+        block_thickness: f32,
+    },
+    Atomic {
+        layout: Rc<LayoutBox>,
+        inline_advance: f32,
+        block_thickness: f32,
+    },
+}
+
+struct VerticalLineState {
+    block_cursor: f32,
+    used_inline: f32,
+    max_inline_seen: f32,
+    line_thickness: f32,
+    trailing_space: bool,
+    pending_block_margin: Option<f32>,
+    items: Vec<VerticalItem>,
+    floats: Vec<VerticalFloat>,
+    // (logical_block_pos, logical_block_size, text_run)
+    placed_text: Vec<(f32, f32, TextRun)>,
+    // (logical_block_pos, logical_block_size, layout_box)
+    placed_children: Vec<(f32, f32, Rc<LayoutBox>)>,
+}
+
+impl VerticalLineState {
+    fn float_insets(&self, block_pos: f32, thickness: f32) -> (f32, f32) {
+        let (mut start_inset, mut end_inset) = (0.0_f32, 0.0_f32);
+        let band_end = block_pos + thickness.max(1.0);
+        for float in &self.floats {
+            if float.block_end > block_pos && float.block_start < band_end {
+                if float.side == Float::Left {
+                    start_inset = start_inset.max(float.inline_extent);
+                } else {
+                    end_inset = end_inset.max(float.inline_extent);
+                }
+            }
+        }
+        (start_inset, end_inset)
+    }
+
+    fn clearance(&self, clear: Clear) -> Option<f32> {
+        self.floats
+            .iter()
+            .filter(|float| match clear {
+                Clear::None => false,
+                Clear::Left => float.side == Float::Left,
+                Clear::Right => float.side == Float::Right,
+                Clear::Both => true,
+            })
+            .map(|float| float.block_end)
+            .reduce(f32::max)
+    }
+
+    fn float_block_end(&self) -> f32 {
+        self.floats
+            .iter()
+            .map(|float| float.block_end)
+            .fold(0.0_f32, f32::max)
+    }
+
+    fn flush(
+        &mut self,
+        content_y: f32,
+        inline_limit: f32,
+        align: TextAlign,
+        rtl: bool,
+        default_line_thickness: f32,
+    ) {
+        if self.items.is_empty() {
+            return;
+        }
+        let thickness = self.line_thickness.max(default_line_thickness);
+        let (start_inset, end_inset) = self.float_insets(self.block_cursor, thickness);
+        let available = (inline_limit - start_inset - end_inset).max(0.0);
+        let used = self.used_inline;
+        self.max_inline_seen = self.max_inline_seen.max(start_inset + used + end_inset);
+        let extra = (available - used).max(0.0);
+        let align_shift = match (align, rtl) {
+            (TextAlign::Left, _) | (TextAlign::Start, false) | (TextAlign::End, true) => 0.0,
+            (TextAlign::Center, _) => extra / 2.0,
+            (TextAlign::Right, _) | (TextAlign::End, false) | (TextAlign::Start, true) => extra,
+        };
+        let line_start = content_y + start_inset + align_shift;
+        let mut offset = 0.0_f32;
+        let block_pos = self.block_cursor;
+        for item in self.items.drain(..) {
+            match item {
+                VerticalItem::Space(space) => offset += space,
+                VerticalItem::Text {
+                    mut run,
+                    inline_advance,
+                    block_thickness,
+                } => {
+                    run.y = if rtl {
+                        line_start + used - offset - inline_advance
+                    } else {
+                        line_start + offset
+                    };
+                    let pad = ((thickness - block_thickness) / 2.0).max(0.0);
+                    self.placed_text
+                        .push((block_pos + pad, block_thickness, run));
+                    offset += inline_advance;
+                }
+                VerticalItem::Atomic {
+                    mut layout,
+                    inline_advance,
+                    block_thickness,
+                } => {
+                    let y = if rtl {
+                        line_start + used - offset - inline_advance + layout.margin.top
+                    } else {
+                        line_start + offset + layout.margin.top
+                    };
+                    let dy = y - layout.rect.y;
+                    if dy != 0.0 {
+                        translate_layout_box(Rc::make_mut(&mut layout), 0.0, dy);
+                    }
+                    let pad = ((thickness - block_thickness) / 2.0).max(0.0);
+                    let width = layout.rect.width;
+                    self.placed_children.push((block_pos + pad, width, layout));
+                    offset += inline_advance;
+                }
+            }
+        }
+        self.block_cursor += thickness;
+        self.used_inline = 0.0;
+        self.line_thickness = 0.0;
+        self.trailing_space = false;
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn layout_vertical_block_element(
+    input: GridLayoutInput<'_>,
+    containing_height: Option<f32>,
+) -> LayoutBox {
+    let GridLayoutInput {
+        content_height: explicit_height,
+        height_bounds,
+        explicit_width,
+        width_bounds,
+        parent_opacity,
+        parent_text,
+        node,
+        style,
+        stylesheet,
+        style_state,
+        margin,
+        padding,
+        border,
+        rect,
+        content_x,
+        content_y,
+        content_width,
+        font_size,
+        viewport,
+        containing_block,
+        inherited_containing_block,
+        mode,
+        track_viewport,
+    } = input;
+    let vertical_inner = padding.top + padding.bottom + border.top + border.bottom;
+    let vertical_extras = margin.top + margin.bottom + vertical_inner;
+    let horizontal_inner = padding.left + padding.right + border.left + border.right;
+    let definite_inline = explicit_height.or_else(|| {
+        containing_height.map(|height| {
+            (height - vertical_extras)
+                .max(0.0)
+                .min(height_bounds.1)
+                .max(height_bounds.0)
+        })
+    });
+    // orthogonal flow with auto inline-size wraps against viewport height per css writing modes 3
+    let inline_limit = definite_inline.unwrap_or_else(|| {
+        (viewport.height - vertical_extras)
+            .max(0.0)
+            .min(height_bounds.1)
+            .max(height_bounds.0)
+    });
+    let line_height = used_line_height(style, font_size);
+    let child_text = parent_text.child(style);
+    let child_parent = ParentStyle {
+        font_size,
+        color: style.color,
+        weight: style.font_weight,
+        text: child_text.clone(),
+        opacity: 1.0,
+    };
+    let box_opacity = style.opacity * parent_opacity;
+    let descendant_block = if style.position == Position::Static
+        && style.content_visibility == ContentVisibility::Visible
+        && !style.transform_style_3d
+        && style.perspective.is_none()
+    {
+        inherited_containing_block
+    } else {
+        containing_block
+    };
+    let mut state = VerticalLineState {
+        block_cursor: 0.0,
+        used_inline: 0.0,
+        max_inline_seen: 0.0,
+        line_thickness: 0.0,
+        trailing_space: false,
+        pending_block_margin: None,
+        items: Vec::new(),
+        floats: Vec::new(),
+        placed_text: Vec::new(),
+        placed_children: Vec::new(),
+    };
+    let mut positioned = Vec::new();
+    let generated = node.generated_content(stylesheet, style_state);
+    let is_rl = style.writing_mode.is_vertical_rl();
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_vertical_text(
+        raw: &str,
+        text_node: Option<NodeId>,
+        run_style: &Style,
+        run_font_size: f32,
+        run_line_height: f32,
+        container_style: &Style,
+        content_y: f32,
+        inline_limit: f32,
+        default_line_height: f32,
+        state: &mut VerticalLineState,
+    ) {
+        let transformed = run_style.text_transform.apply(raw);
+        let collapse = matches!(
+            run_style.space_collapse,
+            SpaceCollapse::Collapse | SpaceCollapse::PreserveBreaks
+        );
+        let letter_spacing = run_style
+            .letter_spacing
+            .resolve(run_font_size, run_font_size)
+            .unwrap_or(0.0);
+        let font = font_style(run_style, run_font_size);
+        let orientation = run_style.text_orientation;
+        let color = text_color(run_style);
+        let mut cursor = 0_usize;
+        let bytes = transformed.as_bytes();
+        while cursor < bytes.len() {
+            if raw.as_bytes().get(cursor) == Some(&b'\n')
+                && run_style.space_collapse == SpaceCollapse::PreserveBreaks
+            {
+                state.flush(
+                    content_y,
+                    inline_limit,
+                    container_style.text_align,
+                    container_style.rtl,
+                    default_line_height,
+                );
+                cursor += 1;
+                continue;
+            }
+            if transformed[cursor..]
+                .chars()
+                .next()
+                .is_some_and(char::is_whitespace)
+            {
+                let start = cursor;
+                while let Some(ch) = transformed[cursor..].chars().next() {
+                    if !ch.is_whitespace() {
+                        break;
+                    }
+                    cursor += ch.len_utf8();
+                }
+                if collapse {
+                    if !state.items.is_empty() {
+                        state.trailing_space = true;
+                    }
+                } else {
+                    let spaces = &transformed[start..cursor];
+                    let adv = measure_text(
+                        spaces,
+                        run_style.font_family,
+                        run_font_size,
+                        font,
+                        letter_spacing,
+                    );
+                    state.items.push(VerticalItem::Text {
+                        run: TextRun {
+                            text: spaces.to_string(),
+                            x: 0.0,
+                            y: 0.0,
+                            width: adv,
+                            font_size: run_font_size,
+                            letter_spacing,
+                            font_stack: run_style.font_family,
+                            color,
+                            font,
+                            rtl: run_style.rtl,
+                            writing_mode: container_style.writing_mode,
+                            text_orientation: crate::css::TextOrientation::Sideways,
+                            decoration: run_style.text_decoration,
+                            node: text_node,
+                            node_offset: start,
+                            source_len: spaces.encode_utf16().count(),
+                        },
+                        inline_advance: adv,
+                        block_thickness: run_line_height,
+                    });
+                    state.used_inline += adv;
+                    state.line_thickness = state.line_thickness.max(run_line_height);
+                }
+                continue;
+            }
+            let word_start = cursor;
+            while let Some(ch) = transformed[cursor..].chars().next() {
+                if ch.is_whitespace() {
+                    break;
+                }
+                cursor += ch.len_utf8();
+            }
+            let word = &transformed[word_start..cursor];
+            // split word into contiguous sideways vs upright segments so mixed cjk+latin renders cleanly
+            let mut seg_start = 0_usize;
+            while seg_start < word.len() {
+                let first_ch = word[seg_start..].chars().next().unwrap();
+                let upright = vertical_char_upright(first_ch, orientation);
+                let mut seg_end = seg_start + first_ch.len_utf8();
+                while let Some(ch) = word[seg_end..].chars().next() {
+                    if vertical_char_upright(ch, orientation) != upright {
+                        break;
+                    }
+                    seg_end += ch.len_utf8();
+                }
+                let segment = &word[seg_start..seg_end];
+                let spaced = state.trailing_space && !state.items.is_empty();
+                let space_adv = if spaced {
+                    measure_text(
+                        " ",
+                        run_style.font_family,
+                        run_font_size,
+                        font,
+                        letter_spacing,
+                    )
+                } else {
+                    0.0
+                };
+                let seg_adv = measure_vertical_segment(
+                    segment,
+                    upright,
+                    run_style.font_family,
+                    run_font_size,
+                    font,
+                    letter_spacing,
+                );
+                let (si, ei) = state.float_insets(
+                    state.block_cursor,
+                    state.line_thickness.max(run_line_height),
+                );
+                let avail = (inline_limit - si - ei).max(0.0);
+                if run_style.wrap
+                    && !state.items.is_empty()
+                    && state.used_inline + space_adv + seg_adv > avail + 0.01
+                {
+                    state.flush(
+                        content_y,
+                        inline_limit,
+                        container_style.text_align,
+                        container_style.rtl,
+                        default_line_height,
+                    );
+                }
+                let shown = if state.trailing_space && !state.items.is_empty() && !upright {
+                    format!(" {segment}")
+                } else {
+                    if state.trailing_space && !state.items.is_empty() && upright {
+                        state.items.push(VerticalItem::Space(space_adv));
+                        state.used_inline += space_adv;
+                    }
+                    segment.to_string()
+                };
+                state.trailing_space = false;
+                let adv = if shown.len() != segment.len() {
+                    measure_vertical_segment(
+                        &shown,
+                        false,
+                        run_style.font_family,
+                        run_font_size,
+                        font,
+                        letter_spacing,
+                    )
+                } else {
+                    seg_adv
+                };
+                let run_orient = if upright {
+                    crate::css::TextOrientation::Upright
+                } else {
+                    crate::css::TextOrientation::Sideways
+                };
+                state.items.push(VerticalItem::Text {
+                    run: TextRun {
+                        text: shown,
+                        x: 0.0,
+                        y: 0.0,
+                        width: adv,
+                        font_size: run_font_size,
+                        letter_spacing,
+                        font_stack: run_style.font_family,
+                        color,
+                        font,
+                        rtl: run_style.rtl,
+                        writing_mode: container_style.writing_mode,
+                        text_orientation: run_orient,
+                        decoration: run_style.text_decoration,
+                        node: text_node,
+                        node_offset: word_start + seg_start,
+                        source_len: segment.encode_utf16().count(),
+                    },
+                    inline_advance: adv,
+                    block_thickness: run_line_height,
+                });
+                state.used_inline += adv;
+                state.line_thickness = state.line_thickness.max(run_line_height);
+                seg_start = seg_end;
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk_vertical_inline<'a>(
+        inline_node: Subject<'a>,
+        inline_style: &Style,
+        inline_font_size: f32,
+        container_style: &Style,
+        content_y: f32,
+        inline_limit: f32,
+        default_line_height: f32,
+        viewport: Size,
+        descendant_block: ContainingBlock,
+        stylesheet: &Stylesheet,
+        style_state: &StyleState,
+        track_viewport: bool,
+        state: &mut VerticalLineState,
+    ) {
+        let inline_line_height = used_line_height(inline_style, inline_font_size);
+        let child_text = SharedText::of(&inherited_text(inline_style));
+        let inline_parent = ParentStyle {
+            font_size: inline_font_size,
+            color: inline_style.color,
+            weight: inline_style.font_weight,
+            text: child_text,
+            opacity: 1.0,
+        };
+        let generated = inline_node.generated_content(stylesheet, style_state);
+        for child in inline_node.children(&generated, stylesheet, &inline_parent, style_state) {
+            match child {
+                Child::Text(text_node, value) => {
+                    push_vertical_text(
+                        value,
+                        text_node,
+                        inline_style,
+                        inline_font_size,
+                        inline_line_height,
+                        container_style,
+                        content_y,
+                        inline_limit,
+                        default_line_height,
+                        state,
+                    );
+                }
+                Child::Element(sub) => {
+                    let sub_style =
+                        stylesheet.style_for_rc(sub.style_context(&inline_parent, style_state));
+                    if sub_style.display == Display::None || sub_style.position.is_out_of_flow() {
+                        continue;
+                    }
+                    let sub_font = sub_style
+                        .font_size
+                        .resolve(inline_font_size, inline_font_size)
+                        .unwrap_or(inline_font_size)
+                        .max(0.0);
+                    if sub_style.display == Display::Inline && sub.svg_root().is_none() {
+                        walk_vertical_inline(
+                            sub,
+                            &sub_style,
+                            sub_font,
+                            container_style,
+                            content_y,
+                            inline_limit,
+                            default_line_height,
+                            viewport,
+                            descendant_block,
+                            stylesheet,
+                            style_state,
+                            track_viewport,
+                            state,
+                        );
+                    } else if let Some(atomic) = layout_element_rc(ElementLayoutInput {
+                        node: sub,
+                        containing_x: 0.0,
+                        containing_y: content_y,
+                        containing_width: viewport.width,
+                        containing_height: Some(inline_limit),
+                        size_override: (None, None),
+                        floats: None,
+                        list_ordinal: 1,
+                        parent: inline_parent.clone(),
+                        context: LayoutContext {
+                            viewport,
+                            containing_block: descendant_block,
+                            mode: LayoutMode::Flow,
+                            stylesheet,
+                            style_state,
+                            track_viewport,
+                        },
+                        pre_style: Some((sub_style, false)),
+                    }) {
+                        let inline_adv =
+                            atomic.rect.height + atomic.margin.top + atomic.margin.bottom;
+                        let block_thick =
+                            atomic.rect.width + atomic.margin.left + atomic.margin.right;
+                        let (si, ei) = state.float_insets(
+                            state.block_cursor,
+                            state.line_thickness.max(block_thick),
+                        );
+                        if container_style.wrap
+                            && !state.items.is_empty()
+                            && state.used_inline + inline_adv
+                                > (inline_limit - si - ei).max(0.0) + 0.01
+                        {
+                            state.flush(
+                                content_y,
+                                inline_limit,
+                                container_style.text_align,
+                                container_style.rtl,
+                                default_line_height,
+                            );
+                        }
+                        state.items.push(VerticalItem::Atomic {
+                            layout: atomic,
+                            inline_advance: inline_adv,
+                            block_thickness: block_thick,
+                        });
+                        state.used_inline += inline_adv;
+                        state.line_thickness = state.line_thickness.max(block_thick);
+                    }
+                }
+            }
+        }
+    }
+
+    for child in node.children(&generated, stylesheet, &child_parent, style_state) {
+        match child {
+            Child::Text(text_node, value) => {
+                if !value.trim().is_empty()
+                    && let Some(pending) = state.pending_block_margin.take()
+                {
+                    state.block_cursor += pending;
+                }
+                push_vertical_text(
+                    value,
+                    text_node,
+                    style,
+                    font_size,
+                    line_height,
+                    style,
+                    content_y,
+                    inline_limit,
+                    line_height,
+                    &mut state,
+                );
+            }
+            Child::Element(child) => {
+                let before_style = crate::css::moment_reports();
+                let child_style =
+                    stylesheet.style_for_rc(child.style_context(&child_parent, style_state));
+                let child_momentary = crate::css::moment_reports() != before_style;
+                if child_style.display == Display::None {
+                    continue;
+                }
+                if child_style.position.is_out_of_flow() {
+                    positioned.push(child);
+                    continue;
+                }
+                if child_style.float != Float::None {
+                    if let Some(pending) = state.pending_block_margin.take() {
+                        state.block_cursor += pending;
+                    }
+                    let mut float_block = state.block_cursor;
+                    if let Some(clear_to) = state.clearance(child_style.clear) {
+                        float_block = float_block.max(clear_to);
+                    }
+                    if let Some(mut float_box) = layout_element_rc(ElementLayoutInput {
+                        node: child,
+                        containing_x: 0.0,
+                        containing_y: content_y,
+                        containing_width: explicit_width.unwrap_or(content_width),
+                        containing_height: Some(inline_limit),
+                        size_override: (None, None),
+                        floats: None,
+                        list_ordinal: 1,
+                        parent: child_parent.clone(),
+                        context: LayoutContext {
+                            viewport,
+                            containing_block: descendant_block,
+                            mode: LayoutMode::Flow,
+                            stylesheet,
+                            style_state,
+                            track_viewport,
+                        },
+                        pre_style: Some((child_style.clone(), child_momentary)),
+                    }) {
+                        let (bs_margin, be_margin) = if is_rl {
+                            (float_box.margin.right, float_box.margin.left)
+                        } else {
+                            (float_box.margin.left, float_box.margin.right)
+                        };
+                        let float_inline =
+                            float_box.rect.height + float_box.margin.top + float_box.margin.bottom;
+                        let (si, ei) = state.float_insets(float_block, float_box.rect.width);
+                        let y = if child_style.float == Float::Left {
+                            content_y + si + float_box.margin.top
+                        } else {
+                            content_y + inline_limit
+                                - ei
+                                - float_box.margin.bottom
+                                - float_box.rect.height
+                        };
+                        let dy = y - float_box.rect.y;
+                        if dy != 0.0 {
+                            translate_layout_box(Rc::make_mut(&mut float_box), 0.0, dy);
+                        }
+                        Rc::make_mut(&mut float_box).floated = true;
+                        let start = float_block + bs_margin;
+                        let end = start + float_box.rect.width + be_margin;
+                        state.floats.push(VerticalFloat {
+                            block_start: float_block,
+                            block_end: end,
+                            side: child_style.float,
+                            inline_extent: float_inline
+                                + if child_style.float == Float::Left {
+                                    si
+                                } else {
+                                    ei
+                                },
+                        });
+                        state.max_inline_seen = state.max_inline_seen.max(float_inline);
+                        state
+                            .placed_children
+                            .push((start, float_box.rect.width, float_box));
+                    }
+                    continue;
+                }
+                if !child_style.display.is_inline_level() {
+                    state.flush(
+                        content_y,
+                        inline_limit,
+                        style.text_align,
+                        style.rtl,
+                        line_height,
+                    );
+                    let child_font = child_style
+                        .font_size
+                        .resolve(font_size, font_size)
+                        .unwrap_or(font_size)
+                        .max(0.0);
+                    let child_margin = resolve_margins(
+                        child_style.margin,
+                        explicit_width.unwrap_or(content_width),
+                        child_font,
+                    );
+                    let (bs_margin, be_margin) = if is_rl {
+                        (child_margin.right, child_margin.left)
+                    } else {
+                        (child_margin.left, child_margin.right)
+                    };
+                    let collapsed = match state.pending_block_margin.take() {
+                        Some(pending) => collapse_margins(pending, bs_margin),
+                        None => bs_margin,
+                    };
+                    let mut block_pos = state.block_cursor + collapsed;
+                    if let Some(clear_to) = state.clearance(child_style.clear) {
+                        block_pos = block_pos.max(clear_to);
+                    }
+                    let child_box = layout_element_rc(ElementLayoutInput {
+                        node: child,
+                        containing_x: 0.0,
+                        containing_y: content_y,
+                        containing_width: explicit_width.unwrap_or(content_width),
+                        containing_height: Some(inline_limit),
+                        size_override: (None, None),
+                        floats: None,
+                        list_ordinal: 1,
+                        parent: child_parent.clone(),
+                        context: LayoutContext {
+                            viewport,
+                            containing_block: descendant_block,
+                            mode: LayoutMode::Flow,
+                            stylesheet,
+                            style_state,
+                            track_viewport,
+                        },
+                        pre_style: Some((child_style.clone(), child_momentary)),
+                    });
+                    if let Some(mut child_box) = child_box {
+                        // honor auto inline-axis (top/bottom) margins inside a vertical block
+                        let free_inline = inline_limit
+                            - child_box.rect.height
+                            - child_box.margin.top
+                            - child_box.margin.bottom;
+                        let extra_y = match (
+                            child_style.margin.top == Length::Auto,
+                            child_style.margin.bottom == Length::Auto,
+                        ) {
+                            (true, true) => (free_inline / 2.0).max(0.0),
+                            (true, false) => free_inline.max(0.0),
+                            _ => 0.0,
+                        };
+                        let desired_y = content_y + child_box.margin.top + extra_y;
+                        let dy = desired_y - child_box.rect.y;
+                        if dy != 0.0 {
+                            translate_layout_box(Rc::make_mut(&mut child_box), 0.0, dy);
+                        }
+                        state.max_inline_seen = state.max_inline_seen.max(
+                            child_box.rect.height + child_box.margin.top + child_box.margin.bottom,
+                        );
+                        state.block_cursor = block_pos + child_box.rect.width;
+                        state.pending_block_margin = Some(be_margin);
+                        state
+                            .placed_children
+                            .push((block_pos, child_box.rect.width, child_box));
+                    }
+                } else {
+                    if let Some(pending) = state.pending_block_margin.take() {
+                        state.block_cursor += pending;
+                    }
+                    let child_font = child_style
+                        .font_size
+                        .resolve(font_size, font_size)
+                        .unwrap_or(font_size)
+                        .max(0.0);
+                    if child_style.display == Display::Inline && child.svg_root().is_none() {
+                        walk_vertical_inline(
+                            child,
+                            &child_style,
+                            child_font,
+                            style,
+                            content_y,
+                            inline_limit,
+                            line_height,
+                            viewport,
+                            descendant_block,
+                            stylesheet,
+                            style_state,
+                            track_viewport,
+                            &mut state,
+                        );
+                    } else if let Some(atomic) = layout_element_rc(ElementLayoutInput {
+                        node: child,
+                        containing_x: 0.0,
+                        containing_y: content_y,
+                        containing_width: explicit_width.unwrap_or(content_width),
+                        containing_height: Some(inline_limit),
+                        size_override: (None, None),
+                        floats: None,
+                        list_ordinal: 1,
+                        parent: child_parent.clone(),
+                        context: LayoutContext {
+                            viewport,
+                            containing_block: descendant_block,
+                            mode: LayoutMode::Flow,
+                            stylesheet,
+                            style_state,
+                            track_viewport,
+                        },
+                        pre_style: Some((child_style, child_momentary)),
+                    }) {
+                        let inline_adv =
+                            atomic.rect.height + atomic.margin.top + atomic.margin.bottom;
+                        let block_thick =
+                            atomic.rect.width + atomic.margin.left + atomic.margin.right;
+                        let (si, ei) = state.float_insets(
+                            state.block_cursor,
+                            state.line_thickness.max(block_thick),
+                        );
+                        if style.wrap
+                            && !state.items.is_empty()
+                            && state.used_inline + inline_adv
+                                > (inline_limit - si - ei).max(0.0) + 0.01
+                        {
+                            state.flush(
+                                content_y,
+                                inline_limit,
+                                style.text_align,
+                                style.rtl,
+                                line_height,
+                            );
+                        }
+                        state.items.push(VerticalItem::Atomic {
+                            layout: atomic,
+                            inline_advance: inline_adv,
+                            block_thickness: block_thick,
+                        });
+                        state.used_inline += inline_adv;
+                        state.line_thickness = state.line_thickness.max(block_thick);
+                    }
+                }
+            }
+        }
+    }
+    state.flush(
+        content_y,
+        inline_limit,
+        style.text_align,
+        style.rtl,
+        line_height,
+    );
+    if let Some(pending) = state.pending_block_margin.take() {
+        state.block_cursor += pending;
+    }
+    let used_block = state.block_cursor.max(state.float_block_end());
+    let final_content_width = explicit_width
+        .unwrap_or_else(|| used_block.min(width_bounds.1).max(width_bounds.0))
+        .max(0.0);
+    let final_content_height = definite_inline
+        .unwrap_or_else(|| {
+            state
+                .max_inline_seen
+                .min(height_bounds.1)
+                .max(height_bounds.0)
+        })
+        .max(0.0);
+    let mut text = Vec::with_capacity(state.placed_text.len());
+    for (block_pos, block_size, mut run) in state.placed_text {
+        run.x = if is_rl {
+            content_x + final_content_width - block_pos - block_size
+        } else {
+            content_x + block_pos
+        };
+        text.push(run);
+    }
+    let mut children = Vec::with_capacity(state.placed_children.len());
+    for (block_pos, block_size, mut child) in state.placed_children {
+        let phys_x = if is_rl {
+            content_x + final_content_width - block_pos - block_size
+        } else {
+            content_x + block_pos
+        };
+        let dx = phys_x - child.rect.x;
+        if dx != 0.0 {
+            translate_layout_box(Rc::make_mut(&mut child), dx, 0.0);
+        }
+        children.push(child);
+    }
+    let gutter = (rect.width - (content_width + horizontal_inner)).max(0.0);
+    let rect = Rect {
+        width: final_content_width + horizontal_inner + gutter,
+        height: final_content_height + vertical_inner,
+        ..rect
+    };
+    let has_child_shift = children.iter().any(|child| child.has_child_shift);
+    let has_sticky =
+        style.position == Position::Sticky || children.iter().any(|child| child.has_sticky);
+    let has_stacking_descendant = box_has_stacking(&children);
+    let filters = crate::filter::Filters::of(style, font_size);
+    let has_backdrop_filter =
+        !filters.backdrop.is_empty() || children.iter().any(|child| child.has_backdrop_filter);
+    let has_auto_visibility = style.content_visibility == ContentVisibility::Auto
+        || children.iter().any(|child| child.has_auto_visibility);
+    let mut layout = LayoutBox {
+        node: node.node,
+        tag: node.name().to_string(),
+        rect,
+        background: style.background,
+        backgrounds: style.layers(),
+        masks: style.mask_layers(),
+        background_clip_text: style.background_clip_text,
+        object_fit: style.object_fit,
+        object_position: style.object_position.map(Box::new),
+        top_layer: false,
+        transform: None,
+        backface_hidden: style.backface_hidden,
+        preserve_3d: preserves_3d(style, box_opacity),
+        clip_path: None,
+        radii: resolve_corner_radii(style.border_radius, rect.width, rect.height, font_size),
+        opacity: box_opacity,
+        shadows: resolve_shadows(style.shadows, final_content_width, font_size),
+        filters,
+        border: BoxBorder::of(style),
+        outline: box_outline(style),
+        text,
+        control: None,
+        selection: None,
+        selection_color: None,
+        control_selection: None,
+        control_focused: false,
+        control_text_origin: None,
+        control_value: None,
+        children,
+        position: style.position,
+        visual_offset: (0.0, 0.0),
+        z_index: positioned_z_index(style),
+        creates_stacking_context: creates_stacking_context(style) || box_opacity < 1.0,
+        sticky_inset: (style.position == Position::Sticky).then(|| Box::new(style.inset)),
+        font_size,
+        overflow: style.overflow,
+        overflow_axes: style.overflow_axes(),
+        visible: style.visibility == Visibility::Visible,
+        pointer_events: style.pointer_events,
+        selectable: style.selectable,
+        cursor: style.cursor,
+        floated: false,
+        inline: false,
+        scroll_content: Size::default(),
+        scroll_offset: (0.0, 0.0),
+        svg: None,
+        stable_gutter: style.scrollbar_gutter,
+        row_baseline: None,
+        scrollbar: scrollbar_for(
+            stylesheet,
+            (node.document, node.node),
+            style,
+            font_size,
+            style_state,
+        ),
+        margin,
+        child_shift: (0.0, 0.0),
+        has_child_shift,
+        has_sticky,
+        has_stacking_descendant,
+        has_backdrop_filter,
+        has_auto_visibility,
+    };
+    if mode != LayoutMode::Flow {
+        position_layout_box(
+            &mut layout,
+            style,
+            mode,
+            if mode == LayoutMode::Fixed {
+                viewport_block(viewport)
+            } else {
+                inherited_containing_block
+            },
+            font_size,
+        );
+    }
+    apply_relative_offset(&mut layout, style, inherited_containing_block, font_size);
+    apply_transform(&mut layout, style, font_size);
+    let positioned_block = padding_block(&layout);
+    append_positioned_to(
+        &mut layout,
+        positioned,
+        PositionedLayoutContext {
+            containing_block: if style.position == Position::Static
+                && style.content_visibility == ContentVisibility::Visible
+                && !style.transform_style_3d
+                && style.perspective.is_none()
+            {
+                inherited_containing_block
+            } else {
+                positioned_block
+            },
+            viewport: viewport_block(viewport),
+            viewport_size: viewport,
+            parent: child_parent,
+            stylesheet,
+            style_state,
+            track_viewport,
+        },
+    );
+    apply_perspective(&mut layout, style, font_size);
+    finalize_scroll(&mut layout, padding, style_state);
+    layout
+}
+
+// vertical grid: columns run along the inline (vertical Y) axis, rows along the block (horizontal X) axis
+#[cold]
+#[inline(never)]
+fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
+    let _profile = crate::profile::scope("layout: grid");
+    let GridLayoutInput {
+        content_height,
+        height_bounds,
+        explicit_width,
+        width_bounds,
+        parent_opacity,
+        parent_text,
+        node,
+        style,
+        stylesheet,
+        style_state,
+        margin,
+        padding,
+        border,
+        rect,
+        content_x,
+        content_y,
+        content_width,
+        font_size,
+        viewport,
+        containing_block,
+        inherited_containing_block,
+        mode,
+        track_viewport,
+    } = input;
+    let is_rl = style.writing_mode.is_vertical_rl();
+    let child_text = parent_text.child(style);
+    let child_parent = ParentStyle {
+        font_size,
+        color: style.color,
+        weight: style.font_weight,
+        text: child_text.clone(),
+        opacity: 1.0,
+    };
+    let box_opacity = style.opacity * parent_opacity;
+    let item_block = if style.position == Position::Static {
+        inherited_containing_block
+    } else {
+        containing_block
+    };
+    let column_gap = style
+        .gap
+        .resolve(content_height.unwrap_or(0.0), font_size)
+        .unwrap_or(0.0)
+        .max(0.0);
+    let row_gap = style
+        .row_gap
+        .resolve(explicit_width.unwrap_or(content_width), font_size)
+        .unwrap_or(0.0)
+        .max(0.0);
+    let generated = node.generated_content(stylesheet, style_state);
+    let mut sources = Vec::new();
+    let mut positioned = Vec::new();
+    let mut run: Vec<(Option<NodeId>, &str)> = Vec::new();
+    for child in node.children(&generated, stylesheet, &child_parent, style_state) {
+        match child {
+            Child::Text(text_node, value) => run.push((text_node, value)),
+            Child::Element(child) => {
+                let before_style = crate::css::moment_reports();
+                let child_style =
+                    stylesheet.style_for_rc(child.style_context(&child_parent, style_state));
+                let child_momentary = crate::css::moment_reports() != before_style;
+                if child_style.display == Display::None {
+                    continue;
+                }
+                if run.iter().any(|(_, value)| !value.trim().is_empty()) {
+                    sources.push((FlexSource::Text(std::mem::take(&mut run)), None));
+                }
+                run.clear();
+                if child_style.position.is_out_of_flow() {
+                    positioned.push(child);
+                    continue;
+                }
+                sources.push((
+                    FlexSource::Element(child),
+                    Some((child_style, child_momentary)),
+                ));
+            }
+        }
+    }
+    if run.iter().any(|(_, value)| !value.trim().is_empty()) {
+        sources.push((FlexSource::Text(run), None));
+    }
+    let mut anonymous_style: Option<Rc<Style>> = None;
+    let mut items = sources
+        .into_iter()
+        .map(|(source, child_style)| {
+            let (child_style, style_momentary) = child_style.unwrap_or_else(|| {
+                let anon = anonymous_style.get_or_insert_with(|| {
+                    let mut anon = *style;
+                    anon.margin = Edges::zero();
+                    anon.padding = Edges::zero();
+                    anon.width = Length::Auto;
+                    anon.height = Length::Auto;
+                    anon.border = [BorderSide::INITIAL; 4];
+                    anon.order = 0;
+                    anon.align_self = None;
+                    anon.justify_self = None;
+                    anon.grid_column = GridPlacement::AUTO;
+                    anon.grid_row = GridPlacement::AUTO;
+                    Rc::new(anon)
+                });
+                (anon.clone(), false)
+            });
+            let child_font = child_style
+                .font_size
+                .resolve(font_size, font_size)
+                .unwrap_or(font_size)
+                .max(0.0);
+            let m = resolve_margins(
+                child_style.margin,
+                explicit_width.unwrap_or(content_width),
+                child_font,
+            );
+            let p = resolve_edges(
+                child_style.padding,
+                explicit_width.unwrap_or(content_width),
+                child_font,
+            );
+            let b = used_border(&child_style);
+            GridItem {
+                source,
+                style: child_style,
+                style_momentary,
+                margin: m,
+                padding: p,
+                border: b,
+                area: [(0, 1); 2],
+                width: None,
+                layout: None,
+            }
+        })
+        .collect::<Vec<_>>();
+    if items.iter().any(|item| item.style.order != 0) {
+        items.sort_by_key(|item| item.style.order);
+    }
+
+    let areas = style.grid_template_areas.map();
+    let mut columns = explicit_grid_tracks(
+        &style.grid_template_columns.list(),
+        content_height,
+        column_gap,
+        font_size,
+    );
+    let mut rows = explicit_grid_tracks(
+        &style.grid_template_rows.list(),
+        explicit_width,
+        row_gap,
+        font_size,
+    );
+    let auto_columns = implicit_track_sizes(style.grid_auto_columns);
+    let auto_rows = implicit_track_sizes(style.grid_auto_rows);
+    columns.pad_to(areas.columns, &auto_columns);
+    rows.pad_to(areas.rows, &auto_rows);
+    for area in &areas.areas {
+        rows.names
+            .push((area.rows.0, format!("{}-start", area.name)));
+        rows.names.push((area.rows.1, format!("{}-end", area.name)));
+        columns
+            .names
+            .push((area.columns.0, format!("{}-start", area.name)));
+        columns
+            .names
+            .push((area.columns.1, format!("{}-end", area.name)));
+    }
+    let placements = items
+        .iter()
+        .map(|item| {
+            [
+                resolve_grid_placement(item.style.grid_column, &columns),
+                resolve_grid_placement(item.style.grid_row, &rows),
+            ]
+        })
+        .collect::<Vec<_>>();
+    let (placed, counts, shift) = place_grid_items(
+        &placements,
+        [columns.tracks.len(), rows.tracks.len()],
+        style.grid_auto_flow_column,
+        style.grid_auto_flow_dense,
+        [false, false],
+    );
+    for (item, area) in items.iter_mut().zip(placed) {
+        item.area = area;
+    }
+    let column_tracks = columns.all_tracks(counts[0], shift[0], &auto_columns);
+    let row_tracks = rows.all_tracks(counts[1], shift[1], &auto_rows);
+    let column_collapsed = collapsed_tracks(&columns, counts[0], shift[0], &items, 0);
+    let row_collapsed = collapsed_tracks(&rows, counts[1], shift[1], &items, 1);
+
+    let lay_out = |item: &GridItem<'_>,
+                   cell_width: Option<f32>,
+                   cell_height: Option<f32>,
+                   override_size: (Option<f32>, Option<f32>)|
+     -> Option<Rc<LayoutBox>> {
+        match &item.source {
+            FlexSource::Text(pieces) => {
+                let joined: String = pieces.iter().map(|(_, t)| *t).collect();
+                let run_font = font_style(&item.style, font_size);
+                let adv = measure_text(&joined, item.style.font_family, font_size, run_font, 0.0);
+                let lh = used_line_height(&item.style, font_size);
+                let w = override_size.0.unwrap_or(lh);
+                let h = override_size.1.unwrap_or(adv);
+                let run = TextRun {
+                    text: joined,
+                    x: 0.0,
+                    y: 0.0,
+                    width: adv,
+                    font_size,
+                    letter_spacing: 0.0,
+                    font_stack: item.style.font_family,
+                    color: text_color(&item.style),
+                    font: run_font,
+                    rtl: item.style.rtl,
+                    writing_mode: style.writing_mode,
+                    text_orientation: item.style.text_orientation,
+                    decoration: item.style.text_decoration,
+                    node: pieces.first().and_then(|(n, _)| *n),
+                    node_offset: 0,
+                    source_len: 0,
+                };
+                Some(Rc::new(anonymous_box(
+                    node.node,
+                    Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: w,
+                        height: h,
+                    },
+                    vec![run],
+                    (font_size, style.cursor),
+                    box_opacity,
+                )))
+            }
+            _ => layout_element_rc(ElementLayoutInput {
+                node: item.source.subject().expect("element source"),
+                containing_x: 0.0,
+                containing_y: 0.0,
+                containing_width: cell_width.unwrap_or(explicit_width.unwrap_or(content_width)),
+                containing_height: cell_height.or(content_height),
+                size_override: override_size,
+                floats: None,
+                list_ordinal: 1,
+                parent: child_parent.clone(),
+                context: LayoutContext {
+                    viewport,
+                    containing_block: item_block,
+                    mode: LayoutMode::Flow,
+                    stylesheet,
+                    style_state,
+                    track_viewport,
+                },
+                pre_style: Some((item.style.clone(), item.style_momentary)),
+            }),
+        }
+    };
+
+    // measure items once to size inline (column) tracks along Y
+    for item in &mut items {
+        item.layout = lay_out(item, None, None, (None, None));
+    }
+    let col_items: Vec<(usize, usize)> = items.iter().map(|item| item.area[0]).collect();
+    let mut column_sizes = size_grid_tracks(
+        GridAxis {
+            tracks: &column_tracks,
+            collapsed: &column_collapsed,
+            available: content_height,
+            gap: column_gap,
+            font_size,
+            stretch: style.justify_content == JustifyContent::FlexStart,
+        },
+        &col_items,
+        &mut |index, _| {
+            let item = &items[index];
+            let h = item.layout.as_ref().map_or(0.0, |b| {
+                b.rect.height + item.margin.top + item.margin.bottom
+            });
+            [h, h, h]
+        },
+    );
+    let cols_total = grid_tracks_total(&column_sizes, &column_collapsed, column_gap);
+    let final_content_height = content_height.unwrap_or_else(|| {
+        let bounded = cols_total.min(height_bounds.1).max(height_bounds.0);
+        if bounded != cols_total {
+            column_sizes = size_grid_tracks(
+                GridAxis {
+                    tracks: &column_tracks,
+                    collapsed: &column_collapsed,
+                    available: Some(bounded),
+                    gap: column_gap,
+                    font_size,
+                    stretch: style.justify_content == JustifyContent::FlexStart,
+                },
+                &col_items,
+                &mut |index, _| {
+                    let item = &items[index];
+                    let h = item.layout.as_ref().map_or(0.0, |b| {
+                        b.rect.height + item.margin.top + item.margin.bottom
+                    });
+                    [h, h, h]
+                },
+            );
+        }
+        bounded
+    });
+    let column_offsets = grid_track_offsets(
+        &column_sizes,
+        &column_collapsed,
+        column_gap,
+        final_content_height,
+        style.justify_content,
+    );
+    let span_size = |offsets: &[f32], sizes: &[f32], (start, span): (usize, usize)| {
+        let end = start + span - 1;
+        offsets[end] + sizes[end] - offsets[start]
+    };
+    let justify = |item: &GridItem<'_>| {
+        let (start_m, end_m) = if style.rtl {
+            (item.style.margin.bottom, item.style.margin.top)
+        } else {
+            (item.style.margin.top, item.style.margin.bottom)
+        };
+        auto_margin_alignment(start_m, end_m)
+            .unwrap_or(item.style.justify_self.unwrap_or(style.justify_items))
+    };
+    let align = |item: &GridItem<'_>| {
+        let (start_m, end_m) = if is_rl {
+            (item.style.margin.right, item.style.margin.left)
+        } else {
+            (item.style.margin.left, item.style.margin.right)
+        };
+        auto_margin_alignment(start_m, end_m)
+            .unwrap_or(item.style.align_self.unwrap_or(style.align_items))
+    };
+    // lay out each item at its resolved column (inline Y) size so its block (X) size is exact
+    for item in &mut items {
+        let cell_height = span_size(&column_offsets, &column_sizes, item.area[0]);
+        let item_justify = justify(item);
+        let override_h = if item_justify == AlignItems::Stretch && item.style.height == Length::Auto
+        {
+            let inner =
+                item.padding.top + item.padding.bottom + item.border.top + item.border.bottom;
+            Some((cell_height - item.margin.top - item.margin.bottom - inner).max(0.0))
+        } else {
+            None
+        };
+        item.layout = lay_out(item, None, Some(cell_height), (None, override_h));
+    }
+    let row_items: Vec<(usize, usize)> = items.iter().map(|item| item.area[1]).collect();
+    let mut row_sizes = size_grid_tracks(
+        GridAxis {
+            tracks: &row_tracks,
+            collapsed: &row_collapsed,
+            available: explicit_width,
+            gap: row_gap,
+            font_size,
+            stretch: style.align_content == AlignContent::Stretch,
+        },
+        &row_items,
+        &mut |index, _| {
+            let item = &items[index];
+            let w = item
+                .layout
+                .as_ref()
+                .map_or(0.0, |b| b.rect.width + item.margin.left + item.margin.right);
+            [w, w, w]
+        },
+    );
+    let rows_total = grid_tracks_total(&row_sizes, &row_collapsed, row_gap);
+    let final_content_width = explicit_width.unwrap_or_else(|| {
+        let bounded = rows_total.min(width_bounds.1).max(width_bounds.0);
+        if bounded != rows_total {
+            row_sizes = size_grid_tracks(
+                GridAxis {
+                    tracks: &row_tracks,
+                    collapsed: &row_collapsed,
+                    available: Some(bounded),
+                    gap: row_gap,
+                    font_size,
+                    stretch: style.align_content == AlignContent::Stretch,
+                },
+                &row_items,
+                &mut |index, _| {
+                    let item = &items[index];
+                    let w = item
+                        .layout
+                        .as_ref()
+                        .map_or(0.0, |b| b.rect.width + item.margin.left + item.margin.right);
+                    [w, w, w]
+                },
+            );
+        }
+        bounded
+    });
+    let row_offsets = grid_track_offsets(
+        &row_sizes,
+        &row_collapsed,
+        row_gap,
+        final_content_width,
+        justify_for_content(style.align_content),
+    );
+    let mut children = Vec::with_capacity(items.len());
+    for item in &mut items {
+        let Some(mut child) = item.layout.take() else {
+            continue;
+        };
+        let cell_height = span_size(&column_offsets, &column_sizes, item.area[0]);
+        let cell_width = span_size(&row_offsets, &row_sizes, item.area[1]);
+        let cell_y = if style.rtl {
+            final_content_height - (column_offsets[item.area[0].0] + cell_height)
+        } else {
+            column_offsets[item.area[0].0]
+        };
+        let cell_x = if is_rl {
+            final_content_width - (row_offsets[item.area[1].0] + cell_width)
+        } else {
+            row_offsets[item.area[1].0]
+        };
+        let item_align = align(item);
+        let item_justify = justify(item);
+        if item_align == AlignItems::Stretch && item.style.width == Length::Auto {
+            let inner =
+                item.padding.left + item.padding.right + item.border.left + item.border.right;
+            let target_w = (cell_width - item.margin.left - item.margin.right - inner).max(0.0);
+            let target_h = if item_justify == AlignItems::Stretch
+                && item.style.height == Length::Auto
+            {
+                let inner_h =
+                    item.padding.top + item.padding.bottom + item.border.top + item.border.bottom;
+                Some((cell_height - item.margin.top - item.margin.bottom - inner_h).max(0.0))
+            } else {
+                None
+            };
+            if (child.rect.width - inner - target_w).abs() > 0.01 {
+                child = lay_out(
+                    item,
+                    Some(cell_width),
+                    Some(cell_height),
+                    (Some(target_w), target_h),
+                )
+                .unwrap_or(child);
+            }
+        }
+        let free_x = cell_width - child.rect.width - item.margin.left - item.margin.right;
+        let free_y = cell_height - child.rect.height - item.margin.top - item.margin.bottom;
+        let ax = align_offset(item_align, free_x, 0.0);
+        let jy = align_offset(item_justify, free_y, 0.0);
+        let desired_x = if is_rl {
+            content_x + cell_x + cell_width - item.margin.right - child.rect.width - ax
+        } else {
+            content_x + cell_x + item.margin.left + ax
+        };
+        let desired_y = if style.rtl {
+            content_y + cell_y + cell_height - item.margin.bottom - child.rect.height - jy
+        } else {
+            content_y + cell_y + item.margin.top + jy
+        };
+        let offset = (desired_x - child.rect.x, desired_y - child.rect.y);
+        if offset != (0.0, 0.0) {
+            translate_layout_box(Rc::make_mut(&mut child), offset.0, offset.1);
+        }
+        children.push(child);
+    }
+    let horizontal_inner = padding.left + padding.right + border.left + border.right;
+    let gutter = (rect.width - (content_width + horizontal_inner)).max(0.0);
+    let rect = Rect {
+        width: final_content_width + horizontal_inner + gutter,
+        height: final_content_height + padding.top + padding.bottom + border.top + border.bottom,
+        ..rect
+    };
+    let has_child_shift = children.iter().any(|child| child.has_child_shift);
+    let has_sticky =
+        style.position == Position::Sticky || children.iter().any(|child| child.has_sticky);
+    let has_stacking_descendant = box_has_stacking(&children);
+    let filters = crate::filter::Filters::of(style, font_size);
+    let has_backdrop_filter =
+        !filters.backdrop.is_empty() || children.iter().any(|child| child.has_backdrop_filter);
+    let has_auto_visibility = style.content_visibility == ContentVisibility::Auto
+        || children.iter().any(|child| child.has_auto_visibility);
+    let mut layout = LayoutBox {
+        node: node.node,
+        tag: node.name().to_string(),
+        rect,
+        background: style.background,
+        backgrounds: style.layers(),
+        masks: style.mask_layers(),
+        background_clip_text: style.background_clip_text,
+        object_fit: style.object_fit,
+        object_position: style.object_position.map(Box::new),
+        top_layer: false,
+        transform: None,
+        backface_hidden: style.backface_hidden,
+        preserve_3d: preserves_3d(style, box_opacity),
+        clip_path: None,
+        radii: resolve_corner_radii(style.border_radius, rect.width, rect.height, font_size),
+        opacity: box_opacity,
+        shadows: resolve_shadows(style.shadows, final_content_width, font_size),
         filters,
         border: BoxBorder::of(style),
         outline: box_outline(style),
@@ -8403,7 +10210,9 @@ fn prepare_subgrid_item<'a>(
             }
         })
         .collect::<Vec<_>>();
-    items.sort_by_key(|item| item.style.order);
+    if items.iter().any(|item| item.style.order != 0) {
+        items.sort_by_key(|item| item.style.order);
+    }
 
     let areas = style.grid_template_areas.map();
     let auto_cols = implicit_track_sizes(style.grid_auto_columns);
@@ -9379,6 +11188,8 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
     let GridLayoutInput {
         content_height,
         height_bounds: _,
+        explicit_width: _,
+        width_bounds: _,
         parent_opacity,
         parent_text,
         node,
@@ -11237,6 +13048,39 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
     }
     if let (Some(width), _) = control_content_size(node, &style, font_size, style_state) {
         return extras + width;
+    }
+    if style.writing_mode.is_vertical() {
+        let block = ContainingBlock {
+            x: 0.0,
+            y: 0.0,
+            width: containing_width,
+            height: 600.0,
+        };
+        if let Some(measured) = layout_element_rc(ElementLayoutInput {
+            node,
+            containing_x: 0.0,
+            containing_y: 0.0,
+            containing_width,
+            containing_height: None,
+            size_override: (None, None),
+            floats: None,
+            list_ordinal: 1,
+            parent: parent.clone(),
+            context: LayoutContext {
+                viewport: Size {
+                    width: containing_width.max(1.0),
+                    height: 600.0,
+                },
+                containing_block: block,
+                mode: LayoutMode::Flow,
+                stylesheet,
+                style_state,
+                track_viewport: false,
+            },
+            pre_style: None,
+        }) {
+            return margin.left + margin.right + measured.rect.width;
+        }
     }
     // a row of flex items, or of table cells, sits side by side as inline content does
     let row_flex = (matches!(style.display, Display::Flex | Display::InlineFlex)
@@ -13571,6 +15415,8 @@ fn flush_line(
             node_offset: fragment.node_offset,
             source_len: fragment.source_len,
             rtl: fragment.rtl,
+            writing_mode: crate::css::WritingMode::HorizontalTb,
+            text_orientation: crate::css::TextOrientation::Mixed,
             decoration: fragment.decoration,
         });
         x += fragment.width;
@@ -13701,6 +15547,8 @@ fn outside_marker(
             node_offset: 0,
             source_len: 0,
             rtl: false,
+            writing_mode: crate::css::WritingMode::HorizontalTb,
+            text_orientation: crate::css::TextOrientation::Mixed,
             decoration: Default::default(),
         };
         let mut marker = anonymous_box(node, rect, vec![run], (font_size, style.cursor), 1.0);
@@ -14030,10 +15878,8 @@ fn resolve_height(length: Length, containing_height: Option<f32>, font_size: f32
 }
 
 // margins may be negative, and auto reads as zero until a layout mode gives it a size
+#[inline]
 fn resolve_margins(edges: Edges, containing_width: f32, font_size: f32) -> ResolvedEdges {
-    if edges == Edges::zero() {
-        return ResolvedEdges::default();
-    }
     let side = |length: Length| length.resolve(containing_width, font_size).unwrap_or(0.0);
     ResolvedEdges {
         top: side(edges.top),
@@ -14068,7 +15914,13 @@ fn leading_margin(
     let (stylesheet, style_state) = styles;
     if !margins_pass_through(node, style)
         || used_border(style).top != 0.0
-        || resolve_edges(style.padding, width, font_size).top != 0.0
+        || style
+            .padding
+            .top
+            .resolve(width, font_size)
+            .unwrap_or(0.0)
+            .max(0.0)
+            != 0.0
         || node.generated_content(stylesheet, style_state)[0].is_some()
     {
         return None;
@@ -14121,7 +15973,7 @@ fn flow_top_margin(
     width: f32,
     styles: (&Stylesheet, &StyleState),
 ) -> f32 {
-    let own = resolve_margins(style.margin, width, font_size).top;
+    let own = style.margin.top.resolve(width, font_size).unwrap_or(0.0);
     match leading_margin(node, style, font_size, width, styles) {
         Some((_, inner)) => collapse_margins(own, inner),
         None => own,
@@ -14132,10 +15984,8 @@ fn collapse_margins(first: f32, second: f32) -> f32 {
     first.max(second).max(0.0) + first.min(second).min(0.0)
 }
 
+#[inline]
 pub(crate) fn resolve_edges(edges: Edges, containing_width: f32, font_size: f32) -> ResolvedEdges {
-    if edges == Edges::zero() {
-        return ResolvedEdges::default();
-    }
     ResolvedEdges {
         top: edges
             .top
@@ -14398,6 +16248,39 @@ fn optical_size(auto: bool, font_size: f32) -> u32 {
     if auto { font_size.to_bits() } else { 0 }
 }
 
+#[derive(Default)]
+struct TextWidthSlot {
+    hash: u64,
+    stack: FontStack,
+    size_bits: u32,
+    spacing_bits: u32,
+    font: FontStyle,
+    width: f32,
+    text: String,
+    filled: bool,
+}
+
+struct TextWidthCache {
+    // weak handle pins the FontSet allocation so pointer equality cannot suffer ABA reuse
+    font: std::rc::Weak<crate::font::FontSet>,
+    changes: u64,
+    slots: Box<[TextWidthSlot]>,
+}
+
+const TEXT_WIDTH_SLOTS: usize = 4096;
+
+thread_local! {
+    static TEXT_WIDTH_CACHE: std::cell::RefCell<TextWidthCache> =
+        std::cell::RefCell::new(TextWidthCache {
+            font: std::rc::Weak::new(),
+            changes: 0,
+            slots: (0..TEXT_WIDTH_SLOTS)
+                .map(|_| TextWidthSlot::default())
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        });
+}
+
 fn measure_text(
     text: &str,
     stack: FontStack,
@@ -14411,9 +16294,59 @@ fn measure_text(
         return fonts.measure(text, stack, font_size, font)
             + letter_spacing * text.chars().count() as f32;
     }
+    use std::hash::{Hash, Hasher};
+    let size_bits = font_size.to_bits();
+    let spacing_bits = letter_spacing.to_bits();
+    let mut hasher = crate::hashing::Fast::default();
+    text.hash(&mut hasher);
+    stack.hash(&mut hasher);
+    size_bits.hash(&mut hasher);
+    spacing_bits.hash(&mut hasher);
+    font.hash(&mut hasher);
+    let hash = hasher.finish();
+    let slot_index = (hash as usize) & (TEXT_WIDTH_SLOTS - 1);
+    let fonts_ptr = Rc::as_ptr(&fonts);
+    let changes = fonts.web_face_changes();
+    let cached = TEXT_WIDTH_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if !std::ptr::eq(cache.font.as_ptr(), fonts_ptr) || cache.changes != changes {
+            cache.font = Rc::downgrade(&fonts);
+            cache.changes = changes;
+            for slot in &mut cache.slots {
+                slot.filled = false;
+            }
+            return None;
+        }
+        let slot = &cache.slots[slot_index];
+        (slot.filled
+            && slot.hash == hash
+            && slot.stack == stack
+            && slot.size_bits == size_bits
+            && slot.spacing_bits == spacing_bits
+            && slot.font == font
+            && slot.text == text)
+            .then_some(slot.width)
+    });
+    if let Some(width) = cached {
+        return width;
+    }
     // spaced letters draw without ligatures, one glyph each
     let shaped = fonts.shape(text, stack, font_size, font, letter_spacing == 0.0);
-    shaped.width + letter_spacing * shaped.glyphs.len() as f32
+    let width = shaped.width + letter_spacing * shaped.glyphs.len() as f32;
+    TEXT_WIDTH_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let slot = &mut cache.slots[slot_index];
+        slot.hash = hash;
+        slot.stack = stack;
+        slot.size_bits = size_bits;
+        slot.spacing_bits = spacing_bits;
+        slot.font = font;
+        slot.width = width;
+        slot.text.clear();
+        slot.text.push_str(text);
+        slot.filled = true;
+    });
+    width
 }
 
 fn text_control_value(node: Subject<'_>, style_state: &StyleState) -> Option<String> {

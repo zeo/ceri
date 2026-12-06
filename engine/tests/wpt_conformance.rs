@@ -1099,3 +1099,678 @@ mod dom_ranges_events_traversal {
         );
     }
 }
+
+mod css_logical_properties_and_writing_modes {
+    use super::*;
+
+    #[test]
+    fn logical_sizing_spacing_borders_inset_and_cascade_order_in_ltr_and_rtl() {
+        assert_script_pass(
+            r#"<style>
+                body { margin: 0 }
+                .wrap { position: relative; width: 300px; height: 200px }
+                #ltr-box {
+                    direction: ltr;
+                    box-sizing: content-box;
+                    inline-size: 120px;
+                    block-size: 50px;
+                    min-inline-size: 100px;
+                    max-block-size: 40px;
+                    margin-inline: 10px 30px;
+                    margin-block: 6px 14px;
+                    padding-inline: 5px 15px;
+                    padding-block: 4px 8px;
+                    border-inline: 2px solid #000;
+                    border-inline-start-width: 6px;
+                    border-block: 3px solid #000;
+                }
+                #rtl-box {
+                    direction: rtl;
+                    box-sizing: content-box;
+                    inline-size: 120px;
+                    block-size: 40px;
+                    margin-inline: 10px 30px;
+                    padding-inline: 5px 15px;
+                    border-inline-start: 6px solid #000;
+                    border-inline-end: 2px solid #000;
+                }
+                #abs-ltr {
+                    position: absolute;
+                    direction: ltr;
+                    inset-inline-start: 20px;
+                    inset-block-start: 15px;
+                    inline-size: 30px;
+                    block-size: 25px;
+                }
+                #abs-rtl {
+                    position: absolute;
+                    direction: rtl;
+                    inset-inline-start: 20px;
+                    inset-block-start: 15px;
+                    inline-size: 30px;
+                    block-size: 25px;
+                }
+                #cascade-a { width: 50px; inline-size: 90px; height: 10px }
+                #cascade-b { inline-size: 90px; width: 50px; height: 10px }
+                #reset-box { width: 80px; inline-size: initial; height: 10px }
+                #cv-logical { content-visibility: hidden; contain-intrinsic-inline-size: 110px; contain-intrinsic-block-size: 65px }
+            </style>
+            <div class="wrap" id="wrap">
+                <div id="ltr-box"></div>
+                <div id="rtl-box"></div>
+                <div id="abs-ltr"></div>
+                <div id="abs-rtl"></div>
+                <div id="cascade-a"></div>
+                <div id="cascade-b"></div>
+                <div id="reset-box"></div>
+                <div id="cv-logical"></div>
+            </div>
+            <p id="out"></p>
+            <script>
+                const wrap = document.getElementById("wrap").getBoundingClientRect();
+                const ltr = document.getElementById("ltr-box").getBoundingClientRect();
+                const rtl = document.getElementById("rtl-box").getBoundingClientRect();
+                const absL = document.getElementById("abs-ltr").getBoundingClientRect();
+                const absR = document.getElementById("abs-rtl").getBoundingClientRect();
+                const ca = document.getElementById("cascade-a").getBoundingClientRect();
+                const cb = document.getElementById("cascade-b").getBoundingClientRect();
+                const rst = document.getElementById("reset-box").getBoundingClientRect();
+                const cv = document.getElementById("cv-logical").getBoundingClientRect();
+
+                const ltrOk = Math.abs(ltr.left - 10) < 0.5
+                    && Math.abs(ltr.top - 6) < 0.5
+                    && Math.abs(ltr.width - (120 + 5 + 15 + 6 + 2)) < 0.5
+                    && Math.abs(ltr.height - (40 + 4 + 8 + 3 + 3)) < 0.5;
+                // rtl swaps inline-start (right) and inline-end (left): left margin is 30
+                const rtlOk = Math.abs(rtl.left - 30) < 0.5
+                    && Math.abs(rtl.width - (120 + 5 + 15 + 6 + 2)) < 0.5;
+                const absOk = Math.abs(absL.left - 20) < 0.5
+                    && Math.abs((absL.top - wrap.top) - 15) < 0.5
+                    && Math.abs(absR.left - (300 - 20 - 30)) < 0.5
+                    && Math.abs((absR.top - wrap.top) - 15) < 0.5;
+                const cascadeOk = Math.abs(ca.width - 90) < 0.5
+                    && Math.abs(cb.width - 50) < 0.5
+                    && Math.abs(rst.width - 300) < 0.5
+                    && Math.abs(cv.height - 65) < 0.5;
+                const ok = ltrOk && rtlOk && absOk && cascadeOk;
+                document.getElementById("out").textContent = ok ? "PASS" : JSON.stringify({
+                    ltr: [ltr.left, ltr.top, ltr.width, ltr.height],
+                    rtl: [rtl.left, rtl.width],
+                    absL: [absL.left, absL.top],
+                    absR: [absR.left, absR.top],
+                    ca: ca.width, cb: cb.width, rst: rst.width, cv: cv.height
+                });
+            </script>"#,
+        );
+    }
+
+    #[test]
+    fn logical_border_radius_maps_corners_and_swaps_elliptical_axes_in_vertical_mode() {
+        let mut host = open_host(
+            r#"<style>
+                body { margin: 0; background: #ffffff }
+                #ltr {
+                    position: absolute; left: 10px; top: 10px;
+                    width: 60px; height: 60px;
+                    background: #0000ff;
+                    border-start-start-radius: 30px;
+                }
+                #rtl {
+                    position: absolute; left: 90px; top: 10px;
+                    direction: rtl;
+                    width: 60px; height: 60px;
+                    background: #00aa00;
+                    border-start-start-radius: 30px;
+                }
+                #vrl {
+                    position: absolute; left: 170px; top: 10px;
+                    writing-mode: vertical-rl;
+                    inline-size: 60px; block-size: 60px;
+                    background: #ff0000;
+                    /* inline radius = 40px (vertical), block radius = 10px (horizontal) at top-right */
+                    border-start-start-radius: 40px 10px;
+                }
+            </style><div id="ltr"></div><div id="rtl"></div><div id="vrl"></div>"#,
+            VIEWPORT,
+        );
+        let canvas = render_frame(&mut host);
+        // ltr: top-left (12, 12) is rounded out (white), top-right (68, 12) is square blue
+        assert_eq!(pixel_at(&canvas, 12, 12), [255, 255, 255, 255]);
+        assert_eq!(pixel_at(&canvas, 68, 12), [0, 0, 255, 255]);
+        // rtl: top-right (148, 12) is rounded out (white), top-left (92, 12) is square green
+        assert_eq!(pixel_at(&canvas, 148, 12), [255, 255, 255, 255]);
+        assert_eq!(pixel_at(&canvas, 92, 12), [0, 0xaa, 0, 255]);
+        // vertical-rl: start-start is top-right (x=230, y=10) with rx=10, ry=40
+        // (228, 18) is outside the rx=10, ry=40 ellipse (and would be inside unswapped rx=40, ry=10)
+        // (212, 12) is past rx=10 (and would be outside unswapped rx=40, ry=10)
+        assert_eq!(pixel_at(&canvas, 228, 18), [255, 255, 255, 255]);
+        assert_eq!(pixel_at(&canvas, 212, 12), [255, 0, 0, 255]);
+        // top-left of #vrl is square red
+        assert_eq!(pixel_at(&canvas, 172, 12), [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn logical_float_clear_and_text_align_follow_direction_and_writing_mode() {
+        assert_script_pass(
+            r#"<style>
+                body { margin: 0 }
+                #ltr-c { width: 200px; overflow: hidden }
+                #fl-ltr { float: inline-start; width: 40px; height: 20px }
+                #cl-ltr { clear: inline-start; height: 15px }
+                #rtl-c { direction: rtl; width: 200px; overflow: hidden }
+                #fl-rtl { float: inline-start; width: 40px; height: 20px }
+                #cl-rtl { clear: inline-start; height: 15px }
+                #vrl-c { writing-mode: vertical-rl; inline-size: 140px; block-size: 120px }
+                #fl-v { float: inline-end; inline-size: 40px; block-size: 30px }
+                #cl-v { clear: inline-end; inline-size: 50px; block-size: 25px }
+            </style>
+            <div id="ltr-c"><div id="fl-ltr"></div><div id="cl-ltr"></div></div>
+            <div id="rtl-c"><div id="fl-rtl"></div><div id="cl-rtl"></div></div>
+            <div id="vrl-c"><div id="fl-v"></div><div id="cl-v"></div></div>
+            <p id="out"></p>
+            <script>
+                const flL = document.getElementById("fl-ltr").getBoundingClientRect();
+                const clL = document.getElementById("cl-ltr").getBoundingClientRect();
+                const flR = document.getElementById("fl-rtl").getBoundingClientRect();
+                const clR = document.getElementById("cl-rtl").getBoundingClientRect();
+                const vc = document.getElementById("vrl-c").getBoundingClientRect();
+                const flV = document.getElementById("fl-v").getBoundingClientRect();
+                const clV = document.getElementById("cl-v").getBoundingClientRect();
+
+                const ltrOk = Math.abs(flL.left - 0) < 0.5 && Math.abs(clL.top - 20) < 0.5;
+                // rtl float: inline-start sits on the right edge (200 - 40 = 160)
+                const rtlOk = Math.abs(flR.left - 160) < 0.5 && clR.top >= flR.bottom - 0.5;
+                // vertical-rl float: inline-end sits at the bottom (vc.bottom - 40) and cl-v clears past it leftward
+                const vOk = Math.abs(flV.bottom - vc.bottom) < 0.5
+                    && clV.right <= flV.left + 0.5;
+                const ok = ltrOk && rtlOk && vOk;
+                document.getElementById("out").textContent = ok ? "PASS" : JSON.stringify({
+                    flL: [flL.left, flL.bottom], clL: clL.top,
+                    flR: [flR.left, flR.bottom], clR: clR.top,
+                    vc: [vc.left, vc.bottom], flV: [flV.left, flV.bottom], clV: [clV.right, clV.top]
+                });
+            </script>"#,
+        );
+    }
+
+    #[test]
+    fn writing_mode_vertical_rl_and_lr_block_flow_margin_collapse_and_supports() {
+        assert_script_pass(
+            r#"<style>
+                body { margin: 0 }
+                #vrl {
+                    writing-mode: vertical-rl;
+                    inline-size: 120px;
+                    border: 2px solid #000;
+                }
+                #a { block-size: 30px; inline-size: 60px; margin-block: 10px 20px; margin-inline: auto }
+                #b { block-size: 40px; inline-size: 50px; margin-block: 12px 8px }
+                #vlr {
+                    writing-mode: vertical-lr;
+                    inline-size: 100px;
+                }
+                #c { block-size: 25px; inline-size: 40px }
+                #d { block-size: 35px; inline-size: 40px }
+                #sup { width: 10px; height: 10px }
+                @supports (writing-mode: vertical-rl) and (inline-size: 10px) {
+                    #sup { width: 77px }
+                }
+            </style>
+            <div id="vrl"><div id="a"></div><div id="b"></div></div>
+            <div id="vlr"><div id="c"></div><div id="d"></div></div>
+            <div id="sup"></div>
+            <p id="out"></p>
+            <script>
+                const vrl = document.getElementById("vrl").getBoundingClientRect();
+                const a = document.getElementById("a").getBoundingClientRect();
+                const b = document.getElementById("b").getBoundingClientRect();
+                const c = document.getElementById("c").getBoundingClientRect();
+                const d = document.getElementById("d").getBoundingClientRect();
+                const sup = document.getElementById("sup").getBoundingClientRect();
+
+                // auto block-size = 10 + 30 + max(20, 12) + 40 + 8 = 108 content + 4 border = 112
+                const vrlSizeOk = Math.abs(vrl.width - 112) < 0.5
+                    && Math.abs(vrl.height - 124) < 0.5;
+                // vertical-rl: #a sits to the right of #b with 20px collapsed gap; #a centered vertically via margin-inline: auto
+                const vrlFlowOk = a.left > b.left
+                    && Math.abs((a.left - b.right) - 20) < 0.5
+                    && Math.abs((a.top - (vrl.top + 2)) - 30) < 0.5;
+                // vertical-lr: #c sits to the left of #d
+                const vlrOk = Math.abs(c.left - 0) < 0.5
+                    && Math.abs(d.left - 25) < 0.5
+                    && Math.abs(c.width - 25) < 0.5
+                    && Math.abs(d.width - 35) < 0.5;
+                const supOk = Math.abs(sup.width - 77) < 0.5;
+                const ok = vrlSizeOk && vrlFlowOk && vlrOk && supOk;
+                document.getElementById("out").textContent = ok ? "PASS" : JSON.stringify({
+                    vrl: [vrl.width, vrl.height],
+                    a: [a.left, a.top, a.width, a.height],
+                    b: [b.left, b.right, b.width],
+                    c: [c.left, c.width], d: [d.left, d.width], sup: sup.width
+                });
+            </script>"#,
+        );
+    }
+
+    #[test]
+    fn vertical_text_wrapping_and_orientation_paint_pixels() {
+        let mut host = open_host(
+            r#"<style>
+                body { margin: 0; background: #ffffff }
+                #sideways {
+                    position: absolute; left: 10px; top: 10px;
+                    writing-mode: vertical-rl;
+                    text-orientation: sideways;
+                    inline-size: 90px;
+                    font-size: 16px;
+                    line-height: 20px;
+                    color: #ff0000;
+                }
+                #upright {
+                    position: absolute; left: 120px; top: 10px;
+                    writing-mode: vertical-lr;
+                    text-orientation: upright;
+                    inline-size: 120px;
+                    font-size: 16px;
+                    line-height: 22px;
+                    color: #0000ff;
+                }
+            </style>
+            <div id="sideways">MMMM MMMM MMMM</div>
+            <div id="upright">ABCD</div>
+            <button id="snap">s</button><p id="sw"></p><p id="uh"></p>
+            <script>
+                document.getElementById("snap").addEventListener("click", () => {
+                    document.getElementById("sw").textContent = String(document.getElementById("sideways").getBoundingClientRect().width);
+                    document.getElementById("uh").textContent = String(document.getElementById("upright").getBoundingClientRect().height);
+                });
+            </script>"#,
+            VIEWPORT,
+        );
+        snap(&mut host);
+        let sw = parse_f32_text(&mut host, "sw");
+        let uh = parse_f32_text(&mut host, "uh");
+        // three wrapped vertical columns of 20px line-height => width >= 40px
+        assert!(
+            sw >= 40.0,
+            "wrapped vertical text should span multiple columns, got width={sw}"
+        );
+        assert!(
+            (uh - 120.0).abs() < 0.5,
+            "upright container inline-size should be 120px, got {uh}"
+        );
+
+        let canvas = render_frame(&mut host);
+        let mut red_pixels = 0_usize;
+        for y in 10..100 {
+            for x in 10..(10 + sw.ceil() as u32).min(115) {
+                let px = pixel_at(&canvas, x, y);
+                if px[0] > 180 && px[1] < 100 && px[2] < 100 {
+                    red_pixels += 1;
+                }
+            }
+        }
+        assert!(
+            red_pixels >= 20,
+            "sideways vertical text should paint red glyph pixels inside column, got {red_pixels}"
+        );
+
+        let mut blue_top = 0_usize;
+        let mut blue_lower = 0_usize;
+        for y in 10..42 {
+            for x in 120..150 {
+                let px = pixel_at(&canvas, x, y);
+                if px[2] > 180 && px[0] < 100 && px[1] < 100 {
+                    blue_top += 1;
+                }
+            }
+        }
+        for y in 42..90 {
+            for x in 120..150 {
+                let px = pixel_at(&canvas, x, y);
+                if px[2] > 180 && px[0] < 100 && px[1] < 100 {
+                    blue_lower += 1;
+                }
+            }
+        }
+        assert!(
+            blue_top >= 8 && blue_lower >= 8,
+            "upright text should stack glyphs vertically across Y, got top={blue_top} lower={blue_lower}"
+        );
+    }
+
+    #[test]
+    fn flexbox_respects_vertical_writing_mode_rtl_wrap_and_gaps() {
+        assert_script_pass(
+            r#"<style>
+                body { margin: 0 }
+                #vrl-row {
+                    display: flex;
+                    writing-mode: vertical-rl;
+                    flex-wrap: wrap;
+                    inline-size: 90px;
+                    column-gap: 10px;
+                    row-gap: 6px;
+                }
+                #vrl-row > div { inline-size: 40px; block-size: 20px }
+                #vlr-row {
+                    display: flex;
+                    writing-mode: vertical-lr;
+                    flex-wrap: wrap;
+                    inline-size: 90px;
+                    row-gap: 6px;
+                }
+                #vlr-row > div { inline-size: 40px; block-size: 20px }
+                #vrl-col {
+                    display: flex;
+                    writing-mode: vertical-rl;
+                    flex-direction: column;
+                    inline-size: 50px;
+                    row-gap: 8px;
+                }
+                #vrl-col > div { block-size: 30px; inline-size: 50px }
+                #rtl-flex {
+                    display: flex;
+                    direction: rtl;
+                    width: 100px;
+                    column-gap: 10px;
+                }
+                #rtl-flex > div { width: 30px; height: 20px }
+            </style>
+            <div id="vrl-row"><div id="vr1"></div><div id="vr2"></div><div id="vr3"></div></div>
+            <div id="vlr-row"><div id="vl1"></div><div id="vl2"></div><div id="vl3"></div></div>
+            <div id="vrl-col"><div id="vc1"></div><div id="vc2"></div></div>
+            <div id="rtl-flex"><div id="rf1"></div><div id="rf2"></div></div>
+            <p id="out"></p>
+            <script>
+                const vr1 = document.getElementById("vr1").getBoundingClientRect();
+                const vr2 = document.getElementById("vr2").getBoundingClientRect();
+                const vr3 = document.getElementById("vr3").getBoundingClientRect();
+                const vl1 = document.getElementById("vl1").getBoundingClientRect();
+                const vl3 = document.getElementById("vl3").getBoundingClientRect();
+                const vc1 = document.getElementById("vc1").getBoundingClientRect();
+                const vc2 = document.getElementById("vc2").getBoundingClientRect();
+                const rf1 = document.getElementById("rf1").getBoundingClientRect();
+                const rf2 = document.getElementById("rf2").getBoundingClientRect();
+
+                // vrl-row: vr1 and vr2 stack vertically (40 + 10 + 40 = 90); vr3 wraps to the left by 20 + 6 = 26
+                const vrlRowOk = Math.abs((vr2.top - vr1.bottom) - 10) < 0.5
+                    && Math.abs(vr1.left - vr2.left) < 0.5
+                    && Math.abs((vr1.left - vr3.right) - 6) < 0.5
+                    && Math.abs(vr3.top - vr1.top) < 0.5;
+                // vlr-row: vl3 wraps to the right of vl1
+                const vlrRowOk = Math.abs((vl3.left - vl1.right) - 6) < 0.5;
+                // vrl-col: column main axis runs right-to-left
+                const vrlColOk = Math.abs((vc1.left - vc2.right) - 8) < 0.5;
+                // rtl-flex: rf1 sits at right edge (100 - 30 = 70), rf2 at 70 - 10 - 30 = 30
+                const rtlFlexOk = Math.abs(rf1.left - 70) < 0.5
+                    && Math.abs(rf2.left - 30) < 0.5;
+                const ok = vrlRowOk && vlrRowOk && vrlColOk && rtlFlexOk;
+                document.getElementById("out").textContent = ok ? "PASS" : JSON.stringify({
+                    vr1: [vr1.left, vr1.top, vr1.bottom],
+                    vr2: [vr2.left, vr2.top],
+                    vr3: [vr3.left, vr3.right, vr3.top],
+                    vl1: [vl1.left, vl1.right], vl3: vl3.left,
+                    vc1: vc1.left, vc2: vc2.right,
+                    rf1: rf1.left, rf2: rf2.left
+                });
+            </script>"#,
+        );
+    }
+
+    #[test]
+    fn grid_respects_vertical_writing_mode_and_rtl() {
+        assert_script_pass(
+            r#"<style>
+                body { margin: 0 }
+                #vrl-grid {
+                    display: grid;
+                    writing-mode: vertical-rl;
+                    grid-template-columns: 40px 60px;
+                    grid-template-rows: 30px 50px;
+                    column-gap: 10px;
+                    row-gap: 8px;
+                }
+                #vlr-grid {
+                    display: grid;
+                    writing-mode: vertical-lr;
+                    grid-template-columns: 30px 30px;
+                    grid-template-rows: 25px 45px;
+                    row-gap: 5px;
+                }
+                #rtl-grid {
+                    display: grid;
+                    direction: rtl;
+                    width: 110px;
+                    grid-template-columns: 40px 60px;
+                    column-gap: 10px;
+                }
+                #rtl-grid > div { height: 20px }
+            </style>
+            <div id="vrl-grid"><div id="g1"></div><div id="g2"></div><div id="g3"></div><div id="g4"></div></div>
+            <div id="vlr-grid"><div id="l1"></div><div id="l2"></div><div id="l3"></div><div id="l4"></div></div>
+            <div id="rtl-grid"><div id="r1"></div><div id="r2"></div></div>
+            <p id="out"></p>
+            <script>
+                const vg = document.getElementById("vrl-grid").getBoundingClientRect();
+                const g1 = document.getElementById("g1").getBoundingClientRect();
+                const g2 = document.getElementById("g2").getBoundingClientRect();
+                const g3 = document.getElementById("g3").getBoundingClientRect();
+                const g4 = document.getElementById("g4").getBoundingClientRect();
+                const l1 = document.getElementById("l1").getBoundingClientRect();
+                const l3 = document.getElementById("l3").getBoundingClientRect();
+                const r1 = document.getElementById("r1").getBoundingClientRect();
+                const r2 = document.getElementById("r2").getBoundingClientRect();
+
+                // vrl-grid: columns along Y (40, 60 + 10 gap = 110 height), rows right-to-left along X (30, 50 + 8 gap = 88 width)
+                const vrlOk = Math.abs(vg.width - 88) < 0.5
+                    && Math.abs(vg.height - 110) < 0.5
+                    && Math.abs(g1.width - 30) < 0.5 && Math.abs(g1.height - 40) < 0.5
+                    && Math.abs(g2.height - 60) < 0.5 && Math.abs((g2.top - g1.bottom) - 10) < 0.5
+                    && Math.abs(g3.width - 50) < 0.5 && Math.abs((g1.left - g3.right) - 8) < 0.5
+                    && Math.abs(g4.left - g3.left) < 0.5 && Math.abs(g4.top - g2.top) < 0.5;
+                // vlr-grid: row 2 (l3) sits to the right of row 1 (l1)
+                const vlrOk = Math.abs((l3.left - l1.right) - 5) < 0.5;
+                // rtl-grid: col 1 (40px) sits at right (x=70..110), col 2 (60px) sits at left (x=0..60)
+                const rtlOk = Math.abs(r1.left - 70) < 0.5 && Math.abs(r2.left - 0) < 0.5;
+                const ok = vrlOk && vlrOk && rtlOk;
+                document.getElementById("out").textContent = ok ? "PASS" : JSON.stringify({
+                    vg: [vg.width, vg.height],
+                    g1: [g1.left, g1.top, g1.width, g1.height],
+                    g2: [g2.left, g2.top, g2.height],
+                    g3: [g3.left, g3.right, g3.width],
+                    l1: l1.right, l3: l3.left, r1: r1.left, r2: r2.left
+                });
+            </script>"#,
+        );
+    }
+
+    #[test]
+    fn logical_properties_drive_transitions_and_keyframes_across_directions() {
+        let mut host = open_host(
+            r#"<style>
+                body { margin: 0 }
+                @keyframes slide-in {
+                    from { margin-inline-start: 0px }
+                    to { margin-inline-start: 80px }
+                }
+                #ltr-tr {
+                    inline-size: 40px; block-size: 20px;
+                    transition: inline-size 200ms linear;
+                }
+                #ltr-tr.go { width: 120px }
+                #vrl-tr {
+                    writing-mode: vertical-rl;
+                    inline-size: 40px; block-size: 20px;
+                    transition: inline-size 200ms linear;
+                }
+                #vrl-tr.go { inline-size: 120px }
+                #rtl-kf {
+                    direction: rtl;
+                    width: 200px;
+                }
+                #rtl-inner {
+                    width: 40px; height: 20px;
+                    margin-inline-start: 0px;
+                    animation: slide-in 200ms linear forwards;
+                }
+            </style>
+            <div id="ltr-tr"></div>
+            <div id="vrl-tr"></div>
+            <div id="rtl-kf"><div id="rtl-inner"></div></div>
+            <button id="snap">s</button><p id="lw"></p><p id="vh"></p><p id="rx"></p>
+            <script>
+                document.getElementById("snap").addEventListener("click", () => {
+                    document.getElementById("lw").textContent = String(document.getElementById("ltr-tr").getBoundingClientRect().width);
+                    document.getElementById("vh").textContent = String(document.getElementById("vrl-tr").getBoundingClientRect().height);
+                    document.getElementById("rx").textContent = String(parseFloat(getComputedStyle(document.getElementById("rtl-inner")).marginRight));
+                });
+            </script>"#,
+            VIEWPORT,
+        );
+        set_attr(&mut host, "ltr-tr", "class", "go");
+        set_attr(&mut host, "vrl-tr", "class", "go");
+        host.input(InputEvent::AdvanceTime(1)).unwrap();
+        host.input(InputEvent::AdvanceTime(100)).unwrap();
+        snap(&mut host);
+
+        let lw = parse_f32_text(&mut host, "lw");
+        let vh = parse_f32_text(&mut host, "vh");
+        let rmr = parse_f32_text(&mut host, "rx");
+        assert!(
+            lw > 65.0 && lw < 95.0,
+            "inline-size -> width transition should be mid-flight, got {lw}"
+        );
+        assert!(
+            vh > 65.0 && vh < 95.0,
+            "vertical-rl inline-size transition should animate height, got {vh}"
+        );
+        assert!(
+            rmr > 25.0 && rmr < 55.0,
+            "rtl @keyframes margin-inline-start should animate margin-right (~40px), got {rmr}"
+        );
+    }
+
+    #[test]
+    fn border_none_flex_calc_and_sticky_subgrid_transform_transition_interaction() {
+        let mut host = open_host(
+            r#"<style>
+                body { margin: 0; background: #ffffff }
+                #bnone {
+                    width: 40px; height: 20px;
+                    border: none;
+                    transition: border-top-width 200ms linear;
+                }
+                #bnone.on { border: 8px solid #000000 }
+                #bhidden {
+                    width: 40px; height: 20px;
+                    border-top: hidden;
+                    transition: border-top-width 200ms linear;
+                }
+                #bhidden.on { border-top: 8px solid #000000 }
+                #flex-host { display: flex; width: 200px }
+                #fcalc { flex: 0 0 calc(50% - 10px); height: 10px }
+                #scroller {
+                    position: relative;
+                    width: 240px;
+                    height: 120px;
+                    overflow: auto;
+                }
+                #grid {
+                    display: grid;
+                    grid-template-columns: 50px 1fr 40px;
+                    column-gap: 10px;
+                    width: 220px;
+                }
+                #spacer { grid-column: 1 / 4; height: 60px }
+                #sticky-sub {
+                    grid-column: 1 / 4;
+                    position: sticky;
+                    inset-block-start: 10px;
+                    display: grid;
+                    grid-template-columns: subgrid;
+                }
+                #cell-a, #cell-b, #cell-c { height: 20px }
+                #card {
+                    background: #00aa00;
+                    transform: translateX(0px);
+                    transition: transform 200ms linear;
+                }
+                #card.shift { transform: translateX(40px) }
+                #tail { grid-column: 1 / 4; height: 220px }
+            </style>
+            <div id="bnone"></div>
+            <div id="bhidden"></div>
+            <div id="flex-host"><div id="fcalc"></div></div>
+            <div id="scroller">
+                <div id="grid">
+                    <div id="spacer"></div>
+                    <div id="sticky-sub">
+                        <div id="cell-a"></div>
+                        <div id="cell-b"><div id="card" style="height:20px"></div></div>
+                        <div id="cell-c"></div>
+                    </div>
+                    <div id="tail"></div>
+                </div>
+            </div>
+            <button id="snap">s</button>
+            <p id="btw"></p><p id="bhw"></p><p id="fcw"></p><p id="st"></p><p id="cbw"></p><p id="cl"></p>
+            <script>
+                document.getElementById("snap").addEventListener("click", () => {
+                    const sc = document.getElementById("scroller");
+                    sc.scrollTop = 90;
+                    document.getElementById("btw").textContent = String(parseFloat(getComputedStyle(document.getElementById("bnone")).borderTopWidth));
+                    document.getElementById("bhw").textContent = String(parseFloat(getComputedStyle(document.getElementById("bhidden")).borderTopWidth));
+                    document.getElementById("fcw").textContent = String(document.getElementById("fcalc").getBoundingClientRect().width);
+                    const sr = sc.getBoundingClientRect();
+                    const sub = document.getElementById("sticky-sub").getBoundingClientRect();
+                    document.getElementById("st").textContent = String(sub.top - sr.top);
+                    const cb = document.getElementById("cell-b").getBoundingClientRect();
+                    document.getElementById("cbw").textContent = String(cb.width);
+                    const card = document.getElementById("card").getBoundingClientRect();
+                    document.getElementById("cl").textContent = String(card.left - cb.left);
+                });
+            </script>"#,
+            VIEWPORT,
+        );
+        set_attr(&mut host, "bnone", "class", "on");
+        set_attr(&mut host, "bhidden", "class", "on");
+        set_attr(&mut host, "card", "class", "shift");
+        host.input(InputEvent::AdvanceTime(1)).unwrap();
+        host.input(InputEvent::AdvanceTime(100)).unwrap();
+        snap(&mut host);
+
+        let btw = parse_f32_text(&mut host, "btw");
+        let bhw = parse_f32_text(&mut host, "bhw");
+        let fcw = parse_f32_text(&mut host, "fcw");
+        let st = parse_f32_text(&mut host, "st");
+        let cbw = parse_f32_text(&mut host, "cbw");
+        let cl = parse_f32_text(&mut host, "cl");
+        // border: none/hidden -> 8px solid transitions 0px -> 8px (mid ~4px, below 4.8px, not 5.5px)
+        assert!(
+            btw > 2.5 && btw < 4.8,
+            "border: none must start from 0px (mid ~4px), got {btw}"
+        );
+        assert!(
+            bhw > 2.5 && bhw < 4.8,
+            "border-top: hidden must start from 0px (mid ~4px), got {bhw}"
+        );
+        assert!(
+            (fcw - 90.0).abs() < 0.5,
+            "flex: 0 0 calc(50% - 10px) in 200px host should be 90px, got {fcw}"
+        );
+        assert!(
+            (st - 10.0).abs() < 0.5,
+            "sticky subgrid should clamp at inset-block-start: 10px, got {st}"
+        );
+        // outer grid tracks: 50px + 10px + 1fr(110px) + 10px + 40px = 220px
+        assert!(
+            (cbw - 110.0).abs() < 0.5,
+            "subgrid middle track should inherit 110px, got {cbw}"
+        );
+        assert!(
+            cl > 12.0 && cl < 28.0,
+            "transform transition inside sticky subgrid should sit mid-way (~20px), got {cl}"
+        );
+    }
+}
