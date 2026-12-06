@@ -142,6 +142,7 @@ pub struct LayoutBox {
     pub(crate) clip_path: Option<Box<crate::clip_path::ClipRegion>>,
     pub(crate) radii: CornerRadii,
     pub opacity: f32,
+    pub(crate) mix_blend_mode: crate::css::BlendMode,
     // first on top, as declared
     pub shadows: Vec<ResolvedShadow>,
     pub(crate) filters: crate::filter::Filters,
@@ -194,7 +195,10 @@ pub struct LayoutBox {
     pub(crate) has_sticky: bool,
     pub(crate) has_stacking_descendant: bool,
     pub(crate) has_backdrop_filter: bool,
+    pub(crate) has_blend_descendant: bool,
+    pub(crate) has_blend_subtree: bool,
     pub(crate) has_auto_visibility: bool,
+    pub(crate) has_anchor_data: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1426,6 +1430,7 @@ pub fn layout_with_state(
         clip_path: None,
         radii: SQUARE_CORNERS,
         opacity: 1.0,
+        mix_blend_mode: crate::css::BlendMode::Normal,
         shadows: Vec::new(),
         filters: crate::filter::Filters::default(),
         border: BoxBorder::NONE,
@@ -1468,7 +1473,10 @@ pub fn layout_with_state(
         has_sticky: false,
         has_stacking_descendant: false,
         has_backdrop_filter: false,
+        has_blend_descendant: false,
+        has_blend_subtree: false,
         has_auto_visibility: false,
+        has_anchor_data: false,
     };
     // the root element's scrollbar styles draw the viewport's bars
     if let Some(html) = document.document_element() {
@@ -1503,19 +1511,25 @@ pub fn layout_with_state(
         style_state,
         requested_root_scroll,
     );
-    root.has_sticky = root.children.iter().any(|child| child.has_sticky);
-    root.has_stacking_descendant = box_has_stacking(&root.children);
-    root.has_backdrop_filter = root.children.iter().any(|child| child.has_backdrop_filter);
-    root.has_auto_visibility = root.children.iter().any(|child| child.has_auto_visibility);
+    let flags = child_flags(&root.children);
+    root.has_sticky = flags.has_sticky;
+    root.has_stacking_descendant = flags.has_stacking_descendant;
+    root.has_backdrop_filter = flags.has_backdrop_filter;
+    root.has_blend_descendant = flags.has_blend_descendant;
+    root.has_blend_subtree = flags.has_blend_subtree;
+    root.has_auto_visibility = flags.has_auto_visibility;
+    root.has_anchor_data = flags.has_anchor_data;
     flush_child_shifts(&mut root, (0.0, 0.0));
     finalize_scroll(&mut root, ResolvedEdges::default(), style_state);
     // a classic vertical scrollbar takes its width from the initial and fixed containing
     // blocks, while vw, resolved from the layout environment, keeps the whole viewport
+    let mut effective_viewport = viewport;
     if let Some(bar) = scrollbar_metrics(&root).vertical_track {
         let scrollport = Size {
             width: (viewport.width - bar.width).max(0.0),
             ..viewport
         };
+        effective_viewport = scrollport;
         CONTAINERS.with(|containers| containers.borrow_mut().clear());
         root.children = layout_document_children(
             document,
@@ -1524,10 +1538,14 @@ pub fn layout_with_state(
             style_state,
             root.scroll_offset,
         );
-        root.has_sticky = root.children.iter().any(|child| child.has_sticky);
-        root.has_stacking_descendant = box_has_stacking(&root.children);
-        root.has_backdrop_filter = root.children.iter().any(|child| child.has_backdrop_filter);
-        root.has_auto_visibility = root.children.iter().any(|child| child.has_auto_visibility);
+        let flags = child_flags(&root.children);
+        root.has_sticky = flags.has_sticky;
+        root.has_stacking_descendant = flags.has_stacking_descendant;
+        root.has_backdrop_filter = flags.has_backdrop_filter;
+        root.has_blend_descendant = flags.has_blend_descendant;
+        root.has_blend_subtree = flags.has_blend_subtree;
+        root.has_auto_visibility = flags.has_auto_visibility;
+        root.has_anchor_data = flags.has_anchor_data;
         flush_child_shifts(&mut root, (0.0, 0.0));
         finalize_scroll(&mut root, ResolvedEdges::default(), style_state);
     } else if root.has_auto_visibility && root.scroll_offset != requested_root_scroll {
@@ -1539,18 +1557,1323 @@ pub fn layout_with_state(
             style_state,
             root.scroll_offset,
         );
-        root.has_sticky = root.children.iter().any(|child| child.has_sticky);
-        root.has_stacking_descendant = box_has_stacking(&root.children);
-        root.has_backdrop_filter = root.children.iter().any(|child| child.has_backdrop_filter);
-        root.has_auto_visibility = root.children.iter().any(|child| child.has_auto_visibility);
+        let flags = child_flags(&root.children);
+        root.has_sticky = flags.has_sticky;
+        root.has_stacking_descendant = flags.has_stacking_descendant;
+        root.has_backdrop_filter = flags.has_backdrop_filter;
+        root.has_blend_descendant = flags.has_blend_descendant;
+        root.has_blend_subtree = flags.has_blend_subtree;
+        root.has_auto_visibility = flags.has_auto_visibility;
+        root.has_anchor_data = flags.has_anchor_data;
         flush_child_shifts(&mut root, (0.0, 0.0));
         finalize_scroll(&mut root, ResolvedEdges::default(), style_state);
+    }
+    if root.has_anchor_data {
+        resolve_anchor_positioning(
+            &mut root,
+            document,
+            stylesheet,
+            effective_viewport,
+            style_state,
+            root_font,
+        );
     }
     LayoutDocument {
         viewport,
         root,
         images: Vec::new(),
         prose_selections: Vec::new(),
+    }
+}
+
+struct AnchorRecord {
+    node: NodeId,
+    dom_order: usize,
+    names: Vec<String>,
+    rect: Rect,
+    visible_in_scroll: bool,
+    cb_node: NodeId,
+    is_out_of_flow: bool,
+}
+
+struct AnchoredTarget {
+    path: Vec<usize>,
+    node: NodeId,
+    generated: Option<PseudoElement>,
+    dom_order: usize,
+    cb_node: NodeId,
+    cb_rect: Rect,
+    cb_wm: crate::css::WritingMode,
+    cb_rtl: bool,
+    parent_vis_offset: (f32, f32),
+    position: Position,
+    top_layer: bool,
+}
+
+#[derive(Clone, Copy)]
+enum AreaAlign {
+    Start,
+    End,
+    Center,
+    AnchorCenter,
+}
+
+struct AnchorPassContext<'a> {
+    document: &'a Document,
+    stylesheet: &'a Stylesheet,
+    style_state: &'a StyleState,
+    viewport: Size,
+    root_font: f32,
+    dom_order: HashMap<NodeId, usize>,
+    scopes: HashMap<NodeId, crate::css::AnchorScope>,
+    anchors: Vec<AnchorRecord>,
+    targets: Vec<AnchoredTarget>,
+}
+
+fn collect_dom_order(document: &Document, node: NodeId, out: &mut HashMap<NodeId, usize>) {
+    let index = out.len();
+    out.insert(node, index);
+    for &child in document.children(node) {
+        collect_dom_order(document, child, out);
+    }
+    if let Some(shadow) = document.shadow_root(node) {
+        collect_dom_order(document, shadow, out);
+    }
+}
+
+fn rects_intersect(a: Rect, b: Rect) -> bool {
+    a.width > 0.0
+        && a.height > 0.0
+        && b.width > 0.0
+        && b.height > 0.0
+        && a.x < b.x + b.width
+        && a.x + a.width > b.x
+        && a.y < b.y + b.height
+        && a.y + a.height > b.y
+}
+
+fn union_rect(a: Rect, b: Rect) -> Rect {
+    let x0 = a.x.min(b.x);
+    let y0 = a.y.min(b.y);
+    let x1 = (a.x + a.width).max(b.x + b.width);
+    let y1 = (a.y + a.height).max(b.y + b.height);
+    Rect {
+        x: x0,
+        y: y0,
+        width: (x1 - x0).max(0.0),
+        height: (y1 - y0).max(0.0),
+    }
+}
+
+fn pseudo_from_tag(tag: &str) -> Option<PseudoElement> {
+    match tag {
+        "::before" => Some(PseudoElement::Before),
+        "::after" => Some(PseudoElement::After),
+        "::backdrop" => Some(PseudoElement::Backdrop),
+        _ => None,
+    }
+}
+
+fn inherited_parent_style(
+    document: &Document,
+    stylesheet: &Stylesheet,
+    style_state: &StyleState,
+    node: Option<NodeId>,
+    root_font: f32,
+) -> ParentStyle {
+    node.and_then(|n| stylesheet.computed_style(document, n, style_state))
+        .map_or_else(
+            || ParentStyle {
+                font_size: root_font,
+                color: Color::BLACK,
+                weight: FontWeight::NORMAL,
+                text: SharedText::default(),
+                opacity: 1.0,
+            },
+            |(style, font_size)| ParentStyle {
+                font_size,
+                color: style.color,
+                weight: style.font_weight,
+                text: SharedText::of(&inherited_text(&style)),
+                opacity: 1.0,
+            },
+        )
+}
+
+fn writing_mode_of(
+    document: &Document,
+    stylesheet: &Stylesheet,
+    style_state: &StyleState,
+    node: NodeId,
+) -> (crate::css::WritingMode, bool) {
+    let target = if node == document.root() {
+        document.document_element().unwrap_or(node)
+    } else {
+        node
+    };
+    stylesheet
+        .computed_style(document, target, style_state)
+        .map(|(style, _)| (style.writing_mode, style.rtl))
+        .unwrap_or((crate::css::WritingMode::HorizontalTb, false))
+}
+
+fn style_of_box(
+    document: &Document,
+    stylesheet: &Stylesheet,
+    style_state: &StyleState,
+    root_font: f32,
+    node: NodeId,
+    generated: Option<PseudoElement>,
+) -> Option<(Style, ParentStyle)> {
+    match generated {
+        Some(pseudo) => {
+            let parent =
+                inherited_parent_style(document, stylesheet, style_state, Some(node), root_font);
+            let subject = Subject {
+                document,
+                node,
+                generated: Some((pseudo, "")),
+            };
+            let style = stylesheet.style_for(subject.style_context(&parent, style_state));
+            Some((style, parent))
+        }
+        None => {
+            let parent = inherited_parent_style(
+                document,
+                stylesheet,
+                style_state,
+                document.parent(node),
+                root_font,
+            );
+            let subject = Subject::new(document, node);
+            let style = stylesheet.style_for(subject.style_context(&parent, style_state));
+            Some((style, parent))
+        }
+    }
+}
+
+fn scope_owner(ctx: &mut AnchorPassContext<'_>, node: NodeId, name: &str) -> Option<NodeId> {
+    let mut cur = Some(node);
+    while let Some(id) = cur {
+        let scope = if let Some(cached) = ctx.scopes.get(&id) {
+            cached.clone()
+        } else {
+            let computed = ctx
+                .stylesheet
+                .computed_style(ctx.document, id, ctx.style_state)
+                .and_then(|(style, _)| style.anchor)
+                .map(|handle| handle.data().anchor_scope.clone())
+                .unwrap_or_default();
+            ctx.scopes.insert(id, computed.clone());
+            computed
+        };
+        if scope.matches(name) {
+            return Some(id);
+        }
+        cur = ctx.document.parent(id);
+    }
+    None
+}
+
+fn is_ancestor_of(document: &Document, maybe_ancestor: NodeId, mut node: NodeId) -> bool {
+    while let Some(parent) = document.parent(node) {
+        if parent == maybe_ancestor {
+            return true;
+        }
+        node = parent;
+    }
+    false
+}
+
+fn find_anchor_index(
+    ctx: &mut AnchorPassContext<'_>,
+    target: &AnchoredTarget,
+    name: &str,
+) -> Option<usize> {
+    let query_scope = scope_owner(ctx, target.node, name);
+    for idx in (0..ctx.anchors.len()).rev() {
+        let anchor = &ctx.anchors[idx];
+        if !anchor.names.iter().any(|n| n == name) {
+            continue;
+        }
+        if anchor.node == target.node || is_ancestor_of(ctx.document, target.node, anchor.node) {
+            continue;
+        }
+        if anchor.is_out_of_flow
+            && anchor.cb_node == target.cb_node
+            && anchor.dom_order >= target.dom_order
+        {
+            continue;
+        }
+        let anchor_node = anchor.node;
+        if scope_owner(ctx, anchor_node, name) == query_scope {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_anchors_and_targets(
+    ctx: &mut AnchorPassContext<'_>,
+    layout: &LayoutBox,
+    path: &mut Vec<usize>,
+    ancestor_offset: (f32, f32),
+    scroll_clip: Option<Rect>,
+    cb_node: NodeId,
+    cb_rect: Rect,
+) {
+    let vis_offset = visual_offset_for(layout, ancestor_offset);
+    let vis_rect = visual_rect_for(layout, ancestor_offset);
+    let generated = pseudo_from_tag(&layout.tag);
+    if !layout.is_document()
+        && (generated.is_some() || ctx.document.element(layout.node).is_some())
+        && let Some((style, _)) = style_of_box(
+            ctx.document,
+            ctx.stylesheet,
+            ctx.style_state,
+            ctx.root_font,
+            layout.node,
+            generated,
+        )
+        && let Some(handle) = style.anchor
+    {
+        let data = handle.data();
+        if generated.is_none() && data.anchor_scope != crate::css::AnchorScope::None {
+            ctx.scopes.insert(layout.node, data.anchor_scope.clone());
+        }
+        if !data.anchor_names.is_empty() {
+            let visible_in_scroll = scroll_clip.is_none_or(|clip| rects_intersect(vis_rect, clip));
+            if let Some(existing) = ctx
+                .anchors
+                .iter_mut()
+                .find(|record| record.node == layout.node && generated.is_none())
+            {
+                existing.rect = union_rect(existing.rect, vis_rect);
+                existing.visible_in_scroll |= visible_in_scroll;
+            } else {
+                let dom_order = ctx.dom_order.get(&layout.node).copied().unwrap_or(0);
+                ctx.anchors.push(AnchorRecord {
+                    node: layout.node,
+                    dom_order,
+                    names: data.anchor_names.clone(),
+                    rect: vis_rect,
+                    visible_in_scroll,
+                    cb_node,
+                    is_out_of_flow: layout.position.is_out_of_flow() || layout.top_layer,
+                });
+            }
+        }
+        if (layout.position.is_out_of_flow() || layout.top_layer) && data.uses_anchor_positioning()
+        {
+            let (eff_cb_node, eff_cb_rect) =
+                if layout.position == Position::Fixed || layout.top_layer {
+                    (
+                        ctx.document.root(),
+                        Rect {
+                            x: 0.0,
+                            y: 0.0,
+                            width: ctx.viewport.width,
+                            height: ctx.viewport.height,
+                        },
+                    )
+                } else {
+                    (cb_node, cb_rect)
+                };
+            let (cb_wm, cb_rtl) =
+                writing_mode_of(ctx.document, ctx.stylesheet, ctx.style_state, eff_cb_node);
+            let dom_order = ctx.dom_order.get(&layout.node).copied().unwrap_or(0);
+            ctx.targets.push(AnchoredTarget {
+                path: path.clone(),
+                node: layout.node,
+                generated,
+                dom_order,
+                cb_node: eff_cb_node,
+                cb_rect: eff_cb_rect,
+                cb_wm,
+                cb_rtl,
+                parent_vis_offset: ancestor_offset,
+                position: layout.position,
+                top_layer: layout.top_layer,
+            });
+        }
+    }
+
+    let child_clip = if layout.overflow.clips() || layout.is_document() {
+        let clip_rect = translate_rect(overflow_clip_rect(layout), vis_offset);
+        match scroll_clip {
+            Some(existing) => anchor_intersect_rect(existing, clip_rect),
+            None => Some(clip_rect),
+        }
+    } else {
+        scroll_clip
+    };
+
+    let establishes_cb = layout.position != Position::Static
+        || layout.transform.is_some()
+        || !layout.filters.own.is_empty()
+        || !layout.filters.backdrop.is_empty()
+        || layout.preserve_3d;
+    let (next_cb_node, next_cb_rect) = if layout.is_document() {
+        (
+            layout.node,
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                width: ctx.viewport.width,
+                height: ctx.viewport.height,
+            },
+        )
+    } else if establishes_cb {
+        let pb = padding_block(layout);
+        (
+            layout.node,
+            Rect {
+                x: pb.x + vis_offset.0,
+                y: pb.y + vis_offset.1,
+                width: pb.width,
+                height: pb.height,
+            },
+        )
+    } else {
+        (cb_node, cb_rect)
+    };
+
+    for (index, child) in layout.children.iter().enumerate() {
+        path.push(index);
+        collect_anchors_and_targets(
+            ctx,
+            child,
+            path,
+            vis_offset,
+            child_clip,
+            next_cb_node,
+            next_cb_rect,
+        );
+        path.pop();
+    }
+}
+
+fn anchor_intersect_rect(a: Rect, b: Rect) -> Option<Rect> {
+    let x0 = a.x.max(b.x);
+    let y0 = a.y.max(b.y);
+    let x1 = (a.x + a.width).min(b.x + b.width);
+    let y1 = (a.y + a.height).min(b.y + b.height);
+    if x1 <= x0 || y1 <= y0 {
+        return Some(Rect {
+            x: x0,
+            y: y0,
+            width: 0.0,
+            height: 0.0,
+        });
+    }
+    Some(Rect {
+        x: x0,
+        y: y0,
+        width: x1 - x0,
+        height: y1 - y0,
+    })
+}
+
+fn axis_starts(wm: crate::css::WritingMode, rtl: bool) -> (bool, bool) {
+    match wm {
+        crate::css::WritingMode::HorizontalTb => (!rtl, true),
+        crate::css::WritingMode::VerticalRl => (false, !rtl),
+        crate::css::WritingMode::VerticalLr => (true, !rtl),
+    }
+}
+
+fn resolve_anchor_inset_px(
+    inset_side: usize,
+    side: crate::css::AnchorSide,
+    anchor: Rect,
+    cb: Rect,
+    (cb_wm, cb_rtl): (crate::css::WritingMode, bool),
+    (self_wm, self_rtl): (crate::css::WritingMode, bool),
+) -> Option<f32> {
+    use crate::css::AnchorSide;
+    let horizontal = inset_side == 1 || inset_side == 3;
+    let (cb_x_low, cb_y_low) = axis_starts(cb_wm, cb_rtl);
+    let (self_x_low, self_y_low) = axis_starts(self_wm, self_rtl);
+    if horizontal {
+        let coord = match side {
+            AnchorSide::Top | AnchorSide::Bottom => return None,
+            AnchorSide::Left => anchor.x,
+            AnchorSide::Right => anchor.x + anchor.width,
+            AnchorSide::Inside => {
+                if inset_side == 3 {
+                    anchor.x
+                } else {
+                    anchor.x + anchor.width
+                }
+            }
+            AnchorSide::Outside => {
+                if inset_side == 3 {
+                    anchor.x + anchor.width
+                } else {
+                    anchor.x
+                }
+            }
+            AnchorSide::Start => {
+                if cb_x_low {
+                    anchor.x
+                } else {
+                    anchor.x + anchor.width
+                }
+            }
+            AnchorSide::End => {
+                if cb_x_low {
+                    anchor.x + anchor.width
+                } else {
+                    anchor.x
+                }
+            }
+            AnchorSide::SelfStart => {
+                if self_x_low {
+                    anchor.x
+                } else {
+                    anchor.x + anchor.width
+                }
+            }
+            AnchorSide::SelfEnd => {
+                if self_x_low {
+                    anchor.x + anchor.width
+                } else {
+                    anchor.x
+                }
+            }
+            AnchorSide::Percent(p) => {
+                if cb_x_low {
+                    anchor.x + p * anchor.width
+                } else {
+                    anchor.x + anchor.width - p * anchor.width
+                }
+            }
+        };
+        Some(if inset_side == 3 {
+            coord - cb.x
+        } else {
+            (cb.x + cb.width) - coord
+        })
+    } else {
+        let coord = match side {
+            AnchorSide::Left | AnchorSide::Right => return None,
+            AnchorSide::Top => anchor.y,
+            AnchorSide::Bottom => anchor.y + anchor.height,
+            AnchorSide::Inside => {
+                if inset_side == 0 {
+                    anchor.y
+                } else {
+                    anchor.y + anchor.height
+                }
+            }
+            AnchorSide::Outside => {
+                if inset_side == 0 {
+                    anchor.y + anchor.height
+                } else {
+                    anchor.y
+                }
+            }
+            AnchorSide::Start => {
+                if cb_y_low {
+                    anchor.y
+                } else {
+                    anchor.y + anchor.height
+                }
+            }
+            AnchorSide::End => {
+                if cb_y_low {
+                    anchor.y + anchor.height
+                } else {
+                    anchor.y
+                }
+            }
+            AnchorSide::SelfStart => {
+                if self_y_low {
+                    anchor.y
+                } else {
+                    anchor.y + anchor.height
+                }
+            }
+            AnchorSide::SelfEnd => {
+                if self_y_low {
+                    anchor.y + anchor.height
+                } else {
+                    anchor.y
+                }
+            }
+            AnchorSide::Percent(p) => {
+                if cb_y_low {
+                    anchor.y + p * anchor.height
+                } else {
+                    anchor.y + anchor.height - p * anchor.height
+                }
+            }
+        };
+        Some(if inset_side == 0 {
+            coord - cb.y
+        } else {
+            (cb.y + cb.height) - coord
+        })
+    }
+}
+
+fn resolve_anchor_size_px(
+    default_is_width: bool,
+    axis: Option<crate::css::AnchorSizeAxis>,
+    anchor: Rect,
+    cb_wm: crate::css::WritingMode,
+    self_wm: crate::css::WritingMode,
+) -> f32 {
+    use crate::css::AnchorSizeAxis;
+    match axis {
+        None => {
+            if default_is_width {
+                anchor.width
+            } else {
+                anchor.height
+            }
+        }
+        Some(AnchorSizeAxis::Width) => anchor.width,
+        Some(AnchorSizeAxis::Height) => anchor.height,
+        Some(AnchorSizeAxis::Inline) => {
+            if cb_wm.is_vertical() {
+                anchor.height
+            } else {
+                anchor.width
+            }
+        }
+        Some(AnchorSizeAxis::Block) => {
+            if cb_wm.is_vertical() {
+                anchor.width
+            } else {
+                anchor.height
+            }
+        }
+        Some(AnchorSizeAxis::SelfInline) => {
+            if self_wm.is_vertical() {
+                anchor.height
+            } else {
+                anchor.width
+            }
+        }
+        Some(AnchorSizeAxis::SelfBlock) => {
+            if self_wm.is_vertical() {
+                anchor.width
+            } else {
+                anchor.height
+            }
+        }
+    }
+}
+
+fn area_axis_imcb(lines: [f32; 4], span: (u8, u8)) -> (f32, f32) {
+    let (i0, i1) = (span.0 as usize, span.1 as usize);
+    let raw_start = lines[i0];
+    let raw_end = lines[i1];
+    if i0 == 0 && raw_start > raw_end {
+        (raw_end, 0.0)
+    } else if i1 == 3 && raw_end < raw_start {
+        (raw_start, 0.0)
+    } else {
+        (raw_start, (raw_end - raw_start).max(0.0))
+    }
+}
+
+fn area_default_align(span: (u8, u8)) -> AreaAlign {
+    match span {
+        (0, 1) | (0, 2) => AreaAlign::End,
+        (2, 3) | (1, 3) => AreaAlign::Start,
+        _ => AreaAlign::AnchorCenter,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_expr_to_length(
+    ctx: &mut AnchorPassContext<'_>,
+    target: &AnchoredTarget,
+    default_anchor: Option<Rect>,
+    self_wm: (crate::css::WritingMode, bool),
+    expr: &str,
+    inset_side: Option<usize>,
+    default_is_width: bool,
+    cb: Rect,
+) -> Option<Length> {
+    let substituted = crate::css::substitute_anchor_functions(
+        expr,
+        inset_side.is_some(),
+        &mut |query| match query {
+            crate::css::AnchorFnQuery::Side(name, side) => {
+                let anchor_rect = match name {
+                    Some(explicit) => {
+                        find_anchor_index(ctx, target, explicit).map(|i| ctx.anchors[i].rect)?
+                    }
+                    None => default_anchor?,
+                };
+                resolve_anchor_inset_px(
+                    inset_side?,
+                    side,
+                    anchor_rect,
+                    cb,
+                    (target.cb_wm, target.cb_rtl),
+                    self_wm,
+                )
+            }
+            crate::css::AnchorFnQuery::Size(name, axis) => {
+                let anchor_rect = match name {
+                    Some(explicit) => {
+                        find_anchor_index(ctx, target, explicit).map(|i| ctx.anchors[i].rect)?
+                    }
+                    None => default_anchor?,
+                };
+                Some(resolve_anchor_size_px(
+                    default_is_width,
+                    axis,
+                    anchor_rect,
+                    target.cb_wm,
+                    self_wm.0,
+                ))
+            }
+        },
+    )?;
+    crate::css::parse_length(&substituted)
+}
+
+fn evaluate_candidate_imcb(
+    ctx: &mut AnchorPassContext<'_>,
+    target: &AnchoredTarget,
+    style: &Style,
+    data: &crate::css::AnchorStyleData,
+    font_size: f32,
+) -> (Rect, Option<Rect>, Option<(AreaAlign, AreaAlign)>, Edges) {
+    let default_anchor = match &data.position_anchor {
+        crate::css::PositionAnchor::Named(name) => {
+            find_anchor_index(ctx, target, name).map(|i| ctx.anchors[i].rect)
+        }
+        _ => None,
+    };
+    let resolved_area = data.resolved_area_override.or_else(|| {
+        data.position_area
+            .map(|area| area.resolve(target.cb_wm, target.cb_rtl, style.writing_mode, style.rtl))
+    });
+    if let (Some(area), Some(anchor_rect)) = (resolved_area, default_anchor) {
+        let cb = target.cb_rect;
+        let x_lines = [
+            cb.x,
+            anchor_rect.x,
+            anchor_rect.x + anchor_rect.width,
+            cb.x + cb.width,
+        ];
+        let y_lines = [
+            cb.y,
+            anchor_rect.y,
+            anchor_rect.y + anchor_rect.height,
+            cb.y + cb.height,
+        ];
+        let (mut ix, mut iw) = area_axis_imcb(x_lines, area.x);
+        let (mut iy, mut ih) = area_axis_imcb(y_lines, area.y);
+        let base_imcb = Rect {
+            x: ix,
+            y: iy,
+            width: iw,
+            height: ih,
+        };
+        let mut resolved_insets = style.inset;
+        for (slot, dest) in [
+            (0usize, &mut resolved_insets.top),
+            (1, &mut resolved_insets.right),
+            (2, &mut resolved_insets.bottom),
+            (3, &mut resolved_insets.left),
+        ] {
+            if let Some(expr) = &data.inset_exprs[slot] {
+                *dest = resolve_expr_to_length(
+                    ctx,
+                    target,
+                    default_anchor,
+                    (style.writing_mode, style.rtl),
+                    expr,
+                    Some(slot),
+                    slot == 1 || slot == 3,
+                    base_imcb,
+                )
+                .unwrap_or(Length::Auto);
+            }
+        }
+        if let Some(l) = resolved_insets.left.resolve(iw, font_size) {
+            ix += l;
+            iw = (iw - l).max(0.0);
+        }
+        if let Some(r) = resolved_insets.right.resolve(iw, font_size) {
+            iw = (iw - r).max(0.0);
+        }
+        if let Some(t) = resolved_insets.top.resolve(ih, font_size) {
+            iy += t;
+            ih = (ih - t).max(0.0);
+        }
+        if let Some(b) = resolved_insets.bottom.resolve(ih, font_size) {
+            ih = (ih - b).max(0.0);
+        }
+        let imcb = Rect {
+            x: ix,
+            y: iy,
+            width: iw,
+            height: ih,
+        };
+        let align = (area_default_align(area.x), area_default_align(area.y));
+        return (imcb, default_anchor, Some(align), Edges::auto());
+    }
+
+    let cb = target.cb_rect;
+    let mut resolved_insets = style.inset;
+    for (slot, dest) in [
+        (0usize, &mut resolved_insets.top),
+        (1, &mut resolved_insets.right),
+        (2, &mut resolved_insets.bottom),
+        (3, &mut resolved_insets.left),
+    ] {
+        if let Some(expr) = &data.inset_exprs[slot] {
+            *dest = resolve_expr_to_length(
+                ctx,
+                target,
+                default_anchor,
+                (style.writing_mode, style.rtl),
+                expr,
+                Some(slot),
+                slot == 1 || slot == 3,
+                cb,
+            )
+            .unwrap_or(Length::Auto);
+        }
+    }
+    let l = resolved_insets
+        .left
+        .resolve(cb.width, font_size)
+        .unwrap_or(0.0);
+    let r = resolved_insets
+        .right
+        .resolve(cb.width, font_size)
+        .unwrap_or(0.0);
+    let t = resolved_insets
+        .top
+        .resolve(cb.height, font_size)
+        .unwrap_or(0.0);
+    let b = resolved_insets
+        .bottom
+        .resolve(cb.height, font_size)
+        .unwrap_or(0.0);
+    let avail = Rect {
+        x: cb.x + l,
+        y: cb.y + t,
+        width: (cb.width - l - r).max(0.0),
+        height: (cb.height - t - b).max(0.0),
+    };
+    (avail, default_anchor, None, resolved_insets)
+}
+
+fn align_axis_pos(
+    align: AreaAlign,
+    imcb_start: f32,
+    imcb_size: f32,
+    border_size: f32,
+    margin_start: f32,
+    margin_end: f32,
+    anchor_span: Option<(f32, f32)>,
+) -> f32 {
+    let total = border_size + margin_start + margin_end;
+    match align {
+        AreaAlign::Start => imcb_start + margin_start,
+        AreaAlign::End => imcb_start + imcb_size - border_size - margin_end,
+        AreaAlign::Center => imcb_start + (imcb_size - total) * 0.5 + margin_start,
+        AreaAlign::AnchorCenter => {
+            if let Some((a_start, a_size)) = anchor_span {
+                let anchor_center = a_start + a_size * 0.5;
+                let desired = anchor_center - total * 0.5;
+                let margin_box_start = if total <= imcb_size {
+                    desired.clamp(imcb_start, imcb_start + imcb_size - total)
+                } else {
+                    desired
+                };
+                margin_box_start + margin_start
+            } else {
+                imcb_start + (imcb_size - total) * 0.5 + margin_start
+            }
+        }
+    }
+}
+
+fn align_from_self(
+    explicit: Option<AlignItems>,
+    anchor_center: bool,
+    margin_start_auto: bool,
+    margin_end_auto: bool,
+    default: AreaAlign,
+) -> AreaAlign {
+    if anchor_center {
+        return AreaAlign::AnchorCenter;
+    }
+    if let Some(value) = explicit {
+        return match value {
+            AlignItems::FlexStart | AlignItems::Baseline => AreaAlign::Start,
+            AlignItems::FlexEnd => AreaAlign::End,
+            AlignItems::Center => AreaAlign::Center,
+            AlignItems::Stretch => default,
+        };
+    }
+    match (margin_start_auto, margin_end_auto) {
+        (true, true) => AreaAlign::Center,
+        (true, false) => AreaAlign::End,
+        (false, true) => AreaAlign::Start,
+        (false, false) => default,
+    }
+}
+
+fn layout_anchor_candidate(
+    ctx: &mut AnchorPassContext<'_>,
+    target: &AnchoredTarget,
+    parent_style: &ParentStyle,
+    mut cand_style: Style,
+    cand_data: &crate::css::AnchorStyleData,
+) -> Option<(LayoutBox, bool, Option<usize>)> {
+    let font_size = cand_style
+        .font_size
+        .resolve(parent_style.font_size, parent_style.font_size)
+        .unwrap_or(parent_style.font_size)
+        .max(0.0);
+    let default_anchor_idx = match &cand_data.position_anchor {
+        crate::css::PositionAnchor::Named(name) => find_anchor_index(ctx, target, name),
+        _ => None,
+    };
+    let (imcb, default_anchor, area_align, resolved_insets) =
+        evaluate_candidate_imcb(ctx, target, &cand_style, cand_data, font_size);
+
+    let self_wm = (cand_style.writing_mode, cand_style.rtl);
+    for (slot, default_is_width, dest) in [
+        (0usize, true, &mut cand_style.width),
+        (1, false, &mut cand_style.height),
+        (2, true, &mut cand_style.min_width),
+        (3, true, &mut cand_style.max_width),
+        (4, false, &mut cand_style.min_height),
+        (5, false, &mut cand_style.max_height),
+    ] {
+        if let Some(expr) = &cand_data.size_exprs[slot] {
+            *dest = resolve_expr_to_length(
+                ctx,
+                target,
+                default_anchor,
+                self_wm,
+                expr,
+                None,
+                default_is_width,
+                target.cb_rect,
+            )
+            .unwrap_or(Length::Auto);
+        }
+    }
+
+    let layout_cb = if area_align.is_some() {
+        cand_style.inset = Edges::auto();
+        if cand_style.justify_self == Some(AlignItems::Stretch)
+            && cand_style.width == Length::Auto
+            && cand_style.content_size[0] == ContentSize::None
+        {
+            cand_style.inset.left = Length::px(0.0);
+            cand_style.inset.right = Length::px(0.0);
+        }
+        if cand_style.align_self == Some(AlignItems::Stretch)
+            && cand_style.height == Length::Auto
+            && cand_style.content_size[1] == ContentSize::None
+        {
+            cand_style.inset.top = Length::px(0.0);
+            cand_style.inset.bottom = Length::px(0.0);
+        }
+        ContainingBlock {
+            x: imcb.x,
+            y: imcb.y,
+            width: imcb.width,
+            height: imcb.height,
+        }
+    } else {
+        cand_style.inset = resolved_insets;
+        ContainingBlock {
+            x: target.cb_rect.x,
+            y: target.cb_rect.y,
+            width: target.cb_rect.width,
+            height: target.cb_rect.height,
+        }
+    };
+
+    let subject = match target.generated {
+        Some(pseudo) => Subject {
+            document: ctx.document,
+            node: target.node,
+            generated: Some((pseudo, "")),
+        },
+        None => Subject::new(ctx.document, target.node),
+    };
+    let saved_position = cand_style.position;
+    if cand_style.position == Position::Fixed {
+        // lay out against explicit layout_cb so fixed candidates align in visual coords directly
+        cand_style.position = Position::Absolute;
+    }
+    let mut laid_out = layout_element_fresh(ElementLayoutInput {
+        node: subject,
+        containing_x: 0.0,
+        containing_y: 0.0,
+        containing_width: layout_cb.width,
+        containing_height: (layout_cb.height > 0.0).then_some(layout_cb.height),
+        size_override: (None, None),
+        floats: None,
+        list_ordinal: 1,
+        parent: parent_style.clone(),
+        context: LayoutContext {
+            viewport: ctx.viewport,
+            containing_block: layout_cb,
+            mode: LayoutMode::Absolute,
+            stylesheet: ctx.stylesheet,
+            style_state: ctx.style_state,
+            track_viewport: false,
+        },
+        pre_style: Some((Rc::new(cand_style), true)),
+    })?;
+    laid_out.position = saved_position;
+    flush_child_shifts(&mut laid_out, (0.0, 0.0));
+
+    if let Some((default_x, default_y)) = area_align {
+        let eff_x = align_from_self(
+            cand_style.justify_self,
+            cand_data.justify_self_anchor_center,
+            cand_style.margin.left == Length::Auto,
+            cand_style.margin.right == Length::Auto,
+            default_x,
+        );
+        let eff_y = align_from_self(
+            cand_style.align_self,
+            cand_data.align_self_anchor_center,
+            cand_style.margin.top == Length::Auto,
+            cand_style.margin.bottom == Length::Auto,
+            default_y,
+        );
+        let target_x = align_axis_pos(
+            eff_x,
+            imcb.x,
+            imcb.width,
+            laid_out.rect.width,
+            laid_out.margin.left,
+            laid_out.margin.right,
+            default_anchor.map(|r| (r.x, r.width)),
+        );
+        let target_y = align_axis_pos(
+            eff_y,
+            imcb.y,
+            imcb.height,
+            laid_out.rect.height,
+            laid_out.margin.top,
+            laid_out.margin.bottom,
+            default_anchor.map(|r| (r.y, r.height)),
+        );
+        let (dx, dy) = (target_x - laid_out.rect.x, target_y - laid_out.rect.y);
+        translate_layout_box(&mut laid_out, dx, dy);
+    } else if let Some(anchor_rect) = default_anchor {
+        let mut dx = 0.0;
+        let mut dy = 0.0;
+        if cand_data.justify_self_anchor_center
+            && resolved_insets.left == Length::Auto
+            && resolved_insets.right == Length::Auto
+        {
+            let target_x = align_axis_pos(
+                AreaAlign::AnchorCenter,
+                target.cb_rect.x,
+                target.cb_rect.width,
+                laid_out.rect.width,
+                laid_out.margin.left,
+                laid_out.margin.right,
+                Some((anchor_rect.x, anchor_rect.width)),
+            );
+            dx = target_x - laid_out.rect.x;
+        }
+        if cand_data.align_self_anchor_center
+            && resolved_insets.top == Length::Auto
+            && resolved_insets.bottom == Length::Auto
+        {
+            let target_y = align_axis_pos(
+                AreaAlign::AnchorCenter,
+                target.cb_rect.y,
+                target.cb_rect.height,
+                laid_out.rect.height,
+                laid_out.margin.top,
+                laid_out.margin.bottom,
+                Some((anchor_rect.y, anchor_rect.height)),
+            );
+            dy = target_y - laid_out.rect.y;
+        }
+        if dx != 0.0 || dy != 0.0 {
+            translate_layout_box(&mut laid_out, dx, dy);
+        }
+    }
+
+    let cb = target.cb_rect;
+    let m_left = laid_out.rect.x - laid_out.margin.left;
+    let m_top = laid_out.rect.y - laid_out.margin.top;
+    let m_right = laid_out.rect.x + laid_out.rect.width + laid_out.margin.right;
+    let m_bottom = laid_out.rect.y + laid_out.rect.height + laid_out.margin.bottom;
+    let fits = m_left >= cb.x - 0.5
+        && m_top >= cb.y - 0.5
+        && m_right <= cb.x + cb.width + 0.5
+        && m_bottom <= cb.y + cb.height + 0.5;
+    Some((laid_out, fits, default_anchor_idx))
+}
+
+fn hide_layout_subtree(layout: &mut LayoutBox) {
+    layout.visible = false;
+    for child in layout.children.iter_mut().map(Rc::make_mut) {
+        hide_layout_subtree(child);
+    }
+}
+
+fn replace_at_path(root: &mut LayoutBox, path: &[usize], replacement: LayoutBox) {
+    let Some((&first, rest)) = path.split_first() else {
+        *root = replacement;
+        return;
+    };
+    if let Some(slot) = root.children.get_mut(first) {
+        if rest.is_empty() {
+            *slot = Rc::new(replacement);
+        } else {
+            replace_at_path(Rc::make_mut(slot), rest, replacement);
+        }
+        let flags = child_flags(&root.children);
+        root.has_child_shift = flags.has_child_shift;
+        root.has_sticky = root.position == Position::Sticky || flags.has_sticky;
+        root.has_stacking_descendant = flags.has_stacking_descendant;
+        root.has_backdrop_filter = !root.filters.backdrop.is_empty() || flags.has_backdrop_filter;
+        root.has_blend_descendant = flags.has_blend_descendant;
+        root.has_blend_subtree =
+            root.mix_blend_mode != crate::css::BlendMode::Normal || flags.has_blend_subtree;
+        root.has_auto_visibility = flags.has_auto_visibility;
+        root.has_anchor_data |= flags.has_anchor_data;
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn resolve_anchor_positioning(
+    root: &mut LayoutBox,
+    document: &Document,
+    stylesheet: &Stylesheet,
+    viewport: Size,
+    style_state: &StyleState,
+    root_font: f32,
+) {
+    let mut dom_order = HashMap::default();
+    collect_dom_order(document, document.root(), &mut dom_order);
+    let mut ctx = AnchorPassContext {
+        document,
+        stylesheet,
+        style_state,
+        viewport,
+        root_font,
+        dom_order,
+        scopes: HashMap::default(),
+        anchors: Vec::new(),
+        targets: Vec::new(),
+    };
+    let viewport_rect = Rect {
+        x: 0.0,
+        y: 0.0,
+        width: viewport.width,
+        height: viewport.height,
+    };
+    let mut path = Vec::new();
+    collect_anchors_and_targets(
+        &mut ctx,
+        root,
+        &mut path,
+        (0.0, 0.0),
+        None,
+        document.root(),
+        viewport_rect,
+    );
+    if ctx.targets.is_empty() {
+        return;
+    }
+    ctx.targets.sort_by_key(|target| target.dom_order);
+
+    let targets = std::mem::take(&mut ctx.targets);
+    for target in targets {
+        let Some((base_style, parent_style)) = style_of_box(
+            ctx.document,
+            ctx.stylesheet,
+            ctx.style_state,
+            ctx.root_font,
+            target.node,
+            target.generated,
+        ) else {
+            continue;
+        };
+        let Some(base_handle) = base_style.anchor else {
+            continue;
+        };
+        let base_data = (*base_handle.data()).clone();
+
+        let mut candidates: Vec<(Style, crate::css::AnchorStyleData)> =
+            Vec::with_capacity(1 + base_data.try_fallbacks.len());
+        candidates.push((base_style, base_data.clone()));
+
+        for fallback in &base_data.try_fallbacks {
+            let mut cand_style = base_style;
+            let mut cand_data = base_data.clone();
+            let valid = match fallback {
+                crate::css::PositionTryFallback::Area(area) => {
+                    cand_data.position_area = Some(*area);
+                    cand_data.resolved_area_override = None;
+                    cand_style.anchor = crate::css::intern_anchor_style(cand_data.clone());
+                    true
+                }
+                crate::css::PositionTryFallback::Option { name, tactics } => {
+                    let applied = match name {
+                        Some(rule_name) => {
+                            if ctx
+                                .stylesheet
+                                .apply_position_try(&mut cand_style, rule_name)
+                            {
+                                cand_data = cand_style
+                                    .anchor
+                                    .map(|h| (*h.data()).clone())
+                                    .unwrap_or_default();
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        None => true,
+                    };
+                    if applied {
+                        for &tactic in tactics {
+                            crate::css::apply_try_tactic(
+                                &mut cand_style,
+                                &mut cand_data,
+                                tactic,
+                                target.cb_wm,
+                                target.cb_rtl,
+                            );
+                        }
+                        cand_style.anchor = crate::css::intern_anchor_style(cand_data.clone());
+                    }
+                    applied
+                }
+            };
+            if valid {
+                candidates.push((cand_style, cand_data));
+            }
+        }
+
+        let order = base_data.try_order;
+        let mut ordered_indices: Vec<usize> = (0..candidates.len()).collect();
+        if order != crate::css::PositionTryOrder::Normal && candidates.len() > 1 {
+            let font_size = base_style
+                .font_size
+                .resolve(parent_style.font_size, parent_style.font_size)
+                .unwrap_or(parent_style.font_size)
+                .max(0.0);
+            let scores: Vec<f32> = candidates
+                .iter()
+                .map(|(style, data)| {
+                    let (imcb, _, _, _) =
+                        evaluate_candidate_imcb(&mut ctx, &target, style, data, font_size);
+                    match order {
+                        crate::css::PositionTryOrder::Normal => 0.0,
+                        crate::css::PositionTryOrder::MostWidth => imcb.width,
+                        crate::css::PositionTryOrder::MostHeight => imcb.height,
+                        crate::css::PositionTryOrder::MostBlockSize => {
+                            if target.cb_wm.is_vertical() {
+                                imcb.width
+                            } else {
+                                imcb.height
+                            }
+                        }
+                        crate::css::PositionTryOrder::MostInlineSize => {
+                            if target.cb_wm.is_vertical() {
+                                imcb.height
+                            } else {
+                                imcb.width
+                            }
+                        }
+                    }
+                })
+                .collect();
+            ordered_indices.sort_by(|&a, &b| {
+                scores[b]
+                    .partial_cmp(&scores[a])
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.cmp(&b))
+            });
+        }
+
+        let mut base_result: Option<(LayoutBox, bool, Option<usize>)> = None;
+        let mut chosen: Option<(LayoutBox, bool, Option<usize>)> = None;
+        for idx in ordered_indices {
+            let (cand_style, cand_data) = &candidates[idx];
+            if let Some(res) =
+                layout_anchor_candidate(&mut ctx, &target, &parent_style, *cand_style, cand_data)
+            {
+                if res.1 {
+                    chosen = Some(res);
+                    break;
+                }
+                if idx == 0 {
+                    base_result = Some(res);
+                }
+            }
+        }
+        let Some((mut final_box, fits, anchor_idx)) = chosen.or_else(|| {
+            base_result.or_else(|| {
+                let (s, d) = &candidates[0];
+                layout_anchor_candidate(&mut ctx, &target, &parent_style, *s, d)
+            })
+        }) else {
+            continue;
+        };
+
+        let vis = base_data.visibility;
+        let requires_default_anchor = matches!(
+            base_data.position_anchor,
+            crate::css::PositionAnchor::Named(_)
+        ) || base_data.position_area.is_some();
+        let hide = (vis.anchors_valid && requires_default_anchor && anchor_idx.is_none())
+            || (vis.anchors_visible
+                && anchor_idx.is_some_and(|i| !ctx.anchors[i].visible_in_scroll))
+            || (vis.no_overflow && !fits);
+        if hide {
+            hide_layout_subtree(&mut final_box);
+        }
+
+        // update chained anchor record with final visual rect before parent offset removal
+        let final_vis_rect = final_box.rect;
+        if let Some(existing) = ctx
+            .anchors
+            .iter_mut()
+            .find(|record| record.node == target.node && target.generated.is_none())
+        {
+            existing.rect = final_vis_rect;
+        }
+
+        if target.position != Position::Fixed
+            && !target.top_layer
+            && target.parent_vis_offset != (0.0, 0.0)
+        {
+            translate_layout_box(
+                &mut final_box,
+                -target.parent_vis_offset.0,
+                -target.parent_vis_offset.1,
+            );
+        }
+        final_box.position = target.position;
+        if target.top_layer {
+            final_box.top_layer = true;
+            final_box.z_index = i32::MAX;
+            final_box.creates_stacking_context = true;
+        }
+        replace_at_path(root, &target.path, final_box);
     }
 }
 
@@ -2646,8 +3969,19 @@ fn append_positioned_to(
         if child.has_backdrop_filter {
             layout.has_backdrop_filter = true;
         }
+        if child.mix_blend_mode != crate::css::BlendMode::Normal
+            || (!child.creates_stacking_context && child.has_blend_descendant)
+        {
+            layout.has_blend_descendant = true;
+        }
+        if child.has_blend_subtree {
+            layout.has_blend_subtree = true;
+        }
         if child.has_auto_visibility {
             layout.has_auto_visibility = true;
+        }
+        if child.has_anchor_data {
+            layout.has_anchor_data = true;
         }
     }
 }
@@ -3375,11 +4709,35 @@ impl LayoutBox {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct ChildFlags {
+    has_child_shift: bool,
+    has_sticky: bool,
+    has_stacking_descendant: bool,
+    has_backdrop_filter: bool,
+    has_blend_descendant: bool,
+    has_blend_subtree: bool,
+    has_auto_visibility: bool,
+    has_anchor_data: bool,
+}
+
 #[inline]
-fn box_has_stacking(children: &[Rc<LayoutBox>]) -> bool {
-    children.iter().any(|child| {
-        child.creates_stacking_context || child.paints_positioned() || child.has_stacking_descendant
-    })
+fn child_flags(children: &[Rc<LayoutBox>]) -> ChildFlags {
+    let mut flags = ChildFlags::default();
+    for child in children {
+        flags.has_child_shift |= child.has_child_shift;
+        flags.has_sticky |= child.has_sticky;
+        flags.has_stacking_descendant |= child.creates_stacking_context
+            || child.paints_positioned()
+            || child.has_stacking_descendant;
+        flags.has_backdrop_filter |= child.has_backdrop_filter;
+        flags.has_blend_descendant |= child.mix_blend_mode != crate::css::BlendMode::Normal
+            || (!child.creates_stacking_context && child.has_blend_descendant);
+        flags.has_blend_subtree |= child.has_blend_subtree;
+        flags.has_auto_visibility |= child.has_auto_visibility;
+        flags.has_anchor_data |= child.has_anchor_data;
+    }
+    flags
 }
 
 pub(crate) fn paint_order(children: &[Rc<LayoutBox>]) -> Vec<usize> {
@@ -4776,6 +6134,7 @@ fn layout_element_with_gutter(
             clip_path: None,
             radii: resolve_corner_radii(style.border_radius, rect.width, rect.height, font_size),
             opacity: style.opacity * parent.opacity,
+            mix_blend_mode: style.mix_blend_mode,
             shadows: resolve_shadows(style.shadows, content_width, font_size),
             filters,
             border: BoxBorder::of(style),
@@ -4821,7 +6180,10 @@ fn layout_element_with_gutter(
             has_sticky: style.position == Position::Sticky,
             has_stacking_descendant: false,
             has_backdrop_filter,
+            has_blend_descendant: false,
+            has_blend_subtree: style.mix_blend_mode != crate::css::BlendMode::Normal,
             has_auto_visibility,
+            has_anchor_data: style.anchor.is_some(),
         };
         if mode != LayoutMode::Flow {
             position_layout_box(&mut layout, style, mode, position_block, font_size);
@@ -5528,15 +6890,16 @@ fn layout_element_with_gutter(
             *thumb = 16.0;
         }
     }
-    let has_child_shift = children.iter().any(|child| child.has_child_shift);
-    let has_sticky =
-        style.position == Position::Sticky || children.iter().any(|child| child.has_sticky);
-    let has_stacking_descendant = box_has_stacking(&children);
+    let flags = child_flags(&children);
+    let has_child_shift = flags.has_child_shift;
+    let has_sticky = style.position == Position::Sticky || flags.has_sticky;
+    let has_stacking_descendant = flags.has_stacking_descendant;
     let filters = crate::filter::Filters::of(style, font_size);
-    let has_backdrop_filter =
-        !filters.backdrop.is_empty() || children.iter().any(|child| child.has_backdrop_filter);
-    let child_has_auto_visibility =
-        has_auto_visibility || children.iter().any(|child| child.has_auto_visibility);
+    let has_backdrop_filter = !filters.backdrop.is_empty() || flags.has_backdrop_filter;
+    let has_blend_descendant = flags.has_blend_descendant;
+    let has_blend_subtree =
+        style.mix_blend_mode != crate::css::BlendMode::Normal || flags.has_blend_subtree;
+    let child_has_auto_visibility = has_auto_visibility || flags.has_auto_visibility;
     let mut layout = LayoutBox {
         node: node.node,
         tag: name.to_string(),
@@ -5554,6 +6917,7 @@ fn layout_element_with_gutter(
         clip_path: None,
         radii: resolve_corner_radii(style.border_radius, rect.width, rect.height, font_size),
         opacity: style.opacity * parent.opacity,
+        mix_blend_mode: style.mix_blend_mode,
         shadows: resolve_shadows(style.shadows, content_width, font_size),
         filters,
         border: BoxBorder::of(style),
@@ -5607,7 +6971,10 @@ fn layout_element_with_gutter(
         has_sticky,
         has_stacking_descendant,
         has_backdrop_filter,
+        has_blend_descendant,
+        has_blend_subtree,
         has_auto_visibility: child_has_auto_visibility,
+        has_anchor_data: style.anchor.is_some() || flags.has_anchor_data,
     };
     // a checked box fills with the accent color, and a checked radio rings with it, unless
     // the page painted the box itself
@@ -5774,6 +7141,7 @@ fn anonymous_box(
         clip_path: None,
         radii: SQUARE_CORNERS,
         opacity,
+        mix_blend_mode: crate::css::BlendMode::Normal,
         shadows: Vec::new(),
         filters: crate::filter::Filters::default(),
         border: BoxBorder::NONE,
@@ -5813,7 +7181,10 @@ fn anonymous_box(
         has_sticky: false,
         has_stacking_descendant: false,
         has_backdrop_filter: false,
+        has_blend_descendant: false,
+        has_blend_subtree: false,
         has_auto_visibility: false,
+        has_anchor_data: false,
     }
 }
 
@@ -5827,18 +7198,21 @@ pub(crate) fn part_box(
 ) -> LayoutBox {
     let filters = crate::filter::Filters::of(style, font_size);
     let has_backdrop_filter = !filters.backdrop.is_empty();
+    let has_blend_subtree = style.mix_blend_mode != crate::css::BlendMode::Normal;
     LayoutBox {
         tag: pseudo.tag().to_string(),
         background: style.background,
         backgrounds: style.layers(),
         radii: resolve_corner_radii(style.border_radius, rect.width, rect.height, font_size),
+        mix_blend_mode: style.mix_blend_mode,
         shadows: resolve_shadows(style.shadows, rect.width, font_size),
         filters,
         border: BoxBorder::of(style),
-        // a filtered part paints through a layer of its own
-        creates_stacking_context: style.filter.is_some(),
+        // a filtered or blended part paints through a layer of its own
+        creates_stacking_context: style.filter.is_some() || has_blend_subtree || style.isolate,
         visible: style.visibility == Visibility::Visible,
         has_backdrop_filter,
+        has_blend_subtree,
         ..anonymous_box(node, rect, Vec::new(), (font_size, cursor), style.opacity)
     }
 }
@@ -5933,8 +7307,11 @@ fn slider_parts(
         (font_size, cursor),
     );
     track.children.push(Rc::new(thumb));
-    track.has_stacking_descendant = box_has_stacking(&track.children);
-    track.has_backdrop_filter |= track.children.iter().any(|child| child.has_backdrop_filter);
+    let flags = child_flags(&track.children);
+    track.has_stacking_descendant = flags.has_stacking_descendant;
+    track.has_backdrop_filter |= flags.has_backdrop_filter;
+    track.has_blend_descendant = flags.has_blend_descendant;
+    track.has_blend_subtree |= flags.has_blend_subtree;
     (track, start, (travel, thumb_width))
 }
 
@@ -7030,15 +8407,18 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         height: content_height + padding.top + padding.bottom + border.top + border.bottom,
         ..rect
     };
-    let has_child_shift = children.iter().any(|child| child.has_child_shift);
-    let has_sticky =
-        style.position == Position::Sticky || children.iter().any(|child| child.has_sticky);
-    let has_stacking_descendant = box_has_stacking(&children);
+    let flags = child_flags(&children);
+    let has_child_shift = flags.has_child_shift;
+    let has_sticky = style.position == Position::Sticky || flags.has_sticky;
+    let has_stacking_descendant = flags.has_stacking_descendant;
     let filters = crate::filter::Filters::of(style, font_size);
-    let has_backdrop_filter =
-        !filters.backdrop.is_empty() || children.iter().any(|child| child.has_backdrop_filter);
-    let has_auto_visibility = style.content_visibility == ContentVisibility::Auto
-        || children.iter().any(|child| child.has_auto_visibility);
+    let has_backdrop_filter = !filters.backdrop.is_empty() || flags.has_backdrop_filter;
+    let has_blend_descendant = flags.has_blend_descendant;
+    let has_blend_subtree =
+        style.mix_blend_mode != crate::css::BlendMode::Normal || flags.has_blend_subtree;
+    let has_auto_visibility =
+        style.content_visibility == ContentVisibility::Auto || flags.has_auto_visibility;
+    let has_anchor_data = style.anchor.is_some() || flags.has_anchor_data;
     let mut layout = LayoutBox {
         node: node.node,
         tag: node.name().to_string(),
@@ -7056,6 +8436,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         clip_path: None,
         radii: resolve_corner_radii(style.border_radius, rect.width, rect.height, font_size),
         opacity: box_opacity,
+        mix_blend_mode: style.mix_blend_mode,
         shadows: resolve_shadows(style.shadows, content_width, font_size),
         filters,
         border: BoxBorder::of(style),
@@ -7101,7 +8482,10 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         has_sticky,
         has_stacking_descendant,
         has_backdrop_filter,
+        has_blend_descendant,
+        has_blend_subtree,
         has_auto_visibility,
+        has_anchor_data,
     };
     if row {
         layout.row_baseline = layout
@@ -7948,15 +9332,18 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         height: content_height + padding.top + padding.bottom + border.top + border.bottom,
         ..rect
     };
-    let has_child_shift = children.iter().any(|child| child.has_child_shift);
-    let has_sticky =
-        style.position == Position::Sticky || children.iter().any(|child| child.has_sticky);
-    let has_stacking_descendant = box_has_stacking(&children);
+    let flags = child_flags(&children);
+    let has_child_shift = flags.has_child_shift;
+    let has_sticky = style.position == Position::Sticky || flags.has_sticky;
+    let has_stacking_descendant = flags.has_stacking_descendant;
     let filters = crate::filter::Filters::of(style, font_size);
-    let has_backdrop_filter =
-        !filters.backdrop.is_empty() || children.iter().any(|child| child.has_backdrop_filter);
-    let has_auto_visibility = style.content_visibility == ContentVisibility::Auto
-        || children.iter().any(|child| child.has_auto_visibility);
+    let has_backdrop_filter = !filters.backdrop.is_empty() || flags.has_backdrop_filter;
+    let has_blend_descendant = flags.has_blend_descendant;
+    let has_blend_subtree =
+        style.mix_blend_mode != crate::css::BlendMode::Normal || flags.has_blend_subtree;
+    let has_auto_visibility =
+        style.content_visibility == ContentVisibility::Auto || flags.has_auto_visibility;
+    let has_anchor_data = style.anchor.is_some() || flags.has_anchor_data;
     let mut layout = LayoutBox {
         node: node.node,
         tag: node.name().to_string(),
@@ -7974,6 +9361,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         clip_path: None,
         radii: resolve_corner_radii(style.border_radius, rect.width, rect.height, font_size),
         opacity: box_opacity,
+        mix_blend_mode: style.mix_blend_mode,
         shadows: resolve_shadows(style.shadows, content_width, font_size),
         filters,
         border: BoxBorder::of(style),
@@ -8019,7 +9407,10 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         has_sticky,
         has_stacking_descendant,
         has_backdrop_filter,
+        has_blend_descendant,
+        has_blend_subtree,
         has_auto_visibility,
+        has_anchor_data,
     };
     if mode != LayoutMode::Flow {
         position_layout_box(
@@ -8968,15 +10359,18 @@ fn layout_vertical_block_element(
         height: final_content_height + vertical_inner,
         ..rect
     };
-    let has_child_shift = children.iter().any(|child| child.has_child_shift);
-    let has_sticky =
-        style.position == Position::Sticky || children.iter().any(|child| child.has_sticky);
-    let has_stacking_descendant = box_has_stacking(&children);
+    let flags = child_flags(&children);
+    let has_child_shift = flags.has_child_shift;
+    let has_sticky = style.position == Position::Sticky || flags.has_sticky;
+    let has_stacking_descendant = flags.has_stacking_descendant;
     let filters = crate::filter::Filters::of(style, font_size);
-    let has_backdrop_filter =
-        !filters.backdrop.is_empty() || children.iter().any(|child| child.has_backdrop_filter);
-    let has_auto_visibility = style.content_visibility == ContentVisibility::Auto
-        || children.iter().any(|child| child.has_auto_visibility);
+    let has_backdrop_filter = !filters.backdrop.is_empty() || flags.has_backdrop_filter;
+    let has_blend_descendant = flags.has_blend_descendant;
+    let has_blend_subtree =
+        style.mix_blend_mode != crate::css::BlendMode::Normal || flags.has_blend_subtree;
+    let has_auto_visibility =
+        style.content_visibility == ContentVisibility::Auto || flags.has_auto_visibility;
+    let has_anchor_data = style.anchor.is_some() || flags.has_anchor_data;
     let mut layout = LayoutBox {
         node: node.node,
         tag: node.name().to_string(),
@@ -8994,6 +10388,7 @@ fn layout_vertical_block_element(
         clip_path: None,
         radii: resolve_corner_radii(style.border_radius, rect.width, rect.height, font_size),
         opacity: box_opacity,
+        mix_blend_mode: style.mix_blend_mode,
         shadows: resolve_shadows(style.shadows, final_content_width, font_size),
         filters,
         border: BoxBorder::of(style),
@@ -9039,7 +10434,10 @@ fn layout_vertical_block_element(
         has_sticky,
         has_stacking_descendant,
         has_backdrop_filter,
+        has_blend_descendant,
+        has_blend_subtree,
         has_auto_visibility,
+        has_anchor_data,
     };
     if mode != LayoutMode::Flow {
         position_layout_box(
@@ -9557,15 +10955,18 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         height: final_content_height + padding.top + padding.bottom + border.top + border.bottom,
         ..rect
     };
-    let has_child_shift = children.iter().any(|child| child.has_child_shift);
-    let has_sticky =
-        style.position == Position::Sticky || children.iter().any(|child| child.has_sticky);
-    let has_stacking_descendant = box_has_stacking(&children);
+    let flags = child_flags(&children);
+    let has_child_shift = flags.has_child_shift;
+    let has_sticky = style.position == Position::Sticky || flags.has_sticky;
+    let has_stacking_descendant = flags.has_stacking_descendant;
     let filters = crate::filter::Filters::of(style, font_size);
-    let has_backdrop_filter =
-        !filters.backdrop.is_empty() || children.iter().any(|child| child.has_backdrop_filter);
-    let has_auto_visibility = style.content_visibility == ContentVisibility::Auto
-        || children.iter().any(|child| child.has_auto_visibility);
+    let has_backdrop_filter = !filters.backdrop.is_empty() || flags.has_backdrop_filter;
+    let has_blend_descendant = flags.has_blend_descendant;
+    let has_blend_subtree =
+        style.mix_blend_mode != crate::css::BlendMode::Normal || flags.has_blend_subtree;
+    let has_auto_visibility =
+        style.content_visibility == ContentVisibility::Auto || flags.has_auto_visibility;
+    let has_anchor_data = style.anchor.is_some() || flags.has_anchor_data;
     let mut layout = LayoutBox {
         node: node.node,
         tag: node.name().to_string(),
@@ -9583,6 +10984,7 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         clip_path: None,
         radii: resolve_corner_radii(style.border_radius, rect.width, rect.height, font_size),
         opacity: box_opacity,
+        mix_blend_mode: style.mix_blend_mode,
         shadows: resolve_shadows(style.shadows, final_content_width, font_size),
         filters,
         border: BoxBorder::of(style),
@@ -9628,7 +11030,10 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         has_sticky,
         has_stacking_descendant,
         has_backdrop_filter,
+        has_blend_descendant,
+        has_blend_subtree,
         has_auto_visibility,
+        has_anchor_data,
     };
     if mode != LayoutMode::Flow {
         position_layout_box(
@@ -11034,15 +12439,18 @@ fn finalize_subgrid(
         width: border_width,
         height: border_height,
     };
-    let has_child_shift = children.iter().any(|child| child.has_child_shift);
-    let has_sticky =
-        sub.style.position == Position::Sticky || children.iter().any(|child| child.has_sticky);
-    let has_stacking_descendant = box_has_stacking(&children);
+    let flags = child_flags(&children);
+    let has_child_shift = flags.has_child_shift;
+    let has_sticky = sub.style.position == Position::Sticky || flags.has_sticky;
+    let has_stacking_descendant = flags.has_stacking_descendant;
     let filters = crate::filter::Filters::of(&sub.style, sub.font_size);
-    let has_backdrop_filter =
-        !filters.backdrop.is_empty() || children.iter().any(|child| child.has_backdrop_filter);
-    let has_auto_visibility = sub.style.content_visibility == ContentVisibility::Auto
-        || children.iter().any(|child| child.has_auto_visibility);
+    let has_backdrop_filter = !filters.backdrop.is_empty() || flags.has_backdrop_filter;
+    let has_blend_descendant = flags.has_blend_descendant;
+    let has_blend_subtree =
+        sub.style.mix_blend_mode != crate::css::BlendMode::Normal || flags.has_blend_subtree;
+    let has_auto_visibility =
+        sub.style.content_visibility == ContentVisibility::Auto || flags.has_auto_visibility;
+    let has_anchor_data = sub.style.anchor.is_some() || flags.has_anchor_data;
     let (overflow, overflow_axes) = effective_overflow(&sub.style);
     let mut layout = LayoutBox {
         node: sub.node.node,
@@ -11066,6 +12474,7 @@ fn finalize_subgrid(
             sub.font_size,
         ),
         opacity: box_opacity,
+        mix_blend_mode: sub.style.mix_blend_mode,
         shadows: resolve_shadows(sub.style.shadows, content_width, sub.font_size),
         filters,
         border: BoxBorder::of(&sub.style),
@@ -11111,7 +12520,10 @@ fn finalize_subgrid(
         has_sticky,
         has_stacking_descendant,
         has_backdrop_filter,
+        has_blend_descendant,
+        has_blend_subtree,
         has_auto_visibility,
+        has_anchor_data,
     };
     apply_relative_offset(&mut layout, &sub.style, env.containing_block, sub.font_size);
     apply_transform(&mut layout, &sub.style, sub.font_size);
@@ -12002,6 +13414,10 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
         section.visible = section_style.visibility == Visibility::Visible;
         section.pointer_events = section_style.pointer_events;
         section.selectable = section_style.selectable;
+        section.mix_blend_mode = section_style.mix_blend_mode;
+        section.creates_stacking_context =
+            creates_stacking_context(section_style) || section.opacity < 1.0;
+        section.has_anchor_data = section_style.anchor.is_some();
         section
     };
 
@@ -12172,18 +13588,16 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
                 }
                 let mut row_box = section_box(row_node, &row_style, row_top, height);
                 row_box.children = finished;
+                let flags = child_flags(&row_box.children);
                 row_box.has_child_shift = false;
-                row_box.has_sticky = row_box.position == Position::Sticky
-                    || row_box.children.iter().any(|child| child.has_sticky);
-                row_box.has_stacking_descendant = box_has_stacking(&row_box.children);
-                row_box.has_backdrop_filter = row_box
-                    .children
-                    .iter()
-                    .any(|child| child.has_backdrop_filter);
-                row_box.has_auto_visibility = row_box
-                    .children
-                    .iter()
-                    .any(|child| child.has_auto_visibility);
+                row_box.has_sticky = row_box.position == Position::Sticky || flags.has_sticky;
+                row_box.has_stacking_descendant = flags.has_stacking_descendant;
+                row_box.has_backdrop_filter = flags.has_backdrop_filter;
+                row_box.has_blend_descendant = flags.has_blend_descendant;
+                row_box.has_blend_subtree = row_box.mix_blend_mode != crate::css::BlendMode::Normal
+                    || flags.has_blend_subtree;
+                row_box.has_auto_visibility = flags.has_auto_visibility;
+                row_box.has_anchor_data |= flags.has_anchor_data;
                 Rc::new(row_box)
             };
             let row_box = if let Some((pass, stamp, works)) = kept_pass {
@@ -12408,19 +13822,16 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
                 let mut row_box =
                     section_box(row_node, &row_style, row_y[index], row_heights[index]);
                 row_box.children = cells_here;
-                row_box.has_child_shift =
-                    row_box.children.iter().any(|child| child.has_child_shift);
-                row_box.has_sticky = row_box.position == Position::Sticky
-                    || row_box.children.iter().any(|child| child.has_sticky);
-                row_box.has_stacking_descendant = box_has_stacking(&row_box.children);
-                row_box.has_backdrop_filter = row_box
-                    .children
-                    .iter()
-                    .any(|child| child.has_backdrop_filter);
-                row_box.has_auto_visibility = row_box
-                    .children
-                    .iter()
-                    .any(|child| child.has_auto_visibility);
+                let flags = child_flags(&row_box.children);
+                row_box.has_child_shift = flags.has_child_shift;
+                row_box.has_sticky = row_box.position == Position::Sticky || flags.has_sticky;
+                row_box.has_stacking_descendant = flags.has_stacking_descendant;
+                row_box.has_backdrop_filter = flags.has_backdrop_filter;
+                row_box.has_blend_descendant = flags.has_blend_descendant;
+                row_box.has_blend_subtree = row_box.mix_blend_mode != crate::css::BlendMode::Normal
+                    || flags.has_blend_subtree;
+                row_box.has_auto_visibility = flags.has_auto_visibility;
+                row_box.has_anchor_data |= flags.has_anchor_data;
                 grouped_rows[row.group].push(Rc::new(row_box));
             }
             None => {
@@ -12445,19 +13856,17 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
                     .fold(f32::NEG_INFINITY, f32::max);
                 let mut group_box = section_box(group_node, &group_style, top, bottom - top);
                 group_box.children = contents;
-                group_box.has_child_shift =
-                    group_box.children.iter().any(|child| child.has_child_shift);
-                group_box.has_sticky = group_box.position == Position::Sticky
-                    || group_box.children.iter().any(|child| child.has_sticky);
-                group_box.has_stacking_descendant = box_has_stacking(&group_box.children);
-                group_box.has_backdrop_filter = group_box
-                    .children
-                    .iter()
-                    .any(|child| child.has_backdrop_filter);
-                group_box.has_auto_visibility = group_box
-                    .children
-                    .iter()
-                    .any(|child| child.has_auto_visibility);
+                let flags = child_flags(&group_box.children);
+                group_box.has_child_shift = flags.has_child_shift;
+                group_box.has_sticky = group_box.position == Position::Sticky || flags.has_sticky;
+                group_box.has_stacking_descendant = flags.has_stacking_descendant;
+                group_box.has_backdrop_filter = flags.has_backdrop_filter;
+                group_box.has_blend_descendant = flags.has_blend_descendant;
+                group_box.has_blend_subtree = group_box.mix_blend_mode
+                    != crate::css::BlendMode::Normal
+                    || flags.has_blend_subtree;
+                group_box.has_auto_visibility = flags.has_auto_visibility;
+                group_box.has_anchor_data |= flags.has_anchor_data;
                 children.push(Rc::new(group_box));
             }
             None => children.extend(contents),
@@ -12481,15 +13890,18 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
         height: content_height + padding.top + padding.bottom + border.top + border.bottom,
         ..rect
     };
-    let has_child_shift = children.iter().any(|child| child.has_child_shift);
-    let has_sticky =
-        style.position == Position::Sticky || children.iter().any(|child| child.has_sticky);
-    let has_stacking_descendant = box_has_stacking(&children);
+    let flags = child_flags(&children);
+    let has_child_shift = flags.has_child_shift;
+    let has_sticky = style.position == Position::Sticky || flags.has_sticky;
+    let has_stacking_descendant = flags.has_stacking_descendant;
     let filters = crate::filter::Filters::of(style, font_size);
-    let has_backdrop_filter =
-        !filters.backdrop.is_empty() || children.iter().any(|child| child.has_backdrop_filter);
-    let has_auto_visibility = style.content_visibility == ContentVisibility::Auto
-        || children.iter().any(|child| child.has_auto_visibility);
+    let has_backdrop_filter = !filters.backdrop.is_empty() || flags.has_backdrop_filter;
+    let has_blend_descendant = flags.has_blend_descendant;
+    let has_blend_subtree =
+        style.mix_blend_mode != crate::css::BlendMode::Normal || flags.has_blend_subtree;
+    let has_auto_visibility =
+        style.content_visibility == ContentVisibility::Auto || flags.has_auto_visibility;
+    let has_anchor_data = style.anchor.is_some() || flags.has_anchor_data;
     let mut layout = LayoutBox {
         node: node.node,
         tag: node.name().to_string(),
@@ -12507,6 +13919,7 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
         clip_path: None,
         radii: resolve_corner_radii(style.border_radius, rect.width, rect.height, font_size),
         opacity: box_opacity,
+        mix_blend_mode: style.mix_blend_mode,
         shadows: resolve_shadows(style.shadows, content_width, font_size),
         filters,
         border: BoxBorder::of(style),
@@ -12552,7 +13965,10 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
         has_sticky,
         has_stacking_descendant,
         has_backdrop_filter,
+        has_blend_descendant,
+        has_blend_subtree,
         has_auto_visibility,
+        has_anchor_data,
     };
     if mode != LayoutMode::Flow {
         position_layout_box(
@@ -14106,6 +15522,8 @@ fn creates_stacking_context(style: &Style) -> bool {
         || style.masks.is_some_and(|masks| !masks.layers().is_empty())
         || style.filter.is_some()
         || style.backdrop_filter.is_some()
+        || style.mix_blend_mode != crate::css::BlendMode::Normal
+        || style.isolate
         || style.content_visibility != ContentVisibility::Visible
         || matches!(style.position, Position::Fixed | Position::Sticky)
         || (style.position != Position::Static && style.z_index.is_some())
@@ -14117,6 +15535,8 @@ fn preserves_3d(style: &Style, box_opacity: f32) -> bool {
         && box_opacity >= 1.0
         && style.filter.is_none()
         && style.backdrop_filter.is_none()
+        && style.mix_blend_mode == crate::css::BlendMode::Normal
+        && !style.isolate
         && style.clip_path.is_none()
         && style.masks.is_none_or(|masks| masks.layers().is_empty())
         && style.content_visibility == ContentVisibility::Visible
@@ -14311,6 +15731,9 @@ pub(crate) fn rescroll(
     document: &LayoutDocument,
     offsets: &std::collections::BTreeMap<NodeId, (f32, f32)>,
 ) -> Option<LayoutDocument> {
+    if document.root.has_anchor_data {
+        return None;
+    }
     fn scroll_offset_changes(
         layout: &LayoutBox,
         offsets: &std::collections::BTreeMap<NodeId, (f32, f32)>,
@@ -16114,6 +17537,9 @@ fn patch_motion(
             false
         };
         let moved = layout.control.is_none()
+            && last.mix_blend_mode == next.mix_blend_mode
+            && last.isolate == next.isolate
+            && last.anchor == next.anchor
             && shadows_moved
             && opacity_moved
             && swap(&mut layout.background, styles.map(|style| style.background))
@@ -16144,7 +17570,11 @@ fn patch_motion(
         }
     }
     if visited_child {
-        layout.has_stacking_descendant = box_has_stacking(&layout.children);
+        let flags = child_flags(&layout.children);
+        layout.has_stacking_descendant = flags.has_stacking_descendant;
+        layout.has_blend_descendant = flags.has_blend_descendant;
+        layout.has_blend_subtree =
+            layout.mix_blend_mode != crate::css::BlendMode::Normal || flags.has_blend_subtree;
     }
     true
 }
@@ -16309,7 +17739,10 @@ fn measure_text(
     let changes = fonts.web_face_changes();
     let cached = TEXT_WIDTH_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        if !std::ptr::eq(cache.font.as_ptr(), fonts_ptr) || cache.changes != changes {
+        if cache.font.strong_count() == 0
+            || !std::ptr::eq(cache.font.as_ptr(), fonts_ptr)
+            || cache.changes != changes
+        {
             cache.font = Rc::downgrade(&fonts);
             cache.changes = changes;
             for slot in &mut cache.slots {
@@ -16478,6 +17911,7 @@ impl LayoutBox {
             clip_path,
             radii,
             opacity,
+            mix_blend_mode,
             shadows,
             filters,
             border,
@@ -16516,7 +17950,10 @@ impl LayoutBox {
             has_sticky: _,
             has_stacking_descendant: _,
             has_backdrop_filter: _,
+            has_blend_descendant: _,
+            has_blend_subtree: _,
             has_auto_visibility: _,
+            has_anchor_data: _,
         } = self;
         let style_same = *node == other.node
             && *tag == other.tag
@@ -16533,6 +17970,7 @@ impl LayoutBox {
             && *clip_path == other.clip_path
             && *radii == other.radii
             && *opacity == other.opacity
+            && *mix_blend_mode == other.mix_blend_mode
             && *shadows == other.shadows
             && *filters == other.filters
             && *border == other.border

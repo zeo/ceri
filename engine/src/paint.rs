@@ -1,7 +1,7 @@
 use crate::border::BorderStyle;
 use crate::css::{
-    BackgroundLayer, BackgroundSize, Color, Gradient, GradientKind, GradientStop, LayerImage,
-    ObjectFit, Overflow, Position, PseudoElement, Radial, RadialSize, Style,
+    BackgroundLayer, BackgroundSize, BlendMode, Color, Gradient, GradientKind, GradientStop,
+    LayerImage, ObjectFit, Overflow, Position, PseudoElement, Radial, RadialSize, Style,
 };
 use crate::image::Image;
 use crate::layout::{
@@ -1809,6 +1809,97 @@ impl Canvas {
         recycle_layer(layer.pixels);
     }
 
+    #[cold]
+    #[inline(never)]
+    fn composite_transformed_blended(
+        &mut self,
+        layer: Canvas,
+        transform: &crate::transform::Matrix,
+        clip: Option<Rect>,
+        opacity: f32,
+        mode: BlendMode,
+    ) {
+        let layer_rect = Rect {
+            x: layer.shift.0,
+            y: layer.shift.1,
+            width: layer.width as f32 / layer.scale,
+            height: layer.height as f32 / layer.scale,
+        };
+        let corners = [
+            (layer_rect.x, layer_rect.y),
+            (layer_rect.x + layer_rect.width, layer_rect.y),
+            (layer_rect.x, layer_rect.y + layer_rect.height),
+            (
+                layer_rect.x + layer_rect.width,
+                layer_rect.y + layer_rect.height,
+            ),
+        ]
+        .map(|(x, y)| transform.map_point(x, y));
+        let target = if corners.iter().all(Option::is_some) {
+            let points = corners.map(|corner| corner.expect("checked above"));
+            let left = points
+                .iter()
+                .map(|point| point.0)
+                .fold(f32::INFINITY, f32::min);
+            let top = points
+                .iter()
+                .map(|point| point.1)
+                .fold(f32::INFINITY, f32::min);
+            let right = points
+                .iter()
+                .map(|point| point.0)
+                .fold(f32::NEG_INFINITY, f32::max);
+            let bottom = points
+                .iter()
+                .map(|point| point.1)
+                .fold(f32::NEG_INFINITY, f32::max);
+            Rect {
+                x: left - 1.0,
+                y: top - 1.0,
+                width: right - left + 2.0,
+                height: bottom - top + 2.0,
+            }
+        } else {
+            Rect {
+                x: self.shift.0,
+                y: self.shift.1,
+                width: self.width as f32 / self.scale,
+                height: self.height as f32 / self.scale,
+            }
+        };
+        let Some(bounds) = DeviceBounds::of(self, target, clip) else {
+            recycle_layer(layer.pixels);
+            return;
+        };
+        let factor = opacity.clamp(0.0, 1.0);
+        for pixel_y in bounds.top..bounds.bottom {
+            for pixel_x in bounds.left..bounds.right {
+                let x = (pixel_x as f32 + 0.5) / self.scale + self.shift.0;
+                let y = (pixel_y as f32 + 0.5) / self.scale + self.shift.1;
+                let Some((local_x, local_y)) = transform.unmap_point(x, y) else {
+                    continue;
+                };
+                let u = (local_x - layer.shift.0) * layer.scale - 0.5;
+                let v = (local_y - layer.shift.1) * layer.scale - 0.5;
+                let sample = layer.sample_premultiplied(u, v);
+                if sample[3] <= 0.0 {
+                    continue;
+                }
+                let index = ((pixel_y * self.width + pixel_x) * 4) as usize;
+                let factor = if self.masks.is_empty() {
+                    factor
+                } else {
+                    factor * self.mask_at(pixel_x, pixel_y)
+                };
+                let target: &mut [u8; 4] = (&mut self.pixels[index..index + 4])
+                    .try_into()
+                    .expect("pixel chunk is 4 bytes");
+                blend_premultiplied_over(target, sample, factor, mode);
+            }
+        }
+        recycle_layer(layer.pixels);
+    }
+
     // bilinear sample of premultiplied pixels, transparent beyond the edges
     fn sample_premultiplied(&self, u: f32, v: f32) -> [f32; 4] {
         let (x0, y0) = (u.floor(), v.floor());
@@ -2571,6 +2662,274 @@ impl Canvas {
             }
         }
     }
+
+    #[cold]
+    #[inline(never)]
+    fn composite_blended(
+        &mut self,
+        layer: Canvas,
+        bounds: DeviceBounds,
+        opacity: f32,
+        mode: BlendMode,
+    ) {
+        self.composite_pixels_blended(
+            &layer.pixels,
+            layer.width,
+            layer.height,
+            layer.shift,
+            bounds,
+            opacity,
+            mode,
+        );
+        recycle_layer(layer.pixels);
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn composite_pixels_blended(
+        &mut self,
+        pixels: &[u8],
+        layer_width: u32,
+        layer_height: u32,
+        layer_shift: (f32, f32),
+        bounds: DeviceBounds,
+        opacity: f32,
+        mode: BlendMode,
+    ) {
+        let base_factor = opacity.clamp(0.0, 1.0);
+        let stride = self.width as usize * 4;
+        let layer_stride = layer_width as usize * 4;
+        let origin = |from: f32, to: f32| ((from - to) * self.scale).round() as i64;
+        let origin = (
+            origin(layer_shift.0, self.shift.0),
+            origin(layer_shift.1, self.shift.1),
+        );
+        let left = i64::from(bounds.left).max(origin.0);
+        let right = i64::from(bounds.right).min(origin.0 + i64::from(layer_width));
+        let top = i64::from(bounds.top).max(origin.1);
+        let bottom = i64::from(bounds.bottom).min(origin.1 + i64::from(layer_height));
+        if right <= left || bottom <= top {
+            return;
+        }
+        let bounds = DeviceBounds {
+            left: left as u32,
+            top: top as u32,
+            right: right as u32,
+            bottom: bottom as u32,
+        };
+        let unmasked_all =
+            self.masks_cover_rect(bounds.left, bounds.top, bounds.right, bounds.bottom);
+        let first = (top - origin.1) as usize * layer_stride + (left - origin.0) as usize * 4;
+        for (row, source_row) in
+            (bounds.top..bounds.bottom).zip(pixels[first..].chunks(layer_stride))
+        {
+            let unmasked = if unmasked_all {
+                bounds.left..bounds.right
+            } else {
+                self.masks_whole_run(row as f32 + 0.5, bounds.left..bounds.right)
+            };
+            let start = row as usize * stride + bounds.left as usize * 4;
+            let end = row as usize * stride + bounds.right as usize * 4;
+            for (column, (target, source)) in self.pixels[start..end]
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(source_row.as_chunks::<4>().0.iter())
+                .enumerate()
+            {
+                if source[3] == 0 {
+                    continue;
+                }
+                let px = bounds.left + column as u32;
+                let factor = if unmasked.contains(&px) {
+                    base_factor
+                } else {
+                    let center = (px as f32 + 0.5, row as f32 + 0.5);
+                    base_factor * mask_coverage(&self.masks, center)
+                };
+                let src = [
+                    f32::from(source[0]),
+                    f32::from(source[1]),
+                    f32::from(source[2]),
+                    f32::from(source[3]),
+                ];
+                blend_premultiplied_over(target, src, factor, mode);
+            }
+        }
+    }
+}
+
+#[inline]
+fn blend_lum(c: [f32; 3]) -> f32 {
+    0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2]
+}
+
+#[inline]
+fn blend_sat(c: [f32; 3]) -> f32 {
+    c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2])
+}
+
+#[inline]
+fn blend_clip_color(mut c: [f32; 3]) -> [f32; 3] {
+    let l = blend_lum(c);
+    let n = c[0].min(c[1]).min(c[2]);
+    let x = c[0].max(c[1]).max(c[2]);
+    if n < 0.0 {
+        let d = l - n;
+        if d > 0.0 {
+            for ch in &mut c {
+                *ch = l + ((*ch - l) * l) / d;
+            }
+        }
+    }
+    if x > 1.0 {
+        let d = x - l;
+        if d > 0.0 {
+            for ch in &mut c {
+                *ch = l + ((*ch - l) * (1.0 - l)) / d;
+            }
+        }
+    }
+    c
+}
+
+#[inline]
+fn blend_set_lum(c: [f32; 3], l: f32) -> [f32; 3] {
+    let d = l - blend_lum(c);
+    blend_clip_color([c[0] + d, c[1] + d, c[2] + d])
+}
+
+#[inline]
+fn blend_set_sat(c: [f32; 3], s: f32) -> [f32; 3] {
+    let mut order = [0usize, 1, 2];
+    if c[order[0]] > c[order[1]] {
+        order.swap(0, 1);
+    }
+    if c[order[1]] > c[order[2]] {
+        order.swap(1, 2);
+    }
+    if c[order[0]] > c[order[1]] {
+        order.swap(0, 1);
+    }
+    let [min_i, mid_i, max_i] = order;
+    let mut out = [0.0_f32; 3];
+    if c[max_i] > c[min_i] {
+        out[mid_i] = ((c[mid_i] - c[min_i]) * s) / (c[max_i] - c[min_i]);
+        out[max_i] = s;
+    }
+    out
+}
+
+#[inline]
+fn blend_channel(mode: BlendMode, b: f32, s: f32) -> f32 {
+    match mode {
+        BlendMode::Normal => s,
+        BlendMode::Multiply => b * s,
+        BlendMode::Screen => b + s - b * s,
+        BlendMode::Overlay => {
+            if b <= 0.5 {
+                2.0 * b * s
+            } else {
+                1.0 - 2.0 * (1.0 - b) * (1.0 - s)
+            }
+        }
+        BlendMode::Darken => b.min(s),
+        BlendMode::Lighten => b.max(s),
+        BlendMode::ColorDodge => {
+            if b == 0.0 {
+                0.0
+            } else if s >= 1.0 {
+                1.0
+            } else {
+                (b / (1.0 - s)).min(1.0)
+            }
+        }
+        BlendMode::ColorBurn => {
+            if b >= 1.0 {
+                1.0
+            } else if s == 0.0 {
+                0.0
+            } else {
+                1.0 - ((1.0 - b) / s).min(1.0)
+            }
+        }
+        BlendMode::HardLight => {
+            if s <= 0.5 {
+                2.0 * b * s
+            } else {
+                1.0 - 2.0 * (1.0 - b) * (1.0 - s)
+            }
+        }
+        BlendMode::SoftLight => {
+            if s <= 0.5 {
+                b - (1.0 - 2.0 * s) * b * (1.0 - b)
+            } else {
+                let d = if b <= 0.25 {
+                    ((16.0 * b - 12.0) * b + 4.0) * b
+                } else {
+                    b.sqrt()
+                };
+                b + (2.0 * s - 1.0) * (d - b)
+            }
+        }
+        BlendMode::Difference => (b - s).abs(),
+        BlendMode::Exclusion => b + s - 2.0 * b * s,
+        BlendMode::Hue | BlendMode::Saturation | BlendMode::Color | BlendMode::Luminosity => s,
+    }
+}
+
+#[inline]
+fn blend_rgb(mode: BlendMode, cb: [f32; 3], cs: [f32; 3]) -> [f32; 3] {
+    match mode {
+        BlendMode::Hue => blend_set_lum(blend_set_sat(cs, blend_sat(cb)), blend_lum(cb)),
+        BlendMode::Saturation => blend_set_lum(blend_set_sat(cb, blend_sat(cs)), blend_lum(cb)),
+        BlendMode::Color => blend_set_lum(cs, blend_lum(cb)),
+        BlendMode::Luminosity => blend_set_lum(cb, blend_lum(cs)),
+        _ => [
+            blend_channel(mode, cb[0], cs[0]),
+            blend_channel(mode, cb[1], cs[1]),
+            blend_channel(mode, cb[2], cs[2]),
+        ],
+    }
+}
+
+// premultiplied source-over compositing after blending unpremultiplied source against backdrop
+#[inline]
+fn blend_premultiplied_over(dst: &mut [u8; 4], src: [f32; 4], factor: f32, mode: BlendMode) {
+    let sa = (src[3] * factor / 255.0).clamp(0.0, 1.0);
+    if sa <= 0.0 || src[3] <= 0.0 {
+        return;
+    }
+    let cs = [
+        (src[0] / src[3]).clamp(0.0, 1.0),
+        (src[1] / src[3]).clamp(0.0, 1.0),
+        (src[2] / src[3]).clamp(0.0, 1.0),
+    ];
+    let ba = f32::from(dst[3]) / 255.0;
+    if ba <= 0.0 {
+        dst[0] = (sa * cs[0] * 255.0).round().clamp(0.0, 255.0) as u8;
+        dst[1] = (sa * cs[1] * 255.0).round().clamp(0.0, 255.0) as u8;
+        dst[2] = (sa * cs[2] * 255.0).round().clamp(0.0, 255.0) as u8;
+        dst[3] = (sa * 255.0).round().clamp(0.0, 255.0) as u8;
+        return;
+    }
+    let dst_a = f32::from(dst[3]);
+    let cb = [
+        (f32::from(dst[0]) / dst_a).clamp(0.0, 1.0),
+        (f32::from(dst[1]) / dst_a).clamp(0.0, 1.0),
+        (f32::from(dst[2]) / dst_a).clamp(0.0, 1.0),
+    ];
+    let blended = blend_rgb(mode, cb, cs);
+    let out_a = sa + ba * (1.0 - sa);
+    let inv_sa = 1.0 - sa;
+    let inv_ba = 1.0 - ba;
+    for i in 0..3 {
+        let c_eff = inv_ba * cs[i] + ba * blended[i];
+        let out_p = sa * c_eff + ba * inv_sa * cb[i];
+        dst[i] = (out_p * 255.0).round().clamp(0.0, 255.0) as u8;
+    }
+    dst[3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
 }
 
 const MAX_POOLED_LAYERS: usize = 4;
@@ -3644,6 +4003,8 @@ fn fades_without_layer(layout_box: &LayoutBox) -> bool {
     layout_box.children.is_empty()
         && layout_box.text.is_empty()
         && layout_box.shadows.is_empty()
+        && layout_box.mix_blend_mode == BlendMode::Normal
+        && !layout_box.has_blend_descendant
         && usize::from(!layout_box.border.is_none())
             + usize::from(layout_box.background.alpha > 0)
             + layout_box.backgrounds.len()
@@ -5169,7 +5530,7 @@ pub(crate) fn paint_frame(
         scale,
         base,
     );
-    if planes && !document.root.has_backdrop_filter {
+    if planes && !document.root.has_backdrop_filter && !document.root.has_blend_subtree {
         canvas.planes = Some(Vec::new());
     }
     paint_document(&mut canvas, document, images, None);
@@ -5521,8 +5882,8 @@ pub(crate) fn damage(
     area.compact();
     match area.rects {
         rects if rects.is_empty() => Damage::Nothing,
-        // a backdrop filter reads what lies around it, so a change anywhere may reach it
-        _ if new.root.has_backdrop_filter => Damage::Everything,
+        // backdrop filters and blend modes read pixels beneath them, so repaint whole
+        _ if new.root.has_backdrop_filter || new.root.has_blend_subtree => Damage::Everything,
         rects => Damage::Areas(rects),
     }
 }
@@ -6079,7 +6440,8 @@ pub(crate) fn scroll_repaint(
             .zip(&new.children)
             .all(|(old, new)| settle((old, new), inner, (clip, delta), repairs))
     }
-    if !canvas.planes().is_empty() || after.root.has_backdrop_filter {
+    if !canvas.planes().is_empty() || after.root.has_backdrop_filter || after.root.has_blend_subtree
+    {
         return None;
     }
     let mut found = Vec::new();
@@ -6508,6 +6870,7 @@ struct OcclusionSkip<'a> {
 
 fn can_use_occlusion(canvas: &Canvas, document: &LayoutDocument) -> bool {
     !document.root.has_backdrop_filter
+        && !document.root.has_blend_subtree
         && canvas.planes.is_none()
         && canvas.masks.is_empty()
         && canvas.shift == (0.0, 0.0)
@@ -6594,6 +6957,7 @@ fn find_occluder_walk(
     best: &mut Option<(Occluder, u64)>,
 ) {
     if layout_box.opacity < 1.0
+        || layout_box.mix_blend_mode != BlendMode::Normal
         || layout_box.transform.is_some()
         || !layout_box.filters.own.is_empty()
         || !layout_box.filters.backdrop.is_empty()
@@ -7343,6 +7707,10 @@ fn paint_context_multi(
             || layout_box.preserve_3d
             || !layout_box.filters.own.is_empty()
             || !layout_box.filters.backdrop.is_empty()
+            || layout_box.mix_blend_mode != BlendMode::Normal
+            || (layout_box.creates_stacking_context
+                && layout_box.has_blend_descendant
+                && !layout_box.is_document())
             || layout_box.clip_path.is_some()
             || !layout_box.masks.is_empty()
             || (opacity < 1.0 && !fades_without_layer(layout_box)))
@@ -7792,6 +8160,8 @@ fn paint_context(
             layout_box.svg.is_some()
                 && layout_box.children.is_empty()
                 && layout_box.filters.own.is_empty()
+                && layout_box.mix_blend_mode == BlendMode::Normal
+                && !layout_box.has_blend_descendant
         }) {
             let device = (translation.0 * canvas.scale, translation.1 * canvas.scale);
             let whole = (device.0.round(), device.1.round());
@@ -7843,7 +8213,17 @@ fn paint_context(
         );
         // the filter acts in the box's own space, before the transform
         filter_layer(&mut layer, &layout_box.filters.own);
-        canvas.composite_transformed(layer, &full, clip, opacity);
+        if layout_box.mix_blend_mode != BlendMode::Normal {
+            canvas.composite_transformed_blended(
+                layer,
+                &full,
+                clip,
+                opacity,
+                layout_box.mix_blend_mode,
+            );
+        } else {
+            canvas.composite_transformed(layer, &full, clip, opacity);
+        }
         return;
     }
     if skip.is_none() {
@@ -7861,6 +8241,7 @@ fn paint_context(
             &layout_box.filters.own,
             (subtree_bounds(layout_box, ancestor_offset), clip),
             opacity,
+            layout_box.mix_blend_mode,
             |layer| {
                 paint_context_contents(
                     layer,
@@ -7878,9 +8259,12 @@ fn paint_context(
         );
         return;
     }
-    // opacity fades the painted subtree as one image, so overlapping descendants do not
-    // show through each other
-    if opacity < 1.0 && !fades_without_layer(layout_box) {
+    let needs_blend = layout_box.mix_blend_mode != BlendMode::Normal;
+    let needs_isolation = layout_box.creates_stacking_context
+        && layout_box.has_blend_descendant
+        && !layout_box.is_document();
+    // group opacity, mix-blend-mode, and isolated stacking contexts paint into a layer first
+    if needs_blend || needs_isolation || (opacity < 1.0 && !fades_without_layer(layout_box)) {
         // the layer spans the whole subtree whatever the clip, so where its pixels land never
         // depends on how much of it a frame repaints
         let subtree = subtree_bounds(layout_box, ancestor_offset);
@@ -7903,7 +8287,11 @@ fn paint_context(
             },
             &mut None,
         );
-        canvas.composite(layer, bounds, opacity);
+        if needs_blend {
+            canvas.composite_blended(layer, bounds, opacity, layout_box.mix_blend_mode);
+        } else {
+            canvas.composite(layer, bounds, opacity);
+        }
         return;
     }
     paint_context_contents(
@@ -7935,6 +8323,8 @@ fn paint_3d_context(
         }
         if plane.matrix.is_identity()
             && plane.layout.filters.own.is_empty()
+            && plane.layout.mix_blend_mode == BlendMode::Normal
+            && !plane.layout.has_blend_descendant
             && (plane.opacity >= 1.0 || fades_without_layer(plane.layout))
         {
             if plane.own_surface_only {
@@ -8002,7 +8392,17 @@ fn paint_3d_context(
             );
         }
         filter_layer(&mut layer, &plane.layout.filters.own);
-        canvas.composite_transformed(layer, &plane.matrix, clip, plane.opacity);
+        if plane.layout.mix_blend_mode != BlendMode::Normal {
+            canvas.composite_transformed_blended(
+                layer,
+                &plane.matrix,
+                clip,
+                plane.opacity,
+                plane.layout.mix_blend_mode,
+            );
+        } else {
+            canvas.composite_transformed(layer, &plane.matrix, clip, plane.opacity);
+        }
     }
 }
 
@@ -8047,6 +8447,7 @@ fn paint_filtered(
     filters: &[crate::filter::Filter],
     (bounds, clip): (Rect, Option<Rect>),
     opacity: f32,
+    mode: BlendMode,
     paint: impl FnOnce(&mut Canvas),
 ) {
     // what lies past the surface only matters as far as the filter reaches into it; the clip
@@ -8061,6 +8462,9 @@ fn paint_filtered(
     paint(&mut layer);
     filter_layer(&mut layer, filters);
     match DeviceBounds::of(canvas, layer.extent(), clip) {
+        Some(shown) if mode != BlendMode::Normal => {
+            canvas.composite_blended(layer, shown, opacity, mode);
+        }
         Some(shown) => canvas.composite(layer, shown, opacity),
         None => recycle_layer(layer.pixels),
     }
@@ -12154,6 +12558,7 @@ mod tests {
                 clip_path: None,
                 radii: SQUARE_CORNERS,
                 opacity: 1.0,
+                mix_blend_mode: BlendMode::Normal,
                 shadows: Vec::new(),
                 filters: Default::default(),
                 border: BoxBorder::NONE,
@@ -12213,7 +12618,10 @@ mod tests {
                 has_sticky: false,
                 has_stacking_descendant: false,
                 has_backdrop_filter: false,
+                has_blend_descendant: false,
+                has_blend_subtree: false,
                 has_auto_visibility: false,
+                has_anchor_data: false,
             },
             images: Vec::new(),
             prose_selections: vec![crate::layout::ProseSpan {
@@ -12864,6 +13272,7 @@ mod tests {
                 clip_path: None,
                 radii: SQUARE_CORNERS,
                 opacity: 1.0,
+                mix_blend_mode: BlendMode::Normal,
                 shadows: Vec::new(),
                 filters: Default::default(),
                 border: BoxBorder::NONE,
@@ -12923,7 +13332,10 @@ mod tests {
                 has_sticky: false,
                 has_stacking_descendant: false,
                 has_backdrop_filter: false,
+                has_blend_descendant: false,
+                has_blend_subtree: false,
                 has_auto_visibility: false,
+                has_anchor_data: false,
             },
             images: Vec::new(),
             prose_selections: Vec::new(),
@@ -13016,6 +13428,7 @@ mod tests {
                 clip_path: None,
                 radii: SQUARE_CORNERS,
                 opacity: 1.0,
+                mix_blend_mode: BlendMode::Normal,
                 shadows: Vec::new(),
                 filters: Default::default(),
                 border: BoxBorder::NONE,
@@ -13095,7 +13508,10 @@ mod tests {
                 has_sticky: false,
                 has_stacking_descendant: false,
                 has_backdrop_filter: false,
+                has_blend_descendant: false,
+                has_blend_subtree: false,
                 has_auto_visibility: false,
+                has_anchor_data: false,
             },
             images: Vec::new(),
             prose_selections: Vec::new(),

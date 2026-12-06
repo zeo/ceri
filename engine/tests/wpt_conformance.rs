@@ -1774,3 +1774,972 @@ mod css_logical_properties_and_writing_modes {
         );
     }
 }
+
+mod css_compositing_and_blending {
+    use super::*;
+
+    fn assert_rgb_near(actual: [u8; 4], expected: [u8; 3], tol: u8, label: &str) {
+        for i in 0..3 {
+            assert!(
+                actual[i].abs_diff(expected[i]) <= tol,
+                "{label}: channel {i} expected {}, got {} (full pixel {actual:?})",
+                expected[i],
+                actual[i]
+            );
+        }
+    }
+
+    fn channel_u8(v: f32) -> u8 {
+        (v.clamp(0.0, 1.0) * 255.0).round() as u8
+    }
+
+    #[test]
+    fn mix_blend_mode_separable_modes_match_w3c_formulas() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            body { background: rgb(180, 90, 40); }
+            .tile {
+                position: absolute;
+                top: 0;
+                width: 24px;
+                height: 24px;
+                background: rgb(60, 200, 140);
+            }
+            .m0  { left: 0px;   mix-blend-mode: multiply; }
+            .m1  { left: 24px;  mix-blend-mode: screen; }
+            .m2  { left: 48px;  mix-blend-mode: overlay; }
+            .m3  { left: 72px;  mix-blend-mode: darken; }
+            .m4  { left: 96px;  mix-blend-mode: lighten; }
+            .m5  { left: 120px; mix-blend-mode: color-dodge; }
+            .m6  { left: 144px; mix-blend-mode: color-burn; }
+            .m7  { left: 168px; mix-blend-mode: hard-light; }
+            .m8  { left: 192px; mix-blend-mode: soft-light; }
+            .m9  { left: 216px; mix-blend-mode: difference; }
+            .m10 { left: 240px; mix-blend-mode: exclusion; }
+            .edge-black { position: absolute; top: 40px; left: 0; width: 24px; height: 24px; background: rgb(0, 0, 0); }
+            .edge-dodge { position: absolute; top: 40px; left: 0; width: 24px; height: 24px; background: rgb(255, 255, 255); mix-blend-mode: color-dodge; }
+            .edge-white { position: absolute; top: 40px; left: 32px; width: 24px; height: 24px; background: rgb(255, 255, 255); }
+            .edge-burn  { position: absolute; top: 40px; left: 32px; width: 24px; height: 24px; background: rgb(0, 0, 0); mix-blend-mode: color-burn; }
+        </style></head><body>
+            <div class="tile m0"></div>
+            <div class="tile m1"></div>
+            <div class="tile m2"></div>
+            <div class="tile m3"></div>
+            <div class="tile m4"></div>
+            <div class="tile m5"></div>
+            <div class="tile m6"></div>
+            <div class="tile m7"></div>
+            <div class="tile m8"></div>
+            <div class="tile m9"></div>
+            <div class="tile m10"></div>
+            <div class="edge-black"></div>
+            <div class="edge-dodge"></div>
+            <div class="edge-white"></div>
+            <div class="edge-burn"></div>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+
+        let b = [180.0_f32 / 255.0, 90.0 / 255.0, 40.0 / 255.0];
+        let s = [60.0_f32 / 255.0, 200.0 / 255.0, 140.0 / 255.0];
+        let expected_tile = |f: fn(f32, f32) -> f32| -> [u8; 3] {
+            [
+                channel_u8(f(b[0], s[0])),
+                channel_u8(f(b[1], s[1])),
+                channel_u8(f(b[2], s[2])),
+            ]
+        };
+
+        let cases: [(&str, u32, [u8; 3]); 11] = [
+            ("multiply", 12, expected_tile(|b, s| b * s)),
+            ("screen", 36, expected_tile(|b, s| b + s - b * s)),
+            (
+                "overlay",
+                60,
+                expected_tile(|b, s| {
+                    if b <= 0.5 {
+                        2.0 * b * s
+                    } else {
+                        1.0 - 2.0 * (1.0 - b) * (1.0 - s)
+                    }
+                }),
+            ),
+            ("darken", 84, expected_tile(f32::min)),
+            ("lighten", 108, expected_tile(f32::max)),
+            (
+                "color-dodge",
+                132,
+                expected_tile(|b, s| (b / (1.0 - s)).min(1.0)),
+            ),
+            (
+                "color-burn",
+                156,
+                expected_tile(|b, s| 1.0 - ((1.0 - b) / s).min(1.0)),
+            ),
+            (
+                "hard-light",
+                180,
+                expected_tile(|b, s| {
+                    if s <= 0.5 {
+                        2.0 * b * s
+                    } else {
+                        1.0 - 2.0 * (1.0 - b) * (1.0 - s)
+                    }
+                }),
+            ),
+            (
+                "soft-light",
+                204,
+                expected_tile(|b, s| {
+                    if s <= 0.5 {
+                        b - (1.0 - 2.0 * s) * b * (1.0 - b)
+                    } else {
+                        let d = if b <= 0.25 {
+                            ((16.0 * b - 12.0) * b + 4.0) * b
+                        } else {
+                            b.sqrt()
+                        };
+                        b + (2.0 * s - 1.0) * (d - b)
+                    }
+                }),
+            ),
+            ("difference", 228, expected_tile(|b, s| (b - s).abs())),
+            ("exclusion", 252, expected_tile(|b, s| b + s - 2.0 * b * s)),
+        ];
+
+        for (name, x, want) in cases {
+            assert_rgb_near(pixel_at(&canvas, x, 12), want, 1, name);
+        }
+        // spec edge cases: color-dodge(0, 1) == 0 and color-burn(1, 0) == 1
+        assert_rgb_near(pixel_at(&canvas, 12, 52), [0, 0, 0], 0, "color-dodge(0,1)");
+        assert_rgb_near(
+            pixel_at(&canvas, 44, 52),
+            [255, 255, 255],
+            0,
+            "color-burn(1,0)",
+        );
+    }
+
+    #[test]
+    fn mix_blend_mode_hsl_non_separable_and_alpha_compositing() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            body { background: rgb(40, 120, 200); }
+            .tile {
+                position: absolute;
+                top: 0;
+                width: 30px;
+                height: 30px;
+                background: rgb(220, 80, 40);
+            }
+            .hue { left: 0px; mix-blend-mode: hue; }
+            .sat { left: 30px; mix-blend-mode: saturation; }
+            .col { left: 60px; mix-blend-mode: color; }
+            .lum { left: 90px; mix-blend-mode: luminosity; }
+            .semi {
+                position: absolute;
+                top: 40px;
+                left: 0;
+                width: 30px;
+                height: 30px;
+                background: rgba(255, 0, 0, 0.5);
+                mix-blend-mode: screen;
+            }
+        </style></head><body>
+            <div class="tile hue"></div>
+            <div class="tile sat"></div>
+            <div class="tile col"></div>
+            <div class="tile lum"></div>
+            <div class="semi"></div>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+
+        let lum = |c: [f32; 3]| 0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2];
+        let sat = |c: [f32; 3]| c[0].max(c[1]).max(c[2]) - c[0].min(c[1]).min(c[2]);
+        let clip_color = |mut c: [f32; 3]| {
+            let l = lum(c);
+            let n = c[0].min(c[1]).min(c[2]);
+            let x = c[0].max(c[1]).max(c[2]);
+            if n < 0.0 {
+                for ch in &mut c {
+                    *ch = l + ((*ch - l) * l) / (l - n);
+                }
+            }
+            if x > 1.0 {
+                for ch in &mut c {
+                    *ch = l + ((*ch - l) * (1.0 - l)) / (x - l);
+                }
+            }
+            c
+        };
+        let set_lum = |c: [f32; 3], l: f32| {
+            let d = l - lum(c);
+            clip_color([c[0] + d, c[1] + d, c[2] + d])
+        };
+        let set_sat = |c: [f32; 3], s: f32| {
+            let mut order = [0usize, 1, 2];
+            order.sort_by(|&a, &b| c[a].total_cmp(&c[b]));
+            let [min_i, mid_i, max_i] = order;
+            let mut out = [0.0; 3];
+            if c[max_i] > c[min_i] {
+                out[mid_i] = ((c[mid_i] - c[min_i]) * s) / (c[max_i] - c[min_i]);
+                out[max_i] = s;
+            }
+            out
+        };
+        let to_u8 = |c: [f32; 3]| [channel_u8(c[0]), channel_u8(c[1]), channel_u8(c[2])];
+
+        let cb = [40.0 / 255.0, 120.0 / 255.0, 200.0 / 255.0];
+        let cs = [220.0 / 255.0, 80.0 / 255.0, 40.0 / 255.0];
+
+        assert_rgb_near(
+            pixel_at(&canvas, 15, 15),
+            to_u8(set_lum(set_sat(cs, sat(cb)), lum(cb))),
+            1,
+            "hue",
+        );
+        assert_rgb_near(
+            pixel_at(&canvas, 45, 15),
+            to_u8(set_lum(set_sat(cb, sat(cs)), lum(cb))),
+            1,
+            "saturation",
+        );
+        assert_rgb_near(
+            pixel_at(&canvas, 75, 15),
+            to_u8(set_lum(cs, lum(cb))),
+            1,
+            "color",
+        );
+        assert_rgb_near(
+            pixel_at(&canvas, 105, 15),
+            to_u8(set_lum(cb, lum(cs))),
+            1,
+            "luminosity",
+        );
+
+        // screen(cb=[40,120,200]/255, cs=[1,0,0]) = [1, 120/255, 200/255]; at alpha 0.5 -> [148, 120, 200]
+        assert_rgb_near(
+            pixel_at(&canvas, 15, 55),
+            [148, 120, 200],
+            2,
+            "semi-transparent screen",
+        );
+    }
+
+    #[test]
+    fn isolation_isolate_blocks_descendant_blend_and_creates_stacking_context() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            body { background: rgb(255, 0, 0); }
+            .box { position: absolute; top: 10px; width: 40px; height: 40px; }
+            .auto { left: 10px; isolation: auto; }
+            .iso-clear { left: 60px; isolation: isolate; }
+            .iso-green { left: 110px; isolation: isolate; background: rgb(0, 255, 0); }
+            .blend { width: 40px; height: 40px; background: rgb(255, 255, 255); mix-blend-mode: difference; }
+            .stack { position: absolute; top: 70px; left: 10px; width: 40px; height: 40px; isolation: isolate; background: rgb(0, 0, 255); }
+            .neg { position: relative; z-index: -1; width: 40px; height: 40px; background: rgb(255, 255, 0); }
+        </style></head><body>
+            <div class="box auto"><div class="blend"></div></div>
+            <div class="box iso-clear"><div class="blend"></div></div>
+            <div class="box iso-green"><div class="blend"></div></div>
+            <div class="stack"><div class="neg"></div></div>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+
+        // under isolation: auto, white difference red -> cyan (0, 255, 255)
+        assert_rgb_near(
+            pixel_at(&canvas, 25, 25),
+            [0, 255, 255],
+            1,
+            "isolation auto",
+        );
+        // under transparent isolation: isolate, child blends against transparent -> white (255, 255, 255)
+        assert_rgb_near(
+            pixel_at(&canvas, 75, 25),
+            [255, 255, 255],
+            1,
+            "isolation isolate transparent",
+        );
+        // under green isolation: isolate, child blends against green -> magenta (255, 0, 255)
+        assert_rgb_near(
+            pixel_at(&canvas, 125, 25),
+            [255, 0, 255],
+            1,
+            "isolation isolate with own bg",
+        );
+        // isolation: isolate creates a stacking context so z-index: -1 paints above its blue background
+        assert_rgb_near(
+            pixel_at(&canvas, 25, 85),
+            [255, 255, 0],
+            1,
+            "isolation stacking context",
+        );
+    }
+
+    #[test]
+    fn mix_blend_mode_interacts_with_transform_opacity_filter_and_supports() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            body { background: rgb(200, 100, 50); }
+            .t {
+                position: absolute; top: 10px; left: 10px; width: 30px; height: 30px;
+                background: rgb(255, 255, 255);
+                transform: translateX(20px);
+                mix-blend-mode: difference;
+            }
+            .o {
+                position: absolute; top: 10px; left: 80px; width: 30px; height: 30px;
+                background: rgb(255, 255, 255);
+                opacity: 0.5;
+                mix-blend-mode: difference;
+            }
+            .f {
+                position: absolute; top: 10px; left: 130px; width: 30px; height: 30px;
+                background: rgb(0, 0, 0);
+                filter: invert(1);
+                mix-blend-mode: difference;
+            }
+            #sup-ok, #sup-bad { width: 10px; height: 10px; }
+            @supports (mix-blend-mode: multiply) and (isolation: isolate) {
+                #sup-ok { width: 77px; }
+            }
+            @supports (mix-blend-mode: bogus) {
+                #sup-bad { width: 99px; }
+            }
+        </style></head><body>
+            <div class="t"></div>
+            <div class="o"></div>
+            <div class="f"></div>
+            <div id="sup-ok"></div>
+            <div id="sup-bad"></div>
+            <div id="out"></div>
+            <script>
+                document.getElementById('out').textContent =
+                    document.getElementById('sup-ok').getBoundingClientRect().width + ',' +
+                    document.getElementById('sup-bad').getBoundingClientRect().width;
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+
+        // transform moves .t from x=10..40 to x=30..60; difference(white, [200,100,50]) = [55,155,205]
+        assert_rgb_near(
+            pixel_at(&canvas, 15, 25),
+            [200, 100, 50],
+            1,
+            "uncovered before transform",
+        );
+        assert_rgb_near(
+            pixel_at(&canvas, 45, 25),
+            [55, 155, 205],
+            2,
+            "transformed difference",
+        );
+        // opacity 0.5 difference blends halfway between backdrop [200,100,50] and [55,155,205] -> [128,128,128]
+        assert_rgb_near(
+            pixel_at(&canvas, 95, 25),
+            [128, 128, 128],
+            2,
+            "opacity difference",
+        );
+        // black inverted to white, then difference with [200,100,50] -> [55,155,205]
+        assert_rgb_near(
+            pixel_at(&canvas, 145, 25),
+            [55, 155, 205],
+            2,
+            "filtered difference",
+        );
+        assert_eq!(text_of(&mut host, "out"), "77,10");
+    }
+}
+
+mod css_anchor_positioning {
+    use super::*;
+
+    fn rects_script(ids: &[&str]) -> String {
+        let mut lines = String::from("<div id=\"out\"></div><script>const p = [];");
+        for id in ids {
+            lines.push_str(&format!(
+                "const r_{id} = document.getElementById('{id}').getBoundingClientRect();\
+                 p.push('{id}:' + Math.round(r_{id}.left) + ',' + Math.round(r_{id}.top) + ',' + Math.round(r_{id}.width) + ',' + Math.round(r_{id}.height));"
+            ));
+        }
+        lines.push_str("document.getElementById('out').textContent = p.join(';');</script>");
+        lines
+    }
+
+    #[test]
+    fn anchor_function_sides_calc_and_fallback_values() {
+        let html = format!(
+            r#"<!doctype html><html><head><style>
+            * {{ margin: 0; padding: 0; box-sizing: border-box; }}
+            #a {{ position: absolute; left: 100px; top: 60px; width: 80px; height: 40px; anchor-name: --a; }}
+            #b {{ position: absolute; left: 220px; top: 140px; width: 60px; height: 30px; anchor-name: --b; }}
+            #t1 {{
+                position: absolute; position-anchor: --a;
+                top: calc(anchor(bottom) + 8px);
+                left: anchor(left);
+                width: 50px; height: 20px;
+            }}
+            #t2 {{
+                position: absolute; position-anchor: --a;
+                bottom: calc(anchor(top) + 6px);
+                right: anchor(outside);
+                width: 40px; height: 20px;
+            }}
+            #t3 {{
+                position: absolute; position-anchor: --a;
+                top: anchor(25%);
+                left: anchor(center);
+                width: 20px; height: 10px;
+            }}
+            #t4 {{
+                position: absolute;
+                top: anchor(--a bottom);
+                left: anchor(--b right);
+                width: 30px; height: 15px;
+            }}
+            #t5 {{
+                position: absolute;
+                top: anchor(--missing bottom, 42px);
+                left: anchor(--a top, 17px);
+                width: 20px; height: 20px;
+            }}
+            #t6 {{
+                position: absolute; position-anchor: --a;
+                top: anchor(inside);
+                bottom: anchor(inside);
+                left: anchor(start);
+                width: 10px;
+            }}
+        </style></head><body>
+            <div id="a"></div><div id="b"></div>
+            <div id="t1"></div><div id="t2"></div><div id="t3"></div>
+            <div id="t4"></div><div id="t5"></div><div id="t6"></div>
+            {}
+        </body></html>"#,
+            rects_script(&["t1", "t2", "t3", "t4", "t5", "t6"])
+        );
+
+        let mut host = open_host(&html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // a=(100,60,80,40) right=180 bottom=100; b=(220,140,60,30) right=280
+        // t1: left=100, top=108
+        // t2: right outside=a.left=100 -> x=60; bottom=top+6 -> y=60-6-20=34
+        // t3: left=center=140, top=60+0.25*40=70
+        // t4: top=a.bottom=100, left=b.right=280
+        // t5: missing fallback top=42, wrong-axis fallback left=17
+        // t6: top=60, bottom=100 -> height=40, left=100
+        assert_eq!(
+            text_of(&mut host, "out"),
+            "t1:100,108,50,20;t2:60,34,40,20;t3:140,70,20,10;t4:280,100,30,15;t5:17,42,20,20;t6:100,60,10,40"
+        );
+    }
+
+    #[test]
+    fn anchor_size_function_dimensions_calc_and_fallback() {
+        let html = format!(
+            r#"<!doctype html><html><head><style>
+            * {{ margin: 0; padding: 0; box-sizing: border-box; }}
+            #a {{ position: absolute; left: 20px; top: 30px; width: 120px; height: 50px; anchor-name: --a; }}
+            #s1 {{
+                position: absolute; position-anchor: --a;
+                left: 20px; top: 90px;
+                width: anchor-size(width);
+                height: anchor-size(height);
+            }}
+            #s2 {{
+                position: absolute;
+                left: 20px; top: 150px;
+                width: calc(anchor-size(--a inline) * 0.5 + 10px);
+                height: min(anchor-size(--a block), 35px);
+            }}
+            #s3 {{
+                position: absolute;
+                left: 20px; top: 200px;
+                width: anchor-size(--missing width, 64px);
+                height: anchor-size(--a);
+            }}
+        </style></head><body>
+            <div id="a"></div>
+            <div id="s1"></div><div id="s2"></div><div id="s3"></div>
+            {}
+        </body></html>"#,
+            rects_script(&["s1", "s2", "s3"])
+        );
+
+        let mut host = open_host(&html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // s1: 120x50; s2: (120*0.5+10)=70 x min(50,35)=35; s3: fallback 64 x implicit height 50
+        assert_eq!(
+            text_of(&mut host, "out"),
+            "s1:20,90,120,50;s2:20,150,70,35;s3:20,200,64,50"
+        );
+    }
+
+    #[test]
+    fn anchor_scope_isolates_repeated_components_and_tree_order() {
+        let html = format!(
+            r#"<!doctype html><html><head><style>
+            * {{ margin: 0; padding: 0; box-sizing: border-box; }}
+            .card {{ position: relative; width: 180px; height: 80px; anchor-scope: --btn; }}
+            #c1 {{ position: absolute; left: 10px; top: 10px; }}
+            #c2 {{ position: absolute; left: 200px; top: 10px; }}
+            .btn {{ position: absolute; width: 40px; height: 20px; anchor-name: --btn; }}
+            #b1 {{ left: 15px; top: 10px; }}
+            #b2 {{ left: 50px; top: 30px; }}
+            .tip {{ position: absolute; position-anchor: --btn; top: anchor(bottom); left: anchor(left); width: 30px; height: 15px; }}
+            #dup1 {{ position: absolute; left: 10px; top: 150px; width: 30px; height: 20px; anchor-name: --dup; }}
+            #dup2 {{ position: absolute; left: 90px; top: 180px; width: 30px; height: 20px; anchor-name: --dup; }}
+            #dup_tip {{ position: absolute; position-anchor: --dup; top: anchor(bottom); left: anchor(left); width: 20px; height: 10px; }}
+            #scoped_all {{ anchor-scope: all; }}
+            #hidden_anchor {{ position: absolute; left: 300px; top: 200px; width: 20px; height: 20px; anchor-name: --secret; }}
+            #leak_tip {{ position: absolute; left: anchor(--secret left, 5px); top: anchor(--secret bottom, 250px); width: 10px; height: 10px; }}
+        </style></head><body>
+            <div id="c1" class="card">
+                <div id="b1" class="btn"></div>
+                <div id="t1" class="tip"></div>
+            </div>
+            <div id="c2" class="card">
+                <div id="b2" class="btn"></div>
+                <div id="t2" class="tip"></div>
+            </div>
+            <div id="dup1"></div>
+            <div id="dup2"></div>
+            <div id="dup_tip"></div>
+            <div id="scoped_all"><div id="hidden_anchor"></div></div>
+            <div id="leak_tip"></div>
+            {}
+        </body></html>"#,
+            rects_script(&["t1", "t2", "dup_tip", "leak_tip"])
+        );
+
+        let mut host = open_host(&html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // t1 sees b1 inside c1: c1(10,10)+b1(15,10,40,20) -> (25, 40)
+        // t2 sees b2 inside c2: c2(200,10)+b2(50,30,40,20) -> (250, 60)
+        // dup_tip sees last --dup (#dup2 at 90,180,30,20) -> (90, 200)
+        // leak_tip cannot see --secret inside anchor-scope: all -> fallback (5, 250)
+        assert_eq!(
+            text_of(&mut host, "out"),
+            "t1:25,40,30,15;t2:250,60,30,15;dup_tip:90,200,20,10;leak_tip:5,250,10,10"
+        );
+    }
+
+    #[test]
+    fn position_area_grid_single_and_two_keywords_and_default_alignment() {
+        let html = format!(
+            r#"<!doctype html><html><head><style>
+            * {{ margin: 0; padding: 0; box-sizing: border-box; }}
+            #a {{ position: absolute; left: 150px; top: 120px; width: 100px; height: 40px; anchor-name: --a; }}
+            .p {{ position: absolute; position-anchor: --a; width: 60px; height: 20px; }}
+            #p_top {{ position-area: top; }}
+            #p_bot {{ position-area: bottom span-right; }}
+            #p_left {{ position-area: left; }}
+            #p_tl {{ position-area: top left; }}
+            #p_log {{ position-area: block-end inline-start; }}
+            #p_ac {{ position: absolute; position-anchor: --a; top: anchor(bottom); justify-self: anchor-center; width: 40px; height: 20px; }}
+        </style></head><body>
+            <div id="a"></div>
+            <div id="p_top" class="p"></div>
+            <div id="p_bot" class="p"></div>
+            <div id="p_left" class="p"></div>
+            <div id="p_tl" class="p"></div>
+            <div id="p_log" class="p"></div>
+            <div id="p_ac"></div>
+            {}
+        </body></html>"#,
+            rects_script(&["p_top", "p_bot", "p_left", "p_tl", "p_log", "p_ac"])
+        );
+
+        let mut host = open_host(&html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // a=(150,120,100,40), center=(200,140), right=250, bottom=160
+        // p_top (top span-all): y=120-20=100, x=200-30=170
+        // p_bot (bottom span-right): y=160, x=150 (start of span-right)
+        // p_left (left span-all): x=150-60=90, y=140-10=130
+        // p_tl (top left): x=150-60=90, y=120-20=100
+        // p_log (block-end inline-start = bottom left): x=150-60=90, y=160
+        // p_ac: y=160, justify-self: anchor-center -> x=200-20=180
+        assert_eq!(
+            text_of(&mut host, "out"),
+            "p_top:170,100,60,20;p_bot:150,160,60,20;p_left:90,130,60,20;p_tl:90,100,60,20;p_log:90,160,60,20;p_ac:180,160,40,20"
+        );
+    }
+
+    #[test]
+    fn position_try_fallbacks_flip_block_inline_and_start() {
+        let html = format!(
+            r#"<!doctype html><html><head><style>
+            * {{ margin: 0; padding: 0; box-sizing: border-box; }}
+            #near_bottom {{ position: absolute; left: 100px; top: 260px; width: 60px; height: 30px; anchor-name: --nb; }}
+            #flip_b {{
+                position: absolute; position-anchor: --nb;
+                top: calc(anchor(bottom) + 6px);
+                left: anchor(left);
+                width: 60px; height: 40px;
+                position-try-fallbacks: flip-block;
+            }}
+            #near_right {{ position: absolute; left: 360px; top: 100px; width: 30px; height: 30px; anchor-name: --nr; }}
+            #flip_i {{
+                position: absolute; position-anchor: --nr;
+                position-area: right;
+                margin-left: 5px;
+                width: 50px; height: 30px;
+                position-try-fallbacks: flip-inline;
+            }}
+            #corner {{ position: absolute; left: 360px; top: 260px; width: 30px; height: 30px; anchor-name: --cr; }}
+            #flip_both {{
+                position: absolute; position-anchor: --cr;
+                position-area: bottom right;
+                width: 50px; height: 40px;
+                position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
+            }}
+            #near_top {{ position: absolute; left: 50px; top: 10px; width: 40px; height: 20px; anchor-name: --nt; }}
+            #flip_s {{
+                position: absolute; position-anchor: --nt;
+                position-area: top span-right;
+                width: 80px; height: 40px;
+                position-try-fallbacks: flip-start;
+            }}
+            #too_big {{
+                position: absolute; position-anchor: --nb;
+                top: anchor(bottom);
+                left: anchor(left);
+                width: 60px; height: 500px;
+                position-try-fallbacks: flip-block;
+            }}
+        </style></head><body>
+            <div id="near_bottom"></div><div id="flip_b"></div>
+            <div id="near_right"></div><div id="flip_i"></div>
+            <div id="corner"></div><div id="flip_both"></div>
+            <div id="near_top"></div><div id="flip_s"></div>
+            <div id="too_big"></div>
+            {}
+        </body></html>"#,
+            rects_script(&["flip_b", "flip_i", "flip_both", "flip_s", "too_big"])
+        );
+
+        let mut host = open_host(&html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // flip_b: base top=296+40=336 overflows 300 -> flips to bottom=anchor(top)+6 -> y=260-6-40=214, x=100
+        // flip_i: base right (x=390+5+50 overflows 400) -> flips to left with margin-right:5 -> x=360-5-50=305, y=100
+        // flip_both: base bottom right overflows both -> flip-block flip-inline -> top left: x=360-50=310, y=260-40=220
+        // flip_s: top span-right (80x40) overflows top (y=10<40) -> flip-start swaps to left span-bottom (40x80): x=50-40=10, y=10, w=40, h=80
+        // too_big: neither base nor flip fits -> reverts to base (top=290, left=100)
+        assert_eq!(
+            text_of(&mut host, "out"),
+            "flip_b:100,214,60,40;flip_i:305,100,50,30;flip_both:310,220,50,40;flip_s:10,10,40,80;too_big:100,290,60,500"
+        );
+    }
+
+    #[test]
+    fn position_try_at_rule_combined_tactics_and_inline_area() {
+        let html = format!(
+            r#"<!doctype html><html><head><style>
+            * {{ margin: 0; padding: 0; box-sizing: border-box; }}
+            @position-try --custom {{
+                top: 999px;
+            }}
+            @position-try --custom {{
+                top: auto;
+                bottom: anchor(top);
+                width: 90px;
+                height: 25px;
+                left: 5px !important;
+            }}
+            #a {{ position: absolute; left: 100px; top: 260px; width: 60px; height: 30px; anchor-name: --a; }}
+            #t_rule {{
+                position: absolute; position-anchor: --a;
+                top: anchor(bottom); left: anchor(left);
+                width: 60px; height: 50px;
+                position-try: --custom;
+            }}
+            #b {{ position: absolute; left: 20px; top: 260px; width: 40px; height: 30px; anchor-name: --b; }}
+            #t_area {{
+                position: absolute; position-anchor: --b;
+                position-area: bottom span-right;
+                width: 80px; height: 40px;
+                position-try-fallbacks: top span-right;
+            }}
+        </style></head><body>
+            <div id="a"></div><div id="t_rule"></div>
+            <div id="b"></div><div id="t_area"></div>
+            {}
+        </body></html>"#,
+            rects_script(&["t_rule", "t_area"])
+        );
+
+        let mut host = open_host(&html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // last @position-try --custom wins, ignores !important left: 5px (keeps base left=100), sets bottom: anchor(top) & 90x25 -> (100, 235, 90, 25)
+        // t_area overflows bottom -> inline area fallback top span-right -> (20, 220, 80, 40)
+        assert_eq!(
+            text_of(&mut host, "out"),
+            "t_rule:100,235,90,25;t_area:20,220,80,40"
+        );
+    }
+
+    #[test]
+    fn position_try_order_selects_largest_fitting_imcb() {
+        let html = format!(
+            r#"<!doctype html><html><head><style>
+            * {{ margin: 0; padding: 0; box-sizing: border-box; }}
+            #a {{ position: absolute; left: 300px; top: 210px; width: 40px; height: 30px; anchor-name: --a; }}
+            #most_h {{
+                position: absolute; position-anchor: --a;
+                position-area: bottom;
+                width: 40px; height: 30px;
+                position-try: most-height flip-block;
+            }}
+            #most_w {{
+                position: absolute; position-anchor: --a;
+                position-area: right;
+                width: 40px; height: 30px;
+                position-try: most-width flip-inline;
+            }}
+        </style></head><body>
+            <div id="a"></div><div id="most_h"></div><div id="most_w"></div>
+            {}
+        </body></html>"#,
+            rects_script(&["most_h", "most_w"])
+        );
+
+        let mut host = open_host(&html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // a=(300,210,40,30) inside 400x300
+        // below height=60 fits 30, above height=210 so most-height picks above (y=180)
+        // right width=60 fits 40, left width=300 so most-width picks left (x=260)
+        assert_eq!(
+            text_of(&mut host, "out"),
+            "most_h:300,180,40,30;most_w:260,210,40,30"
+        );
+    }
+
+    #[test]
+    fn anchor_positioning_tracks_scroll_and_triggers_fallback_flip() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #scroller {
+                position: relative;
+                width: 240px;
+                height: 200px;
+                overflow: auto;
+            }
+            #spacer_top { height: 120px; }
+            #anchor { width: 80px; height: 30px; margin-left: 20px; anchor-name: --scroll-a; }
+            #spacer_bot { height: 400px; }
+            #tip {
+                position: fixed;
+                position-anchor: --scroll-a;
+                position-area: top span-right;
+                width: 80px;
+                height: 40px;
+                position-try-fallbacks: flip-block;
+            }
+        </style></head><body>
+            <div id="scroller">
+                <div id="spacer_top"></div>
+                <div id="anchor"></div>
+                <div id="spacer_bot"></div>
+            </div>
+            <div id="tip"></div>
+            <div id="out"></div>
+            <script>
+                function snap() {
+                    const a = document.getElementById('anchor').getBoundingClientRect();
+                    const t = document.getElementById('tip').getBoundingClientRect();
+                    return Math.round(a.top) + '/' + Math.round(t.left) + ',' + Math.round(t.top);
+                }
+                const s0 = snap();
+                document.getElementById('scroller').scrollTop = 50;
+                const s1 = snap();
+                document.getElementById('scroller').scrollTop = 100;
+                const s2 = snap();
+                document.getElementById('out').textContent = s0 + '|' + s1 + '|' + s2;
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // scrollTop=0: anchor.top=120 -> tip above at (20, 80)
+        // scrollTop=50: anchor.top=70 -> tip tracks scroll above at (20, 30)
+        // scrollTop=100: anchor.top=20 (<40px tip height) -> flips below to (20, 50)
+        assert_eq!(text_of(&mut host, "out"), "120/20,80|70/20,30|20/20,50");
+    }
+
+    #[test]
+    fn anchor_positioning_chained_anchors_and_position_visibility() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            body { background: rgb(255, 255, 255); }
+            #a { position: absolute; left: 20px; top: 20px; width: 50px; height: 30px; anchor-name: --a; }
+            #b {
+                position: absolute; position-anchor: --a;
+                left: anchor(right); top: anchor(top);
+                width: 40px; height: 30px;
+                anchor-name: --b;
+            }
+            #c {
+                position: absolute; position-anchor: --b;
+                left: anchor(right); top: anchor(bottom);
+                width: 30px; height: 20px;
+            }
+            #hide_missing {
+                position: absolute; position-anchor: --nope;
+                left: 10px; top: 100px; width: 30px; height: 30px;
+                background: rgb(255, 0, 0);
+                position-visibility: anchors-valid;
+            }
+            #hide_overflow {
+                position: absolute; position-anchor: --a;
+                left: 380px; top: 100px; width: 50px; height: 30px;
+                background: rgb(0, 0, 255);
+                position-visibility: no-overflow;
+            }
+            #scroller { position: absolute; left: 10px; top: 160px; width: 100px; height: 60px; overflow: auto; }
+            #in_scroll { height: 20px; margin-top: 200px; anchor-name: --off; }
+            #hide_offscreen {
+                position: fixed; position-anchor: --off;
+                left: 200px; top: 160px; width: 30px; height: 30px;
+                background: rgb(0, 200, 0);
+                position-visibility: anchors-visible;
+            }
+        </style></head><body>
+            <div id="a"></div><div id="b"></div><div id="c"></div>
+            <div id="hide_missing"></div>
+            <div id="hide_overflow"></div>
+            <div id="scroller"><div id="in_scroll"></div></div>
+            <div id="hide_offscreen"></div>
+            <div id="out"></div>
+            <script>
+                const b = document.getElementById('b').getBoundingClientRect();
+                const c = document.getElementById('c').getBoundingClientRect();
+                document.getElementById('out').textContent =
+                    Math.round(b.left) + ',' + Math.round(b.top) + ';' +
+                    Math.round(c.left) + ',' + Math.round(c.top);
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+        // b chains off a(20,20,50,30) -> (70, 20); c chains off b(70,20,40,30) -> (110, 50)
+        assert_eq!(text_of(&mut host, "out"), "70,20;110,50");
+        // all three visibility-hidden boxes must leave white background untouched
+        assert_eq!(&pixel_at(&canvas, 25, 115)[..3], &[255, 255, 255]);
+        assert_eq!(&pixel_at(&canvas, 390, 115)[..3], &[255, 255, 255]);
+        assert_eq!(&pixel_at(&canvas, 215, 175)[..3], &[255, 255, 255]);
+    }
+
+    #[test]
+    fn anchor_positioning_supports_queries_and_pixel_rendering() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            body { background: rgb(255, 255, 255); }
+            #a { position: absolute; left: 40px; top: 50px; width: 60px; height: 30px; background: rgb(0, 0, 255); anchor-name: --a; }
+            #tip {
+                position: absolute; position-anchor: --a;
+                top: calc(anchor(bottom) + 10px);
+                left: anchor(left);
+                width: anchor-size(width);
+                height: 20px;
+                background: rgb(255, 0, 0);
+            }
+            #ok, #bad1, #bad2 { width: 10px; height: 10px; }
+            @supports (anchor-name: --x) and (anchor-scope: all) and (position-anchor: --x)
+                and (position-area: top span-right) and (position-try-fallbacks: flip-block)
+                and (position-try-order: most-height) and (position-visibility: anchors-visible)
+                and (top: calc(anchor(bottom) + 4px)) and (width: anchor-size(width)) {
+                #ok { width: 88px; }
+            }
+            @supports (width: anchor(bottom)) {
+                #bad1 { width: 99px; }
+            }
+            @supports (position-area: top bottom) {
+                #bad2 { width: 99px; }
+            }
+        </style></head><body>
+            <div id="a"></div><div id="tip"></div>
+            <div id="ok"></div><div id="bad1"></div><div id="bad2"></div>
+            <div id="out"></div>
+            <script>
+                document.getElementById('out').textContent =
+                    document.getElementById('ok').getBoundingClientRect().width + ',' +
+                    document.getElementById('bad1').getBoundingClientRect().width + ',' +
+                    document.getElementById('bad2').getBoundingClientRect().width;
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+
+        assert_eq!(text_of(&mut host, "out"), "88,10,10");
+        // anchor blue at (40..100, 50..80), white gap at y=85, red tip at (40..100, 90..110)
+        assert_eq!(&pixel_at(&canvas, 70, 65)[..3], &[0, 0, 255]);
+        assert_eq!(&pixel_at(&canvas, 70, 85)[..3], &[255, 255, 255]);
+        assert_eq!(&pixel_at(&canvas, 70, 100)[..3], &[255, 0, 0]);
+    }
+
+    #[test]
+    fn anchor_positioning_vertical_writing_mode_and_named_tactic_combo() {
+        let html = format!(
+            r#"<!doctype html><html><head><style>
+            * {{ margin: 0; padding: 0; box-sizing: border-box; }}
+            @position-try --wider {{
+                width: 80px;
+                height: 30px;
+            }}
+            #v_cb {{
+                position: relative;
+                width: 240px;
+                height: 200px;
+                writing-mode: vertical-rl;
+            }}
+            #va {{
+                position: absolute;
+                left: 190px;
+                top: 40px;
+                width: 40px;
+                height: 50px;
+                anchor-name: --va;
+            }}
+            #vt {{
+                position: absolute;
+                position-anchor: --va;
+                position-area: block-start inline-start;
+                width: 30px;
+                height: 40px;
+                position-try-fallbacks: flip-block;
+            }}
+            #a2 {{ position: absolute; left: 100px; top: 260px; width: 60px; height: 30px; anchor-name: --a2; }}
+            #combo {{
+                position: absolute; position-anchor: --a2;
+                top: anchor(bottom); left: anchor(left);
+                width: 40px; height: 40px;
+                position-try-fallbacks: --wider flip-block;
+            }}
+        </style></head><body>
+            <div id="v_cb"><div id="va"></div><div id="vt"></div></div>
+            <div id="a2"></div><div id="combo"></div>
+            {}
+        </body></html>"#,
+            rects_script(&["vt", "combo"])
+        );
+
+        let mut host = open_host(&html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // in vertical-rl, block-start is right (230..240, only 10px wide so 30px overflows)
+        // flip-block flips across block axis (horizontal) to block-end left of va (190-30=160), inline-start top (40-40=0)
+        // combo: --wider sets 80x30 and keeps top: anchor(bottom) (overflows 300), then flip-block flips to bottom: anchor(top) -> y=260-30=230, w=80, h=30
+        assert_eq!(
+            text_of(&mut host, "out"),
+            "vt:160,0,30,40;combo:100,230,80,30"
+        );
+    }
+}

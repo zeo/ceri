@@ -1396,6 +1396,16 @@ impl PartialEq for CascadeIdentity {
 // a cascade and the inline style it was made with
 type KeptCascade = (Option<String>, Rc<Cascade>);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct MatchedRuleKey {
+    author: bool,
+    rule: u32,
+    specificity: Specificity,
+    proximity: usize,
+}
+
+type RuleSetCache = HashMap<u64, Vec<(Box<[MatchedRuleKey]>, std::rc::Weak<Cascade>)>>;
+
 // the cascades of one sheet over one document, kept from layout to layout while nothing a
 // selector reads has changed
 #[derive(Clone, Debug, Default)]
@@ -1412,6 +1422,8 @@ struct Cascades {
     // the distinct cascades kept, by a hash of their declarations, so the many elements a
     // page styles alike hold one between them
     shared: HashMap<u64, Vec<std::rc::Weak<Cascade>>>,
+    // matched rule-set to shared cascade cache so alike elements skip declaration hashing
+    rule_sets: RuleSetCache,
 }
 
 type BorrowedCascade<'a> = HashMap<Cow<'a, str>, (Specificity, usize, Cow<'a, str>)>;
@@ -1458,10 +1470,18 @@ fn share_borrowed_cascade(
     cascade
 }
 
+#[derive(Clone, Copy, Default)]
+struct AncestorBloomSlot {
+    stamp: u32,
+    generation: u32,
+    bloom: u128,
+}
+
 struct AncestorBlooms {
     document: u64,
     selector_version: u64,
-    blooms: HashMap<NodeId, u128>,
+    stamp: u32,
+    slots: Vec<AncestorBloomSlot>,
 }
 
 thread_local! {
@@ -1470,11 +1490,15 @@ thread_local! {
     static STYLE_MEMO: RefCell<Option<StyleMemo>> = const { RefCell::new(None) };
     static CONTENT_MEMO: RefCell<Option<ContentMemo>> = const { RefCell::new(None) };
     static CUSTOM_PROPERTY_PASSES: RefCell<Vec<CustomPropertyPass>> = const { RefCell::new(Vec::new()) };
-    static ANCESTOR_BLOOMS: RefCell<AncestorBlooms> = RefCell::new(AncestorBlooms {
-        document: 0,
-        selector_version: 0,
-        blooms: HashMap::default(),
-    });
+    static MATCHED_SCRATCH: RefCell<Vec<MatchedRuleKey>> = const { RefCell::new(Vec::new()) };
+    static ANCESTOR_BLOOMS: RefCell<AncestorBlooms> = const {
+        RefCell::new(AncestorBlooms {
+            document: 0,
+            selector_version: 0,
+            stamp: 1,
+            slots: Vec::new(),
+        })
+    };
 }
 
 fn ancestor_bloom(document: &Document, node: NodeId) -> u128 {
@@ -1483,32 +1507,61 @@ fn ancestor_bloom(document: &Document, node: NodeId) -> u128 {
     ANCESTOR_BLOOMS.with(|cache| {
         let mut cache = cache.borrow_mut();
         if cache.document != identity || cache.selector_version != version {
-            cache.blooms.clear();
             cache.document = identity;
             cache.selector_version = version;
+            cache.stamp = cache.stamp.wrapping_add(1);
+            if cache.stamp == 0 {
+                cache.slots.clear();
+                cache.stamp = 1;
+            }
         }
-        if let Some(&bloom) = cache.blooms.get(&node) {
-            return bloom;
+        let stamp = cache.stamp;
+        let idx = node.index();
+        let generation = node.generation();
+        if let Some(slot) = cache.slots.get(idx)
+            && slot.stamp == stamp
+            && slot.generation == generation
+        {
+            return slot.bloom;
         }
         let mut chain = Vec::new();
         let mut current = node;
         let mut base = 0_u128;
+        let mut max_idx = idx;
         while let Some(parent) = document.parent_element(current) {
             chain.push((current, parent));
-            if let Some(&cached) = cache.blooms.get(&parent) {
-                base = cached;
+            let p_idx = parent.index();
+            if let Some(slot) = cache.slots.get(p_idx)
+                && slot.stamp == stamp
+                && slot.generation == parent.generation()
+            {
+                base = slot.bloom;
                 break;
             }
+            max_idx = max_idx.max(current.index());
             current = parent;
+        }
+        if cache.slots.len() <= max_idx {
+            cache
+                .slots
+                .resize(max_idx + 1, AncestorBloomSlot::default());
         }
         let mut bloom = base;
         for (child, parent) in chain.into_iter().rev() {
             if let Some(element) = document.element(parent) {
                 bloom |= element.self_ancestor_bloom();
             }
-            cache.blooms.insert(child, bloom);
+            cache.slots[child.index()] = AncestorBloomSlot {
+                stamp,
+                generation: child.generation(),
+                bloom,
+            };
         }
-        cache.blooms.entry(node).or_insert(bloom);
+        cache.slots[idx] = AncestorBloomSlot {
+            stamp,
+            generation,
+            bloom,
+        };
         bloom
     })
 }
@@ -1521,8 +1574,9 @@ pub(crate) fn forget_custom_property_passes() {
     });
     ANCESTOR_BLOOMS.with(|cache| {
         let mut cache = cache.borrow_mut();
-        cache.blooms.clear();
-        cache.blooms.shrink_to_fit();
+        cache.slots.clear();
+        cache.slots.shrink_to_fit();
+        cache.stamp = 1;
     });
 }
 
@@ -2716,6 +2770,320 @@ fn parse_filter_list(value: &str) -> Option<Option<FilterList>> {
     }))))
 }
 
+// anchor positioning metadata interned outside copyable computed style
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct AnchorStyle(u32);
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum AnchorScope {
+    #[default]
+    None,
+    All,
+    Names(Vec<String>),
+}
+
+impl AnchorScope {
+    pub(crate) fn matches(&self, name: &str) -> bool {
+        match self {
+            Self::None => false,
+            Self::All => true,
+            Self::Names(names) => names.iter().any(|item| item == name),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum PositionAnchor {
+    #[default]
+    Auto,
+    Normal,
+    Named(String),
+}
+
+// single-axis position-area keyword before writing-mode resolution
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum PositionAreaToken {
+    Top,
+    Bottom,
+    Left,
+    Right,
+    Center,
+    SpanAll,
+    SpanTop,
+    SpanBottom,
+    SpanLeft,
+    SpanRight,
+    YStart,
+    YEnd,
+    SpanYStart,
+    SpanYEnd,
+    XStart,
+    XEnd,
+    SpanXStart,
+    SpanXEnd,
+    BlockStart,
+    BlockEnd,
+    SpanBlockStart,
+    SpanBlockEnd,
+    InlineStart,
+    InlineEnd,
+    SpanInlineStart,
+    SpanInlineEnd,
+    SelfBlockStart,
+    SelfBlockEnd,
+    SpanSelfBlockStart,
+    SpanSelfBlockEnd,
+    SelfInlineStart,
+    SelfInlineEnd,
+    SpanSelfInlineStart,
+    SpanSelfInlineEnd,
+    Start,
+    End,
+    SpanStart,
+    SpanEnd,
+    SelfStart,
+    SelfEnd,
+    SpanSelfStart,
+    SpanSelfEnd,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct PositionArea {
+    pub(crate) first: PositionAreaToken,
+    pub(crate) second: Option<PositionAreaToken>,
+}
+
+// physical 3x3 grid line indices 0..=3 per axis: (x0, x1) and (y0, y1)
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ResolvedPositionArea {
+    pub(crate) x: (u8, u8),
+    pub(crate) y: (u8, u8),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum TryTactic {
+    Block,
+    Inline,
+    Start,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum PositionTryFallback {
+    Option {
+        name: Option<String>,
+        tactics: Vec<TryTactic>,
+    },
+    Area(PositionArea),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub(crate) enum PositionTryOrder {
+    #[default]
+    Normal,
+    MostWidth,
+    MostHeight,
+    MostBlockSize,
+    MostInlineSize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct PositionVisibility {
+    pub(crate) anchors_valid: bool,
+    pub(crate) anchors_visible: bool,
+    pub(crate) no_overflow: bool,
+}
+
+impl Default for PositionVisibility {
+    fn default() -> Self {
+        Self::ALWAYS
+    }
+}
+
+impl PositionVisibility {
+    pub(crate) const ALWAYS: Self = Self {
+        anchors_valid: false,
+        anchors_visible: false,
+        no_overflow: false,
+    };
+
+    pub(crate) fn is_always(self) -> bool {
+        !self.anchors_valid && !self.anchors_visible && !self.no_overflow
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum AnchorSide {
+    Top,
+    Right,
+    Bottom,
+    Left,
+    Inside,
+    Outside,
+    Start,
+    End,
+    SelfStart,
+    SelfEnd,
+    Percent(f32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AnchorSizeAxis {
+    Width,
+    Height,
+    Block,
+    Inline,
+    SelfBlock,
+    SelfInline,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct AnchorStyleData {
+    pub(crate) anchor_names: Vec<String>,
+    pub(crate) anchor_scope: AnchorScope,
+    pub(crate) position_anchor: PositionAnchor,
+    pub(crate) position_area: Option<PositionArea>,
+    // overrides resolved position-area directly after try-tactic flips
+    pub(crate) resolved_area_override: Option<ResolvedPositionArea>,
+    // raw inset expressions containing anchor() or anchor-size() for top, right, bottom, left
+    pub(crate) inset_exprs: [Option<String>; 4],
+    // raw sizing expressions containing anchor-size() for width, height, min-w, max-w, min-h, max-h
+    pub(crate) size_exprs: [Option<String>; 6],
+    pub(crate) try_fallbacks: Vec<PositionTryFallback>,
+    pub(crate) try_order: PositionTryOrder,
+    pub(crate) visibility: PositionVisibility,
+    pub(crate) align_self_anchor_center: bool,
+    pub(crate) justify_self_anchor_center: bool,
+}
+
+impl AnchorStyleData {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.anchor_names.is_empty()
+            && self.anchor_scope == AnchorScope::None
+            && self.position_anchor == PositionAnchor::Auto
+            && self.position_area.is_none()
+            && self.resolved_area_override.is_none()
+            && self.inset_exprs.iter().all(Option::is_none)
+            && self.size_exprs.iter().all(Option::is_none)
+            && self.try_fallbacks.is_empty()
+            && self.try_order == PositionTryOrder::Normal
+            && self.visibility.is_always()
+            && !self.align_self_anchor_center
+            && !self.justify_self_anchor_center
+    }
+
+    pub(crate) fn uses_anchor_positioning(&self) -> bool {
+        self.position_area.is_some()
+            || self.resolved_area_override.is_some()
+            || self.inset_exprs.iter().any(Option::is_some)
+            || self.size_exprs.iter().any(Option::is_some)
+            || self.align_self_anchor_center
+            || self.justify_self_anchor_center
+            || !self.visibility.is_always()
+            || !self.try_fallbacks.is_empty()
+    }
+}
+
+#[derive(Default)]
+struct AnchorStyleTable {
+    entries: Vec<Rc<AnchorStyleData>>,
+    index: HashMap<AnchorStyleData, u32>,
+}
+
+thread_local! {
+    static ANCHOR_STYLES: RefCell<AnchorStyleTable> = RefCell::new(AnchorStyleTable::default());
+}
+
+impl AnchorStyle {
+    pub(crate) fn data(self) -> Rc<AnchorStyleData> {
+        ANCHOR_STYLES.with(|table| {
+            table
+                .borrow()
+                .entries
+                .get(self.0 as usize)
+                .cloned()
+                .unwrap_or_else(|| Rc::new(AnchorStyleData::default()))
+        })
+    }
+}
+
+pub(crate) fn intern_anchor_style(data: AnchorStyleData) -> Option<AnchorStyle> {
+    if data.is_empty() {
+        return None;
+    }
+    ANCHOR_STYLES.with(|table| {
+        let mut table = table.borrow_mut();
+        if let Some(&id) = table.index.get(&data) {
+            return Some(AnchorStyle(id));
+        }
+        let id = table.entries.len() as u32;
+        table.entries.push(Rc::new(data.clone()));
+        table.index.insert(data, id);
+        Some(AnchorStyle(id))
+    })
+}
+
+fn mutate_anchor_style(style: &mut Style, edit: impl FnOnce(&mut AnchorStyleData)) {
+    let mut data = style
+        .anchor
+        .map(|handle| (*handle.data()).clone())
+        .unwrap_or_default();
+    edit(&mut data);
+    style.anchor = intern_anchor_style(data);
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PositionTryRule {
+    pub(crate) name: String,
+    declarations: Vec<Declaration>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub(crate) enum BlendMode {
+    #[default]
+    Normal,
+    Multiply,
+    Screen,
+    Overlay,
+    Darken,
+    Lighten,
+    ColorDodge,
+    ColorBurn,
+    HardLight,
+    SoftLight,
+    Difference,
+    Exclusion,
+    Hue,
+    Saturation,
+    Color,
+    Luminosity,
+}
+
+impl BlendMode {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "normal" => Some(Self::Normal),
+            "multiply" => Some(Self::Multiply),
+            "screen" => Some(Self::Screen),
+            "overlay" => Some(Self::Overlay),
+            "darken" => Some(Self::Darken),
+            "lighten" => Some(Self::Lighten),
+            "color-dodge" => Some(Self::ColorDodge),
+            "color-burn" => Some(Self::ColorBurn),
+            "hard-light" => Some(Self::HardLight),
+            "soft-light" => Some(Self::SoftLight),
+            "difference" => Some(Self::Difference),
+            "exclusion" => Some(Self::Exclusion),
+            "hue" => Some(Self::Hue),
+            "saturation" => Some(Self::Saturation),
+            "color" => Some(Self::Color),
+            "luminosity" => Some(Self::Luminosity),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Style {
     pub display: Display,
@@ -2836,6 +3204,8 @@ pub(crate) struct Style {
     pub translate: (Length, Length),
     pub border_radius: CornerLengths,
     pub opacity: f32,
+    pub(crate) mix_blend_mode: BlendMode,
+    pub(crate) isolate: bool,
     pub(crate) backgrounds: Option<LayerList>,
     pub(crate) masks: Option<LayerList>,
     // background-clip: text, which paints the backgrounds through the box's glyphs alone
@@ -2857,6 +3227,7 @@ pub(crate) struct Style {
     pub perspective_origin: (Length, Length),
     pub backface_hidden: bool,
     pub(crate) clip_path: Option<crate::clip_path::ClipPath>,
+    pub(crate) anchor: Option<AnchorStyle>,
 }
 
 impl Style {
@@ -3039,6 +3410,8 @@ impl Style {
             translate: (Length::px(0.0), Length::px(0.0)),
             border_radius: SQUARE_CORNERS,
             opacity: 1.0,
+            mix_blend_mode: BlendMode::Normal,
+            isolate: false,
             backgrounds: None,
             masks: None,
             background_clip_text: false,
@@ -3056,6 +3429,7 @@ impl Style {
             perspective_origin: (Length::percent(50.0), Length::percent(50.0)),
             backface_hidden: false,
             clip_path: None,
+            anchor: None,
         };
         match name {
             // the canvas behind a page is white unless the page says otherwise
@@ -3132,6 +3506,7 @@ pub struct Stylesheet {
     font_faces: Vec<FontFaceRule>,
     // enclosing @scope chains referenced by Rule.scopes (1-based; empty for unscoped sheets)
     scope_chains: Vec<Box<[Rc<ScopeBlock>]>>,
+    position_tries: Vec<PositionTryRule>,
 }
 
 // a compound that carries :hover: the tag, id and classes an element needs to match it, and
@@ -4506,7 +4881,8 @@ fn collect_shadow_selectors(rules: &[Rule]) -> (ShadowSelectors, ShadowSelectors
 impl Stylesheet {
     pub fn parse(source: &str) -> Result<Self, String> {
         let (source, shifts) = strip_comments(source);
-        let (mut rules, keyframes, font_faces, scope_chains) = parse_stylesheet(&source, None)?;
+        let (mut rules, keyframes, font_faces, scope_chains, position_tries) =
+            parse_stylesheet(&source, None)?;
         unshift_rules(&mut rules, &shifts);
         let index = RuleIndex::build(&rules);
         let (slotted_selectors, part_selectors) = collect_shadow_selectors(&rules);
@@ -4595,6 +4971,7 @@ impl Stylesheet {
             styled_pseudo_elements: styled_pseudo,
             font_faces,
             scope_chains,
+            position_tries,
         })
     }
 
@@ -4602,7 +4979,7 @@ impl Stylesheet {
     pub fn parse_recovering(source: &str) -> (Self, Vec<String>) {
         let (source, shifts) = strip_comments(source);
         let mut dropped = Vec::new();
-        let (mut rules, keyframes, font_faces, scope_chains) =
+        let (mut rules, keyframes, font_faces, scope_chains, position_tries) =
             parse_stylesheet(&source, Some(&mut dropped)).unwrap_or_default();
         unshift_rules(&mut rules, &shifts);
         let index = RuleIndex::build(&rules);
@@ -4693,9 +5070,41 @@ impl Stylesheet {
                 styled_pseudo_elements: styled_pseudo,
                 font_faces,
                 scope_chains,
+                position_tries,
             },
             dropped,
         )
+    }
+
+    pub(crate) fn apply_position_try(&self, style: &mut Style, name: &str) -> bool {
+        let Some(rule) = self
+            .position_tries
+            .iter()
+            .rev()
+            .find(|rule| rule.name == name)
+        else {
+            return false;
+        };
+        let rtl = style.rtl;
+        for declaration in &rule.declarations {
+            if let Some(physical) =
+                map_logical_single(&declaration.property, style.writing_mode, rtl)
+            {
+                apply_declaration(style, physical, &declaration.value);
+            } else if let Some([first, second]) =
+                map_logical_pair(&declaration.property, style.writing_mode, rtl)
+            {
+                let words = split_words(&declaration.value);
+                if let Some(&one) = words.first() {
+                    let two = words.get(1).copied().unwrap_or(one);
+                    apply_declaration(style, first, one);
+                    apply_declaration(style, second, two);
+                }
+            } else {
+                apply_declaration(style, &declaration.property, &declaration.value);
+            }
+        }
+        true
     }
 
     // the animated values of an element at the current clock, blended between keyframes
@@ -5220,17 +5629,38 @@ impl Stylesheet {
                 return [None, None];
             };
             let is_root = is_root_element(document, node, state);
+            let before_has = self.generated_content_index.has_candidates(
+                element,
+                Some(PseudoElement::Before),
+                is_root,
+            );
+            let after_has = self.generated_content_index.has_candidates(
+                element,
+                Some(PseudoElement::After),
+                is_root,
+            );
+            if !before_has && !after_has {
+                return [None, None];
+            }
+            // run cheap bloom and state prefilter once before touching content memo
+            let elem_bloom = element.class_bloom();
+            let ancestors = ancestor_bloom(document, node);
+            let active_flags = active_state_flags(state);
             check = [
-                self.generated_content_index.has_candidates(
-                    element,
-                    Some(PseudoElement::Before),
-                    is_root,
-                ),
-                self.generated_content_index.has_candidates(
-                    element,
-                    Some(PseudoElement::After),
-                    is_root,
-                ),
+                before_has
+                    && self.generated_content_index.any_candidate(
+                        element,
+                        Some(PseudoElement::Before),
+                        is_root,
+                        |entry| entry.passes_prefilter(elem_bloom, ancestors, active_flags),
+                    ),
+                after_has
+                    && self.generated_content_index.any_candidate(
+                        element,
+                        Some(PseudoElement::After),
+                        is_root,
+                        |entry| entry.passes_prefilter(elem_bloom, ancestors, active_flags),
+                    ),
             ];
             if !check[0] && !check[1] {
                 return [None, None];
@@ -6332,10 +6762,82 @@ impl Stylesheet {
         values
     }
 
+    fn collect_matched_rules(
+        &self,
+        target: CascadeTarget<'_>,
+        ancestors: u128,
+        author: bool,
+        matched: &mut Vec<MatchedRuleKey>,
+    ) {
+        let CascadeTarget {
+            element,
+            document,
+            node,
+            pseudo,
+            state,
+            host_only,
+        } = target;
+        let is_root = is_root_element(document, node, state);
+        let Some(buckets) = self.index.buckets(pseudo) else {
+            return;
+        };
+        let elem_bloom = element.class_bloom();
+        let active_flags = active_state_flags(state);
+        buckets.for_each_candidate(element, is_root, |entry| {
+            if !entry.passes_prefilter(elem_bloom, ancestors, active_flags) {
+                return;
+            }
+            let Some(rule) = self.rules.get(entry.rule as usize) else {
+                return;
+            };
+            let selector = &rule.selectors[entry.selector_index()];
+            if host_only && !selector.names_host() {
+                return;
+            }
+            if !rule.applies(document, node, state) {
+                return;
+            }
+            let proximity = if rule.scopes == 0 {
+                if !selector.matches_checked(document, node, pseudo, state) {
+                    return;
+                }
+                0
+            } else {
+                let Some(hops) = match_scoped_rule(
+                    &self.scope_chains[rule.scopes as usize - 1],
+                    selector,
+                    document,
+                    node,
+                    pseudo,
+                    state,
+                ) else {
+                    return;
+                };
+                scope_proximity_bits(hops)
+            };
+            matched.push(MatchedRuleKey {
+                author,
+                rule: entry.rule,
+                specificity: selector.specificity(),
+                proximity,
+            });
+        });
+    }
+
     // adds the declarations of matching rules, keeping whichever wins the cascade
     fn collect_declarations<'a>(
         &'a self,
         target: CascadeTarget<'_>,
+        values: &mut HashMap<Cow<'a, str>, (Specificity, usize, Cow<'a, str>)>,
+    ) {
+        let ancestors = ancestor_bloom(target.document, target.node);
+        self.collect_declarations_with_bloom(target, ancestors, values);
+    }
+
+    fn collect_declarations_with_bloom<'a>(
+        &'a self,
+        target: CascadeTarget<'_>,
+        ancestors: u128,
         values: &mut HashMap<Cow<'a, str>, (Specificity, usize, Cow<'a, str>)>,
     ) {
         let CascadeTarget {
@@ -6351,7 +6853,6 @@ impl Stylesheet {
             return;
         };
         let elem_bloom = element.class_bloom();
-        let ancestors = ancestor_bloom(document, node);
         let active_flags = active_state_flags(state);
         buckets.for_each_candidate(element, is_root, |entry| {
             if !entry.passes_prefilter(elem_bloom, ancestors, active_flags) {
@@ -6386,28 +6887,7 @@ impl Stylesheet {
                 scope_proximity_bits(hops)
             };
             let specificity = selector.specificity();
-            if values.is_empty() && !rule.declarations.is_empty() {
-                values.reserve(16.max(rule.declarations.len()));
-            }
-            // later declarations in a rule follow earlier ones in the cascade order
-            for (position, declaration) in rule.declarations.iter().enumerate() {
-                let candidate = (
-                    specificity.ranked(declaration.important, rule.layer),
-                    proximity | (rule.order << 16) | position,
-                    Cow::Borrowed(declaration.value.as_str()),
-                );
-                match values.entry(Cow::Borrowed(declaration.property.as_str())) {
-                    std::collections::hash_map::Entry::Vacant(slot) => {
-                        slot.insert(candidate);
-                    }
-                    std::collections::hash_map::Entry::Occupied(mut slot) => {
-                        let current = slot.get_mut();
-                        if (candidate.0, candidate.1) >= (current.0, current.1) {
-                            *current = candidate;
-                        }
-                    }
-                }
-            }
+            push_rule_declarations(rule, specificity, proximity, values);
         });
     }
 
@@ -6845,6 +7325,69 @@ impl Stylesheet {
             let mut cascades = self.cascades.borrow_mut();
             return share_borrowed_cascade(&mut cascades.shared, HashMap::default());
         };
+        let has_inline =
+            pseudo.is_none() && !document.style_blocked(node) && element.attr("style").is_some();
+        let has_svg_hints = element.namespace == Namespace::Svg && pseudo.is_none();
+        if !document.has_shadow_roots() && !has_inline && !has_svg_hints {
+            return with_user_agent_sheet(|ua| {
+                let target = CascadeTarget {
+                    element,
+                    document,
+                    node,
+                    pseudo,
+                    state,
+                    host_only: false,
+                };
+                let ancestors = ancestor_bloom(document, node);
+                let mut matched = MATCHED_SCRATCH.with(|buf| {
+                    let mut buf = buf.borrow_mut();
+                    let mut vec = std::mem::take(&mut *buf);
+                    vec.clear();
+                    vec
+                });
+                ua.collect_matched_rules(target, ancestors, false, &mut matched);
+                self.collect_matched_rules(target, ancestors, true, &mut matched);
+                use std::hash::{Hash, Hasher};
+                let mut hasher = crate::hashing::Fast::default();
+                matched.as_slice().hash(&mut hasher);
+                let hash = hasher.finish();
+                let hit = {
+                    let mut cascades = self.cascades.borrow_mut();
+                    cascades.rule_sets.get_mut(&hash).and_then(|bucket| {
+                        bucket.retain(|(_, weak)| weak.strong_count() > 0);
+                        bucket
+                            .iter()
+                            .find(|(keys, _)| keys.as_ref() == matched.as_slice())
+                            .and_then(|(_, weak)| weak.upgrade())
+                    })
+                };
+                if let Some(found) = hit {
+                    MATCHED_SCRATCH.with(|buf| *buf.borrow_mut() = matched);
+                    return found;
+                }
+                let mut values: BorrowedCascade<'_> = HashMap::default();
+                for key in &matched {
+                    let rule = if key.author {
+                        &self.rules[key.rule as usize]
+                    } else {
+                        &ua.rules[key.rule as usize]
+                    };
+                    push_rule_declarations(rule, key.specificity, key.proximity, &mut values);
+                }
+                let mut cascades = self.cascades.borrow_mut();
+                let cascade = share_borrowed_cascade(&mut cascades.shared, values);
+                if cascades.rule_sets.len() >= 2048 {
+                    cascades.rule_sets.clear();
+                }
+                cascades
+                    .rule_sets
+                    .entry(hash)
+                    .or_default()
+                    .push((matched.as_slice().into(), Rc::downgrade(&cascade)));
+                MATCHED_SCRATCH.with(|buf| *buf.borrow_mut() = matched);
+                cascade
+            });
+        }
         with_user_agent_sheet(|ua| {
             let mut values: BorrowedCascade<'_> = HashMap::default();
             self.fill_cascade_borrowed(ua, element, document, node, pseudo, state, &mut values);
@@ -7194,8 +7737,9 @@ impl Stylesheet {
             state,
             host_only: false,
         };
-        ua.collect_declarations(target, values);
-        self.collect_declarations(target, values);
+        let ancestors = ancestor_bloom(document, node);
+        ua.collect_declarations_with_bloom(target, ancestors, values);
+        self.collect_declarations_with_bloom(target, ancestors, values);
         // svg presentation attributes beat the user agent's rules and lose to every author rule
         if element.namespace == Namespace::Svg && pseudo.is_none() {
             let author = Specificity(1 << LAYER_SHIFT, 0, 0);
@@ -7232,6 +7776,36 @@ impl Stylesheet {
                             Cow::Owned(declaration.value),
                         ),
                     );
+                }
+            }
+        }
+    }
+}
+
+fn push_rule_declarations<'a>(
+    rule: &'a Rule,
+    specificity: Specificity,
+    proximity: usize,
+    values: &mut HashMap<Cow<'a, str>, (Specificity, usize, Cow<'a, str>)>,
+) {
+    if values.is_empty() && !rule.declarations.is_empty() {
+        values.reserve(16.max(rule.declarations.len()));
+    }
+    // later declarations in a rule follow earlier ones in the cascade order
+    for (position, declaration) in rule.declarations.iter().enumerate() {
+        let candidate = (
+            specificity.ranked(declaration.important, rule.layer),
+            proximity | (rule.order << 16) | position,
+            Cow::Borrowed(declaration.value.as_str()),
+        );
+        match values.entry(Cow::Borrowed(declaration.property.as_str())) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(candidate);
+            }
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                let current = slot.get_mut();
+                if (candidate.0, candidate.1) >= (current.0, current.1) {
+                    *current = candidate;
                 }
             }
         }
@@ -7715,7 +8289,7 @@ impl NthPattern {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct Specificity(u32, u32, u32);
 
 // importance and inline style sit above every selector's specificity: normal rules, then
@@ -9552,6 +10126,7 @@ struct RuleSink<'a> {
     anonymous_layers: usize,
     font_faces: Vec<FontFaceRule>,
     scope_chains: Vec<Box<[Rc<ScopeBlock>]>>,
+    position_tries: Vec<PositionTryRule>,
     dropped: Option<&'a mut Vec<String>>,
     // where the text being parsed starts, so a slice of it gives its place
     base: usize,
@@ -9736,6 +10311,7 @@ impl RuleSink<'_> {
             self.keyframes,
             self.font_faces,
             self.scope_chains,
+            self.position_tries,
         )
     }
 }
@@ -9750,12 +10326,13 @@ struct RuleScope {
     parent_header: Range<usize>,
 }
 
-// a stylesheet's rules, keyframes, font faces and @scope chains
+// a stylesheet's rules, keyframes, font faces, @scope chains and @position-try rules
 type ParsedSheet = (
     Vec<Rule>,
     Vec<Keyframes>,
     Vec<FontFaceRule>,
     Vec<Box<[Rc<ScopeBlock>]>>,
+    Vec<PositionTryRule>,
 );
 
 fn parse_stylesheet(
@@ -9770,6 +10347,7 @@ fn parse_stylesheet(
         anonymous_layers: 0,
         font_faces: Vec::new(),
         scope_chains: Vec::new(),
+        position_tries: Vec::new(),
         dropped,
         base: source.as_ptr() as usize,
     };
@@ -9907,12 +10485,1151 @@ fn parse_at_rule(
             }
             return Ok(());
         }
+        "position-try" => {
+            match parse_position_try_rule(prelude, body) {
+                Some(rule) => sink.position_tries.push(rule),
+                None => sink.drop_or_fail(format!("unsupported @position-try rule: {header}"))?,
+            }
+            return Ok(());
+        }
         _ => return sink.drop_or_fail(format!("unsupported at-rule: {header}")),
     }
     // inside a style rule, a conditional rule holds declarations for the same selector
     match inner.parent.clone() {
         Some(parent) => parse_rule_body(&parent, inner.parent_header.clone(), body, &inner, sink),
         None => parse_rules(body, &inner, sink),
+    }
+}
+
+fn is_dashed_ident(token: &str) -> bool {
+    let Some(rest) = token.strip_prefix("--") else {
+        return false;
+    };
+    !rest.is_empty()
+        && rest
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_') || !c.is_ascii())
+}
+
+fn parse_dashed_ident_list(value: &str, allow_whitespace: bool) -> Option<Vec<String>> {
+    let mut names = Vec::new();
+    for segment in value.split(',') {
+        let segment = segment.trim();
+        if segment.is_empty() {
+            return None;
+        }
+        if allow_whitespace {
+            for word in segment.split_ascii_whitespace() {
+                if !is_dashed_ident(word) {
+                    return None;
+                }
+                if !names.iter().any(|existing| existing == word) {
+                    names.push(word.to_string());
+                }
+            }
+        } else {
+            if !is_dashed_ident(segment) {
+                return None;
+            }
+            if !names.iter().any(|existing| existing == segment) {
+                names.push(segment.to_string());
+            }
+        }
+    }
+    (!names.is_empty()).then_some(names)
+}
+
+fn parse_anchor_names(value: &str) -> Option<Vec<String>> {
+    let trimmed = value.trim();
+    if trimmed.eq_ignore_ascii_case("none") {
+        return Some(Vec::new());
+    }
+    parse_dashed_ident_list(trimmed, false)
+}
+
+fn parse_anchor_scope(value: &str) -> Option<AnchorScope> {
+    let trimmed = value.trim();
+    if trimmed.eq_ignore_ascii_case("none") {
+        return Some(AnchorScope::None);
+    }
+    if trimmed.eq_ignore_ascii_case("all") {
+        return Some(AnchorScope::All);
+    }
+    parse_dashed_ident_list(trimmed, true).map(AnchorScope::Names)
+}
+
+fn parse_position_anchor(value: &str) -> Option<PositionAnchor> {
+    let trimmed = value.trim();
+    if trimmed.eq_ignore_ascii_case("auto") {
+        return Some(PositionAnchor::Auto);
+    }
+    if trimmed.eq_ignore_ascii_case("normal") {
+        return Some(PositionAnchor::Normal);
+    }
+    is_dashed_ident(trimmed).then(|| PositionAnchor::Named(trimmed.to_string()))
+}
+
+impl PositionAreaToken {
+    fn parse(token: &str) -> Option<Self> {
+        Some(match token.to_ascii_lowercase().as_str() {
+            "top" => Self::Top,
+            "bottom" => Self::Bottom,
+            "left" => Self::Left,
+            "right" => Self::Right,
+            "center" => Self::Center,
+            "span-all" => Self::SpanAll,
+            "span-top" => Self::SpanTop,
+            "span-bottom" => Self::SpanBottom,
+            "span-left" => Self::SpanLeft,
+            "span-right" => Self::SpanRight,
+            "y-start" => Self::YStart,
+            "y-end" => Self::YEnd,
+            "span-y-start" => Self::SpanYStart,
+            "span-y-end" => Self::SpanYEnd,
+            "x-start" => Self::XStart,
+            "x-end" => Self::XEnd,
+            "span-x-start" => Self::SpanXStart,
+            "span-x-end" => Self::SpanXEnd,
+            "block-start" => Self::BlockStart,
+            "block-end" => Self::BlockEnd,
+            "span-block-start" => Self::SpanBlockStart,
+            "span-block-end" => Self::SpanBlockEnd,
+            "inline-start" => Self::InlineStart,
+            "inline-end" => Self::InlineEnd,
+            "span-inline-start" => Self::SpanInlineStart,
+            "span-inline-end" => Self::SpanInlineEnd,
+            "self-block-start" => Self::SelfBlockStart,
+            "self-block-end" => Self::SelfBlockEnd,
+            "span-self-block-start" => Self::SpanSelfBlockStart,
+            "span-self-block-end" => Self::SpanSelfBlockEnd,
+            "self-inline-start" => Self::SelfInlineStart,
+            "self-inline-end" => Self::SelfInlineEnd,
+            "span-self-inline-start" => Self::SpanSelfInlineStart,
+            "span-self-inline-end" => Self::SpanSelfInlineEnd,
+            "start" => Self::Start,
+            "end" => Self::End,
+            "span-start" => Self::SpanStart,
+            "span-end" => Self::SpanEnd,
+            "self-start" => Self::SelfStart,
+            "self-end" => Self::SelfEnd,
+            "span-self-start" => Self::SpanSelfStart,
+            "span-self-end" => Self::SpanSelfEnd,
+            _ => return None,
+        })
+    }
+
+    // 0 = physical horizontal, 1 = physical vertical, 2 = logical block, 3 = logical inline, 4 = self block, 5 = self inline, 6 = shared/ambiguous
+    fn axis_group(self) -> u8 {
+        match self {
+            Self::Left
+            | Self::Right
+            | Self::SpanLeft
+            | Self::SpanRight
+            | Self::XStart
+            | Self::XEnd
+            | Self::SpanXStart
+            | Self::SpanXEnd => 0,
+            Self::Top
+            | Self::Bottom
+            | Self::SpanTop
+            | Self::SpanBottom
+            | Self::YStart
+            | Self::YEnd
+            | Self::SpanYStart
+            | Self::SpanYEnd => 1,
+            Self::BlockStart | Self::BlockEnd | Self::SpanBlockStart | Self::SpanBlockEnd => 2,
+            Self::InlineStart | Self::InlineEnd | Self::SpanInlineStart | Self::SpanInlineEnd => 3,
+            Self::SelfBlockStart
+            | Self::SelfBlockEnd
+            | Self::SpanSelfBlockStart
+            | Self::SpanSelfBlockEnd => 4,
+            Self::SelfInlineStart
+            | Self::SelfInlineEnd
+            | Self::SpanSelfInlineStart
+            | Self::SpanSelfInlineEnd => 5,
+            Self::Center
+            | Self::SpanAll
+            | Self::Start
+            | Self::End
+            | Self::SpanStart
+            | Self::SpanEnd
+            | Self::SelfStart
+            | Self::SelfEnd
+            | Self::SpanSelfStart
+            | Self::SpanSelfEnd => 6,
+        }
+    }
+
+    fn is_ambiguous(self) -> bool {
+        self.axis_group() == 6
+    }
+
+    // maps start/end/span/center into track line range (0..=3) given whether axis start is physical low edge
+    fn to_span(self, start_is_low: bool) -> (u8, u8) {
+        let low = |start: bool| if start { (0, 1) } else { (2, 3) };
+        let span_low = |start: bool| if start { (0, 2) } else { (1, 3) };
+        match self {
+            Self::Top | Self::Left => (0, 1),
+            Self::Bottom | Self::Right => (2, 3),
+            Self::SpanTop | Self::SpanLeft => (0, 2),
+            Self::SpanBottom | Self::SpanRight => (1, 3),
+            Self::Center => (1, 2),
+            Self::SpanAll => (0, 3),
+            Self::XStart
+            | Self::YStart
+            | Self::BlockStart
+            | Self::InlineStart
+            | Self::SelfBlockStart
+            | Self::SelfInlineStart
+            | Self::Start
+            | Self::SelfStart => low(start_is_low),
+            Self::XEnd
+            | Self::YEnd
+            | Self::BlockEnd
+            | Self::InlineEnd
+            | Self::SelfBlockEnd
+            | Self::SelfInlineEnd
+            | Self::End
+            | Self::SelfEnd => low(!start_is_low),
+            Self::SpanXStart
+            | Self::SpanYStart
+            | Self::SpanBlockStart
+            | Self::SpanInlineStart
+            | Self::SpanSelfBlockStart
+            | Self::SpanSelfInlineStart
+            | Self::SpanStart
+            | Self::SpanSelfStart => span_low(start_is_low),
+            Self::SpanXEnd
+            | Self::SpanYEnd
+            | Self::SpanBlockEnd
+            | Self::SpanInlineEnd
+            | Self::SpanSelfBlockEnd
+            | Self::SpanSelfInlineEnd
+            | Self::SpanEnd
+            | Self::SpanSelfEnd => span_low(!start_is_low),
+        }
+    }
+}
+
+impl PositionArea {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        let words: Vec<&str> = value.split_ascii_whitespace().collect();
+        match words.as_slice() {
+            [one] => {
+                let first = PositionAreaToken::parse(one)?;
+                Some(Self {
+                    first,
+                    second: None,
+                })
+            }
+            [one, two] => {
+                let a = PositionAreaToken::parse(one)?;
+                let b = PositionAreaToken::parse(two)?;
+                let (ga, gb) = (a.axis_group(), b.axis_group());
+                // reject incompatible axis combinations such as `top bottom` or `top block-start`
+                let valid = matches!(
+                    (ga, gb),
+                    (0, 1) | (1, 0) | (2, 3) | (3, 2) | (4, 5) | (5, 4) | (6, _) | (_, 6)
+                );
+                valid.then_some(Self {
+                    first: a,
+                    second: Some(b),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn resolve(
+        self,
+        cb_wm: WritingMode,
+        cb_rtl: bool,
+        self_wm: WritingMode,
+        self_rtl: bool,
+    ) -> ResolvedPositionArea {
+        let (x_start_low, y_start_low) = physical_axis_starts(cb_wm, cb_rtl);
+        let (cb_block_is_x, cb_block_low, cb_inline_low) = logical_axis_info(cb_wm, cb_rtl);
+        let (self_block_is_x, self_block_low, self_inline_low) =
+            logical_axis_info(self_wm, self_rtl);
+
+        let resolve_token =
+            |token: PositionAreaToken, fallback_is_block: bool| -> (bool, (u8, u8)) {
+                match token.axis_group() {
+                    0 => (true, token.to_span(x_start_low)),
+                    1 => (false, token.to_span(y_start_low)),
+                    2 => (cb_block_is_x, token.to_span(cb_block_low)),
+                    3 => (!cb_block_is_x, token.to_span(cb_inline_low)),
+                    4 => (self_block_is_x, token.to_span(self_block_low)),
+                    5 => (!self_block_is_x, token.to_span(self_inline_low)),
+                    _ => {
+                        let is_self = matches!(
+                            token,
+                            PositionAreaToken::SelfStart
+                                | PositionAreaToken::SelfEnd
+                                | PositionAreaToken::SpanSelfStart
+                                | PositionAreaToken::SpanSelfEnd
+                        );
+                        let (block_is_x, block_low, inline_low) = if is_self {
+                            (self_block_is_x, self_block_low, self_inline_low)
+                        } else {
+                            (cb_block_is_x, cb_block_low, cb_inline_low)
+                        };
+                        if fallback_is_block {
+                            (block_is_x, token.to_span(block_low))
+                        } else {
+                            (!block_is_x, token.to_span(inline_low))
+                        }
+                    }
+                }
+            };
+
+        let mut x = (0, 3);
+        let mut y = (0, 3);
+        match self.second {
+            None => {
+                if self.first.is_ambiguous() {
+                    let (bx, bspan) = resolve_token(self.first, true);
+                    let (_, ispan) = resolve_token(self.first, false);
+                    if bx {
+                        x = bspan;
+                        y = ispan;
+                    } else {
+                        y = bspan;
+                        x = ispan;
+                    }
+                } else {
+                    let (is_x, span) = resolve_token(self.first, true);
+                    if is_x {
+                        x = span;
+                    } else {
+                        y = span;
+                    }
+                }
+            }
+            Some(second) => {
+                if self.first.is_ambiguous() && second.is_ambiguous() {
+                    let (bx, bspan) = resolve_token(self.first, true);
+                    let (_, ispan) = resolve_token(second, false);
+                    if bx {
+                        x = bspan;
+                        y = ispan;
+                    } else {
+                        y = bspan;
+                        x = ispan;
+                    }
+                } else if self.first.is_ambiguous() {
+                    let (second_x, second_span) = resolve_token(second, false);
+                    let first_block = if second_x {
+                        !cb_block_is_x
+                    } else {
+                        cb_block_is_x
+                    };
+                    let (_, first_span) = resolve_token(self.first, first_block);
+                    if second_x {
+                        x = second_span;
+                        y = first_span;
+                    } else {
+                        y = second_span;
+                        x = first_span;
+                    }
+                } else if second.is_ambiguous() {
+                    let (first_x, first_span) = resolve_token(self.first, true);
+                    let second_block = if first_x {
+                        !cb_block_is_x
+                    } else {
+                        cb_block_is_x
+                    };
+                    let (_, second_span) = resolve_token(second, second_block);
+                    if first_x {
+                        x = first_span;
+                        y = second_span;
+                    } else {
+                        y = first_span;
+                        x = second_span;
+                    }
+                } else {
+                    let (first_x, first_span) = resolve_token(self.first, true);
+                    let (_, second_span) = resolve_token(second, false);
+                    if first_x {
+                        x = first_span;
+                        y = second_span;
+                    } else {
+                        y = first_span;
+                        x = second_span;
+                    }
+                }
+            }
+        }
+        ResolvedPositionArea { x, y }
+    }
+}
+
+fn physical_axis_starts(wm: WritingMode, rtl: bool) -> (bool, bool) {
+    match wm {
+        WritingMode::HorizontalTb => (!rtl, true),
+        WritingMode::VerticalRl => (false, !rtl),
+        WritingMode::VerticalLr => (true, !rtl),
+    }
+}
+
+// returns (block_is_x, block_start_is_low, inline_start_is_low)
+fn logical_axis_info(wm: WritingMode, rtl: bool) -> (bool, bool, bool) {
+    match wm {
+        WritingMode::HorizontalTb => (false, true, !rtl),
+        WritingMode::VerticalRl => (true, false, !rtl),
+        WritingMode::VerticalLr => (true, true, !rtl),
+    }
+}
+
+impl TryTactic {
+    fn parse(token: &str) -> Option<Self> {
+        match token.to_ascii_lowercase().as_str() {
+            "flip-block" => Some(Self::Block),
+            "flip-inline" => Some(Self::Inline),
+            "flip-start" => Some(Self::Start),
+            _ => None,
+        }
+    }
+}
+
+fn parse_position_try_fallbacks(value: &str) -> Option<Vec<PositionTryFallback>> {
+    let trimmed = value.trim();
+    if trimmed.eq_ignore_ascii_case("none") {
+        return Some(Vec::new());
+    }
+    let mut fallbacks = Vec::new();
+    for item in trimmed.split(',') {
+        let item = item.trim();
+        if item.is_empty() {
+            return None;
+        }
+        let words: Vec<&str> = item.split_ascii_whitespace().collect();
+        if words.is_empty() {
+            return None;
+        }
+        let mut name: Option<String> = None;
+        let mut tactics: Vec<TryTactic> = Vec::new();
+        let mut all_option = true;
+        for &word in &words {
+            if is_dashed_ident(word) {
+                if name.is_some() {
+                    all_option = false;
+                    break;
+                }
+                name = Some(word.to_string());
+            } else if let Some(tactic) = TryTactic::parse(word) {
+                if tactics.contains(&tactic) {
+                    all_option = false;
+                    break;
+                }
+                tactics.push(tactic);
+            } else {
+                all_option = false;
+                break;
+            }
+        }
+        if all_option && (name.is_some() || !tactics.is_empty()) {
+            fallbacks.push(PositionTryFallback::Option { name, tactics });
+        } else {
+            let area = PositionArea::parse(item)?;
+            fallbacks.push(PositionTryFallback::Area(area));
+        }
+    }
+    (!fallbacks.is_empty()).then_some(fallbacks)
+}
+
+impl PositionTryOrder {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        Some(match value.trim().to_ascii_lowercase().as_str() {
+            "normal" => Self::Normal,
+            "most-width" => Self::MostWidth,
+            "most-height" => Self::MostHeight,
+            "most-block-size" => Self::MostBlockSize,
+            "most-inline-size" => Self::MostInlineSize,
+            _ => return None,
+        })
+    }
+}
+
+fn parse_position_try_shorthand(
+    value: &str,
+) -> Option<(PositionTryOrder, Vec<PositionTryFallback>)> {
+    let trimmed = value.trim();
+    let mut words = trimmed.split_ascii_whitespace();
+    let first = words.next()?;
+    if let Some(order) = PositionTryOrder::parse(first) {
+        let rest = trimmed[first.len()..].trim();
+        if rest.is_empty() {
+            return None;
+        }
+        let fallbacks = parse_position_try_fallbacks(rest)?;
+        return Some((order, fallbacks));
+    }
+    let fallbacks = parse_position_try_fallbacks(trimmed)?;
+    Some((PositionTryOrder::Normal, fallbacks))
+}
+
+impl PositionVisibility {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        let words: Vec<&str> = value.split_ascii_whitespace().collect();
+        if words.is_empty() {
+            return None;
+        }
+        if words.len() == 1 && words[0].eq_ignore_ascii_case("always") {
+            return Some(Self::ALWAYS);
+        }
+        let mut vis = Self::ALWAYS;
+        for word in words {
+            match word.to_ascii_lowercase().as_str() {
+                "anchors-valid" if !vis.anchors_valid => vis.anchors_valid = true,
+                "anchors-visible" if !vis.anchors_visible => vis.anchors_visible = true,
+                "no-overflow" if !vis.no_overflow => vis.no_overflow = true,
+                _ => return None,
+            }
+        }
+        Some(vis)
+    }
+}
+
+fn is_position_try_property(property: &str) -> bool {
+    matches!(
+        property,
+        "top"
+            | "right"
+            | "bottom"
+            | "left"
+            | "inset"
+            | "inset-block"
+            | "inset-block-start"
+            | "inset-block-end"
+            | "inset-inline"
+            | "inset-inline-start"
+            | "inset-inline-end"
+            | "margin"
+            | "margin-top"
+            | "margin-right"
+            | "margin-bottom"
+            | "margin-left"
+            | "margin-block"
+            | "margin-block-start"
+            | "margin-block-end"
+            | "margin-inline"
+            | "margin-inline-start"
+            | "margin-inline-end"
+            | "width"
+            | "height"
+            | "min-width"
+            | "max-width"
+            | "min-height"
+            | "max-height"
+            | "inline-size"
+            | "block-size"
+            | "min-inline-size"
+            | "max-inline-size"
+            | "min-block-size"
+            | "max-block-size"
+            | "align-self"
+            | "justify-self"
+            | "place-self"
+            | "position-anchor"
+            | "position-area"
+    )
+}
+
+fn parse_position_try_rule(prelude: &str, body: &str) -> Option<PositionTryRule> {
+    let name = prelude.trim();
+    if !is_dashed_ident(name) {
+        return None;
+    }
+    let declarations = parse_declarations(body, Some(&mut Vec::new())).ok()?;
+    let filtered = declarations
+        .into_iter()
+        // @position-try ignores !important and non-positioning properties per spec
+        .filter(|decl| !decl.important && is_position_try_property(&decl.property))
+        .collect();
+    Some(PositionTryRule {
+        name: name.to_string(),
+        declarations: filtered,
+    })
+}
+
+fn contains_anchor_fn(value: &str) -> bool {
+    value.contains('(') && {
+        let lower = value.to_ascii_lowercase();
+        lower.contains("anchor(") || lower.contains("anchor-size(")
+    }
+}
+
+fn parse_anchor_side(token: &str) -> Option<AnchorSide> {
+    let lower = token.to_ascii_lowercase();
+    if let Some(pct) = lower.strip_suffix('%') {
+        let num = pct.parse::<f32>().ok()?;
+        return num.is_finite().then_some(AnchorSide::Percent(num / 100.0));
+    }
+    Some(match lower.as_str() {
+        "top" => AnchorSide::Top,
+        "right" => AnchorSide::Right,
+        "bottom" => AnchorSide::Bottom,
+        "left" => AnchorSide::Left,
+        "inside" => AnchorSide::Inside,
+        "outside" => AnchorSide::Outside,
+        "start" => AnchorSide::Start,
+        "end" => AnchorSide::End,
+        "self-start" => AnchorSide::SelfStart,
+        "self-end" => AnchorSide::SelfEnd,
+        "center" => AnchorSide::Percent(0.5),
+        _ => return None,
+    })
+}
+
+fn parse_anchor_size_axis(token: &str) -> Option<AnchorSizeAxis> {
+    Some(match token.to_ascii_lowercase().as_str() {
+        "width" => AnchorSizeAxis::Width,
+        "height" => AnchorSizeAxis::Height,
+        "block" => AnchorSizeAxis::Block,
+        "inline" => AnchorSizeAxis::Inline,
+        "self-block" => AnchorSizeAxis::SelfBlock,
+        "self-inline" => AnchorSizeAxis::SelfInline,
+        _ => return None,
+    })
+}
+
+fn split_anchor_args(inner: &str) -> Option<(&str, Option<&str>)> {
+    let mut depth = 0_usize;
+    let mut comma = None;
+    for (index, ch) in inner.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                if comma.is_some() {
+                    return None;
+                }
+                comma = Some(index);
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    match comma {
+        Some(pos) => {
+            let fallback = inner[pos + 1..].trim();
+            if fallback.is_empty() {
+                return None;
+            }
+            Some((inner[..pos].trim(), Some(fallback)))
+        }
+        None => Some((inner.trim(), None)),
+    }
+}
+
+fn find_matching_paren(s: &str, open_index: usize) -> Option<usize> {
+    let mut depth = 0_usize;
+    for (offset, ch) in s[open_index..].char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(open_index + offset);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn parse_anchor_fn_args(main: &str) -> Option<(Option<&str>, AnchorSide)> {
+    let words: Vec<&str> = main.split_ascii_whitespace().collect();
+    match words.as_slice() {
+        [one] => Some((None, parse_anchor_side(one)?)),
+        [a, b] => {
+            if is_dashed_ident(a) {
+                Some((Some(*a), parse_anchor_side(b)?))
+            } else if is_dashed_ident(b) {
+                Some((Some(*b), parse_anchor_side(a)?))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn parse_anchor_size_fn_args(main: &str) -> Option<(Option<&str>, Option<AnchorSizeAxis>)> {
+    let words: Vec<&str> = main.split_ascii_whitespace().collect();
+    match words.as_slice() {
+        [] => Some((None, None)),
+        [one] => {
+            if is_dashed_ident(one) {
+                Some((Some(*one), None))
+            } else {
+                Some((None, Some(parse_anchor_size_axis(one)?)))
+            }
+        }
+        [a, b] => {
+            if is_dashed_ident(a) {
+                Some((Some(*a), Some(parse_anchor_size_axis(b)?)))
+            } else if is_dashed_ident(b) {
+                Some((Some(*b), Some(parse_anchor_size_axis(a)?)))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum AnchorFnQuery<'a> {
+    Side(Option<&'a str>, AnchorSide),
+    Size(Option<&'a str>, Option<AnchorSizeAxis>),
+}
+
+pub(crate) fn substitute_anchor_functions(
+    expr: &str,
+    allow_anchor: bool,
+    resolve: &mut dyn FnMut(AnchorFnQuery<'_>) -> Option<f32>,
+) -> Option<String> {
+    let bytes = expr.as_bytes();
+    let mut out = String::with_capacity(expr.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let prev_is_ident =
+            i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || matches!(bytes[i - 1], b'-' | b'_'));
+        if !prev_is_ident {
+            let rest = &expr[i..];
+            if rest.len() >= 12 && rest[..12].eq_ignore_ascii_case("anchor-size(") {
+                let open = i + 11;
+                let close = find_matching_paren(expr, open)?;
+                let inner = &expr[open + 1..close];
+                let (main, fallback) = split_anchor_args(inner)?;
+                let (name, axis) = parse_anchor_size_fn_args(main)?;
+                if let Some(px) = resolve(AnchorFnQuery::Size(name, axis)) {
+                    use std::fmt::Write;
+                    let _ = write!(out, "{px}px");
+                } else {
+                    let fb = fallback?;
+                    let resolved_fb = substitute_anchor_functions(fb, allow_anchor, resolve)?;
+                    out.push_str(&resolved_fb);
+                }
+                i = close + 1;
+                continue;
+            }
+            if rest.len() >= 7 && rest[..7].eq_ignore_ascii_case("anchor(") {
+                if !allow_anchor {
+                    return None;
+                }
+                let open = i + 6;
+                let close = find_matching_paren(expr, open)?;
+                let inner = &expr[open + 1..close];
+                let (main, fallback) = split_anchor_args(inner)?;
+                let (name, side) = parse_anchor_fn_args(main)?;
+                if let Some(px) = resolve(AnchorFnQuery::Side(name, side)) {
+                    use std::fmt::Write;
+                    let _ = write!(out, "{px}px");
+                } else {
+                    let fb = fallback?;
+                    let resolved_fb = substitute_anchor_functions(fb, allow_anchor, resolve)?;
+                    out.push_str(&resolved_fb);
+                }
+                i = close + 1;
+                continue;
+            }
+        }
+        let ch = expr[i..].chars().next()?;
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    Some(out)
+}
+
+fn is_valid_anchor_expr(value: &str, allow_anchor: bool) -> bool {
+    if !contains_anchor_fn(value) {
+        return false;
+    }
+    let Some(substituted) = substitute_anchor_functions(value, allow_anchor, &mut |_| Some(0.0))
+    else {
+        return false;
+    };
+    parse_length(&substituted).is_some()
+}
+
+fn set_anchor_inset(style: &mut Style, side: usize, value: &str) {
+    mutate_anchor_style(style, |data| {
+        data.inset_exprs[side] = Some(value.trim().to_string());
+    });
+}
+
+fn clear_anchor_inset(style: &mut Style, side: usize) {
+    if style
+        .anchor
+        .is_some_and(|handle| handle.data().inset_exprs[side].is_some())
+    {
+        mutate_anchor_style(style, |data| {
+            data.inset_exprs[side] = None;
+        });
+    }
+}
+
+fn set_anchor_size(style: &mut Style, slot: usize, value: &str) {
+    mutate_anchor_style(style, |data| {
+        data.size_exprs[slot] = Some(value.trim().to_string());
+    });
+}
+
+fn clear_anchor_size(style: &mut Style, slot: usize) {
+    if style
+        .anchor
+        .is_some_and(|handle| handle.data().size_exprs[slot].is_some())
+    {
+        mutate_anchor_style(style, |data| {
+            data.size_exprs[slot] = None;
+        });
+    }
+}
+
+fn apply_inset_shorthand_with_anchor(style: &mut Style, value: &str) {
+    let words = split_words(value);
+    if words.is_empty() || words.len() > 4 {
+        return;
+    }
+    let mut parsed: Vec<(Length, Option<&str>)> = Vec::with_capacity(words.len());
+    for word in words {
+        if let Some(len) = parse_length(word) {
+            parsed.push((len, None));
+        } else if is_valid_anchor_expr(word, true) {
+            parsed.push((Length::Auto, Some(word)));
+        } else {
+            return;
+        }
+    }
+    let expanded = match parsed.as_slice() {
+        [a] => [*a, *a, *a, *a],
+        [a, b] => [*a, *b, *a, *b],
+        [a, b, c] => [*a, *b, *c, *b],
+        [a, b, c, d] => [*a, *b, *c, *d],
+        _ => return,
+    };
+    style.inset = Edges {
+        top: expanded[0].0,
+        right: expanded[1].0,
+        bottom: expanded[2].0,
+        left: expanded[3].0,
+    };
+    mutate_anchor_style(style, |data| {
+        for (slot, (_, expr)) in expanded.iter().enumerate() {
+            data.inset_exprs[slot] = expr.map(|text| text.trim().to_string());
+        }
+    });
+}
+
+fn format_anchor_side(side: AnchorSide) -> String {
+    match side {
+        AnchorSide::Top => "top".to_string(),
+        AnchorSide::Right => "right".to_string(),
+        AnchorSide::Bottom => "bottom".to_string(),
+        AnchorSide::Left => "left".to_string(),
+        AnchorSide::Inside => "inside".to_string(),
+        AnchorSide::Outside => "outside".to_string(),
+        AnchorSide::Start => "start".to_string(),
+        AnchorSide::End => "end".to_string(),
+        AnchorSide::SelfStart => "self-start".to_string(),
+        AnchorSide::SelfEnd => "self-end".to_string(),
+        AnchorSide::Percent(p) => format!("{}%", p * 100.0),
+    }
+}
+
+fn format_anchor_size_axis(axis: AnchorSizeAxis) -> &'static str {
+    match axis {
+        AnchorSizeAxis::Width => "width",
+        AnchorSizeAxis::Height => "height",
+        AnchorSizeAxis::Block => "block",
+        AnchorSizeAxis::Inline => "inline",
+        AnchorSizeAxis::SelfBlock => "self-block",
+        AnchorSizeAxis::SelfInline => "self-inline",
+    }
+}
+
+fn rewrite_anchor_expr(
+    expr: &str,
+    map_side: &dyn Fn(AnchorSide) -> AnchorSide,
+    map_size: &dyn Fn(Option<AnchorSizeAxis>) -> Option<AnchorSizeAxis>,
+) -> String {
+    let bytes = expr.as_bytes();
+    let mut out = String::with_capacity(expr.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let prev_is_ident =
+            i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || matches!(bytes[i - 1], b'-' | b'_'));
+        if !prev_is_ident {
+            let rest = &expr[i..];
+            if rest.len() >= 12
+                && rest[..12].eq_ignore_ascii_case("anchor-size(")
+                && let Some(close) = find_matching_paren(expr, i + 11)
+                && let Some((main, fb)) = split_anchor_args(&expr[i + 12..close])
+                && let Some((name, axis)) = parse_anchor_size_fn_args(main)
+            {
+                let mapped_axis = map_size(axis);
+                out.push_str("anchor-size(");
+                if let Some(name) = name {
+                    out.push_str(name);
+                    if mapped_axis.is_some() {
+                        out.push(' ');
+                    }
+                }
+                if let Some(axis) = mapped_axis {
+                    out.push_str(format_anchor_size_axis(axis));
+                }
+                if let Some(fb) = fb {
+                    out.push_str(", ");
+                    out.push_str(&rewrite_anchor_expr(fb, map_side, map_size));
+                }
+                out.push(')');
+                i = close + 1;
+                continue;
+            }
+            if rest.len() >= 7
+                && rest[..7].eq_ignore_ascii_case("anchor(")
+                && let Some(close) = find_matching_paren(expr, i + 6)
+                && let Some((main, fb)) = split_anchor_args(&expr[i + 7..close])
+                && let Some((name, side)) = parse_anchor_fn_args(main)
+            {
+                let mapped_side = map_side(side);
+                out.push_str("anchor(");
+                if let Some(name) = name {
+                    out.push_str(name);
+                    out.push(' ');
+                }
+                out.push_str(&format_anchor_side(mapped_side));
+                if let Some(fb) = fb {
+                    out.push_str(", ");
+                    out.push_str(&rewrite_anchor_expr(fb, map_side, map_size));
+                }
+                out.push(')');
+                i = close + 1;
+                continue;
+            }
+        }
+        let Some(ch) = expr[i..].chars().next() else {
+            break;
+        };
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn flip_align(align: Option<AlignItems>) -> Option<AlignItems> {
+    align.map(|value| match value {
+        AlignItems::FlexStart => AlignItems::FlexEnd,
+        AlignItems::FlexEnd => AlignItems::FlexStart,
+        other => other,
+    })
+}
+
+fn flip_span(span: (u8, u8)) -> (u8, u8) {
+    (3 - span.1, 3 - span.0)
+}
+
+pub(crate) fn apply_try_tactic(
+    style: &mut Style,
+    data: &mut AnchorStyleData,
+    tactic: TryTactic,
+    cb_wm: WritingMode,
+    cb_rtl: bool,
+) {
+    let (block_is_x, block_low, inline_low) = logical_axis_info(cb_wm, cb_rtl);
+    // materialize resolved position-area before flipping so tactics compose cleanly
+    if data.resolved_area_override.is_none()
+        && let Some(area) = data.position_area
+    {
+        data.resolved_area_override =
+            Some(area.resolve(cb_wm, cb_rtl, style.writing_mode, style.rtl));
+    }
+
+    let flip_axis = |style: &mut Style, data: &mut AnchorStyleData, horizontal: bool| {
+        if horizontal {
+            std::mem::swap(&mut style.inset.left, &mut style.inset.right);
+            std::mem::swap(&mut style.margin.left, &mut style.margin.right);
+            data.inset_exprs.swap(1, 3);
+            let map_side = |side: AnchorSide| match side {
+                AnchorSide::Left => AnchorSide::Right,
+                AnchorSide::Right => AnchorSide::Left,
+                AnchorSide::Start => AnchorSide::End,
+                AnchorSide::End => AnchorSide::Start,
+                AnchorSide::SelfStart => AnchorSide::SelfEnd,
+                AnchorSide::SelfEnd => AnchorSide::SelfStart,
+                AnchorSide::Percent(p) => AnchorSide::Percent(1.0 - p),
+                other => other,
+            };
+            for slot in [1, 3] {
+                if let Some(expr) = data.inset_exprs[slot].take() {
+                    data.inset_exprs[slot] = Some(rewrite_anchor_expr(&expr, &map_side, &|a| a));
+                }
+            }
+            if let Some(area) = &mut data.resolved_area_override {
+                area.x = flip_span(area.x);
+            }
+            style.justify_self = flip_align(style.justify_self);
+        } else {
+            std::mem::swap(&mut style.inset.top, &mut style.inset.bottom);
+            std::mem::swap(&mut style.margin.top, &mut style.margin.bottom);
+            data.inset_exprs.swap(0, 2);
+            let map_side = |side: AnchorSide| match side {
+                AnchorSide::Top => AnchorSide::Bottom,
+                AnchorSide::Bottom => AnchorSide::Top,
+                AnchorSide::Start => AnchorSide::End,
+                AnchorSide::End => AnchorSide::Start,
+                AnchorSide::SelfStart => AnchorSide::SelfEnd,
+                AnchorSide::SelfEnd => AnchorSide::SelfStart,
+                AnchorSide::Percent(p) => AnchorSide::Percent(1.0 - p),
+                other => other,
+            };
+            for slot in [0, 2] {
+                if let Some(expr) = data.inset_exprs[slot].take() {
+                    data.inset_exprs[slot] = Some(rewrite_anchor_expr(&expr, &map_side, &|a| a));
+                }
+            }
+            if let Some(area) = &mut data.resolved_area_override {
+                area.y = flip_span(area.y);
+            }
+            style.align_self = flip_align(style.align_self);
+        }
+    };
+
+    match tactic {
+        TryTactic::Block => flip_axis(style, data, block_is_x),
+        TryTactic::Inline => flip_axis(style, data, !block_is_x),
+        TryTactic::Start => {
+            // map (block-start, block-end, inline-start, inline-end) to side indices [top=0, right=1, bottom=2, left=3]
+            let (bs, be, is_, ie) = match (block_is_x, block_low, inline_low) {
+                (false, true, true) => (0usize, 2usize, 3usize, 1usize),
+                (false, true, false) => (0, 2, 1, 3),
+                (true, false, true) => (1, 3, 0, 2),
+                (true, false, false) => (1, 3, 2, 0),
+                (true, true, true) => (3, 1, 0, 2),
+                (true, true, false) => (3, 1, 2, 0),
+                _ => (0, 2, 3, 1),
+            };
+            let side_to_anchor = |idx: usize| match idx {
+                0 => AnchorSide::Top,
+                1 => AnchorSide::Right,
+                2 => AnchorSide::Bottom,
+                _ => AnchorSide::Left,
+            };
+            let (bs_a, be_a, is_a, ie_a) = (
+                side_to_anchor(bs),
+                side_to_anchor(be),
+                side_to_anchor(is_),
+                side_to_anchor(ie),
+            );
+            let mut insets = [
+                style.inset.top,
+                style.inset.right,
+                style.inset.bottom,
+                style.inset.left,
+            ];
+            insets.swap(bs, is_);
+            insets.swap(be, ie);
+            style.inset = Edges {
+                top: insets[0],
+                right: insets[1],
+                bottom: insets[2],
+                left: insets[3],
+            };
+            let mut margins = [
+                style.margin.top,
+                style.margin.right,
+                style.margin.bottom,
+                style.margin.left,
+            ];
+            margins.swap(bs, is_);
+            margins.swap(be, ie);
+            style.margin = Edges {
+                top: margins[0],
+                right: margins[1],
+                bottom: margins[2],
+                left: margins[3],
+            };
+            data.inset_exprs.swap(bs, is_);
+            data.inset_exprs.swap(be, ie);
+            let map_side = |side: AnchorSide| {
+                if side == bs_a {
+                    is_a
+                } else if side == is_a {
+                    bs_a
+                } else if side == be_a {
+                    ie_a
+                } else if side == ie_a {
+                    be_a
+                } else {
+                    side
+                }
+            };
+            let map_size = |axis: Option<AnchorSizeAxis>| {
+                axis.map(|a| match a {
+                    AnchorSizeAxis::Width => AnchorSizeAxis::Height,
+                    AnchorSizeAxis::Height => AnchorSizeAxis::Width,
+                    AnchorSizeAxis::Block => AnchorSizeAxis::Inline,
+                    AnchorSizeAxis::Inline => AnchorSizeAxis::Block,
+                    AnchorSizeAxis::SelfBlock => AnchorSizeAxis::SelfInline,
+                    AnchorSizeAxis::SelfInline => AnchorSizeAxis::SelfBlock,
+                })
+            };
+            for slot in 0..4 {
+                if let Some(expr) = data.inset_exprs[slot].take() {
+                    data.inset_exprs[slot] = Some(rewrite_anchor_expr(&expr, &map_side, &map_size));
+                }
+            }
+            std::mem::swap(&mut style.width, &mut style.height);
+            std::mem::swap(&mut style.min_width, &mut style.min_height);
+            std::mem::swap(&mut style.max_width, &mut style.max_height);
+            style.content_size.swap(0, 1);
+            data.size_exprs.swap(0, 1);
+            data.size_exprs.swap(2, 4);
+            data.size_exprs.swap(3, 5);
+            for slot in 0..6 {
+                if let Some(expr) = data.size_exprs[slot].take() {
+                    data.size_exprs[slot] = Some(rewrite_anchor_expr(&expr, &map_side, &map_size));
+                }
+            }
+            std::mem::swap(&mut style.align_self, &mut style.justify_self);
+            std::mem::swap(
+                &mut data.align_self_anchor_center,
+                &mut data.justify_self_anchor_center,
+            );
+            if let Some(area) = &mut data.resolved_area_override {
+                let b_span = if block_is_x { area.x } else { area.y };
+                let i_span = if block_is_x { area.y } else { area.x };
+                let logical_b = if block_low { b_span } else { flip_span(b_span) };
+                let logical_i = if inline_low {
+                    i_span
+                } else {
+                    flip_span(i_span)
+                };
+                let new_b = if block_low {
+                    logical_i
+                } else {
+                    flip_span(logical_i)
+                };
+                let new_i = if inline_low {
+                    logical_b
+                } else {
+                    flip_span(logical_b)
+                };
+                if block_is_x {
+                    area.x = new_b;
+                    area.y = new_i;
+                } else {
+                    area.y = new_b;
+                    area.x = new_i;
+                }
+            }
+        }
     }
 }
 
@@ -10461,6 +12178,49 @@ fn reset_property(style: &mut Style, from: &Style, property: &str) {
         }
         "backdrop-filter" => style.backdrop_filter = from.backdrop_filter,
         "opacity" => style.opacity = from.opacity,
+        "mix-blend-mode" => style.mix_blend_mode = from.mix_blend_mode,
+        "isolation" => style.isolate = from.isolate,
+        "anchor-name" => mutate_anchor_style(style, |data| {
+            data.anchor_names = from
+                .anchor
+                .map(|h| h.data().anchor_names.clone())
+                .unwrap_or_default();
+        }),
+        "anchor-scope" => mutate_anchor_style(style, |data| {
+            data.anchor_scope = from
+                .anchor
+                .map(|h| h.data().anchor_scope.clone())
+                .unwrap_or_default();
+        }),
+        "position-anchor" => mutate_anchor_style(style, |data| {
+            data.position_anchor = from
+                .anchor
+                .map(|h| h.data().position_anchor.clone())
+                .unwrap_or_default();
+        }),
+        "position-area" => mutate_anchor_style(style, |data| {
+            data.position_area = from.anchor.and_then(|h| h.data().position_area);
+            data.resolved_area_override = None;
+        }),
+        "position-try-fallbacks" => mutate_anchor_style(style, |data| {
+            data.try_fallbacks = from
+                .anchor
+                .map(|h| h.data().try_fallbacks.clone())
+                .unwrap_or_default();
+        }),
+        "position-try-order" => mutate_anchor_style(style, |data| {
+            data.try_order = from.anchor.map(|h| h.data().try_order).unwrap_or_default();
+        }),
+        "position-try" => mutate_anchor_style(style, |data| {
+            data.try_order = from.anchor.map(|h| h.data().try_order).unwrap_or_default();
+            data.try_fallbacks = from
+                .anchor
+                .map(|h| h.data().try_fallbacks.clone())
+                .unwrap_or_default();
+        }),
+        "position-visibility" => mutate_anchor_style(style, |data| {
+            data.visibility = from.anchor.map(|h| h.data().visibility).unwrap_or_default();
+        }),
         "gap" => {
             style.gap = from.gap;
             style.row_gap = from.row_gap;
@@ -10673,6 +12433,8 @@ const SUPPORTED_PROPERTIES: &[&str] = &[
     "cursor",
     "display",
     "filter",
+    "isolation",
+    "mix-blend-mode",
     "flex",
     "flex-basis",
     "flex-direction",
@@ -10750,6 +12512,14 @@ const SUPPORTED_PROPERTIES: &[&str] = &[
     "place-self",
     "pointer-events",
     "position",
+    "anchor-name",
+    "anchor-scope",
+    "position-anchor",
+    "position-area",
+    "position-try",
+    "position-try-fallbacks",
+    "position-try-order",
+    "position-visibility",
     "right",
     "rotate",
     "row-gap",
@@ -10909,6 +12679,14 @@ fn numeric_grammar_accepts(property: &str, value: &str) -> Option<bool> {
                 .iter()
                 .all(|token| keywords.contains(token) || length_token(token, percent))
     };
+    let anchor_sides = |most: usize, keywords: &[&str], percent: bool, allow_anchor: bool| {
+        (1..=most).contains(&tokens.len())
+            && tokens.iter().all(|token| {
+                keywords.contains(token)
+                    || length_token(token, percent)
+                    || is_valid_anchor_expr(token, allow_anchor)
+            })
+    };
     let sizes = [
         "auto",
         "min-content",
@@ -10923,9 +12701,11 @@ fn numeric_grammar_accepts(property: &str, value: &str) -> Option<bool> {
         _ => None,
     };
     Some(match property {
-        "width" | "height" | "inline-size" | "block-size" => sides(1, &sizes, true),
-        "min-width" | "min-height" | "min-inline-size" | "min-block-size" => sides(1, &sizes, true),
-        "max-width" | "max-height" | "max-inline-size" | "max-block-size" => sides(
+        "width" | "height" | "inline-size" | "block-size" => anchor_sides(1, &sizes, true, false),
+        "min-width" | "min-height" | "min-inline-size" | "min-block-size" => {
+            anchor_sides(1, &sizes, true, false)
+        }
+        "max-width" | "max-height" | "max-inline-size" | "max-block-size" => anchor_sides(
             1,
             &[
                 "none",
@@ -10935,6 +12715,7 @@ fn numeric_grammar_accepts(property: &str, value: &str) -> Option<bool> {
                 "stretch",
             ],
             true,
+            false,
         ),
         "margin-top"
         | "margin-right"
@@ -10943,19 +12724,13 @@ fn numeric_grammar_accepts(property: &str, value: &str) -> Option<bool> {
         | "margin-inline-start"
         | "margin-inline-end"
         | "margin-block-start"
-        | "margin-block-end"
-        | "top"
-        | "right"
-        | "bottom"
-        | "left"
-        | "inset-block-start"
-        | "inset-block-end"
-        | "inset-inline-start"
-        | "inset-inline-end" => sides(1, &["auto"], true),
-        "margin-inline" | "margin-block" | "inset-inline" | "inset-block" => {
-            sides(2, &["auto"], true)
-        }
-        "margin" | "inset" => sides(4, &["auto"], true),
+        | "margin-block-end" => sides(1, &["auto"], true),
+        "top" | "right" | "bottom" | "left" | "inset-block-start" | "inset-block-end"
+        | "inset-inline-start" | "inset-inline-end" => anchor_sides(1, &["auto"], true, true),
+        "margin-inline" | "margin-block" => sides(2, &["auto"], true),
+        "inset-inline" | "inset-block" => anchor_sides(2, &["auto"], true, true),
+        "margin" => sides(4, &["auto"], true),
+        "inset" => anchor_sides(4, &["auto"], true, true),
         "padding-top"
         | "padding-right"
         | "padding-bottom"
@@ -11138,6 +12913,67 @@ pub(crate) fn supports_declaration(property: &str, value: &str) -> bool {
             CSS_WIDE_KEYWORDS.contains(&lower.as_str())
                 || lower.contains("var(")
                 || TextOrientation::parse(&lower).is_some()
+        }
+        "mix-blend-mode" => {
+            let lower = value.trim().to_ascii_lowercase();
+            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
+                || lower.contains("var(")
+                || BlendMode::parse(&lower).is_some()
+        }
+        "isolation" => {
+            let lower = value.trim().to_ascii_lowercase();
+            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
+                || lower.contains("var(")
+                || matches!(lower.as_str(), "auto" | "isolate")
+        }
+        "anchor-name" => {
+            let lower = value.trim().to_ascii_lowercase();
+            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
+                || lower.contains("var(")
+                || parse_anchor_names(value).is_some()
+        }
+        "anchor-scope" => {
+            let lower = value.trim().to_ascii_lowercase();
+            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
+                || lower.contains("var(")
+                || parse_anchor_scope(value).is_some()
+        }
+        "position-anchor" => {
+            let lower = value.trim().to_ascii_lowercase();
+            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
+                || lower.contains("var(")
+                || parse_position_anchor(value).is_some()
+        }
+        "position-area" => {
+            let lower = value.trim().to_ascii_lowercase();
+            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
+                || lower.contains("var(")
+                || lower == "none"
+                || PositionArea::parse(value).is_some()
+        }
+        "position-try-fallbacks" => {
+            let lower = value.trim().to_ascii_lowercase();
+            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
+                || lower.contains("var(")
+                || parse_position_try_fallbacks(value).is_some()
+        }
+        "position-try-order" => {
+            let lower = value.trim().to_ascii_lowercase();
+            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
+                || lower.contains("var(")
+                || PositionTryOrder::parse(value).is_some()
+        }
+        "position-try" => {
+            let lower = value.trim().to_ascii_lowercase();
+            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
+                || lower.contains("var(")
+                || parse_position_try_shorthand(value).is_some()
+        }
+        "position-visibility" => {
+            let lower = value.trim().to_ascii_lowercase();
+            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
+                || lower.contains("var(")
+                || PositionVisibility::parse(value).is_some()
         }
         _ => true,
     }
@@ -11500,11 +13336,111 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
             };
         }
         "z-index" => style.z_index = parse_z_index(value),
-        "inset" => style.inset = parse_edges(value),
-        "top" => style.inset.top = parse_length(value).unwrap_or(style.inset.top),
-        "right" => style.inset.right = parse_length(value).unwrap_or(style.inset.right),
-        "bottom" => style.inset.bottom = parse_length(value).unwrap_or(style.inset.bottom),
-        "left" => style.inset.left = parse_length(value).unwrap_or(style.inset.left),
+        "anchor-name" => {
+            if let Some(names) = parse_anchor_names(value) {
+                mutate_anchor_style(style, |data| data.anchor_names = names);
+            }
+        }
+        "anchor-scope" => {
+            if let Some(scope) = parse_anchor_scope(value) {
+                mutate_anchor_style(style, |data| data.anchor_scope = scope);
+            }
+        }
+        "position-anchor" => {
+            if let Some(anchor) = parse_position_anchor(value) {
+                mutate_anchor_style(style, |data| data.position_anchor = anchor);
+            }
+        }
+        "position-area" => {
+            let trimmed = value.trim();
+            if trimmed.eq_ignore_ascii_case("none") {
+                if style.anchor.is_some() {
+                    mutate_anchor_style(style, |data| {
+                        data.position_area = None;
+                        data.resolved_area_override = None;
+                    });
+                }
+            } else if let Some(area) = PositionArea::parse(trimmed) {
+                mutate_anchor_style(style, |data| {
+                    data.position_area = Some(area);
+                    data.resolved_area_override = None;
+                });
+            }
+        }
+        "position-try-fallbacks" => {
+            if let Some(fallbacks) = parse_position_try_fallbacks(value) {
+                mutate_anchor_style(style, |data| data.try_fallbacks = fallbacks);
+            }
+        }
+        "position-try-order" => {
+            if let Some(order) = PositionTryOrder::parse(value) {
+                mutate_anchor_style(style, |data| data.try_order = order);
+            }
+        }
+        "position-try" => {
+            if let Some((order, fallbacks)) = parse_position_try_shorthand(value) {
+                mutate_anchor_style(style, |data| {
+                    data.try_order = order;
+                    data.try_fallbacks = fallbacks;
+                });
+            }
+        }
+        "position-visibility" => {
+            if let Some(vis) = PositionVisibility::parse(value) {
+                mutate_anchor_style(style, |data| data.visibility = vis);
+            }
+        }
+        "inset" => {
+            if style.anchor.is_some() || contains_anchor_fn(value) {
+                apply_inset_shorthand_with_anchor(style, value);
+            } else {
+                style.inset = parse_edges(value);
+            }
+        }
+        "top" => {
+            if let Some(len) = parse_length(value) {
+                style.inset.top = len;
+                if style.anchor.is_some() {
+                    clear_anchor_inset(style, 0);
+                }
+            } else if is_valid_anchor_expr(value, true) {
+                style.inset.top = Length::Auto;
+                set_anchor_inset(style, 0, value);
+            }
+        }
+        "right" => {
+            if let Some(len) = parse_length(value) {
+                style.inset.right = len;
+                if style.anchor.is_some() {
+                    clear_anchor_inset(style, 1);
+                }
+            } else if is_valid_anchor_expr(value, true) {
+                style.inset.right = Length::Auto;
+                set_anchor_inset(style, 1, value);
+            }
+        }
+        "bottom" => {
+            if let Some(len) = parse_length(value) {
+                style.inset.bottom = len;
+                if style.anchor.is_some() {
+                    clear_anchor_inset(style, 2);
+                }
+            } else if is_valid_anchor_expr(value, true) {
+                style.inset.bottom = Length::Auto;
+                set_anchor_inset(style, 2, value);
+            }
+        }
+        "left" => {
+            if let Some(len) = parse_length(value) {
+                style.inset.left = len;
+                if style.anchor.is_some() {
+                    clear_anchor_inset(style, 3);
+                }
+            } else if is_valid_anchor_expr(value, true) {
+                style.inset.left = Length::Auto;
+                set_anchor_inset(style, 3, value);
+            }
+        }
         "overflow" | "overflow-x" | "overflow-y" => {
             let words = value
                 .split_ascii_whitespace()
@@ -11718,6 +13654,16 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
         "backdrop-filter" => {
             style.backdrop_filter = parse_filter_list(value).unwrap_or(style.backdrop_filter);
         }
+        "mix-blend-mode" => {
+            if let Some(mode) = BlendMode::parse(value) {
+                style.mix_blend_mode = mode;
+            }
+        }
+        "isolation" => match value.trim().to_ascii_lowercase().as_str() {
+            "isolate" => style.isolate = true,
+            "auto" => style.isolate = false,
+            _ => {}
+        },
         "container-type" => style.container_type = parse_container_type(value),
         "container-name" => style.container_name = parse_container_name(value),
         "container" => {
@@ -11772,24 +13718,106 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
         }
         "width" | "height" => {
             let axis = usize::from(property == "height");
-            style.content_size[axis] = match ascii_lower(value).as_ref() {
-                "fit-content" => ContentSize::Fit,
-                "max-content" => ContentSize::Max,
-                "min-content" => ContentSize::Min,
-                _ => ContentSize::None,
-            };
-            let length = parse_length(value).unwrap_or(Length::Auto);
-            if axis == 0 {
-                style.width = length;
+            if let Some(length) = parse_length(value) {
+                style.content_size[axis] = ContentSize::None;
+                if axis == 0 {
+                    style.width = length;
+                } else {
+                    style.height = length;
+                }
+                if style.anchor.is_some() {
+                    clear_anchor_size(style, axis);
+                }
+            } else if is_valid_anchor_expr(value, false) {
+                style.content_size[axis] = ContentSize::None;
+                if axis == 0 {
+                    style.width = Length::Auto;
+                } else {
+                    style.height = Length::Auto;
+                }
+                set_anchor_size(style, axis, value);
             } else {
-                style.height = length;
+                style.content_size[axis] = match ascii_lower(value).as_ref() {
+                    "fit-content" => ContentSize::Fit,
+                    "max-content" => ContentSize::Max,
+                    "min-content" => ContentSize::Min,
+                    _ => ContentSize::None,
+                };
+                if axis == 0 {
+                    style.width = Length::Auto;
+                } else {
+                    style.height = Length::Auto;
+                }
+                if style.anchor.is_some() {
+                    clear_anchor_size(style, axis);
+                }
             }
         }
         // none and auto both read as no limit
-        "min-width" => style.min_width = parse_length(value).unwrap_or(Length::Auto),
-        "max-width" => style.max_width = parse_length(value).unwrap_or(Length::Auto),
-        "min-height" => style.min_height = parse_length(value).unwrap_or(Length::Auto),
-        "max-height" => style.max_height = parse_length(value).unwrap_or(Length::Auto),
+        "min-width" => {
+            if let Some(length) = parse_length(value) {
+                style.min_width = length;
+                if style.anchor.is_some() {
+                    clear_anchor_size(style, 2);
+                }
+            } else if is_valid_anchor_expr(value, false) {
+                style.min_width = Length::Auto;
+                set_anchor_size(style, 2, value);
+            } else {
+                style.min_width = Length::Auto;
+                if style.anchor.is_some() {
+                    clear_anchor_size(style, 2);
+                }
+            }
+        }
+        "max-width" => {
+            if let Some(length) = parse_length(value) {
+                style.max_width = length;
+                if style.anchor.is_some() {
+                    clear_anchor_size(style, 3);
+                }
+            } else if is_valid_anchor_expr(value, false) {
+                style.max_width = Length::Auto;
+                set_anchor_size(style, 3, value);
+            } else {
+                style.max_width = Length::Auto;
+                if style.anchor.is_some() {
+                    clear_anchor_size(style, 3);
+                }
+            }
+        }
+        "min-height" => {
+            if let Some(length) = parse_length(value) {
+                style.min_height = length;
+                if style.anchor.is_some() {
+                    clear_anchor_size(style, 4);
+                }
+            } else if is_valid_anchor_expr(value, false) {
+                style.min_height = Length::Auto;
+                set_anchor_size(style, 4, value);
+            } else {
+                style.min_height = Length::Auto;
+                if style.anchor.is_some() {
+                    clear_anchor_size(style, 4);
+                }
+            }
+        }
+        "max-height" => {
+            if let Some(length) = parse_length(value) {
+                style.max_height = length;
+                if style.anchor.is_some() {
+                    clear_anchor_size(style, 5);
+                }
+            } else if is_valid_anchor_expr(value, false) {
+                style.max_height = Length::Auto;
+                set_anchor_size(style, 5, value);
+            } else {
+                style.max_height = Length::Auto;
+                if style.anchor.is_some() {
+                    clear_anchor_size(style, 5);
+                }
+            }
+        }
         "box-sizing" => {
             style.box_sizing = if value.trim().eq_ignore_ascii_case("border-box") {
                 BoxSizing::BorderBox
@@ -12093,7 +14121,20 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
             };
         }
         "align-items" => style.align_items = parse_align(value).unwrap_or(AlignItems::Stretch),
-        "align-self" => style.align_self = parse_align(value),
+        "align-self" => {
+            if value.trim().eq_ignore_ascii_case("anchor-center") {
+                style.align_self = None;
+                mutate_anchor_style(style, |data| data.align_self_anchor_center = true);
+            } else {
+                style.align_self = parse_align(value);
+                if style
+                    .anchor
+                    .is_some_and(|h| h.data().align_self_anchor_center)
+                {
+                    mutate_anchor_style(style, |data| data.align_self_anchor_center = false);
+                }
+            }
+        }
         "align-content" => {
             style.align_content = match last_keyword(value).as_str() {
                 "flex-start" | "start" => AlignContent::FlexStart,
@@ -12196,7 +14237,20 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
         "justify-items" => {
             style.justify_items = parse_align(value).unwrap_or(AlignItems::Stretch);
         }
-        "justify-self" => style.justify_self = parse_align(value),
+        "justify-self" => {
+            if value.trim().eq_ignore_ascii_case("anchor-center") {
+                style.justify_self = None;
+                mutate_anchor_style(style, |data| data.justify_self_anchor_center = true);
+            } else {
+                style.justify_self = parse_align(value);
+                if style
+                    .anchor
+                    .is_some_and(|h| h.data().justify_self_anchor_center)
+                {
+                    mutate_anchor_style(style, |data| data.justify_self_anchor_center = false);
+                }
+            }
+        }
         "place-items" => {
             let mut parts = value.split_ascii_whitespace().map(parse_align);
             if let Some(align) = parts.next() {
@@ -12206,10 +14260,23 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
             }
         }
         "place-self" => {
-            let mut parts = value.split_ascii_whitespace().map(parse_align);
-            if let Some(align) = parts.next() {
-                style.align_self = align;
-                style.justify_self = parts.next().unwrap_or(align);
+            let mut words = value.split_ascii_whitespace();
+            if let Some(first) = words.next() {
+                let second = words.next().unwrap_or(first);
+                let align_ac = first.eq_ignore_ascii_case("anchor-center");
+                let justify_ac = second.eq_ignore_ascii_case("anchor-center");
+                style.align_self = if align_ac { None } else { parse_align(first) };
+                style.justify_self = if justify_ac {
+                    None
+                } else {
+                    parse_align(second)
+                };
+                if align_ac || justify_ac || style.anchor.is_some() {
+                    mutate_anchor_style(style, |data| {
+                        data.align_self_anchor_center = align_ac;
+                        data.justify_self_anchor_center = justify_ac;
+                    });
+                }
             }
         }
         "flex-grow" => style.flex_grow = parse_number(value).unwrap_or(style.flex_grow).max(0.0),

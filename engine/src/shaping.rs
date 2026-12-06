@@ -4,6 +4,8 @@
 
 use crate::font::FontFace;
 use crate::text_tables::JOINING_TYPE;
+use std::cell::RefCell;
+use std::rc::Rc;
 
 // a glyph to draw, in font units, with the character it began at
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -197,6 +199,328 @@ fn lookup_subtables(
     Some((wrapped, flag, subtables))
 }
 
+#[derive(Clone, Copy)]
+struct CoverageFilter {
+    min: u16,
+    max: u16,
+    // exact coverage bitset for glyph ids 0..128 so common latin glyphs skip binary search
+    low_mask: u128,
+}
+
+impl CoverageFilter {
+    const EMPTY: Self = Self {
+        min: u16::MAX,
+        max: 0,
+        low_mask: 0,
+    };
+
+    const ALL: Self = Self {
+        min: 0,
+        max: u16::MAX,
+        low_mask: u128::MAX,
+    };
+
+    #[inline]
+    fn may_contain(self, glyph: u16) -> bool {
+        if glyph < 128 {
+            (self.low_mask >> glyph) & 1 != 0
+        } else {
+            glyph >= self.min && glyph <= self.max
+        }
+    }
+
+    fn union(self, other: Self) -> Self {
+        Self {
+            min: self.min.min(other.min),
+            max: self.max.max(other.max),
+            low_mask: self.low_mask | other.low_mask,
+        }
+    }
+}
+
+fn coverage_filter(data: &[u8], table: usize) -> CoverageFilter {
+    let build = || -> Option<CoverageFilter> {
+        match u16_at(data, table)? {
+            1 => {
+                let count = usize::from(u16_at(data, table + 2)?);
+                if count == 0 {
+                    return Some(CoverageFilter::EMPTY);
+                }
+                let min = u16_at(data, table + 4)?;
+                let max = u16_at(data, table + 4 + (count - 1) * 2)?;
+                let mut low_mask = 0_u128;
+                for i in 0..count {
+                    let g = u16_at(data, table + 4 + i * 2)?;
+                    if g >= 128 {
+                        break;
+                    }
+                    low_mask |= 1_u128 << g;
+                }
+                Some(CoverageFilter { min, max, low_mask })
+            }
+            2 => {
+                let count = usize::from(u16_at(data, table + 2)?);
+                if count == 0 {
+                    return Some(CoverageFilter::EMPTY);
+                }
+                let min = u16_at(data, table + 4)?;
+                let max = u16_at(data, table + 4 + (count - 1) * 6 + 2)?;
+                let mut low_mask = 0_u128;
+                for i in 0..count {
+                    let record = table + 4 + i * 6;
+                    let start = u16_at(data, record)?;
+                    if start >= 128 {
+                        break;
+                    }
+                    let end = u16_at(data, record + 2)?.min(127);
+                    for g in start..=end {
+                        low_mask |= 1_u128 << g;
+                    }
+                }
+                Some(CoverageFilter { min, max, low_mask })
+            }
+            _ => None,
+        }
+    };
+    build().unwrap_or(CoverageFilter::EMPTY)
+}
+
+fn subtable_coverage_filter(data: &[u8], kind: u16, subtable: usize) -> CoverageFilter {
+    match kind {
+        1..=4 => u16_at(data, subtable + 2)
+            .map(|offset| coverage_filter(data, subtable + usize::from(offset)))
+            .unwrap_or(CoverageFilter::EMPTY),
+        6 => {
+            let extract = || -> Option<CoverageFilter> {
+                if u16_at(data, subtable)? != 3 {
+                    return Some(CoverageFilter::EMPTY);
+                }
+                let bt_count = usize::from(u16_at(data, subtable + 2)?);
+                let input_at = subtable + 4 + bt_count * 2;
+                let input_count = usize::from(u16_at(data, input_at)?);
+                if input_count == 0 {
+                    return Some(CoverageFilter::EMPTY);
+                }
+                let first_cov = u16_at(data, input_at + 2)?;
+                Some(coverage_filter(data, subtable + usize::from(first_cov)))
+            };
+            extract().unwrap_or(CoverageFilter::EMPTY)
+        }
+        _ => CoverageFilter::ALL,
+    }
+}
+
+struct CachedSubtable {
+    offset: usize,
+    filter: CoverageFilter,
+}
+
+struct CachedGsubLookup {
+    kind: u16,
+    flag: u16,
+    wanted_form: Option<Form>,
+    value: u32,
+    filter: CoverageFilter,
+    subtables: Vec<CachedSubtable>,
+}
+
+struct CachedKernLookup {
+    flag: u16,
+    filter: CoverageFilter,
+    subtables: Vec<CachedSubtable>,
+}
+
+#[derive(PartialEq, Eq)]
+struct PlanKey {
+    data_ptr: usize,
+    data_len: usize,
+    gsub: Option<usize>,
+    gpos: Option<usize>,
+    sfnt_head: [u8; 64],
+    gsub_head: [u8; 16],
+    gpos_head: [u8; 16],
+    arabic: bool,
+    overrides: Vec<Feature>,
+}
+
+struct ShapingPlan {
+    key: PlanKey,
+    gsub: Option<usize>,
+    gsub_lookups: Vec<CachedGsubLookup>,
+    has_kern_feature: bool,
+    gpos_has_lookups: bool,
+    gpos_kern_lookups: Vec<CachedKernLookup>,
+}
+
+const MAX_SHAPING_PLANS: usize = 32;
+
+thread_local! {
+    static SHAPING_PLANS: RefCell<Vec<Rc<ShapingPlan>>> = const { RefCell::new(Vec::new()) };
+}
+
+fn head_bytes<const N: usize>(data: &[u8], offset: usize) -> [u8; N] {
+    let mut out = [0u8; N];
+    if let Some(slice) = data.get(offset..) {
+        let len = slice.len().min(N);
+        out[..len].copy_from_slice(&slice[..len]);
+    }
+    out
+}
+
+fn build_shaping_plan(face: &FontFace, arabic: bool, overrides: &[Feature]) -> Rc<ShapingPlan> {
+    let data = face.data();
+    let gsub = face.table(b"GSUB");
+    let gpos = face.table(b"GPOS");
+    let sfnt_head = head_bytes::<64>(data, 0);
+    let gsub_head = gsub.map_or([0; 16], |off| head_bytes::<16>(data, off));
+    let gpos_head = gpos.map_or([0; 16], |off| head_bytes::<16>(data, off));
+    let data_ptr = data.as_ptr() as usize;
+    let data_len = data.len();
+
+    let hit = SHAPING_PLANS.with(|plans| {
+        plans.borrow().iter().find_map(|plan| {
+            let k = &plan.key;
+            (k.data_ptr == data_ptr
+                && k.data_len == data_len
+                && k.gsub == gsub
+                && k.gpos == gpos
+                && k.arabic == arabic
+                && k.overrides.as_slice() == overrides
+                && k.sfnt_head == sfnt_head
+                && k.gsub_head == gsub_head
+                && k.gpos_head == gpos_head)
+                .then(|| Rc::clone(plan))
+        })
+    });
+    if let Some(plan) = hit {
+        return plan;
+    }
+
+    let mut features = [*b"ccmp", *b"locl", *b"liga", *b"clig", *b"calt", *b"kern"]
+        .map(|tag| (tag, 1))
+        .to_vec();
+    if arabic {
+        features.extend([*b"isol", *b"init", *b"medi", *b"fina", *b"rlig"].map(|tag| (tag, 1)));
+    }
+    for &(tag, value) in overrides {
+        features.retain(|(known, _)| *known != tag);
+        if value != 0 {
+            features.push((tag, value));
+        }
+    }
+    let has_kern_feature = features.iter().any(|(tag, _)| tag == b"kern");
+
+    let mut gsub_lookups = Vec::new();
+    if let Some(gsub_table) = gsub {
+        let scripts: &[&[u8; 4]] = if arabic {
+            &[b"arab", b"DFLT", b"latn"]
+        } else {
+            &[b"latn", b"DFLT", b"cyrl", b"grek"]
+        };
+        for (lookup, (feature, value)) in feature_lookups(data, gsub_table, scripts, &features) {
+            let Some((kind, flag, raw_subtables)) = lookup_subtables(data, gsub_table, lookup, 7)
+            else {
+                continue;
+            };
+            if !matches!(kind, 1..=4 | 6) {
+                continue;
+            }
+            let wanted_form = match &feature {
+                b"isol" => Some(Form::Isolated),
+                b"init" => Some(Form::Initial),
+                b"medi" => Some(Form::Medial),
+                b"fina" => Some(Form::Final),
+                _ => None,
+            };
+            let mut lookup_filter = CoverageFilter::EMPTY;
+            let mut subtables = Vec::with_capacity(raw_subtables.len());
+            for offset in raw_subtables {
+                let filter = subtable_coverage_filter(data, kind, offset);
+                if filter.low_mask == 0 && filter.min > filter.max {
+                    continue;
+                }
+                lookup_filter = lookup_filter.union(filter);
+                subtables.push(CachedSubtable { offset, filter });
+            }
+            if !subtables.is_empty() {
+                gsub_lookups.push(CachedGsubLookup {
+                    kind,
+                    flag,
+                    wanted_form,
+                    value,
+                    filter: lookup_filter,
+                    subtables,
+                });
+            }
+        }
+    }
+
+    let mut gpos_has_lookups = false;
+    let mut gpos_kern_lookups = Vec::new();
+    if has_kern_feature && let Some(gpos_table) = gpos {
+        let scripts: &[&[u8; 4]] = if arabic {
+            &[b"arab", b"DFLT"]
+        } else {
+            &[b"latn", b"DFLT"]
+        };
+        let lookups = feature_lookups(data, gpos_table, scripts, &[(*b"kern", 1)]);
+        gpos_has_lookups = !lookups.is_empty();
+        for (lookup, _) in lookups {
+            let Some((kind, flag, raw_subtables)) = lookup_subtables(data, gpos_table, lookup, 9)
+            else {
+                continue;
+            };
+            if kind != 2 {
+                continue;
+            }
+            let mut lookup_filter = CoverageFilter::EMPTY;
+            let mut subtables = Vec::with_capacity(raw_subtables.len());
+            for offset in raw_subtables {
+                let filter = subtable_coverage_filter(data, 2, offset);
+                if filter.low_mask == 0 && filter.min > filter.max {
+                    continue;
+                }
+                lookup_filter = lookup_filter.union(filter);
+                subtables.push(CachedSubtable { offset, filter });
+            }
+            if !subtables.is_empty() {
+                gpos_kern_lookups.push(CachedKernLookup {
+                    flag,
+                    filter: lookup_filter,
+                    subtables,
+                });
+            }
+        }
+    }
+
+    let plan = Rc::new(ShapingPlan {
+        key: PlanKey {
+            data_ptr,
+            data_len,
+            gsub,
+            gpos,
+            sfnt_head,
+            gsub_head,
+            gpos_head,
+            arabic,
+            overrides: overrides.to_vec(),
+        },
+        gsub,
+        gsub_lookups,
+        has_kern_feature,
+        gpos_has_lookups,
+        gpos_kern_lookups,
+    });
+    SHAPING_PLANS.with(|plans| {
+        let mut plans = plans.borrow_mut();
+        if plans.len() >= MAX_SHAPING_PLANS {
+            plans.remove(0);
+        }
+        plans.push(Rc::clone(&plan));
+    });
+    plan
+}
+
 struct Glyph {
     id: u16,
     cluster: usize,
@@ -254,26 +578,10 @@ impl<'a> Shaper<'a> {
         if arabic {
             assign_forms(characters, &mut glyphs);
         }
-        let mut features = [*b"ccmp", *b"locl", *b"liga", *b"clig", *b"calt", *b"kern"]
-            .map(|tag| (tag, 1))
-            .to_vec();
-        if arabic {
-            features.extend([*b"isol", *b"init", *b"medi", *b"fina", *b"rlig"].map(|tag| (tag, 1)));
-        }
-        for &(tag, value) in overrides {
-            features.retain(|(known, _)| *known != tag);
-            if value != 0 {
-                features.push((tag, value));
-            }
-        }
-        if let Some(gsub) = self.face.table(b"GSUB") {
-            let scripts: &[&[u8; 4]] = if arabic {
-                &[b"arab", b"DFLT", b"latn"]
-            } else {
-                &[b"latn", b"DFLT", b"cyrl", b"grek"]
-            };
-            for (lookup, feature) in feature_lookups(self.data, gsub, scripts, &features) {
-                self.substitute(gsub, lookup, feature, &mut glyphs);
+        let plan = build_shaping_plan(self.face, arabic, overrides);
+        if let Some(gsub) = plan.gsub {
+            for lookup in &plan.gsub_lookups {
+                self.substitute_cached(gsub, lookup, &mut glyphs);
                 if glyphs.len() > MAX_SHAPED_GLYPHS {
                     break;
                 }
@@ -288,42 +596,37 @@ impl<'a> Shaper<'a> {
                 cluster: glyph.cluster,
             })
             .collect::<Vec<_>>();
-        if features.iter().any(|(tag, _)| tag == b"kern") {
-            self.kern(&mut shaped, arabic);
+        if plan.has_kern_feature {
+            self.kern_cached(&mut shaped, &plan);
         }
         shaped
     }
 
-    fn substitute(
-        &self,
-        gsub: usize,
-        lookup: u16,
-        (feature, value): Feature,
-        glyphs: &mut Vec<Glyph>,
-    ) {
-        let Some((kind, flag, subtables)) = lookup_subtables(self.data, gsub, lookup, 7) else {
-            return;
-        };
-        let wanted_form = match &feature {
-            b"isol" => Some(Form::Isolated),
-            b"init" => Some(Form::Initial),
-            b"medi" => Some(Form::Medial),
-            b"fina" => Some(Form::Final),
-            _ => None,
-        };
+    fn substitute_cached(&self, gsub: usize, lookup: &CachedGsubLookup, glyphs: &mut Vec<Glyph>) {
         let mut index = 0;
         while index < glyphs.len() {
-            if wanted_form.is_some_and(|form| glyphs[index].form != form)
-                || self.skipped(flag, glyphs[index].id)
+            let g = glyphs[index].id;
+            if !lookup.filter.may_contain(g)
+                || lookup
+                    .wanted_form
+                    .is_some_and(|form| glyphs[index].form != form)
+                || self.skipped(lookup.flag, g)
             {
                 index += 1;
                 continue;
             }
             let mut applied = false;
-            for &subtable in &subtables {
-                if let Some(advance) =
-                    self.apply_substitution(gsub, (kind, flag, value), subtable, glyphs, index)
-                {
+            for sub in &lookup.subtables {
+                if !sub.filter.may_contain(g) {
+                    continue;
+                }
+                if let Some(advance) = self.apply_substitution(
+                    gsub,
+                    (lookup.kind, lookup.flag, lookup.value),
+                    sub.offset,
+                    glyphs,
+                    index,
+                ) {
                     index += advance;
                     applied = true;
                     break;
@@ -516,44 +819,34 @@ impl<'a> Shaper<'a> {
     }
 
     // pair kerning from GPOS, or from the kern table when the font has no GPOS kerning
-    fn kern(&self, glyphs: &mut [ShapedGlyph], arabic: bool) {
+    fn kern_cached(&self, glyphs: &mut [ShapedGlyph], plan: &ShapingPlan) {
         let data = self.data;
-        if let Some(gpos) = self.face.table(b"GPOS") {
-            let scripts: &[&[u8; 4]] = if arabic {
-                &[b"arab", b"DFLT"]
-            } else {
-                &[b"latn", b"DFLT"]
-            };
-            let lookups = feature_lookups(data, gpos, scripts, &[(*b"kern", 1)]);
-            if !lookups.is_empty() {
-                for (lookup, _) in lookups {
-                    let Some((kind, flag, subtables)) = lookup_subtables(data, gpos, lookup, 9)
-                    else {
-                        continue;
-                    };
-                    if kind != 2 {
+        if plan.gpos_has_lookups {
+            for lookup in &plan.gpos_kern_lookups {
+                for index in 0..glyphs.len().saturating_sub(1) {
+                    let first = glyphs[index].glyph;
+                    if !lookup.filter.may_contain(first) || self.skipped(lookup.flag, first) {
                         continue;
                     }
-                    for index in 0..glyphs.len().saturating_sub(1) {
-                        if self.skipped(flag, glyphs[index].glyph) {
-                            continue;
-                        }
-                        let mut next = index + 1;
-                        while next < glyphs.len() && self.skipped(flag, glyphs[next].glyph) {
-                            next += 1;
-                        }
-                        if next >= glyphs.len() {
-                            break;
-                        }
-                        if let Some(adjust) = subtables.iter().find_map(|&subtable| {
-                            pair_adjustment(data, subtable, glyphs[index].glyph, glyphs[next].glyph)
-                        }) {
-                            glyphs[index].advance += adjust;
-                        }
+                    let mut next = index + 1;
+                    while next < glyphs.len() && self.skipped(lookup.flag, glyphs[next].glyph) {
+                        next += 1;
+                    }
+                    if next >= glyphs.len() {
+                        break;
+                    }
+                    let second = glyphs[next].glyph;
+                    if let Some(adjust) = lookup.subtables.iter().find_map(|sub| {
+                        sub.filter
+                            .may_contain(first)
+                            .then(|| pair_adjustment(data, sub.offset, first, second))
+                            .flatten()
+                    }) {
+                        glyphs[index].advance += adjust;
                     }
                 }
-                return;
             }
+            return;
         }
         if let Some(kern) = self.face.table(b"kern") {
             for index in 0..glyphs.len().saturating_sub(1) {

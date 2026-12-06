@@ -15,6 +15,16 @@ impl NodeId {
     pub fn raw(self) -> u64 {
         (u64::from(self.generation) << 32) | u64::from(self.index)
     }
+
+    #[inline]
+    pub(crate) fn index(self) -> usize {
+        self.index as usize
+    }
+
+    #[inline]
+    pub(crate) fn generation(self) -> u32 {
+        self.generation
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
