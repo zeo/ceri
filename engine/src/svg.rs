@@ -1,4 +1,4 @@
-use crate::css::{Color, Display, Length, Style, Visibility};
+use crate::css::{Color, Display, Length, SharedText, Style, Visibility};
 use crate::dom::{Document, Element, Namespace, NodeId};
 use crate::hashing::HashMap;
 use crate::image::Image;
@@ -65,6 +65,7 @@ pub(crate) fn presentation_attribute_name(name: &str) -> Option<&'static str> {
         "color" => Some("color"),
         "display" => Some("display"),
         "visibility" => Some("visibility"),
+        "overflow" => Some("overflow"),
         "font-family" => Some("font-family"),
         "font-size" => Some("font-size"),
         "font-style" => Some("font-style"),
@@ -290,7 +291,7 @@ fn svg_attr<'a>(element: &'a Element, name: &str) -> Option<&'a str> {
         .map(|(_, value)| value.as_str())
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum Paint {
     None,
     Color(Color),
@@ -298,6 +299,35 @@ pub(crate) enum Paint {
     CurrentColor,
     // interned PaintServerRef handle
     Server(u32),
+}
+
+impl PartialEq for Paint {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        match (*self, *other) {
+            (Self::None, Self::None) | (Self::CurrentColor, Self::CurrentColor) => true,
+            (Self::Color(a), Self::Color(b)) => a == b,
+            (Self::Server(a), Self::Server(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl Paint {
+    #[inline]
+    fn fast_hash_bits(self) -> u64 {
+        match self {
+            Self::None => 0,
+            Self::CurrentColor => 1,
+            Self::Color(c) => {
+                2 | (u64::from(c.red) << 8)
+                    | (u64::from(c.green) << 16)
+                    | (u64::from(c.blue) << 24)
+                    | (u64::from(c.alpha) << 32)
+            }
+            Self::Server(h) => 3 | (u64::from(h) << 8),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -315,7 +345,7 @@ pub(crate) enum LineJoin {
 }
 
 // the svg painting properties carried on computed style
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct Presentation {
     pub(crate) fill: Paint,
     pub(crate) stroke: Paint,
@@ -329,6 +359,56 @@ pub(crate) struct Presentation {
     pub(crate) non_scaling_stroke: bool,
     // interned handle for rare svg properties (0 means all defaults)
     extras: u32,
+}
+
+impl PartialEq for Presentation {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.fill == other.fill
+            && self.stroke == other.stroke
+            && self.stroke_width == other.stroke_width
+            && self.line_cap == other.line_cap
+            && self.line_join == other.line_join
+            && self.even_odd == other.even_odd
+            && self.fill_opacity == other.fill_opacity
+            && self.stroke_opacity == other.stroke_opacity
+            && self.non_scaling_stroke == other.non_scaling_stroke
+            && self.extras == other.extras
+    }
+}
+
+impl Presentation {
+    #[inline]
+    pub(crate) fn fast_hash(&self, h: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        let flags = (self.line_cap as u64)
+            | ((self.line_join as u64) << 2)
+            | (u64::from(self.even_odd) << 4)
+            | (u64::from(self.non_scaling_stroke) << 5)
+            | (u64::from(self.extras) << 8);
+        (
+            self.fill.fast_hash_bits(),
+            self.stroke.fast_hash_bits(),
+            flags,
+        )
+            .hash(h);
+        let f_op = if self.fill_opacity == 0.0 {
+            0
+        } else {
+            self.fill_opacity.to_bits()
+        };
+        let s_op = if self.stroke_opacity == 0.0 {
+            0
+        } else {
+            self.stroke_opacity.to_bits()
+        };
+        (f_op, s_op).hash(h);
+        if let Length::Terms(t) = self.stroke_width {
+            (t.px.to_bits(), t.em.to_bits(), t.percent.to_bits()).hash(h);
+        } else {
+            std::mem::discriminant(&self.stroke_width).hash(h);
+        }
+    }
 }
 
 impl Default for Presentation {
@@ -1132,27 +1212,29 @@ pub(crate) fn parse_path(data: &str) -> Vec<Segment> {
     path.segments
 }
 
-fn parse_path_cached(data: &str) -> Rc<[Segment]> {
+type CachedPath = (Rc<[Segment]>, Option<Extent>);
+
+fn parse_path_cached(data: &str) -> CachedPath {
     const MAX_CACHED_PATHS: usize = 512;
     const MAX_CACHED_LEN: usize = 4096;
     if data.len() > MAX_CACHED_LEN {
-        return Rc::from(parse_path(data));
+        return (Rc::from(parse_path(data)), None);
     }
     thread_local! {
-        static CACHE: RefCell<HashMap<String, Rc<[Segment]>>> =
-            RefCell::new(HashMap::default());
+        static CACHE: RefCell<HashMap<String, CachedPath>> = RefCell::new(HashMap::default());
     }
     CACHE.with(|cache| {
-        if let Some(found) = cache.borrow().get(data) {
-            return Rc::clone(found);
+        if let Some((found, local)) = cache.borrow().get(data) {
+            return (Rc::clone(found), *local);
         }
         let parsed: Rc<[Segment]> = Rc::from(parse_path(data));
+        let local = extent(&parsed, IDENTITY);
         let mut cache = cache.borrow_mut();
         if cache.len() >= MAX_CACHED_PATHS {
             cache.clear();
         }
-        cache.insert(data.to_owned(), Rc::clone(&parsed));
-        parsed
+        cache.insert(data.to_owned(), (Rc::clone(&parsed), local));
+        (parsed, local)
     })
 }
 
@@ -1342,7 +1424,11 @@ fn text_path(
     (!path.is_empty()).then(|| Rc::from(path))
 }
 
-fn shape_path(element: &Element, viewport: Point, font_size: f32) -> Option<Rc<[Segment]>> {
+fn shape_path(
+    element: &Element,
+    viewport: Point,
+    font_size: f32,
+) -> Option<(Rc<[Segment]>, Option<Extent>)> {
     let diagonal = (viewport.0.hypot(viewport.1)) / std::f32::consts::SQRT_2;
     let length = |name: &str, reference: f32| length_attribute(element, name, reference, font_size);
     let x = |name: &str| length(name, viewport.0).unwrap_or(0.0);
@@ -1362,29 +1448,47 @@ fn shape_path(element: &Element, viewport: Point, font_size: f32) -> Option<Rc<[
                 (Some(radius), None) | (None, Some(radius)) => (radius, radius),
                 (None, None) => (0.0, 0.0),
             };
-            Some(Rc::from(rounded_rect(
-                x("x"),
-                y("y"),
-                width,
-                height,
-                rx.min(width / 2.0),
-                ry.min(height / 2.0),
-            )))
+            let ox = x("x");
+            let oy = y("y");
+            Some((
+                Rc::from(rounded_rect(
+                    ox,
+                    oy,
+                    width,
+                    height,
+                    rx.min(width / 2.0),
+                    ry.min(height / 2.0),
+                )),
+                Some([ox, oy, ox + width, oy + height]),
+            ))
         }
         "circle" => {
             let radius = length("r", diagonal).filter(|radius| *radius > 0.0)?;
-            Some(Rc::from(ellipse(x("cx"), y("cy"), radius, radius)))
+            let cx = x("cx");
+            let cy = y("cy");
+            Some((
+                Rc::from(ellipse(cx, cy, radius, radius)),
+                Some([cx - radius, cy - radius, cx + radius, cy + radius]),
+            ))
         }
         "ellipse" => {
             let rx = length("rx", viewport.0).filter(|rx| *rx > 0.0);
             let ry = length("ry", viewport.1).filter(|ry| *ry > 0.0);
             let (rx, ry) = (rx.or(ry)?, ry.or(rx)?);
-            Some(Rc::from(ellipse(x("cx"), y("cy"), rx, ry)))
+            let cx = x("cx");
+            let cy = y("cy");
+            Some((
+                Rc::from(ellipse(cx, cy, rx, ry)),
+                Some([cx - rx, cy - ry, cx + rx, cy + ry]),
+            ))
         }
-        "line" => Some(Rc::from([
-            Segment::Move((x("x1"), y("y1"))),
-            Segment::Line((x("x2"), y("y2"))),
-        ])),
+        "line" => {
+            let (x1, y1, x2, y2) = (x("x1"), y("y1"), x("x2"), y("y2"));
+            Some((
+                Rc::from([Segment::Move((x1, y1)), Segment::Line((x2, y2))]),
+                Some([x1.min(x2), y1.min(y2), x1.max(x2), y1.max(y2)]),
+            ))
+        }
         "polyline" | "polygon" => {
             let mut cursor = Cursor::new(element.attr("points")?);
             let mut segments = Vec::new();
@@ -1398,7 +1502,7 @@ fn shape_path(element: &Element, viewport: Point, font_size: f32) -> Option<Rc<[
             if element.name == "polygon" && !segments.is_empty() {
                 segments.push(Segment::Close);
             }
-            Some(Rc::from(segments))
+            Some((Rc::from(segments), None))
         }
         _ => None,
     }
@@ -1440,9 +1544,25 @@ struct ResolvedGradient {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+struct ResolvedPattern {
+    // maps pattern space into the shape's own user space
+    to_user: Affine,
+    // tile origin and dimensions in pattern space
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    // maps pattern children into one tile (from viewBox or patternContentUnits)
+    content_to_tile: Affine,
+    items: Vec<Item>,
+    opacity: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 enum FillPaint {
     Solid(Color),
     Gradient(Box<ResolvedGradient>),
+    Pattern(Box<ResolvedPattern>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1686,7 +1806,23 @@ fn extent(path: &[Segment], matrix: Affine) -> Option<Extent> {
     bounds
 }
 
+#[inline]
+fn extent_with_local(path: &[Segment], local: Option<Extent>, matrix: Affine) -> Option<Extent> {
+    if let Some([x0, y0, x1, y1]) = local
+        && matrix[1] == 0.0
+        && matrix[2] == 0.0
+    {
+        let ax0 = matrix[0] * x0 + matrix[4];
+        let ax1 = matrix[0] * x1 + matrix[4];
+        let dy0 = matrix[3] * y0 + matrix[5];
+        let dy1 = matrix[3] * y1 + matrix[5];
+        return Some([ax0.min(ax1), dy0.min(dy1), ax0.max(ax1), dy0.max(dy1)]);
+    }
+    extent(path, matrix)
+}
+
 pub(crate) type StyleOf<'a> = &'a dyn Fn(NodeId, &Style, f32) -> (Style, f32);
+pub(crate) type StyleOfRc<'a> = &'a dyn Fn(NodeId, &Style, &SharedText, f32) -> (Rc<Style>, f32);
 
 #[derive(Clone, Copy)]
 struct Frame {
@@ -1698,10 +1834,12 @@ struct Frame {
 
 struct Walk<'a> {
     document: &'a Document,
-    style_of: StyleOf<'a>,
+    style_of: StyleOfRc<'a>,
     budget: usize,
     // use targets being expanded, so a reference back into itself stops
     using: Vec<NodeId>,
+    // pattern paint servers being expanded, so self-referential patterns stop
+    patterns: Vec<NodeId>,
     extents: Vec<(NodeId, Extent)>,
     frames: Vec<(NodeId, Affine)>,
     outlines: Vec<(NodeId, Rc<[Segment]>, Affine)>,
@@ -1717,6 +1855,27 @@ pub(crate) fn build(
     viewport: (f32, f32, f32, f32),
     style_of: StyleOf<'_>,
 ) -> Scene {
+    let root_text = SharedText::of(&crate::css::inherited_text(root_style.0));
+    let adapter = |node, parent: &Style, _parent_text: &SharedText, font_size| {
+        let (style, size) = style_of(node, parent, font_size);
+        (Rc::new(style), size)
+    };
+    build_with_shared(
+        document,
+        root,
+        (root_style.0, &root_text, root_style.1),
+        viewport,
+        &adapter,
+    )
+}
+
+pub(crate) fn build_with_shared(
+    document: &Document,
+    root: NodeId,
+    root_style: (&Style, &SharedText, f32),
+    viewport: (f32, f32, f32, f32),
+    style_of: StyleOfRc<'_>,
+) -> Scene {
     let mut items = Vec::new();
     let mut extents = Vec::new();
     let mut frames = Vec::new();
@@ -1729,6 +1888,7 @@ pub(crate) fn build(
             style_of,
             budget: MAX_SCENE_ELEMENTS,
             using: Vec::new(),
+            patterns: Vec::new(),
             extents: Vec::new(),
             frames: Vec::new(),
             outlines: Vec::new(),
@@ -1757,7 +1917,7 @@ pub(crate) fn build(
 fn render_children(
     walk: &mut Walk<'_>,
     node: NodeId,
-    style: (&Style, f32),
+    style: (&Style, &SharedText, f32),
     frame: Frame,
     items: &mut Vec<Item>,
 ) -> Option<Extent> {
@@ -1772,6 +1932,7 @@ fn is_non_rendering_tag(name: &str) -> bool {
         name,
         "defs"
             | "symbol"
+            | "pattern"
             | "clippath"
             | "clipPath"
             | "mask"
@@ -1786,12 +1947,13 @@ fn is_non_rendering_tag(name: &str) -> bool {
     ) || name.eq_ignore_ascii_case("clippath")
         || name.eq_ignore_ascii_case("lineargradient")
         || name.eq_ignore_ascii_case("radialgradient")
+        || name.eq_ignore_ascii_case("pattern")
 }
 
 fn render(
     walk: &mut Walk<'_>,
     node: NodeId,
-    parent: (&Style, f32),
+    parent: (&Style, &SharedText, f32),
     frame: Frame,
     items: &mut Vec<Item>,
 ) -> Option<Extent> {
@@ -1806,7 +1968,7 @@ fn render(
     if is_non_rendering_tag(element.name.as_str()) {
         return None;
     }
-    let (style, font_size) = (walk.style_of)(node, parent.0, parent.1);
+    let (style, font_size) = (walk.style_of)(node, parent.0, parent.1, parent.2);
     if style.display == Display::None {
         return None;
     }
@@ -1831,7 +1993,10 @@ fn render(
     let target = if needs_own { &mut own } else { &mut *items };
     let mut local_bbox: Option<Extent> = None;
     let extent = match element.name.as_str() {
-        "g" | "a" => render_children(walk, node, (&style, font_size), frame, target),
+        "g" | "a" => {
+            let child_text = parent.1.child(&style);
+            render_children(walk, node, (&style, &child_text, font_size), frame, target)
+        }
         "svg" => {
             let x = length_attribute(element, "x", frame.size.0, font_size).unwrap_or(0.0);
             let y = length_attribute(element, "y", frame.size.1, font_size).unwrap_or(0.0);
@@ -1840,10 +2005,11 @@ fn render(
                 length_attribute(element, "height", frame.size.1, font_size)
                     .unwrap_or(frame.size.1),
             );
+            let child_text = parent.1.child(&style);
             nested_viewport(
                 walk,
                 (node, element),
-                (&style, font_size),
+                (&style, &child_text, font_size),
                 frame,
                 (x, y, size),
                 target,
@@ -1852,27 +2018,35 @@ fn render(
         "use" => {
             let owner = walk.use_owner;
             walk.use_owner = owner.or(Some(node));
-            let extent = render_use(walk, element, (&style, font_size), frame, target);
+            let child_text = parent.1.child(&style);
+            let extent = render_use(
+                walk,
+                element,
+                (&style, &child_text, font_size),
+                frame,
+                target,
+            );
             walk.use_owner = owner;
             extent
         }
         tag => if tag == "text" {
             text_path(document, node, element, &style, font_size, frame.size)
+                .map(|path| (path, None))
         } else {
             shape_path(element, frame.size, font_size)
         }
-        .and_then(|path| {
+        .and_then(|(path, local)| {
             let shape_bbox = if has_effects
                 || matches!(style.svg.fill, Paint::Server(_))
                 || matches!(style.svg.stroke, Paint::Server(_))
             {
-                let bbox = extent(&path, IDENTITY);
+                let bbox = local.or_else(|| extent(&path, IDENTITY));
                 local_bbox = bbox;
                 bbox
             } else {
                 None
             };
-            let extent = extent(&path, frame.transform);
+            let extent = extent_with_local(&path, local, frame.transform);
             walk.outlines.push((
                 walk.use_owner.unwrap_or(node),
                 path.clone(),
@@ -1880,7 +2054,7 @@ fn render(
             ));
             if style.visibility == Visibility::Visible {
                 target.push(Item::Shape(painted(
-                    walk, path, shape_bbox, frame, &style, font_size,
+                    walk, path, shape_bbox, frame, &style, parent.1, font_size,
                 )));
             }
             extent
@@ -1905,9 +2079,11 @@ fn render(
         } else {
             None
         };
+        let own_text = has_effects.then(|| parent.1.child(&style));
         if filter_url != 0
+            && let Some(ref own_text) = own_text
             && let Some((primitives, region)) =
-                build_filter(walk, filter_url, frame, bbox, (&style, font_size))
+                build_filter(walk, filter_url, frame, bbox, (&style, own_text, font_size))
         {
             own = vec![Item::Filter {
                 primitives,
@@ -1917,8 +2093,14 @@ fn render(
             }];
         }
         if clip_path_url != 0
-            && let Some(region) =
-                build_clip_region(walk, clip_path_url, frame, bbox, (&style, font_size))
+            && let Some(ref own_text) = own_text
+            && let Some(region) = build_clip_region(
+                walk,
+                clip_path_url,
+                frame,
+                bbox,
+                (&style, own_text, font_size),
+            )
         {
             own = vec![Item::Clip {
                 region,
@@ -1926,12 +2108,13 @@ fn render(
             }];
         }
         if mask_url != 0
+            && let Some(ref own_text) = own_text
             && let Some(masked) = build_mask(
                 walk,
                 mask_url,
                 frame,
                 bbox,
-                (&style, font_size),
+                (&style, own_text, font_size),
                 own.clone(),
             )
         {
@@ -1950,7 +2133,7 @@ fn render(
 fn nested_viewport(
     walk: &mut Walk<'_>,
     (node, element): (NodeId, &Element),
-    style: (&Style, f32),
+    style: (&Style, &SharedText, f32),
     frame: Frame,
     (x, y, size): (f32, f32, Point),
     items: &mut Vec<Item>,
@@ -1985,21 +2168,20 @@ pub(crate) fn note_reference_read() {
 fn render_use(
     walk: &mut Walk<'_>,
     element: &Element,
-    style: (&Style, f32),
+    style: (&Style, &SharedText, f32),
     frame: Frame,
     items: &mut Vec<Item>,
 ) -> Option<Extent> {
     let document = walk.document;
     note_reference_read();
-    let target = element
-        .attr("href")
-        .or_else(|| element.attr("xlink:href"))
+    let target = svg_attr(element, "href")
+        .or_else(|| svg_attr(element, "xlink:href"))
         .and_then(|href| href.trim().strip_prefix('#'))
         .and_then(|id| document.find_element_by_id(id))?;
     if walk.using.contains(&target) {
         return None;
     }
-    let length = |name: &str, reference: f32| length_attribute(element, name, reference, style.1);
+    let length = |name: &str, reference: f32| length_attribute(element, name, reference, style.2);
     let x = length("x", frame.size.0).unwrap_or(0.0);
     let y = length("y", frame.size.1).unwrap_or(0.0);
     walk.using.push(target);
@@ -2008,24 +2190,129 @@ fn render_use(
             if symbol.namespace == Namespace::Svg
                 && matches!(symbol.name.as_str(), "symbol" | "svg") =>
         {
-            let (symbol_style, font_size) = (walk.style_of)(target, style.0, style.1);
+            let (symbol_style, font_size) = (walk.style_of)(target, style.0, style.1, style.2);
             if symbol_style.display == Display::None {
                 None
             } else {
+                let sym_text = style.1.child(&symbol_style);
                 let side = |name: &str, reference: f32| {
                     length(name, reference)
                         .or_else(|| length_attribute(symbol, name, reference, font_size))
                         .unwrap_or(reference)
                 };
                 let size = (side("width", frame.size.0), side("height", frame.size.1));
-                nested_viewport(
+                let sym_x =
+                    x + length_attribute(symbol, "x", frame.size.0, font_size).unwrap_or(0.0);
+                let sym_y =
+                    y + length_attribute(symbol, "y", frame.size.1, font_size).unwrap_or(0.0);
+                let sym_frame = Frame {
+                    transform: multiply(
+                        frame.transform,
+                        local_transform(symbol, &symbol_style, font_size),
+                    ),
+                    ..frame
+                };
+                let (filter_url, clip_path_url, mask_url) = if symbol_style.svg.extras == 0 {
+                    (0, 0, 0)
+                } else {
+                    let extras = symbol_style.svg.extras();
+                    (extras.filter_url, extras.clip_path_url, extras.mask_url)
+                };
+                let clip_viewport = symbol_style.overflow.clips();
+                let needs_own = filter_url != 0
+                    || clip_path_url != 0
+                    || mask_url != 0
+                    || symbol_style.opacity < 1.0
+                    || clip_viewport;
+                let mut own = Vec::new();
+                let dst = if needs_own { &mut own } else { &mut *items };
+                let outlines_start = walk.outlines.len();
+                let ext = nested_viewport(
                     walk,
                     (target, symbol),
-                    (&symbol_style, font_size),
-                    frame,
-                    (x, y, size),
-                    items,
-                )
+                    (&symbol_style, &sym_text, font_size),
+                    sym_frame,
+                    (sym_x, sym_y, size),
+                    dst,
+                );
+                if needs_own && !own.is_empty() {
+                    if clip_viewport && size.0 > 0.0 && size.1 > 0.0 {
+                        let vp_path: Rc<[Segment]> = Rc::from([
+                            Segment::Move((sym_x, sym_y)),
+                            Segment::Line((sym_x + size.0, sym_y)),
+                            Segment::Line((sym_x + size.0, sym_y + size.1)),
+                            Segment::Line((sym_x, sym_y + size.1)),
+                            Segment::Close,
+                        ]);
+                        own = vec![Item::Clip {
+                            region: ClipRegion {
+                                shapes: vec![(vp_path, sym_frame.transform, false)],
+                                nested: None,
+                            },
+                            children: own,
+                        }];
+                    }
+                    let bbox = if filter_url != 0 || clip_path_url != 0 || mask_url != 0 {
+                        invert(sym_frame.transform).and_then(|into| {
+                            walk.outlines[outlines_start..].iter().fold(
+                                None,
+                                |all, (_, path, matrix)| {
+                                    union(all, self::extent(path, multiply(into, *matrix)))
+                                },
+                            )
+                        })
+                    } else {
+                        None
+                    };
+                    if filter_url != 0
+                        && let Some((primitives, region)) = build_filter(
+                            walk,
+                            filter_url,
+                            sym_frame,
+                            bbox,
+                            (&symbol_style, &sym_text, font_size),
+                        )
+                    {
+                        own = vec![Item::Filter {
+                            primitives,
+                            region,
+                            user_to_scene: sym_frame.transform,
+                            children: own,
+                        }];
+                    }
+                    if clip_path_url != 0
+                        && let Some(region) = build_clip_region(
+                            walk,
+                            clip_path_url,
+                            sym_frame,
+                            bbox,
+                            (&symbol_style, &sym_text, font_size),
+                        )
+                    {
+                        own = vec![Item::Clip {
+                            region,
+                            children: own,
+                        }];
+                    }
+                    if mask_url != 0
+                        && let Some(masked) = build_mask(
+                            walk,
+                            mask_url,
+                            sym_frame,
+                            bbox,
+                            (&symbol_style, &sym_text, font_size),
+                            own.clone(),
+                        )
+                    {
+                        own = vec![masked];
+                    }
+                    if symbol_style.opacity < 1.0 {
+                        items.push(Item::Group(symbol_style.opacity.max(0.0), own));
+                    } else {
+                        items.extend(own);
+                    }
+                }
+                ext
             }
         }
         _ => {
@@ -2046,6 +2333,7 @@ fn painted(
     bbox: Option<Extent>,
     frame: Frame,
     style: &Style,
+    parent_text: &SharedText,
     font_size: f32,
 ) -> Shape {
     let presentation = style.svg;
@@ -2061,6 +2349,7 @@ fn painted(
         bbox,
         frame,
         style,
+        parent_text,
         font_size,
     )
     .map(|paint| (paint, presentation.even_odd));
@@ -2073,6 +2362,7 @@ fn painted(
                 bbox,
                 frame,
                 style,
+                parent_text,
                 font_size,
             )
         })
@@ -2109,6 +2399,7 @@ fn painted(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_paint(
     walk: &mut Walk<'_>,
     paint: Paint,
@@ -2116,6 +2407,7 @@ fn resolve_paint(
     bbox: Option<Extent>,
     frame: Frame,
     style: &Style,
+    parent_text: &SharedText,
     font_size: f32,
 ) -> Option<FillPaint> {
     if opacity <= 0.0 {
@@ -2133,9 +2425,15 @@ fn resolve_paint(
         }
         Paint::Server(handle) => {
             let server = server_ref(handle)?;
-            if let Some(resolved) =
-                resolve_gradient(walk, server.id, opacity, bbox, frame, (style, font_size))
-            {
+            let own_text = parent_text.child(style);
+            if let Some(resolved) = resolve_paint_server(
+                walk,
+                server.id,
+                opacity,
+                bbox,
+                frame,
+                (style, &own_text, font_size),
+            ) {
                 return Some(resolved);
             }
             let fallback = if server.fallback_current {
@@ -2173,27 +2471,195 @@ fn parse_stop_offset(value: &str) -> Option<f32> {
     Some(offset.clamp(0.0, 1.0))
 }
 
-fn resolve_gradient(
+fn resolve_paint_server(
     walk: &mut Walk<'_>,
     handle: u32,
     opacity: f32,
     bbox: Option<Extent>,
     frame: Frame,
-    parent: (&Style, f32),
+    parent: (&Style, &SharedText, f32),
 ) -> Option<FillPaint> {
     let id = ref_name(handle)?;
     note_reference_read();
-    let document = walk.document;
-    let start = document.find_element_by_id(&id)?;
-    let start_el = document
+    let start = walk.document.find_element_by_id(&id)?;
+    let start_el = walk
+        .document
         .element(start)
         .filter(|el| el.namespace == Namespace::Svg)?;
-    let start_tag = start_el.name.to_ascii_lowercase();
-    let is_linear = match start_tag.as_str() {
-        "lineargradient" => true,
-        "radialgradient" => false,
-        _ => return None,
+    match start_el.name.to_ascii_lowercase().as_str() {
+        "lineargradient" => resolve_gradient(walk, start, true, opacity, bbox, frame, parent),
+        "radialgradient" => resolve_gradient(walk, start, false, opacity, bbox, frame, parent),
+        "pattern" => resolve_pattern(walk, start, opacity, bbox, frame, parent),
+        _ => None,
+    }
+}
+
+fn resolve_pattern(
+    walk: &mut Walk<'_>,
+    start: NodeId,
+    opacity: f32,
+    bbox: Option<Extent>,
+    frame: Frame,
+    parent: (&Style, &SharedText, f32),
+) -> Option<FillPaint> {
+    if walk.patterns.contains(&start) || frame.depth >= MAX_DEPTH {
+        return None;
+    }
+    let document = walk.document;
+    // follow href / xlink:href template chain with cycle protection
+    let mut chain = vec![start];
+    let mut current = start;
+    for _ in 0..16 {
+        let Some(el) = document.element(current) else {
+            break;
+        };
+        let next = svg_attr(el, "href")
+            .or_else(|| svg_attr(el, "xlink:href"))
+            .and_then(|href| href.trim().strip_prefix('#'))
+            .and_then(|ref_id| document.find_element_by_id(ref_id));
+        let Some(next_id) = next else {
+            break;
+        };
+        if chain.contains(&next_id) {
+            break;
+        }
+        let Some(next_el) = document
+            .element(next_id)
+            .filter(|el| el.namespace == Namespace::Svg && el.name.eq_ignore_ascii_case("pattern"))
+        else {
+            break;
+        };
+        let _ = next_el;
+        chain.push(next_id);
+        current = next_id;
+    }
+    let attr_in_chain = |name: &str| -> Option<&str> {
+        chain
+            .iter()
+            .find_map(|&node_id| document.element(node_id).and_then(|el| svg_attr(el, name)))
     };
+    let children_node = chain.iter().copied().find(|&node_id| {
+        document.element_children(node_id).any(|child| {
+            document.element(child).is_some_and(|el| {
+                el.namespace == Namespace::Svg
+                    && !matches!(el.name.as_str(), "title" | "desc" | "metadata")
+            })
+        })
+    })?;
+    let object_bbox = !attr_in_chain("patternUnits")
+        .is_some_and(|u| u.trim().eq_ignore_ascii_case("userSpaceOnUse"));
+    let (vw, vh) = frame.size;
+    let (tile_x, tile_y, tile_w, tile_h) = if object_bbox {
+        let [bx, by, bx2, by2] = bbox?;
+        let bw = bx2 - bx;
+        let bh = by2 - by;
+        if bw <= 0.0 || bh <= 0.0 {
+            return None;
+        }
+        let raw_x = attr_in_chain("x")
+            .and_then(|v| parse_unit_coord(v, true, vw, parent.2))
+            .unwrap_or(0.0);
+        let raw_y = attr_in_chain("y")
+            .and_then(|v| parse_unit_coord(v, true, vh, parent.2))
+            .unwrap_or(0.0);
+        let raw_w = attr_in_chain("width").and_then(|v| parse_unit_coord(v, true, vw, parent.2))?;
+        let raw_h =
+            attr_in_chain("height").and_then(|v| parse_unit_coord(v, true, vh, parent.2))?;
+        if raw_w <= 0.0 || raw_h <= 0.0 {
+            return None;
+        }
+        (bx + raw_x * bw, by + raw_y * bh, raw_w * bw, raw_h * bh)
+    } else {
+        let tx = attr_in_chain("x")
+            .and_then(|v| parse_unit_coord(v, false, vw, parent.2))
+            .unwrap_or(0.0);
+        let ty = attr_in_chain("y")
+            .and_then(|v| parse_unit_coord(v, false, vh, parent.2))
+            .unwrap_or(0.0);
+        let tw = attr_in_chain("width").and_then(|v| parse_unit_coord(v, false, vw, parent.2))?;
+        let th = attr_in_chain("height").and_then(|v| parse_unit_coord(v, false, vh, parent.2))?;
+        if tw <= 0.0 || th <= 0.0 {
+            return None;
+        }
+        (tx, ty, tw, th)
+    };
+    let to_user = attr_in_chain("patternTransform")
+        .and_then(parse_transform)
+        .unwrap_or(IDENTITY);
+    let vb = attr_in_chain("viewBox").and_then(|raw| match parse_numbers(raw)?.as_slice() {
+        &[vx, vy, vbw, vbh] => Some((vx, vy, vbw, vbh)),
+        _ => None,
+    });
+    let (content_to_tile, child_size) = if let Some(view) = vb {
+        if view.2 <= 0.0 || view.3 <= 0.0 {
+            return None;
+        }
+        let aspect = attr_in_chain("preserveAspectRatio").unwrap_or("");
+        (fit(view, (tile_w, tile_h), aspect), (view.2, view.3))
+    } else if attr_in_chain("patternContentUnits")
+        .is_some_and(|u| u.trim().eq_ignore_ascii_case("objectBoundingBox"))
+    {
+        let [bx, by, bx2, by2] = bbox?;
+        let bw = bx2 - bx;
+        let bh = by2 - by;
+        if bw <= 0.0 || bh <= 0.0 {
+            return None;
+        }
+        ([bw, 0.0, 0.0, bh, 0.0, 0.0], (1.0, 1.0))
+    } else {
+        (IDENTITY, (tile_w, tile_h))
+    };
+    let (pat_style, pat_font) = (walk.style_of)(children_node, parent.0, parent.1, parent.2);
+    let pat_text = parent.1.child(&pat_style);
+    let extents_len = walk.extents.len();
+    let frames_len = walk.frames.len();
+    let outlines_len = walk.outlines.len();
+    let saved_owner = walk.use_owner;
+    walk.use_owner = None;
+    walk.patterns.push(start);
+    let mut tile_items = Vec::new();
+    let pat_frame = Frame {
+        transform: IDENTITY,
+        size: child_size,
+        depth: frame.depth + 1,
+    };
+    render_children(
+        walk,
+        children_node,
+        (&pat_style, &pat_text, pat_font),
+        pat_frame,
+        &mut tile_items,
+    );
+    walk.patterns.pop();
+    walk.use_owner = saved_owner;
+    walk.extents.truncate(extents_len);
+    walk.frames.truncate(frames_len);
+    walk.outlines.truncate(outlines_len);
+    if tile_items.is_empty() {
+        return None;
+    }
+    Some(FillPaint::Pattern(Box::new(ResolvedPattern {
+        to_user,
+        x: tile_x,
+        y: tile_y,
+        width: tile_w,
+        height: tile_h,
+        content_to_tile,
+        items: tile_items,
+        opacity,
+    })))
+}
+
+fn resolve_gradient(
+    walk: &mut Walk<'_>,
+    start: NodeId,
+    is_linear: bool,
+    opacity: f32,
+    bbox: Option<Extent>,
+    frame: Frame,
+    parent: (&Style, &SharedText, f32),
+) -> Option<FillPaint> {
+    let document = walk.document;
     // follow href / xlink:href template chain with cycle protection
     let mut chain = vec![start];
     let mut current = start;
@@ -2257,7 +2723,8 @@ fn resolve_gradient(
         if stop_nodes.is_empty() {
             continue;
         }
-        let (grad_style, grad_font) = (walk.style_of)(grad_node, parent.0, parent.1);
+        let (grad_style, grad_font) = (walk.style_of)(grad_node, parent.0, parent.1, parent.2);
+        let grad_text = parent.1.child(&grad_style);
         let mut prev_offset = 0.0_f32;
         for stop_node in stop_nodes {
             let Some(stop_el) = document.element(stop_node) else {
@@ -2268,7 +2735,7 @@ fn resolve_gradient(
                 .unwrap_or(0.0)
                 .max(prev_offset);
             prev_offset = offset;
-            let (stop_style, _) = (walk.style_of)(stop_node, &grad_style, grad_font);
+            let (stop_style, _) = (walk.style_of)(stop_node, &grad_style, &grad_text, grad_font);
             let stop_extras = stop_style.svg.extras();
             let base = match stop_extras.stop_color {
                 Paint::None => Color::transparent(),
@@ -2313,7 +2780,7 @@ fn resolve_gradient(
     let diag = vw.hypot(vh) / std::f32::consts::SQRT_2;
     let coord = |name: &str, reference: f32, default_bbox: f32, default_user: f32| {
         attr_in_chain(name)
-            .and_then(|v| parse_unit_coord(v, object_bbox, reference, parent.1))
+            .and_then(|v| parse_unit_coord(v, object_bbox, reference, parent.2))
             .unwrap_or(if object_bbox {
                 default_bbox
             } else {
@@ -2355,7 +2822,7 @@ fn resolve_gradient(
 fn collect_clip_shapes(
     walk: &mut Walk<'_>,
     node: NodeId,
-    parent_style: (&Style, f32),
+    parent_style: (&Style, &SharedText, f32),
     frame: Frame,
     out: &mut Vec<(Rc<[Segment]>, Affine, bool)>,
 ) {
@@ -2371,7 +2838,8 @@ fn collect_clip_shapes(
         else {
             continue;
         };
-        let (style, font_size) = (walk.style_of)(child, parent_style.0, parent_style.1);
+        let (style, font_size) =
+            (walk.style_of)(child, parent_style.0, parent_style.1, parent_style.2);
         if style.display == Display::None || style.visibility != Visibility::Visible {
             continue;
         }
@@ -2403,7 +2871,8 @@ fn collect_clip_shapes(
                     .element(target)
                     .filter(|el| el.namespace == Namespace::Svg)
                 {
-                    let (t_style, t_font) = (walk.style_of)(target, &style, font_size);
+                    let use_text = parent_style.1.child(&style);
+                    let (t_style, t_font) = (walk.style_of)(target, &style, &use_text, font_size);
                     if t_style.display != Display::None && t_style.visibility == Visibility::Visible
                     {
                         let t_frame = Frame {
@@ -2415,24 +2884,35 @@ fn collect_clip_shapes(
                             ..use_frame
                         };
                         let t_tag = target_el.name.to_ascii_lowercase();
-                        let path = if t_tag == "text" {
-                            text_path(
-                                walk.document,
+                        if t_tag == "g" {
+                            let t_text = use_text.child(&t_style);
+                            collect_clip_shapes(
+                                walk,
                                 target,
-                                target_el,
-                                &t_style,
-                                t_font,
-                                t_frame.size,
-                            )
+                                (&t_style, &t_text, t_font),
+                                t_frame,
+                                out,
+                            );
                         } else {
-                            shape_path(target_el, t_frame.size, t_font)
-                        };
-                        if let Some(path) = path {
-                            out.push((
-                                path,
-                                t_frame.transform,
-                                t_style.svg.extras().clip_rule_even_odd,
-                            ));
+                            let path = if t_tag == "text" {
+                                text_path(
+                                    walk.document,
+                                    target,
+                                    target_el,
+                                    &t_style,
+                                    t_font,
+                                    t_frame.size,
+                                )
+                            } else {
+                                shape_path(target_el, t_frame.size, t_font).map(|(p, _)| p)
+                            };
+                            if let Some(path) = path {
+                                out.push((
+                                    path,
+                                    t_frame.transform,
+                                    t_style.svg.extras().clip_rule_even_odd,
+                                ));
+                            }
                         }
                     }
                 }
@@ -2450,7 +2930,7 @@ fn collect_clip_shapes(
                 child_frame.size,
             )
         } else {
-            shape_path(element, child_frame.size, font_size)
+            shape_path(element, child_frame.size, font_size).map(|(p, _)| p)
         };
         if let Some(path) = path {
             out.push((
@@ -2467,7 +2947,7 @@ fn build_clip_region(
     handle: u32,
     frame: Frame,
     local_bbox: Option<Extent>,
-    parent_style: (&Style, f32),
+    parent_style: (&Style, &SharedText, f32),
 ) -> Option<ClipRegion> {
     let id = ref_name(handle)?;
     note_reference_read();
@@ -2479,7 +2959,9 @@ fn build_clip_region(
         .document
         .element(clip_node)
         .filter(|el| el.namespace == Namespace::Svg && el.name.eq_ignore_ascii_case("clippath"))?;
-    let (clip_style, clip_font) = (walk.style_of)(clip_node, parent_style.0, parent_style.1);
+    let (clip_style, clip_font) =
+        (walk.style_of)(clip_node, parent_style.0, parent_style.1, parent_style.2);
+    let clip_text = parent_style.1.child(&clip_style);
     let object_bbox = svg_attr(clip_el, "clipPathUnits")
         .is_some_and(|u| u.trim().eq_ignore_ascii_case("objectBoundingBox"));
     let base_transform = if object_bbox {
@@ -2513,7 +2995,7 @@ fn build_clip_region(
     collect_clip_shapes(
         walk,
         clip_node,
-        (&clip_style, clip_font),
+        (&clip_style, &clip_text, clip_font),
         clip_frame,
         &mut shapes,
     );
@@ -2523,7 +3005,7 @@ fn build_clip_region(
             clip_style.svg.clip_path_url(),
             frame,
             local_bbox,
-            (&clip_style, clip_font),
+            (&clip_style, &clip_text, clip_font),
         )
         .map(Box::new)
     } else {
@@ -2581,7 +3063,7 @@ fn build_mask(
     handle: u32,
     frame: Frame,
     local_bbox: Option<Extent>,
-    parent_style: (&Style, f32),
+    parent_style: (&Style, &SharedText, f32),
     children: Vec<Item>,
 ) -> Option<Item> {
     let id = ref_name(handle)?;
@@ -2594,7 +3076,9 @@ fn build_mask(
         .document
         .element(mask_node)
         .filter(|el| el.namespace == Namespace::Svg && el.name.eq_ignore_ascii_case("mask"))?;
-    let (mask_style, mask_font) = (walk.style_of)(mask_node, parent_style.0, parent_style.1);
+    let (mask_style, mask_font) =
+        (walk.style_of)(mask_node, parent_style.0, parent_style.1, parent_style.2);
+    let mask_text = parent_style.1.child(&mask_style);
     let region = parse_box_region(mask_el, "maskUnits", frame, local_bbox, mask_font);
     let content_bbox = svg_attr(mask_el, "maskContentUnits")
         .is_some_and(|u| u.trim().eq_ignore_ascii_case("objectBoundingBox"));
@@ -2614,7 +3098,7 @@ fn build_mask(
     render_children(
         walk,
         mask_node,
-        (&mask_style, mask_font),
+        (&mask_style, &mask_text, mask_font),
         mask_frame,
         &mut mask_items,
     );
@@ -2709,7 +3193,7 @@ fn build_filter(
     handle: u32,
     frame: Frame,
     local_bbox: Option<Extent>,
-    parent_style: (&Style, f32),
+    parent_style: (&Style, &SharedText, f32),
 ) -> Option<BuiltFilter> {
     let id = ref_name(handle)?;
     note_reference_read();
@@ -2721,7 +3205,8 @@ fn build_filter(
         .document
         .element(filter_node)
         .filter(|el| el.namespace == Namespace::Svg && el.name.eq_ignore_ascii_case("filter"))?;
-    let (filter_style, filter_font) = (walk.style_of)(filter_node, parent_style.0, parent_style.1);
+    let (filter_style, filter_font) =
+        (walk.style_of)(filter_node, parent_style.0, parent_style.1, parent_style.2);
     let region = parse_box_region(filter_el, "filterUnits", frame, local_bbox, filter_font);
     let mut primitives = Vec::new();
     for child in walk.document.element_children(filter_node) {
@@ -2859,7 +3344,7 @@ pub(crate) fn rasterize(scene: &Scene, image: &mut Image, transform: Affine) {
 fn paint_items(items: &[Item], image: &mut Image, transform: Affine, fade: f32, layers: usize) {
     for item in items {
         match item {
-            Item::Shape(shape) => paint_shape(shape, image, transform, fade),
+            Item::Shape(shape) => paint_shape(shape, image, transform, fade, layers),
             Item::Group(opacity, children) if layers >= MAX_LAYERS => {
                 paint_items(children, image, transform, fade * opacity, layers);
             }
@@ -3342,6 +3827,53 @@ fn sample_gradient(gradient: &ResolvedGradient, device_to_grad: Affine, x: i32, 
     color.scale_alpha(gradient.opacity)
 }
 
+fn sample_tile_bilinear(tile: &Image, fx: f32, fy: f32) -> Color {
+    let w = tile.width as i32;
+    let h = tile.height as i32;
+    if w <= 0 || h <= 0 {
+        return Color::transparent();
+    }
+    let sx = fx - 0.5;
+    let sy = fy - 0.5;
+    let x0 = sx.floor() as i32;
+    let y0 = sy.floor() as i32;
+    let tx = sx - x0 as f32;
+    let ty = sy - y0 as f32;
+    let at = |ix: i32, iy: i32| -> [f32; 4] {
+        let wx = ix.rem_euclid(w) as u32;
+        let wy = iy.rem_euclid(h) as u32;
+        let c = tile.pixel(wx, wy);
+        let a = f32::from(c.alpha) / 255.0;
+        [
+            f32::from(c.red) * a,
+            f32::from(c.green) * a,
+            f32::from(c.blue) * a,
+            a,
+        ]
+    };
+    let c00 = at(x0, y0);
+    let c10 = at(x0 + 1, y0);
+    let c01 = at(x0, y0 + 1);
+    let c11 = at(x0 + 1, y0 + 1);
+    let w00 = (1.0 - tx) * (1.0 - ty);
+    let w10 = tx * (1.0 - ty);
+    let w01 = (1.0 - tx) * ty;
+    let w11 = tx * ty;
+    let a = (c00[3] * w00 + c10[3] * w10 + c01[3] * w01 + c11[3] * w11).clamp(0.0, 1.0);
+    if a <= 1e-6 {
+        return Color::transparent();
+    }
+    let r = (c00[0] * w00 + c10[0] * w10 + c01[0] * w01 + c11[0] * w11) / a;
+    let g = (c00[1] * w00 + c10[1] * w10 + c01[1] * w01 + c11[1] * w11) / a;
+    let b = (c00[2] * w00 + c10[2] * w10 + c01[2] * w01 + c11[2] * w11) / a;
+    Color {
+        red: r.round().clamp(0.0, 255.0) as u8,
+        green: g.round().clamp(0.0, 255.0) as u8,
+        blue: b.round().clamp(0.0, 255.0) as u8,
+        alpha: (a * 255.0).round().clamp(0.0, 255.0) as u8,
+    }
+}
+
 fn fill_edges_paint(
     image: &mut Image,
     edges: &[crate::font::Segment],
@@ -3349,6 +3881,7 @@ fn fill_edges_paint(
     paint: &FillPaint,
     shape_to_device: Affine,
     fade: f32,
+    layers: usize,
 ) {
     match paint {
         FillPaint::Solid(color) => fill_edges(image, edges, even_odd, color.scale_alpha(fade)),
@@ -3374,10 +3907,70 @@ fn fill_edges_paint(
                 }
             }
         }
+        FillPaint::Pattern(pattern) => {
+            if edges.is_empty()
+                || fade <= 0.0
+                || pattern.opacity <= 0.0
+                || pattern.width <= 0.0
+                || pattern.height <= 0.0
+                || layers >= MAX_LAYERS
+            {
+                return;
+            }
+            let pattern_to_device = multiply(shape_to_device, pattern.to_user);
+            let Some(device_to_pattern) = invert(pattern_to_device) else {
+                return;
+            };
+            let Some(cov) = edge_coverage(edges, even_odd, (image.width, image.height)) else {
+                return;
+            };
+            let sx_dev = pattern_to_device[0].hypot(pattern_to_device[1]).max(0.25);
+            let sy_dev = pattern_to_device[2].hypot(pattern_to_device[3]).max(0.25);
+            let tile_px_w = (pattern.width * sx_dev).ceil().clamp(1.0, 1024.0) as u32;
+            let tile_px_h = (pattern.height * sy_dev).ceil().clamp(1.0, 1024.0) as u32;
+            let scale_x = tile_px_w as f32 / pattern.width;
+            let scale_y = tile_px_h as f32 / pattern.height;
+            let mut tile = Image::new(tile_px_w, tile_px_h);
+            let tile_xform = multiply(
+                [scale_x, 0.0, 0.0, scale_y, 0.0, 0.0],
+                pattern.content_to_tile,
+            );
+            paint_items(&pattern.items, &mut tile, tile_xform, 1.0, layers + 1);
+            let axis_aligned_int = pattern_to_device[1].abs() < 1e-4
+                && pattern_to_device[2].abs() < 1e-4
+                && (pattern.width * sx_dev - tile_px_w as f32).abs() < 1e-3
+                && (pattern.height * sy_dev - tile_px_h as f32).abs() < 1e-3;
+            for (index, &value) in cov.values.iter().enumerate() {
+                if value == 0 {
+                    continue;
+                }
+                let x = cov.left + (index % cov.width) as i32;
+                let y = cov.top + (index / cov.width) as i32;
+                let (ux, uy) = map(device_to_pattern, (x as f32 + 0.5, y as f32 + 0.5));
+                let tx = (ux - pattern.x).rem_euclid(pattern.width);
+                let ty = (uy - pattern.y).rem_euclid(pattern.height);
+                let fx = tx * scale_x;
+                let fy = ty * scale_y;
+                let color = if axis_aligned_int {
+                    let ix = (fx.floor() as u32).min(tile_px_w - 1);
+                    let iy = (fy.floor() as u32).min(tile_px_h - 1);
+                    tile.pixel(ix, iy)
+                } else {
+                    sample_tile_bilinear(&tile, fx, fy)
+                };
+                if color.alpha > 0 {
+                    image.blend_pixel(
+                        x,
+                        y,
+                        color.scale_alpha(pattern.opacity * fade * f32::from(value) / 255.0),
+                    );
+                }
+            }
+        }
     }
 }
 
-fn paint_shape(shape: &Shape, image: &mut Image, transform: Affine, fade: f32) {
+fn paint_shape(shape: &Shape, image: &mut Image, transform: Affine, fade: f32, layers: usize) {
     let matrix = multiply(transform, shape.transform);
     let subpaths = flatten(&shape.path, matrix);
     if let Some((paint, even_odd)) = &shape.fill {
@@ -3387,7 +3980,7 @@ fn paint_shape(shape: &Shape, image: &mut Image, transform: Affine, fade: f32) {
             let next = device.clone().cycle().skip(1);
             edges.extend(device.zip(next));
         }
-        fill_edges_paint(image, &edges, *even_odd, paint, matrix, fade);
+        fill_edges_paint(image, &edges, *even_odd, paint, matrix, fade, layers);
     }
     if let Some(stroke) = &shape.stroke {
         let scale_of = |matrix: Affine| matrix[0].hypot(matrix[1]).max(matrix[2].hypot(matrix[3]));
@@ -3433,7 +4026,7 @@ fn paint_shape(shape: &Shape, image: &mut Image, transform: Affine, fade: f32) {
                 .collect::<Vec<_>>();
             crate::font::push_polygon(&mut edges, &device);
         }
-        fill_edges_paint(image, &edges, false, &stroke.paint, matrix, fade);
+        fill_edges_paint(image, &edges, false, &stroke.paint, matrix, fade, layers);
     }
 }
 

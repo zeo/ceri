@@ -1,6 +1,9 @@
 // self-contained wpt-style css and dom conformance suite exercising the public engine pipeline
 
-use ceri_engine::{Browser, Canvas, EngineHost, InputEvent, ResourceBundle, Size};
+use ceri_engine::{
+    Browser, Canvas, Document, EngineHost, InputEvent, LayoutDocument, ResourceBundle, Size,
+    Stylesheet, layout,
+};
 use std::sync::Arc;
 
 const VIEWPORT: Size = Size {
@@ -2741,5 +2744,828 @@ mod css_anchor_positioning {
             text_of(&mut host, "out"),
             "vt:160,0,30,40;combo:100,230,80,30"
         );
+    }
+}
+
+mod css_multicol_and_paged_media {
+    use super::*;
+
+    fn rects_script(ids: &[&str]) -> String {
+        let list = ids
+            .iter()
+            .map(|id| format!("\"{id}\""))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            r#"<div id="out"></div><script>
+            const ids = [{list}];
+            document.getElementById("out").textContent = ids.map(id => {{
+                const r = document.getElementById(id).getBoundingClientRect();
+                return id + ":" + [r.x, r.y, r.width, r.height].map(Math.round).join(",");
+            }}).join(";");
+        </script>"#
+        )
+    }
+
+    #[test]
+    fn multicol_column_count_width_gap_and_shorthand_pseudo_algorithm() {
+        let html = format!(
+            r#"<!doctype html><html><head><style>
+            * {{ margin: 0; padding: 0; box-sizing: border-box; }}
+            #mc_count {{ width: 320px; column-count: 3; column-gap: 10px; }}
+            #mc_width {{ width: 320px; column-width: 100px; column-gap: 10px; }}
+            #mc_both {{ width: 320px; columns: 150px 4; column-gap: 20px; }}
+            #mc_norm {{ width: 216px; font-size: 16px; columns: 2; }}
+            .cell {{ height: 20px; }}
+        </style></head><body>
+            <div id="mc_count">
+                <div id="c1" class="cell"></div>
+                <div id="c2" class="cell"></div>
+                <div id="c3" class="cell"></div>
+            </div>
+            <div id="mc_width">
+                <div id="w1" class="cell"></div>
+                <div id="w2" class="cell"></div>
+                <div id="w3" class="cell"></div>
+            </div>
+            <div id="mc_both">
+                <div id="b1" class="cell"></div>
+                <div id="b2" class="cell"></div>
+            </div>
+            <div id="mc_norm">
+                <div id="n1" class="cell"></div>
+                <div id="n2" class="cell"></div>
+            </div>
+            <div id="sup"></div>
+            {}
+            <script>
+                document.getElementById("sup").textContent = [
+                    CSS.supports("column-count", "3"),
+                    CSS.supports("column-width", "120px"),
+                    CSS.supports("columns", "150px 3"),
+                    CSS.supports("column-rule", "2px dashed red"),
+                    CSS.supports("column-span", "all"),
+                    CSS.supports("column-fill", "balance"),
+                    CSS.supports("break-inside", "avoid"),
+                    CSS.supports("break-before", "page"),
+                    CSS.supports("column-count", "0")
+                ].join(",");
+            </script>
+        </body></html>"#,
+            rects_script(&["c1", "c2", "c3", "w1", "w2", "w3", "b1", "b2", "n1", "n2"])
+        );
+
+        let mut host = open_host(&html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // mc_count: 320px, 3 cols, 10px gap -> col_w = 100, xs = 0, 110, 220
+        // mc_width: floor((320+10)/(100+10)) = 3 cols -> col_w = 100
+        // mc_both: min(4, floor((320+20)/(150+20))) = 2 cols -> col_w = 150, xs = 0, 170
+        // mc_norm: column-gap normal = 1em = 16px -> col_w = 100, xs = 0, 116
+        assert_eq!(
+            text_of(&mut host, "out"),
+            "c1:0,0,100,20;c2:110,0,100,20;c3:220,0,100,20;w1:0,20,100,20;w2:110,20,100,20;w3:220,20,100,20;b1:0,40,150,20;b2:170,40,150,20;n1:0,60,100,20;n2:116,60,100,20"
+        );
+        assert_eq!(
+            text_of(&mut host, "sup"),
+            "true,true,true,true,true,true,true,true,false"
+        );
+    }
+
+    #[test]
+    fn multicol_balanced_fill_vs_auto_fill_and_line_splitting() {
+        let html = format!(
+            r#"<!doctype html><html><head><style>
+            * {{ margin: 0; padding: 0; box-sizing: border-box; }}
+            #bal {{ width: 220px; column-count: 2; column-gap: 20px; column-fill: balance; }}
+            #bal .row {{ height: 20px; }}
+            #auto {{ width: 220px; height: 60px; column-count: 2; column-gap: 20px; column-fill: auto; }}
+            #auto .row {{ height: 20px; }}
+            #prose {{ width: 220px; column-count: 2; column-gap: 20px; font-size: 16px; line-height: 20px; }}
+        </style></head><body>
+            <div id="bal">
+                <div id="ba1" class="row"></div>
+                <div id="ba2" class="row"></div>
+                <div id="ba3" class="row"></div>
+                <div id="ba4" class="row"></div>
+            </div>
+            <div id="auto">
+                <div id="au1" class="row"></div>
+                <div id="au2" class="row"></div>
+                <div id="au3" class="row"></div>
+                <div id="au4" class="row"></div>
+            </div>
+            <div id="prose">
+                <p id="p1">alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma</p>
+            </div>
+            {}
+            <div id="rects"></div>
+            <script>
+                const p = document.getElementById("p1");
+                const rs = p.getClientRects();
+                const xs = Array.from(rs).map(r => Math.round(r.x));
+                document.getElementById("rects").textContent = rs.length + ":" + xs.join(",");
+            </script>
+        </body></html>"#,
+            rects_script(&[
+                "bal", "ba1", "ba2", "ba3", "ba4", "au1", "au2", "au3", "au4"
+            ])
+        );
+
+        let mut host = open_host(&html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // balanced: 4x20px across 2 cols -> 2 per col, container height 40
+        // auto (height 60): fills col 0 with 3x20=60, spills 4th item to col 1 at x=120, y=40
+        assert_eq!(
+            text_of(&mut host, "out"),
+            "bal:0,0,220,40;ba1:0,0,100,20;ba2:0,20,100,20;ba3:120,0,100,20;ba4:120,20,100,20;au1:0,40,100,20;au2:0,60,100,20;au3:0,80,100,20;au4:120,40,100,20"
+        );
+        // multi-line paragraph splits across col 0 (x=0) and col 1 (x=120)
+        assert_eq!(text_of(&mut host, "rects"), "2:0,120");
+    }
+
+    #[test]
+    fn multicol_column_span_all_and_column_rule_pixels() {
+        let html = format!(
+            r#"<!doctype html><html><head><style>
+            * {{ margin: 0; padding: 0; box-sizing: border-box; }}
+            body {{ background: #ffffff; }}
+            #mc {{
+                width: 220px;
+                column-count: 2;
+                column-gap: 20px;
+                column-rule: 4px solid #ff0000;
+            }}
+            .item {{ height: 30px; background: #0000ff; }}
+            #span {{ column-span: all; height: 24px; background: #00ff00; }}
+        </style></head><body>
+            <div id="mc">
+                <div id="t1" class="item"></div>
+                <div id="t2" class="item"></div>
+                <div id="span"></div>
+                <div id="b1" class="item"></div>
+                <div id="b2" class="item"></div>
+            </div>
+            {}
+        </body></html>"#,
+            rects_script(&["mc", "t1", "t2", "span", "b1", "b2"])
+        );
+
+        let mut host = open_host(&html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+        assert_eq!(
+            text_of(&mut host, "out"),
+            "mc:0,0,220,84;t1:0,0,100,30;t2:120,0,100,30;span:0,30,220,24;b1:0,54,100,30;b2:120,54,100,30"
+        );
+        // gap is x=100..120, centered 4px red rule spans x=108..112
+        // rule paints in top segment (y=15) and bottom segment (y=68), not across green spanner (y=42)
+        assert_eq!(&pixel_at(&canvas, 110, 15)[..3], &[255, 0, 0]);
+        assert_eq!(&pixel_at(&canvas, 104, 15)[..3], &[255, 255, 255]);
+        assert_eq!(&pixel_at(&canvas, 110, 42)[..3], &[0, 255, 0]);
+        assert_eq!(&pixel_at(&canvas, 110, 68)[..3], &[255, 0, 0]);
+    }
+
+    #[test]
+    fn multicol_fragmentation_break_inside_before_and_after() {
+        let html = format!(
+            r#"<!doctype html><html><head><style>
+            * {{ margin: 0; padding: 0; box-sizing: border-box; }}
+            #mc1 {{ width: 220px; column-count: 2; column-gap: 20px; }}
+            #a {{ height: 20px; }}
+            #b {{ height: 20px; break-before: column; }}
+            #c {{ height: 20px; }}
+            #mc2 {{ width: 220px; column-count: 2; column-gap: 20px; font-size: 16px; line-height: 20px; }}
+            #lead {{ height: 40px; }}
+            #card {{ break-inside: avoid; }}
+            #mc3 {{ width: 220px; height: 50px; column-count: 2; column-gap: 20px; column-fill: auto; }}
+            #filler {{ height: 25px; }}
+            #heading {{ height: 20px; break-after: avoid; }}
+            #body {{ height: 20px; }}
+        </style></head><body>
+            <div id="mc1">
+                <div id="a"></div>
+                <div id="b"></div>
+                <div id="c"></div>
+            </div>
+            <div id="mc2">
+                <div id="lead"></div>
+                <p id="card">one two three four five six seven eight nine ten eleven twelve</p>
+            </div>
+            <div id="mc3">
+                <div id="filler"></div>
+                <div id="heading"></div>
+                <div id="body"></div>
+            </div>
+            {}
+            <div id="card_count"></div>
+            <script>
+                document.getElementById("card_count").textContent = String(
+                    document.getElementById("card").getClientRects().length
+                );
+            </script>
+        </body></html>"#,
+            rects_script(&["a", "b", "c", "lead", "card", "heading", "body"])
+        );
+
+        let mut host = open_host(&html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // mc1: break-before: column sends b and c to col 1 (x=120)
+        // mc2: card has break-inside: avoid so it stays whole in col 1 (1 client rect, x=120)
+        // mc3: heading (20) + body (20) won't fit after filler (25) inside 50px height, break-after: avoid moves both to col 1 (x=120)
+        assert_eq!(text_of(&mut host, "card_count"), "1");
+        let out = text_of(&mut host, "out");
+        assert!(
+            out.contains("a:0,0,100,20;b:120,0,100,20;c:120,20,100,20"),
+            "{out}"
+        );
+        assert!(out.contains("card:120,40,100,"), "{out}");
+        assert!(
+            out.contains("heading:120,") && out.contains("body:120,"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn paged_media_at_page_size_margins_first_and_left_right() {
+        let css = r#"
+            @page { size: A4; margin: 20mm; background: #ffffff; }
+            @page :first { margin: 0px; }
+            @page :left { margin-left: 30px; margin-right: 10px; }
+            @page :right { margin-left: 10px; margin-right: 30px; }
+            @media print {
+                .screen-only { display: none; }
+                .box { height: 200px; background: #00aa44; }
+            }
+            @media screen {
+                .box { height: 10px; }
+            }
+        "#;
+        let sheet = Stylesheet::parse(css).expect("stylesheet should parse");
+        let fallback = Size {
+            width: 500.0,
+            height: 700.0,
+        };
+        let (s0, m0) = sheet.page_geometry(0, fallback);
+        let (s1, m1) = sheet.page_geometry(1, fallback);
+        let (s2, m2) = sheet.page_geometry(2, fallback);
+        // a4 = 210mm x 297mm at 96dpi
+        let expected_w = 210.0 * 96.0 / 25.4;
+        let expected_h = 297.0 * 96.0 / 25.4;
+        assert!((s0.width - expected_w).abs() < 0.2, "{s0:?}");
+        assert!((s0.height - expected_h).abs() < 0.2, "{s0:?}");
+        assert_eq!(s0, s1);
+        assert_eq!(s1, s2);
+        // page 0 matches :first (higher specificity than :right) -> margin 0 on all sides
+        assert_eq!(m0, [0.0, 0.0, 0.0, 0.0]);
+        // page 1 is :left (margin-left 30, margin-right 10), page 2 is :right (margin-left 10, margin-right 30)
+        assert!(
+            (m1[3] - 30.0).abs() < 0.1 && (m1[1] - 10.0).abs() < 0.1,
+            "{m1:?}"
+        );
+        assert!(
+            (m2[3] - 10.0).abs() < 0.1 && (m2[1] - 30.0).abs() < 0.1,
+            "{m2:?}"
+        );
+
+        // verify letter landscape and pixel-rendered page margins under paginate()
+        let doc = Document::parse(
+            r#"<!doctype html><html><body>
+                <div class="screen-only" style="height:500px">hidden in print</div>
+                <div class="box"></div>
+            </body></html>"#,
+        )
+        .expect("doc");
+        let print_sheet = Stylesheet::parse(
+            r#"
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            @media print {
+                @page { size: 200px 160px; margin: 20px; background: #ffffff; }
+                @page :first { margin-top: 30px; }
+                .screen-only { display: none; }
+                .box { width: 160px; height: 100px; background: #ff0000; }
+            }
+            "#,
+        )
+        .expect("print sheet");
+        let pages = LayoutDocument::paginate(&doc, &print_sheet, fallback);
+        assert_eq!(pages.len(), 1);
+        assert_eq!(
+            pages[0].viewport,
+            Size {
+                width: 200.0,
+                height: 160.0
+            }
+        );
+        let canvas = pages[0].paint();
+        // top 30px margin is white, content starts at (20, 30) in red
+        assert_eq!(&pixel_at(&canvas, 50, 10)[..3], &[255, 255, 255]);
+        assert_eq!(&pixel_at(&canvas, 10, 50)[..3], &[255, 255, 255]);
+        assert_eq!(&pixel_at(&canvas, 50, 50)[..3], &[255, 0, 0]);
+    }
+
+    #[test]
+    fn paged_media_fragmentation_break_inside_avoid_and_forced_breaks() {
+        let doc = Document::parse(
+            r#"<!doctype html><html><body>
+                <div id="p1" class="block"></div>
+                <div id="avoid" class="tall-avoid"></div>
+                <div id="chap" class="chapter"></div>
+                <div id="named" class="wide"></div>
+            </body></html>"#,
+        )
+        .expect("doc");
+        let sheet = Stylesheet::parse(
+            r#"
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            @page { size: 200px 120px; margin: 10px; background: #ffffff; }
+            @page wide { size: 300px 120px; margin: 10px; background: #eeeeee; }
+            .block { width: 180px; height: 60px; background: #ff0000; }
+            .tall-avoid { width: 180px; height: 70px; background: #0000ff; break-inside: avoid; }
+            .chapter { width: 180px; height: 40px; background: #00aa00; break-before: page; }
+            .wide { width: 180px; height: 40px; background: #aa00aa; page: wide; }
+            "#,
+        )
+        .expect("sheet");
+        let pages = LayoutDocument::paginate(
+            &doc,
+            &sheet,
+            Size {
+                width: 200.0,
+                height: 120.0,
+            },
+        );
+        // page 0: #p1 (60px) fits in 100px content area; #avoid (70px, break-inside: avoid) moves to page 1
+        // page 1: #avoid (70px); #chap has break-before: page -> moves to page 2
+        // page 2: #chap (40px); #named switches to named page "wide" -> moves to page 3 (300x120)
+        assert_eq!(pages.len(), 4);
+        assert_eq!(
+            pages[0].viewport,
+            Size {
+                width: 200.0,
+                height: 120.0
+            }
+        );
+        assert_eq!(
+            pages[3].viewport,
+            Size {
+                width: 300.0,
+                height: 120.0
+            }
+        );
+
+        let c0 = pages[0].paint();
+        let c1 = pages[1].paint();
+        let c2 = pages[2].paint();
+        let c3 = pages[3].paint();
+        assert_eq!(&pixel_at(&c0, 50, 30)[..3], &[255, 0, 0]);
+        assert_eq!(&pixel_at(&c0, 50, 85)[..3], &[255, 255, 255]);
+        assert_eq!(&pixel_at(&c1, 50, 30)[..3], &[0, 0, 255]);
+        assert_eq!(&pixel_at(&c2, 50, 30)[..3], &[0, 170, 0]);
+        assert_eq!(&pixel_at(&c3, 50, 30)[..3], &[170, 0, 170]);
+        assert_eq!(&pixel_at(&c3, 250, 30)[..3], &[238, 238, 238]);
+    }
+}
+
+mod css_counter_style_and_markers {
+    use super::*;
+
+    fn collect_marker_texts(layout_box: &ceri_engine::LayoutDocument) -> Vec<String> {
+        fn walk(b: &ceri_engine::LayoutDocument, out: &mut Vec<String>) {
+            let mut stack = vec![&b.root];
+            while let Some(cur) = stack.pop() {
+                if cur.tag == "::marker" {
+                    let s: String = cur.text.iter().map(|r| r.text.as_str()).collect();
+                    out.push(s);
+                }
+                for child in cur.children.iter().rev() {
+                    stack.push(child);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(layout_box, &mut out);
+        out
+    }
+
+    #[test]
+    fn counter_style_systems_cyclic_numeric_alphabetic_symbolic_additive_fixed() {
+        let css = r#"
+            @counter-style cyc { system: cyclic; symbols: "A" "B"; suffix: ": "; }
+            @counter-style num { system: numeric; symbols: "0" "1" "2"; suffix: "."; }
+            @counter-style alp { system: alphabetic; symbols: "x" "y"; suffix: ") "; }
+            @counter-style sym { system: symbolic; symbols: "*" "+"; suffix: " "; }
+            @counter-style add { system: additive; additive-symbols: 5 "V", 4 "IV", 1 "I"; suffix: ". "; }
+            @counter-style fix { system: fixed 2; symbols: "two" "three"; fallback: decimal; suffix: "! "; }
+            .cyc { list-style-type: cyc; }
+            .num { list-style-type: num; }
+            .alp { list-style-type: alp; }
+            .sym { list-style-type: sym; }
+            .add { list-style-type: add; }
+            .fix { list-style-type: fix; }
+        "#;
+        let doc = Document::parse(
+            r#"<!doctype html><html><body>
+                <ol class="cyc"><li>1</li><li>2</li><li>3</li></ol>
+                <ol class="num"><li>1</li><li>2</li><li>3</li><li>4</li></ol>
+                <ol class="alp"><li>1</li><li>2</li><li>3</li><li>4</li></ol>
+                <ol class="sym"><li>1</li><li>2</li><li>3</li><li>4</li></ol>
+                <ol class="add"><li value="1">1</li><li value="4">4</li><li value="6">6</li></ol>
+                <ol class="fix"><li value="1">1</li><li value="2">2</li><li value="3">3</li><li value="4">4</li></ol>
+            </body></html>"#,
+        )
+        .expect("doc");
+        let sheet = Stylesheet::parse(css).expect("sheet");
+        let laid = layout(&doc, &sheet, VIEWPORT);
+        let markers = collect_marker_texts(&laid);
+        assert_eq!(
+            markers,
+            vec![
+                // cyclic
+                "A: ", "B: ", "A: ", // numeric base-3: 1, 2, 10, 11
+                "1.", "2.", "10.", "11.", // alphabetic base-2: x, y, xx, xy
+                "x) ", "y) ", "xx) ", "xy) ", // symbolic: *, +, **, ++
+                "* ", "+ ", "** ", "++ ", // additive: I, IV, VI
+                "I. ", "IV. ", "VI. ",
+                // fixed starting at 2: 1 falls back to decimal ("1. "), 2->"two! ", 3->"three! ", 4->"4. "
+                "1. ", "two! ", "three! ", "4. ",
+            ]
+        );
+    }
+
+    #[test]
+    fn counter_style_extends_pad_negative_range_fallback_and_affixes() {
+        let css = r#"
+            @counter-style base-hex {
+                system: numeric;
+                symbols: "0" "1" "2" "3" "4" "5" "6" "7" "8" "9" "a" "b" "c" "d" "e" "f";
+                prefix: "0x";
+                suffix: " ";
+            }
+            @counter-style padded-hex {
+                system: extends base-hex;
+                pad: 3 "0";
+                negative: "(" ")";
+                range: -15 20;
+                fallback: upper-roman;
+            }
+            @counter-style star-bullet {
+                system: cyclic;
+                symbols: "\2605";
+                suffix: " ";
+            }
+            .hex { list-style-type: padded-hex; }
+            .star { list-style-type: star-bullet; }
+            .lit { list-style-type: "-> "; }
+        "#;
+        let doc = Document::parse(
+            r#"<!doctype html><html><body>
+                <ol class="hex">
+                    <li value="-5">a</li>
+                    <li value="10">b</li>
+                    <li value="25">c</li>
+                </ol>
+                <ul class="star"><li>s</li></ul>
+                <ul class="lit"><li>l</li></ul>
+            </body></html>"#,
+        )
+        .expect("doc");
+        let sheet = Stylesheet::parse(css).expect("sheet");
+        let laid = layout(&doc, &sheet, VIEWPORT);
+        let markers = collect_marker_texts(&laid);
+        assert_eq!(
+            markers,
+            vec![
+                // -5 with negative "(" ")" (len 2) + "5" (len 1) = len 3 >= pad 3 -> "0x(5) "
+                "0x(5) ",
+                // 10 -> "a", padded to 3 -> "00a" -> "0x00a "
+                "0x00a ",
+                // 25 outside range -15..20 -> fallback upper-roman -> "XXV. "
+                "XXV. ",
+                // hex escape \2605 -> star
+                "\u{2605} ",
+                // literal string list-style-type
+                "-> ",
+            ]
+        );
+    }
+
+    #[test]
+    fn marker_pseudo_element_full_styling_and_content_override() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            body { background: #ffffff; padding-left: 60px; font-size: 16px; }
+            ul { list-style-type: square; }
+            #styled::marker {
+                content: "ITEM ";
+                color: #ff0000;
+                font-size: 24px;
+                font-weight: 700;
+                text-transform: lowercase;
+            }
+            #hidden::marker { content: none; }
+            #inside { list-style-position: inside; list-style-type: decimal; }
+            #inside::marker { color: #0000ff; font-size: 20px; }
+        </style></head><body>
+            <ul>
+                <li id="styled">first</li>
+                <li id="hidden">second</li>
+                <li id="inside">third</li>
+            </ul>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+        let doc = host.browser().document().expect("doc");
+        let doc_ref = doc.borrow();
+        let sheet = Stylesheet::parse(
+            r#"
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            body { background: #ffffff; padding-left: 60px; font-size: 16px; }
+            ul { list-style-type: square; }
+            #styled::marker {
+                content: "ITEM ";
+                color: #ff0000;
+                font-size: 24px;
+                font-weight: 700;
+                text-transform: lowercase;
+            }
+            #hidden::marker { content: none; }
+            #inside { list-style-position: inside; list-style-type: decimal; }
+            #inside::marker { color: #0000ff; font-size: 20px; }
+            "#,
+        )
+        .expect("sheet");
+        let laid = layout(&doc_ref, &sheet, VIEWPORT);
+        let styled_node = doc_ref.find_element_by_id("styled").expect("styled");
+        let hidden_node = doc_ref.find_element_by_id("hidden").expect("hidden");
+
+        // collect markers by owner node
+        let mut styled_marker = None;
+        let mut hidden_has_marker = false;
+        let mut stack = vec![&laid.root];
+        while let Some(b) = stack.pop() {
+            if b.tag == "::marker" {
+                if b.node == styled_node {
+                    styled_marker = Some(b);
+                }
+                if b.node == hidden_node {
+                    hidden_has_marker = true;
+                }
+            }
+            for c in &b.children {
+                stack.push(c);
+            }
+        }
+        let m = styled_marker.expect("styled marker box");
+        assert_eq!(m.text[0].text, "item ");
+        assert_eq!(m.text[0].font_size, 24.0);
+        assert_eq!(m.text[0].color.red, 255);
+        assert_eq!(m.text[0].color.green, 0);
+        assert!(!hidden_has_marker, "content: none must suppress ::marker");
+
+        // verify red pixels actually rendered in the outside marker area (x < 60, y < 30)
+        let has_red = (0..60).any(|x| {
+            (0..30).any(|y| {
+                let p = pixel_at(&canvas, x, y);
+                p[0] > 180 && p[1] < 80 && p[2] < 80
+            })
+        });
+        assert!(has_red, "styled red ::marker should paint pixels");
+    }
+
+    #[test]
+    fn css_counters_reset_increment_set_nested_counters_and_marker() {
+        let css = r#"
+            @counter-style paren-alpha {
+                system: extends upper-alpha;
+                suffix: ") ";
+            }
+            .sec { counter-reset: s; }
+            .item { counter-increment: s; }
+            .item::before { content: counters(s, ".") ": "; }
+            .jump { counter-set: s 10; counter-increment: s 2; }
+            .jump::before { content: counter(s, lower-roman); }
+            ol.custom li::marker { content: "[" counter(list-item, paren-alpha) "]"; }
+        "#;
+        let doc = Document::parse(
+            r#"<!doctype html><html><body>
+                <div class="sec">
+                    <div id="a" class="item">x
+                        <div class="sec">
+                            <div id="a1" class="item">x</div>
+                            <div id="a2" class="item">x</div>
+                        </div>
+                    </div>
+                    <div id="b" class="item">x</div>
+                    <div id="c" class="jump"></div>
+                </div>
+                <ol class="custom"><li>one</li><li>two</li></ol>
+            </body></html>"#,
+        )
+        .expect("doc");
+        let sheet = Stylesheet::parse(css).expect("sheet");
+        let laid = layout(&doc, &sheet, VIEWPORT);
+
+        let ids = ["a", "a1", "a2", "b", "c"];
+        let mut by_node = std::collections::HashMap::new();
+        let mut marker_texts = Vec::new();
+        let mut stack = vec![&laid.root];
+        while let Some(b) = stack.pop() {
+            if b.tag == "::marker" {
+                marker_texts.push(b.text.iter().map(|r| r.text.as_str()).collect::<String>());
+            } else if !b.text.is_empty() && !b.tag.starts_with("::") {
+                by_node
+                    .entry(b.node)
+                    .or_insert_with(String::new)
+                    .push_str(&b.text.iter().map(|r| r.text.as_str()).collect::<String>());
+            }
+            for c in b.children.iter().rev() {
+                stack.push(c);
+            }
+        }
+        let before_texts: Vec<String> = ids
+            .iter()
+            .map(|id| {
+                let n = doc.find_element_by_id(id).expect("item node");
+                by_node.get(&n).cloned().unwrap_or_default()
+            })
+            .collect();
+        // outer s=1, inner nested s=1..2 -> "1.1: x", "1.2: x", back to outer s=2, jump set 10 + inc 2 = 12 ("xii")
+        assert_eq!(
+            before_texts,
+            vec!["1: x", "1.1: x", "1.2: x", "2: x", "xii"]
+        );
+        // counter() omits @counter-style prefix/suffix per css counter styles level 3
+        assert_eq!(marker_texts, vec!["[A]", "[B]"]);
+    }
+}
+
+mod svg_pattern_and_use {
+    use super::*;
+
+    #[test]
+    fn svg_pattern_user_space_and_object_bounding_box_tiling() {
+        let html = r##"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            svg { display: block; }
+        </style></head><body>
+            <svg width="200" height="100" viewBox="0 0 200 100">
+                <defs>
+                    <pattern id="checker" patternUnits="userSpaceOnUse" width="20" height="20">
+                        <rect x="0" y="0" width="20" height="20" fill="#ffffff"/>
+                        <rect x="0" y="0" width="10" height="10" fill="#ff0000"/>
+                        <rect x="10" y="10" width="10" height="10" fill="#0000ff"/>
+                    </pattern>
+                    <pattern id="obb" patternUnits="objectBoundingBox" patternContentUnits="objectBoundingBox" width="0.5" height="0.5">
+                        <rect x="0" y="0" width="0.5" height="0.5" fill="#00ff00"/>
+                        <rect x="0" y="0" width="0.25" height="0.25" fill="#ff00ff"/>
+                    </pattern>
+                </defs>
+                <rect x="0" y="0" width="80" height="80" fill="url(#checker)"/>
+                <rect x="100" y="0" width="80" height="80" fill="url(#obb)"/>
+                <rect x="0" y="88" width="80" height="4" fill="none" stroke="url(#checker)" stroke-width="8"/>
+            </svg>
+        </body></html>"##;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+        // userSpaceOnUse 20x20 checker across (0..80, 0..80)
+        assert_eq!(&pixel_at(&canvas, 5, 5)[..3], &[255, 0, 0]);
+        assert_eq!(&pixel_at(&canvas, 15, 5)[..3], &[255, 255, 255]);
+        assert_eq!(&pixel_at(&canvas, 15, 15)[..3], &[0, 0, 255]);
+        // repeated tile at (40..60, 40..60)
+        assert_eq!(&pixel_at(&canvas, 45, 45)[..3], &[255, 0, 0]);
+        assert_eq!(&pixel_at(&canvas, 55, 55)[..3], &[0, 0, 255]);
+        // objectBoundingBox 0.5x0.5 on 80x80 at x=100 -> 40x40 tiles with 20x20 magenta top-left, green rest
+        assert_eq!(&pixel_at(&canvas, 105, 5)[..3], &[255, 0, 255]);
+        assert_eq!(&pixel_at(&canvas, 125, 5)[..3], &[0, 255, 0]);
+        assert_eq!(&pixel_at(&canvas, 145, 45)[..3], &[255, 0, 255]);
+        assert_eq!(&pixel_at(&canvas, 165, 45)[..3], &[0, 255, 0]);
+        // stroke with url(#checker) at y=88 (mod 20 = 8 -> red in x=0..10, white in x=10..20)
+        assert_eq!(&pixel_at(&canvas, 5, 88)[..3], &[255, 0, 0]);
+    }
+
+    #[test]
+    fn svg_pattern_viewbox_transform_and_href_template_inheritance() {
+        let html = r##"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            svg { display: block; }
+        </style></head><body>
+            <svg width="200" height="100" viewBox="0 0 200 100">
+                <defs>
+                    <pattern id="base" patternUnits="userSpaceOnUse" width="20" height="20" viewBox="0 0 10 10">
+                        <rect x="0" y="0" width="10" height="10" fill="#0000ff"/>
+                        <rect x="0" y="0" width="5" height="10" fill="#ff0000"/>
+                    </pattern>
+                    <pattern id="derived" href="#base" patternTransform="rotate(90)"/>
+                    <pattern id="selfref" patternUnits="userSpaceOnUse" width="20" height="20">
+                        <rect x="0" y="0" width="20" height="20" fill="url(#selfref) #00ff00"/>
+                    </pattern>
+                </defs>
+                <rect x="0" y="0" width="60" height="60" fill="url(#base)"/>
+                <rect x="80" y="0" width="60" height="60" fill="url(#derived)"/>
+                <rect x="150" y="0" width="40" height="40" fill="url(#selfref)"/>
+            </svg>
+        </body></html>"##;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+        // base: viewBox 0 0 10 10 mapped to 20x20 -> left half (0..10) red, right half (10..20) blue
+        assert_eq!(&pixel_at(&canvas, 5, 10)[..3], &[255, 0, 0]);
+        assert_eq!(&pixel_at(&canvas, 15, 10)[..3], &[0, 0, 255]);
+        assert_eq!(&pixel_at(&canvas, 25, 10)[..3], &[255, 0, 0]);
+        // derived inherits children & viewBox from #base and rotates 90 deg -> horizontal bands (top 0..10 red, bottom 10..20 blue)
+        assert_eq!(&pixel_at(&canvas, 90, 5)[..3], &[255, 0, 0]);
+        assert_eq!(&pixel_at(&canvas, 90, 15)[..3], &[0, 0, 255]);
+        // selfref terminates without recursing infinitely and uses fallback #00ff00 inside the tile
+        assert_eq!(&pixel_at(&canvas, 160, 10)[..3], &[0, 255, 0]);
+    }
+
+    #[test]
+    fn svg_use_symbol_viewbox_sizing_overflow_and_effects() {
+        let html = r##"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            svg { display: block; }
+        </style></head><body>
+            <svg width="200" height="100" viewBox="0 0 200 100">
+                <defs>
+                    <symbol id="badge" viewBox="0 0 20 10" overflow="hidden">
+                        <rect x="0" y="0" width="20" height="10" fill="#ff0000"/>
+                        <rect x="10" y="0" width="20" height="10" fill="#0000ff"/>
+                    </symbol>
+                    <symbol id="faded" viewBox="0 0 10 10" opacity="0.5">
+                        <rect x="0" y="0" width="10" height="10" fill="#000000"/>
+                    </symbol>
+                </defs>
+                <use id="u1" href="#badge" x="10" y="10" width="80" height="40"/>
+                <use id="u2" href="#faded" x="120" y="10" width="40" height="40"/>
+            </svg>
+            <div id="out"></div>
+            <script>
+                const b = document.getElementById("u1").getBBox();
+                document.getElementById("out").textContent = [b.x, b.y, b.width, b.height].map(Math.round).join(",");
+            </script>
+        </body></html>"##;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+        // u1: badge 20x10 scaled 4x into (10,10,80,40): left half red, right half blue, clipped at x=90 by overflow:hidden
+        assert_eq!(&pixel_at(&canvas, 30, 30)[..3], &[255, 0, 0]);
+        assert_eq!(&pixel_at(&canvas, 70, 30)[..3], &[0, 0, 255]);
+        assert_eq!(&pixel_at(&canvas, 95, 30)[..3], &[255, 255, 255]);
+        // u2: symbol opacity 0.5 black over white -> mid grey ~128
+        let grey = pixel_at(&canvas, 140, 30);
+        assert!(
+            (120..=136).contains(&grey[0]),
+            "expected ~128 grey, got {grey:?}"
+        );
+        // getBBox on <use> reports its expanded geometry
+        assert_eq!(text_of(&mut host, "out"), "10,10,120,40");
+    }
+
+    #[test]
+    fn svg_use_style_inheritance_currentcolor_nested_and_clip_path() {
+        let html = r##"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            svg { display: block; }
+        </style></head><body>
+            <svg width="200" height="100" viewBox="0 0 200 100">
+                <defs>
+                    <rect id="chip" x="0" y="0" width="20" height="20"/>
+                    <rect id="cur" x="0" y="0" width="20" height="20" fill="currentColor"/>
+                    <g id="pair">
+                        <use href="#chip" x="0" y="0"/>
+                        <use href="#chip" x="25" y="0"/>
+                    </g>
+                    <g id="loop"><use href="#loop" x="5" y="5"/></g>
+                    <g id="clipgrp">
+                        <rect x="120" y="10" width="30" height="30"/>
+                    </g>
+                    <clipPath id="cp">
+                        <use href="#clipgrp"/>
+                    </clipPath>
+                </defs>
+                <use href="#pair" x="10" y="10" fill="#ff0000"/>
+                <use href="#cur" x="10" y="45" style="color: #00aa00"/>
+                <use href="#loop" x="0" y="0"/>
+                <rect x="100" y="0" width="80" height="80" fill="#0000ff" clip-path="url(#cp)"/>
+            </svg>
+        </body></html>"##;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+        // nested <use> inherits red fill from outer <use>
+        assert_eq!(&pixel_at(&canvas, 20, 20)[..3], &[255, 0, 0]);
+        assert_eq!(&pixel_at(&canvas, 45, 20)[..3], &[255, 0, 0]);
+        assert_eq!(&pixel_at(&canvas, 32, 20)[..3], &[255, 255, 255]);
+        // currentColor resolves from <use>'s color
+        assert_eq!(&pixel_at(&canvas, 20, 55)[..3], &[0, 170, 0]);
+        // clipPath with <use href="#clipgrp"> clips blue rect to (120..150, 10..40)
+        assert_eq!(&pixel_at(&canvas, 135, 25)[..3], &[0, 0, 255]);
+        assert_eq!(&pixel_at(&canvas, 110, 25)[..3], &[255, 255, 255]);
+        assert_eq!(&pixel_at(&canvas, 160, 25)[..3], &[255, 255, 255]);
     }
 }

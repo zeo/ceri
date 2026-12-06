@@ -2,7 +2,7 @@
 
 use crate::css::{Color, Length, Style, parse_length, split_words};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum BorderStyle {
     #[default]
     None,
@@ -18,7 +18,7 @@ pub enum BorderStyle {
 }
 
 impl BorderStyle {
-    fn parse(word: &str) -> Option<Self> {
+    pub(crate) fn parse(word: &str) -> Option<Self> {
         Some(match word.to_ascii_lowercase().as_str() {
             "none" => Self::None,
             "hidden" => Self::Hidden,

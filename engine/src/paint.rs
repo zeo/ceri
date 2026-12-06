@@ -963,7 +963,7 @@ impl Canvas {
                                     }
                                     continue;
                                 }
-                                let active = if at_or_after_last.alpha == 0 && last >= 0.0 {
+                                let active = if last >= 0.0 {
                                     let dx_span = (last_sq_hi - dy2).sqrt() * radii.0;
                                     let min_x = ((center.0 - dx_span) * ramp.scale + ramp.corner.0
                                         - 1.5)
@@ -973,7 +973,20 @@ impl Canvas {
                                             .ceil();
                                     let start = unmasked.start.max(min_x.max(0.0) as u32);
                                     let end = unmasked.end.min(max_x.max(0.0) as u32);
-                                    start..end.max(start)
+                                    let span = start..end.max(start);
+                                    if at_or_after_last.alpha != 0 {
+                                        if span.start > unmasked.start {
+                                            let run = unmasked.start as usize * 4
+                                                ..span.start as usize * 4;
+                                            fill_solid_span(&mut row_pixels[run], at_or_after_last);
+                                        }
+                                        if span.end < unmasked.end {
+                                            let run =
+                                                span.end as usize * 4..unmasked.end as usize * 4;
+                                            fill_solid_span(&mut row_pixels[run], at_or_after_last);
+                                        }
+                                    }
+                                    span
                                 } else {
                                     unmasked.clone()
                                 };
@@ -985,8 +998,13 @@ impl Canvas {
                                 });
                                 let active_pixels = &mut row_pixels.as_chunks_mut::<4>().0
                                     [active.start as usize..active.end as usize];
+                                let unit_scale = ramp.scale == 1.0;
                                 for (pixel_x, pixel) in active.zip(active_pixels) {
-                                    let x = (pixel_x as f32 + 0.5 - ramp.corner.0) / ramp.scale;
+                                    let x = if unit_scale {
+                                        pixel_x as f32 + 0.5 - ramp.corner.0
+                                    } else {
+                                        (pixel_x as f32 + 0.5 - ramp.corner.0) / ramp.scale
+                                    };
                                     let dx = (x - center.0) / radii.0;
                                     let d2 = dx * dx + dy2;
                                     let color = if last >= 0.0 && d2 >= last_sq_hi {
@@ -1001,16 +1019,26 @@ impl Canvas {
                                             at_or_after_last,
                                         )
                                     };
-                                    if color.alpha != 0 {
+                                    if color.alpha == 255 {
+                                        *pixel = [color.red, color.green, color.blue, 255];
+                                    } else if color.alpha != 0 {
                                         blend_rgba(pixel, color);
                                     }
                                 }
                             }
                             RampShape::Linear(start, axis) => {
                                 let y_term = (y - start.1) * axis.1;
-                                let x0 = (unmasked.start as f32 + 0.5 - ramp.corner.0) / ramp.scale;
-                                let x1 =
-                                    ((unmasked.end - 1) as f32 + 0.5 - ramp.corner.0) / ramp.scale;
+                                let unit_scale = ramp.scale == 1.0;
+                                let x0 = if unit_scale {
+                                    unmasked.start as f32 + 0.5 - ramp.corner.0
+                                } else {
+                                    (unmasked.start as f32 + 0.5 - ramp.corner.0) / ramp.scale
+                                };
+                                let x1 = if unit_scale {
+                                    (unmasked.end - 1) as f32 + 0.5 - ramp.corner.0
+                                } else {
+                                    ((unmasked.end - 1) as f32 + 0.5 - ramp.corner.0) / ramp.scale
+                                };
                                 let o0 = (x0 - start.0) * axis.0 + y_term;
                                 let o1 = (x1 - start.0) * axis.0 + y_term;
                                 if o0 < first && o1 < first {
@@ -1032,9 +1060,10 @@ impl Canvas {
                                 let table = *ramp_table.get_or_insert_with(|| {
                                     ramp.table.get_or_init(|| RampTable::new(ramp)).as_ref()
                                 });
+                                let inside_range =
+                                    (first..last).contains(&o0) && (first..last).contains(&o1);
                                 if let Some(table) = table
-                                    && (first..last).contains(&o0)
-                                    && (first..last).contains(&o1)
+                                    && inside_range
                                 {
                                     let step0 = ((o0 - first) * table.steps_per_offset) as usize;
                                     let step1 = ((o1 - first) * table.steps_per_offset) as usize;
@@ -1049,11 +1078,39 @@ impl Canvas {
                                         }
                                         continue;
                                     }
+                                    let unmasked_pixels = &mut row_pixels.as_chunks_mut::<4>().0
+                                        [unmasked.start as usize..unmasked.end as usize];
+                                    let colors = &table.colors;
+                                    let steps_per = table.steps_per_offset;
+                                    for (pixel_x, pixel) in unmasked.zip(unmasked_pixels) {
+                                        let x = if unit_scale {
+                                            pixel_x as f32 + 0.5 - ramp.corner.0
+                                        } else {
+                                            (pixel_x as f32 + 0.5 - ramp.corner.0) / ramp.scale
+                                        };
+                                        let offset = (x - start.0) * axis.0 + y_term;
+                                        let step = ((offset - first) * steps_per) as usize;
+                                        let color = colors
+                                            .get(step)
+                                            .copied()
+                                            .flatten()
+                                            .unwrap_or_else(|| ramp.sample(offset));
+                                        if color.alpha == 255 {
+                                            *pixel = [color.red, color.green, color.blue, 255];
+                                        } else if color.alpha != 0 {
+                                            blend_rgba(pixel, color);
+                                        }
+                                    }
+                                    continue;
                                 }
                                 let unmasked_pixels = &mut row_pixels.as_chunks_mut::<4>().0
                                     [unmasked.start as usize..unmasked.end as usize];
                                 for (pixel_x, pixel) in unmasked.zip(unmasked_pixels) {
-                                    let x = (pixel_x as f32 + 0.5 - ramp.corner.0) / ramp.scale;
+                                    let x = if unit_scale {
+                                        pixel_x as f32 + 0.5 - ramp.corner.0
+                                    } else {
+                                        (pixel_x as f32 + 0.5 - ramp.corner.0) / ramp.scale
+                                    };
                                     let offset = (x - start.0) * axis.0 + y_term;
                                     let color = ramp.lookup_non_repeating(
                                         offset,
@@ -1063,7 +1120,9 @@ impl Canvas {
                                         before_first,
                                         at_or_after_last,
                                     );
-                                    if color.alpha != 0 {
+                                    if color.alpha == 255 {
+                                        *pixel = [color.red, color.green, color.blue, 255];
+                                    } else if color.alpha != 0 {
                                         blend_rgba(pixel, color);
                                     }
                                 }
@@ -3802,6 +3861,20 @@ fn measure_subtree_extent(layout_box: &LayoutBox, ancestor_offset: (f32, f32)) -
     }
     let content_clip = (layout_box.overflow.clips() || layout_box.is_document())
         .then(|| translate_rect(overflow_clip_rect(layout_box), offset));
+    // when a clip rectangle lies completely inside bounds and no descendant carries a transform
+    // that could turn non-finite, children and text cannot expand bounds or clear finite
+    if let Some(clip) = content_clip
+        && !layout_box.has_stacking_descendant
+        && clip.x >= bounds.x
+        && clip.y >= bounds.y
+        && clip.right() <= bounds.right()
+        && clip.bottom() <= bounds.bottom()
+    {
+        return (
+            outset_rect(bounds, crate::filter::reach(&layout_box.filters.own)),
+            true,
+        );
+    }
     for run in &layout_box.text {
         let glyphs = text_run_ink(run, offset);
         if let Some(clip) = content_clip {
@@ -3846,27 +3919,24 @@ fn placed_extent(layout_box: &LayoutBox, ancestor_offset: (f32, f32)) -> Extent 
     }
     let corner = visual_rect_for(layout_box, ancestor_offset);
     let full = transform.about(corner.x, corner.y);
-    let corners = [
+    let mut left = f32::INFINITY;
+    let mut top = f32::INFINITY;
+    let mut right = f32::NEG_INFINITY;
+    let mut bottom = f32::NEG_INFINITY;
+    for (x, y) in [
         (bounds.x, bounds.y),
         (bounds.x + bounds.width, bounds.y),
         (bounds.x, bounds.y + bounds.height),
         (bounds.x + bounds.width, bounds.y + bounds.height),
-    ]
-    .map(|(x, y)| full.map_point(x, y));
-    let Some(corners) = corners.into_iter().collect::<Option<Vec<_>>>() else {
-        return (bounds, false);
-    };
-    let (left, top, right, bottom) = corners.iter().fold(
-        (
-            f32::INFINITY,
-            f32::INFINITY,
-            f32::NEG_INFINITY,
-            f32::NEG_INFINITY,
-        ),
-        |(left, top, right, bottom), &(x, y)| {
-            (left.min(x), top.min(y), right.max(x), bottom.max(y))
-        },
-    );
+    ] {
+        let Some((mx, my)) = full.map_point(x, y) else {
+            return (bounds, false);
+        };
+        left = left.min(mx);
+        top = top.min(my);
+        right = right.max(mx);
+        bottom = bottom.max(my);
+    }
     (
         Rect {
             x: left,

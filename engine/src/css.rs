@@ -1,4 +1,4 @@
-use crate::border::{BorderSide, CornerLengths, OutlineStyle, SQUARE_CORNERS};
+use crate::border::{BorderSide, BorderStyle, CornerLengths, OutlineStyle, SQUARE_CORNERS};
 use crate::dom::{Document, Element, Namespace, NodeId};
 use crate::grid::{Areas, GridLine, GridPlacement, Tracks, parse_line, parse_placement};
 use crate::hashing::HashMap;
@@ -244,12 +244,149 @@ pub(crate) enum VerticalAlign {
     Raise(Length),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Default)]
+struct CssStringInterner {
+    entries: Vec<String>,
+    index: HashMap<String, u32>,
+}
+
+thread_local! {
+    static CSS_STRINGS: RefCell<CssStringInterner> = RefCell::new(CssStringInterner::default());
+}
+
+pub(crate) fn intern_css_string(text: &str) -> u32 {
+    CSS_STRINGS.with(|table| {
+        let mut table = table.borrow_mut();
+        if let Some(&id) = table.index.get(text) {
+            return id;
+        }
+        let id = table.entries.len() as u32 + 1;
+        table.entries.push(text.to_string());
+        table.index.insert(text.to_string(), id);
+        id
+    })
+}
+
+pub(crate) fn css_string(id: u32) -> Option<String> {
+    if id == 0 {
+        return None;
+    }
+    CSS_STRINGS.with(|table| table.borrow().entries.get(id as usize - 1).cloned())
+}
+
+// unescapes a quoted css string including hex codepoint escapes per css syntax level 3
+fn parse_css_string(token: &str) -> Option<String> {
+    let token = token.trim();
+    let quote = token.as_bytes().first().copied()?;
+    if (quote != b'"' && quote != b'\'')
+        || token.len() < 2
+        || token.as_bytes().last().copied() != Some(quote)
+    {
+        return None;
+    }
+    let inner = &token[1..token.len() - 1];
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        let Some(&next) = chars.peek() else {
+            break;
+        };
+        if next.is_ascii_hexdigit() {
+            let mut value = 0u32;
+            let mut digits = 0usize;
+            while digits < 6 {
+                let Some(&d) = chars.peek() else { break };
+                let Some(hex) = d.to_digit(16) else { break };
+                value = (value << 4) | hex;
+                chars.next();
+                digits += 1;
+            }
+            if let Some(&ws) = chars.peek()
+                && ws.is_ascii_whitespace()
+            {
+                chars.next();
+            }
+            let decoded = char::from_u32(value).unwrap_or('\u{FFFD}');
+            out.push(if value == 0 { '\u{FFFD}' } else { decoded });
+        } else {
+            chars.next();
+            if next != '\n' {
+                out.push(next);
+            }
+        }
+    }
+    Some(out)
+}
+
+// splits a css value into top-level tokens without breaking quoted strings or parenthesized args
+fn split_css_tokens(value: &str) -> Vec<&str> {
+    let mut tokens = Vec::new();
+    let bytes = value.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let start = i;
+        let mut depth = 0usize;
+        let mut quote: Option<u8> = None;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if let Some(q) = quote {
+                if b == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if b == q {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            match b {
+                b'"' | b'\'' => quote = Some(b),
+                b'(' => depth += 1,
+                b')' => depth = depth.saturating_sub(1),
+                _ if b.is_ascii_whitespace() && depth == 0 => break,
+                _ => {}
+            }
+            i += 1;
+        }
+        tokens.push(&value[start..i]);
+    }
+    tokens
+}
+
+fn is_valid_custom_ident(token: &str) -> bool {
+    let token = token.trim();
+    if token.is_empty()
+        || token.contains(['(', ')', '"', '\'', ',', ';', ':'])
+        || token.chars().any(char::is_whitespace)
+    {
+        return false;
+    }
+    let lower = token.to_ascii_lowercase();
+    !matches!(
+        lower.as_str(),
+        "initial" | "inherit" | "unset" | "revert" | "revert-layer" | "default"
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ListStyleType {
     None,
     Disc,
     Circle,
     Square,
+    DisclosureOpen,
+    DisclosureClosed,
     Decimal,
     DecimalLeadingZero,
     LowerAlpha,
@@ -257,15 +394,78 @@ pub(crate) enum ListStyleType {
     LowerRoman,
     UpperRoman,
     LowerGreek,
+    Georgian,
+    Armenian,
+    LowerArmenian,
+    Hebrew,
+    CjkDecimal,
+    Custom(u32),
+    Literal(u32),
 }
 
 impl ListStyleType {
+    #[inline]
+    fn hash_key(self) -> u64 {
+        match self {
+            Self::None => 0,
+            Self::Disc => 1,
+            Self::Circle => 2,
+            Self::Square => 3,
+            Self::DisclosureOpen => 4,
+            Self::DisclosureClosed => 5,
+            Self::Decimal => 6,
+            Self::DecimalLeadingZero => 7,
+            Self::LowerAlpha => 8,
+            Self::UpperAlpha => 9,
+            Self::LowerRoman => 10,
+            Self::UpperRoman => 11,
+            Self::LowerGreek => 12,
+            Self::Georgian => 13,
+            Self::Armenian => 14,
+            Self::LowerArmenian => 15,
+            Self::Hebrew => 16,
+            Self::CjkDecimal => 17,
+            Self::Custom(id) => (18 << 32) | u64::from(id),
+            Self::Literal(id) => (19 << 32) | u64::from(id),
+        }
+    }
+
+    pub(crate) fn builtin_name(self) -> Option<&'static str> {
+        Some(match self {
+            Self::None => "none",
+            Self::Disc => "disc",
+            Self::Circle => "circle",
+            Self::Square => "square",
+            Self::DisclosureOpen => "disclosure-open",
+            Self::DisclosureClosed => "disclosure-closed",
+            Self::Decimal => "decimal",
+            Self::DecimalLeadingZero => "decimal-leading-zero",
+            Self::LowerAlpha => "lower-alpha",
+            Self::UpperAlpha => "upper-alpha",
+            Self::LowerRoman => "lower-roman",
+            Self::UpperRoman => "upper-roman",
+            Self::LowerGreek => "lower-greek",
+            Self::Georgian => "georgian",
+            Self::Armenian => "armenian",
+            Self::LowerArmenian => "lower-armenian",
+            Self::Hebrew => "hebrew",
+            Self::CjkDecimal => "cjk-decimal",
+            Self::Custom(_) | Self::Literal(_) => return None,
+        })
+    }
+
     fn parse(word: &str) -> Option<Self> {
-        Some(match word.to_ascii_lowercase().as_str() {
+        let trimmed = word.trim();
+        if let Some(literal) = parse_css_string(trimmed) {
+            return Some(Self::Literal(intern_css_string(&literal)));
+        }
+        Some(match trimmed.to_ascii_lowercase().as_str() {
             "none" => Self::None,
             "disc" => Self::Disc,
             "circle" => Self::Circle,
             "square" => Self::Square,
+            "disclosure-open" => Self::DisclosureOpen,
+            "disclosure-closed" => Self::DisclosureClosed,
             "decimal" => Self::Decimal,
             "decimal-leading-zero" => Self::DecimalLeadingZero,
             "lower-alpha" | "lower-latin" => Self::LowerAlpha,
@@ -273,68 +473,29 @@ impl ListStyleType {
             "lower-roman" => Self::LowerRoman,
             "upper-roman" => Self::UpperRoman,
             "lower-greek" => Self::LowerGreek,
-            _ => return None,
+            "georgian" => Self::Georgian,
+            "armenian" | "upper-armenian" => Self::Armenian,
+            "lower-armenian" => Self::LowerArmenian,
+            "hebrew" => Self::Hebrew,
+            "cjk-decimal" => Self::CjkDecimal,
+            other => {
+                if matches!(other, "inside" | "outside") || !is_valid_custom_ident(trimmed) {
+                    return None;
+                }
+                Self::Custom(intern_css_string(trimmed))
+            }
         })
     }
 
     // the text a numbered marker shows, with its suffix; bullets are drawn as shapes
     pub(crate) fn marker_text(self, ordinal: i32) -> Option<String> {
-        let alphabetic = |letters: &[char]| {
-            if ordinal < 1 {
-                return ordinal.to_string();
-            }
-            let mut value = ordinal as usize;
-            let mut text = Vec::new();
-            while value > 0 {
-                value -= 1;
-                text.push(letters[value % letters.len()]);
-                value /= letters.len();
-            }
-            text.iter().rev().collect()
-        };
-        let roman = |upper: bool| {
-            if !(1..4000).contains(&ordinal) {
-                return ordinal.to_string();
-            }
-            let mut value = ordinal;
-            let mut text = String::new();
-            for (amount, digits) in [
-                (1000, "m"),
-                (900, "cm"),
-                (500, "d"),
-                (400, "cd"),
-                (100, "c"),
-                (90, "xc"),
-                (50, "l"),
-                (40, "xl"),
-                (10, "x"),
-                (9, "ix"),
-                (5, "v"),
-                (4, "iv"),
-                (1, "i"),
-            ] {
-                while value >= amount {
-                    text.push_str(digits);
-                    value -= amount;
-                }
-            }
-            if upper { text.to_uppercase() } else { text }
-        };
-        let latin = ('a'..='z').collect::<Vec<_>>();
         let body = match self {
             Self::None | Self::Disc | Self::Circle | Self::Square => return None,
-            Self::Decimal => ordinal.to_string(),
-            Self::DecimalLeadingZero if (0..10).contains(&ordinal) => format!("0{ordinal}"),
-            Self::DecimalLeadingZero => ordinal.to_string(),
-            Self::LowerAlpha => alphabetic(&latin),
-            Self::UpperAlpha => alphabetic(&latin).to_uppercase(),
-            Self::LowerRoman => roman(false),
-            Self::UpperRoman => roman(true),
-            Self::LowerGreek => alphabetic(
-                &('α'..='ω')
-                    .filter(|letter| *letter != 'ς')
-                    .collect::<Vec<_>>(),
-            ),
+            Self::Literal(id) => return css_string(id),
+            Self::DisclosureOpen => return Some("\u{25BE}".to_string()),
+            Self::DisclosureClosed => return Some("\u{25B8}".to_string()),
+            Self::Custom(_) => ordinal.to_string(),
+            _ => format_predefined_counter(self.builtin_name()?, ordinal, false)?,
         };
         Some(format!("{body}."))
     }
@@ -845,13 +1006,27 @@ impl Color {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum Length {
     Auto,
     Terms(LengthTerms),
     Clamp(TermsList),
     Smallest(TermsList),
     Largest(TermsList),
+}
+
+impl PartialEq for Length {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        match (*self, *other) {
+            (Self::Auto, Self::Auto) => true,
+            (Self::Terms(a), Self::Terms(b)) => a == b,
+            (Self::Clamp(a), Self::Clamp(b))
+            | (Self::Smallest(a), Self::Smallest(b))
+            | (Self::Largest(a), Self::Largest(b)) => a.0 == b.0,
+            _ => false,
+        }
+    }
 }
 
 // the arguments of a clamp(), min() or max(), kept in a table so every length in a style stays
@@ -879,7 +1054,7 @@ impl TermsList {
 }
 
 // a length is a sum of unit terms, so calc() and plain values share one resolver
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct LengthTerms {
     pub(crate) px: f32,
     pub(crate) em: f32,
@@ -888,6 +1063,19 @@ pub(crate) struct LengthTerms {
     pub(crate) viewport_width: f32,
     pub(crate) viewport_height: f32,
     pub(crate) zero_width: f32,
+}
+
+impl PartialEq for LengthTerms {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.px == other.px
+            && self.em == other.em
+            && self.rem == other.rem
+            && self.percent == other.percent
+            && self.viewport_width == other.viewport_width
+            && self.viewport_height == other.viewport_height
+            && self.zero_width == other.zero_width
+    }
 }
 
 impl LengthTerms {
@@ -1254,6 +1442,30 @@ type Cascade = HashMap<String, (Specificity, usize, String)>;
 // what selectors and rule conditions read besides the sheet: the tree and its attributes, by
 // the document's selector version, and these parts of the state; the hovered element is
 // followed apart, since a pointer move restyles little
+thread_local! {
+    static PRINT_MEDIA: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) struct PrintMediaGuard {
+    previous: bool,
+}
+
+impl Drop for PrintMediaGuard {
+    fn drop(&mut self) {
+        PRINT_MEDIA.with(|flag| flag.set(self.previous));
+    }
+}
+
+pub(crate) fn use_print_media(enabled: bool) -> PrintMediaGuard {
+    let previous = PRINT_MEDIA.with(|flag| flag.replace(enabled));
+    PrintMediaGuard { previous }
+}
+
+#[inline]
+pub(crate) fn is_print_media() -> bool {
+    PRINT_MEDIA.with(std::cell::Cell::get)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct Matching {
     document: u64,
@@ -1269,6 +1481,7 @@ struct Matching {
     // what each of the sheets' media query lists answers, which is all of the viewport a
     // cascade reads
     media: Vec<bool>,
+    print_media: bool,
     color_scheme: ColorScheme,
     forced_colors: Option<SystemColors>,
     reduced_motion: bool,
@@ -1374,6 +1587,7 @@ impl Matching {
                     .map(|list| list.matches(state))
                     .collect()
             }),
+            print_media: is_print_media(),
             color_scheme: state.color_scheme,
             forced_colors: state.forced_colors,
             reduced_motion: state.reduced_motion,
@@ -1836,6 +2050,7 @@ pub(crate) struct InheritedText {
     pub(crate) keep_colors: bool,
     pub(crate) list_style_type: ListStyleType,
     pub(crate) list_inside: bool,
+    pub(crate) page_name: u32,
     pub(crate) border_collapse: bool,
     pub(crate) border_spacing: (f32, f32),
     pub(crate) caption_bottom: bool,
@@ -1876,6 +2091,7 @@ impl Default for InheritedText {
             keep_colors: false,
             list_style_type: ListStyleType::Disc,
             list_inside: false,
+            page_name: 0,
             border_collapse: false,
             border_spacing: (0.0, 0.0),
             caption_bottom: false,
@@ -1944,6 +2160,7 @@ impl InheritedText {
             keep_colors,
             list_style_type,
             list_inside,
+            page_name,
             border_collapse,
             border_spacing,
             caption_bottom,
@@ -1980,6 +2197,7 @@ impl InheritedText {
             && *keep_colors == style.keep_colors
             && *list_style_type == style.list_style_type
             && *list_inside == style.list_inside
+            && *page_name == style.page_name
             && *border_collapse == style.border_collapse
             && *border_spacing == style.border_spacing
             && *caption_bottom == style.caption_bottom
@@ -2017,7 +2235,7 @@ impl InheritedText {
             | ((self.overflow_wrap as u64) << 22)
             | ((self.writing_mode as u64) << 25)
             | ((self.text_orientation as u64) << 28)
-            | ((self.list_style_type as u64) << 31)
+            | ((self.list_style_type.hash_key() & 0x7f) << 31)
             | (u64::from(self.drag_region) << 38)
             | (u64::from(self.pointer_events) << 39)
             | (u64::from(self.selectable) << 40)
@@ -2034,6 +2252,15 @@ impl InheritedText {
             | (u64::from(self.decoration.line_through) << 51)
             | ((self.decoration.style as u64) << 52);
         packed.hash(&mut h);
+        if matches!(
+            self.list_style_type,
+            ListStyleType::Custom(_) | ListStyleType::Literal(_)
+        ) {
+            self.list_style_type.hash_key().hash(&mut h);
+        }
+        if self.page_name != 0 {
+            self.page_name.hash(&mut h);
+        }
         if let Length::Terms(t) = self.line_height {
             (t.px.to_bits(), t.em.to_bits(), t.percent.to_bits()).hash(&mut h);
         } else {
@@ -2051,6 +2278,7 @@ impl InheritedText {
         if let Some(c) = self.accent_color {
             (c.red, c.green, c.blue, c.alpha).hash(&mut h);
         }
+        self.svg.fast_hash(&mut h);
         h.finish()
     }
 }
@@ -2114,6 +2342,7 @@ pub(crate) fn inherited_text(style: &Style) -> InheritedText {
         keep_colors: style.keep_colors,
         list_style_type: style.list_style_type,
         list_inside: style.list_inside,
+        page_name: style.page_name,
         border_collapse: style.border_collapse,
         border_spacing: style.border_spacing,
         caption_bottom: style.caption_bottom,
@@ -3084,6 +3313,866 @@ impl BlendMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub(crate) enum ColumnFill {
+    #[default]
+    Balance,
+    Auto,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub(crate) enum ColumnSpan {
+    #[default]
+    None,
+    All,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct MultiColData {
+    pub(crate) count: Option<u32>,
+    pub(crate) width: Length,
+    pub(crate) rule_width: Length,
+    pub(crate) rule_style: BorderStyle,
+    pub(crate) rule_color: Option<Color>,
+    pub(crate) fill: ColumnFill,
+    pub(crate) span: ColumnSpan,
+}
+
+impl Default for MultiColData {
+    fn default() -> Self {
+        Self {
+            count: None,
+            width: Length::Auto,
+            rule_width: Length::px(3.0),
+            rule_style: BorderStyle::None,
+            rule_color: None,
+            fill: ColumnFill::Balance,
+            span: ColumnSpan::None,
+        }
+    }
+}
+
+impl MultiColData {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct MultiColStyle(u32);
+
+thread_local! {
+    static MULTICOL_STYLES: RefCell<Vec<MultiColData>> = const { RefCell::new(Vec::new()) };
+}
+
+impl MultiColStyle {
+    pub(crate) fn data(self) -> MultiColData {
+        MULTICOL_STYLES.with(|table| {
+            table
+                .borrow()
+                .get(self.0 as usize)
+                .copied()
+                .unwrap_or_default()
+        })
+    }
+}
+
+fn intern_multicol_style(data: MultiColData) -> Option<MultiColStyle> {
+    if data.is_default() {
+        return None;
+    }
+    MULTICOL_STYLES.with(|table| {
+        let mut table = table.borrow_mut();
+        if let Some(pos) = table.iter().position(|existing| *existing == data) {
+            return Some(MultiColStyle(pos as u32));
+        }
+        let id = table.len() as u32;
+        table.push(data);
+        Some(MultiColStyle(id))
+    })
+}
+
+fn mutate_multicol_style(style: &mut Style, edit: impl FnOnce(&mut MultiColData)) {
+    let mut data = style.multicol.map(MultiColStyle::data).unwrap_or_default();
+    edit(&mut data);
+    style.multicol = intern_multicol_style(data);
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub(crate) enum BreakEdge {
+    #[default]
+    Auto,
+    Avoid,
+    AvoidPage,
+    AvoidColumn,
+    Always,
+    Page,
+    Column,
+    Left,
+    Right,
+    Recto,
+    Verso,
+}
+
+impl BreakEdge {
+    fn parse(value: &str) -> Option<Self> {
+        Some(match value.trim().to_ascii_lowercase().as_str() {
+            "auto" => Self::Auto,
+            "avoid" => Self::Avoid,
+            "avoid-page" => Self::AvoidPage,
+            "avoid-column" => Self::AvoidColumn,
+            "always" | "all" => Self::Always,
+            "page" => Self::Page,
+            "column" => Self::Column,
+            "left" => Self::Left,
+            "right" => Self::Right,
+            "recto" => Self::Recto,
+            "verso" => Self::Verso,
+            _ => return None,
+        })
+    }
+
+    fn parse_legacy_page_break(value: &str) -> Option<Self> {
+        Some(match value.trim().to_ascii_lowercase().as_str() {
+            "auto" => Self::Auto,
+            "always" => Self::Page,
+            "avoid" => Self::Avoid,
+            "left" => Self::Left,
+            "right" => Self::Right,
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn forces_column_break(self) -> bool {
+        matches!(self, Self::Column | Self::Always)
+    }
+
+    pub(crate) fn forces_page_break(self) -> bool {
+        matches!(
+            self,
+            Self::Always | Self::Page | Self::Left | Self::Right | Self::Recto | Self::Verso
+        )
+    }
+
+    pub(crate) fn avoids_column_break(self) -> bool {
+        matches!(self, Self::Avoid | Self::AvoidColumn)
+    }
+
+    pub(crate) fn avoids_page_break(self) -> bool {
+        matches!(self, Self::Avoid | Self::AvoidPage)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub(crate) enum BreakInside {
+    #[default]
+    Auto,
+    Avoid,
+    AvoidPage,
+    AvoidColumn,
+}
+
+impl BreakInside {
+    fn parse(value: &str) -> Option<Self> {
+        Some(match value.trim().to_ascii_lowercase().as_str() {
+            "auto" => Self::Auto,
+            "avoid" => Self::Avoid,
+            "avoid-page" => Self::AvoidPage,
+            "avoid-column" => Self::AvoidColumn,
+            _ => return None,
+        })
+    }
+
+    fn parse_legacy_page_break(value: &str) -> Option<Self> {
+        Some(match value.trim().to_ascii_lowercase().as_str() {
+            "auto" => Self::Auto,
+            "avoid" => Self::Avoid,
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn avoids_column_break(self) -> bool {
+        matches!(self, Self::Avoid | Self::AvoidColumn)
+    }
+
+    pub(crate) fn avoids_page_break(self) -> bool {
+        matches!(self, Self::Avoid | Self::AvoidPage)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct CounterOp {
+    pub(crate) name: String,
+    pub(crate) value: i32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct CounterOpsData {
+    pub(crate) reset: Vec<CounterOp>,
+    pub(crate) set: Vec<CounterOp>,
+    pub(crate) increment: Vec<CounterOp>,
+}
+
+impl CounterOpsData {
+    fn is_empty(&self) -> bool {
+        self.reset.is_empty() && self.set.is_empty() && self.increment.is_empty()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct CounterOpsStyle(u32);
+
+#[derive(Default)]
+struct CounterOpsTable {
+    entries: Vec<Rc<CounterOpsData>>,
+    index: HashMap<CounterOpsData, u32>,
+}
+
+thread_local! {
+    static COUNTER_OPS: RefCell<CounterOpsTable> = RefCell::new(CounterOpsTable::default());
+}
+
+impl CounterOpsStyle {
+    pub(crate) fn data(self) -> Rc<CounterOpsData> {
+        COUNTER_OPS.with(|table| {
+            table
+                .borrow()
+                .entries
+                .get(self.0 as usize)
+                .cloned()
+                .unwrap_or_else(|| Rc::new(CounterOpsData::default()))
+        })
+    }
+}
+
+fn intern_counter_ops(data: CounterOpsData) -> Option<CounterOpsStyle> {
+    if data.is_empty() {
+        return None;
+    }
+    COUNTER_OPS.with(|table| {
+        let mut table = table.borrow_mut();
+        if let Some(&id) = table.index.get(&data) {
+            return Some(CounterOpsStyle(id));
+        }
+        let id = table.entries.len() as u32;
+        table.entries.push(Rc::new(data.clone()));
+        table.index.insert(data, id);
+        Some(CounterOpsStyle(id))
+    })
+}
+
+fn mutate_counter_ops(style: &mut Style, edit: impl FnOnce(&mut CounterOpsData)) {
+    let mut data = style
+        .counter_ops
+        .map(|h| (*h.data()).clone())
+        .unwrap_or_default();
+    edit(&mut data);
+    style.counter_ops = intern_counter_ops(data);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum PageSize {
+    Auto,
+    Portrait,
+    Landscape,
+    Explicit(f32, f32),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct PageSelector {
+    name: Option<String>,
+    first: bool,
+    left: bool,
+    right: bool,
+    blank: bool,
+}
+
+impl PageSelector {
+    fn matches(&self, page_index: usize, page_name: Option<&str>, blank: bool) -> bool {
+        if let Some(expected) = &self.name
+            && page_name != Some(expected.as_str())
+        {
+            return false;
+        }
+        if self.first && page_index != 0 {
+            return false;
+        }
+        // 1-based page 1 is right-hand in ltr, page 2 is left-hand
+        if self.right && !page_index.is_multiple_of(2) {
+            return false;
+        }
+        if self.left && page_index.is_multiple_of(2) {
+            return false;
+        }
+        if self.blank && !blank {
+            return false;
+        }
+        true
+    }
+
+    fn specificity(&self) -> (u8, u8, u8) {
+        let name = u8::from(self.name.is_some());
+        let first_blank = u8::from(self.first) + u8::from(self.blank);
+        let left_right = u8::from(self.left) + u8::from(self.right);
+        (name, first_blank, left_right)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct PageRule {
+    selectors: Vec<PageSelector>,
+    conditions: Vec<RuleCondition>,
+    size: Option<PageSize>,
+    margin_top: Option<Length>,
+    margin_right: Option<Length>,
+    margin_bottom: Option<Length>,
+    margin_left: Option<Length>,
+    background: Option<Color>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PageBox {
+    pub(crate) size: crate::layout::Size,
+    pub(crate) margin: [f32; 4],
+    pub(crate) background: Color,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CounterSystem {
+    Cyclic,
+    Numeric,
+    Alphabetic,
+    Symbolic,
+    Additive,
+    Fixed(i32),
+    Extends(String),
+}
+
+#[derive(Clone, Debug)]
+struct CounterStyleRule {
+    name: String,
+    system: CounterSystem,
+    symbols: Vec<String>,
+    additive_symbols: Vec<(i32, String)>,
+    negative: Option<(String, String)>,
+    prefix: Option<String>,
+    suffix: Option<String>,
+    range: Option<Vec<(Option<i32>, Option<i32>)>>,
+    pad: Option<(usize, String)>,
+    fallback: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BulletKind {
+    Disc,
+    Circle,
+    Square,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum MarkerRender {
+    Bullet(BulletKind),
+    Text(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ContentResult {
+    Normal,
+    None,
+    Text(String),
+}
+
+fn format_additive_table(value: i64, table: &[(i64, &str)]) -> Option<String> {
+    if value == 0 {
+        return table
+            .iter()
+            .find(|(weight, _)| *weight == 0)
+            .map(|(_, sym)| (*sym).to_string());
+    }
+    if value < 0 {
+        return None;
+    }
+    let mut rem = value;
+    let mut out = String::new();
+    for &(weight, sym) in table {
+        if weight <= 0 {
+            continue;
+        }
+        while rem >= weight {
+            out.push_str(sym);
+            rem -= weight;
+            if out.len() > 2048 {
+                return None;
+            }
+        }
+    }
+    (rem == 0 && !out.is_empty()).then_some(out)
+}
+
+fn format_alphabetic_slice(value: i64, symbols: &[&str]) -> Option<String> {
+    if value < 1 || symbols.is_empty() {
+        return None;
+    }
+    let base = symbols.len() as i64;
+    let mut v = value;
+    let mut parts = Vec::new();
+    while v > 0 {
+        v -= 1;
+        parts.push(symbols[(v % base) as usize]);
+        v /= base;
+        if parts.len() > 256 {
+            return None;
+        }
+    }
+    let mut out = String::new();
+    for part in parts.into_iter().rev() {
+        out.push_str(part);
+    }
+    Some(out)
+}
+
+fn format_numeric_slice(value: i64, symbols: &[&str]) -> Option<String> {
+    if value < 0 || symbols.len() < 2 {
+        return None;
+    }
+    if value == 0 {
+        return Some(symbols[0].to_string());
+    }
+    let base = symbols.len() as i64;
+    let mut v = value;
+    let mut parts = Vec::new();
+    while v > 0 {
+        parts.push(symbols[(v % base) as usize]);
+        v /= base;
+        if parts.len() > 256 {
+            return None;
+        }
+    }
+    let mut out = String::new();
+    for part in parts.into_iter().rev() {
+        out.push_str(part);
+    }
+    Some(out)
+}
+
+fn format_predefined_counter(name: &str, value: i32, include_affixes: bool) -> Option<String> {
+    let lower = name.to_ascii_lowercase();
+    let v = i64::from(value);
+    let abs_v = v.unsigned_abs() as i64;
+    let (body, suffix) = match lower.as_str() {
+        "disc" => ("\u{2022}".to_string(), " "),
+        "circle" => ("\u{25E6}".to_string(), " "),
+        "square" => ("\u{25AA}".to_string(), " "),
+        "disclosure-open" => ("\u{25BE}".to_string(), " "),
+        "disclosure-closed" => ("\u{25B8}".to_string(), " "),
+        "decimal" => (v.to_string(), ". "),
+        "decimal-leading-zero" => {
+            let s = if (-9..=9).contains(&v) {
+                if v < 0 {
+                    format!("-0{}", abs_v)
+                } else {
+                    format!("0{v}")
+                }
+            } else {
+                v.to_string()
+            };
+            (s, ". ")
+        }
+        "lower-alpha" | "lower-latin" => {
+            const SYMS: [&str; 26] = [
+                "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p",
+                "q", "r", "s", "t", "u", "v", "w", "x", "y", "z",
+            ];
+            let s = format_alphabetic_slice(v, &SYMS).unwrap_or_else(|| v.to_string());
+            (s, ". ")
+        }
+        "upper-alpha" | "upper-latin" => {
+            const SYMS: [&str; 26] = [
+                "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P",
+                "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z",
+            ];
+            let s = format_alphabetic_slice(v, &SYMS).unwrap_or_else(|| v.to_string());
+            (s, ". ")
+        }
+        "lower-greek" => {
+            const SYMS: [&str; 24] = [
+                "α", "β", "γ", "δ", "ε", "ζ", "η", "θ", "ι", "κ", "λ", "μ", "ν", "ξ", "ο", "π",
+                "ρ", "σ", "τ", "υ", "φ", "χ", "ψ", "ω",
+            ];
+            let s = format_alphabetic_slice(v, &SYMS).unwrap_or_else(|| v.to_string());
+            (s, ". ")
+        }
+        "lower-roman" | "upper-roman" => {
+            const ROMAN: [(i64, &str); 13] = [
+                (1000, "m"),
+                (900, "cm"),
+                (500, "d"),
+                (400, "cd"),
+                (100, "c"),
+                (90, "xc"),
+                (50, "l"),
+                (40, "xl"),
+                (10, "x"),
+                (9, "ix"),
+                (5, "v"),
+                (4, "iv"),
+                (1, "i"),
+            ];
+            let s = if (1..=3999).contains(&v) {
+                let raw = format_additive_table(v, &ROMAN).unwrap_or_else(|| v.to_string());
+                if lower == "upper-roman" {
+                    raw.to_uppercase()
+                } else {
+                    raw
+                }
+            } else {
+                v.to_string()
+            };
+            (s, ". ")
+        }
+        "georgian" => {
+            const TABLE: [(i64, &str); 37] = [
+                (10000, "ჵ"),
+                (9000, "ჰ"),
+                (8000, "ჯ"),
+                (7000, "ჴ"),
+                (6000, "ხ"),
+                (5000, "ჭ"),
+                (4000, "წ"),
+                (3000, "ძ"),
+                (2000, "ც"),
+                (1000, "ჩ"),
+                (900, "შ"),
+                (800, "ყ"),
+                (700, "ღ"),
+                (600, "ქ"),
+                (500, "ფ"),
+                (400, "უ"),
+                (300, "ტ"),
+                (200, "ს"),
+                (100, "რ"),
+                (90, "ჟ"),
+                (80, "პ"),
+                (70, "ო"),
+                (60, "ჳ"),
+                (50, "ნ"),
+                (40, "მ"),
+                (30, "ლ"),
+                (20, "კ"),
+                (10, "ი"),
+                (9, "თ"),
+                (8, "ჱ"),
+                (7, "ზ"),
+                (6, "ვ"),
+                (5, "ე"),
+                (4, "დ"),
+                (3, "გ"),
+                (2, "ბ"),
+                (1, "ა"),
+            ];
+            let s = if (1..=19999).contains(&v) {
+                format_additive_table(v, &TABLE).unwrap_or_else(|| v.to_string())
+            } else {
+                v.to_string()
+            };
+            (s, ". ")
+        }
+        "armenian" | "upper-armenian" | "lower-armenian" => {
+            const UPPER: [(i64, &str); 36] = [
+                (9000, "Ք"),
+                (8000, "Փ"),
+                (7000, "Ւ"),
+                (6000, "Ց"),
+                (5000, "Ր"),
+                (4000, "Տ"),
+                (3000, "Վ"),
+                (2000, "Ս"),
+                (1000, "Ռ"),
+                (900, "Ջ"),
+                (800, "Պ"),
+                (700, "Չ"),
+                (600, "Ո"),
+                (500, "Շ"),
+                (400, "Ն"),
+                (300, "Յ"),
+                (200, "Մ"),
+                (100, "Ճ"),
+                (90, "Ղ"),
+                (80, "Ձ"),
+                (70, "Հ"),
+                (60, "Կ"),
+                (50, "Ծ"),
+                (40, "Խ"),
+                (30, "Լ"),
+                (20, "Ի"),
+                (10, "Ժ"),
+                (9, "Թ"),
+                (8, "Ը"),
+                (7, "Է"),
+                (6, "Զ"),
+                (5, "Ե"),
+                (4, "Դ"),
+                (3, "Գ"),
+                (2, "Բ"),
+                (1, "Ա"),
+            ];
+            const LOWER: [(i64, &str); 36] = [
+                (9000, "ք"),
+                (8000, "փ"),
+                (7000, "ւ"),
+                (6000, "ց"),
+                (5000, "ր"),
+                (4000, "տ"),
+                (3000, "վ"),
+                (2000, "ս"),
+                (1000, "ռ"),
+                (900, "ջ"),
+                (800, "պ"),
+                (700, "չ"),
+                (600, "ո"),
+                (500, "շ"),
+                (400, "ն"),
+                (300, "յ"),
+                (200, "մ"),
+                (100, "ճ"),
+                (90, "ղ"),
+                (80, "ձ"),
+                (70, "հ"),
+                (60, "կ"),
+                (50, "ծ"),
+                (40, "խ"),
+                (30, "լ"),
+                (20, "ի"),
+                (10, "ժ"),
+                (9, "թ"),
+                (8, "ը"),
+                (7, "է"),
+                (6, "զ"),
+                (5, "ե"),
+                (4, "դ"),
+                (3, "գ"),
+                (2, "բ"),
+                (1, "ա"),
+            ];
+            let table = if lower == "lower-armenian" {
+                &LOWER
+            } else {
+                &UPPER
+            };
+            let s = if (1..=9999).contains(&v) {
+                format_additive_table(v, table).unwrap_or_else(|| v.to_string())
+            } else {
+                v.to_string()
+            };
+            (s, ". ")
+        }
+        "hebrew" => {
+            const TABLE: [(i64, &str); 28] = [
+                (10000, "י׳"),
+                (9000, "ט׳"),
+                (8000, "ח׳"),
+                (7000, "ז׳"),
+                (6000, "ו׳"),
+                (5000, "ה׳"),
+                (4000, "ד׳"),
+                (3000, "ג׳"),
+                (2000, "ב׳"),
+                (1000, "א׳"),
+                (400, "ת"),
+                (300, "ש"),
+                (200, "ר"),
+                (100, "ק"),
+                (90, "צ"),
+                (80, "פ"),
+                (70, "ע"),
+                (60, "ס"),
+                (50, "נ"),
+                (40, "מ"),
+                (30, "ל"),
+                (20, "כ"),
+                (19, "יט"),
+                (18, "יח"),
+                (17, "יז"),
+                (16, "טז"),
+                (15, "טו"),
+                (10, "י"),
+            ];
+            const UNITS: [(i64, &str); 9] = [
+                (9, "ט"),
+                (8, "ח"),
+                (7, "ז"),
+                (6, "ו"),
+                (5, "ה"),
+                (4, "ד"),
+                (3, "ג"),
+                (2, "ב"),
+                (1, "א"),
+            ];
+            let s = if (1..=10999).contains(&v) {
+                let mut combined = Vec::with_capacity(TABLE.len() + UNITS.len());
+                combined.extend_from_slice(&TABLE);
+                combined.extend_from_slice(&UNITS);
+                format_additive_table(v, &combined).unwrap_or_else(|| v.to_string())
+            } else {
+                v.to_string()
+            };
+            (s, ". ")
+        }
+        "cjk-decimal" => {
+            const DIGITS: [&str; 10] = ["〇", "一", "二", "三", "四", "五", "六", "七", "八", "九"];
+            let s = if v < 0 {
+                format!("-{}", format_numeric_slice(abs_v, &DIGITS)?)
+            } else {
+                format_numeric_slice(v, &DIGITS)?
+            };
+            (s, "、")
+        }
+        _ => return None,
+    };
+    if include_affixes {
+        Some(format!("{body}{suffix}"))
+    } else {
+        Some(body)
+    }
+}
+
+fn predefined_counter_rule(name: &str) -> Option<CounterStyleRule> {
+    let lower = name.to_ascii_lowercase();
+    let rule = |system,
+                symbols: &[&str],
+                additive: &[(i32, &str)],
+                suffix: &str,
+                range: Option<Vec<(Option<i32>, Option<i32>)>>,
+                pad: Option<(usize, &str)>| CounterStyleRule {
+        name: lower.clone(),
+        system,
+        symbols: symbols.iter().map(|s| (*s).to_string()).collect(),
+        additive_symbols: additive
+            .iter()
+            .map(|(w, s)| (*w, (*s).to_string()))
+            .collect(),
+        negative: None,
+        prefix: None,
+        suffix: Some(suffix.to_string()),
+        range,
+        pad: pad.map(|(w, s)| (w, s.to_string())),
+        fallback: Some("decimal".to_string()),
+    };
+    Some(match lower.as_str() {
+        "disc" => rule(CounterSystem::Cyclic, &["\u{2022}"], &[], " ", None, None),
+        "circle" => rule(CounterSystem::Cyclic, &["\u{25E6}"], &[], " ", None, None),
+        "square" => rule(CounterSystem::Cyclic, &["\u{25AA}"], &[], " ", None, None),
+        "disclosure-open" => rule(CounterSystem::Cyclic, &["\u{25BE}"], &[], " ", None, None),
+        "disclosure-closed" => rule(CounterSystem::Cyclic, &["\u{25B8}"], &[], " ", None, None),
+        "decimal" => rule(
+            CounterSystem::Numeric,
+            &["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"],
+            &[],
+            ". ",
+            None,
+            None,
+        ),
+        "decimal-leading-zero" => rule(
+            CounterSystem::Numeric,
+            &["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"],
+            &[],
+            ". ",
+            None,
+            Some((2, "0")),
+        ),
+        "lower-alpha" | "lower-latin" => rule(
+            CounterSystem::Alphabetic,
+            &[
+                "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p",
+                "q", "r", "s", "t", "u", "v", "w", "x", "y", "z",
+            ],
+            &[],
+            ". ",
+            None,
+            None,
+        ),
+        "upper-alpha" | "upper-latin" => rule(
+            CounterSystem::Alphabetic,
+            &[
+                "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P",
+                "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z",
+            ],
+            &[],
+            ". ",
+            None,
+            None,
+        ),
+        "lower-greek" => rule(
+            CounterSystem::Alphabetic,
+            &[
+                "α", "β", "γ", "δ", "ε", "ζ", "η", "θ", "ι", "κ", "λ", "μ", "ν", "ξ", "ο", "π",
+                "ρ", "σ", "τ", "υ", "φ", "χ", "ψ", "ω",
+            ],
+            &[],
+            ". ",
+            None,
+            None,
+        ),
+        "lower-roman" => rule(
+            CounterSystem::Additive,
+            &[],
+            &[
+                (1000, "m"),
+                (900, "cm"),
+                (500, "d"),
+                (400, "cd"),
+                (100, "c"),
+                (90, "xc"),
+                (50, "l"),
+                (40, "xl"),
+                (10, "x"),
+                (9, "ix"),
+                (5, "v"),
+                (4, "iv"),
+                (1, "i"),
+            ],
+            ". ",
+            Some(vec![(Some(1), Some(3999))]),
+            None,
+        ),
+        "upper-roman" => rule(
+            CounterSystem::Additive,
+            &[],
+            &[
+                (1000, "M"),
+                (900, "CM"),
+                (500, "D"),
+                (400, "CD"),
+                (100, "C"),
+                (90, "XC"),
+                (50, "L"),
+                (40, "XL"),
+                (10, "X"),
+                (9, "IX"),
+                (5, "V"),
+                (4, "IV"),
+                (1, "I"),
+            ],
+            ". ",
+            Some(vec![(Some(1), Some(3999))]),
+            None,
+        ),
+        "cjk-decimal" => rule(
+            CounterSystem::Numeric,
+            &["〇", "一", "二", "三", "四", "五", "六", "七", "八", "九"],
+            &[],
+            "、",
+            None,
+            None,
+        ),
+        _ => return None,
+    })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Style {
     pub display: Display,
@@ -3111,6 +4200,10 @@ pub(crate) struct Style {
     pub clear: Clear,
     pub list_style_type: ListStyleType,
     pub list_inside: bool,
+    pub(crate) page_name: u32,
+    pub(crate) break_before: BreakEdge,
+    pub(crate) break_after: BreakEdge,
+    pub(crate) break_inside: BreakInside,
     // none, or whether the container answers queries on its height as well as its width
     pub container_type: Option<bool>,
     pub container_name: Option<u32>,
@@ -3228,9 +4321,39 @@ pub(crate) struct Style {
     pub backface_hidden: bool,
     pub(crate) clip_path: Option<crate::clip_path::ClipPath>,
     pub(crate) anchor: Option<AnchorStyle>,
+    pub(crate) multicol: Option<MultiColStyle>,
+    pub(crate) counter_ops: Option<CounterOpsStyle>,
 }
 
 impl Style {
+    pub(crate) fn multicol_data(&self) -> Option<MultiColData> {
+        self.multicol.map(MultiColStyle::data)
+    }
+
+    pub(crate) fn is_multicol(&self) -> bool {
+        let Some(mc) = self.multicol else {
+            return false;
+        };
+        if !matches!(
+            self.display,
+            Display::Block
+                | Display::InlineBlock
+                | Display::FlowRoot
+                | Display::ListItem
+                | Display::TableCell
+                | Display::TableCaption
+        ) {
+            return false;
+        }
+        let data = mc.data();
+        data.count.is_some() || data.width != Length::Auto
+    }
+
+    pub(crate) fn is_column_span_all(&self) -> bool {
+        self.multicol
+            .is_some_and(|mc| mc.data().span == ColumnSpan::All)
+    }
+
     pub(crate) fn layers(&self) -> Vec<BackgroundLayer> {
         self.backgrounds.map(LayerList::layers).unwrap_or_default()
     }
@@ -3329,6 +4452,10 @@ impl Style {
             clear: Clear::None,
             list_style_type: parent_text.list_style_type,
             list_inside: parent_text.list_inside,
+            page_name: parent_text.page_name,
+            break_before: BreakEdge::Auto,
+            break_after: BreakEdge::Auto,
+            break_inside: BreakInside::Auto,
             container_type: None,
             container_name: None,
             border_collapse: parent_text.border_collapse,
@@ -3430,6 +4557,8 @@ impl Style {
             backface_hidden: false,
             clip_path: None,
             anchor: None,
+            multicol: None,
+            counter_ops: None,
         };
         match name {
             // the canvas behind a page is white unless the page says otherwise
@@ -3478,6 +4607,8 @@ pub struct Stylesheet {
     has_container_queries: bool,
     has_auto_content_visibility: bool,
     has_logical_properties: bool,
+    has_generated_content: bool,
+    has_css_counters: bool,
     // a number no differently parsed sheet has
     identity: u64,
     // the compounds that carry :hover, or none where one sits inside another pseudo-class
@@ -3507,6 +4638,8 @@ pub struct Stylesheet {
     // enclosing @scope chains referenced by Rule.scopes (1-based; empty for unscoped sheets)
     scope_chains: Vec<Box<[Rc<ScopeBlock>]>>,
     position_tries: Vec<PositionTryRule>,
+    page_rules: Vec<PageRule>,
+    counter_styles: Vec<CounterStyleRule>,
 }
 
 // a compound that carries :hover: the tag, id and classes an element needs to match it, and
@@ -3602,11 +4735,19 @@ fn hover_uses(rules: &[Rule], scope_chains: &[Box<[Rc<ScopeBlock>]>]) -> Option<
 
 fn media_lists(rules: &[Rule]) -> Vec<Rc<crate::media::MediaQueryList>> {
     let mut lists: Vec<Rc<crate::media::MediaQueryList>> = Vec::new();
-    for condition in rules.iter().flat_map(|rule| &rule.conditions) {
-        if let RuleCondition::Media(list) = condition
-            && !lists.iter().any(|known| Rc::ptr_eq(known, list))
-        {
+    let mut push = |list: &Rc<crate::media::MediaQueryList>| {
+        if !lists.iter().any(|known| Rc::ptr_eq(known, list)) {
             lists.push(list.clone());
+        }
+    };
+    for condition in rules.iter().flat_map(|rule| &rule.conditions) {
+        match condition {
+            RuleCondition::Media(list) => push(list),
+            RuleCondition::TypedMedia { screen, print } => {
+                push(screen);
+                push(print);
+            }
+            RuleCondition::Container(_) => {}
         }
     }
     lists
@@ -4842,15 +5983,9 @@ pub(crate) struct Animation {
 }
 
 impl Stylesheet {
+    #[inline]
     fn has_generated_content(&self) -> bool {
-        self.rules.iter().any(|rule| {
-            rule.selectors.iter().any(|selector| {
-                selector
-                    .parts
-                    .last()
-                    .is_some_and(|part| part.compound.pseudo_element.is_some())
-            })
-        })
+        self.has_generated_content
     }
 }
 
@@ -4881,8 +6016,15 @@ fn collect_shadow_selectors(rules: &[Rule]) -> (ShadowSelectors, ShadowSelectors
 impl Stylesheet {
     pub fn parse(source: &str) -> Result<Self, String> {
         let (source, shifts) = strip_comments(source);
-        let (mut rules, keyframes, font_faces, scope_chains, position_tries) =
-            parse_stylesheet(&source, None)?;
+        let ParsedSheet {
+            mut rules,
+            keyframes,
+            font_faces,
+            scope_chains,
+            position_tries,
+            page_rules,
+            counter_styles,
+        } = parse_stylesheet(&source, None)?;
         unshift_rules(&mut rules, &shifts);
         let index = RuleIndex::build(&rules);
         let (slotted_selectors, part_selectors) = collect_shadow_selectors(&rules);
@@ -4904,6 +6046,7 @@ impl Stylesheet {
         });
         let custom_prop_index = RuleIndex::build_subset(&rules, &custom_rules);
         let content_rules = generated_content_rules(&rules);
+        let has_generated_content = !content_rules.is_empty();
         let generated_content_index = RuleIndex::build_subset(&rules, &content_rules);
         let has_transitions = rules.iter().any(rule_declares_transition);
         let has_animations = !keyframes.is_empty()
@@ -4941,6 +6084,7 @@ impl Stylesheet {
                     || map_logical_pair(p, WritingMode::HorizontalTb, false).is_some()
             })
         });
+        let has_css_counters = rules_use_css_counters(&rules);
         let styled_pseudo = styled_pseudo_elements(&rules);
         Ok(Self {
             identity: next_identity(),
@@ -4967,11 +6111,15 @@ impl Stylesheet {
             has_container_queries,
             has_auto_content_visibility,
             has_logical_properties,
+            has_generated_content,
+            has_css_counters,
             shadow_sheets: RefCell::default(),
             styled_pseudo_elements: styled_pseudo,
             font_faces,
             scope_chains,
             position_tries,
+            page_rules,
+            counter_styles,
         })
     }
 
@@ -4979,8 +6127,15 @@ impl Stylesheet {
     pub fn parse_recovering(source: &str) -> (Self, Vec<String>) {
         let (source, shifts) = strip_comments(source);
         let mut dropped = Vec::new();
-        let (mut rules, keyframes, font_faces, scope_chains, position_tries) =
-            parse_stylesheet(&source, Some(&mut dropped)).unwrap_or_default();
+        let ParsedSheet {
+            mut rules,
+            keyframes,
+            font_faces,
+            scope_chains,
+            position_tries,
+            page_rules,
+            counter_styles,
+        } = parse_stylesheet(&source, Some(&mut dropped)).unwrap_or_default();
         unshift_rules(&mut rules, &shifts);
         let index = RuleIndex::build(&rules);
         let (slotted_selectors, part_selectors) = collect_shadow_selectors(&rules);
@@ -5002,6 +6157,7 @@ impl Stylesheet {
         });
         let custom_prop_index = RuleIndex::build_subset(&rules, &custom_rules);
         let content_rules = generated_content_rules(&rules);
+        let has_generated_content = !content_rules.is_empty();
         let generated_content_index = RuleIndex::build_subset(&rules, &content_rules);
         let has_transitions = rules.iter().any(rule_declares_transition);
         let has_animations = !keyframes.is_empty()
@@ -5039,6 +6195,7 @@ impl Stylesheet {
                     || map_logical_pair(p, WritingMode::HorizontalTb, false).is_some()
             })
         });
+        let has_css_counters = rules_use_css_counters(&rules);
         let styled_pseudo = styled_pseudo_elements(&rules);
         (
             Self {
@@ -5066,14 +6223,514 @@ impl Stylesheet {
                 has_container_queries,
                 has_auto_content_visibility,
                 has_logical_properties,
+                has_generated_content,
+                has_css_counters,
                 shadow_sheets: RefCell::default(),
                 styled_pseudo_elements: styled_pseudo,
                 font_faces,
                 scope_chains,
                 position_tries,
+                page_rules,
+                counter_styles,
             },
             dropped,
         )
+    }
+
+    pub(crate) fn has_css_counters(&self) -> bool {
+        self.has_css_counters
+    }
+
+    #[inline]
+    pub(crate) fn style_pass() -> u64 {
+        STYLE_PASS.with(std::cell::Cell::get)
+    }
+
+    #[inline]
+    pub(crate) fn in_style_pass() -> bool {
+        STYLE_MEMO.with(|memo| memo.borrow().is_some())
+    }
+
+    // resolves @page box geometry for a 0-based page index and optional named page
+    pub(crate) fn resolve_page_box(
+        &self,
+        page_index: usize,
+        page_name: Option<&str>,
+        blank: bool,
+        default_page: crate::layout::Size,
+        state: &StyleState,
+    ) -> PageBox {
+        let mut matched: Vec<((u8, u8, u8), usize, &PageRule)> = Vec::new();
+        for (order, rule) in self.page_rules.iter().enumerate() {
+            let cond_ok = rule.conditions.iter().all(|condition| match condition {
+                RuleCondition::Media(media) => media.matches(state),
+                RuleCondition::TypedMedia { screen, print } => {
+                    if is_print_media() {
+                        print.matches(state)
+                    } else {
+                        screen.matches(state)
+                    }
+                }
+                RuleCondition::Container(_) => true,
+            });
+            if !cond_ok {
+                continue;
+            }
+            if let Some(best) = rule
+                .selectors
+                .iter()
+                .filter(|sel| sel.matches(page_index, page_name, blank))
+                .map(PageSelector::specificity)
+                .max()
+            {
+                matched.push((best, order, rule));
+            }
+        }
+        matched.sort_by_key(|(spec, order, _)| (*spec, *order));
+        let mut size = default_page;
+        let mut margin_top = Length::px(0.0);
+        let mut margin_right = Length::px(0.0);
+        let mut margin_bottom = Length::px(0.0);
+        let mut margin_left = Length::px(0.0);
+        let mut background = Color::WHITE;
+        for (_, _, rule) in matched {
+            if let Some(rule_size) = rule.size {
+                size = match rule_size {
+                    PageSize::Auto => default_page,
+                    PageSize::Portrait => crate::layout::Size {
+                        width: default_page.width.min(default_page.height),
+                        height: default_page.width.max(default_page.height),
+                    },
+                    PageSize::Landscape => crate::layout::Size {
+                        width: default_page.width.max(default_page.height),
+                        height: default_page.width.min(default_page.height),
+                    },
+                    PageSize::Explicit(w, h) => crate::layout::Size {
+                        width: w,
+                        height: h,
+                    },
+                };
+            }
+            if let Some(v) = rule.margin_top {
+                margin_top = v;
+            }
+            if let Some(v) = rule.margin_right {
+                margin_right = v;
+            }
+            if let Some(v) = rule.margin_bottom {
+                margin_bottom = v;
+            }
+            if let Some(v) = rule.margin_left {
+                margin_left = v;
+            }
+            if let Some(bg) = rule.background {
+                background = bg;
+            }
+        }
+        let mt = margin_top
+            .resolve(size.height, 16.0)
+            .unwrap_or(0.0)
+            .max(0.0);
+        let mr = margin_right
+            .resolve(size.width, 16.0)
+            .unwrap_or(0.0)
+            .max(0.0);
+        let mb = margin_bottom
+            .resolve(size.height, 16.0)
+            .unwrap_or(0.0)
+            .max(0.0);
+        let ml = margin_left
+            .resolve(size.width, 16.0)
+            .unwrap_or(0.0)
+            .max(0.0);
+        PageBox {
+            size,
+            margin: [mt, mr, mb, ml],
+            background,
+        }
+    }
+
+    pub fn page_geometry(
+        &self,
+        page_index: usize,
+        default_page: crate::layout::Size,
+    ) -> (crate::layout::Size, [f32; 4]) {
+        let _guard = use_print_media(true);
+        let state = StyleState {
+            viewport_width: default_page.width,
+            viewport_height: default_page.height,
+            ..StyleState::default()
+        };
+        let resolved = self.resolve_page_box(page_index, None, false, default_page, &state);
+        (resolved.size, resolved.margin)
+    }
+
+    fn find_counter_style(&self, name: &str) -> Option<&CounterStyleRule> {
+        self.counter_styles
+            .iter()
+            .rev()
+            .find(|rule| rule.name == name)
+            .or_else(|| {
+                let lower = name.to_ascii_lowercase();
+                self.counter_styles
+                    .iter()
+                    .rev()
+                    .find(|rule| rule.name.eq_ignore_ascii_case(&lower))
+            })
+    }
+
+    fn resolve_effective_counter_style(
+        &self,
+        name: &str,
+        visited: &mut Vec<String>,
+    ) -> Option<CounterStyleRule> {
+        let author = self.find_counter_style(name);
+        let base_rule = match author {
+            Some(rule) => rule.clone(),
+            None => return predefined_counter_rule(name),
+        };
+        let CounterSystem::Extends(ref parent_name) = base_rule.system else {
+            return Some(base_rule);
+        };
+        if visited.iter().any(|seen| seen == &base_rule.name) {
+            // cyclic extends falls back to extending decimal per css counter styles level 3
+            let mut merged = predefined_counter_rule("decimal")?;
+            if base_rule.negative.is_some() {
+                merged.negative = base_rule.negative;
+            }
+            if base_rule.prefix.is_some() {
+                merged.prefix = base_rule.prefix;
+            }
+            if base_rule.suffix.is_some() {
+                merged.suffix = base_rule.suffix;
+            }
+            if base_rule.range.is_some() {
+                merged.range = base_rule.range;
+            }
+            if base_rule.pad.is_some() {
+                merged.pad = base_rule.pad;
+            }
+            if base_rule.fallback.is_some() {
+                merged.fallback = base_rule.fallback;
+            }
+            return Some(merged);
+        }
+        visited.push(base_rule.name.clone());
+        let mut parent = self
+            .resolve_effective_counter_style(parent_name, visited)
+            .or_else(|| predefined_counter_rule("decimal"))?;
+        visited.pop();
+        parent.name = base_rule.name;
+        if base_rule.negative.is_some() {
+            parent.negative = base_rule.negative;
+        }
+        if base_rule.prefix.is_some() {
+            parent.prefix = base_rule.prefix;
+        }
+        if base_rule.suffix.is_some() {
+            parent.suffix = base_rule.suffix;
+        }
+        if base_rule.range.is_some() {
+            parent.range = base_rule.range;
+        }
+        if base_rule.pad.is_some() {
+            parent.pad = base_rule.pad;
+        }
+        if base_rule.fallback.is_some() {
+            parent.fallback = base_rule.fallback;
+        }
+        Some(parent)
+    }
+
+    fn format_counter_inner(
+        &self,
+        style_name: &str,
+        value: i32,
+        include_affixes: bool,
+        fallback_seen: &mut Vec<String>,
+    ) -> String {
+        if style_name.eq_ignore_ascii_case("none") {
+            return String::new();
+        }
+        if self.find_counter_style(style_name).is_none()
+            && let Some(predefined) = format_predefined_counter(style_name, value, include_affixes)
+        {
+            return predefined;
+        }
+        let key = style_name.to_string();
+        if fallback_seen.iter().any(|seen| seen == &key) {
+            return format_predefined_counter("decimal", value, include_affixes)
+                .unwrap_or_else(|| value.to_string());
+        }
+        let mut ext_seen = Vec::new();
+        let Some(rule) = self.resolve_effective_counter_style(style_name, &mut ext_seen) else {
+            return format_predefined_counter("decimal", value, include_affixes)
+                .unwrap_or_else(|| value.to_string());
+        };
+        let in_range = match &rule.range {
+            Some(ranges) => ranges.iter().any(|&(lo, hi)| {
+                lo.is_none_or(|min| value >= min) && hi.is_none_or(|max| value <= max)
+            }),
+            None => match rule.system {
+                CounterSystem::Cyclic | CounterSystem::Numeric | CounterSystem::Fixed(_) => true,
+                CounterSystem::Alphabetic | CounterSystem::Symbolic => value >= 1,
+                CounterSystem::Additive => value >= 0,
+                CounterSystem::Extends(_) => true,
+            },
+        };
+        let uses_negative = matches!(
+            rule.system,
+            CounterSystem::Symbolic
+                | CounterSystem::Alphabetic
+                | CounterSystem::Numeric
+                | CounterSystem::Additive
+        );
+        let v = i64::from(value);
+        let initial = if !in_range {
+            None
+        } else {
+            let mag = if uses_negative && v < 0 { -v } else { v };
+            match rule.system {
+                CounterSystem::Cyclic => {
+                    if rule.symbols.is_empty() {
+                        None
+                    } else {
+                        let n = rule.symbols.len() as i64;
+                        let idx = (v - 1).rem_euclid(n) as usize;
+                        Some(rule.symbols[idx].clone())
+                    }
+                }
+                CounterSystem::Fixed(first) => {
+                    let offset = v - i64::from(first);
+                    if offset >= 0 && (offset as usize) < rule.symbols.len() {
+                        Some(rule.symbols[offset as usize].clone())
+                    } else {
+                        None
+                    }
+                }
+                CounterSystem::Symbolic => {
+                    if mag < 1 || rule.symbols.is_empty() {
+                        None
+                    } else {
+                        let n = rule.symbols.len() as i64;
+                        let idx = ((mag - 1) % n) as usize;
+                        let repeat = ((mag - 1) / n + 1).min(512) as usize;
+                        Some(rule.symbols[idx].repeat(repeat))
+                    }
+                }
+                CounterSystem::Alphabetic => {
+                    let refs: Vec<&str> = rule.symbols.iter().map(String::as_str).collect();
+                    format_alphabetic_slice(mag, &refs)
+                }
+                CounterSystem::Numeric => {
+                    let refs: Vec<&str> = rule.symbols.iter().map(String::as_str).collect();
+                    format_numeric_slice(mag, &refs)
+                }
+                CounterSystem::Additive => {
+                    let table: Vec<(i64, &str)> = rule
+                        .additive_symbols
+                        .iter()
+                        .map(|(w, s)| (i64::from(*w), s.as_str()))
+                        .collect();
+                    format_additive_table(mag, &table)
+                }
+                CounterSystem::Extends(_) => None,
+            }
+        };
+        let Some(body) = initial else {
+            fallback_seen.push(key);
+            let fb = rule.fallback.as_deref().unwrap_or("decimal");
+            let out = self.format_counter_inner(fb, value, include_affixes, fallback_seen);
+            fallback_seen.pop();
+            return out;
+        };
+        let (neg_prefix, neg_suffix) = rule
+            .negative
+            .as_ref()
+            .map_or(("-", ""), |(pre, suf)| (pre.as_str(), suf.as_str()));
+        let is_neg = uses_negative && v < 0;
+        let padded = if let Some((pad_width, pad_sym)) = &rule.pad {
+            let neg_len = if is_neg {
+                neg_prefix.chars().count() + neg_suffix.chars().count()
+            } else {
+                0
+            };
+            let current = body.chars().count() + neg_len;
+            if *pad_width > current && !pad_sym.is_empty() {
+                let extra = (*pad_width - current).min(256);
+                format!("{}{body}", pad_sym.repeat(extra))
+            } else {
+                body
+            }
+        } else {
+            body
+        };
+        let signed = if is_neg {
+            format!("{neg_prefix}{padded}{neg_suffix}")
+        } else {
+            padded
+        };
+        if !include_affixes {
+            return signed;
+        }
+        let prefix = rule.prefix.as_deref().unwrap_or("");
+        let suffix = rule.suffix.as_deref().unwrap_or(". ");
+        format!("{prefix}{signed}{suffix}")
+    }
+
+    pub(crate) fn format_counter_value(
+        &self,
+        style_name: &str,
+        value: i32,
+        include_affixes: bool,
+    ) -> String {
+        let mut seen = Vec::new();
+        self.format_counter_inner(style_name, value, include_affixes, &mut seen)
+    }
+
+    pub(crate) fn format_list_marker(
+        &self,
+        list_style: ListStyleType,
+        ordinal: i32,
+        inside: bool,
+    ) -> Option<MarkerRender> {
+        match list_style {
+            ListStyleType::None => None,
+            ListStyleType::Literal(id) => Some(MarkerRender::Text(css_string(id)?)),
+            ListStyleType::Custom(id) => {
+                let name = css_string(id)?;
+                Some(MarkerRender::Text(
+                    self.format_counter_value(&name, ordinal, true),
+                ))
+            }
+            builtin => {
+                let name = builtin.builtin_name()?;
+                if self.find_counter_style(name).is_some() {
+                    return Some(MarkerRender::Text(
+                        self.format_counter_value(name, ordinal, true),
+                    ));
+                }
+                match builtin {
+                    ListStyleType::Disc => Some(MarkerRender::Bullet(BulletKind::Disc)),
+                    ListStyleType::Circle => Some(MarkerRender::Bullet(BulletKind::Circle)),
+                    ListStyleType::Square => Some(MarkerRender::Bullet(BulletKind::Square)),
+                    ListStyleType::DisclosureOpen => Some(MarkerRender::Text(if inside {
+                        "\u{25BE} ".to_string()
+                    } else {
+                        "\u{25BE}".to_string()
+                    })),
+                    ListStyleType::DisclosureClosed => Some(MarkerRender::Text(if inside {
+                        "\u{25B8} ".to_string()
+                    } else {
+                        "\u{25B8}".to_string()
+                    })),
+                    _ => {
+                        let label = builtin.marker_text(ordinal)?;
+                        Some(MarkerRender::Text(if inside {
+                            format!("{label} ")
+                        } else {
+                            label
+                        }))
+                    }
+                }
+            }
+        }
+    }
+
+    // evaluates a css content declaration including string literals, counter(), counters(), and attr()
+    pub(crate) fn evaluate_content(
+        &self,
+        context: StyleContext<'_>,
+        lookup_counter: &dyn Fn(&str) -> Vec<i32>,
+    ) -> ContentResult {
+        if !self.has_generated_content() && !context.document.has_shadow_roots() {
+            return ContentResult::Normal;
+        }
+        let values = self.cascaded_values(
+            context.document,
+            context.node,
+            context.pseudo,
+            context.state,
+        );
+        let Some((_, _, raw)) = values.get("content") else {
+            return ContentResult::Normal;
+        };
+        let empty = BTreeMap::new();
+        let custom_properties =
+            inherited_custom_properties(context.state, context.document, context.node)
+                .unwrap_or(&empty);
+        let Some(resolved) = resolve_custom_value(raw, custom_properties) else {
+            return ContentResult::Normal;
+        };
+        let resolved = strip_content_alt_text(resolved.trim());
+        if resolved.eq_ignore_ascii_case("normal") {
+            return ContentResult::Normal;
+        }
+        if resolved.eq_ignore_ascii_case("none") {
+            return ContentResult::None;
+        }
+        let tokens = split_css_tokens(resolved);
+        if tokens.is_empty() {
+            return ContentResult::Normal;
+        }
+        let mut out = String::new();
+        let mut any = false;
+        for token in tokens {
+            if let Some(s) = parse_css_string(token) {
+                out.push_str(&s);
+                any = true;
+            } else if let Some(inner) = strip_ci_fn(token, "counter") {
+                let args = split_top_level(inner);
+                if let Some(name) = args.first().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                    let style = args
+                        .get(1)
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("decimal");
+                    let value = lookup_counter(name).last().copied().unwrap_or(0);
+                    out.push_str(&self.format_counter_value(style, value, false));
+                    any = true;
+                }
+            } else if let Some(inner) = strip_ci_fn(token, "counters") {
+                let args = split_top_level(inner);
+                if args.len() >= 2 {
+                    let name = args[0].trim();
+                    let sep = parse_css_string(args[1].trim()).unwrap_or_default();
+                    let style = args
+                        .get(2)
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("decimal");
+                    let vals = lookup_counter(name);
+                    if vals.is_empty() {
+                        out.push_str(&self.format_counter_value(style, 0, false));
+                    } else {
+                        for (idx, val) in vals.into_iter().enumerate() {
+                            if idx > 0 {
+                                out.push_str(&sep);
+                            }
+                            out.push_str(&self.format_counter_value(style, val, false));
+                        }
+                    }
+                    any = true;
+                }
+            } else if let Some(inner) = strip_ci_fn(token, "attr") {
+                let attr_name = inner.trim();
+                if let Some(val) = context
+                    .document
+                    .element(context.node)
+                    .and_then(|el| el.attr(attr_name))
+                {
+                    out.push_str(val);
+                }
+                any = true;
+            }
+        }
+        if any {
+            ContentResult::Text(out)
+        } else {
+            ContentResult::Normal
+        }
     }
 
     pub(crate) fn apply_position_try(&self, style: &mut Style, name: &str) -> bool {
@@ -5397,6 +7054,12 @@ impl Stylesheet {
             return false;
         }
         let is_root = is_root_element(document, node, state);
+        if !self
+            .custom_prop_index
+            .has_candidates(element, None, is_root)
+        {
+            return false;
+        }
         let elem_bloom = element.class_bloom();
         let ancestors = ancestor_bloom(document, node);
         let active_flags = active_state_flags(state);
@@ -6399,14 +8062,35 @@ impl Stylesheet {
         parent_font_size: f32,
         state: &StyleState,
     ) -> (Style, f32) {
-        let style = self.style_for(StyleContext {
+        let parent_text = SharedText::of(&inherited_text(parent));
+        let (style, font_size) = self.child_style_rc(
+            document,
+            node,
+            parent,
+            &parent_text,
+            parent_font_size,
+            state,
+        );
+        (*style, font_size)
+    }
+
+    pub(crate) fn child_style_rc(
+        &self,
+        document: &Document,
+        node: NodeId,
+        parent: &Style,
+        parent_text: &SharedText,
+        parent_font_size: f32,
+        state: &StyleState,
+    ) -> (Rc<Style>, f32) {
+        let style = self.style_for_rc(StyleContext {
             document,
             node,
             pseudo: None,
             parent_font_size,
             parent_color: parent.color,
             parent_weight: parent.font_weight,
-            parent_text: SharedText::of(&inherited_text(parent)),
+            parent_text: parent_text.clone(),
             state,
         });
         let font_size = style
@@ -9998,9 +11682,69 @@ fn scope_proximity_bits(hops: usize) -> usize {
     rank << (usize::BITS - 16)
 }
 
+fn rules_use_css_counters(rules: &[Rule]) -> bool {
+    rules.iter().any(|rule| {
+        rule.declarations.iter().any(|decl| {
+            matches!(
+                decl.property.as_str(),
+                "counter-reset" | "counter-increment" | "counter-set"
+            ) || (decl.property == "content"
+                && (decl.value.to_ascii_lowercase().contains("counter(")
+                    || decl.value.to_ascii_lowercase().contains("counters(")
+                    || decl.value.to_ascii_lowercase().contains("attr(")))
+        })
+    })
+}
+
+fn strip_content_alt_text(value: &str) -> &str {
+    let bytes = value.as_bytes();
+    let mut depth = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => quote = Some(b),
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            b'/' if depth == 0 => return value[..i].trim(),
+            _ => {}
+        }
+        i += 1;
+    }
+    value.trim()
+}
+
+fn strip_ci_fn<'a>(token: &'a str, name: &str) -> Option<&'a str> {
+    let token = token.trim();
+    if token.len() <= name.len() + 2 || !token.ends_with(')') {
+        return None;
+    }
+    let head = token.get(..name.len())?;
+    if !head.eq_ignore_ascii_case(name) || token.as_bytes().get(name.len()) != Some(&b'(') {
+        return None;
+    }
+    Some(&token[name.len() + 1..token.len() - 1])
+}
+
 #[derive(Clone, Debug)]
 enum RuleCondition {
     Media(Rc<MediaQueryList>),
+    TypedMedia {
+        screen: Rc<MediaQueryList>,
+        print: Rc<MediaQueryList>,
+    },
     Container(Rc<ContainerQuery>),
 }
 
@@ -10008,6 +11752,13 @@ impl Rule {
     fn applies(&self, document: &Document, node: NodeId, state: &StyleState) -> bool {
         self.conditions.iter().all(|condition| match condition {
             RuleCondition::Media(media) => media.matches(state),
+            RuleCondition::TypedMedia { screen, print } => {
+                if is_print_media() {
+                    print.matches(state)
+                } else {
+                    screen.matches(state)
+                }
+            }
             RuleCondition::Container(query) => query.matches(document, node, state),
         })
     }
@@ -10127,6 +11878,8 @@ struct RuleSink<'a> {
     font_faces: Vec<FontFaceRule>,
     scope_chains: Vec<Box<[Rc<ScopeBlock>]>>,
     position_tries: Vec<PositionTryRule>,
+    page_rules: Vec<PageRule>,
+    counter_styles: Vec<CounterStyleRule>,
     dropped: Option<&'a mut Vec<String>>,
     // where the text being parsed starts, so a slice of it gives its place
     base: usize,
@@ -10306,13 +12059,15 @@ impl RuleSink<'_> {
                     .min(UNLAYERED - 1)
             };
         }
-        (
-            self.rules,
-            self.keyframes,
-            self.font_faces,
-            self.scope_chains,
-            self.position_tries,
-        )
+        ParsedSheet {
+            rules: self.rules,
+            keyframes: self.keyframes,
+            font_faces: self.font_faces,
+            scope_chains: self.scope_chains,
+            position_tries: self.position_tries,
+            page_rules: self.page_rules,
+            counter_styles: self.counter_styles,
+        }
     }
 }
 
@@ -10326,14 +12081,16 @@ struct RuleScope {
     parent_header: Range<usize>,
 }
 
-// a stylesheet's rules, keyframes, font faces, @scope chains and @position-try rules
-type ParsedSheet = (
-    Vec<Rule>,
-    Vec<Keyframes>,
-    Vec<FontFaceRule>,
-    Vec<Box<[Rc<ScopeBlock>]>>,
-    Vec<PositionTryRule>,
-);
+#[derive(Default)]
+struct ParsedSheet {
+    rules: Vec<Rule>,
+    keyframes: Vec<Keyframes>,
+    font_faces: Vec<FontFaceRule>,
+    scope_chains: Vec<Box<[Rc<ScopeBlock>]>>,
+    position_tries: Vec<PositionTryRule>,
+    page_rules: Vec<PageRule>,
+    counter_styles: Vec<CounterStyleRule>,
+}
 
 fn parse_stylesheet(
     source: &str,
@@ -10348,6 +12105,8 @@ fn parse_stylesheet(
         font_faces: Vec::new(),
         scope_chains: Vec::new(),
         position_tries: Vec::new(),
+        page_rules: Vec::new(),
+        counter_styles: Vec::new(),
         dropped,
         base: source.as_ptr() as usize,
     };
@@ -10425,11 +12184,19 @@ fn parse_at_rule(
     let name = name.unwrap_or_default();
     let mut inner = scope.clone();
     match name.as_str() {
-        "media" => inner
-            .conditions
-            .push(RuleCondition::Media(Rc::new(MediaQueryList::parse(
-                prelude,
-            )))),
+        "media" => {
+            let screen = Rc::new(MediaQueryList::parse(prelude));
+            let lower = prelude.to_ascii_lowercase();
+            if lower.contains("print") || lower.contains("screen") {
+                let rewritten = rewrite_media_query_for_print(prelude);
+                let print = Rc::new(MediaQueryList::parse(&rewritten));
+                inner
+                    .conditions
+                    .push(RuleCondition::TypedMedia { screen, print });
+            } else {
+                inner.conditions.push(RuleCondition::Media(screen));
+            }
+        }
         "container" => {
             inner
                 .conditions
@@ -10492,6 +12259,20 @@ fn parse_at_rule(
             }
             return Ok(());
         }
+        "page" => {
+            match parse_page_rule(prelude, body, &scope.conditions) {
+                Some(rule) => sink.page_rules.push(rule),
+                None => sink.drop_or_fail(format!("unsupported @page rule: {header}"))?,
+            }
+            return Ok(());
+        }
+        "counter-style" => {
+            match parse_counter_style_rule(prelude, body) {
+                Some(rule) => sink.counter_styles.push(rule),
+                None => sink.drop_or_fail(format!("unsupported @counter-style rule: {header}"))?,
+            }
+            return Ok(());
+        }
         _ => return sink.drop_or_fail(format!("unsupported at-rule: {header}")),
     }
     // inside a style rule, a conditional rule holds declarations for the same selector
@@ -10499,6 +12280,656 @@ fn parse_at_rule(
         Some(parent) => parse_rule_body(&parent, inner.parent_header.clone(), body, &inner, sink),
         None => parse_rules(body, &inner, sink),
     }
+}
+
+// rewrites media types in a query list so print evaluates through the existing screen matcher
+fn rewrite_media_query_for_print(prelude: &str) -> String {
+    split_top_level(prelude)
+        .into_iter()
+        .map(|branch| {
+            let trimmed = branch.trim();
+            if trimmed.starts_with('(') {
+                return trimmed.to_string();
+            }
+            let mut parts = trimmed.splitn(2, char::is_whitespace);
+            let first = parts.next().unwrap_or("");
+            let rest = parts.next().unwrap_or("").trim();
+            let first_lower = first.to_ascii_lowercase();
+            let (prefix, media_type, tail) = if first_lower == "not" || first_lower == "only" {
+                let mut inner = rest.splitn(2, char::is_whitespace);
+                let second = inner.next().unwrap_or("");
+                let tail = inner.next().unwrap_or("").trim();
+                (Some(first), second, tail)
+            } else {
+                (None, first, rest)
+            };
+            let mapped = match media_type.to_ascii_lowercase().as_str() {
+                "print" => "screen",
+                "screen" => "speech",
+                _ => media_type,
+            };
+            let mut out = String::new();
+            if let Some(p) = prefix {
+                out.push_str(p);
+                out.push(' ');
+            }
+            out.push_str(mapped);
+            if !tail.is_empty() {
+                out.push(' ');
+                out.push_str(tail);
+            }
+            out
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn parse_page_selector(raw: &str) -> Option<PageSelector> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Some(PageSelector::default());
+    }
+    let mut selector = PageSelector::default();
+    let (name_part, pseudo_part) = match trimmed.find(':') {
+        Some(idx) => (&trimmed[..idx], &trimmed[idx..]),
+        None => (trimmed, ""),
+    };
+    let name_part = name_part.trim();
+    if !name_part.is_empty() {
+        if !is_valid_custom_ident(name_part) || name_part.eq_ignore_ascii_case("auto") {
+            return None;
+        }
+        selector.name = Some(name_part.to_string());
+    }
+    if !pseudo_part.is_empty() {
+        for piece in pseudo_part.split(':').skip(1) {
+            match piece.trim().to_ascii_lowercase().as_str() {
+                "first" => selector.first = true,
+                "left" => selector.left = true,
+                "right" => selector.right = true,
+                "blank" => selector.blank = true,
+                _ => return None,
+            }
+        }
+    }
+    Some(selector)
+}
+
+fn parse_page_size(value: &str) -> Option<PageSize> {
+    const MM: f32 = 96.0 / 25.4;
+    let named_size = |word: &str| -> Option<(f32, f32)> {
+        Some(match word {
+            "a5" => (148.0 * MM, 210.0 * MM),
+            "a4" => (210.0 * MM, 297.0 * MM),
+            "a3" => (297.0 * MM, 420.0 * MM),
+            "b5" => (176.0 * MM, 250.0 * MM),
+            "b4" => (250.0 * MM, 353.0 * MM),
+            "jis-b5" => (182.0 * MM, 257.0 * MM),
+            "jis-b4" => (257.0 * MM, 364.0 * MM),
+            "letter" => (8.5 * 96.0, 11.0 * 96.0),
+            "legal" => (8.5 * 96.0, 14.0 * 96.0),
+            "ledger" => (11.0 * 96.0, 17.0 * 96.0),
+            _ => return None,
+        })
+    };
+    let words: Vec<String> = value
+        .split_ascii_whitespace()
+        .map(|w| w.to_ascii_lowercase())
+        .collect();
+    match words.as_slice() {
+        [one] if one == "auto" => Some(PageSize::Auto),
+        [one] if one == "portrait" => Some(PageSize::Portrait),
+        [one] if one == "landscape" => Some(PageSize::Landscape),
+        [one] => {
+            if let Some((w, h)) = named_size(one) {
+                return Some(PageSize::Explicit(w, h));
+            }
+            let len = parse_length(one)?.resolve(0.0, 16.0).filter(|v| *v > 0.0)?;
+            Some(PageSize::Explicit(len, len))
+        }
+        [first, second] => {
+            let orient = |word: &str| match word {
+                "portrait" => Some(false),
+                "landscape" => Some(true),
+                _ => None,
+            };
+            if let Some((w, h)) = named_size(first)
+                && let Some(is_landscape) = orient(second)
+            {
+                let (rw, rh) = if is_landscape {
+                    (w.max(h), w.min(h))
+                } else {
+                    (w.min(h), w.max(h))
+                };
+                return Some(PageSize::Explicit(rw, rh));
+            }
+            if let Some(is_landscape) = orient(first)
+                && let Some((w, h)) = named_size(second)
+            {
+                let (rw, rh) = if is_landscape {
+                    (w.max(h), w.min(h))
+                } else {
+                    (w.min(h), w.max(h))
+                };
+                return Some(PageSize::Explicit(rw, rh));
+            }
+            let w = parse_length(first)?
+                .resolve(0.0, 16.0)
+                .filter(|v| *v > 0.0)?;
+            let h = parse_length(second)?
+                .resolve(0.0, 16.0)
+                .filter(|v| *v > 0.0)?;
+            Some(PageSize::Explicit(w, h))
+        }
+        _ => None,
+    }
+}
+
+// strips nested margin-box at-rule blocks from an @page body before declaration parsing
+fn strip_nested_blocks(body: &str) -> String {
+    let mut out = String::with_capacity(body.len());
+    let bytes = body.as_bytes();
+    let mut i = 0;
+    let mut depth = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut at_start: Option<usize> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if depth == 0 && at_start.is_none() {
+                out.push(b as char);
+            }
+            if b == b'\\' && i + 1 < bytes.len() {
+                if depth == 0 && at_start.is_none() {
+                    out.push(bytes[i + 1] as char);
+                }
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            quote = Some(b);
+            if depth == 0 && at_start.is_none() {
+                out.push(b as char);
+            }
+            i += 1;
+            continue;
+        }
+        if depth == 0 && at_start.is_none() && b == b'@' {
+            at_start = Some(i);
+            i += 1;
+            continue;
+        }
+        if b == b'{' {
+            depth += 1;
+            i += 1;
+            continue;
+        }
+        if b == b'}' {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                at_start = None;
+                out.push(';');
+            }
+            i += 1;
+            continue;
+        }
+        if depth == 0 && at_start.is_none() {
+            out.push(b as char);
+        } else if depth == 0 && b == b';' {
+            at_start = None;
+        }
+        i += 1;
+    }
+    out
+}
+
+fn parse_page_rule(prelude: &str, body: &str, conditions: &[RuleCondition]) -> Option<PageRule> {
+    let selectors = if prelude.trim().is_empty() {
+        vec![PageSelector::default()]
+    } else {
+        prelude
+            .split(',')
+            .map(parse_page_selector)
+            .collect::<Option<Vec<_>>>()?
+    };
+    let flat_body = strip_nested_blocks(body);
+    let declarations = parse_declarations(&flat_body, Some(&mut Vec::new())).ok()?;
+    let mut rule = PageRule {
+        selectors,
+        conditions: conditions.to_vec(),
+        size: None,
+        margin_top: None,
+        margin_right: None,
+        margin_bottom: None,
+        margin_left: None,
+        background: None,
+    };
+    for decl in declarations {
+        match decl.property.as_str() {
+            "size" => {
+                if let Some(size) = parse_page_size(&decl.value) {
+                    rule.size = Some(size);
+                }
+            }
+            "margin" => {
+                let edges = parse_edges(&decl.value);
+                rule.margin_top = Some(edges.top);
+                rule.margin_right = Some(edges.right);
+                rule.margin_bottom = Some(edges.bottom);
+                rule.margin_left = Some(edges.left);
+            }
+            "margin-top" => {
+                if let Some(len) = parse_length(&decl.value) {
+                    rule.margin_top = Some(len);
+                }
+            }
+            "margin-right" => {
+                if let Some(len) = parse_length(&decl.value) {
+                    rule.margin_right = Some(len);
+                }
+            }
+            "margin-bottom" => {
+                if let Some(len) = parse_length(&decl.value) {
+                    rule.margin_bottom = Some(len);
+                }
+            }
+            "margin-left" => {
+                if let Some(len) = parse_length(&decl.value) {
+                    rule.margin_left = Some(len);
+                }
+            }
+            "background" | "background-color" => {
+                if let Some(color) = parse_color(&decl.value) {
+                    rule.background = Some(color);
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(rule)
+}
+
+fn parse_counter_symbol(token: &str) -> Option<String> {
+    let token = token.trim();
+    if let Some(s) = parse_css_string(token) {
+        return Some(s);
+    }
+    is_valid_custom_ident(token).then(|| token.to_string())
+}
+
+fn parse_counter_style_rule(prelude: &str, body: &str) -> Option<CounterStyleRule> {
+    let name = prelude.trim();
+    if !is_valid_custom_ident(name) || name.eq_ignore_ascii_case("none") {
+        return None;
+    }
+    let declarations = parse_declarations(body, Some(&mut Vec::new())).ok()?;
+    let mut system = CounterSystem::Symbolic;
+    let mut symbols: Vec<String> = Vec::new();
+    let mut has_symbols = false;
+    let mut additive_symbols: Vec<(i32, String)> = Vec::new();
+    let mut has_additive = false;
+    let mut negative: Option<(String, String)> = None;
+    let mut prefix: Option<String> = None;
+    let mut suffix: Option<String> = None;
+    let mut range: Option<Vec<(Option<i32>, Option<i32>)>> = None;
+    let mut pad: Option<(usize, String)> = None;
+    let mut fallback: Option<String> = None;
+    for decl in declarations {
+        let val = decl.value.trim();
+        match decl.property.as_str() {
+            "system" => {
+                let tokens = split_css_tokens(val);
+                let parsed = match tokens.as_slice() {
+                    [kind] => match kind.to_ascii_lowercase().as_str() {
+                        "cyclic" => Some(CounterSystem::Cyclic),
+                        "numeric" => Some(CounterSystem::Numeric),
+                        "alphabetic" => Some(CounterSystem::Alphabetic),
+                        "symbolic" => Some(CounterSystem::Symbolic),
+                        "additive" => Some(CounterSystem::Additive),
+                        "fixed" => Some(CounterSystem::Fixed(1)),
+                        _ => None,
+                    },
+                    [kind, arg] if kind.eq_ignore_ascii_case("fixed") => {
+                        arg.parse::<i32>().ok().map(CounterSystem::Fixed)
+                    }
+                    [kind, base] if kind.eq_ignore_ascii_case("extends") => {
+                        if is_valid_custom_ident(base) && !base.eq_ignore_ascii_case("none") {
+                            Some(CounterSystem::Extends((*base).to_string()))
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(sys) = parsed {
+                    system = sys;
+                }
+            }
+            "symbols" => {
+                let tokens = split_css_tokens(val);
+                let parsed: Option<Vec<String>> =
+                    tokens.into_iter().map(parse_counter_symbol).collect();
+                if let Some(list) = parsed
+                    && !list.is_empty()
+                {
+                    symbols = list;
+                    has_symbols = true;
+                }
+            }
+            "additive-symbols" => {
+                let mut pairs = Vec::new();
+                let mut valid = true;
+                let mut prev_weight: Option<i32> = None;
+                for segment in split_top_level(val) {
+                    let tokens = split_css_tokens(segment.trim());
+                    let pair = match tokens.as_slice() {
+                        [a, b] => {
+                            if let Ok(w) = a.parse::<i32>()
+                                && w >= 0
+                                && let Some(s) = parse_counter_symbol(b)
+                            {
+                                Some((w, s))
+                            } else if let Ok(w) = b.parse::<i32>()
+                                && w >= 0
+                                && let Some(s) = parse_counter_symbol(a)
+                            {
+                                Some((w, s))
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    };
+                    let Some((w, s)) = pair else {
+                        valid = false;
+                        break;
+                    };
+                    if let Some(prev) = prev_weight
+                        && w >= prev
+                    {
+                        valid = false;
+                        break;
+                    }
+                    prev_weight = Some(w);
+                    pairs.push((w, s));
+                }
+                if valid && !pairs.is_empty() {
+                    additive_symbols = pairs;
+                    has_additive = true;
+                }
+            }
+            "negative" => {
+                let tokens = split_css_tokens(val);
+                match tokens.as_slice() {
+                    [pre] => {
+                        if let Some(pre) = parse_counter_symbol(pre) {
+                            negative = Some((pre, String::new()));
+                        }
+                    }
+                    [pre, suf] => {
+                        if let (Some(pre), Some(suf)) =
+                            (parse_counter_symbol(pre), parse_counter_symbol(suf))
+                        {
+                            negative = Some((pre, suf));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "prefix" => {
+                let tokens = split_css_tokens(val);
+                if let [one] = tokens.as_slice()
+                    && let Some(sym) = parse_counter_symbol(one)
+                {
+                    prefix = Some(sym);
+                }
+            }
+            "suffix" => {
+                let tokens = split_css_tokens(val);
+                if let [one] = tokens.as_slice()
+                    && let Some(sym) = parse_counter_symbol(one)
+                {
+                    suffix = Some(sym);
+                }
+            }
+            "range" => {
+                if val.eq_ignore_ascii_case("auto") {
+                    range = None;
+                } else {
+                    let mut ranges = Vec::new();
+                    let mut valid = true;
+                    for seg in val.split(',') {
+                        let words: Vec<&str> = seg.split_ascii_whitespace().collect();
+                        let [lo_s, hi_s] = words.as_slice() else {
+                            valid = false;
+                            break;
+                        };
+                        let parse_bound = |s: &str| -> Option<Option<i32>> {
+                            if s.eq_ignore_ascii_case("infinite") {
+                                Some(None)
+                            } else {
+                                s.parse::<i32>().ok().map(Some)
+                            }
+                        };
+                        let (Some(lo), Some(hi)) = (parse_bound(lo_s), parse_bound(hi_s)) else {
+                            valid = false;
+                            break;
+                        };
+                        if let (Some(l), Some(h)) = (lo, hi)
+                            && l > h
+                        {
+                            valid = false;
+                            break;
+                        }
+                        ranges.push((lo, hi));
+                    }
+                    if valid && !ranges.is_empty() {
+                        range = Some(ranges);
+                    }
+                }
+            }
+            "pad" => {
+                let tokens = split_css_tokens(val);
+                if let [a, b] = tokens.as_slice() {
+                    if let Ok(w) = a.parse::<i32>()
+                        && w >= 0
+                        && let Some(s) = parse_counter_symbol(b)
+                    {
+                        pad = Some((w as usize, s));
+                    } else if let Ok(w) = b.parse::<i32>()
+                        && w >= 0
+                        && let Some(s) = parse_counter_symbol(a)
+                    {
+                        pad = Some((w as usize, s));
+                    }
+                }
+            }
+            "fallback" => {
+                if is_valid_custom_ident(val) && !val.eq_ignore_ascii_case("none") {
+                    fallback = Some(val.to_string());
+                }
+            }
+            "speak-as" => {}
+            _ => {}
+        }
+    }
+    match &system {
+        CounterSystem::Extends(_) if has_symbols || has_additive => return None,
+        CounterSystem::Cyclic | CounterSystem::Fixed(_) | CounterSystem::Symbolic
+            if symbols.is_empty() =>
+        {
+            return None;
+        }
+        CounterSystem::Numeric | CounterSystem::Alphabetic if symbols.len() < 2 => return None,
+        CounterSystem::Additive if additive_symbols.is_empty() => return None,
+        _ => {}
+    }
+    Some(CounterStyleRule {
+        name: name.to_string(),
+        system,
+        symbols,
+        additive_symbols,
+        negative,
+        prefix,
+        suffix,
+        range,
+        pad,
+        fallback,
+    })
+}
+
+fn parse_column_count(value: &str) -> Option<Option<u32>> {
+    let trimmed = value.trim();
+    if trimmed.eq_ignore_ascii_case("auto") {
+        return Some(None);
+    }
+    let count = trimmed.parse::<i32>().ok()?;
+    (count >= 1).then_some(Some(count as u32))
+}
+
+fn parse_column_width(value: &str) -> Option<Length> {
+    let trimmed = value.trim();
+    if trimmed.eq_ignore_ascii_case("auto") {
+        return Some(Length::Auto);
+    }
+    let len = parse_length(trimmed)?;
+    if let Length::Terms(t) = len
+        && t.px < 0.0
+        && t.em == 0.0
+        && t.rem == 0.0
+        && t.percent == 0.0
+    {
+        return None;
+    }
+    Some(len)
+}
+
+fn parse_columns_shorthand(value: &str) -> Option<(Length, Option<u32>)> {
+    let words = split_words(value);
+    if words.is_empty() || words.len() > 2 {
+        return None;
+    }
+    let mut width: Option<Length> = None;
+    let mut count: Option<Option<u32>> = None;
+    let mut auto_count = 0usize;
+    for word in words {
+        if word.eq_ignore_ascii_case("auto") {
+            auto_count += 1;
+            continue;
+        }
+        if count.is_none()
+            && let Some(c) = parse_column_count(word)
+        {
+            count = Some(c);
+            continue;
+        }
+        if width.is_none()
+            && let Some(w) = parse_column_width(word)
+        {
+            width = Some(w);
+            continue;
+        }
+        return None;
+    }
+    let assigned = usize::from(width.is_some()) + usize::from(count.is_some()) + auto_count;
+    if assigned == 0 || assigned > 2 {
+        return None;
+    }
+    Some((width.unwrap_or(Length::Auto), count.flatten()))
+}
+
+fn parse_line_width(word: &str) -> Option<Length> {
+    match word.trim().to_ascii_lowercase().as_str() {
+        "thin" => Some(Length::px(1.0)),
+        "medium" => Some(Length::px(3.0)),
+        "thick" => Some(Length::px(5.0)),
+        _ => {
+            let len = parse_length(word)?;
+            if matches!(len, Length::Auto) {
+                return None;
+            }
+            Some(len)
+        }
+    }
+}
+
+fn parse_column_rule_shorthand(value: &str) -> Option<(Length, BorderStyle, Option<Color>)> {
+    let words = split_words(value);
+    if words.is_empty() || words.len() > 3 {
+        return None;
+    }
+    let mut width: Option<Length> = None;
+    let mut style: Option<BorderStyle> = None;
+    let mut color: Option<Option<Color>> = None;
+    for word in words {
+        if style.is_none()
+            && let Some(parsed) = BorderStyle::parse(word)
+        {
+            style = Some(parsed);
+            continue;
+        }
+        if width.is_none()
+            && let Some(parsed) = parse_line_width(word)
+        {
+            width = Some(parsed);
+            continue;
+        }
+        if color.is_none() {
+            if word.eq_ignore_ascii_case("currentcolor") {
+                color = Some(None);
+                continue;
+            }
+            if let Some(parsed) = parse_color(word) {
+                color = Some(Some(parsed));
+                continue;
+            }
+        }
+        return None;
+    }
+    Some((
+        width.unwrap_or(Length::px(3.0)),
+        style.unwrap_or(BorderStyle::None),
+        color.flatten(),
+    ))
+}
+
+fn parse_counter_ops(value: &str, default_val: i32) -> Option<Vec<CounterOp>> {
+    let trimmed = value.trim();
+    if trimmed.eq_ignore_ascii_case("none") {
+        return Some(Vec::new());
+    }
+    let tokens = split_css_tokens(trimmed);
+    if tokens.is_empty() {
+        return None;
+    }
+    let mut ops = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        let name = tokens[i];
+        if !is_valid_custom_ident(name) || name.eq_ignore_ascii_case("none") {
+            return None;
+        }
+        i += 1;
+        let val = if i < tokens.len()
+            && let Ok(parsed) = tokens[i].parse::<i32>()
+        {
+            i += 1;
+            parsed
+        } else {
+            default_val
+        };
+        ops.push(CounterOp {
+            name: name.to_string(),
+            value: val,
+        });
+    }
+    Some(ops)
 }
 
 fn is_dashed_ident(token: &str) -> bool {
@@ -12227,6 +14658,64 @@ fn reset_property(style: &mut Style, from: &Style, property: &str) {
         }
         "column-gap" => style.gap = from.gap,
         "row-gap" => style.row_gap = from.row_gap,
+        "column-count" => mutate_multicol_style(style, |data| {
+            data.count = from.multicol_data().and_then(|d| d.count);
+        }),
+        "column-width" => mutate_multicol_style(style, |data| {
+            data.width = from.multicol_data().map_or(Length::Auto, |d| d.width);
+        }),
+        "columns" => mutate_multicol_style(style, |data| {
+            let src = from.multicol_data().unwrap_or_default();
+            data.width = src.width;
+            data.count = src.count;
+        }),
+        "column-rule" => mutate_multicol_style(style, |data| {
+            let src = from.multicol_data().unwrap_or_default();
+            data.rule_width = src.rule_width;
+            data.rule_style = src.rule_style;
+            data.rule_color = src.rule_color;
+        }),
+        "column-rule-width" => mutate_multicol_style(style, |data| {
+            data.rule_width = from
+                .multicol_data()
+                .map_or(Length::px(3.0), |d| d.rule_width);
+        }),
+        "column-rule-style" => mutate_multicol_style(style, |data| {
+            data.rule_style = from
+                .multicol_data()
+                .map_or(BorderStyle::None, |d| d.rule_style);
+        }),
+        "column-rule-color" => mutate_multicol_style(style, |data| {
+            data.rule_color = from.multicol_data().and_then(|d| d.rule_color);
+        }),
+        "column-span" => mutate_multicol_style(style, |data| {
+            data.span = from.multicol_data().map_or(ColumnSpan::None, |d| d.span);
+        }),
+        "column-fill" => mutate_multicol_style(style, |data| {
+            data.fill = from.multicol_data().map_or(ColumnFill::Balance, |d| d.fill);
+        }),
+        "break-before" | "page-break-before" => style.break_before = from.break_before,
+        "break-after" | "page-break-after" => style.break_after = from.break_after,
+        "break-inside" | "page-break-inside" => style.break_inside = from.break_inside,
+        "page" => style.page_name = from.page_name,
+        "counter-reset" => mutate_counter_ops(style, |data| {
+            data.reset = from
+                .counter_ops
+                .map(|h| h.data().reset.clone())
+                .unwrap_or_default();
+        }),
+        "counter-set" => mutate_counter_ops(style, |data| {
+            data.set = from
+                .counter_ops
+                .map(|h| h.data().set.clone())
+                .unwrap_or_default();
+        }),
+        "counter-increment" => mutate_counter_ops(style, |data| {
+            data.increment = from
+                .counter_ops
+                .map(|h| h.data().increment.clone())
+                .unwrap_or_default();
+        }),
         "flex-direction" => style.flex_direction = from.flex_direction,
         "flex-wrap" => style.flex_wrap = from.flex_wrap,
         "justify-content" => style.justify_content = from.justify_content,
@@ -12421,15 +14910,30 @@ const SUPPORTED_PROPERTIES: &[&str] = &[
     "bottom",
     "box-shadow",
     "box-sizing",
+    "break-after",
+    "break-before",
+    "break-inside",
     "caption-side",
     "clear",
     "clip-path",
     "color",
+    "column-count",
+    "column-fill",
     "column-gap",
+    "column-rule",
+    "column-rule-color",
+    "column-rule-style",
+    "column-rule-width",
+    "column-span",
+    "column-width",
+    "columns",
     "container",
     "container-name",
     "container-type",
     "content",
+    "counter-increment",
+    "counter-reset",
+    "counter-set",
     "cursor",
     "display",
     "filter",
@@ -12506,6 +15010,10 @@ const SUPPORTED_PROPERTIES: &[&str] = &[
     "padding-left",
     "padding-right",
     "padding-top",
+    "page",
+    "page-break-after",
+    "page-break-before",
+    "page-break-inside",
     "perspective",
     "perspective-origin",
     "place-items",
@@ -12974,6 +15482,104 @@ pub(crate) fn supports_declaration(property: &str, value: &str) -> bool {
             CSS_WIDE_KEYWORDS.contains(&lower.as_str())
                 || lower.contains("var(")
                 || PositionVisibility::parse(value).is_some()
+        }
+        "column-count" => {
+            let lower = value.trim().to_ascii_lowercase();
+            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
+                || lower.contains("var(")
+                || parse_column_count(value).is_some()
+        }
+        "column-width" => {
+            let lower = value.trim().to_ascii_lowercase();
+            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
+                || lower.contains("var(")
+                || parse_column_width(value).is_some()
+        }
+        "columns" => {
+            let lower = value.trim().to_ascii_lowercase();
+            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
+                || lower.contains("var(")
+                || parse_columns_shorthand(value).is_some()
+        }
+        "column-rule" => {
+            let lower = value.trim().to_ascii_lowercase();
+            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
+                || lower.contains("var(")
+                || parse_column_rule_shorthand(value).is_some()
+        }
+        "column-rule-width" => {
+            let lower = value.trim().to_ascii_lowercase();
+            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
+                || lower.contains("var(")
+                || parse_line_width(value).is_some()
+        }
+        "column-rule-style" => {
+            let lower = value.trim().to_ascii_lowercase();
+            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
+                || lower.contains("var(")
+                || BorderStyle::parse(&lower).is_some()
+        }
+        "column-rule-color" => {
+            let lower = value.trim().to_ascii_lowercase();
+            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
+                || lower.contains("var(")
+                || lower == "currentcolor"
+                || parse_color(value).is_some()
+        }
+        "column-span" => {
+            let lower = value.trim().to_ascii_lowercase();
+            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
+                || lower.contains("var(")
+                || matches!(lower.as_str(), "none" | "all")
+        }
+        "column-fill" => {
+            let lower = value.trim().to_ascii_lowercase();
+            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
+                || lower.contains("var(")
+                || matches!(lower.as_str(), "balance" | "auto")
+        }
+        "break-before" | "break-after" => {
+            let lower = value.trim().to_ascii_lowercase();
+            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
+                || lower.contains("var(")
+                || BreakEdge::parse(&lower).is_some()
+        }
+        "break-inside" => {
+            let lower = value.trim().to_ascii_lowercase();
+            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
+                || lower.contains("var(")
+                || BreakInside::parse(&lower).is_some()
+        }
+        "page-break-before" | "page-break-after" => {
+            let lower = value.trim().to_ascii_lowercase();
+            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
+                || lower.contains("var(")
+                || BreakEdge::parse_legacy_page_break(&lower).is_some()
+        }
+        "page-break-inside" => {
+            let lower = value.trim().to_ascii_lowercase();
+            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
+                || lower.contains("var(")
+                || BreakInside::parse_legacy_page_break(&lower).is_some()
+        }
+        "page" => {
+            let lower = value.trim().to_ascii_lowercase();
+            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
+                || lower.contains("var(")
+                || lower == "auto"
+                || is_valid_custom_ident(value.trim())
+        }
+        "counter-reset" | "counter-set" => {
+            let lower = value.trim().to_ascii_lowercase();
+            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
+                || lower.contains("var(")
+                || parse_counter_ops(value, 0).is_some()
+        }
+        "counter-increment" => {
+            let lower = value.trim().to_ascii_lowercase();
+            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
+                || lower.contains("var(")
+                || parse_counter_ops(value, 1).is_some()
         }
         _ => true,
     }
@@ -13706,15 +16312,126 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
             // images are not loaded, so the type stands in for them
             let mut list_type = None;
             let mut inside = false;
-            for word in split_words(value) {
+            for word in split_css_tokens(value) {
                 if word.eq_ignore_ascii_case("inside") {
                     inside = true;
+                } else if word.eq_ignore_ascii_case("outside") {
+                    inside = false;
+                } else if word.len() >= 4 && word[..4].eq_ignore_ascii_case("url(") {
+                    continue;
                 } else if let Some(parsed) = ListStyleType::parse(word) {
                     list_type = Some(parsed);
                 }
             }
             style.list_style_type = list_type.unwrap_or(ListStyleType::Disc);
             style.list_inside = inside;
+        }
+        "column-count" => {
+            if let Some(count) = parse_column_count(value) {
+                mutate_multicol_style(style, |data| data.count = count);
+            }
+        }
+        "column-width" => {
+            if let Some(width) = parse_column_width(value) {
+                mutate_multicol_style(style, |data| data.width = width);
+            }
+        }
+        "columns" => {
+            if let Some((width, count)) = parse_columns_shorthand(value) {
+                mutate_multicol_style(style, |data| {
+                    data.width = width;
+                    data.count = count;
+                });
+            }
+        }
+        "column-rule" => {
+            if let Some((width, rule_style, color)) = parse_column_rule_shorthand(value) {
+                mutate_multicol_style(style, |data| {
+                    data.rule_width = width;
+                    data.rule_style = rule_style;
+                    data.rule_color = color;
+                });
+            }
+        }
+        "column-rule-width" => {
+            if let Some(width) = parse_line_width(value) {
+                mutate_multicol_style(style, |data| data.rule_width = width);
+            }
+        }
+        "column-rule-style" => {
+            if let Some(rule_style) = BorderStyle::parse(value.trim()) {
+                mutate_multicol_style(style, |data| data.rule_style = rule_style);
+            }
+        }
+        "column-rule-color" => {
+            if value.trim().eq_ignore_ascii_case("currentcolor") {
+                mutate_multicol_style(style, |data| data.rule_color = None);
+            } else if let Some(color) = parse_color(value) {
+                mutate_multicol_style(style, |data| data.rule_color = Some(color));
+            }
+        }
+        "column-span" => match value.trim().to_ascii_lowercase().as_str() {
+            "none" => mutate_multicol_style(style, |data| data.span = ColumnSpan::None),
+            "all" => mutate_multicol_style(style, |data| data.span = ColumnSpan::All),
+            _ => {}
+        },
+        "column-fill" => match value.trim().to_ascii_lowercase().as_str() {
+            "balance" => mutate_multicol_style(style, |data| data.fill = ColumnFill::Balance),
+            "auto" => mutate_multicol_style(style, |data| data.fill = ColumnFill::Auto),
+            _ => {}
+        },
+        "break-before" => {
+            if let Some(edge) = BreakEdge::parse(value) {
+                style.break_before = edge;
+            }
+        }
+        "break-after" => {
+            if let Some(edge) = BreakEdge::parse(value) {
+                style.break_after = edge;
+            }
+        }
+        "break-inside" => {
+            if let Some(inside) = BreakInside::parse(value) {
+                style.break_inside = inside;
+            }
+        }
+        "page-break-before" => {
+            if let Some(edge) = BreakEdge::parse_legacy_page_break(value) {
+                style.break_before = edge;
+            }
+        }
+        "page-break-after" => {
+            if let Some(edge) = BreakEdge::parse_legacy_page_break(value) {
+                style.break_after = edge;
+            }
+        }
+        "page-break-inside" => {
+            if let Some(inside) = BreakInside::parse_legacy_page_break(value) {
+                style.break_inside = inside;
+            }
+        }
+        "page" => {
+            let trimmed = value.trim();
+            if trimmed.eq_ignore_ascii_case("auto") {
+                style.page_name = 0;
+            } else if is_valid_custom_ident(trimmed) {
+                style.page_name = intern_css_string(trimmed);
+            }
+        }
+        "counter-reset" => {
+            if let Some(ops) = parse_counter_ops(value, 0) {
+                mutate_counter_ops(style, |data| data.reset = ops);
+            }
+        }
+        "counter-set" => {
+            if let Some(ops) = parse_counter_ops(value, 0) {
+                mutate_counter_ops(style, |data| data.set = ops);
+            }
+        }
+        "counter-increment" => {
+            if let Some(ops) = parse_counter_ops(value, 1) {
+                mutate_counter_ops(style, |data| data.increment = ops);
+            }
         }
         "width" | "height" => {
             let axis = usize::from(property == "height");
@@ -14455,6 +17172,12 @@ fn parse_length_unit(value: &str) -> Option<LengthTerms> {
     let (number, unit) = split_length_unit(value)?;
     match unit {
         "px" | "" => terms.px = number,
+        "in" => terms.px = number * 96.0,
+        "cm" => terms.px = number * (96.0 / 2.54),
+        "mm" => terms.px = number * (96.0 / 25.4),
+        "q" => terms.px = number * (96.0 / 101.6),
+        "pt" => terms.px = number * (96.0 / 72.0),
+        "pc" => terms.px = number * 16.0,
         "em" => terms.em = number,
         "rem" => terms.rem = number,
         "%" => terms.percent = number,
