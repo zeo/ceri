@@ -22,6 +22,7 @@ mod http;
 mod instance;
 mod notification;
 pub mod opener;
+pub mod print;
 pub mod renderer;
 pub mod sandbox;
 mod shortcut;
@@ -31,11 +32,13 @@ mod video;
 
 pub use ceri_engine::{
     APP_ORIGIN, Capabilities, CommandCall, CommandError, Grant, Monitor, NativeHandle,
-    WindowAction, WindowConfig, WindowControl, WindowState, png_from_rgba,
+    PrintDocument, PrintOptions, PrintPage, PrintProvider, WindowAction, WindowConfig,
+    WindowControl, WindowState, png_from_rgba,
 };
 pub use custom::{App, AppHandle, run};
 pub use dialog::{FileDialog, FileFilter, MessageButtons, MessageDialog, MessageLevel};
 pub use files::FileScope;
+pub use print::PdfPrintProvider;
 pub use shortcut::{GlobalShortcuts, ShortcutState};
 pub use taskbar::Progress;
 pub use tray::{MenuItem, Tray, TrayConfig, TrayEvent};

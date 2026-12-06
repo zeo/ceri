@@ -207,8 +207,7 @@ mod platform {
     use super::{
         AudioChunk, AudioInfo, AudioReader, MediaInfo, MediaSource, VideoFrame, VideoReader,
     };
-    use ceri_engine::MediaBytes;
-    use ceri_engine::VideoSurface;
+    use ceri_engine::{MediaBytes, Nv12SurfaceInfo, VideoColorSpace, VideoSurface};
     use std::ffi::c_void;
     use std::mem::ManuallyDrop;
     use std::os::windows::ffi::OsStrExt;
@@ -958,6 +957,18 @@ float4 pixels(float4 at : SV_Position) : SV_Target {
 }
 ";
 
+    fn video_color_space(space: DXGI_COLOR_SPACE_TYPE) -> Option<VideoColorSpace> {
+        match space {
+            DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601 => Some(VideoColorSpace::Bt601Limited),
+            DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P601 => Some(VideoColorSpace::Bt601Full),
+            DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709 => Some(VideoColorSpace::Bt709Limited),
+            DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709 => Some(VideoColorSpace::Bt709Full),
+            DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P2020 => Some(VideoColorSpace::Bt2020Limited),
+            DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P2020 => Some(VideoColorSpace::Bt2020Full),
+            _ => None,
+        }
+    }
+
     // the rows that take y, u and v as the surface holds them to r, g and b for the 8 bit
     // colour spaces the shader draws, then the shown part's corner and the surface's size
     pub(super) fn unpacking_rows(
@@ -970,6 +981,8 @@ float4 pixels(float4 at : SV_Position) : SV_Target {
             DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709 => (0.2126, 0.0722, false),
             DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601 => (0.299, 0.114, true),
             DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P601 => (0.299, 0.114, false),
+            DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P2020 => (0.2627, 0.0593, true),
+            DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P2020 => (0.2627, 0.0593, false),
             _ => return None,
         };
         Some(ycbcr_rows(kr, kb, studio, shown, surface))
@@ -1095,9 +1108,10 @@ float4 pixels(float4 at : SV_Position) : SV_Target {
         // what the presenter last asked for, and what the pool's pictures hold
         wanted: Arc<AtomicBool>,
         hdr10: bool,
-        // for 8 bit sdr the surface is drawn by this device's own shader: the colour space
-        // and the shown part, then a copy of the surface it can read with the shader's rows
+        // for 8 bit sdr the surface is shared directly in nv12 for the presenter's
+        // hlsl nv12 converter, falling back to decoder-side shader unpack when shared nv12 is refused
         unpacked: Option<(DXGI_COLOR_SPACE_TYPE, Area)>,
+        direct_nv12: bool,
         readable: Option<(ID3D11Texture2D, ID3D11Buffer)>,
     }
 
@@ -1106,10 +1120,11 @@ float4 pixels(float4 at : SV_Position) : SV_Target {
     struct Picture {
         gpu: &'static Gpu,
         texture: ID3D11Texture2D,
-        view: ID3D11VideoProcessorOutputView,
+        view: Option<ID3D11VideoProcessorOutputView>,
         mutex: IDXGIKeyedMutex,
         handle: HANDLE,
         hdr10: bool,
+        nv12: Option<(Nv12SurfaceInfo, CpuUnpack)>,
         curve: Option<ID3D11Buffer>,
         wanted: Arc<AtomicBool>,
         readback: Arc<Mutex<Readback>>,
@@ -1121,6 +1136,7 @@ float4 pixels(float4 at : SV_Position) : SV_Target {
     #[derive(Default)]
     struct Readback {
         staging: Option<ID3D11Texture2D>,
+        nv12_staging: Option<((u32, u32), ID3D11Texture2D)>,
         toned: Option<ID3D11Texture2D>,
     }
 
@@ -1143,12 +1159,55 @@ float4 pixels(float4 at : SV_Position) : SV_Target {
 
         fn read(&self) -> Result<Vec<u8>, String> {
             let mut kept = self.readback.lock().unwrap_or_else(PoisonError::into_inner);
-            let Readback { staging, toned } = &mut *kept;
+            let Readback {
+                staging,
+                nv12_staging,
+                toned,
+            } = &mut *kept;
             let context = &self.gpu.context;
-            // SAFETY: the staging texture and the tone target are the picture's size in bgra,
-            // the keyed mutex is held while the picture is read, and each row read lies inside
-            // the mapped pitch
+            // safety: staging textures match the picture dimensions and format, keyed mutex
+            // serializes copies on key 0, and mapped reads stay within row pitch bounds
             unsafe {
+                if let Some((nv12, cpu_unpack)) = self.nv12 {
+                    let needs_alloc = nv12_staging
+                        .as_ref()
+                        .is_none_or(|(coded, _)| *coded != nv12.coded);
+                    if needs_alloc {
+                        let tex = self.gpu.texture(
+                            nv12.coded,
+                            DXGI_FORMAT_NV12,
+                            D3D11_USAGE_STAGING,
+                            0,
+                            D3D11_CPU_ACCESS_READ.0 as u32,
+                            0,
+                        )?;
+                        *nv12_staging = Some((nv12.coded, tex));
+                    }
+                    let (_, nv12_stage) = nv12_staging.as_ref().expect("nv12 staging allocated");
+                    self.mutex.AcquireSync(0, INFINITE).map_err(text)?;
+                    context.CopyResource(nv12_stage, &self.texture);
+                    self.mutex.ReleaseSync(0).map_err(text)?;
+                    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                    context
+                        .Map(nv12_stage, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                        .map_err(text)?;
+                    let pitch = mapped.RowPitch as usize;
+                    let y_len = pitch * nv12.coded.1 as usize;
+                    let uv_len = pitch * (nv12.coded.1 as usize / 2);
+                    let base = mapped.pData.cast::<u8>();
+                    let y_plane = std::slice::from_raw_parts(base, y_len);
+                    let uv_plane = std::slice::from_raw_parts(base.add(y_len), uv_len);
+                    let picture = Area {
+                        left: nv12.crop[0],
+                        top: nv12.crop[1],
+                        width: nv12.crop[2],
+                        height: nv12.crop[3],
+                    };
+                    let bgra =
+                        unpack_nv12(y_plane, uv_plane, pitch, nv12.coded, picture, cpu_unpack);
+                    context.Unmap(nv12_stage, 0);
+                    return bgra;
+                }
                 let staging = match staging {
                     Some(made) => made,
                     None => staging.insert(self.gpu.texture(
@@ -1207,6 +1266,10 @@ float4 pixels(float4 at : SV_Position) : SV_Target {
             self.hdr10
         }
 
+        fn nv12_info(&self) -> Option<Nv12SurfaceInfo> {
+            self.nv12.map(|(info, _)| info)
+        }
+
         fn show_hdr(&self, display: bool) {
             self.wanted.store(display, Ordering::Relaxed);
         }
@@ -1262,7 +1325,8 @@ float4 pixels(float4 at : SV_Position) : SV_Target {
                     false => None,
                 };
                 let unpacked = (decoded == DXGI_FORMAT_NV12
-                    && unpacking_rows(input, picture, coded).is_some())
+                    && unpacking_rows(input, picture, coded).is_some()
+                    && video_color_space(input).is_some())
                 .then_some((input, picture));
                 Ok(Self {
                     enumerator,
@@ -1274,9 +1338,70 @@ float4 pixels(float4 at : SV_Position) : SV_Target {
                     staged: None,
                     wanted: Arc::default(),
                     hdr10: false,
+                    direct_nv12: unpacked.is_some(),
                     unpacked,
                     readable: None,
                 })
+            }
+        }
+
+        unsafe fn nv12_picture(
+            &mut self,
+            gpu: &'static Gpu,
+            coded: (u32, u32),
+            space: DXGI_COLOR_SPACE_TYPE,
+            shown: Area,
+        ) -> Result<Arc<Picture>, String> {
+            if let Some(free) = self.pictures.iter().find(|picture| {
+                Arc::strong_count(picture) == 1
+                    && picture.nv12.is_some_and(|(info, _)| info.coded == coded)
+            }) {
+                return Ok(free.clone());
+            }
+            let color_space = video_color_space(space)
+                .ok_or_else(|| "unsupported nv12 colour space".to_string())?;
+            let rows = unpacking_rows(space, shown, coded)
+                .ok_or_else(|| "the colour space has no rows".to_string())?;
+            let info = Nv12SurfaceInfo {
+                coded,
+                crop: [shown.left, shown.top, shown.width, shown.height],
+                color_space,
+            };
+            unsafe {
+                let texture = gpu.texture(
+                    coded,
+                    DXGI_FORMAT_NV12,
+                    D3D11_USAGE_DEFAULT,
+                    SHADER_READ.0 as u32,
+                    0,
+                    (D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX.0
+                        | D3D11_RESOURCE_MISC_SHARED_NTHANDLE.0) as u32,
+                )?;
+                let handle = texture
+                    .cast::<IDXGIResource1>()
+                    .and_then(|resource| {
+                        resource.CreateSharedHandle(
+                            None,
+                            DXGI_SHARED_RESOURCE_READ.0 | DXGI_SHARED_RESOURCE_WRITE.0,
+                            PCWSTR::null(),
+                        )
+                    })
+                    .map_err(text)?;
+                let picture = Arc::new(Picture {
+                    gpu,
+                    mutex: texture.cast().map_err(text)?,
+                    texture,
+                    view: None,
+                    handle,
+                    hdr10: false,
+                    nv12: Some((info, CpuUnpack::from_rows(rows))),
+                    curve: None,
+                    wanted: self.wanted.clone(),
+                    readback: self.readback.clone(),
+                    size: self.size,
+                });
+                self.pictures.push(picture.clone());
+                Ok(picture)
             }
         }
 
@@ -1284,7 +1409,7 @@ float4 pixels(float4 at : SV_Position) : SV_Target {
             if let Some(free) = self
                 .pictures
                 .iter()
-                .find(|picture| Arc::strong_count(picture) == 1)
+                .find(|picture| Arc::strong_count(picture) == 1 && picture.nv12.is_none())
             {
                 return Ok(free.clone());
             }
@@ -1318,9 +1443,10 @@ float4 pixels(float4 at : SV_Position) : SV_Target {
                     gpu,
                     mutex: texture.cast().map_err(text)?,
                     texture,
-                    view,
+                    view: Some(view),
                     handle,
                     hdr10: self.hdr10,
+                    nv12: None,
                     curve: self.curve.clone(),
                     wanted: self.wanted.clone(),
                     readback: self.readback.clone(),
@@ -1345,7 +1471,6 @@ float4 pixels(float4 at : SV_Position) : SV_Target {
                     self.pictures.clear();
                     self.hdr10 = hdr10;
                 }
-                let picture = self.picture(gpu)?;
                 let surface: IMFDXGIBuffer = sample
                     .GetBufferByIndex(0)
                     .and_then(|buffer| buffer.cast())
@@ -1357,16 +1482,40 @@ float4 pixels(float4 at : SV_Position) : SV_Target {
                 let texture = texture.ok_or("the decoder gave no texture")?;
                 let slice = surface.GetSubresourceIndex().map_err(text)?;
                 if let Some((space, shown)) = self.unpacked {
+                    let mut described = D3D11_TEXTURE2D_DESC::default();
+                    texture.GetDesc(&mut described);
+                    let coded = (described.Width, described.Height);
+                    // share raw nv12 directly into the presenter's hlsl nv12 converter
+                    if self.direct_nv12 {
+                        match self.nv12_picture(gpu, coded, space, shown) {
+                            Ok(picture) => {
+                                picture.mutex.AcquireSync(0, INFINITE).map_err(text)?;
+                                gpu.context.CopySubresourceRegion(
+                                    &picture.texture,
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    &texture,
+                                    slice,
+                                    None,
+                                );
+                                picture.mutex.ReleaseSync(0).map_err(text)?;
+                                return Ok(picture);
+                            }
+                            Err(_) => {
+                                self.direct_nv12 = false;
+                            }
+                        }
+                    }
+                    let picture = self.picture(gpu)?;
                     let (readable, rows) = match &mut self.readable {
                         Some(made) => made,
                         made => {
-                            let mut described = D3D11_TEXTURE2D_DESC::default();
-                            texture.GetDesc(&mut described);
-                            let surface = (described.Width, described.Height);
-                            let rows = unpacking_rows(space, shown, surface)
+                            let rows = unpacking_rows(space, shown, coded)
                                 .ok_or("the colour space has no rows")?;
                             let readable = gpu.texture(
-                                surface,
+                                coded,
                                 DXGI_FORMAT_NV12,
                                 D3D11_USAGE_DEFAULT,
                                 SHADER_READ.0 as u32,
@@ -1385,10 +1534,15 @@ float4 pixels(float4 at : SV_Position) : SV_Target {
                     drawn.and(released)?;
                     return Ok(picture);
                 }
+                let picture = self.picture(gpu)?;
                 let processing = (&self.enumerator, &self.processor);
                 let Some(curve) = self.curve.as_ref().filter(|_| !hdr10) else {
+                    let view = picture
+                        .view
+                        .as_ref()
+                        .ok_or("missing video processor output view")?;
                     picture.mutex.AcquireSync(0, INFINITE).map_err(text)?;
-                    let blitted = gpu.blt(processing, &texture, slice, &picture.view);
+                    let blitted = gpu.blt(processing, &texture, slice, view);
                     let released = picture.mutex.ReleaseSync(0).map_err(text);
                     blitted.and(released)?;
                     return Ok(picture);
@@ -5174,6 +5328,86 @@ mod tests {
             .expect("read frame 1")
             .expect("frame 1 present");
         assert!((second.time - 0.1).abs() < 0.01, "{}", second.time);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn mf_dxgi_nv12_surface_presents_through_presenter_nv12_converter_and_cpu_fallback() {
+        use super::platform::{Reader, gpu};
+        use ceri_engine::{HeadlessD3d11Presenter, Nv12ConvertBackend, VideoReader};
+
+        let Some(gpu) = gpu() else {
+            return;
+        };
+        let source = MediaSource::File(reel());
+        let mut hardware = Reader::open_on(&source, Some(gpu)).expect("gpu open");
+        let info = hardware.info();
+        let frame = hardware
+            .read()
+            .expect("read frame 0")
+            .expect("frame 0 present");
+        let surface = frame
+            .surface
+            .expect("mf hardware reader must emit a shared dxgi surface");
+
+        let mut software = Reader::open_on(&source, None).expect("software open");
+        let sw_frame = software
+            .read()
+            .expect("read software frame 0")
+            .expect("software frame 0 present");
+        assert_eq!(sw_frame.bgra.len(), (info.width * info.height * 4) as usize);
+
+        let mut presenter = HeadlessD3d11Presenter::new_hardware_or_warp(info.width, info.height)
+            .expect("headless d3d11 presenter");
+
+        let backend = presenter
+            .present_video_surface(&surface, (info.width, info.height))
+            .expect("present mf video surface");
+        let gpu_bgra = presenter
+            .readback_frame_bgra()
+            .expect("readback presented video surface");
+        assert_eq!(gpu_bgra.len(), sw_frame.bgra.len());
+        assert!(
+            surface.nv12_info().is_some(),
+            "8-bit sdr mf dxgi reader should expose direct nv12 surface metadata"
+        );
+        assert_eq!(
+            backend,
+            Nv12ConvertBackend::GpuNv12,
+            "presenter should convert shared mf dxgi nv12 surface on gpu"
+        );
+
+        // forced cpu fallback unpacks the same surface and matches within tight tolerance
+        presenter.set_nv12_cpu_fallback(true);
+        let fallback_backend = presenter
+            .present_video_surface(&surface, (info.width, info.height))
+            .expect("present mf video surface via cpu fallback");
+        assert_eq!(fallback_backend, Nv12ConvertBackend::CpuFallback);
+        let fallback_bgra = presenter
+            .readback_frame_bgra()
+            .expect("readback cpu fallback video surface");
+        assert_eq!(fallback_bgra.len(), gpu_bgra.len());
+
+        let max_gpu_vs_fb = gpu_bgra
+            .iter()
+            .zip(&fallback_bgra)
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap_or(u8::MAX);
+        assert!(
+            max_gpu_vs_fb <= 2,
+            "gpu nv12 shader vs cpu fallback differed by {max_gpu_vs_fb} (> 2 LSB)"
+        );
+        let max_fb_vs_sw = fallback_bgra
+            .iter()
+            .zip(&sw_frame.bgra)
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap_or(u8::MAX);
+        assert!(
+            max_fb_vs_sw <= 4,
+            "mf dxgi nv12 readback vs software decode differed by {max_fb_vs_sw} (> 4 LSB)"
+        );
     }
 
     #[test]

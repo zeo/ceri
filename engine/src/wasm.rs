@@ -1274,10 +1274,21 @@ impl Module {
         };
         let entry = self.inner.functions.get(index as usize)?;
         let func_type = self.inner.types[entry.type_index() as usize].clone();
-        let target = self.clone();
+        // downgrade store so cross-module exported_func_import links cannot form strong cycles
+        let inner = self.inner.clone();
+        let store = Rc::downgrade(&self.store);
         Some(ImportValue::Function {
             func_type,
-            callback: Rc::new(move |args| target.invoke_values(index, args)),
+            callback: Rc::new(move |args| {
+                let Some(store) = store.upgrade() else {
+                    return Err("WebAssembly cross-module target instance was dropped".to_string());
+                };
+                Module {
+                    inner: inner.clone(),
+                    store,
+                }
+                .invoke_values(index, args)
+            }),
         })
     }
 
@@ -5700,36 +5711,45 @@ mod tests {
         );
 
         // link an exported function from module A into module C via Imports::add
-        {
-            let exported_fn = mod_a.exported_func_import("call_tbl").expect("call_tbl");
-            let mut imp_call = name_bytes("a");
-            imp_call.extend_from_slice(&name_bytes("call_tbl"));
-            imp_call.extend_from_slice(&[0x00, 0x00]);
-            let mod_c_bytes = assemble(&[
-                section(1, &vec_bytes(&[func_type(&[0x7f, 0x7f], &[0x7f])])),
-                section(2, &vec_bytes(&[imp_call])),
-                section(3, &vec_bytes(&[vec![0]])),
-                section(7, &vec_bytes(&[export_entry("fwd", 0, 1)])),
-                section(
-                    10,
-                    &vec_bytes(&[body_bytes(&[], &[0x20, 0x00, 0x20, 0x01, 0x10, 0x00])]),
-                ),
-            ]);
-            let mut c_imports = Imports::default();
-            c_imports.add("a", "call_tbl", exported_fn);
-            let mod_c = Module::instantiate_with_imports(&mod_c_bytes, &c_imports)
-                .expect("module C should link exported func from module A");
-            assert_eq!(
-                mod_c.call("fwd", &[Val::I32(4), Val::I32(0)]).unwrap(),
-                vec![Val::I32(12)]
-            );
-        }
+        let exported_fn = mod_a.exported_func_import("call_tbl").expect("call_tbl");
+        let mut imp_call = name_bytes("a");
+        imp_call.extend_from_slice(&name_bytes("call_tbl"));
+        imp_call.extend_from_slice(&[0x00, 0x00]);
+        let mod_c_bytes = assemble(&[
+            section(1, &vec_bytes(&[func_type(&[0x7f, 0x7f], &[0x7f])])),
+            section(2, &vec_bytes(&[imp_call])),
+            section(3, &vec_bytes(&[vec![0]])),
+            section(7, &vec_bytes(&[export_entry("fwd", 0, 1)])),
+            section(
+                10,
+                &vec_bytes(&[body_bytes(&[], &[0x20, 0x00, 0x20, 0x01, 0x10, 0x00])]),
+            ),
+        ]);
+        let mut c_imports = Imports::default();
+        c_imports.add("a", "call_tbl", exported_fn);
+        let mod_c = Module::instantiate_with_imports(&mod_c_bytes, &c_imports)
+            .expect("module C should link exported func from module A");
+        assert_eq!(
+            mod_c.call("fwd", &[Val::I32(4), Val::I32(0)]).unwrap(),
+            vec![Val::I32(12)]
+        );
 
-        // dropping module A leaves no cycle and cleanly traps if B calls A's slot 3
+        // dropping module a leaves no cycle even while c holds its exported func import
+        let weak_a_store = Rc::downgrade(&mod_a.store);
         drop(mod_a);
+        assert!(
+            weak_a_store.upgrade().is_none(),
+            "module A store must drop without reference cycles"
+        );
         assert!(
             mod_b
                 .call("call_tbl", &[Val::I32(5), Val::I32(3)])
+                .unwrap_err()
+                .contains("dropped")
+        );
+        assert!(
+            mod_c
+                .call("fwd", &[Val::I32(4), Val::I32(0)])
                 .unwrap_err()
                 .contains("dropped")
         );

@@ -33,6 +33,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const SCREENSHOT_SWITCH: &str = "ceri-screenshot";
+const PRINT_PDF_SWITCH: &str = "ceri-print-pdf";
+const PRINT_LANDSCAPE_SWITCH: &str = "--ceri-print-landscape";
+const PRINT_DPI_SWITCH: &str = "ceri-print-dpi";
 const SCALE_SWITCH: &str = "ceri-scale";
 // a capture painted over nothing, as a transparent window shows its page
 const TRANSPARENT_SWITCH: &str = "--ceri-transparent";
@@ -678,6 +681,53 @@ fn run_app(
             ..config
         }
     };
+    if let Some(path) = launch::switch_value(arguments.clone(), PRINT_PDF_SWITCH) {
+        let config = prepare(windows.first().cloned().unwrap_or_else(|| WindowConfig {
+            start_url: launch.initial_url.clone(),
+            ..WindowConfig::default()
+        }));
+        let mut options = ceri_engine::PrintOptions::default();
+        if arguments
+            .iter()
+            .any(|argument| argument.to_str() == Some(PRINT_LANDSCAPE_SWITCH))
+        {
+            options.landscape = true;
+        }
+        if let Some(value) = launch::switch_value(arguments.clone(), PRINT_DPI_SWITCH) {
+            options.dpi = value
+                .parse::<f32>()
+                .ok()
+                .filter(|dpi| dpi.is_finite() && (36.0..=600.0).contains(dpi))
+                .ok_or_else(|| {
+                    format!("--{PRINT_DPI_SWITCH} needs a number in 36..=600, not {value}")
+                })?;
+        } else if let Some(value) = launch::switch_value(arguments.clone(), SCALE_SWITCH) {
+            let scale = value
+                .parse::<f32>()
+                .ok()
+                .filter(|scale| scale.is_finite() && *scale > 0.0)
+                .ok_or_else(|| format!("--{SCALE_SWITCH} needs a positive number, not {value}"))?;
+            options.dpi = (96.0 * scale).clamp(36.0, 600.0);
+        }
+        return std::thread::Builder::new()
+            .name("ceri-print-pdf".to_string())
+            .stack_size(ceri_engine::ENGINE_STACK)
+            .spawn(move || {
+                let _allocator = ceri_engine::enter_engine_allocator();
+                print_pdf_capture(
+                    &config,
+                    options,
+                    PathBuf::from(path),
+                    assets,
+                    storage,
+                    allowed,
+                    bridge,
+                )
+            })
+            .map_err(|error| format!("could not start pdf print: {error}"))?
+            .join()
+            .map_err(|_| "pdf print stopped with a panic".to_string())?;
+    }
     if let Some(path) = launch::switch_value(arguments.clone(), SCREENSHOT_SWITCH) {
         let mut config = prepare(windows.first().cloned().unwrap_or_else(|| WindowConfig {
             start_url: launch.initial_url.clone(),
@@ -810,6 +860,48 @@ fn app_url(url: &str) -> String {
         true => format!("{APP_ORIGIN}{url}"),
         false => url.to_string(),
     }
+}
+
+// prints the initial page headlessly to a multi-page pdf 1.4 file without opening a window
+fn print_pdf_capture(
+    config: &WindowConfig,
+    options: ceri_engine::PrintOptions,
+    output: PathBuf,
+    assets: Arc<AssetOrigin>,
+    storage: PathBuf,
+    allowed: Vec<String>,
+    bridge: Bridge,
+) -> Result<(), String> {
+    let mut host = EngineHost::new(
+        build_browser(
+            assets,
+            storage,
+            allowed,
+            bridge.files.clone(),
+            bridge.host_bridge(&config.label, None),
+            bridge.content_security_policy.clone(),
+            bridge.dev.clone(),
+        )?,
+        Size {
+            width: config.width as f32,
+            height: config.height as f32,
+        },
+    );
+    let status = host
+        .navigate(&config.start_url)
+        .map_err(|error| error.to_string())?;
+    host.browser_mut()
+        .advance_time(1000)
+        .map_err(|error| error.to_string())?;
+    let document = host.render_print_pages(options)?;
+    let pages = document.pages.len();
+    let written = crate::print::write_pdf(&document, &output)?;
+    println!(
+        "{} {status}, printed {pages} page(s) ({written} bytes) to {}",
+        config.start_url,
+        output.display()
+    );
+    Ok(())
 }
 
 // renders one frame without opening a window, for smoke checks and release shots

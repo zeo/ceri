@@ -143,6 +143,125 @@ pub enum RegionPress {
     ToggleMaximize,
 }
 
+const MAX_PRINT_STRIP_PIXELS: u32 = 16_384;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PrintOptions {
+    // paper dimensions in postscript points (1/72 inch); default a4 (595.28 x 841.89)
+    pub paper_width_pt: f32,
+    pub paper_height_pt: f32,
+    // [top, right, bottom, left] margins in postscript points
+    pub margins_pt: [f32; 4],
+    pub landscape: bool,
+    pub scale: f32,
+    pub dpi: f32,
+    pub print_background: bool,
+    pub max_pages: usize,
+}
+
+impl Default for PrintOptions {
+    fn default() -> Self {
+        Self::a4()
+    }
+}
+
+impl PrintOptions {
+    pub const fn a4() -> Self {
+        Self {
+            paper_width_pt: 595.28,
+            paper_height_pt: 841.89,
+            margins_pt: [36.0; 4],
+            landscape: false,
+            scale: 1.0,
+            dpi: 96.0,
+            print_background: true,
+            max_pages: 200,
+        }
+    }
+
+    pub const fn letter() -> Self {
+        Self {
+            paper_width_pt: 612.0,
+            paper_height_pt: 792.0,
+            ..Self::a4()
+        }
+    }
+
+    pub fn effective_page_size_pt(self) -> (f32, f32) {
+        if self.landscape {
+            (self.paper_height_pt, self.paper_width_pt)
+        } else {
+            (self.paper_width_pt, self.paper_height_pt)
+        }
+    }
+
+    pub fn printable_size_pt(self) -> (f32, f32) {
+        let (w, h) = self.effective_page_size_pt();
+        let [top, right, bottom, left] = self.margins_pt;
+        ((w - left - right).max(1.0), (h - top - bottom).max(1.0))
+    }
+
+    pub fn validate(self) -> Result<(), String> {
+        let (w, h) = self.effective_page_size_pt();
+        if !w.is_finite() || !h.is_finite() || w < 36.0 || h < 36.0 || w > 14_400.0 || h > 14_400.0
+        {
+            return Err(format!("invalid print paper dimensions {w}x{h} pt"));
+        }
+        let [top, right, bottom, left] = self.margins_pt;
+        if self.margins_pt.iter().any(|m| !m.is_finite() || *m < 0.0)
+            || left + right >= w - 1.0
+            || top + bottom >= h - 1.0
+        {
+            return Err("print margins must be non-negative and fit inside paper size".to_string());
+        }
+        if !self.scale.is_finite() || !(0.1..=4.0).contains(&self.scale) {
+            return Err(format!(
+                "print scale {} must be within 0.1..=4.0",
+                self.scale
+            ));
+        }
+        if !self.dpi.is_finite() || !(36.0..=600.0).contains(&self.dpi) {
+            return Err(format!("print dpi {} must be within 36..=600", self.dpi));
+        }
+        if self.max_pages == 0 {
+            return Err("print max_pages must be at least 1".to_string());
+        }
+        Ok(())
+    }
+
+    pub fn viewport_css(self) -> Size {
+        let (pw, ph) = self.printable_size_pt();
+        let pt_to_css = 96.0 / 72.0;
+        Size {
+            width: (pw * pt_to_css / self.scale).max(1.0),
+            height: (ph * pt_to_css / self.scale).max(1.0),
+        }
+    }
+
+    pub fn render_scale(self) -> f32 {
+        (self.dpi / 96.0) * self.scale
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrintPage {
+    pub width: u32,
+    pub height: u32,
+    // premultiplied rgba pixels top-to-bottom
+    pub rgba: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
+pub struct PrintDocument {
+    pub title: Option<String>,
+    pub options: PrintOptions,
+    pub pages: Vec<PrintPage>,
+}
+
+pub trait PrintProvider {
+    fn render_pdf(&self, document: &PrintDocument) -> Result<Vec<u8>, String>;
+}
+
 // layout and paint go one call deeper for each level of the tree, and a debug build's calls
 // are large, so the engine's thread reserves far more than the default; only what is touched
 // is ever backed by memory
@@ -1494,6 +1613,130 @@ impl EngineHost {
         self.next_frame = self.next_frame.saturating_add(1);
         self.dirty = false;
         Ok(Some(frame))
+    }
+
+    // paginates the loaded document into print-sized rgba pages without altering host viewport state
+    pub fn render_print_pages(&mut self, options: PrintOptions) -> Result<PrintDocument, String> {
+        options.validate()?;
+        self.pump_workers().map_err(|error| error.to_string())?;
+        let orig_viewport = self.viewport;
+        let orig_scale = self.scale;
+        let page_css = options.viewport_css();
+        let render_scale = options.render_scale();
+        let result = (|| -> Result<PrintDocument, String> {
+            self.browser.set_viewport(page_css, render_scale);
+            let layout = self
+                .browser
+                .layout(page_css)
+                .map_err(|error| error.to_string())?;
+            let content_height = layout.root.scroll_content.height.max(page_css.height);
+            let page_count =
+                ((content_height / page_css.height).ceil() as usize).clamp(1, options.max_pages);
+            let page_px_h = (page_css.height * render_scale).round().max(1.0) as u32;
+            let bg = if options.print_background {
+                let rgb = self.browser.canvas_color();
+                [rgb[0], rgb[1], rgb[2], 255]
+            } else {
+                [255, 255, 255, 255]
+            };
+
+            // render the full vertical strip in one pass when within bounded pixel height so
+            // multi-page output carries no viewport scrollbars or scroll event side effects
+            let strip_pages = (MAX_PRINT_STRIP_PIXELS / page_px_h).max(1) as usize;
+            let mut pages = Vec::with_capacity(page_count);
+            if page_count <= strip_pages {
+                let strip_css = Size {
+                    width: page_css.width,
+                    height: (page_count as f32 * page_css.height).max(content_height),
+                };
+                let canvas = self
+                    .browser
+                    .paint_scaled(strip_css, render_scale)
+                    .map_err(|error| error.to_string())?;
+                let canvas_w = canvas.width();
+                let canvas_h = canvas.height();
+                let row_bytes = canvas_w as usize * 4;
+                let src = canvas.rgba_pixels();
+                for page_index in 0..page_count {
+                    let y0 = (page_index as u32).saturating_mul(page_px_h);
+                    let mut rgba = Vec::with_capacity(row_bytes * page_px_h as usize);
+                    let avail_rows = canvas_h.saturating_sub(y0).min(page_px_h) as usize;
+                    if avail_rows > 0 {
+                        let start = y0 as usize * row_bytes;
+                        let end = start + avail_rows * row_bytes;
+                        rgba.extend_from_slice(&src[start..end]);
+                    }
+                    let pad_pixels = (page_px_h as usize - avail_rows) * canvas_w as usize;
+                    for _ in 0..pad_pixels {
+                        rgba.extend_from_slice(&bg);
+                    }
+                    pages.push(PrintPage {
+                        width: canvas_w,
+                        height: page_px_h,
+                        rgba,
+                    });
+                }
+            } else {
+                let orig_scroll = self.browser.document_scroll();
+                let mut current_y = orig_scroll.1;
+                for page_index in 0..page_count {
+                    let target_y = page_index as f32 * page_css.height;
+                    let delta_y = target_y - current_y;
+                    if delta_y.abs() > 0.5 {
+                        let _ = self.browser.scroll_at(page_css, 1.0, 1.0, 0.0, delta_y);
+                        current_y = self.browser.document_scroll().1;
+                    }
+                    let canvas = self
+                        .browser
+                        .paint_scaled(page_css, render_scale)
+                        .map_err(|error| error.to_string())?;
+                    let canvas_w = canvas.width();
+                    let canvas_h = canvas.height();
+                    let row_bytes = canvas_w as usize * 4;
+                    let skip_rows = (((target_y - current_y).max(0.0) * render_scale).round()
+                        as u32)
+                        .min(canvas_h);
+                    let avail_rows = canvas_h.saturating_sub(skip_rows).min(page_px_h) as usize;
+                    let src = canvas.rgba_pixels();
+                    let mut rgba = Vec::with_capacity(row_bytes * page_px_h as usize);
+                    if avail_rows > 0 {
+                        let start = skip_rows as usize * row_bytes;
+                        let end = start + avail_rows * row_bytes;
+                        rgba.extend_from_slice(&src[start..end]);
+                    }
+                    let pad_pixels = (page_px_h as usize - avail_rows) * canvas_w as usize;
+                    for _ in 0..pad_pixels {
+                        rgba.extend_from_slice(&bg);
+                    }
+                    pages.push(PrintPage {
+                        width: canvas_w,
+                        height: page_px_h,
+                        rgba,
+                    });
+                }
+                let restore_y = orig_scroll.1 - current_y;
+                if restore_y.abs() > 0.5 {
+                    let _ = self.browser.scroll_at(page_css, 1.0, 1.0, 0.0, restore_y);
+                }
+            }
+            Ok(PrintDocument {
+                title: self.browser.title(),
+                options,
+                pages,
+            })
+        })();
+        self.browser.set_viewport(orig_viewport, orig_scale);
+        let _ = self.browser.layout(orig_viewport);
+        result
+    }
+
+    pub fn print_pdf(
+        &mut self,
+        options: PrintOptions,
+        provider: &dyn PrintProvider,
+    ) -> Result<Vec<u8>, String> {
+        let document = self.render_print_pages(options)?;
+        provider.render_pdf(&document)
     }
 
     // milliseconds until the page has work of its own
@@ -4961,5 +5204,72 @@ mod tests {
         thread::sleep(Duration::from_millis(50));
         assert_eq!(wakes.load(Ordering::Acquire), settled);
         worker.shutdown();
+    }
+
+    #[test]
+    fn print_options_validation_and_host_pagination_restore_viewport() {
+        let bad_dpi = PrintOptions {
+            dpi: 10.0,
+            ..PrintOptions::default()
+        };
+        assert!(bad_dpi.validate().is_err());
+
+        let bad_margin = PrintOptions {
+            margins_pt: [400.0, 400.0, 400.0, 400.0],
+            ..PrintOptions::default()
+        };
+        assert!(bad_margin.validate().is_err());
+
+        let bad_pages = PrintOptions {
+            max_pages: 0,
+            ..PrintOptions::default()
+        };
+        assert!(bad_pages.validate().is_err());
+
+        let mut landscape = PrintOptions::letter();
+        landscape.landscape = true;
+        assert_eq!(landscape.effective_page_size_pt(), (792.0, 612.0));
+
+        let html = r#"<!doctype html><html><head><title>Print Host</title><style>
+            body { margin: 0; }
+            .tall { height: 2200px; background: #336699; }
+        </style></head><body><div class="tall"></div></body></html>"#;
+        let initial_viewport = Size {
+            width: 320.0,
+            height: 200.0,
+        };
+        let mut host = EngineHost::with_scale(Browser::new(bundle(html)), initial_viewport, 1.5);
+        host.navigate("https://app.ceri.invalid/").expect("nav");
+
+        struct CountingProvider;
+        impl PrintProvider for CountingProvider {
+            fn render_pdf(&self, document: &PrintDocument) -> Result<Vec<u8>, String> {
+                Ok(format!(
+                    "pages={} title={}",
+                    document.pages.len(),
+                    document.title.as_deref().unwrap_or("")
+                )
+                .into_bytes())
+            }
+        }
+
+        let mut opts = PrintOptions::a4();
+        opts.dpi = 72.0;
+        let doc = host.render_print_pages(opts).expect("render print pages");
+        assert!(
+            doc.pages.len() >= 2,
+            "expected multi-page pagination, got {} page(s)",
+            doc.pages.len()
+        );
+        assert_eq!(doc.title.as_deref(), Some("Print Host"));
+        assert_eq!(host.viewport(), initial_viewport);
+        assert_eq!(host.scale(), 1.5);
+
+        let encoded = host
+            .print_pdf(opts, &CountingProvider)
+            .expect("print_pdf via provider");
+        let text = String::from_utf8(encoded).expect("utf8");
+        assert!(text.contains("Print Host"));
+        assert!(text.starts_with(&format!("pages={}", doc.pages.len())));
     }
 }

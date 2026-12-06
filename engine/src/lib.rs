@@ -374,8 +374,8 @@ pub use font::{
 };
 pub use host::{
     A11yNode, AccessibilityAction, AccessibilitySnapshot, ENGINE_STACK, EngineHost, EngineWorker,
-    EngineWorkerEvent, Frame, InputEvent, InputResult, KeyModifiers, PointerButton, RegionPress,
-    SharedAccessibility, Toggle,
+    EngineWorkerEvent, Frame, InputEvent, InputResult, KeyModifiers, PointerButton, PrintDocument,
+    PrintOptions, PrintPage, PrintProvider, RegionPress, SharedAccessibility, Toggle,
 };
 pub use image::{decode_rgba, icon_png, rasterize_icon};
 
@@ -404,7 +404,8 @@ pub use script::{
 };
 pub use sound::{AudioChunk, AudioInfo, AudioReader};
 pub use video::{
-    MediaBytes, MediaDecoder, MediaInfo, MediaSource, VideoFrame, VideoReader, VideoSurface,
+    MediaBytes, MediaDecoder, MediaInfo, MediaSource, Nv12SurfaceInfo, VideoColorSpace, VideoFrame,
+    VideoReader, VideoSurface,
 };
 #[cfg(feature = "windowed")]
 pub use window::{

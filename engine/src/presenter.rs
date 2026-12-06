@@ -8,7 +8,7 @@
 
 use crate::image::Image;
 use crate::paint::{Plane, PlaneFrame, Revision};
-use crate::video::VideoSurface;
+use crate::video::{VideoColorSpace, VideoSurface};
 use std::ffi::c_void;
 use std::sync::{Arc, OnceLock, Weak};
 use windows::Win32::Foundation::{HANDLE, HMODULE, HWND, RECT};
@@ -914,8 +914,57 @@ impl Presenter {
             let buffer: ID3D11Texture2D = swapchain
                 .GetBuffer(0)
                 .map_err(failed("no video back buffer"))?;
-            match at {
-                Some(at) => {
+            let force_cpu = self
+                .nv12
+                .as_ref()
+                .is_some_and(|converter| converter.force_cpu);
+            match (at, surface.nv12_info()) {
+                (Some(at), Some(nv12))
+                    if !hdr10 && !force_cpu && nv12.crop[2] == width && nv12.crop[3] == height =>
+                {
+                    let (_, texture, mutex) = &self.opened[at];
+                    let texture = texture.clone();
+                    let mutex = mutex.clone();
+                    let crop = Nv12Rect {
+                        left: nv12.crop[0],
+                        top: nv12.crop[1],
+                        width: nv12.crop[2],
+                        height: nv12.crop[3],
+                    };
+                    // windows-rs turns a timeout into success, so the wait is unbounded
+                    mutex
+                        .AcquireSync(0, u32::MAX)
+                        .map_err(failed("a video frame stayed locked"))?;
+                    let converted = self
+                        .nv12
+                        .get_or_insert_with(|| Box::new(Nv12Converter::default()))
+                        .convert_gpu_texture(
+                            &self.device,
+                            &self.context,
+                            &texture,
+                            (nv12.coded, crop, nv12.color_space.into()),
+                            &buffer,
+                        );
+                    mutex
+                        .ReleaseSync(0)
+                        .map_err(failed("a video frame could not be unlocked"))?;
+                    if converted.is_err() {
+                        // fall back automatically to cpu unpack/readback when shader unpack fails
+                        let bgra = surface.read()?;
+                        if bgra.len() < width as usize * height as usize * 4 {
+                            return Err("a video frame is short of its size".to_string());
+                        }
+                        self.context.UpdateSubresource(
+                            &buffer,
+                            0,
+                            None,
+                            bgra.as_ptr().cast(),
+                            width * 4,
+                            0,
+                        );
+                    }
+                }
+                (Some(at), None) => {
                     let (_, texture, mutex) = &self.opened[at];
                     // windows-rs turns a timeout into success, so the wait is unbounded
                     mutex
@@ -926,7 +975,7 @@ impl Presenter {
                         .ReleaseSync(0)
                         .map_err(failed("a video frame could not be unlocked"))?;
                 }
-                None => {
+                _ => {
                     let bgra = surface.read()?;
                     if bgra.len() < width as usize * height as usize * 4 {
                         return Err("a video frame is short of its size".to_string());
@@ -1329,6 +1378,19 @@ pub enum Nv12ColorSpace {
     Bt709Full,
     Bt2020Limited,
     Bt2020Full,
+}
+
+impl From<VideoColorSpace> for Nv12ColorSpace {
+    fn from(space: VideoColorSpace) -> Self {
+        match space {
+            VideoColorSpace::Bt601Limited => Self::Bt601Limited,
+            VideoColorSpace::Bt601Full => Self::Bt601Full,
+            VideoColorSpace::Bt709Limited => Self::Bt709Limited,
+            VideoColorSpace::Bt709Full => Self::Bt709Full,
+            VideoColorSpace::Bt2020Limited => Self::Bt2020Limited,
+            VideoColorSpace::Bt2020Full => Self::Bt2020Full,
+        }
+    }
 }
 
 impl Nv12ColorSpace {
@@ -1809,7 +1871,6 @@ impl Nv12Converter {
     }
 
     // zero-copy conversion of an existing GPU DXGI_FORMAT_NV12 texture into a BGRA render target
-    #[cfg(test)]
     fn convert_gpu_texture(
         &mut self,
         device: &ID3D11Device,
@@ -1969,6 +2030,14 @@ impl HeadlessD3d11Presenter {
         Presenter::build_detached(width, height, true).map(Self)
     }
 
+    // opens on the hardware d3d11 adapter when available so shared dxgi nv12 surfaces can bind
+    // zero-copy, falling back cleanly to warp otherwise
+    pub fn new_hardware_or_warp(width: u32, height: u32) -> Result<Self, String> {
+        Presenter::build_detached(width, height, false)
+            .or_else(|_| Presenter::build_detached(width, height, true))
+            .map(Self)
+    }
+
     pub fn set_edge(&mut self, rgb: [u8; 3]) {
         self.0.set_edge(rgb);
     }
@@ -1978,6 +2047,103 @@ impl HeadlessD3d11Presenter {
             .nv12
             .get_or_insert_with(|| Box::new(Nv12Converter::default()))
             .force_cpu = force_cpu;
+    }
+
+    // presents a decoder video surface directly through nv12 converter when its shared handle is
+    // openable nv12, falling back automatically to cpu readback otherwise
+    pub fn present_video_surface(
+        &mut self,
+        surface: &Arc<dyn VideoSurface>,
+        size: (u32, u32),
+    ) -> Result<Nv12ConvertBackend, String> {
+        self.0.ensure_surface_ready(size)?;
+        let frame = self
+            .0
+            .frame
+            .as_ref()
+            .ok_or_else(|| "no frame texture available".to_string())?
+            .clone();
+        let force_cpu = self
+            .0
+            .nv12
+            .as_ref()
+            .is_some_and(|converter| converter.force_cpu);
+        let backend = if let Some(nv12) = surface.nv12_info()
+            && !force_cpu
+            && nv12.crop[2] == size.0
+            && nv12.crop[3] == size.1
+            && let Some(at) = self.0.opened_at(surface)
+        {
+            let (_, texture, mutex) = &self.0.opened[at];
+            let texture = texture.clone();
+            let mutex = mutex.clone();
+            let crop = Nv12Rect {
+                left: nv12.crop[0],
+                top: nv12.crop[1],
+                width: nv12.crop[2],
+                height: nv12.crop[3],
+            };
+            // safety: keyed mutex serializes decoder writes and presenter shader reads on key 0
+            let converted = unsafe {
+                mutex
+                    .AcquireSync(0, u32::MAX)
+                    .map_err(failed("a video frame stayed locked"))?;
+                let res = self
+                    .0
+                    .nv12
+                    .get_or_insert_with(|| Box::new(Nv12Converter::default()))
+                    .convert_gpu_texture(
+                        &self.0.device,
+                        &self.0.context,
+                        &texture,
+                        (nv12.coded, crop, nv12.color_space.into()),
+                        &frame,
+                    );
+                mutex
+                    .ReleaseSync(0)
+                    .map_err(failed("a video frame could not be unlocked"))?;
+                res
+            };
+            if converted.is_ok() {
+                Nv12ConvertBackend::GpuNv12
+            } else {
+                let bgra = surface.read()?;
+                if bgra.len() < size.0 as usize * size.1 as usize * 4 {
+                    return Err("a video frame is short of its size".to_string());
+                }
+                // safety: frame matches size in b8g8r8a8 unorm format
+                unsafe {
+                    self.0.context.UpdateSubresource(
+                        &frame,
+                        0,
+                        None,
+                        bgra.as_ptr().cast(),
+                        size.0 * 4,
+                        0,
+                    );
+                }
+                Nv12ConvertBackend::CpuFallback
+            }
+        } else {
+            let bgra = surface.read()?;
+            if bgra.len() < size.0 as usize * size.1 as usize * 4 {
+                return Err("a video frame is short of its size".to_string());
+            }
+            // safety: frame matches size in b8g8r8a8 unorm format
+            unsafe {
+                self.0.context.UpdateSubresource(
+                    &frame,
+                    0,
+                    None,
+                    bgra.as_ptr().cast(),
+                    size.0 * 4,
+                    0,
+                );
+            }
+            Nv12ConvertBackend::CpuFallback
+        };
+        self.0.present_frame_texture(&frame, size)?;
+        Ok(backend)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2424,5 +2590,48 @@ mod tests {
             .max()
             .unwrap_or(u8::MAX);
         assert!(max_diff <= 1, "zero-copy nv12 diff {max_diff}");
+    }
+
+    #[test]
+    fn headless_d3d11_present_video_surface_falls_back_cleanly_on_unopenable_nv12_handle() {
+        use crate::video::{Nv12SurfaceInfo, VideoColorSpace};
+
+        struct MockNv12Surface {
+            info: Nv12SurfaceInfo,
+            fallback_bgra: Vec<u8>,
+        }
+
+        impl VideoSurface for MockNv12Surface {
+            fn shared_handle(&self) -> isize {
+                0
+            }
+
+            fn nv12_info(&self) -> Option<Nv12SurfaceInfo> {
+                Some(self.info)
+            }
+
+            fn read(&self) -> Result<Vec<u8>, String> {
+                Ok(self.fallback_bgra.clone())
+            }
+        }
+
+        let fallback_bgra = [40u8, 120, 210, 255].repeat(16 * 12);
+        let surface: Arc<dyn VideoSurface> = Arc::new(MockNv12Surface {
+            info: Nv12SurfaceInfo {
+                coded: (16, 16),
+                crop: [0, 0, 16, 12],
+                color_space: VideoColorSpace::Bt709Limited,
+            },
+            fallback_bgra: fallback_bgra.clone(),
+        });
+        let mut presenter = HeadlessD3d11Presenter::new(16, 12).expect("warp presenter");
+        let backend = presenter
+            .present_video_surface(&surface, (16, 12))
+            .expect("present unopenable nv12 via fallback");
+        assert_eq!(backend, Nv12ConvertBackend::CpuFallback);
+        assert_eq!(
+            presenter.readback_frame_bgra().expect("readback"),
+            fallback_bgra
+        );
     }
 }

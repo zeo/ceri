@@ -31,7 +31,9 @@ const FRAME_RGBA: u8 = 2;
 const FRAME_RESOURCE: u8 = 3;
 const FRAME_RGBA_DELTA: u8 = 4;
 const FRAME_COMMAND: u8 = 5;
+const FRAME_RENDER_REQ: u8 = 6;
 const HEADER_LEN: usize = 8;
+const IPC_PIPE_BUF_SIZE: usize = 256 * 1024;
 
 const MAX_JSON_FRAME: usize = 4 * 1024 * 1024;
 const MAX_BINARY_FRAME: usize = 64 * 1024 * 1024;
@@ -76,39 +78,55 @@ impl IpcError {
     }
 }
 
-fn write_frame(writer: &mut impl Write, tag: u8, payload: &[u8]) -> Result<(), IpcError> {
-    let limit = if tag == FRAME_JSON {
-        MAX_JSON_FRAME
-    } else {
-        MAX_BINARY_FRAME
-    };
-    if payload.len() > limit {
+fn frame_size_limit(tag: u8) -> Result<usize, IpcError> {
+    match tag {
+        FRAME_JSON => Ok(MAX_JSON_FRAME),
+        FRAME_RENDER_REQ => Ok(8),
+        FRAME_RGBA | FRAME_RESOURCE | FRAME_RGBA_DELTA | FRAME_COMMAND => Ok(MAX_BINARY_FRAME),
+        other => Err(IpcError::Protocol(format!("unknown ipc frame tag {other}"))),
+    }
+}
+
+fn write_frame_parts(
+    writer: &mut impl Write,
+    tag: u8,
+    head: &[u8],
+    body: &[u8],
+) -> Result<(), IpcError> {
+    let limit = frame_size_limit(tag)?;
+    let total = head
+        .len()
+        .checked_add(body.len())
+        .ok_or_else(|| IpcError::Protocol("frame length overflow".into()))?;
+    if total > limit {
         return Err(IpcError::Protocol(format!(
-            "frame payload {} exceeds limit {limit}",
-            payload.len()
+            "frame payload {total} exceeds limit {limit}"
         )));
     }
-    let len = u32::try_from(payload.len())
-        .map_err(|_| IpcError::Protocol("frame length exceeds u32".into()))?;
+    let len =
+        u32::try_from(total).map_err(|_| IpcError::Protocol("frame length exceeds u32".into()))?;
     let mut header = [0u8; HEADER_LEN];
     header[0] = tag;
     header[4..8].copy_from_slice(&len.to_le_bytes());
     writer.write_all(&header).map_err(IpcError::from_io)?;
-    writer.write_all(payload).map_err(IpcError::from_io)?;
+    if !head.is_empty() {
+        writer.write_all(head).map_err(IpcError::from_io)?;
+    }
+    if !body.is_empty() {
+        writer.write_all(body).map_err(IpcError::from_io)?;
+    }
     writer.flush().map_err(IpcError::from_io)
+}
+
+fn write_frame(writer: &mut impl Write, tag: u8, payload: &[u8]) -> Result<(), IpcError> {
+    write_frame_parts(writer, tag, payload, &[])
 }
 
 fn read_frame_into(reader: &mut impl Read, buf: &mut Vec<u8>) -> Result<u8, IpcError> {
     let mut header = [0u8; HEADER_LEN];
     reader.read_exact(&mut header).map_err(IpcError::from_io)?;
     let tag = header[0];
-    let limit = match tag {
-        FRAME_JSON => MAX_JSON_FRAME,
-        FRAME_RGBA | FRAME_RESOURCE | FRAME_RGBA_DELTA | FRAME_COMMAND => MAX_BINARY_FRAME,
-        other => {
-            return Err(IpcError::Protocol(format!("unknown ipc frame tag {other}")));
-        }
-    };
+    let limit = frame_size_limit(tag)?;
     let len = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize;
     if len > limit {
         return Err(IpcError::Protocol(format!(
@@ -187,69 +205,102 @@ impl RenderedFrame {
     }
 }
 
-struct DeltaPatch {
-    rect: [u32; 4],
-    rgba: Vec<u8>,
-}
-
-struct DecodedDeltaFrame {
+struct RgbaFrameHeader<'a> {
     request_id: u64,
     sequence: u64,
     revision: u64,
-    base_revision: u64,
     viewport: Size,
     scale: f32,
     width: u32,
     height: u32,
     background: [u8; 3],
     fullscreen: bool,
-    title: Option<String>,
-    patches: Vec<DeltaPatch>,
+    title: Option<&'a str>,
+}
+
+fn encode_rgba_header_into(
+    header: RgbaFrameHeader<'_>,
+    rgba_len: usize,
+    out: &mut Vec<u8>,
+) -> Result<(), IpcError> {
+    let expected = (header.width as usize)
+        .checked_mul(header.height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| IpcError::Protocol("frame dimensions overflow".into()))?;
+    if rgba_len != expected {
+        return Err(IpcError::Protocol(format!(
+            "rgba buffer length {rgba_len} does not match {}x{}x4",
+            header.width, header.height
+        )));
+    }
+    let title_bytes = header.title.unwrap_or("").as_bytes();
+    let title_len = u32::try_from(title_bytes.len())
+        .map_err(|_| IpcError::Protocol("frame title exceeds u32".into()))?;
+    let pixel_len = u32::try_from(rgba_len)
+        .map_err(|_| IpcError::Protocol("frame rgba length exceeds u32".into()))?;
+    let has_title = u8::from(header.title.is_some());
+    out.clear();
+    out.reserve(56 + title_bytes.len());
+    out.extend_from_slice(&header.request_id.to_le_bytes());
+    out.extend_from_slice(&header.sequence.to_le_bytes());
+    out.extend_from_slice(&header.revision.to_le_bytes());
+    out.extend_from_slice(&header.viewport.width.to_le_bytes());
+    out.extend_from_slice(&header.viewport.height.to_le_bytes());
+    out.extend_from_slice(&header.scale.to_le_bytes());
+    out.extend_from_slice(&header.width.to_le_bytes());
+    out.extend_from_slice(&header.height.to_le_bytes());
+    out.extend_from_slice(&header.background);
+    out.push(u8::from(header.fullscreen) | (has_title << 1));
+    out.extend_from_slice(&title_len.to_le_bytes());
+    out.extend_from_slice(title_bytes);
+    out.extend_from_slice(&pixel_len.to_le_bytes());
+    Ok(())
+}
+
+fn encode_engine_rgba_header_into(
+    request_id: u64,
+    frame: &ceri_engine::Frame,
+    out: &mut Vec<u8>,
+) -> Result<(), IpcError> {
+    encode_rgba_header_into(
+        RgbaFrameHeader {
+            request_id,
+            sequence: frame.sequence,
+            revision: frame.canvas_revision(),
+            viewport: frame.viewport,
+            scale: frame.scale,
+            width: frame.canvas.width(),
+            height: frame.canvas.height(),
+            background: frame.background,
+            fullscreen: frame.fullscreen,
+            title: frame.title.as_deref(),
+        },
+        frame.canvas.rgba_pixels().len(),
+        out,
+    )
 }
 
 #[cfg(test)]
 fn encode_rgba_frame(request_id: u64, frame: &RenderedFrame) -> Result<Vec<u8>, IpcError> {
     let mut out = Vec::new();
-    encode_rgba_frame_into(request_id, frame, &mut out)?;
-    Ok(out)
-}
-
-fn encode_rgba_frame_into(
-    request_id: u64,
-    frame: &RenderedFrame,
-    out: &mut Vec<u8>,
-) -> Result<(), IpcError> {
-    let expected = (frame.width as usize)
-        .checked_mul(frame.height as usize)
-        .and_then(|pixels| pixels.checked_mul(4))
-        .ok_or_else(|| IpcError::Protocol("frame dimensions overflow".into()))?;
-    if frame.rgba.len() != expected {
-        return Err(IpcError::Protocol(format!(
-            "rgba buffer length {} does not match {}x{}x4",
-            frame.rgba.len(),
-            frame.width,
-            frame.height
-        )));
-    }
-    let title_bytes = frame.title.as_deref().unwrap_or("").as_bytes();
-    let has_title = u8::from(frame.title.is_some());
-    out.clear();
-    out.reserve(56 + title_bytes.len() + frame.rgba.len());
-    out.extend_from_slice(&request_id.to_le_bytes());
-    out.extend_from_slice(&frame.sequence.to_le_bytes());
-    out.extend_from_slice(&frame.revision.to_le_bytes());
-    out.extend_from_slice(&frame.viewport.width.to_le_bytes());
-    out.extend_from_slice(&frame.viewport.height.to_le_bytes());
-    out.extend_from_slice(&frame.scale.to_le_bytes());
-    out.extend_from_slice(&frame.width.to_le_bytes());
-    out.extend_from_slice(&frame.height.to_le_bytes());
-    out.extend_from_slice(&frame.background);
-    out.push(u8::from(frame.fullscreen) | (has_title << 1));
-    out.extend_from_slice(&(title_bytes.len() as u32).to_le_bytes());
-    out.extend_from_slice(title_bytes);
-    out.extend_from_slice(&(frame.rgba.len() as u32).to_le_bytes());
+    encode_rgba_header_into(
+        RgbaFrameHeader {
+            request_id,
+            sequence: frame.sequence,
+            revision: frame.revision,
+            viewport: frame.viewport,
+            scale: frame.scale,
+            width: frame.width,
+            height: frame.height,
+            background: frame.background,
+            fullscreen: frame.fullscreen,
+            title: frame.title.as_deref(),
+        },
+        frame.rgba.len(),
+        &mut out,
+    )?;
     out.extend_from_slice(&frame.rgba);
-    Ok(())
+    Ok(out)
 }
 
 fn encode_rgba_delta_into(
@@ -262,14 +313,36 @@ fn encode_rgba_delta_into(
     let width = frame.canvas.width();
     let height = frame.canvas.height();
     let rgba = frame.canvas.rgba_pixels();
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| IpcError::Protocol("delta frame dimensions overflow".into()))?;
+    if rgba.len() != expected {
+        return Err(IpcError::Protocol(format!(
+            "rgba buffer length {} does not match {width}x{height}x4",
+            rgba.len()
+        )));
+    }
     let stride = width as usize * 4;
     if rects.is_empty() || rects.len() > MAX_DELTA_RECTS {
         return Err(IpcError::Protocol("invalid delta rect count".into()));
     }
+    let mut rect_bytes: usize = 0;
+    for &[left, top, right, bottom] in rects {
+        if left >= right || top >= bottom || right > width || bottom > height {
+            return Err(IpcError::Protocol("delta rect out of canvas bounds".into()));
+        }
+        let patch_bytes = (right - left) as usize * (bottom - top) as usize * 4;
+        rect_bytes = rect_bytes
+            .checked_add(16 + patch_bytes)
+            .ok_or_else(|| IpcError::Protocol("delta payload size overflow".into()))?;
+    }
     let title_bytes = frame.title.as_deref().unwrap_or("").as_bytes();
+    let title_len = u32::try_from(title_bytes.len())
+        .map_err(|_| IpcError::Protocol("delta title exceeds u32".into()))?;
     let has_title = u8::from(frame.title.is_some());
     out.clear();
-    out.reserve(68 + title_bytes.len());
+    out.reserve(68 + title_bytes.len() + rect_bytes);
     out.extend_from_slice(&request_id.to_le_bytes());
     out.extend_from_slice(&frame.sequence.to_le_bytes());
     out.extend_from_slice(&frame.canvas_revision().to_le_bytes());
@@ -281,22 +354,25 @@ fn encode_rgba_delta_into(
     out.extend_from_slice(&height.to_le_bytes());
     out.extend_from_slice(&frame.background);
     out.push(u8::from(frame.fullscreen) | (has_title << 1));
-    out.extend_from_slice(&(title_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(&title_len.to_le_bytes());
     out.extend_from_slice(title_bytes);
     out.extend_from_slice(&(rects.len() as u32).to_le_bytes());
     for &[left, top, right, bottom] in rects {
-        if left >= right || top >= bottom || right > width || bottom > height {
-            return Err(IpcError::Protocol("delta rect out of canvas bounds".into()));
-        }
         out.extend_from_slice(&left.to_le_bytes());
         out.extend_from_slice(&top.to_le_bytes());
         out.extend_from_slice(&right.to_le_bytes());
         out.extend_from_slice(&bottom.to_le_bytes());
-        let start_col = left as usize * 4;
-        let end_col = right as usize * 4;
-        for row in top as usize..bottom as usize {
-            let line = &rgba[row * stride + start_col..row * stride + end_col];
-            out.extend_from_slice(line);
+        if left == 0 && right == width {
+            let start = top as usize * stride;
+            let end = bottom as usize * stride;
+            out.extend_from_slice(&rgba[start..end]);
+        } else {
+            let start_col = left as usize * 4;
+            let end_col = right as usize * 4;
+            for row in top as usize..bottom as usize {
+                let line = &rgba[row * stride + start_col..row * stride + end_col];
+                out.extend_from_slice(line);
+            }
         }
     }
     Ok(())
@@ -311,7 +387,11 @@ fn take_bytes<'a>(buf: &mut &'a [u8], n: usize, label: &'static str) -> Result<&
     Ok(head)
 }
 
-fn decode_rgba_frame(mut data: &[u8]) -> Result<(u64, RenderedFrame), IpcError> {
+fn decode_rgba_frame_into(
+    mut data: &[u8],
+    expected_request_id: Option<u64>,
+    slot: &mut Option<RenderedFrame>,
+) -> Result<u64, IpcError> {
     let read_u64 = |buf: &mut &[u8]| -> Result<u64, IpcError> {
         Ok(u64::from_le_bytes(
             take_bytes(buf, 8, "rgba frame")?.try_into().unwrap(),
@@ -329,6 +409,13 @@ fn decode_rgba_frame(mut data: &[u8]) -> Result<(u64, RenderedFrame), IpcError> 
     };
 
     let request_id = read_u64(&mut data)?;
+    if let Some(expected_id) = expected_request_id
+        && request_id != expected_id
+    {
+        return Err(IpcError::Protocol(format!(
+            "render frame id mismatch: expected {expected_id}, got {request_id}"
+        )));
+    }
     let sequence = read_u64(&mut data)?;
     let revision = read_u64(&mut data)?;
     let viewport_w = read_f32(&mut data)?;
@@ -350,8 +437,7 @@ fn decode_rgba_frame(mut data: &[u8]) -> Result<(u64, RenderedFrame), IpcError> 
     let title = if has_title {
         Some(
             std::str::from_utf8(title_bytes)
-                .map_err(|_| IpcError::Protocol("frame title is not valid utf-8".into()))?
-                .to_string(),
+                .map_err(|_| IpcError::Protocol("frame title is not valid utf-8".into()))?,
         )
     } else {
         None
@@ -366,34 +452,70 @@ fn decode_rgba_frame(mut data: &[u8]) -> Result<(u64, RenderedFrame), IpcError> 
             "pixel length {pixel_len} does not match {expected}"
         )));
     }
-    let rgba = take_bytes(&mut data, pixel_len, "rgba frame")?.to_vec();
+    let pixels = take_bytes(&mut data, pixel_len, "rgba frame")?;
     if !data.is_empty() {
         return Err(IpcError::Protocol("trailing bytes in rgba frame".into()));
     }
-    Ok((
-        request_id,
-        RenderedFrame {
+    let viewport = Size {
+        width: viewport_w,
+        height: viewport_h,
+    };
+    if let Some(existing) = slot.as_mut() {
+        existing.sequence = sequence;
+        existing.revision = revision;
+        existing.base_revision = None;
+        existing.viewport = viewport;
+        existing.scale = scale;
+        existing.width = width;
+        existing.height = height;
+        existing.background = background;
+        existing.fullscreen = fullscreen;
+        if existing.title.as_deref() != title {
+            existing.title = title.map(str::to_string);
+        }
+        if existing.rgba.len() == pixels.len() {
+            existing.rgba.copy_from_slice(pixels);
+        } else {
+            existing.rgba.clear();
+            existing.rgba.extend_from_slice(pixels);
+            shrink_buffer_if_oversized(&mut existing.rgba, pixels.len());
+        }
+        existing.dirty_rects.clear();
+        existing.dirty_rects.push([0, 0, width, height]);
+        existing.full_frame = true;
+    } else {
+        *slot = Some(RenderedFrame {
             sequence,
             revision,
             base_revision: None,
-            viewport: Size {
-                width: viewport_w,
-                height: viewport_h,
-            },
+            viewport,
             scale,
             width,
             height,
             background,
             fullscreen,
-            title,
-            rgba,
+            title: title.map(str::to_string),
+            rgba: pixels.to_vec(),
             dirty_rects: vec![[0, 0, width, height]],
             full_frame: true,
-        },
-    ))
+        });
+    }
+    Ok(request_id)
 }
 
-fn decode_rgba_delta(mut data: &[u8]) -> Result<DecodedDeltaFrame, IpcError> {
+#[cfg(test)]
+fn decode_rgba_frame(data: &[u8]) -> Result<(u64, RenderedFrame), IpcError> {
+    let mut slot = None;
+    let id = decode_rgba_frame_into(data, None, &mut slot)?;
+    Ok((id, slot.expect("decoded frame")))
+}
+
+// validate all delta headers and patch slices before blitting so malformed payloads never tear base
+fn apply_rgba_delta_from_wire(
+    base: &mut RenderedFrame,
+    expected_request_id: u64,
+    mut data: &[u8],
+) -> Result<(), IpcError> {
     let read_u64 = |buf: &mut &[u8]| -> Result<u64, IpcError> {
         Ok(u64::from_le_bytes(
             take_bytes(buf, 8, "delta frame")?.try_into().unwrap(),
@@ -411,6 +533,11 @@ fn decode_rgba_delta(mut data: &[u8]) -> Result<DecodedDeltaFrame, IpcError> {
     };
 
     let request_id = read_u64(&mut data)?;
+    if request_id != expected_request_id {
+        return Err(IpcError::Protocol(format!(
+            "delta frame id mismatch: expected {expected_request_id}, got {request_id}"
+        )));
+    }
     let sequence = read_u64(&mut data)?;
     let revision = read_u64(&mut data)?;
     let base_revision = read_u64(&mut data)?;
@@ -424,6 +551,22 @@ fn decode_rgba_delta(mut data: &[u8]) -> Result<DecodedDeltaFrame, IpcError> {
             "delta dimensions {width}x{height} exceed {MAX_DIMENSION}"
         )));
     }
+    if base.revision != base_revision || base.width != width || base.height != height {
+        return Err(IpcError::Protocol(format!(
+            "delta base mismatch: have rev {} ({}x{}), got base rev {} ({}x{})",
+            base.revision, base.width, base.height, base_revision, width, height
+        )));
+    }
+    let expected_rgba = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| IpcError::Protocol("delta frame dimensions overflow".into()))?;
+    if base.rgba.len() != expected_rgba {
+        return Err(IpcError::Protocol(format!(
+            "base rgba length {} does not match {expected_rgba}",
+            base.rgba.len()
+        )));
+    }
     let bg_flags = take_bytes(&mut data, 4, "delta frame")?;
     let background = [bg_flags[0], bg_flags[1], bg_flags[2]];
     let fullscreen = bg_flags[3] & 1 != 0;
@@ -433,8 +576,7 @@ fn decode_rgba_delta(mut data: &[u8]) -> Result<DecodedDeltaFrame, IpcError> {
     let title = if has_title {
         Some(
             std::str::from_utf8(title_bytes)
-                .map_err(|_| IpcError::Protocol("delta frame title is not valid utf-8".into()))?
-                .to_string(),
+                .map_err(|_| IpcError::Protocol("delta frame title is not valid utf-8".into()))?,
         )
     } else {
         None
@@ -445,8 +587,8 @@ fn decode_rgba_delta(mut data: &[u8]) -> Result<DecodedDeltaFrame, IpcError> {
             "delta rect count {rect_count} out of range"
         )));
     }
-    let mut patches = Vec::with_capacity(rect_count);
-    for _ in 0..rect_count {
+    let mut patches: [([u32; 4], &[u8]); MAX_DELTA_RECTS] = [([0; 4], &[]); MAX_DELTA_RECTS];
+    for patch in patches.iter_mut().take(rect_count) {
         let left = read_u32(&mut data)?;
         let top = read_u32(&mut data)?;
         let right = read_u32(&mut data)?;
@@ -457,67 +599,46 @@ fn decode_rgba_delta(mut data: &[u8]) -> Result<DecodedDeltaFrame, IpcError> {
             )));
         }
         let len = (right - left) as usize * (bottom - top) as usize * 4;
-        let rgba = take_bytes(&mut data, len, "delta patch")?.to_vec();
-        patches.push(DeltaPatch {
-            rect: [left, top, right, bottom],
-            rgba,
-        });
+        let pixels = take_bytes(&mut data, len, "delta patch")?;
+        *patch = ([left, top, right, bottom], pixels);
     }
     if !data.is_empty() {
         return Err(IpcError::Protocol("trailing bytes in delta frame".into()));
     }
-    Ok(DecodedDeltaFrame {
-        request_id,
-        sequence,
-        revision,
-        base_revision,
-        viewport: Size {
-            width: viewport_w,
-            height: viewport_h,
-        },
-        scale,
-        width,
-        height,
-        background,
-        fullscreen,
-        title,
-        patches,
-    })
-}
 
-fn apply_rgba_delta(base: &mut RenderedFrame, delta: DecodedDeltaFrame) -> Result<(), IpcError> {
-    if base.revision != delta.base_revision
-        || base.width != delta.width
-        || base.height != delta.height
-    {
-        return Err(IpcError::Protocol(format!(
-            "delta base mismatch: have rev {} ({}x{}), got base rev {} ({}x{})",
-            base.revision, base.width, base.height, delta.base_revision, delta.width, delta.height
-        )));
-    }
-    let stride = base.width as usize * 4;
-    let mut dirty_rects = Vec::with_capacity(delta.patches.len());
-    for patch in delta.patches {
-        let [left, top, right, bottom] = patch.rect;
-        let row_bytes = (right - left) as usize * 4;
-        let start_col = left as usize * 4;
-        for (index, row) in (top as usize..bottom as usize).enumerate() {
-            let src = &patch.rgba[index * row_bytes..(index + 1) * row_bytes];
-            let dst =
-                &mut base.rgba[row * stride + start_col..row * stride + start_col + row_bytes];
-            dst.copy_from_slice(src);
+    let stride = width as usize * 4;
+    base.dirty_rects.clear();
+    for &(rect, pixels) in &patches[..rect_count] {
+        let [left, top, right, bottom] = rect;
+        if left == 0 && right == width {
+            let start = top as usize * stride;
+            let end = bottom as usize * stride;
+            base.rgba[start..end].copy_from_slice(pixels);
+        } else {
+            let row_bytes = (right - left) as usize * 4;
+            let start_col = left as usize * 4;
+            for (index, row) in (top as usize..bottom as usize).enumerate() {
+                let src = &pixels[index * row_bytes..(index + 1) * row_bytes];
+                let dst =
+                    &mut base.rgba[row * stride + start_col..row * stride + start_col + row_bytes];
+                dst.copy_from_slice(src);
+            }
         }
-        dirty_rects.push(patch.rect);
+        base.dirty_rects.push(rect);
     }
-    base.sequence = delta.sequence;
-    base.revision = delta.revision;
-    base.base_revision = Some(delta.base_revision);
-    base.viewport = delta.viewport;
-    base.scale = delta.scale;
-    base.background = delta.background;
-    base.fullscreen = delta.fullscreen;
-    base.title = delta.title;
-    base.dirty_rects = dirty_rects;
+    base.sequence = sequence;
+    base.revision = revision;
+    base.base_revision = Some(base_revision);
+    base.viewport = Size {
+        width: viewport_w,
+        height: viewport_h,
+    };
+    base.scale = scale;
+    base.background = background;
+    base.fullscreen = fullscreen;
+    if base.title.as_deref() != title {
+        base.title = title.map(str::to_string);
+    }
     base.full_frame = false;
     Ok(())
 }
@@ -1248,7 +1369,11 @@ pub fn run_worker_on_pipes(
         .stack_size(ENGINE_STACK)
         .spawn(move || {
             let _allocator = ceri_engine::enter_engine_allocator();
-            worker_loop(BufReader::new(reader), BufWriter::new(writer), sandboxed)
+            worker_loop(
+                BufReader::with_capacity(IPC_PIPE_BUF_SIZE, reader),
+                BufWriter::with_capacity(IPC_PIPE_BUF_SIZE, writer),
+                sandboxed,
+            )
         })
         .map_err(|error| format!("could not start renderer worker thread: {error}"))?;
     worker
@@ -1311,9 +1436,19 @@ impl SharedChannel {
         write_frame(&mut *writer, tag, payload)
     }
 
+    fn send_frame_parts(&self, tag: u8, head: &[u8], body: &[u8]) -> Result<(), IpcError> {
+        let mut writer = self.writer.borrow_mut();
+        write_frame_parts(&mut *writer, tag, head, body)
+    }
+
     fn recv_frame(&self) -> Result<(u8, Vec<u8>), IpcError> {
         let mut reader = self.reader.borrow_mut();
         read_frame(&mut *reader)
+    }
+
+    fn recv_frame_into(&self, buf: &mut Vec<u8>) -> Result<u8, IpcError> {
+        let mut reader = self.reader.borrow_mut();
+        read_frame_into(&mut *reader, buf)
     }
 }
 
@@ -1507,18 +1642,32 @@ fn worker_bridge_capabilities(grants: Vec<WireGrant>) -> Capabilities {
 }
 
 #[inline(never)]
-fn recv_host_message(channel: &SharedChannel) -> Result<Option<HostMessage>, String> {
-    let (tag, payload) = match channel.recv_frame() {
-        Ok(frame) => frame,
+fn recv_host_message(
+    channel: &SharedChannel,
+    rx_buf: &mut Vec<u8>,
+) -> Result<Option<HostMessage>, String> {
+    let tag = match channel.recv_frame_into(rx_buf) {
+        Ok(tag) => tag,
         Err(IpcError::Disconnected(_)) => return Ok(None),
         Err(error) => return Err(error.to_string()),
     };
-    if tag != FRAME_JSON {
-        return Err(format!("unexpected host frame tag {tag}"));
+    match tag {
+        FRAME_RENDER_REQ => {
+            let bytes: [u8; 8] = rx_buf
+                .as_slice()
+                .try_into()
+                .map_err(|_| format!("invalid render request frame length {}", rx_buf.len()))?;
+            Ok(Some(HostMessage::Render {
+                request_id: u64::from_le_bytes(bytes),
+            }))
+        }
+        FRAME_JSON => {
+            let message = serde_json::from_slice(rx_buf)
+                .map_err(|error| format!("invalid host message: {error}"))?;
+            Ok(Some(message))
+        }
+        other => Err(format!("unexpected host frame tag {other}")),
     }
-    let message = serde_json::from_slice(&payload)
-        .map_err(|error| format!("invalid host message: {error}"))?;
-    Ok(Some(message))
 }
 
 #[inline(never)]
@@ -1767,12 +1916,11 @@ fn worker_handle_render(
                     return sent;
                 }
             }
-            let rendered = RenderedFrame::from_engine(&frame);
-            encode_rgba_frame_into(request_id, &rendered, encode_buf)
+            encode_engine_rgba_header_into(request_id, &frame, encode_buf)
                 .map_err(|error| error.to_string())?;
             *last_sent = Some((revision, width, height));
             let sent = channel
-                .send_frame(FRAME_RGBA, encode_buf)
+                .send_frame_parts(FRAME_RGBA, encode_buf, frame.canvas.rgba_pixels())
                 .map_err(|error| error.to_string());
             shrink_buffer_if_oversized(encode_buf, full_bytes);
             sent
@@ -1893,8 +2041,9 @@ fn worker_loop(
     let mut host: Option<Box<EngineHost>> = None;
     let mut last_sent: Option<(u64, u32, u32)> = None;
     let mut encode_buf: Vec<u8> = Vec::new();
+    let mut rx_buf: Vec<u8> = Vec::new();
 
-    while let Some(message) = recv_host_message(&channel)? {
+    while let Some(message) = recv_host_message(&channel, &mut rx_buf)? {
         match message {
             HostMessage::Init {
                 width,
@@ -2702,8 +2851,8 @@ impl SandboxedRenderer {
             .expect("child present")
             .take_ipc()
             .ok_or_else(|| "sandboxed child did not expose ipc pipes".to_string())?;
-        let mut reader = BufReader::new(read_pipe);
-        let mut writer = BufWriter::new(write_pipe);
+        let mut reader = BufReader::with_capacity(IPC_PIPE_BUF_SIZE, read_pipe);
+        let mut writer = BufWriter::with_capacity(IPC_PIPE_BUF_SIZE, write_pipe);
 
         let (tag, payload) = read_frame(&mut reader).map_err(|error| error.to_string())?;
         if tag != FRAME_JSON {
@@ -2792,7 +2941,7 @@ impl SandboxedRenderer {
             .writer
             .as_mut()
             .ok_or_else(|| IpcError::Disconnected("no active renderer pipe".into()))?;
-        write_json(writer, &HostMessage::Render { request_id })?;
+        write_frame(writer, FRAME_RENDER_REQ, &request_id.to_le_bytes())?;
         loop {
             let tag = self.read_next_frame_into_buf()?;
             match tag {
@@ -2804,13 +2953,8 @@ impl SandboxedRenderer {
                 }
                 FRAME_RGBA => {
                     let wire_len = self.rx_buf.len();
-                    let (reply_id, frame) = decode_rgba_frame(&self.rx_buf)?;
-                    if reply_id != request_id {
-                        return Err(IpcError::Protocol(format!(
-                            "render frame id mismatch: expected {request_id}, got {reply_id}"
-                        )));
-                    }
-                    let frame_bytes = frame.rgba.len();
+                    decode_rgba_frame_into(&self.rx_buf, Some(request_id), &mut self.last_frame)?;
+                    let frame_bytes = self.last_frame.as_ref().map_or(0, |frame| frame.rgba.len());
                     self.frame_stats.full_frames = self.frame_stats.full_frames.saturating_add(1);
                     self.frame_stats.total_wire_bytes = self
                         .frame_stats
@@ -2819,23 +2963,15 @@ impl SandboxedRenderer {
                     self.frame_stats.peak_wire_bytes =
                         self.frame_stats.peak_wire_bytes.max(wire_len);
                     self.frame_stats.last_frame_wire_bytes = wire_len;
-                    self.last_frame = Some(frame);
                     shrink_buffer_if_oversized(&mut self.rx_buf, frame_bytes);
                     return Ok(true);
                 }
                 FRAME_RGBA_DELTA => {
                     let wire_len = self.rx_buf.len();
-                    let delta = decode_rgba_delta(&self.rx_buf)?;
-                    if delta.request_id != request_id {
-                        return Err(IpcError::Protocol(format!(
-                            "delta frame id mismatch: expected {request_id}, got {}",
-                            delta.request_id
-                        )));
-                    }
                     let base = self.last_frame.as_mut().ok_or_else(|| {
                         IpcError::Protocol("delta frame arrived without a prior full frame".into())
                     })?;
-                    apply_rgba_delta(base, delta)?;
+                    apply_rgba_delta_from_wire(base, request_id, &self.rx_buf)?;
                     let frame_bytes = base.rgba.len();
                     self.frame_stats.delta_frames = self.frame_stats.delta_frames.saturating_add(1);
                     self.frame_stats.total_wire_bytes = self
@@ -3834,7 +3970,38 @@ mod tests {
         assert_eq!(decoded_id, 77);
         assert_eq!(decoded_call, call);
 
-        // delta patch updates only target pixels and preserves surrounding canvas
+        // delta patch updates only target pixels, reuses buffers, and stays atomic on error
+        let build_delta_wire = |request_id: u64,
+                                revision: u64,
+                                base_revision: u64,
+                                title: Option<&str>,
+                                patches: &[([u32; 4], Vec<u8>)]| {
+            let mut buf = Vec::new();
+            let title_bytes = title.unwrap_or("").as_bytes();
+            buf.extend_from_slice(&request_id.to_le_bytes());
+            buf.extend_from_slice(&2u64.to_le_bytes());
+            buf.extend_from_slice(&revision.to_le_bytes());
+            buf.extend_from_slice(&base_revision.to_le_bytes());
+            buf.extend_from_slice(&4.0f32.to_le_bytes());
+            buf.extend_from_slice(&4.0f32.to_le_bytes());
+            buf.extend_from_slice(&1.0f32.to_le_bytes());
+            buf.extend_from_slice(&4u32.to_le_bytes());
+            buf.extend_from_slice(&4u32.to_le_bytes());
+            buf.extend_from_slice(&[10, 20, 30]);
+            buf.push(u8::from(title.is_some()) << 1);
+            buf.extend_from_slice(&(title_bytes.len() as u32).to_le_bytes());
+            buf.extend_from_slice(title_bytes);
+            buf.extend_from_slice(&(patches.len() as u32).to_le_bytes());
+            for ([l, t, r, b], pixels) in patches {
+                buf.extend_from_slice(&l.to_le_bytes());
+                buf.extend_from_slice(&t.to_le_bytes());
+                buf.extend_from_slice(&r.to_le_bytes());
+                buf.extend_from_slice(&b.to_le_bytes());
+                buf.extend_from_slice(pixels);
+            }
+            buf
+        };
+
         let mut base = RenderedFrame {
             sequence: 1,
             revision: 10,
@@ -3853,31 +4020,103 @@ mod tests {
             dirty_rects: vec![[0, 0, 4, 4]],
             full_frame: true,
         };
-        let delta = DecodedDeltaFrame {
-            request_id: 5,
-            sequence: 2,
-            revision: 11,
-            base_revision: 10,
-            viewport: base.viewport,
-            scale: 1.0,
-            width: 4,
-            height: 4,
-            background: [10, 20, 30],
-            fullscreen: false,
-            title: Some("B".into()),
-            patches: vec![DeltaPatch {
-                rect: [1, 1, 3, 3],
-                rgba: [200, 100, 50, 255].repeat(4),
-            }],
-        };
-        apply_rgba_delta(&mut base, delta).expect("apply delta");
+        let rgba_ptr = base.rgba.as_ptr();
+        let wire = build_delta_wire(
+            5,
+            11,
+            10,
+            Some("B"),
+            &[
+                ([1, 1, 3, 3], [200, 100, 50, 255].repeat(4)),
+                ([0, 3, 4, 4], [1, 2, 3, 255].repeat(4)),
+            ],
+        );
+        apply_rgba_delta_from_wire(&mut base, 5, &wire).expect("apply delta");
+        assert_eq!(base.rgba.as_ptr(), rgba_ptr, "delta must reuse rgba buffer");
         assert!(!base.full_frame);
         assert_eq!(base.revision, 11);
         assert_eq!(base.base_revision, Some(10));
-        assert_eq!(base.dirty_rects, vec![[1, 1, 3, 3]]);
+        assert_eq!(base.dirty_rects, vec![[1, 1, 3, 3], [0, 3, 4, 4]]);
         assert_eq!(&base.rgba[0..4], &[10, 20, 30, 255]);
         let patched_at = (4 + 1) * 4;
         assert_eq!(&base.rgba[patched_at..patched_at + 4], &[200, 100, 50, 255]);
+        let bottom_row = 3 * 4 * 4;
+        assert_eq!(&base.rgba[bottom_row..bottom_row + 4], &[1, 2, 3, 255]);
+
+        // malformed second patch must fail before mutating base
+        let snapshot = base.clone();
+        let bad_wire = build_delta_wire(
+            6,
+            12,
+            11,
+            Some("C"),
+            &[
+                ([0, 0, 1, 1], vec![9, 9, 9, 255]),
+                ([2, 2, 5, 4], vec![8; 24]),
+            ],
+        );
+        assert!(apply_rgba_delta_from_wire(&mut base, 6, &bad_wire).is_err());
+        assert_eq!(base, snapshot);
+
+        // in-place full-frame decode reuses rgba capacity without reallocating
+        let mut slot = Some(base.clone());
+        let slot_ptr = slot.as_ref().unwrap().rgba.as_ptr();
+        let mut next = base;
+        next.sequence = 3;
+        next.revision = 12;
+        next.rgba.fill(77);
+        let full_wire = encode_rgba_frame(88, &next).expect("encode full");
+        assert!(decode_rgba_frame_into(&full_wire, Some(99), &mut slot).is_err());
+        assert_eq!(slot.as_ref().unwrap().revision, 11);
+        decode_rgba_frame_into(&full_wire, Some(88), &mut slot).expect("decode full in place");
+        let updated = slot.as_ref().unwrap();
+        assert_eq!(updated.rgba.as_ptr(), slot_ptr);
+        assert_eq!(updated.revision, 12);
+        assert!(updated.rgba.iter().all(|&b| b == 77));
+
+        // split header+body streaming produces identical wire bytes to single-buffer encode
+        let mut bundle = ResourceBundle::default();
+        bundle
+            .insert(
+                "/index.html",
+                "text/html; charset=utf-8",
+                b"<p>hi</p>".to_vec(),
+            )
+            .expect("insert");
+        let mut browser = Browser::new(bundle);
+        browser.navigate(APP_ORIGIN).expect("nav");
+        let mut engine = EngineHost::new(
+            browser,
+            Size {
+                width: 32.0,
+                height: 24.0,
+            },
+        );
+        let frame = engine.render().expect("render").expect("frame");
+        let mut head_buf = Vec::new();
+        encode_engine_rgba_header_into(123, &frame, &mut head_buf).expect("encode header");
+        let mut split_wire = Vec::new();
+        write_frame_parts(
+            &mut split_wire,
+            FRAME_RGBA,
+            &head_buf,
+            frame.canvas.rgba_pixels(),
+        )
+        .expect("write parts");
+        let rendered = RenderedFrame::from_engine(&frame);
+        let full_payload = encode_rgba_frame(123, &rendered).expect("encode full");
+        let mut whole_wire = Vec::new();
+        write_frame(&mut whole_wire, FRAME_RGBA, &full_payload).expect("write whole");
+        assert_eq!(split_wire, whole_wire);
+
+        // compact binary render request frame roundtrips request id
+        let mut req_wire = Vec::new();
+        write_frame(&mut req_wire, FRAME_RENDER_REQ, &4242u64.to_le_bytes())
+            .expect("write render req");
+        let mut req_buf = Vec::new();
+        let tag = read_frame_into(&mut Cursor::new(&req_wire), &mut req_buf).expect("read req");
+        assert_eq!(tag, FRAME_RENDER_REQ);
+        assert_eq!(u64::from_le_bytes(req_buf.try_into().unwrap()), 4242);
     }
 
     #[test]

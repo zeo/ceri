@@ -69,15 +69,37 @@ pub struct VideoFrame {
     pub surface: Option<Arc<dyn VideoSurface>>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoColorSpace {
+    Bt601Limited,
+    Bt601Full,
+    Bt709Limited,
+    Bt709Full,
+    Bt2020Limited,
+    Bt2020Full,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Nv12SurfaceInfo {
+    pub coded: (u32, u32),
+    // [left, top, width, height] visible aperture inside coded dimensions
+    pub crop: [u32; 4],
+    pub color_space: VideoColorSpace,
+}
+
 // a frame left in gpu memory, which a presenter shows without its pixels crossing the cpu
 pub trait VideoSurface: Send + Sync {
     // an nt handle to the frame as a texture behind a keyed mutex that key 0 takes, in
-    // B8G8R8A8, or in R10G10B10A2 holding bt.2100 pq when hdr10 says so
+    // b8g8r8a8, nv12 when nv12_info() returns metadata, or r10g10b10a2 when hdr10()
     fn shared_handle(&self) -> isize;
     // the frame's rows as in VideoFrame::bgra, for when something paints it
     fn read(&self) -> Result<Vec<u8>, String>;
     fn hdr10(&self) -> bool {
         false
+    }
+    // present when the shared texture is nv12 for direct presenter hlsl unpack
+    fn nv12_info(&self) -> Option<Nv12SurfaceInfo> {
+        None
     }
     // the presenter says whether the display the video shows on is in hdr, so a decoder with
     // an hdr source can hand its next frames over in hdr10
