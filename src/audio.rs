@@ -325,6 +325,10 @@ mod speakers {
     const RTLD_NOW: c_int = 2;
     const PA_STREAM_PLAYBACK: c_int = 1;
     const PA_SAMPLE_FLOAT32LE: c_int = 5;
+    const SND_PCM_STREAM_PLAYBACK: c_int = 0;
+    const SND_PCM_ACCESS_RW_INTERLEAVED: c_int = 3;
+    const SND_PCM_FORMAT_FLOAT_LE_DEFAULT: c_int = 14;
+    const ALSA_LATENCY_US: u32 = 40_000;
 
     #[repr(C)]
     struct SampleSpec {
@@ -356,6 +360,14 @@ mod speakers {
     type Write = unsafe extern "C" fn(*mut c_void, *const c_void, usize, *mut c_int) -> c_int;
     type Free = unsafe extern "C" fn(*mut c_void);
 
+    type AlsaOpen = unsafe extern "C" fn(*mut *mut c_void, *const c_char, c_int, c_int) -> c_int;
+    type AlsaClose = unsafe extern "C" fn(*mut c_void) -> c_int;
+    type AlsaSetParams =
+        unsafe extern "C" fn(*mut c_void, c_int, c_int, u32, u32, c_int, u32) -> c_int;
+    type AlsaWritei = unsafe extern "C" fn(*mut c_void, *const c_void, usize) -> isize;
+    type AlsaRecover = unsafe extern "C" fn(*mut c_void, c_int, c_int) -> c_int;
+    type AlsaFormatValue = unsafe extern "C" fn(*const c_char) -> c_int;
+
     unsafe extern "C" {
         fn dlopen(name: *const c_char, flags: c_int) -> *mut c_void;
         fn dlsym(library: *mut c_void, name: *const c_char) -> *mut c_void;
@@ -367,6 +379,16 @@ mod speakers {
         new: New,
         write: Write,
         free: Free,
+    }
+
+    // libasound fallback for linux systems running plain alsa without pulseaudio or pipewire
+    pub(super) struct Alsa {
+        open: AlsaOpen,
+        close: AlsaClose,
+        set_params: AlsaSetParams,
+        writei: AlsaWritei,
+        recover: AlsaRecover,
+        pub(super) float_le: c_int,
     }
 
     fn pulse() -> Option<&'static Pulse> {
@@ -396,12 +418,54 @@ mod speakers {
             .as_ref()
     }
 
-    struct Stream {
+    pub(super) fn alsa() -> Option<&'static Alsa> {
+        static ALSA: OnceLock<Option<Alsa>> = OnceLock::new();
+        ALSA.get_or_init(|| {
+            // safety: libasound stays loaded for the process lifetime and each symbol matches
+            // alsa/pcm.h signatures
+            unsafe {
+                let library = dlopen(c"libasound.so.2".as_ptr(), RTLD_NOW);
+                if library.is_null() {
+                    return None;
+                }
+                let symbol = |name: &std::ffi::CStr| {
+                    let symbol = dlsym(library, name.as_ptr());
+                    (!symbol.is_null()).then_some(symbol)
+                };
+                let format_value = std::mem::transmute::<*mut c_void, AlsaFormatValue>(symbol(
+                    c"snd_pcm_format_value",
+                )?);
+                let resolved = format_value(c"FLOAT_LE".as_ptr());
+                let float_le = if resolved >= 0 {
+                    resolved
+                } else {
+                    SND_PCM_FORMAT_FLOAT_LE_DEFAULT
+                };
+                Some(Alsa {
+                    open: std::mem::transmute::<*mut c_void, AlsaOpen>(symbol(c"snd_pcm_open")?),
+                    close: std::mem::transmute::<*mut c_void, AlsaClose>(symbol(c"snd_pcm_close")?),
+                    set_params: std::mem::transmute::<*mut c_void, AlsaSetParams>(symbol(
+                        c"snd_pcm_set_params",
+                    )?),
+                    writei: std::mem::transmute::<*mut c_void, AlsaWritei>(symbol(
+                        c"snd_pcm_writei",
+                    )?),
+                    recover: std::mem::transmute::<*mut c_void, AlsaRecover>(symbol(
+                        c"snd_pcm_recover",
+                    )?),
+                    float_le,
+                })
+            }
+        })
+        .as_ref()
+    }
+
+    struct PulseStream {
         pulse: &'static Pulse,
         handle: *mut c_void,
     }
 
-    impl Stream {
+    impl PulseStream {
         fn open(rate: u32) -> Option<Self> {
             let pulse = pulse()?;
             let name = std::env::current_exe()
@@ -459,10 +523,101 @@ mod speakers {
         }
     }
 
-    impl Drop for Stream {
+    impl Drop for PulseStream {
         fn drop(&mut self) {
             // SAFETY: the handle came from pa_simple_new and is freed once
             unsafe { (self.pulse.free)(self.handle) };
+        }
+    }
+
+    struct AlsaStream {
+        alsa: &'static Alsa,
+        handle: *mut c_void,
+    }
+
+    impl AlsaStream {
+        fn open(rate: u32) -> Option<Self> {
+            let alsa = alsa()?;
+            let mut handle = std::ptr::null_mut();
+            // safety: handle receives an owned snd_pcm_t on success and is closed on failure or Drop
+            unsafe {
+                if (alsa.open)(&mut handle, c"default".as_ptr(), SND_PCM_STREAM_PLAYBACK, 0) < 0
+                    || handle.is_null()
+                {
+                    return None;
+                }
+                let configured = (alsa.set_params)(
+                    handle,
+                    alsa.float_le,
+                    SND_PCM_ACCESS_RW_INTERLEAVED,
+                    2,
+                    rate,
+                    1,
+                    ALSA_LATENCY_US,
+                );
+                if configured < 0 {
+                    (alsa.close)(handle);
+                    return None;
+                }
+            }
+            Some(Self { alsa, handle })
+        }
+
+        fn write(&self, samples: &[f32]) -> bool {
+            let mut offset = 0usize;
+            let total_frames = samples.len() / 2;
+            while offset < total_frames {
+                let remaining = total_frames - offset;
+                // safety: handle is open and samples slice covers remaining stereo f32 frames
+                let written = unsafe {
+                    (self.alsa.writei)(
+                        self.handle,
+                        samples[offset * 2..].as_ptr().cast(),
+                        remaining,
+                    )
+                };
+                if written < 0 {
+                    // safety: recover handles xrun/suspend and returns >= 0 when ready to retry
+                    let recovered =
+                        unsafe { (self.alsa.recover)(self.handle, written as c_int, 1) };
+                    if recovered < 0 {
+                        return false;
+                    }
+                    continue;
+                }
+                if written == 0 {
+                    return false;
+                }
+                offset += written as usize;
+            }
+            true
+        }
+    }
+
+    impl Drop for AlsaStream {
+        fn drop(&mut self) {
+            // safety: the handle came from snd_pcm_open and is closed once
+            unsafe { (self.alsa.close)(self.handle) };
+        }
+    }
+
+    enum Stream {
+        Pulse(PulseStream),
+        Alsa(AlsaStream),
+    }
+
+    impl Stream {
+        fn open(rate: u32) -> Option<Self> {
+            PulseStream::open(rate)
+                .map(Self::Pulse)
+                .or_else(|| AlsaStream::open(rate).map(Self::Alsa))
+        }
+
+        fn write(&self, samples: &[f32]) -> bool {
+            match self {
+                Self::Pulse(stream) => stream.write(samples),
+                Self::Alsa(stream) => stream.write(samples),
+            }
         }
     }
 
@@ -474,7 +629,7 @@ mod speakers {
     ) {
         let rate = rate.unwrap_or(48_000);
         let Some(stream) = Stream::open(rate) else {
-            let _ = opened.send(Err("no PulseAudio or PipeWire server".to_string()));
+            let _ = opened.send(Err("no PulseAudio, PipeWire or ALSA output".to_string()));
             return;
         };
         let _ = opened.send(Ok(rate));
@@ -537,5 +692,12 @@ mod tests {
         let elapsed: f64 = logs[1].parse().expect("a time");
         assert!((0.15..2.0).contains(&elapsed), "{elapsed}");
         assert_eq!(logs[2], "closed");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn alsa_dynamic_loader_resolves_float_le_format() {
+        let alsa = super::speakers::alsa().expect("libasound.so.2 should load on linux");
+        assert_eq!(alsa.float_le, 14);
     }
 }

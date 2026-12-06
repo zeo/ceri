@@ -156,6 +156,18 @@ pub struct Frame {
     pub(crate) planes: Vec<crate::paint::PlaneFrame>,
 }
 
+impl Frame {
+    pub fn canvas_revision(&self) -> u64 {
+        self.canvas.revision().id
+    }
+
+    // base revision and device-pixel damage rects [left, top, right, bottom] when incremental
+    pub fn damage_rects(&self) -> Option<(u64, Vec<[u32; 4]>)> {
+        let (base, boxes) = self.canvas.revision().changed?;
+        Some((base, boxes.iter().collect()))
+    }
+}
+
 pub struct EngineHost {
     browser: Browser,
     viewport: Size,

@@ -395,6 +395,8 @@ pub use navigation::{
     SocketStream, UserPreferences, external_url, mime_type_for,
 };
 pub use paint::Canvas;
+#[cfg(all(feature = "windowed", target_os = "windows"))]
+pub use presenter::HeadlessD3d11Presenter;
 pub use script::{
     HostBridge, HostRuntimeInfo, ScriptError, ScriptRuntime, TimeZone, seed_local_storage,
 };

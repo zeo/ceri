@@ -17,8 +17,9 @@ use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BOX, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG, D3D11_SDK_VERSION,
-    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Device, ID3D11Device1, ID3D11DeviceContext,
+    D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG,
+    D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, ID3D11Device, ID3D11Device1, ID3D11DeviceContext,
     ID3D11Texture2D,
 };
 use windows::Win32::Graphics::DirectComposition::{
@@ -105,6 +106,145 @@ unsafe fn create_dxgi_factory(api: &GraphicsApi) -> windows::core::Result<IDXGIF
 const BUFFER_COUNT: u32 = 2;
 // the most bytes of upload buffer kept from one present to the next
 const STAGING_KEPT: usize = 4 << 20;
+// collapse to a full-frame present once dirty rects exceed this count or 70% of surface area
+const MAX_DIRTY_RECTS: usize = 16;
+const FULL_PRESENT_NUM: u64 = 7;
+const FULL_PRESENT_DEN: u64 = 10;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PresentPlan {
+    pub(crate) uploads: Vec<[u32; 4]>,
+    pub(crate) copies: Vec<[u32; 4]>,
+    // empty means full-frame present (DirtyRectsCount = 0, pDirtyRects = NULL)
+    pub(crate) dirty_rects: Vec<[u32; 4]>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PresentAction {
+    Skip,
+    Frame(PresentPlan),
+}
+
+fn rects_can_coalesce(a: [u32; 4], b: [u32; 4]) -> bool {
+    let overlap = a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3];
+    let touch_h = (a[2] == b[0] || b[2] == a[0]) && a[1] == b[1] && a[3] == b[3];
+    let touch_v = (a[3] == b[1] || b[3] == a[1]) && a[0] == b[0] && a[2] == b[2];
+    overlap || touch_h || touch_v
+}
+
+// clamps boxes to surface bounds, merges overlapping/aligned-adjacent boxes, and collapses to
+// full surface when damage covers most of the frame or fragments into too many rects
+pub(crate) fn coalesce_rects(rects: &[[u32; 4]], surface: (u32, u32)) -> Vec<[u32; 4]> {
+    let (columns, rows) = surface;
+    let mut out: Vec<[u32; 4]> = rects
+        .iter()
+        .filter_map(|&[l, t, r, b]| {
+            let l = l.min(columns);
+            let t = t.min(rows);
+            let r = r.min(columns);
+            let b = b.min(rows);
+            (l < r && t < b).then_some([l, t, r, b])
+        })
+        .collect();
+    if out.is_empty() {
+        return out;
+    }
+    let mut merged = true;
+    while merged {
+        merged = false;
+        'outer: for i in 0..out.len() {
+            for j in (i + 1)..out.len() {
+                if rects_can_coalesce(out[i], out[j]) {
+                    let b = out.swap_remove(j);
+                    out[i] = [
+                        out[i][0].min(b[0]),
+                        out[i][1].min(b[1]),
+                        out[i][2].max(b[2]),
+                        out[i][3].max(b[3]),
+                    ];
+                    merged = true;
+                    break 'outer;
+                }
+            }
+        }
+    }
+    let surface_area = u64::from(columns) * u64::from(rows);
+    let dirty_area: u64 = out
+        .iter()
+        .map(|[l, t, r, b]| u64::from(r - l) * u64::from(b - t))
+        .sum();
+    if out.len() > MAX_DIRTY_RECTS
+        || (surface_area > 0 && dirty_area * FULL_PRESENT_DEN >= surface_area * FULL_PRESENT_NUM)
+    {
+        return vec![[0, 0, columns, rows]];
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_present(
+    surface: (u32, u32),
+    canvas: (u32, u32),
+    revision_id: Option<u64>,
+    base_revision: Option<u64>,
+    raw_boxes: Option<&[[u32; 4]]>,
+    shown: Option<u64>,
+    presented: bool,
+    last_boxes: &[[u32; 4]],
+) -> PresentAction {
+    if presented && revision_id.is_some() && shown == revision_id {
+        return PresentAction::Skip;
+    }
+    let (columns, rows) = surface;
+    let (width, height) = canvas;
+    let whole = [0, 0, columns, rows];
+    let uploads = match (base_revision, raw_boxes) {
+        (Some(base), Some(boxes)) if shown == Some(base) => {
+            let expanded: Vec<[u32; 4]> = boxes
+                .iter()
+                .map(|&[left, top, right, bottom]| {
+                    // a box reaching the canvas edge covers edge pixels repeated past it
+                    let right = if right >= width { columns } else { right };
+                    let bottom = if bottom >= height { rows } else { bottom };
+                    [left, top, right, bottom]
+                })
+                .collect();
+            let coalesced = coalesce_rects(&expanded, surface);
+            if coalesced.is_empty() {
+                if presented {
+                    return PresentAction::Skip;
+                }
+                vec![whole]
+            } else {
+                coalesced
+            }
+        }
+        _ => vec![whole],
+    };
+
+    let full_upload = uploads.len() == 1 && uploads[0] == whole;
+    let last_was_whole = last_boxes.is_empty() || (last_boxes.len() == 1 && last_boxes[0] == whole);
+    let copies = if !presented || full_upload || last_was_whole {
+        vec![whole]
+    } else {
+        let mut combined = Vec::with_capacity(uploads.len() + last_boxes.len());
+        combined.extend_from_slice(&uploads);
+        combined.extend_from_slice(last_boxes);
+        coalesce_rects(&combined, surface)
+    };
+    // dxgi flip-model swapchains require a full present first and after every resize
+    let dirty_rects = if !presented || full_upload {
+        Vec::new()
+    } else {
+        uploads.clone()
+    };
+
+    PresentAction::Frame(PresentPlan {
+        uploads,
+        copies,
+        dirty_rects,
+    })
+}
 
 fn failed(step: &'static str) -> impl Fn(windows::core::Error) -> String {
     move |error| format!("{step}: {error}")
@@ -131,9 +271,12 @@ pub(crate) struct Presenter {
     frame: Option<ID3D11Texture2D>,
     // the canvas revision the frame texture holds
     shown: Option<u64>,
-    // a back buffer comes back holding the frame before the last, so the box the last present
-    // changed is copied again along with the new one
-    last_box: [u32; 4],
+    // true once at least one full present succeeded on the current swapchain size
+    presented: bool,
+    // boxes changed by the previous present, copied again into the two-frame-old back buffer
+    last_boxes: Vec<[u32; 4]>,
+    // upload, copy, and Present1 dirty rect counts from the most recent present
+    last_plan_counts: (usize, usize, usize),
     // the page's canvas colour, swizzled, which fills the window past a frame made for a
     // smaller size
     edge: [u8; 4],
@@ -311,7 +454,9 @@ impl Presenter {
                 size: (width, height),
                 frame: None,
                 shown: None,
-                last_box: [0, 0, width, height],
+                presented: false,
+                last_boxes: vec![[0, 0, width, height]],
+                last_plan_counts: (0, 0, 0),
                 edge: [0, 0, 0, 255],
                 staging: Vec::new(),
                 opened: Vec::new(),
@@ -327,9 +472,42 @@ impl Presenter {
     pub(crate) fn present(
         &mut self,
         rgba: &[u8],
-        (width, height): (u32, u32),
+        canvas: (u32, u32),
         surface: (u32, u32),
         revision: Option<Revision>,
+        planes: &[PlaneFrame],
+    ) -> Result<(), String> {
+        let mut scratch: Vec<[u32; 4]> = Vec::new();
+        let (revision_id, base_revision, raw_boxes) = match revision {
+            Some(Revision { id, changed }) => match changed {
+                Some((base, boxes)) => {
+                    scratch.extend(boxes.iter());
+                    (Some(id), Some(base), Some(scratch.as_slice()))
+                }
+                None => (Some(id), None, None),
+            },
+            None => (None, None, None),
+        };
+        self.present_with_damage(
+            rgba,
+            canvas,
+            surface,
+            revision_id,
+            base_revision,
+            raw_boxes,
+            planes,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn present_with_damage(
+        &mut self,
+        rgba: &[u8],
+        (width, height): (u32, u32),
+        surface: (u32, u32),
+        revision_id: Option<u64>,
+        base_revision: Option<u64>,
+        raw_boxes: Option<&[[u32; 4]]>,
         planes: &[PlaneFrame],
     ) -> Result<(), String> {
         self.show_planes(planes)?;
@@ -338,6 +516,9 @@ impl Presenter {
         let whole = [0, 0, columns, rows];
         if surface != self.size {
             self.frame = None;
+            self.shown = None;
+            self.presented = false;
+            self.last_boxes.clear();
             // SAFETY: no back buffer reference is held across the resize
             unsafe {
                 self.swapchain.ResizeBuffers(
@@ -359,38 +540,24 @@ impl Presenter {
             None => {
                 let frame = self.frame_texture(surface)?;
                 self.shown = None;
-                self.last_box = whole;
+                self.presented = false;
+                self.last_boxes = vec![whole];
                 self.frame = Some(frame.clone());
                 frame
             }
         };
-        let uploads = match revision {
-            Some(revision) if self.shown == Some(revision.id) => return Ok(()),
-            Some(Revision {
-                changed: Some((base, boxes)),
-                ..
-            }) if self.shown == Some(base) => boxes
-                .iter()
-                .map(|[left, top, right, bottom]| {
-                    // a box reaching the canvas edge reaches the edge pixels repeated past it
-                    let right = if right >= width { columns } else { right };
-                    let bottom = if bottom >= height { rows } else { bottom };
-                    [left, top, right.min(columns), bottom.min(rows)]
-                })
-                .filter(|[left, top, right, bottom]| left < right && top < bottom)
-                .collect(),
-            _ => vec![whole],
-        };
-        self.shown = revision.map(|revision| revision.id);
-        let Some(upload) = uploads.iter().copied().reduce(|all, next| {
-            [
-                all[0].min(next[0]),
-                all[1].min(next[1]),
-                all[2].max(next[2]),
-                all[3].max(next[3]),
-            ]
-        }) else {
-            return Ok(());
+        let plan = match plan_present(
+            surface,
+            (width, height),
+            revision_id,
+            base_revision,
+            raw_boxes,
+            self.shown,
+            self.presented,
+            &self.last_boxes,
+        ) {
+            PresentAction::Skip => return Ok(()),
+            PresentAction::Frame(plan) => plan,
         };
         let region = |[left, top, right, bottom]: [u32; 4]| D3D11_BOX {
             left,
@@ -400,18 +567,37 @@ impl Presenter {
             bottom,
             back: 1,
         };
-        for &[left, top, right, bottom] in &uploads {
-            // a canvas a pixel short of the surface after rounding repeats its edge, since
-            // flip model back buffers start undefined
+        let source_stride = width as usize * 4;
+        for &[left, top, right, bottom] in &plan.uploads {
             let row_bytes = (right - left) as usize * 4;
             self.staging.clear();
             self.staging.resize(row_bytes * (bottom - top) as usize, 0);
-            for (row, target) in (top..bottom).zip(self.staging.chunks_exact_mut(row_bytes)) {
-                let source_row = row.min(height - 1) as usize * width as usize * 4;
-                let source = &rgba[source_row..source_row + width as usize * 4];
-                for (column, to) in (left..right).zip(target.as_chunks_mut::<4>().0.iter_mut()) {
-                    let from = &source[column.min(width - 1) as usize * 4..][..4];
-                    *to = [from[2], from[1], from[0], from[3]];
+            if right <= width && bottom <= height {
+                let start_col = left as usize * 4;
+                let end_col = right as usize * 4;
+                for (row, target) in (top..bottom).zip(self.staging.chunks_exact_mut(row_bytes)) {
+                    let source = &rgba[row as usize * source_stride + start_col
+                        ..row as usize * source_stride + end_col];
+                    for (from, to) in source
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .zip(target.as_chunks_mut::<4>().0.iter_mut())
+                    {
+                        *to = [from[2], from[1], from[0], from[3]];
+                    }
+                }
+            } else {
+                // a canvas a pixel short of the surface after rounding repeats its edge, since
+                // flip model back buffers start undefined
+                for (row, target) in (top..bottom).zip(self.staging.chunks_exact_mut(row_bytes)) {
+                    let source_row = row.min(height - 1) as usize * source_stride;
+                    let source = &rgba[source_row..source_row + source_stride];
+                    for (column, to) in (left..right).zip(target.as_chunks_mut::<4>().0.iter_mut())
+                    {
+                        let from = &source[column.min(width - 1) as usize * 4..][..4];
+                        *to = [from[2], from[1], from[0], from[3]];
+                    }
                 }
             }
             // SAFETY: the staging buffer holds the boxed rows at row_bytes each, and the box
@@ -432,52 +618,63 @@ impl Presenter {
         if self.staging.capacity() > STAGING_KEPT {
             self.staging = Vec::new();
         }
-        // the back buffer is two frames old, so it takes the boxes of the last frame too
-        let last = self.last_box;
-        let copied = [
-            upload[0].min(last[0]),
-            upload[1].min(last[1]),
-            upload[2].max(last[2]),
-            upload[3].max(last[3]),
-        ];
-        self.last_box = upload;
-        let mut dirty = RECT {
-            left: copied[0] as i32,
-            top: copied[1] as i32,
-            right: copied[2] as i32,
-            bottom: copied[3] as i32,
+        let mut dirty_rects: Vec<RECT> = plan
+            .dirty_rects
+            .iter()
+            .map(|&[left, top, right, bottom]| RECT {
+                left: left as i32,
+                top: top as i32,
+                right: right as i32,
+                bottom: bottom as i32,
+            })
+            .collect();
+        let params = if dirty_rects.is_empty() {
+            DXGI_PRESENT_PARAMETERS::default()
+        } else {
+            DXGI_PRESENT_PARAMETERS {
+                DirtyRectsCount: dirty_rects.len() as u32,
+                pDirtyRects: dirty_rects.as_mut_ptr(),
+                pScrollRect: std::ptr::null_mut(),
+                pScrollOffset: std::ptr::null_mut(),
+            }
         };
-        // SAFETY: the copied box lies inside textures of the surface size, and the dirty rect
-        // outlives the present
+        // safety: every copied box lies inside textures of surface size, and dirty_rects
+        // outlives Present1
         unsafe {
             let buffer: ID3D11Texture2D = self
                 .swapchain
                 .GetBuffer(0)
                 .map_err(|error| format!("no back buffer: {error}"))?;
-            self.context.CopySubresourceRegion(
-                &buffer,
-                0,
-                copied[0],
-                copied[1],
-                0,
-                &frame,
-                0,
-                Some(&region(copied)),
-            );
+            if plan.copies.len() == 1 && plan.copies[0] == whole {
+                self.context.CopyResource(&buffer, &frame);
+            } else {
+                for &copied in &plan.copies {
+                    self.context.CopySubresourceRegion(
+                        &buffer,
+                        0,
+                        copied[0],
+                        copied[1],
+                        0,
+                        &frame,
+                        0,
+                        Some(&region(copied)),
+                    );
+                }
+            }
             self.swapchain
-                .Present1(
-                    1,
-                    DXGI_PRESENT(0),
-                    &DXGI_PRESENT_PARAMETERS {
-                        DirtyRectsCount: 1,
-                        pDirtyRects: &mut dirty,
-                        pScrollRect: std::ptr::null_mut(),
-                        pScrollOffset: std::ptr::null_mut(),
-                    },
-                )
+                .Present1(1, DXGI_PRESENT(0), &params)
                 .ok()
-                .map_err(|error| format!("the frame could not be presented: {error}"))
+                .map_err(|error| format!("the frame could not be presented: {error}"))?;
         }
+        self.presented = true;
+        self.shown = revision_id;
+        self.last_plan_counts = (
+            plan.uploads.len(),
+            plan.copies.len(),
+            plan.dirty_rects.len(),
+        );
+        self.last_boxes = plan.uploads;
+        Ok(())
     }
 
     // the colour the window takes past a frame of an earlier size: the page's canvas colour
@@ -571,7 +768,9 @@ impl Presenter {
         self.frame = Some(frame);
         // the frame no longer holds any canvas revision, and both back buffers need it whole
         self.shown = None;
-        self.last_box = [0, 0, columns, rows];
+        self.presented = true;
+        self.last_boxes = vec![[0, 0, columns, rows]];
+        self.last_plan_counts = (1, 1, 0);
         if self.staging.capacity() > STAGING_KEPT {
             self.staging = Vec::new();
         }
@@ -954,5 +1153,306 @@ fn upload(
             .Present(1, DXGI_PRESENT(0))
             .ok()
             .map_err(failed("a video frame could not be presented"))
+    }
+}
+
+fn readback_texture_bgra(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    texture: &ID3D11Texture2D,
+    (width, height): (u32, u32),
+) -> Result<Vec<u8>, String> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: width,
+        Height: height,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_STAGING,
+        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+        ..Default::default()
+    };
+    let mut staging = None;
+    // safety: desc and staging out-pointer live for the call, and map/unmap are paired
+    unsafe {
+        device
+            .CreateTexture2D(&desc, None, Some(&mut staging))
+            .map_err(failed("staging readback texture could not be created"))?;
+        let staging = staging.ok_or_else(|| "Direct3D returned no staging texture".to_string())?;
+        context.CopyResource(&staging, texture);
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        context
+            .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+            .map_err(failed("staging readback texture could not be mapped"))?;
+        let row_bytes = width as usize * 4;
+        let mut out = vec![0u8; row_bytes * height as usize];
+        let src = mapped.pData.cast::<u8>();
+        let pitch = mapped.RowPitch as usize;
+        for row in 0..height as usize {
+            std::ptr::copy_nonoverlapping(
+                src.add(row * pitch),
+                out.as_mut_ptr().add(row * row_bytes),
+                row_bytes,
+            );
+        }
+        context.Unmap(&staging, 0);
+        Ok(out)
+    }
+}
+
+// detached D3D11 WARP presenter for presenting rgba damage rects without creating an HWND
+pub struct HeadlessD3d11Presenter(Presenter);
+
+impl HeadlessD3d11Presenter {
+    pub fn new(width: u32, height: u32) -> Result<Self, String> {
+        Presenter::build_detached(width, height, true).map(Self)
+    }
+
+    pub fn set_edge(&mut self, rgb: [u8; 3]) {
+        self.0.set_edge(rgb);
+    }
+
+    pub fn present_damage(
+        &mut self,
+        rgba: &[u8],
+        canvas: (u32, u32),
+        surface: (u32, u32),
+        revision_id: Option<u64>,
+        base_revision: Option<u64>,
+        dirty_rects: Option<&[[u32; 4]]>,
+    ) -> Result<(), String> {
+        self.0.present_with_damage(
+            rgba,
+            canvas,
+            surface,
+            revision_id,
+            base_revision,
+            dirty_rects,
+            &[],
+        )
+    }
+
+    pub fn extend(&mut self, surface: (u32, u32)) -> Result<(), String> {
+        self.0.extend(surface)
+    }
+
+    // (upload_rects, copy_rects, present1_dirty_rects) from the most recent present
+    pub fn last_plan_counts(&self) -> (usize, usize, usize) {
+        self.0.last_plan_counts
+    }
+
+    pub fn readback_frame_bgra(&self) -> Result<Vec<u8>, String> {
+        let frame = self
+            .0
+            .frame
+            .as_ref()
+            .ok_or_else(|| "no frame texture has been presented yet".to_string())?;
+        readback_texture_bgra(&self.0.device, &self.0.context, frame, self.0.size)
+    }
+
+    #[cfg(test)]
+    fn readback_backbuffer_bgra(&self) -> Result<Vec<u8>, String> {
+        // safety: swapchain is alive and GetBuffer(0) returns a COM-referenced back buffer
+        let buffer: ID3D11Texture2D = unsafe {
+            self.0
+                .swapchain
+                .GetBuffer(0)
+                .map_err(failed("no back buffer"))?
+        };
+        readback_texture_bgra(&self.0.device, &self.0.context, &buffer, self.0.size)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plan_present_tracks_first_full_and_disjoint_multi_rect_damage() {
+        let surface = (100, 100);
+        let whole = [0, 0, 100, 100];
+
+        // first present must upload whole, copy whole, and signal full Present1 (empty dirty_rects)
+        let first = plan_present(surface, surface, Some(1), None, None, None, false, &[]);
+        assert_eq!(
+            first,
+            PresentAction::Frame(PresentPlan {
+                uploads: vec![whole],
+                copies: vec![whole],
+                dirty_rects: Vec::new(),
+            })
+        );
+
+        // unchanged revision skips work completely
+        assert_eq!(
+            plan_present(
+                surface,
+                surface,
+                Some(1),
+                Some(1),
+                Some(&[[0, 0, 10, 10]]),
+                Some(1),
+                true,
+                &[whole],
+            ),
+            PresentAction::Skip
+        );
+
+        // second present after full initializes the second flip buffer (copies = whole) while
+        // uploading and reporting only the two small disjoint rects to Present1
+        let r1 = [4, 4, 14, 14];
+        let r2 = [80, 80, 96, 96];
+        let second = plan_present(
+            surface,
+            surface,
+            Some(2),
+            Some(1),
+            Some(&[r1, r2]),
+            Some(1),
+            true,
+            &[whole],
+        );
+        assert_eq!(
+            second,
+            PresentAction::Frame(PresentPlan {
+                uploads: vec![r1, r2],
+                copies: vec![whole],
+                dirty_rects: vec![r1, r2],
+            })
+        );
+
+        // third present copies previous + current disjoint boxes individually without collapsing
+        // into a full-screen bounding box
+        let r3 = [40, 40, 50, 50];
+        let third = plan_present(
+            surface,
+            surface,
+            Some(3),
+            Some(2),
+            Some(&[r3]),
+            Some(2),
+            true,
+            &[r1, r2],
+        );
+        assert_eq!(
+            third,
+            PresentAction::Frame(PresentPlan {
+                uploads: vec![r3],
+                copies: vec![r3, r1, r2],
+                dirty_rects: vec![r3],
+            })
+        );
+
+        // damage covering >= 70% of surface collapses cleanly to full present
+        let big = plan_present(
+            surface,
+            surface,
+            Some(4),
+            Some(3),
+            Some(&[[0, 0, 100, 75]]),
+            Some(3),
+            true,
+            &[r3],
+        );
+        assert_eq!(
+            big,
+            PresentAction::Frame(PresentPlan {
+                uploads: vec![whole],
+                copies: vec![whole],
+                dirty_rects: Vec::new(),
+            })
+        );
+    }
+
+    #[test]
+    fn coalesce_rects_merges_overlaps_and_keeps_disjoint_boxes() {
+        let surface = (100, 100);
+        let merged = coalesce_rects(
+            &[[10, 10, 25, 25], [20, 20, 35, 35], [70, 70, 80, 80]],
+            surface,
+        );
+        assert_eq!(merged, vec![[10, 10, 35, 35], [70, 70, 80, 80]]);
+    }
+
+    #[test]
+    fn headless_d3d11_warp_presenter_uploads_disjoint_dirty_rects_accurately() {
+        let mut presenter = HeadlessD3d11Presenter::new(64, 48).expect("WARP presenter");
+        let paint_solid = |w: usize, h: usize, rgba: [u8; 4]| -> Vec<u8> {
+            let mut buf = Vec::with_capacity(w * h * 4);
+            for _ in 0..(w * h) {
+                buf.extend_from_slice(&rgba);
+            }
+            buf
+        };
+        let fill_rect = |buf: &mut [u8], w: usize, rect: [u32; 4], rgba: [u8; 4]| {
+            for y in rect[1] as usize..rect[3] as usize {
+                for x in rect[0] as usize..rect[2] as usize {
+                    let at = (y * w + x) * 4;
+                    buf[at..at + 4].copy_from_slice(&rgba);
+                }
+            }
+        };
+        let pixel_bgra = |bgra: &[u8], w: usize, x: usize, y: usize| -> [u8; 4] {
+            let at = (y * w + x) * 4;
+            [bgra[at], bgra[at + 1], bgra[at + 2], bgra[at + 3]]
+        };
+
+        // frame 1: full solid blue (RGBA [10, 20, 200, 255] -> BGRA [200, 20, 10, 255])
+        let mut rgba = paint_solid(64, 48, [10, 20, 200, 255]);
+        presenter
+            .present_damage(&rgba, (64, 48), (64, 48), Some(1), None, None)
+            .expect("frame 1");
+        assert_eq!(presenter.last_plan_counts(), (1, 1, 0));
+
+        // frame 2: two disjoint corners (red & green)
+        let r1 = [4, 4, 16, 16];
+        let r2 = [48, 32, 60, 44];
+        fill_rect(&mut rgba, 64, r1, [220, 30, 40, 255]);
+        fill_rect(&mut rgba, 64, r2, [30, 210, 50, 255]);
+        presenter
+            .present_damage(&rgba, (64, 48), (64, 48), Some(2), Some(1), Some(&[r1, r2]))
+            .expect("frame 2");
+        assert_eq!(presenter.last_plan_counts(), (2, 1, 2));
+
+        // frame 3: third disjoint rect (white); copies must be 3 disjoint boxes, Present1 gets 1
+        let r3 = [24, 18, 34, 28];
+        fill_rect(&mut rgba, 64, r3, [250, 250, 250, 255]);
+        presenter
+            .present_damage(&rgba, (64, 48), (64, 48), Some(3), Some(2), Some(&[r3]))
+            .expect("frame 3");
+        assert_eq!(presenter.last_plan_counts(), (1, 3, 1));
+
+        // verify GPU frame texture matches expected BGRA everywhere
+        let frame_bgra = presenter.readback_frame_bgra().expect("readback frame");
+        assert_eq!(pixel_bgra(&frame_bgra, 64, 0, 0), [200, 20, 10, 255]);
+        assert_eq!(pixel_bgra(&frame_bgra, 64, 8, 8), [40, 30, 220, 255]);
+        assert_eq!(pixel_bgra(&frame_bgra, 64, 52, 36), [50, 210, 30, 255]);
+        assert_eq!(pixel_bgra(&frame_bgra, 64, 28, 22), [250, 250, 250, 255]);
+
+        // frame 4 rotates flip buffer 0 back as GetBuffer(0), proving buffer 0 received r1, r2, r3
+        let r4 = [4, 34, 14, 44];
+        fill_rect(&mut rgba, 64, r4, [240, 200, 20, 255]);
+        presenter
+            .present_damage(&rgba, (64, 48), (64, 48), Some(4), Some(3), Some(&[r4]))
+            .expect("frame 4");
+        assert_eq!(presenter.last_plan_counts(), (1, 2, 1));
+        let prev_buf = presenter
+            .readback_backbuffer_bgra()
+            .expect("readback rotated back buffer");
+        assert_eq!(pixel_bgra(&prev_buf, 64, 0, 0), [200, 20, 10, 255]);
+        assert_eq!(pixel_bgra(&prev_buf, 64, 8, 8), [40, 30, 220, 255]);
+        assert_eq!(pixel_bgra(&prev_buf, 64, 52, 36), [50, 210, 30, 255]);
+        assert_eq!(pixel_bgra(&prev_buf, 64, 28, 22), [250, 250, 250, 255]);
+
+        // extend surface to 80x60 and verify edge color fill + subsequent partial present
+        presenter.set_edge([12, 34, 56]);
+        presenter.extend((80, 60)).expect("extend");
+        let extended = presenter.readback_frame_bgra().expect("readback extended");
+        assert_eq!(pixel_bgra(&extended, 80, 8, 8), [40, 30, 220, 255]);
+        assert_eq!(pixel_bgra(&extended, 80, 75, 55), [56, 34, 12, 255]);
     }
 }

@@ -877,8 +877,26 @@ fn capture_sandboxed(
     worker_config.see_through = config.transparent;
     worker_config.content_security_policy = bridge.content_security_policy;
     worker_config.locale = user_locale();
+    worker_config.window_label = config.label.clone();
     let broker = Arc::new(crate::renderer::AssetBroker::new(assets));
-    let mut renderer = crate::renderer::SandboxedRenderer::spawn_or_recover(worker_config, broker);
+    let command_bridge = Arc::new(crate::renderer::CommandBridge::new(
+        Arc::new(CommandRoutes {
+            commands: bridge.commands,
+            control: None,
+            version: bridge.version,
+            notifier: bridge.notifier,
+            taskbar: bridge.taskbar,
+            autostart: bridge.autostart,
+            shortcuts: bridge.shortcuts,
+            opened_urls: bridge.opened_urls,
+        }),
+        bridge.capabilities,
+    ));
+    let mut renderer = crate::renderer::SandboxedRenderer::spawn_or_recover_with_bridge(
+        worker_config,
+        broker,
+        command_bridge,
+    );
     let nav = renderer.navigate(&config.start_url)?;
     let _ = renderer.input(crate::renderer::WireInputEvent::AdvanceTime(1000))?;
     let frame = renderer

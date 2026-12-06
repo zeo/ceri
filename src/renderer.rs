@@ -4,9 +4,10 @@
 use crate::assets::{AssetOrigin, AssetRoute, RequestTarget};
 use crate::sandbox::{SandboxedChild, SandboxedCommand};
 use ceri_engine::{
-    APP_ORIGIN, AccessibilityAction, AccessibilityNode, AppUrl, Browser, ENGINE_STACK, EngineHost,
-    HostRuntimeInfo, InputEvent, KeyModifiers, NavigationError, PointerButton, Resource,
-    ResourceBundle, ResourceProvider, Size, mime_type_for, png_from_rgba,
+    APP_ORIGIN, AccessibilityAction, AccessibilityNode, AppUrl, Browser, Capabilities, CommandCall,
+    CommandError, CommandReply, CommandResult, CommandRouter, ENGINE_STACK, EngineHost, Grant,
+    HostBridge, HostRuntimeInfo, InputEvent, KeyModifiers, NavigationError, PointerButton,
+    Resource, ResourceBundle, ResourceProvider, Size, mime_type_for, png_from_rgba,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -18,6 +19,8 @@ use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::time::Duration;
 
 pub const WORKER_SWITCH: &str = "--ceri-renderer-worker";
 pub const SANDBOXED_RENDERER_SWITCH: &str = "ceri-sandboxed-renderer";
@@ -25,11 +28,15 @@ pub const SANDBOXED_RENDERER_SWITCH: &str = "ceri-sandboxed-renderer";
 const FRAME_JSON: u8 = 1;
 const FRAME_RGBA: u8 = 2;
 const FRAME_RESOURCE: u8 = 3;
+const FRAME_RGBA_DELTA: u8 = 4;
+const FRAME_COMMAND: u8 = 5;
 const HEADER_LEN: usize = 8;
 
 const MAX_JSON_FRAME: usize = 4 * 1024 * 1024;
 const MAX_BINARY_FRAME: usize = 64 * 1024 * 1024;
 const MAX_DIMENSION: u32 = 16_384;
+const MAX_DELTA_RECTS: usize = 64;
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 
 const RESOURCE_NOT_FOUND: u8 = 0;
 const RESOURCE_OK: u8 = 1;
@@ -94,7 +101,7 @@ fn read_frame(reader: &mut impl Read) -> Result<(u8, Vec<u8>), IpcError> {
     let tag = header[0];
     let limit = match tag {
         FRAME_JSON => MAX_JSON_FRAME,
-        FRAME_RGBA | FRAME_RESOURCE => MAX_BINARY_FRAME,
+        FRAME_RGBA | FRAME_RESOURCE | FRAME_RGBA_DELTA | FRAME_COMMAND => MAX_BINARY_FRAME,
         other => {
             return Err(IpcError::Protocol(format!("unknown ipc frame tag {other}")));
         }
@@ -119,6 +126,8 @@ fn write_json<T: Serialize>(writer: &mut impl Write, value: &T) -> Result<(), Ip
 #[derive(Clone, Debug, PartialEq)]
 pub struct RenderedFrame {
     pub sequence: u64,
+    pub revision: u64,
+    pub base_revision: Option<u64>,
     pub viewport: Size,
     pub scale: f32,
     pub width: u32,
@@ -127,20 +136,32 @@ pub struct RenderedFrame {
     pub fullscreen: bool,
     pub title: Option<String>,
     pub rgba: Vec<u8>,
+    pub dirty_rects: Vec<[u32; 4]>,
+    pub full_frame: bool,
 }
 
 impl RenderedFrame {
     pub fn from_engine(frame: &ceri_engine::Frame) -> Self {
+        let width = frame.canvas.width();
+        let height = frame.canvas.height();
+        let (base_revision, dirty_rects, full_frame) = match frame.damage_rects() {
+            Some((base, rects)) if !rects.is_empty() => (Some(base), rects, false),
+            _ => (None, vec![[0, 0, width, height]], true),
+        };
         Self {
             sequence: frame.sequence,
+            revision: frame.canvas_revision(),
+            base_revision,
             viewport: frame.viewport,
             scale: frame.scale,
-            width: frame.canvas.width(),
-            height: frame.canvas.height(),
+            width,
+            height,
             background: frame.background,
             fullscreen: frame.fullscreen,
             title: frame.title.clone(),
             rgba: frame.canvas.rgba_pixels().to_vec(),
+            dirty_rects,
+            full_frame,
         }
     }
 
@@ -148,6 +169,26 @@ impl RenderedFrame {
         let png = png_from_rgba(self.width, self.height, &self.rgba);
         std::fs::write(path, png)
     }
+}
+
+struct DeltaPatch {
+    rect: [u32; 4],
+    rgba: Vec<u8>,
+}
+
+struct DecodedDeltaFrame {
+    request_id: u64,
+    sequence: u64,
+    revision: u64,
+    base_revision: u64,
+    viewport: Size,
+    scale: f32,
+    width: u32,
+    height: u32,
+    background: [u8; 3],
+    fullscreen: bool,
+    title: Option<String>,
+    patches: Vec<DeltaPatch>,
 }
 
 fn encode_rgba_frame(request_id: u64, frame: &RenderedFrame) -> Result<Vec<u8>, IpcError> {
@@ -165,9 +206,10 @@ fn encode_rgba_frame(request_id: u64, frame: &RenderedFrame) -> Result<Vec<u8>, 
     }
     let title_bytes = frame.title.as_deref().unwrap_or("").as_bytes();
     let has_title = u8::from(frame.title.is_some());
-    let mut out = Vec::with_capacity(48 + title_bytes.len() + frame.rgba.len());
+    let mut out = Vec::with_capacity(56 + title_bytes.len() + frame.rgba.len());
     out.extend_from_slice(&request_id.to_le_bytes());
     out.extend_from_slice(&frame.sequence.to_le_bytes());
+    out.extend_from_slice(&frame.revision.to_le_bytes());
     out.extend_from_slice(&frame.viewport.width.to_le_bytes());
     out.extend_from_slice(&frame.viewport.height.to_le_bytes());
     out.extend_from_slice(&frame.scale.to_le_bytes());
@@ -179,6 +221,54 @@ fn encode_rgba_frame(request_id: u64, frame: &RenderedFrame) -> Result<Vec<u8>, 
     out.extend_from_slice(title_bytes);
     out.extend_from_slice(&(frame.rgba.len() as u32).to_le_bytes());
     out.extend_from_slice(&frame.rgba);
+    Ok(out)
+}
+
+fn encode_rgba_delta(
+    request_id: u64,
+    frame: &ceri_engine::Frame,
+    base_revision: u64,
+    rects: &[[u32; 4]],
+) -> Result<Vec<u8>, IpcError> {
+    let width = frame.canvas.width();
+    let height = frame.canvas.height();
+    let rgba = frame.canvas.rgba_pixels();
+    let stride = width as usize * 4;
+    if rects.is_empty() || rects.len() > MAX_DELTA_RECTS {
+        return Err(IpcError::Protocol("invalid delta rect count".into()));
+    }
+    let title_bytes = frame.title.as_deref().unwrap_or("").as_bytes();
+    let has_title = u8::from(frame.title.is_some());
+    let mut out = Vec::with_capacity(68 + title_bytes.len());
+    out.extend_from_slice(&request_id.to_le_bytes());
+    out.extend_from_slice(&frame.sequence.to_le_bytes());
+    out.extend_from_slice(&frame.canvas_revision().to_le_bytes());
+    out.extend_from_slice(&base_revision.to_le_bytes());
+    out.extend_from_slice(&frame.viewport.width.to_le_bytes());
+    out.extend_from_slice(&frame.viewport.height.to_le_bytes());
+    out.extend_from_slice(&frame.scale.to_le_bytes());
+    out.extend_from_slice(&width.to_le_bytes());
+    out.extend_from_slice(&height.to_le_bytes());
+    out.extend_from_slice(&frame.background);
+    out.push(u8::from(frame.fullscreen) | (has_title << 1));
+    out.extend_from_slice(&(title_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(title_bytes);
+    out.extend_from_slice(&(rects.len() as u32).to_le_bytes());
+    for &[left, top, right, bottom] in rects {
+        if left >= right || top >= bottom || right > width || bottom > height {
+            return Err(IpcError::Protocol("delta rect out of canvas bounds".into()));
+        }
+        out.extend_from_slice(&left.to_le_bytes());
+        out.extend_from_slice(&top.to_le_bytes());
+        out.extend_from_slice(&right.to_le_bytes());
+        out.extend_from_slice(&bottom.to_le_bytes());
+        let start_col = left as usize * 4;
+        let end_col = right as usize * 4;
+        for row in top as usize..bottom as usize {
+            let line = &rgba[row * stride + start_col..row * stride + end_col];
+            out.extend_from_slice(line);
+        }
+    }
     Ok(out)
 }
 
@@ -210,6 +300,7 @@ fn decode_rgba_frame(mut data: &[u8]) -> Result<(u64, RenderedFrame), IpcError> 
 
     let request_id = read_u64(&mut data)?;
     let sequence = read_u64(&mut data)?;
+    let revision = read_u64(&mut data)?;
     let viewport_w = read_f32(&mut data)?;
     let viewport_h = read_f32(&mut data)?;
     let scale = read_f32(&mut data)?;
@@ -253,6 +344,8 @@ fn decode_rgba_frame(mut data: &[u8]) -> Result<(u64, RenderedFrame), IpcError> 
         request_id,
         RenderedFrame {
             sequence,
+            revision,
+            base_revision: None,
             viewport: Size {
                 width: viewport_w,
                 height: viewport_h,
@@ -264,6 +357,207 @@ fn decode_rgba_frame(mut data: &[u8]) -> Result<(u64, RenderedFrame), IpcError> 
             fullscreen,
             title,
             rgba,
+            dirty_rects: vec![[0, 0, width, height]],
+            full_frame: true,
+        },
+    ))
+}
+
+fn decode_rgba_delta(mut data: &[u8]) -> Result<DecodedDeltaFrame, IpcError> {
+    let read_u64 = |buf: &mut &[u8]| -> Result<u64, IpcError> {
+        Ok(u64::from_le_bytes(
+            take_bytes(buf, 8, "delta frame")?.try_into().unwrap(),
+        ))
+    };
+    let read_u32 = |buf: &mut &[u8]| -> Result<u32, IpcError> {
+        Ok(u32::from_le_bytes(
+            take_bytes(buf, 4, "delta frame")?.try_into().unwrap(),
+        ))
+    };
+    let read_f32 = |buf: &mut &[u8]| -> Result<f32, IpcError> {
+        Ok(f32::from_le_bytes(
+            take_bytes(buf, 4, "delta frame")?.try_into().unwrap(),
+        ))
+    };
+
+    let request_id = read_u64(&mut data)?;
+    let sequence = read_u64(&mut data)?;
+    let revision = read_u64(&mut data)?;
+    let base_revision = read_u64(&mut data)?;
+    let viewport_w = read_f32(&mut data)?;
+    let viewport_h = read_f32(&mut data)?;
+    let scale = read_f32(&mut data)?;
+    let width = read_u32(&mut data)?;
+    let height = read_u32(&mut data)?;
+    if width > MAX_DIMENSION || height > MAX_DIMENSION {
+        return Err(IpcError::Protocol(format!(
+            "delta dimensions {width}x{height} exceed {MAX_DIMENSION}"
+        )));
+    }
+    let bg_flags = take_bytes(&mut data, 4, "delta frame")?;
+    let background = [bg_flags[0], bg_flags[1], bg_flags[2]];
+    let fullscreen = bg_flags[3] & 1 != 0;
+    let has_title = bg_flags[3] & 2 != 0;
+    let title_len = read_u32(&mut data)? as usize;
+    let title_bytes = take_bytes(&mut data, title_len, "delta frame")?;
+    let title = if has_title {
+        Some(
+            std::str::from_utf8(title_bytes)
+                .map_err(|_| IpcError::Protocol("delta frame title is not valid utf-8".into()))?
+                .to_string(),
+        )
+    } else {
+        None
+    };
+    let rect_count = read_u32(&mut data)? as usize;
+    if rect_count == 0 || rect_count > MAX_DELTA_RECTS {
+        return Err(IpcError::Protocol(format!(
+            "delta rect count {rect_count} out of range"
+        )));
+    }
+    let mut patches = Vec::with_capacity(rect_count);
+    for _ in 0..rect_count {
+        let left = read_u32(&mut data)?;
+        let top = read_u32(&mut data)?;
+        let right = read_u32(&mut data)?;
+        let bottom = read_u32(&mut data)?;
+        if left >= right || top >= bottom || right > width || bottom > height {
+            return Err(IpcError::Protocol(format!(
+                "delta rect [{left}, {top}, {right}, {bottom}] exceeds {width}x{height}"
+            )));
+        }
+        let len = (right - left) as usize * (bottom - top) as usize * 4;
+        let rgba = take_bytes(&mut data, len, "delta patch")?.to_vec();
+        patches.push(DeltaPatch {
+            rect: [left, top, right, bottom],
+            rgba,
+        });
+    }
+    if !data.is_empty() {
+        return Err(IpcError::Protocol("trailing bytes in delta frame".into()));
+    }
+    Ok(DecodedDeltaFrame {
+        request_id,
+        sequence,
+        revision,
+        base_revision,
+        viewport: Size {
+            width: viewport_w,
+            height: viewport_h,
+        },
+        scale,
+        width,
+        height,
+        background,
+        fullscreen,
+        title,
+        patches,
+    })
+}
+
+fn apply_rgba_delta(base: &mut RenderedFrame, delta: DecodedDeltaFrame) -> Result<(), IpcError> {
+    if base.revision != delta.base_revision
+        || base.width != delta.width
+        || base.height != delta.height
+    {
+        return Err(IpcError::Protocol(format!(
+            "delta base mismatch: have rev {} ({}x{}), got base rev {} ({}x{})",
+            base.revision, base.width, base.height, delta.base_revision, delta.width, delta.height
+        )));
+    }
+    let stride = base.width as usize * 4;
+    let mut dirty_rects = Vec::with_capacity(delta.patches.len());
+    for patch in delta.patches {
+        let [left, top, right, bottom] = patch.rect;
+        let row_bytes = (right - left) as usize * 4;
+        let start_col = left as usize * 4;
+        for (index, row) in (top as usize..bottom as usize).enumerate() {
+            let src = &patch.rgba[index * row_bytes..(index + 1) * row_bytes];
+            let dst =
+                &mut base.rgba[row * stride + start_col..row * stride + start_col + row_bytes];
+            dst.copy_from_slice(src);
+        }
+        dirty_rects.push(patch.rect);
+    }
+    base.sequence = delta.sequence;
+    base.revision = delta.revision;
+    base.base_revision = Some(delta.base_revision);
+    base.viewport = delta.viewport;
+    base.scale = delta.scale;
+    base.background = delta.background;
+    base.fullscreen = delta.fullscreen;
+    base.title = delta.title;
+    base.dirty_rects = dirty_rects;
+    base.full_frame = false;
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct WireCommandMeta {
+    id: u64,
+    window: String,
+    origin: String,
+    command: String,
+    payload: String,
+    headers: Vec<(String, String)>,
+    has_body: bool,
+}
+
+fn encode_command_invoke(id: u64, call: &CommandCall) -> Result<Vec<u8>, IpcError> {
+    let meta = WireCommandMeta {
+        id,
+        window: call.window.clone(),
+        origin: call.origin.clone(),
+        command: call.command.clone(),
+        payload: call.payload.clone(),
+        headers: call.headers.clone(),
+        has_body: call.body.is_some(),
+    };
+    let meta_bytes = serde_json::to_vec(&meta)
+        .map_err(|error| IpcError::Protocol(format!("command meta encode failed: {error}")))?;
+    let body = call.body.as_deref().unwrap_or(&[]);
+    let mut out = Vec::with_capacity(8 + meta_bytes.len() + body.len());
+    out.extend_from_slice(&(meta_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(&meta_bytes);
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(body);
+    Ok(out)
+}
+
+fn decode_command_invoke(mut data: &[u8]) -> Result<(u64, CommandCall), IpcError> {
+    let meta_len = u32::from_le_bytes(
+        take_bytes(&mut data, 4, "command invoke")?
+            .try_into()
+            .unwrap(),
+    ) as usize;
+    let meta_bytes = take_bytes(&mut data, meta_len, "command invoke")?;
+    let meta: WireCommandMeta = serde_json::from_slice(meta_bytes)
+        .map_err(|error| IpcError::Protocol(format!("invalid command invoke meta: {error}")))?;
+    let body_len = u32::from_le_bytes(
+        take_bytes(&mut data, 4, "command invoke")?
+            .try_into()
+            .unwrap(),
+    ) as usize;
+    let body_bytes = take_bytes(&mut data, body_len, "command invoke")?;
+    if !data.is_empty() {
+        return Err(IpcError::Protocol(
+            "trailing bytes in command invoke".into(),
+        ));
+    }
+    let body = if meta.has_body {
+        Some(body_bytes.to_vec())
+    } else {
+        None
+    };
+    Ok((
+        meta.id,
+        CommandCall {
+            window: meta.window,
+            origin: meta.origin,
+            command: meta.command,
+            payload: meta.payload,
+            body,
+            headers: meta.headers,
         },
     ))
 }
@@ -544,6 +838,39 @@ pub struct WireFailure {
     pub detail: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireGrant {
+    pub windows: Vec<String>,
+    pub origins: Vec<String>,
+    pub commands: Vec<String>,
+}
+
+impl From<&Grant> for WireGrant {
+    fn from(grant: &Grant) -> Self {
+        Self {
+            windows: grant.windows.clone(),
+            origins: grant.origins.clone(),
+            commands: grant.commands.clone(),
+        }
+    }
+}
+
+impl From<WireGrant> for Grant {
+    fn from(grant: WireGrant) -> Self {
+        Self {
+            windows: grant.windows,
+            origins: grant.origins,
+            commands: grant.commands,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct WireCommandError {
+    code: String,
+    message: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 enum HostMessage {
     Init {
@@ -556,6 +883,9 @@ enum HostMessage {
         runtime_name: Option<String>,
         runtime_state: Option<String>,
         runtime_session: Option<String>,
+        window_label: String,
+        enable_host_bridge: bool,
+        grants: Vec<WireGrant>,
     },
     Navigate {
         request_id: u64,
@@ -576,8 +906,14 @@ enum HostMessage {
         action: WireA11yAction,
     },
     EmitEvent {
+        request_id: u64,
         name: String,
         payload: String,
+    },
+    CommandReply {
+        id: u64,
+        ok: Option<String>,
+        error: Option<WireCommandError>,
     },
     ShowRecovery {
         request_id: u64,
@@ -597,6 +933,11 @@ enum WorkerMessage {
         id: u64,
         url: String,
     },
+    PageEvent {
+        window: String,
+        name: String,
+        payload: String,
+    },
     Navigated {
         request_id: u64,
         ok: bool,
@@ -611,6 +952,11 @@ enum WorkerMessage {
         handled: bool,
         tasks_run: usize,
         frame_requested: bool,
+        error: Option<String>,
+    },
+    EventAck {
+        request_id: u64,
+        dirty: bool,
         error: Option<String>,
     },
     NoFrame {
@@ -635,6 +981,68 @@ enum WorkerMessage {
         detail: String,
     },
     ShutdownAck,
+}
+
+// host-side command and event handler invoked across the sandbox ipc boundary
+pub trait HostCommandBridge: Send + Sync {
+    fn permits(&self, window: &str, origin: &str, command: &str) -> bool;
+    fn invoke(&self, call: CommandCall) -> Result<String, CommandError>;
+    fn event(&self, _window: &str, _name: &str, _payload: &str) {}
+}
+
+type EventHook = Arc<dyn Fn(&str, &str, &str) + Send + Sync>;
+
+// adapts any Send+Sync CommandRouter and Capabilities into a sandboxed HostCommandBridge
+pub struct CommandBridge {
+    router: Arc<dyn CommandRouter + Send + Sync>,
+    capabilities: Capabilities,
+    on_event: Option<EventHook>,
+}
+
+impl CommandBridge {
+    pub fn new(router: Arc<dyn CommandRouter + Send + Sync>, capabilities: Capabilities) -> Self {
+        Self {
+            router,
+            capabilities,
+            on_event: None,
+        }
+    }
+
+    pub fn with_event_hook(
+        mut self,
+        hook: impl Fn(&str, &str, &str) + Send + Sync + 'static,
+    ) -> Self {
+        self.on_event = Some(Arc::new(hook));
+        self
+    }
+}
+
+impl HostCommandBridge for CommandBridge {
+    fn permits(&self, window: &str, origin: &str, command: &str) -> bool {
+        self.capabilities.permits(window, origin, command)
+    }
+
+    fn invoke(&self, call: CommandCall) -> Result<String, CommandError> {
+        let (tx, rx) = mpsc::channel::<CommandResult>();
+        let reply = CommandReply::new(1, tx);
+        self.router.invoke(call, reply);
+        match rx.recv_timeout(COMMAND_TIMEOUT) {
+            Ok((_, result)) => result,
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(CommandError::failed(
+                "host command timed out waiting for reply",
+            )),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err(CommandError::failed("host command handler did not reply"))
+            }
+        }
+    }
+
+    fn event(&self, window: &str, name: &str, payload: &str) {
+        self.router.event(window, name, payload);
+        if let Some(hook) = &self.on_event {
+            hook(window, name, payload);
+        }
+    }
 }
 
 // host-side resource broker invoked whenever the sandboxed renderer fetches an app resource
@@ -861,6 +1269,100 @@ impl ResourceProvider for IpcResourceProvider {
     }
 }
 
+struct IpcCommandRouter {
+    channel: Rc<SharedChannel>,
+}
+
+impl CommandRouter for IpcCommandRouter {
+    #[inline(never)]
+    fn invoke(&self, call: CommandCall, reply: CommandReply) {
+        let id = self
+            .channel
+            .next_resource_id
+            .fetch_add(1, Ordering::Relaxed);
+        let encoded = match encode_command_invoke(id, &call) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                reply.send(Err(CommandError::failed(error.to_string())));
+                return;
+            }
+        };
+        if let Err(error) = self.channel.send_frame(FRAME_COMMAND, &encoded) {
+            reply.send(Err(CommandError::failed(error.to_string())));
+            return;
+        }
+        let (tag, payload) = match self.channel.recv_frame() {
+            Ok(frame) => frame,
+            Err(error) => {
+                reply.send(Err(CommandError::failed(error.to_string())));
+                return;
+            }
+        };
+        if tag != FRAME_JSON {
+            reply.send(Err(CommandError::failed(format!(
+                "expected command reply frame, got tag {tag}"
+            ))));
+            return;
+        }
+        let message: HostMessage = match serde_json::from_slice(&payload) {
+            Ok(msg) => msg,
+            Err(error) => {
+                reply.send(Err(CommandError::failed(format!(
+                    "invalid command reply payload: {error}"
+                ))));
+                return;
+            }
+        };
+        match message {
+            HostMessage::CommandReply {
+                id: reply_id,
+                ok: Some(value),
+                error: None,
+            } if reply_id == id => reply.send(Ok(value)),
+            HostMessage::CommandReply {
+                id: reply_id,
+                error: Some(err),
+                ..
+            } if reply_id == id => reply.send(Err(CommandError::new(err.code, err.message))),
+            other => reply.send(Err(CommandError::failed(format!(
+                "unexpected command reply: {other:?}"
+            )))),
+        }
+    }
+
+    fn event(&self, window: &str, name: &str, payload: &str) {
+        let _ = self.channel.send_json(&WorkerMessage::PageEvent {
+            window: window.to_string(),
+            name: name.to_string(),
+            payload: payload.to_string(),
+        });
+    }
+}
+
+// worker-side capabilities forward all standard and declared namespaces so the trusted host
+// performs authoritative enforcement even when opaque Capabilities are installed on the host
+fn worker_bridge_capabilities(grants: Vec<WireGrant>) -> Capabilities {
+    let mut all: Vec<Grant> = grants.into_iter().map(Grant::from).collect();
+    if all.is_empty() {
+        all.push(Grant {
+            windows: vec!["*".to_string()],
+            origins: vec!["*".to_string()],
+            commands: vec![
+                "*".to_string(),
+                "window:*".to_string(),
+                "app:*".to_string(),
+                "dialog:*".to_string(),
+                "opener:*".to_string(),
+                "notification:*".to_string(),
+                "autostart:*".to_string(),
+                "global-shortcut:*".to_string(),
+                "deep-link:*".to_string(),
+            ],
+        });
+    }
+    Capabilities::new(all)
+}
+
 #[inline(never)]
 fn recv_host_message(channel: &SharedChannel) -> Result<Option<HostMessage>, String> {
     let (tag, payload) = match channel.recv_frame() {
@@ -886,10 +1388,7 @@ fn worker_send_not_initialized(channel: &SharedChannel, request_id: u64) -> Resu
         .map_err(|error| error.to_string())
 }
 
-#[allow(clippy::too_many_arguments)]
-#[inline(never)]
-fn worker_handle_init(
-    channel: &Rc<SharedChannel>,
+struct WorkerInitArgs {
     width: f32,
     height: f32,
     scale: f32,
@@ -899,26 +1398,43 @@ fn worker_handle_init(
     runtime_name: Option<String>,
     runtime_state: Option<String>,
     runtime_session: Option<String>,
-) -> Box<EngineHost> {
+    window_label: String,
+    enable_host_bridge: bool,
+    grants: Vec<WireGrant>,
+}
+
+#[inline(never)]
+fn worker_handle_init(channel: &Rc<SharedChannel>, args: WorkerInitArgs) -> Box<EngineHost> {
     let provider = Rc::new(IpcResourceProvider {
         channel: channel.clone(),
     });
     let mut browser = Browser::with_resource_provider(ResourceBundle::default(), provider);
-    browser.set_see_through(see_through);
-    if let Some(policy) = content_security_policy {
+    browser.set_see_through(args.see_through);
+    if args.enable_host_bridge {
+        let router = Rc::new(IpcCommandRouter {
+            channel: channel.clone(),
+        });
+        let caps = worker_bridge_capabilities(args.grants);
+        browser = browser.with_host_bridge(HostBridge::new(router, caps, args.window_label));
+    }
+    if let Some(policy) = args.content_security_policy {
         browser = browser.with_content_security_policy(policy);
     }
-    if let Some(locale) = locale {
+    if let Some(locale) = args.locale {
         browser = browser.with_locale(locale);
     }
-    if let (Some(name), Some(state), Some(session)) = (runtime_name, runtime_state, runtime_session)
+    if let (Some(name), Some(state), Some(session)) =
+        (args.runtime_name, args.runtime_state, args.runtime_session)
     {
         browser = browser.with_host_runtime_info(HostRuntimeInfo::new(name, state, session));
     }
     Box::new(EngineHost::with_scale(
         browser,
-        Size { width, height },
-        scale,
+        Size {
+            width: args.width,
+            height: args.height,
+        },
+        args.scale,
     ))
 }
 
@@ -995,6 +1511,7 @@ fn worker_handle_input(
 #[inline(never)]
 fn worker_handle_render(
     host: &mut Option<Box<EngineHost>>,
+    last_sent: &mut Option<(u64, u32, u32)>,
     channel: &SharedChannel,
     request_id: u64,
 ) -> Result<(), String> {
@@ -1003,9 +1520,43 @@ fn worker_handle_render(
     };
     match engine.render() {
         Ok(Some(frame)) => {
+            let width = frame.canvas.width();
+            let height = frame.canvas.height();
+            let revision = frame.canvas_revision();
+            if let Some((base, raw_rects)) = frame.damage_rects()
+                && *last_sent == Some((base, width, height))
+            {
+                let rects: Vec<[u32; 4]> = raw_rects
+                    .into_iter()
+                    .filter_map(|[l, t, r, b]| {
+                        let l = l.min(width);
+                        let t = t.min(height);
+                        let r = r.min(width);
+                        let b = b.min(height);
+                        (l < r && t < b).then_some([l, t, r, b])
+                    })
+                    .collect();
+                let dirty_pixels: u64 = rects
+                    .iter()
+                    .map(|[l, t, r, b]| u64::from(r - l) * u64::from(b - t))
+                    .sum();
+                let total_pixels = u64::from(width) * u64::from(height);
+                if !rects.is_empty()
+                    && rects.len() <= MAX_DELTA_RECTS
+                    && dirty_pixels.saturating_mul(2) < total_pixels
+                {
+                    let encoded = encode_rgba_delta(request_id, &frame, base, &rects)
+                        .map_err(|error| error.to_string())?;
+                    *last_sent = Some((revision, width, height));
+                    return channel
+                        .send_frame(FRAME_RGBA_DELTA, &encoded)
+                        .map_err(|error| error.to_string());
+                }
+            }
             let rendered = RenderedFrame::from_engine(&frame);
             let encoded =
                 encode_rgba_frame(request_id, &rendered).map_err(|error| error.to_string())?;
+            *last_sent = Some((revision, width, height));
             channel
                 .send_frame(FRAME_RGBA, &encoded)
                 .map_err(|error| error.to_string())
@@ -1020,6 +1571,32 @@ fn worker_handle_render(
             })
             .map_err(|error| error.to_string()),
     }
+}
+
+#[inline(never)]
+fn worker_handle_emit(
+    host: &mut Option<Box<EngineHost>>,
+    channel: &SharedChannel,
+    request_id: u64,
+    name: &str,
+    payload: &str,
+) -> Result<(), String> {
+    let Some(engine) = host.as_deref_mut() else {
+        return worker_send_not_initialized(channel, request_id);
+    };
+    let reply = match engine.emit_event(name, payload) {
+        Ok(()) => WorkerMessage::EventAck {
+            request_id,
+            dirty: engine.is_dirty(),
+            error: None,
+        },
+        Err(error) => WorkerMessage::EventAck {
+            request_id,
+            dirty: false,
+            error: Some(error.to_string()),
+        },
+    };
+    channel.send_json(&reply).map_err(|error| error.to_string())
 }
 
 #[inline(never)]
@@ -1098,6 +1675,7 @@ fn worker_loop(
         .map_err(|error| error.to_string())?;
 
     let mut host: Option<Box<EngineHost>> = None;
+    let mut last_sent: Option<(u64, u32, u32)> = None;
 
     while let Some(message) = recv_host_message(&channel)? {
         match message {
@@ -1111,18 +1689,27 @@ fn worker_loop(
                 runtime_name,
                 runtime_state,
                 runtime_session,
+                window_label,
+                enable_host_bridge,
+                grants,
             } => {
+                last_sent = None;
                 host = Some(worker_handle_init(
                     &channel,
-                    width,
-                    height,
-                    scale,
-                    see_through,
-                    content_security_policy,
-                    locale,
-                    runtime_name,
-                    runtime_state,
-                    runtime_session,
+                    WorkerInitArgs {
+                        width,
+                        height,
+                        scale,
+                        see_through,
+                        content_security_policy,
+                        locale,
+                        runtime_name,
+                        runtime_state,
+                        runtime_session,
+                        window_label,
+                        enable_host_bridge,
+                        grants,
+                    },
                 ));
             }
             HostMessage::Navigate { request_id, url } => {
@@ -1132,7 +1719,7 @@ fn worker_loop(
                 worker_handle_input(&mut host, &channel, request_id, event)?;
             }
             HostMessage::Render { request_id } => {
-                worker_handle_render(&mut host, &channel, request_id)?;
+                worker_handle_render(&mut host, &mut last_sent, &channel, request_id)?;
             }
             HostMessage::AccessibilityTree { request_id } => {
                 worker_handle_a11y_tree(&host, &channel, request_id)?;
@@ -1140,16 +1727,22 @@ fn worker_loop(
             HostMessage::AccessibilityAction { request_id, action } => {
                 worker_handle_a11y_action(&mut host, &channel, request_id, action)?;
             }
-            HostMessage::EmitEvent { name, payload } => {
-                if let Some(engine) = host.as_mut() {
-                    let _ = engine.emit_event(&name, &payload);
-                }
+            HostMessage::EmitEvent {
+                request_id,
+                name,
+                payload,
+            } => {
+                worker_handle_emit(&mut host, &channel, request_id, &name, &payload)?;
+            }
+            HostMessage::CommandReply { .. } => {
+                return Err("unexpected unsolicited command reply".into());
             }
             HostMessage::ShowRecovery {
                 request_id,
                 status,
                 detail,
             } => {
+                last_sent = None;
                 worker_handle_recovery(&mut host, &channel, request_id, status, &detail)?;
             }
             HostMessage::Shutdown => {
@@ -1174,6 +1767,8 @@ pub struct RendererConfig {
     pub runtime_name: Option<String>,
     pub runtime_state: Option<String>,
     pub runtime_session: Option<String>,
+    pub window_label: String,
+    pub grants: Vec<WireGrant>,
     pub max_restarts: u8,
     pub allow_jit: bool,
 }
@@ -1194,10 +1789,27 @@ impl RendererConfig {
             runtime_name: Some(format!("Ceri {}", env!("CARGO_PKG_VERSION"))),
             runtime_state: Some("ready".to_string()),
             runtime_session: Some(format!("worker-{}", std::process::id())),
+            window_label: "main".to_string(),
+            grants: Vec::new(),
             max_restarts: 1,
             allow_jit: true,
         })
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EventOutcome {
+    pub dirty: bool,
+    pub error: Option<String>,
+    pub recovered_from_crash: bool,
+    pub in_recovery_page: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PageEvent {
+    pub window: String,
+    pub name: String,
+    pub payload: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1240,11 +1852,15 @@ pub struct InputOutcome {
 pub struct SandboxedRenderer {
     config: RendererConfig,
     broker: Arc<dyn HostResourceBroker>,
+    command_bridge: Option<Arc<dyn HostCommandBridge>>,
     child: Option<SandboxedChild>,
     reader: Option<BufReader<File>>,
     writer: Option<BufWriter<File>>,
     worker_sandboxed: bool,
     current_url: Option<String>,
+    last_frame: Option<RenderedFrame>,
+    last_frame_wire_bytes: usize,
+    page_events: Vec<PageEvent>,
     restarts: u8,
     crashes: Vec<CrashReport>,
     recovery: Option<RecoveryState>,
@@ -1256,14 +1872,34 @@ impl SandboxedRenderer {
         config: RendererConfig,
         broker: Arc<dyn HostResourceBroker>,
     ) -> Result<Self, String> {
+        Self::spawn_inner(config, broker, None)
+    }
+
+    pub fn spawn_with_bridge(
+        config: RendererConfig,
+        broker: Arc<dyn HostResourceBroker>,
+        command_bridge: Arc<dyn HostCommandBridge>,
+    ) -> Result<Self, String> {
+        Self::spawn_inner(config, broker, Some(command_bridge))
+    }
+
+    fn spawn_inner(
+        config: RendererConfig,
+        broker: Arc<dyn HostResourceBroker>,
+        command_bridge: Option<Arc<dyn HostCommandBridge>>,
+    ) -> Result<Self, String> {
         let mut renderer = Self {
             config,
             broker,
+            command_bridge,
             child: None,
             reader: None,
             writer: None,
             worker_sandboxed: false,
             current_url: None,
+            last_frame: None,
+            last_frame_wire_bytes: 0,
+            page_events: Vec::new(),
             restarts: 0,
             crashes: Vec::new(),
             recovery: None,
@@ -1275,14 +1911,34 @@ impl SandboxedRenderer {
 
     // falls back directly to the engine recovery page if the worker cannot even launch
     pub fn spawn_or_recover(config: RendererConfig, broker: Arc<dyn HostResourceBroker>) -> Self {
+        Self::spawn_or_recover_inner(config, broker, None)
+    }
+
+    pub fn spawn_or_recover_with_bridge(
+        config: RendererConfig,
+        broker: Arc<dyn HostResourceBroker>,
+        command_bridge: Arc<dyn HostCommandBridge>,
+    ) -> Self {
+        Self::spawn_or_recover_inner(config, broker, Some(command_bridge))
+    }
+
+    fn spawn_or_recover_inner(
+        config: RendererConfig,
+        broker: Arc<dyn HostResourceBroker>,
+        command_bridge: Option<Arc<dyn HostCommandBridge>>,
+    ) -> Self {
         let mut renderer = Self {
             config,
             broker,
+            command_bridge,
             child: None,
             reader: None,
             writer: None,
             worker_sandboxed: false,
             current_url: None,
+            last_frame: None,
+            last_frame_wire_bytes: 0,
+            page_events: Vec::new(),
             restarts: 0,
             crashes: Vec::new(),
             recovery: None,
@@ -1297,6 +1953,14 @@ impl SandboxedRenderer {
             renderer.enter_recovery(&error);
         }
         renderer
+    }
+
+    pub fn last_frame_wire_bytes(&self) -> usize {
+        self.last_frame_wire_bytes
+    }
+
+    pub fn take_page_events(&mut self) -> Vec<PageEvent> {
+        std::mem::take(&mut self.page_events)
     }
 
     pub fn pid(&self) -> Option<u32> {
@@ -1488,6 +2152,71 @@ impl SandboxedRenderer {
         }
     }
 
+    pub fn emit_event(&mut self, name: &str, payload: &str) -> Result<EventOutcome, String> {
+        if self.recovery.is_some() {
+            return Ok(EventOutcome {
+                dirty: false,
+                error: None,
+                recovered_from_crash: false,
+                in_recovery_page: true,
+            });
+        }
+        let mut recovered_from_crash = false;
+        loop {
+            let request_id = self.next_id();
+            match self.send_and_recv_json(&HostMessage::EmitEvent {
+                request_id,
+                name: name.to_string(),
+                payload: payload.to_string(),
+            }) {
+                Ok(WorkerMessage::EventAck {
+                    request_id: reply_id,
+                    dirty,
+                    error,
+                }) if reply_id == request_id => {
+                    return Ok(EventOutcome {
+                        dirty,
+                        error,
+                        recovered_from_crash,
+                        in_recovery_page: false,
+                    });
+                }
+                Ok(other) => {
+                    if !self.handle_crash(format!("unexpected event ack: {other:?}")) {
+                        return Ok(EventOutcome {
+                            dirty: false,
+                            error: None,
+                            recovered_from_crash: false,
+                            in_recovery_page: true,
+                        });
+                    }
+                    recovered_from_crash = true;
+                }
+                Err(error) => {
+                    if !self.handle_crash(error.to_string()) {
+                        return Ok(EventOutcome {
+                            dirty: false,
+                            error: None,
+                            recovered_from_crash: false,
+                            in_recovery_page: true,
+                        });
+                    }
+                    recovered_from_crash = true;
+                }
+            }
+        }
+    }
+
+    pub fn emit_event_json(
+        &mut self,
+        name: &str,
+        payload: &impl Serialize,
+    ) -> Result<EventOutcome, String> {
+        let json = serde_json::to_string(payload)
+            .map_err(|error| format!("event payload is not json: {error}"))?;
+        self.emit_event(name, &json)
+    }
+
     pub fn render(&mut self) -> Result<Option<RenderedFrame>, String> {
         if let Some(recovery) = &self.recovery {
             return Ok(Some(recovery.frame.clone()));
@@ -1644,6 +2373,9 @@ impl SandboxedRenderer {
                 runtime_name: self.config.runtime_name.clone(),
                 runtime_state: self.config.runtime_state.clone(),
                 runtime_session: self.config.runtime_session.clone(),
+                window_label: self.config.window_label.clone(),
+                enable_host_bridge: self.command_bridge.is_some(),
+                grants: self.config.grants.clone(),
             },
         )
         .map_err(|error| error.to_string())?;
@@ -1652,6 +2384,7 @@ impl SandboxedRenderer {
         self.reader = Some(reader);
         self.writer = Some(writer);
         self.worker_sandboxed = sandboxed;
+        self.last_frame = None;
         Ok(())
     }
 
@@ -1663,18 +2396,32 @@ impl SandboxedRenderer {
         write_json(writer, msg)?;
         loop {
             let (tag, payload) = self.read_next_frame()?;
-            if tag != FRAME_JSON {
-                return Err(IpcError::Protocol(format!(
-                    "expected json reply frame, got tag {tag}"
-                )));
+            match tag {
+                FRAME_COMMAND => {
+                    self.answer_command(&payload)?;
+                    continue;
+                }
+                FRAME_JSON => {
+                    let reply: WorkerMessage = serde_json::from_slice(&payload)
+                        .map_err(|error| IpcError::Protocol(error.to_string()))?;
+                    match reply {
+                        WorkerMessage::ResourceRequest { id, url } => {
+                            self.answer_resource(id, &url)?;
+                            continue;
+                        }
+                        WorkerMessage::PageEvent { name, payload, .. } => {
+                            self.record_page_event(name, payload);
+                            continue;
+                        }
+                        other => return Ok(other),
+                    }
+                }
+                other => {
+                    return Err(IpcError::Protocol(format!(
+                        "expected json reply frame, got tag {other}"
+                    )));
+                }
             }
-            let reply: WorkerMessage = serde_json::from_slice(&payload)
-                .map_err(|error| IpcError::Protocol(error.to_string()))?;
-            if let WorkerMessage::ResourceRequest { id, url } = reply {
-                self.answer_resource(id, &url)?;
-                continue;
-            }
-            return Ok(reply);
         }
     }
 
@@ -1687,14 +2434,36 @@ impl SandboxedRenderer {
         loop {
             let (tag, payload) = self.read_next_frame()?;
             match tag {
+                FRAME_COMMAND => {
+                    self.answer_command(&payload)?;
+                }
                 FRAME_RGBA => {
+                    let wire_len = payload.len();
                     let (reply_id, frame) = decode_rgba_frame(&payload)?;
                     if reply_id != request_id {
                         return Err(IpcError::Protocol(format!(
                             "render frame id mismatch: expected {request_id}, got {reply_id}"
                         )));
                     }
+                    self.last_frame_wire_bytes = wire_len;
+                    self.last_frame = Some(frame.clone());
                     return Ok(Some(frame));
+                }
+                FRAME_RGBA_DELTA => {
+                    let wire_len = payload.len();
+                    let delta = decode_rgba_delta(&payload)?;
+                    if delta.request_id != request_id {
+                        return Err(IpcError::Protocol(format!(
+                            "delta frame id mismatch: expected {request_id}, got {}",
+                            delta.request_id
+                        )));
+                    }
+                    let base = self.last_frame.as_mut().ok_or_else(|| {
+                        IpcError::Protocol("delta frame arrived without a prior full frame".into())
+                    })?;
+                    apply_rgba_delta(base, delta)?;
+                    self.last_frame_wire_bytes = wire_len;
+                    return Ok(Some(base.clone()));
                 }
                 FRAME_JSON => {
                     let reply: WorkerMessage = serde_json::from_slice(&payload)
@@ -1702,6 +2471,9 @@ impl SandboxedRenderer {
                     match reply {
                         WorkerMessage::ResourceRequest { id, url } => {
                             self.answer_resource(id, &url)?;
+                        }
+                        WorkerMessage::PageEvent { name, payload, .. } => {
+                            self.record_page_event(name, payload);
                         }
                         WorkerMessage::NoFrame {
                             request_id: reply_id,
@@ -1743,6 +2515,73 @@ impl SandboxedRenderer {
         write_frame(writer, FRAME_RESOURCE, &encoded)
     }
 
+    fn answer_command(&mut self, payload: &[u8]) -> Result<(), IpcError> {
+        let (id, mut call) = decode_command_invoke(payload)?;
+        // stamp authoritative host window label and verify origin against host navigation state
+        call.window = self.config.window_label.clone();
+        let expected_origin = self.current_url.as_deref().and_then(origin_of_url);
+        let result = match &self.command_bridge {
+            None => Err(CommandError::new(
+                "bridge-unavailable",
+                "the host bridge is unavailable",
+            )),
+            Some(bridge) => {
+                let origin_matches = match expected_origin.as_deref() {
+                    Some(expected) => call.origin.eq_ignore_ascii_case(expected),
+                    None => false,
+                };
+                if !origin_matches {
+                    Err(CommandError::new(
+                        "denied",
+                        format!("{} is not allowed for origin {}", call.command, call.origin),
+                    ))
+                } else if !bridge.permits(&call.window, &call.origin, &call.command) {
+                    Err(CommandError::new(
+                        "denied",
+                        format!(
+                            "{} is not allowed for window {} at {}",
+                            call.command, call.window, call.origin
+                        ),
+                    ))
+                } else {
+                    bridge.invoke(call)
+                }
+            }
+        };
+        let reply = match result {
+            Ok(value) => HostMessage::CommandReply {
+                id,
+                ok: Some(value),
+                error: None,
+            },
+            Err(error) => HostMessage::CommandReply {
+                id,
+                ok: None,
+                error: Some(WireCommandError {
+                    code: error.code,
+                    message: error.message,
+                }),
+            },
+        };
+        let writer = self
+            .writer
+            .as_mut()
+            .ok_or_else(|| IpcError::Disconnected("no active renderer pipe".into()))?;
+        write_json(writer, &reply)
+    }
+
+    fn record_page_event(&mut self, name: String, payload: String) {
+        let window = self.config.window_label.clone();
+        if let Some(bridge) = &self.command_bridge {
+            bridge.event(&window, &name, &payload);
+        }
+        self.page_events.push(PageEvent {
+            window,
+            name,
+            payload,
+        });
+    }
+
     // returns true if the worker was cleanly restarted, false when transitioned to recovery page
     fn handle_crash(&mut self, reason: String) -> bool {
         let (pid, exit_code) = if let Some(mut child) = self.child.take() {
@@ -1769,6 +2608,7 @@ impl SandboxedRenderer {
     fn reap_and_handle(&mut self, report: CrashReport) -> bool {
         self.writer = None;
         self.reader = None;
+        self.last_frame = None;
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
@@ -1818,6 +2658,7 @@ impl SandboxedRenderer {
     fn enter_recovery(&mut self, detail: &str) {
         self.writer = None;
         self.reader = None;
+        self.last_frame = None;
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
@@ -1848,21 +2689,24 @@ impl SandboxedRenderer {
                     .ok()
                     .flatten()
                     .map(|f| RenderedFrame::from_engine(&f))
-                    .unwrap_or_else(|| RenderedFrame {
-                        sequence: 1,
-                        viewport,
-                        scale,
-                        width: (viewport.width * scale).round().max(1.0) as u32,
-                        height: (viewport.height * scale).round().max(1.0) as u32,
-                        background: [248, 250, 252],
-                        fullscreen: false,
-                        title: Some("Recovery".to_string()),
-                        rgba: vec![
-                            248;
-                            (viewport.width * scale).round().max(1.0) as usize
-                                * (viewport.height * scale).round().max(1.0) as usize
-                                * 4
-                        ],
+                    .unwrap_or_else(|| {
+                        let w = (viewport.width * scale).round().max(1.0) as u32;
+                        let h = (viewport.height * scale).round().max(1.0) as u32;
+                        RenderedFrame {
+                            sequence: 1,
+                            revision: 1,
+                            base_revision: None,
+                            viewport,
+                            scale,
+                            width: w,
+                            height: h,
+                            background: [248, 250, 252],
+                            fullscreen: false,
+                            title: Some("Recovery".to_string()),
+                            rgba: vec![248; w as usize * h as usize * 4],
+                            dirty_rects: vec![[0, 0, w, h]],
+                            full_frame: true,
+                        }
                     });
                 let tree = host
                     .accessibility_tree()
@@ -1875,6 +2719,8 @@ impl SandboxedRenderer {
                 (
                     RenderedFrame {
                         sequence: 1,
+                        revision: 1,
+                        base_revision: None,
                         viewport,
                         scale,
                         width: 1,
@@ -1883,6 +2729,8 @@ impl SandboxedRenderer {
                         fullscreen: false,
                         title: Some("Recovery".to_string()),
                         rgba: vec![248, 250, 252, 255],
+                        dirty_rects: vec![[0, 0, 1, 1]],
+                        full_frame: true,
                     },
                     None,
                 )
@@ -1922,6 +2770,15 @@ impl Drop for SandboxedRenderer {
     }
 }
 
+fn origin_of_url(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    let host_port = rest.split(['/', '?', '#']).next()?;
+    if scheme.is_empty() || host_port.is_empty() {
+        return None;
+    }
+    Some(format!("{scheme}://{host_port}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1950,6 +2807,8 @@ mod tests {
             runtime_name: Some("Ceri Test".into()),
             runtime_state: Some("ready".into()),
             runtime_session: Some("test-session".into()),
+            window_label: "main".into(),
+            grants: Vec::new(),
             max_restarts: 1,
             allow_jit: true,
         }
@@ -1994,6 +2853,8 @@ mod tests {
         let mut wire = Vec::new();
         let frame = RenderedFrame {
             sequence: 7,
+            revision: 11,
+            base_revision: None,
             viewport: Size {
                 width: 4.0,
                 height: 2.0,
@@ -2007,6 +2868,8 @@ mod tests {
             rgba: vec![
                 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
             ],
+            dirty_rects: vec![[0, 0, 2, 2]],
+            full_frame: true,
         };
         let encoded = encode_rgba_frame(99, &frame).expect("encode rgba");
         write_frame(&mut wire, FRAME_RGBA, &encoded).expect("write rgba frame");
@@ -2287,6 +3150,347 @@ mod tests {
         assert!(
             start.elapsed() < std::time::Duration::from_secs(2),
             "handshake failure must kill and reap worker promptly"
+        );
+    }
+
+    #[test]
+    fn delta_rgba_and_command_codecs_roundtrip_and_patch_pixels() {
+        // command invoke with raw binary body and headers roundtrips exactly
+        let call = CommandCall {
+            window: "main".into(),
+            origin: APP_ORIGIN.into(),
+            command: "upload".into(),
+            payload: "null".into(),
+            body: Some(vec![1, 2, 3, 4, 255]),
+            headers: vec![("x-key".into(), "val".into())],
+        };
+        let encoded_cmd = encode_command_invoke(77, &call).expect("encode command");
+        let (decoded_id, decoded_call) = decode_command_invoke(&encoded_cmd).expect("decode cmd");
+        assert_eq!(decoded_id, 77);
+        assert_eq!(decoded_call, call);
+
+        // delta patch updates only target pixels and preserves surrounding canvas
+        let mut base = RenderedFrame {
+            sequence: 1,
+            revision: 10,
+            base_revision: None,
+            viewport: Size {
+                width: 4.0,
+                height: 4.0,
+            },
+            scale: 1.0,
+            width: 4,
+            height: 4,
+            background: [10, 20, 30],
+            fullscreen: false,
+            title: Some("A".into()),
+            rgba: [10, 20, 30, 255].repeat(16),
+            dirty_rects: vec![[0, 0, 4, 4]],
+            full_frame: true,
+        };
+        let delta = DecodedDeltaFrame {
+            request_id: 5,
+            sequence: 2,
+            revision: 11,
+            base_revision: 10,
+            viewport: base.viewport,
+            scale: 1.0,
+            width: 4,
+            height: 4,
+            background: [10, 20, 30],
+            fullscreen: false,
+            title: Some("B".into()),
+            patches: vec![DeltaPatch {
+                rect: [1, 1, 3, 3],
+                rgba: [200, 100, 50, 255].repeat(4),
+            }],
+        };
+        apply_rgba_delta(&mut base, delta).expect("apply delta");
+        assert!(!base.full_frame);
+        assert_eq!(base.revision, 11);
+        assert_eq!(base.base_revision, Some(10));
+        assert_eq!(base.dirty_rects, vec![[1, 1, 3, 3]]);
+        assert_eq!(&base.rgba[0..4], &[10, 20, 30, 255]);
+        let patched_at = (4 + 1) * 4;
+        assert_eq!(&base.rgba[patched_at..patched_at + 4], &[200, 100, 50, 255]);
+    }
+
+    #[test]
+    fn sandboxed_renderer_bridges_invoke_listen_emit_capabilities_and_partial_rect_deltas() {
+        struct TestRouter {
+            seen_events: Arc<std::sync::Mutex<Vec<(String, String, String)>>>,
+        }
+
+        impl CommandRouter for TestRouter {
+            fn invoke(&self, call: CommandCall, reply: CommandReply) {
+                match call.command.as_str() {
+                    "echo" => {
+                        let token = call.header("x-token").unwrap_or("");
+                        let parsed: serde_json::Value =
+                            serde_json::from_str(&call.payload).unwrap_or_default();
+                        let msg = parsed["msg"].as_str().unwrap_or("");
+                        let out = serde_json::json!({
+                            "msg": format!("{msg}:{token}:{}", call.window),
+                        });
+                        reply.send(Ok(out.to_string()));
+                    }
+                    "binary_sum" => {
+                        let sum: u64 = call
+                            .body
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(u64::from)
+                            .sum();
+                        reply.send(Ok(sum.to_string()));
+                    }
+                    "async_double" => {
+                        let parsed: serde_json::Value =
+                            serde_json::from_str(&call.payload).unwrap_or_default();
+                        let n = parsed["n"].as_i64().unwrap_or(0);
+                        std::thread::spawn(move || {
+                            std::thread::sleep(Duration::from_millis(15));
+                            reply.send(Ok((n * 2).to_string()));
+                        });
+                    }
+                    other => reply.send(Err(CommandError::unknown(other))),
+                }
+            }
+
+            fn event(&self, window: &str, name: &str, payload: &str) {
+                self.seen_events.lock().expect("events lock").push((
+                    window.to_string(),
+                    name.to_string(),
+                    payload.to_string(),
+                ));
+            }
+        }
+
+        let html = r##"<!doctype html><title>Bridge</title>
+            <style>
+                body { margin: 0; background: #102030; }
+                #dot { position: absolute; left: 16px; top: 16px; width: 24px; height: 24px; background: #204060; }
+                #out { position: absolute; left: 60px; top: 16px; color: #ffffff; font-size: 12px; }
+            </style>
+            <body>
+                <div id="dot"></div>
+                <p id="out">boot</p>
+                <script>
+                    const out = document.getElementById("out");
+                    const dot = document.getElementById("dot");
+                    window.ceri.listen("host-ping", (ev) => {
+                        dot.style.background = "#e03020";
+                        window.ceri.emit("page-pong", { seen: ev.payload.n });
+                        window.ceri.invoke("async_double", { n: ev.payload.n }).then((doubled) => {
+                            out.textContent = "ping:" + doubled;
+                        });
+                    });
+                    window.ceri.invoke("echo", { msg: "hi" }, { headers: { "x-token": "t42" } })
+                        .then((r) => window.ceri.invoke("binary_sum", new Uint8Array([10, 20, 30, 40]))
+                            .then((sum) => window.ceri.invoke("secret:op").then(
+                                () => { out.textContent = "unexpected-allow"; },
+                                (err) => {
+                                    out.textContent = r.msg + "|sum=" + sum + "|denied=" + err.code;
+                                }
+                            )));
+                </script>
+            </body>"##;
+
+        let broker = Arc::new(MapBroker::new().insert(
+            "/",
+            "text/html; charset=utf-8",
+            html.as_bytes().to_vec(),
+        ));
+        let seen_events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let grant = Grant {
+            windows: vec!["main".to_string()],
+            origins: vec![APP_ORIGIN.to_string()],
+            commands: vec![
+                "echo".to_string(),
+                "binary_sum".to_string(),
+                "async_double".to_string(),
+            ],
+        };
+        let bridge = Arc::new(CommandBridge::new(
+            Arc::new(TestRouter {
+                seen_events: seen_events.clone(),
+            }),
+            Capabilities::new(vec![grant.clone()]),
+        ));
+
+        let mut config = test_worker_config(Size {
+            width: 320.0,
+            height: 200.0,
+        });
+        config.grants = vec![WireGrant::from(&grant)];
+
+        let mut renderer = SandboxedRenderer::spawn_with_bridge(config, broker, bridge)
+            .expect("sandboxed renderer with bridge should spawn");
+
+        let nav = renderer
+            .navigate("https://app.ceri.invalid/")
+            .expect("navigate");
+        assert!(nav.ok);
+
+        let tree1 = renderer
+            .accessibility_tree()
+            .expect("a11y tree 1")
+            .expect("tree 1 present");
+        assert!(
+            tree1.contains_text("hi:t42:main|sum=100|denied=denied"),
+            "expected invoke/binary/denied output in tree: {tree1:?}"
+        );
+
+        let frame1 = renderer.render().expect("render frame 1").expect("frame 1");
+        assert!(frame1.full_frame);
+        let full_wire_bytes = renderer.last_frame_wire_bytes();
+        let dot_at = (24 * 320 + 24) * 4;
+        let bg_at = (180 * 320 + 280) * 4;
+        assert_eq!(&frame1.rgba[dot_at..dot_at + 3], &[0x20, 0x40, 0x60]);
+        assert_eq!(&frame1.rgba[bg_at..bg_at + 3], &[0x10, 0x20, 0x30]);
+
+        // host -> worker emit_event triggers ceri.listen -> ceri.emit + blocking invoke + small DOM repaint
+        let ack = renderer
+            .emit_event_json("host-ping", &serde_json::json!({ "n": 7 }))
+            .expect("emit_event");
+        assert!(!ack.in_recovery_page);
+        assert!(ack.error.is_none());
+
+        let page_events = renderer.take_page_events();
+        assert_eq!(page_events.len(), 1);
+        assert_eq!(page_events[0].window, "main");
+        assert_eq!(page_events[0].name, "page-pong");
+        assert_eq!(page_events[0].payload, "{\"seen\":7}");
+        assert_eq!(seen_events.lock().expect("events lock").len(), 1);
+
+        let tree2 = renderer
+            .accessibility_tree()
+            .expect("a11y tree 2")
+            .expect("tree 2 present");
+        assert!(
+            tree2.contains_text("ping:14"),
+            "expected async_double invoke from listener in tree: {tree2:?}"
+        );
+
+        let frame2 = renderer.render().expect("render frame 2").expect("frame 2");
+        assert!(
+            !frame2.full_frame,
+            "small dot + text update should transmit as partial-rect delta"
+        );
+        assert_eq!(frame2.base_revision, Some(frame1.revision));
+        assert!(!frame2.dirty_rects.is_empty());
+        let delta_wire_bytes = renderer.last_frame_wire_bytes();
+        assert!(
+            delta_wire_bytes * 4 < full_wire_bytes,
+            "delta wire bytes ({delta_wire_bytes}) should be far smaller than full frame ({full_wire_bytes})"
+        );
+        assert_eq!(&frame2.rgba[dot_at..dot_at + 3], &[0xe0, 0x30, 0x20]);
+        assert_eq!(&frame2.rgba[bg_at..bg_at + 3], &[0x10, 0x20, 0x30]);
+
+        #[cfg(target_os = "windows")]
+        {
+            // feed sandboxed full + delta dirty rects straight into headless D3D11 WARP Present1
+            let mut presenter =
+                ceri_engine::HeadlessD3d11Presenter::new(frame1.width, frame1.height)
+                    .expect("D3D11 WARP presenter");
+            presenter
+                .present_damage(
+                    &frame1.rgba,
+                    (frame1.width, frame1.height),
+                    (frame1.width, frame1.height),
+                    Some(frame1.revision),
+                    None,
+                    None,
+                )
+                .expect("present sandboxed frame 1");
+            assert_eq!(presenter.last_plan_counts().2, 0);
+
+            presenter
+                .present_damage(
+                    &frame2.rgba,
+                    (frame2.width, frame2.height),
+                    (frame2.width, frame2.height),
+                    Some(frame2.revision),
+                    frame2.base_revision,
+                    Some(&frame2.dirty_rects),
+                )
+                .expect("present sandboxed delta frame 2");
+            assert!(
+                presenter.last_plan_counts().2 >= 1,
+                "frame 2 should use Present1 partial dirty rects"
+            );
+            let gpu_bgra = presenter
+                .readback_frame_bgra()
+                .expect("readback D3D11 frame");
+            assert_eq!(&gpu_bgra[dot_at..dot_at + 3], &[0x20, 0x30, 0xe0]);
+            assert_eq!(&gpu_bgra[bg_at..bg_at + 3], &[0x30, 0x20, 0x10]);
+        }
+
+        // after crash + automatic restart, bridge re-attaches and frame resets cleanly to full
+        renderer.terminate_child().expect("kill worker");
+        let restarted = renderer
+            .render()
+            .expect("render after crash restart")
+            .expect("restarted frame");
+        assert_eq!(renderer.restarts(), 1);
+        assert!(restarted.full_frame);
+        let restarted_tree = renderer
+            .accessibility_tree()
+            .expect("a11y tree after restart")
+            .expect("tree present");
+        assert!(restarted_tree.contains_text("hi:t42:main|sum=100|denied=denied"));
+    }
+
+    #[test]
+    fn host_authoritatively_enforces_opaque_capabilities_even_when_worker_grants_are_open() {
+        let html = r#"<!doctype html><title>CapCheck</title>
+            <body><p id="res">wait</p><script>
+                const res = document.getElementById("res");
+                window.ceri.invoke("app:version").then((v) =>
+                    window.ceri.invoke("dialog:open").then(
+                        () => { res.textContent = "bypassed"; },
+                        (err) => { res.textContent = "v=" + v + "|dialog=" + err.code; }
+                    )
+                );
+            </script></body>"#;
+        let broker = Arc::new(MapBroker::new().insert(
+            "/",
+            "text/html; charset=utf-8",
+            html.as_bytes().to_vec(),
+        ));
+        let routes = Arc::new(crate::commands::CommandRoutes {
+            commands: Arc::new(crate::commands::Commands::default()),
+            control: None,
+            version: Some("9.8.7".to_string()),
+            notifier: Arc::new(std::sync::OnceLock::new()),
+            taskbar: Arc::new(std::sync::OnceLock::new()),
+            autostart: crate::autostart::Autostart::new("ceri.test", "Ceri Test"),
+            shortcuts: crate::shortcut::GlobalShortcuts::default(),
+            opened_urls: Arc::new(std::sync::Mutex::new(Vec::new())),
+        });
+        let caps = Capabilities::new(vec![Grant {
+            windows: vec!["main".to_string()],
+            origins: vec![APP_ORIGIN.to_string()],
+            commands: vec!["app:*".to_string()],
+        }]);
+        let bridge = Arc::new(CommandBridge::new(routes, caps));
+        // leave config.grants empty so worker forwards both app:version and dialog:open to host
+        let config = test_worker_config(Size {
+            width: 240.0,
+            height: 120.0,
+        });
+        let mut renderer = SandboxedRenderer::spawn_with_bridge(config, broker, bridge)
+            .expect("spawn with opaque host capabilities");
+        let nav = renderer
+            .navigate("https://app.ceri.invalid/")
+            .expect("navigate");
+        assert!(nav.ok);
+        let tree = renderer
+            .accessibility_tree()
+            .expect("a11y tree")
+            .expect("tree");
+        assert!(
+            tree.contains_text("v=9.8.7|dialog=denied"),
+            "host must allow app:version and deny dialog:open: {tree:?}"
         );
     }
 }
