@@ -6,6 +6,7 @@
 use super::{Project, app_files};
 use ceri_engine::{zlib_compress, zlib_decompress};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::error::Error;
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
@@ -46,6 +47,9 @@ use windows::core::{GUID, HSTRING, Interface, PCWSTR, PWSTR};
 const MAGIC: &[u8; 8] = b"CERIPACK";
 // the packed length, the unpacked length, then the magic
 const TRAILER: usize = 24;
+const MAX_UNPACKED_SETUP_BYTES: usize = 512 * 1024 * 1024;
+const MAX_SETUP_HEADER_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SHORTCUT_DESC_UTF16: usize = 256;
 const UNINSTALLER: &str = "uninstall.exe";
 // the uninstaller's copy in the temp folder takes this to finish the work its original cannot
 const FINISH: &str = "--ceri-finish-uninstall";
@@ -190,9 +194,20 @@ fn unpack(exe: &[u8]) -> Option<Result<(Header, Vec<u8>), String>> {
     if trailer[16..] != MAGIC[..] {
         return None;
     }
-    let word = |at: usize| u64::from_le_bytes(trailer[at..at + 8].try_into().unwrap()) as usize;
-    let (packed, unpacked) = (word(0), word(8));
-    let unpack = || {
+    let word = |at: usize| u64::from_le_bytes(trailer[at..at + 8].try_into().unwrap());
+    let (packed_u64, unpacked_u64) = (word(0), word(8));
+    let unpack = || -> Result<(Header, Vec<u8>), String> {
+        let packed = usize::try_from(packed_u64).map_err(|_| "packed length overflows usize")?;
+        let unpacked =
+            usize::try_from(unpacked_u64).map_err(|_| "unpacked length overflows usize")?;
+        if packed == 0 {
+            return Err("the setup payload is empty".to_string());
+        }
+        if unpacked > MAX_UNPACKED_SETUP_BYTES {
+            return Err(format!(
+                "the setup unpacked size {unpacked} exceeds {MAX_UNPACKED_SETUP_BYTES} byte limit"
+            ));
+        }
         let start = (end - TRAILER)
             .checked_sub(packed)
             .ok_or("the setup is cut short")?;
@@ -202,11 +217,111 @@ fn unpack(exe: &[u8]) -> Option<Result<(Header, Vec<u8>), String>> {
             .get(..4)
             .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()) as usize)
             .ok_or("the setup has no header")?;
-        let body = payload.split_off(4 + length.min(payload.len() - 4));
-        let header = serde_json::from_slice(&payload[4..]).map_err(|error| error.to_string())?;
+        if length == 0 || length > MAX_SETUP_HEADER_BYTES {
+            return Err(format!(
+                "the setup header length {length} is outside 1..={MAX_SETUP_HEADER_BYTES}"
+            ));
+        }
+        let header_end = 4usize
+            .checked_add(length)
+            .filter(|&end_at| end_at <= payload.len())
+            .ok_or("the setup header is cut short")?;
+        let body = payload.split_off(header_end);
+        let header: Header =
+            serde_json::from_slice(&payload[4..]).map_err(|error| error.to_string())?;
+        validate_header(&header, body.len())?;
         Ok((header, body))
     };
     Some(unpack())
+}
+
+fn validate_header(header: &Header, body_len: usize) -> Result<(), String> {
+    super::check_identifier(&header.identifier)?;
+    super::check_name(&header.name)?;
+    if header.version.trim().is_empty() || header.version.chars().any(char::is_control) {
+        return Err(format!("invalid setup version {:?}", header.version));
+    }
+    if header.executable.is_empty()
+        || header.executable.contains(['/', '\\'])
+        || super::is_windows_reserved_name(&header.executable)
+        || !Path::new(&header.executable)
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+    {
+        return Err(format!("invalid setup executable {:?}", header.executable));
+    }
+    let mut seen = BTreeSet::new();
+    let mut total: usize = 0;
+    let mut exe_size: Option<u64> = None;
+    for (relative, length) in &header.files {
+        if relative.contains('\\') {
+            return Err(format!("the setup holds a backslash path {relative:?}"));
+        }
+        super::check_relative_bundle_path(Path::new(relative))?;
+        let lower = relative.to_ascii_lowercase();
+        if !seen.insert(lower) {
+            return Err(format!(
+                "the setup holds duplicate case-insensitive path {relative}"
+            ));
+        }
+        let len = usize::try_from(*length).map_err(|_| "setup entry length overflows usize")?;
+        total = total
+            .checked_add(len)
+            .ok_or_else(|| "setup file length sum overflows".to_string())?;
+        if relative.eq_ignore_ascii_case(&header.executable) {
+            exe_size = Some(*length);
+        }
+    }
+    if matches!(header.kind, Kind::Setup) {
+        if total != body_len {
+            return Err(format!(
+                "the setup body size {body_len} does not match manifest total {total}"
+            ));
+        }
+        let Some(bytes) = exe_size else {
+            return Err(format!(
+                "the setup manifest is missing executable {}",
+                header.executable
+            ));
+        };
+        if bytes == 0 {
+            return Err(format!(
+                "the setup executable {} is empty",
+                header.executable
+            ));
+        }
+    } else if body_len != 0 {
+        return Err(format!(
+            "the uninstaller carries unexpected trailing body ({body_len} bytes)"
+        ));
+    }
+    Ok(())
+}
+
+// normalizes control characters and caps length to windows shell link infotip limits
+fn shortcut_description(raw: Option<&str>) -> Option<String> {
+    let raw = raw?;
+    let collapsed = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    let mut utf16_len = 0usize;
+    for ch in collapsed.chars() {
+        let units = ch.len_utf16();
+        if utf16_len + units > MAX_SHORTCUT_DESC_UTF16 {
+            break;
+        }
+        out.push(ch);
+        utf16_len += units;
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 fn optional_header(exe: &[u8]) -> Option<usize> {
@@ -230,8 +345,9 @@ fn security_entry(exe: &[u8]) -> Option<usize> {
 fn signature_start(exe: &[u8]) -> Option<usize> {
     let entry = security_entry(exe)?;
     let offset = u32::from_le_bytes(exe[entry..entry + 4].try_into().unwrap()) as usize;
-    let size = u32::from_le_bytes(exe[entry + 4..entry + 8].try_into().unwrap());
-    (offset != 0 && size != 0 && offset <= exe.len()).then_some(offset)
+    let size = u32::from_le_bytes(exe[entry + 4..entry + 8].try_into().unwrap()) as usize;
+    let end = offset.checked_add(size)?;
+    (offset != 0 && size != 0 && end <= exe.len()).then_some(offset)
 }
 
 fn without_signature(exe: &[u8], end: usize) -> Vec<u8> {
@@ -441,8 +557,8 @@ fn write_shortcut(
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
         link.SetPath(&HSTRING::from(target.as_os_str()))?;
         link.SetWorkingDirectory(&HSTRING::from(directory.as_os_str()))?;
-        if let Some(description) = description {
-            link.SetDescription(&HSTRING::from(description))?;
+        if let Some(description) = shortcut_description(description) {
+            link.SetDescription(&HSTRING::from(description.as_str()))?;
         }
         link.cast::<IPersistFile>()?
             .Save(&HSTRING::from(shortcut.as_os_str()), true)
@@ -731,5 +847,83 @@ mod tests {
         let stub = without_signature(&exe, signed_at);
         assert_eq!(stub.len(), signed_at);
         assert_eq!(signature_start(&stub), None);
+    }
+
+    #[test]
+    fn rejects_tampered_manifests_zip_bombs_bad_pe_signatures_and_normalizes_shortcut_text() {
+        // uninstall header has empty files list when packed with empty body
+        let mut uninstall_hdr = header(Kind::Uninstall);
+        uninstall_hdr.files.clear();
+        let mut ok_uninstall = image();
+        ok_uninstall.extend(pack(&uninstall_hdr, &[]));
+        assert!(unpack(&ok_uninstall).unwrap().is_ok());
+
+        // body size mismatch (trailing or missing bytes) must fail
+        let mut mismatched = image();
+        mismatched.extend(pack(&header(Kind::Setup), b"exeab_extra"));
+        assert!(unpack(&mismatched).unwrap().is_err());
+
+        // zip-bomb unpacked size exceeding limit is rejected before inflating
+        let mut bomb = image();
+        let mut payload = pack(&header(Kind::Setup), b"exeab");
+        let len = payload.len();
+        payload[len - 16..len - 8]
+            .copy_from_slice(&((MAX_UNPACKED_SETUP_BYTES as u64) + 1).to_le_bytes());
+        bomb.extend(payload);
+        assert!(unpack(&bomb).unwrap().is_err());
+
+        // path traversal, backslash, reserved names, duplicate case-insensitive paths, and missing exe
+        let mut bad_traversal = header(Kind::Setup);
+        bad_traversal.files = vec![("clip.exe".into(), 3), ("../evil.txt".into(), 2)];
+        let mut exe = image();
+        exe.extend(pack(&bad_traversal, b"exeab"));
+        assert!(unpack(&exe).unwrap().is_err());
+
+        let mut bad_backslash = header(Kind::Setup);
+        bad_backslash.files = vec![("clip.exe".into(), 3), ("sub\\a.txt".into(), 2)];
+        let mut exe = image();
+        exe.extend(pack(&bad_backslash, b"exeab"));
+        assert!(unpack(&exe).unwrap().is_err());
+
+        let mut bad_reserved = header(Kind::Setup);
+        bad_reserved.files = vec![("clip.exe".into(), 3), ("assets/CON.txt".into(), 2)];
+        let mut exe = image();
+        exe.extend(pack(&bad_reserved, b"exeab"));
+        assert!(unpack(&exe).unwrap().is_err());
+
+        let mut bad_dup = header(Kind::Setup);
+        bad_dup.files = vec![
+            ("clip.exe".into(), 3),
+            ("assets/A.txt".into(), 1),
+            ("assets/a.txt".into(), 1),
+        ];
+        let mut exe = image();
+        exe.extend(pack(&bad_dup, b"exeab"));
+        assert!(unpack(&exe).unwrap().is_err());
+
+        let mut missing_exe = header(Kind::Setup);
+        missing_exe.files = vec![("assets/a.txt".into(), 5)];
+        let mut exe = image();
+        exe.extend(pack(&missing_exe, b"exeab"));
+        assert!(unpack(&exe).unwrap().is_err());
+
+        // pe signature directory extending past file end must be ignored
+        let mut bad_sig = image();
+        let entry = security_entry(&bad_sig).unwrap();
+        let len_u32 = bad_sig.len() as u32;
+        bad_sig[entry..entry + 4].copy_from_slice(&(len_u32 - 8).to_le_bytes());
+        bad_sig[entry + 4..entry + 8].copy_from_slice(&64_u32.to_le_bytes());
+        assert_eq!(signature_start(&bad_sig), None);
+
+        // shortcut description collapses newlines/control chars and caps utf-16 units cleanly
+        assert_eq!(shortcut_description(Some("  \r\n\t  ")), None);
+        assert_eq!(
+            shortcut_description(Some("Line 1\r\n\tLine 2\x07")),
+            Some("Line 1 Line 2".to_string())
+        );
+        let long = format!("{}😀", "a".repeat(255));
+        let capped = shortcut_description(Some(&long)).unwrap();
+        assert_eq!(capped.len(), 255);
+        assert!(capped.encode_utf16().count() <= MAX_SHORTCUT_DESC_UTF16);
     }
 }

@@ -24,7 +24,8 @@ use winit::window::{
 
 type WindowSurface = Surface<OwnedDisplayHandle, Rc<Window>>;
 
-const MAX_SOFTWARE_BUFFER_AGE: usize = 3;
+const MAX_SOFTWARE_BUFFER_AGE: usize = 4;
+const MAX_COMPOSITOR_DAMAGE_RECTS: usize = 16;
 
 #[derive(Clone, Debug)]
 struct PresentedFrameRecord {
@@ -81,7 +82,7 @@ impl SoftwareSurfaceState {
         false
     }
 
-    // computes (buffer copy spans, compositor damage rects) for single, double, or triple buffering
+    // computes (buffer copy spans, compositor damage rects) for single through quadruple buffering
     fn plan_damage(
         &self,
         revision_id: u64,
@@ -102,7 +103,11 @@ impl SoftwareSurfaceState {
                     && self.history.back().is_some_and(|last| last.id == *base) =>
             {
                 let expanded = expand_canvas_edge_damage(boxes, canvas, size);
-                coalesce_damage_boxes(&expanded, size)
+                cap_damage_rects(
+                    coalesce_damage_boxes(&expanded, size),
+                    MAX_COMPOSITOR_DAMAGE_RECTS,
+                    size,
+                )
             }
             _ => {
                 let whole = full();
@@ -123,7 +128,11 @@ impl SoftwareSurfaceState {
         for record in self.history.iter().skip(start) {
             combined.extend_from_slice(&record.boxes);
         }
-        let copy_boxes = coalesce_damage_boxes(&combined, size);
+        let copy_boxes = cap_damage_rects(
+            coalesce_damage_boxes(&combined, size),
+            MAX_COMPOSITOR_DAMAGE_RECTS,
+            size,
+        );
         (copy_boxes, present_boxes)
     }
 
@@ -3250,6 +3259,49 @@ fn coalesce_damage_boxes(boxes: &[[u32; 4]], size: (u32, u32)) -> Vec<[u32; 4]> 
     merged
 }
 
+// bounds fragmented damage lists for wayland damage_buffer and x11 shm by merging minimal-growth pairs
+fn cap_damage_rects(mut boxes: Vec<[u32; 4]>, max_rects: usize, size: (u32, u32)) -> Vec<[u32; 4]> {
+    let limit = max_rects.max(1);
+    if boxes.len() <= limit {
+        return boxes;
+    }
+    let area = |[l, t, r, b]: [u32; 4]| u64::from(r - l) * u64::from(b - t);
+    while boxes.len() > limit {
+        let mut best: Option<(u64, u64, usize, usize, [u32; 4])> = None;
+        for i in 0..boxes.len() {
+            let a = boxes[i];
+            let area_a = area(a);
+            for (j, &b) in boxes.iter().enumerate().skip(i + 1) {
+                let union = [
+                    a[0].min(b[0]),
+                    a[1].min(b[1]),
+                    a[2].max(b[2]),
+                    a[3].max(b[3]),
+                ];
+                let union_area = area(union);
+                let waste = union_area.saturating_sub(area_a + area(b));
+                let better = match best {
+                    None => true,
+                    Some((best_waste, best_area, _, _, _)) => {
+                        waste < best_waste || (waste == best_waste && union_area < best_area)
+                    }
+                };
+                if better {
+                    best = Some((waste, union_area, i, j, union));
+                }
+            }
+        }
+        let Some((_, _, i, j, union)) = best else {
+            break;
+        };
+        boxes[i] = union;
+        boxes.swap_remove(j);
+        boxes = coalesce_damage_boxes(&boxes, size);
+    }
+    boxes.sort_unstable_by_key(|rect| (rect[1], rect[0]));
+    boxes
+}
+
 #[inline]
 fn rgba_to_xrgb_scalar(src: &[u8], dst: &mut [u32]) {
     #[cfg(target_endian = "little")]
@@ -4713,5 +4765,155 @@ mod geometry_tests {
             assert_eq!(px(170, 150), [0x1e, 0x96, 0x3c]);
             assert_eq!(px(100, 100), [0xff, 0xff, 0xff]);
         }
+    }
+
+    #[test]
+    fn wayland_and_x11_multi_buffer_ring_damage_replay_matches_full_render_bit_for_bit() {
+        use crate::css::Color;
+        use crate::host::Frame;
+        use crate::layout::Size;
+        use crate::paint::Canvas;
+        use std::sync::Arc;
+
+        let surface = (128u32, 96u32);
+        let bg = Color::opaque(240, 240, 240);
+
+        // sequence of updates exercising disjoint, overlapping, multi-rect, and offscreen damage
+        let steps: Vec<(Vec<[u32; 4]>, Color)> = vec![
+            (vec![[0, 0, 128, 96]], bg),
+            (vec![[8, 8, 28, 28]], Color::opaque(220, 40, 40)),
+            (vec![[80, 10, 110, 34]], Color::opaque(40, 180, 60)),
+            (
+                vec![[12, 48, 40, 72], [90, 60, 120, 88]],
+                Color::opaque(50, 90, 230),
+            ),
+            (vec![[20, 20, 90, 50]], Color::opaque(200, 150, 30)),
+            // offscreen-only damage must skip swap without breaking ring history
+            (vec![[140, 100, 160, 120]], Color::opaque(10, 10, 10)),
+            (vec![[0, 0, 16, 16]], Color::opaque(180, 40, 180)),
+            (vec![[104, 74, 128, 96]], Color::opaque(30, 200, 200)),
+            (vec![[40, 40, 84, 70]], Color::opaque(90, 210, 90)),
+        ];
+
+        for ring_len in [2usize, 3, 4] {
+            let mut state = super::SoftwareSurfaceState::default();
+            let mut slots: Vec<(Vec<u32>, Option<u64>)> =
+                vec![(vec![0u32; (surface.0 * surface.1) as usize], None); ring_len];
+            let mut slot_idx = 0usize;
+            let mut overlays: Vec<([f32; 4], Color)> = Vec::new();
+            let mut rev = 1u64;
+            let mut present_count = 0u64;
+
+            for (step_i, (rects, color)) in steps.iter().enumerate() {
+                if step_i > 0 {
+                    for &[l, t, r, b] in rects {
+                        if l < surface.0 && t < surface.1 {
+                            overlays.push((
+                                [
+                                    l as f32,
+                                    t as f32,
+                                    r.min(surface.0) as f32,
+                                    b.min(surface.1) as f32,
+                                ],
+                                *color,
+                            ));
+                        }
+                    }
+                }
+                let canvas = Canvas::new(surface.0, surface.1, bg).overlaid(&overlays);
+                let frame = Frame {
+                    sequence: rev,
+                    viewport: Size {
+                        width: surface.0 as f32,
+                        height: surface.1 as f32,
+                    },
+                    scale: 1.0,
+                    canvas: Arc::new(canvas),
+                    title: None,
+                    background: [240, 240, 240],
+                    fullscreen: false,
+                    planes: Vec::new(),
+                };
+                let prev_rev = rev;
+                rev += 1;
+                let damage = (step_i > 0).then(|| (prev_rev, rects.clone()));
+
+                if state.skip_offscreen_damage(rev, damage.as_ref(), surface, surface) {
+                    assert_eq!(step_i, 5, "only offscreen step should skip swap");
+                    continue;
+                }
+
+                // also test out-of-range compositor age fallback on the final frame
+                let age: u8 = if step_i + 1 == steps.len() {
+                    255
+                } else {
+                    match slots[slot_idx].1 {
+                        None => 0,
+                        Some(last_present) => {
+                            let delta = present_count.saturating_sub(last_present);
+                            u8::try_from(delta).unwrap_or(255)
+                        }
+                    }
+                };
+                let (copy_boxes, present_boxes) =
+                    state.plan_damage(rev, damage.as_ref(), surface, age, surface);
+                assert!(copy_boxes.len() <= super::MAX_COMPOSITOR_DAMAGE_RECTS);
+                assert!(present_boxes.len() <= super::MAX_COMPOSITOR_DAMAGE_RECTS);
+                for changed in &copy_boxes {
+                    super::present_frame(&frame, surface, *changed, &mut slots[slot_idx].0);
+                }
+                state.record(rev, surface, present_boxes);
+                slots[slot_idx].1 = Some(present_count);
+                present_count += 1;
+
+                // compare incremental backbuffer against a clean full-frame reference render
+                let mut expected = vec![0u32; (surface.0 * surface.1) as usize];
+                super::present_frame(&frame, surface, [0, 0, surface.0, surface.1], &mut expected);
+                assert_eq!(
+                    slots[slot_idx].0, expected,
+                    "ring_len={ring_len} step={step_i} age={age} mismatch"
+                );
+                slot_idx = (slot_idx + 1) % ring_len;
+            }
+        }
+    }
+
+    #[test]
+    fn damage_rect_capping_bounds_fragmented_compositor_rects_and_covers_all_dirty_pixels() {
+        let size = (256u32, 256u32);
+        let mut state = super::SoftwareSurfaceState::default();
+        state.record(1, size, vec![[0, 0, 256, 256]]);
+
+        // 36 disjoint 6x6 cells spaced across the surface exceed the 16-rect compositor cap
+        let mut scattered = Vec::new();
+        for gy in 0..6u32 {
+            for gx in 0..6u32 {
+                let x = gx * 40 + 4;
+                let y = gy * 40 + 4;
+                scattered.push([x, y, x + 6, y + 6]);
+            }
+        }
+        let damage = (1u64, scattered.clone());
+        let (copy_boxes, present_boxes) = state.plan_damage(2, Some(&damage), size, 1, size);
+        assert!(present_boxes.len() <= super::MAX_COMPOSITOR_DAMAGE_RECTS);
+        assert!(copy_boxes.len() <= super::MAX_COMPOSITOR_DAMAGE_RECTS);
+        assert_eq!(copy_boxes, present_boxes);
+
+        for orig in &scattered {
+            assert!(
+                present_boxes.iter().any(|r| {
+                    r[0] <= orig[0] && r[1] <= orig[1] && r[2] >= orig[2] && r[3] >= orig[3]
+                }),
+                "dirty rect {orig:?} was not covered by capped boxes {present_boxes:?}"
+            );
+        }
+        let capped_area: u64 = present_boxes
+            .iter()
+            .map(|r| u64::from(r[2] - r[0]) * u64::from(r[3] - r[1]))
+            .sum();
+        assert!(
+            capped_area < u64::from(size.0) * u64::from(size.1),
+            "capped area {capped_area} should remain smaller than full surface"
+        );
     }
 }

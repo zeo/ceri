@@ -368,12 +368,18 @@ mod speakers {
     type AlsaWritei = unsafe extern "C" fn(*mut c_void, *const c_void, usize) -> isize;
     type AlsaRecover = unsafe extern "C" fn(*mut c_void, c_int, c_int) -> c_int;
     type AlsaFormatValue = unsafe extern "C" fn(*const c_char) -> c_int;
+    type AlsaDeviceNameHint =
+        unsafe extern "C" fn(c_int, *const c_char, *mut *mut *mut c_void) -> c_int;
+    type AlsaDeviceNameGetHint = unsafe extern "C" fn(*const c_void, *const c_char) -> *mut c_char;
+    type AlsaDeviceNameFreeHint = unsafe extern "C" fn(*mut *mut c_void) -> c_int;
 
     const MAX_ALSA_RECOVERIES: usize = 8;
+    const MAX_ALSA_CANDIDATES: usize = 12;
 
     unsafe extern "C" {
         fn dlopen(name: *const c_char, flags: c_int) -> *mut c_void;
         fn dlsym(library: *mut c_void, name: *const c_char) -> *mut c_void;
+        fn free(ptr: *mut c_void);
     }
 
     // libpulse-simple, loaded at first use so a system without it still runs, silently;
@@ -393,6 +399,9 @@ mod speakers {
         set_params: AlsaSetParams,
         writei: AlsaWritei,
         recover: AlsaRecover,
+        pub(super) device_name_hint: Option<AlsaDeviceNameHint>,
+        pub(super) device_name_get_hint: Option<AlsaDeviceNameGetHint>,
+        pub(super) device_name_free_hint: Option<AlsaDeviceNameFreeHint>,
         pub(super) float_le: c_int,
     }
 
@@ -462,6 +471,12 @@ mod speakers {
                     recover: std::mem::transmute::<*mut c_void, AlsaRecover>(symbol(
                         c"snd_pcm_recover",
                     )?),
+                    device_name_hint: symbol(c"snd_device_name_hint")
+                        .map(|sym| std::mem::transmute::<*mut c_void, AlsaDeviceNameHint>(sym)),
+                    device_name_get_hint: symbol(c"snd_device_name_get_hint")
+                        .map(|sym| std::mem::transmute::<*mut c_void, AlsaDeviceNameGetHint>(sym)),
+                    device_name_free_hint: symbol(c"snd_device_name_free_hint")
+                        .map(|sym| std::mem::transmute::<*mut c_void, AlsaDeviceNameFreeHint>(sym)),
                     float_le,
                 })
             }
@@ -576,6 +591,96 @@ mod speakers {
         true
     }
 
+    // queries alsa pcm device hints and keeps output-capable playback device names
+    pub(super) fn enumerate_alsa_playback_devices() -> Vec<String> {
+        let Some(alsa) = alsa() else {
+            return Vec::new();
+        };
+        let (Some(get_hints), Some(read_hint), Some(free_hints)) = (
+            alsa.device_name_hint,
+            alsa.device_name_get_hint,
+            alsa.device_name_free_hint,
+        ) else {
+            return Vec::new();
+        };
+        let mut hints: *mut *mut c_void = std::ptr::null_mut();
+        // safety: snd_device_name_hint allocates a null-terminated hint array freed below
+        if unsafe { get_hints(-1, c"pcm".as_ptr(), &mut hints) } < 0 || hints.is_null() {
+            return Vec::new();
+        }
+        let mut devices = Vec::new();
+        // safety: hints is null-terminated and each string returned by read_hint is freed via libc free
+        unsafe {
+            let mut cursor = hints;
+            while !(*cursor).is_null() {
+                let ioid_ptr = read_hint(*cursor, c"IOID".as_ptr());
+                let playback_capable = if ioid_ptr.is_null() {
+                    true
+                } else {
+                    let ioid = std::ffi::CStr::from_ptr(ioid_ptr).to_bytes();
+                    let ok = ioid != b"Input";
+                    free(ioid_ptr.cast());
+                    ok
+                };
+                if playback_capable {
+                    let name_ptr = read_hint(*cursor, c"NAME".as_ptr());
+                    if !name_ptr.is_null() {
+                        if let Ok(name) = std::ffi::CStr::from_ptr(name_ptr).to_str() {
+                            let trimmed = name.trim();
+                            if !trimmed.is_empty()
+                                && !trimmed.eq_ignore_ascii_case("null")
+                                && !trimmed.eq_ignore_ascii_case("discard")
+                                && !devices.iter().any(|existing| existing == trimmed)
+                            {
+                                devices.push(trimmed.to_string());
+                            }
+                        }
+                        free(name_ptr.cast());
+                    }
+                }
+                cursor = cursor.add(1);
+            }
+            let _ = free_hints(hints);
+        }
+        devices
+    }
+
+    // prioritizes desktop mixers before enumerated alsa pcms and skips silent/invalid sinks
+    pub(super) fn select_alsa_candidates(enumerated: &[String]) -> Vec<String> {
+        let mut out = Vec::with_capacity(MAX_ALSA_CANDIDATES);
+        for preferred in ["default", "pipewire", "pulse", "sysdefault"] {
+            out.push(preferred.to_string());
+        }
+        for name in enumerated {
+            if out.len() >= MAX_ALSA_CANDIDATES {
+                break;
+            }
+            let trimmed = name.trim();
+            if trimmed.is_empty()
+                || trimmed.bytes().any(|b| b == 0)
+                || trimmed.eq_ignore_ascii_case("null")
+                || trimmed.eq_ignore_ascii_case("discard")
+                || out.iter().any(|existing| existing == trimmed)
+            {
+                continue;
+            }
+            out.push(trimmed.to_string());
+        }
+        out
+    }
+
+    pub(super) fn open_alsa_from_candidates<H>(
+        candidates: &[String],
+        mut try_open: impl FnMut(&str) -> Option<H>,
+    ) -> Option<(String, H)> {
+        for candidate in candidates {
+            if let Some(handle) = try_open(candidate) {
+                return Some((candidate.clone(), handle));
+            }
+        }
+        None
+    }
+
     struct AlsaStream {
         alsa: &'static Alsa,
         handle: *mut c_void,
@@ -584,28 +689,34 @@ mod speakers {
     impl AlsaStream {
         fn open(rate: u32) -> Option<Self> {
             let alsa = alsa()?;
-            let mut handle = std::ptr::null_mut();
-            // safety: handle receives an owned snd_pcm_t on success and is closed on failure or Drop
-            unsafe {
-                if (alsa.open)(&mut handle, c"default".as_ptr(), SND_PCM_STREAM_PLAYBACK, 0) < 0
-                    || handle.is_null()
-                {
-                    return None;
+            let enumerated = enumerate_alsa_playback_devices();
+            let candidates = select_alsa_candidates(&enumerated);
+            let (_, handle) = open_alsa_from_candidates(&candidates, |device| {
+                let c_name = std::ffi::CString::new(device).ok()?;
+                let mut handle = std::ptr::null_mut();
+                // safety: handle receives an owned snd_pcm_t on success and is closed on failure or Drop
+                unsafe {
+                    if (alsa.open)(&mut handle, c_name.as_ptr(), SND_PCM_STREAM_PLAYBACK, 0) < 0
+                        || handle.is_null()
+                    {
+                        return None;
+                    }
+                    let configured = (alsa.set_params)(
+                        handle,
+                        alsa.float_le,
+                        SND_PCM_ACCESS_RW_INTERLEAVED,
+                        2,
+                        rate,
+                        1,
+                        ALSA_LATENCY_US,
+                    );
+                    if configured < 0 {
+                        (alsa.close)(handle);
+                        return None;
+                    }
                 }
-                let configured = (alsa.set_params)(
-                    handle,
-                    alsa.float_le,
-                    SND_PCM_ACCESS_RW_INTERLEAVED,
-                    2,
-                    rate,
-                    1,
-                    ALSA_LATENCY_US,
-                );
-                if configured < 0 {
-                    (alsa.close)(handle);
-                    return None;
-                }
-            }
+                Some(handle)
+            })?;
             Some(Self { alsa, handle })
         }
 
@@ -798,5 +909,75 @@ mod tests {
         assert!(!alsa_write_loop(480, |_, _| -19, |_| -19, || false));
         assert!(!alsa_write_loop(480, |_, _| 0, |_| 0, || false));
         assert!(!alsa_write_loop(480, |_, _| 480, |_| 0, || true));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn alsa_device_enumeration_and_candidate_fallback_selection() {
+        use super::speakers::{
+            alsa, enumerate_alsa_playback_devices, open_alsa_from_candidates,
+            select_alsa_candidates,
+        };
+
+        let api = alsa().expect("libasound.so.2 should load on linux");
+        assert!(api.device_name_hint.is_some());
+        assert!(api.device_name_get_hint.is_some());
+        assert!(api.device_name_free_hint.is_some());
+
+        // live hint query must never panic and must omit null/discard/empty entries
+        let live = enumerate_alsa_playback_devices();
+        for name in &live {
+            assert!(!name.is_empty());
+            assert!(!name.eq_ignore_ascii_case("null"));
+            assert!(!name.eq_ignore_ascii_case("discard"));
+        }
+
+        let mock_enum: Vec<String> = vec![
+            "".into(),
+            "null".into(),
+            "DISCARD".into(),
+            "bad\0name".into(),
+            "pulse".into(),
+            "plughw:CARD=PCH,DEV=0".into(),
+            "plughw:CARD=PCH,DEV=0".into(),
+            "hw:CARD=USB,DEV=0".into(),
+            "dmix:0".into(),
+            "extra1".into(),
+            "extra2".into(),
+            "extra3".into(),
+            "extra4".into(),
+            "extra5".into(),
+            "extra6".into(),
+            "extra7".into(),
+        ];
+        let candidates = select_alsa_candidates(&mock_enum);
+        assert_eq!(candidates.len(), 12);
+        assert_eq!(
+            &candidates[..6],
+            &[
+                "default",
+                "pipewire",
+                "pulse",
+                "sysdefault",
+                "plughw:CARD=PCH,DEV=0",
+                "hw:CARD=USB,DEV=0"
+            ]
+        );
+        assert!(!candidates.iter().any(|c| c == "null" || c == "DISCARD"));
+
+        // multi-device fallback skips failing sinks and selects the first working playback device
+        let mut tried = Vec::new();
+        let selected = open_alsa_from_candidates(&candidates, |name| {
+            tried.push(name.to_string());
+            (name == "hw:CARD=USB,DEV=0").then_some(42u32)
+        });
+        assert_eq!(selected, Some(("hw:CARD=USB,DEV=0".to_string(), 42)));
+        assert_eq!(tried.len(), 6);
+
+        // when every candidate fails, fallback returns None so play() uses wall-clock pacing
+        assert_eq!(
+            open_alsa_from_candidates::<u32>(&candidates, |_| None),
+            None
+        );
     }
 }

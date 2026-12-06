@@ -5,11 +5,15 @@
 
 use super::{Project, app_files};
 use ceri_engine::gzip;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+const MAX_USTAR_MTIME: u64 = 0o77_777_777_777;
+const MAX_AR_SIZE: usize = 9_999_999_999;
+const MAX_ICON_DIM: u32 = 4096;
 
 // winit loads these for x11 and wayland windows, whichever the session has
 const DEPENDS: &str = "libgcc-s1, libxkbcommon0, libxkbcommon-x11-0, libx11-6, libx11-xcb1, \
@@ -31,8 +35,20 @@ pub(super) fn write(
     app: &Path,
     output: &Path,
 ) -> Result<PathBuf, Box<dyn Error>> {
+    let mtime = resolve_mtime(std::env::var("SOURCE_DATE_EPOCH").ok().as_deref())?;
+    write_with_mtime(project, app, output, mtime)
+}
+
+fn write_with_mtime(
+    project: &Project,
+    app: &Path,
+    output: &Path,
+    mtime: u64,
+) -> Result<PathBuf, Box<dyn Error>> {
+    let mtime = mtime.min(MAX_USTAR_MTIME);
     let package = package_name(&project.binary)?;
     let version = debian_version(&project.version);
+    check_debian_version(&version)?;
     let architecture = match std::env::consts::ARCH {
         "x86_64" => "amd64",
         "aarch64" => "arm64",
@@ -40,24 +56,21 @@ pub(super) fn write(
         "arm" => "armhf",
         other => other,
     };
-    let mtime = std::env::var("SOURCE_DATE_EPOCH")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or_else(|| {
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |since| since.as_secs())
-        });
 
     let mut data = BTreeMap::new();
     let lib = format!("usr/lib/{package}");
     let mut glibc = None;
+    let mut found_main_binary = false;
     for (relative, path) in app_files(app)? {
         let bytes = std::fs::read(&path)?;
         // windows mounts and some checkouts mark every file executable, so only programs keep it
+        // while the main app binary is always shipped 0o755 regardless of staging umask
+        let is_main = relative == project.binary;
         let program = bytes.starts_with(b"\x7fELF") || bytes.starts_with(b"#!");
-        let executable = program && std::fs::metadata(&path)?.permissions().mode() & 0o111 != 0;
-        if relative == project.binary {
+        let executable =
+            is_main || (program && std::fs::metadata(&path)?.permissions().mode() & 0o111 != 0);
+        if is_main {
+            found_main_binary = true;
             glibc = needed_glibc(&bytes);
         }
         add(
@@ -65,6 +78,9 @@ pub(super) fn write(
             &format!("{lib}/{relative}"),
             Node::File { bytes, executable },
         );
+    }
+    if !found_main_binary {
+        return Err(format!("debian bundle is missing main binary {}", project.binary).into());
     }
     add(
         &mut data,
@@ -79,20 +95,43 @@ pub(super) fn write(
             executable: false,
         },
     );
+    let mut seen_icons = BTreeSet::new();
     for icon in &project.icons {
         let bytes = std::fs::read(icon)?;
-        let size = match icon.extension().and_then(|extension| extension.to_str()) {
-            Some("png") => png_size(&bytes)
-                .map(|(width, height)| format!("{width}x{height}"))
-                .ok_or_else(|| format!("{} is not a png", icon.display()))?,
-            Some("svg") => "scalable".to_owned(),
+        let ext = icon
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .map(str::to_ascii_lowercase);
+        let (size, normalized_ext) = match ext.as_deref() {
+            Some("png") => {
+                let (width, height) = png_size(&bytes).ok_or_else(|| {
+                    format!(
+                        "{} is not a valid png icon (1..={MAX_ICON_DIM})",
+                        icon.display()
+                    )
+                })?;
+                (format!("{width}x{height}"), "png")
+            }
+            Some("svg") => {
+                if !is_valid_svg(&bytes) {
+                    return Err(format!("{} is not a valid svg icon", icon.display()).into());
+                }
+                ("scalable".to_owned(), "svg")
+            }
             _ => continue,
         };
-        let extension = icon.extension().unwrap().to_string_lossy();
+        let slot = format!("{size}/{normalized_ext}");
+        if !seen_icons.insert(slot) {
+            return Err(format!(
+                "duplicate icon size {size} ({normalized_ext}) at {}",
+                icon.display()
+            )
+            .into());
+        }
         add(
             &mut data,
             &format!(
-                "usr/share/icons/hicolor/{size}/apps/{}.{extension}",
+                "usr/share/icons/hicolor/{size}/apps/{}.{normalized_ext}",
                 project.identifier
             ),
             Node::File {
@@ -113,18 +152,24 @@ pub(super) fn write(
         Some((major, minor)) => format!("libc6 (>= {major}.{minor}), {DEPENDS}"),
         None => format!("libc6, {DEPENDS}"),
     };
-    let maintainer = project
+    let maintainer_raw = project
         .authors
         .first()
         .or(project.publisher.as_ref())
         .unwrap_or(&project.name);
-    let description = project
-        .description
-        .as_deref()
-        .unwrap_or(&project.name)
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let maintainer = sanitize_control_field(maintainer_raw);
+    let maintainer = if maintainer.is_empty() {
+        sanitize_control_field(&project.name)
+    } else {
+        maintainer
+    };
+    let description_raw = project.description.as_deref().unwrap_or(&project.name);
+    let description = sanitize_control_field(description_raw);
+    let description = if description.is_empty() {
+        sanitize_control_field(&project.name)
+    } else {
+        description
+    };
     let control = format!(
         "Package: {package}\nVersion: {version}\nArchitecture: {architecture}\n\
          Maintainer: {maintainer}\nInstalled-Size: {installed}\nDepends: {depends}\n\
@@ -147,8 +192,60 @@ pub(super) fn write(
         ("data.tar.gz", gzip(&tar(&data, mtime)?)),
     ];
     let deb = output.join(format!("{package}_{version}_{architecture}.deb"));
-    std::fs::write(&deb, ar(&members, mtime))?;
+    std::fs::write(&deb, ar(&members, mtime)?)?;
     Ok(deb)
+}
+
+fn resolve_mtime(raw_epoch: Option<&str>) -> Result<u64, String> {
+    if let Some(value) = raw_epoch {
+        let parsed = value
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| format!("invalid SOURCE_DATE_EPOCH value {value:?}"))?;
+        if parsed > MAX_USTAR_MTIME {
+            return Err(format!(
+                "SOURCE_DATE_EPOCH {parsed} exceeds ustar 11-digit octal limit"
+            ));
+        }
+        return Ok(parsed);
+    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    Ok(now.min(MAX_USTAR_MTIME))
+}
+
+fn sanitize_control_field(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn check_debian_version(version: &str) -> Result<(), String> {
+    let valid = !version.is_empty()
+        && version
+            .bytes()
+            .next()
+            .is_some_and(|first| first.is_ascii_digit())
+        && version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'-' | b'~' | b':'));
+    match valid {
+        true => Ok(()),
+        false => Err(format!("invalid debian version {version:?}")),
+    }
+}
+
+fn is_valid_svg(bytes: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let lower = text.to_ascii_lowercase();
+    lower.contains("<svg")
 }
 
 // a node and every directory above it, keyed so that a directory sorts before what it holds
@@ -216,22 +313,59 @@ fn png_size(png: &[u8]) -> Option<(u32, u32)> {
         return None;
     }
     let word = |at: usize| u32::from_be_bytes(png[at..at + 4].try_into().unwrap());
-    png.get(16..24).map(|_| (word(16), word(20)))
+    let (w, h) = png.get(16..24).map(|_| (word(16), word(20)))?;
+    ((1..=MAX_ICON_DIM).contains(&w) && (1..=MAX_ICON_DIM).contains(&h)).then_some((w, h))
+}
+
+fn quote_exec_arg(value: &str) -> String {
+    let needs_quote = value
+        .chars()
+        .any(|c| c.is_whitespace() || "\"'`$\\><~|&;()*?#".contains(c));
+    if !needs_quote {
+        return value.to_string();
+    }
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        if matches!(ch, '"' | '`' | '$' | '\\') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('"');
+    out
 }
 
 fn desktop_entry(project: &Project) -> String {
     let mut entry = format!(
-        "[Desktop Entry]\nType=Application\nName={}\n",
+        "[Desktop Entry]\nVersion=1.0\nType=Application\nName={}\n",
         escape(&project.name)
     );
     if let Some(description) = &project.description {
-        let line = description.split_whitespace().collect::<Vec<_>>().join(" ");
-        entry.push_str(&format!("Comment={}\n", escape(&line)));
+        let line = sanitize_control_field(description);
+        if !line.is_empty() {
+            entry.push_str(&format!("Comment={}\n", escape(&line)));
+        }
+    }
+    let exec = quote_exec_arg(&project.binary);
+    if project.mime_types.is_empty() {
+        entry.push_str(&format!("Exec={exec}\n"));
+    } else {
+        entry.push_str(&format!("Exec={exec} %U\n"));
     }
     entry.push_str(&format!(
-        "Exec={}\nIcon={}\nTerminal=false\nStartupWMClass={}\n",
-        project.binary, project.identifier, project.identifier
+        "Icon={}\nTerminal=false\nStartupNotify=true\nStartupWMClass={}\n",
+        project.identifier, project.identifier
     ));
+    let categories = if project.categories.is_empty() {
+        "Utility;".to_string()
+    } else {
+        format!("{};", project.categories.join(";"))
+    };
+    entry.push_str(&format!("Categories={categories}\n"));
+    if !project.mime_types.is_empty() {
+        entry.push_str(&format!("MimeType={};\n", project.mime_types.join(";")));
+    }
     entry
 }
 
@@ -239,6 +373,7 @@ fn desktop_entry(project: &Project) -> String {
 fn escape(value: &str) -> String {
     value
         .replace('\\', "\\\\")
+        .replace('\r', "\\r")
         .replace('\n', "\\n")
         .replace('\t', "\\t")
 }
@@ -303,9 +438,21 @@ fn octal(field: &mut [u8], value: u64) {
     field[..text.len()].copy_from_slice(text.as_bytes());
 }
 
-fn ar(members: &[(&str, Vec<u8>)], mtime: u64) -> Vec<u8> {
+fn ar(members: &[(&str, Vec<u8>)], mtime: u64) -> Result<Vec<u8>, String> {
+    if mtime > 999_999_999_999 {
+        return Err(format!("ar mtime {mtime} exceeds 12 decimal digits"));
+    }
     let mut archive = b"!<arch>\n".to_vec();
     for (name, data) in members {
+        if name.is_empty() || name.len() > 16 || name.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err(format!("invalid ar member name {name:?}"));
+        }
+        if data.len() > MAX_AR_SIZE {
+            return Err(format!(
+                "ar member {name} size {} exceeds limit {MAX_AR_SIZE}",
+                data.len()
+            ));
+        }
         archive.extend(
             format!(
                 "{name:<16}{mtime:<12}0     0     100644  {:<10}`\n",
@@ -318,7 +465,7 @@ fn ar(members: &[(&str, Vec<u8>)], mtime: u64) -> Vec<u8> {
             archive.push(b'\n');
         }
     }
-    archive
+    Ok(archive)
 }
 
 #[cfg(test)]
@@ -393,10 +540,237 @@ mod tests {
 
     #[test]
     fn ar_members_are_padded_to_even_offsets() {
-        let archive = ar(&[("debian-binary", b"2.0\n".to_vec()), ("x", vec![1])], 7);
+        let archive = ar(&[("debian-binary", b"2.0\n".to_vec()), ("x", vec![1])], 7).unwrap();
         assert!(archive.starts_with(
             b"!<arch>\ndebian-binary   7           0     0     100644  4         `\n2.0\n"
         ));
         assert_eq!(archive.len(), 8 + 60 + 4 + 60 + 2);
+        assert!(ar(&[("name-exceeding-16b", vec![1])], 0).is_err());
+    }
+
+    #[test]
+    fn deb_package_is_reproducible_with_strict_permissions_desktop_mime_and_control_sanitization() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("ceri-deb-repro-{}-{nonce}", std::process::id()));
+        let app = root.join("app");
+        let out1 = root.join("out1");
+        let out2 = root.join("out2");
+        std::fs::create_dir_all(app.join("assets")).unwrap();
+        std::fs::create_dir_all(&out1).unwrap();
+        std::fs::create_dir_all(&out2).unwrap();
+
+        // binary staged with 0o644 must still land 0o755 in data.tar.gz
+        let bin_path = app.join("demo_app");
+        std::fs::write(&bin_path, b"\x7fELF\0GLIBC_2.31\0payload").unwrap();
+        std::fs::set_permissions(&bin_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        // non-executable resource staged with 0o755 must be stripped to 0o644
+        let asset_path = app.join("assets/note.txt");
+        std::fs::write(&asset_path, b"hello").unwrap();
+        std::fs::set_permissions(&asset_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let png_icon = root.join("icon16.png");
+        let rgba = [10u8, 20, 30, 255].repeat(16 * 16);
+        std::fs::write(&png_icon, ceri_engine::png_from_rgba(16, 16, &rgba)).unwrap();
+
+        let svg_icon = root.join("icon.svg");
+        std::fs::write(
+            &svg_icon,
+            b"<svg xmlns='http://www.w3.org/2000/svg' width='16' height='16'></svg>",
+        )
+        .unwrap();
+
+        let project = Project {
+            manifest: root.join("Cargo.toml"),
+            target_directory: root.join("target"),
+            identifier: "dev.ceri.demo".into(),
+            name: "Demo App".into(),
+            version: "1.2.3-beta.1".into(),
+            description: Some("First line\nInjected: bad\r\nSecond line".into()),
+            authors: vec!["Alice\nPriority: required <a@example.test>".into()],
+            publisher: None,
+            binary: "demo_app".into(),
+            icons: vec![png_icon.clone(), svg_icon.clone()],
+            resources: Vec::new(),
+            sign_command: Vec::new(),
+            mime_types: vec!["text/plain".into(), "application/vnd.ceri+json".into()],
+            categories: vec!["Utility".into(), "Development".into()],
+        };
+
+        let mtime = 1_700_000_000u64;
+        let deb1 = write_with_mtime(&project, &app, &out1, mtime).expect("first deb build");
+        let deb2 = write_with_mtime(&project, &app, &out2, mtime).expect("second deb build");
+        let bytes1 = std::fs::read(&deb1).unwrap();
+        let bytes2 = std::fs::read(&deb2).unwrap();
+        assert_eq!(bytes1, bytes2, "deb output must be bit-exact reproducible");
+
+        // parse ar archive members
+        assert!(bytes1.starts_with(b"!<arch>\n"));
+        let mut cursor = 8usize;
+        let mut ar_members: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        while cursor < bytes1.len() {
+            let hdr = &bytes1[cursor..cursor + 60];
+            assert_eq!(&hdr[58..60], b"`\n");
+            let name = std::str::from_utf8(&hdr[0..16]).unwrap().trim().to_string();
+            let member_mtime: u64 = std::str::from_utf8(&hdr[16..28])
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            assert_eq!(member_mtime, mtime);
+            let size: usize = std::str::from_utf8(&hdr[48..58])
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            cursor += 60;
+            ar_members.insert(name, bytes1[cursor..cursor + size].to_vec());
+            cursor += size + (size % 2);
+        }
+        assert_eq!(ar_members.get("debian-binary").unwrap(), b"2.0\n");
+
+        let gunzip = |gz: &[u8]| -> Vec<u8> {
+            // gzip header carries deterministic zero mtime and unix os byte
+            assert_eq!(&gz[..10], &[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3]);
+            let mut child = Command::new("gzip")
+                .args(["-dc"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("gzip binary available on linux");
+            child.stdin.take().unwrap().write_all(gz).unwrap();
+            let output = child.wait_with_output().unwrap();
+            assert!(output.status.success(), "gzip -dc failed");
+            output.stdout
+        };
+
+        let parse_tar = |tar_bytes: &[u8]| -> BTreeMap<String, (u8, u32, u64, String, Vec<u8>)> {
+            let mut entries = BTreeMap::new();
+            let mut off = 0usize;
+            while off + 512 <= tar_bytes.len() {
+                let hdr = &tar_bytes[off..off + 512];
+                if hdr.iter().all(|&b| b == 0) {
+                    break;
+                }
+                let name = std::str::from_utf8(&hdr[0..100])
+                    .unwrap()
+                    .trim_end_matches('\0');
+                let prefix = std::str::from_utf8(&hdr[345..500])
+                    .unwrap()
+                    .trim_end_matches('\0');
+                let full_path = if prefix.is_empty() {
+                    name.to_string()
+                } else {
+                    format!("{prefix}/{name}")
+                };
+                let mode = u32::from_str_radix(
+                    std::str::from_utf8(&hdr[100..108])
+                        .unwrap()
+                        .trim_end_matches('\0')
+                        .trim(),
+                    8,
+                )
+                .unwrap();
+                let size = usize::from_str_radix(
+                    std::str::from_utf8(&hdr[124..136])
+                        .unwrap()
+                        .trim_end_matches('\0')
+                        .trim(),
+                    8,
+                )
+                .unwrap();
+                let entry_mtime = u64::from_str_radix(
+                    std::str::from_utf8(&hdr[136..148])
+                        .unwrap()
+                        .trim_end_matches('\0')
+                        .trim(),
+                    8,
+                )
+                .unwrap();
+                let kind = hdr[156];
+                let link = std::str::from_utf8(&hdr[157..257])
+                    .unwrap()
+                    .trim_end_matches('\0')
+                    .to_string();
+                assert_eq!(&hdr[265..269], b"root");
+                assert_eq!(&hdr[297..301], b"root");
+                off += 512;
+                let data = tar_bytes[off..off + size].to_vec();
+                off += size.next_multiple_of(512);
+                entries.insert(full_path, (kind, mode, entry_mtime, link, data));
+            }
+            entries
+        };
+
+        let control_entries = parse_tar(&gunzip(ar_members.get("control.tar.gz").unwrap()));
+        let (_, ctrl_mode, ctrl_mtime, _, ctrl_bytes) = control_entries.get("./control").unwrap();
+        assert_eq!(*ctrl_mode, 0o644);
+        assert_eq!(*ctrl_mtime, mtime);
+        let control_text = std::str::from_utf8(ctrl_bytes).unwrap();
+        assert!(control_text.contains("Package: demo-app\n"));
+        assert!(control_text.contains("Version: 1.2.3~beta.1\n"));
+        assert!(control_text.contains("Depends: libc6 (>= 2.31), "));
+        assert!(control_text.contains("Maintainer: Alice Priority: required <a@example.test>\n"));
+        assert!(control_text.contains("Description: First line Injected: bad Second line\n"));
+        assert!(!control_text.contains("\nPriority: required"));
+        assert!(!control_text.contains("\nInjected:"));
+
+        let data_entries = parse_tar(&gunzip(ar_members.get("data.tar.gz").unwrap()));
+        assert_eq!(
+            data_entries.get("./usr/lib/demo-app/demo_app").unwrap().1,
+            0o755
+        );
+        assert_eq!(
+            data_entries
+                .get("./usr/lib/demo-app/assets/note.txt")
+                .unwrap()
+                .1,
+            0o644
+        );
+        let link_entry = data_entries.get("./usr/bin/demo_app").unwrap();
+        assert_eq!(link_entry.0, b'2');
+        assert_eq!(link_entry.3, "../lib/demo-app/demo_app");
+        let desktop_entry_node = data_entries
+            .get("./usr/share/applications/dev.ceri.demo.desktop")
+            .unwrap();
+        assert_eq!(desktop_entry_node.1, 0o644);
+        let desktop_text = std::str::from_utf8(&desktop_entry_node.4).unwrap();
+        assert!(desktop_text.contains("Version=1.0\n"));
+        assert!(desktop_text.contains("Exec=demo_app %U\n"));
+        assert!(desktop_text.contains("StartupNotify=true\n"));
+        assert!(desktop_text.contains("Categories=Utility;Development;\n"));
+        assert!(desktop_text.contains("MimeType=text/plain;application/vnd.ceri+json;\n"));
+        assert_eq!(
+            data_entries
+                .get("./usr/share/icons/hicolor/16x16/apps/dev.ceri.demo.png")
+                .unwrap()
+                .1,
+            0o644
+        );
+        assert_eq!(
+            data_entries
+                .get("./usr/share/icons/hicolor/scalable/apps/dev.ceri.demo.svg")
+                .unwrap()
+                .1,
+            0o644
+        );
+
+        // malformed SOURCE_DATE_EPOCH and duplicate icon dimensions are rejected
+        assert!(resolve_mtime(Some("not-a-number")).is_err());
+        assert!(resolve_mtime(Some("999999999999999")).is_err());
+        let dup_project = Project {
+            icons: vec![png_icon.clone(), png_icon],
+            ..project
+        };
+        assert!(write_with_mtime(&dup_project, &app, &root.join("out3"), mtime).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

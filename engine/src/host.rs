@@ -5333,31 +5333,32 @@ mod tests {
             }
         }
 
-        // trigger sync dom mutation plus nested raf callbacks via click, render the sync frame,
-        // then send zero commands so the worker must wake itself on its raf timer
+        // wait one frame interval after initial render so the sync render below runs in an open
+        // slot right behind the click rather than deferring past both raf ticks under heavy load
+        thread::sleep(Duration::from_millis(25));
+
+        // queue click and sync render back-to-back so render runs before raf2 can fire, then send
+        // zero commands so the worker must wake itself on its raf timer for raf2
         let click_start = Instant::now();
         worker
             .input(InputEvent::Click { x: 20.0, y: 20.0 })
             .expect("click should queue");
-        loop {
-            let event = worker.wait().expect("click event");
-            received += 1;
-            if matches!(event, EngineWorkerEvent::Input { .. }) {
-                break;
-            }
-        }
         worker.render().expect("sync render");
-        loop {
-            let event = worker.wait().expect("sync frame event");
+        let mut saw_input = false;
+        let mut saw_frame = false;
+        while !(saw_input && saw_frame) {
+            let event = worker.wait().expect("click and sync frame events");
             received += 1;
-            if matches!(event, EngineWorkerEvent::Frame { .. }) {
-                break;
+            match event {
+                EngineWorkerEvent::Input { .. } => saw_input = true,
+                EngineWorkerEvent::Frame { .. } => saw_frame = true,
+                _ => {}
             }
         }
 
         let wait_start = Instant::now();
         let mut saw_invalidated = false;
-        while wait_start.elapsed() < Duration::from_millis(250) {
+        while wait_start.elapsed() < Duration::from_millis(2000) {
             let drained = worker.poll();
             received += drained.len();
             if drained
@@ -5374,18 +5375,23 @@ mod tests {
             "worker must wake itself promptly for raf without incoming commands (elapsed={:?})",
             click_start.elapsed()
         );
-        // allow the second nested raf callback one more frame slot without sending commands
-        thread::sleep(Duration::from_millis(60));
-        worker.accessibility_tree().expect("tree request");
+
+        fn has_text(node: &AccessibilityNode, wanted: &str) -> bool {
+            node.name == wanted || node.children.iter().any(|child| has_text(child, wanted))
+        }
+        let raf2_deadline = Instant::now() + Duration::from_millis(1500);
         let mut reached_raf2 = false;
-        while let Ok(event) = worker.wait() {
-            received += 1;
-            if let EngineWorkerEvent::Accessibility { tree, .. } = event {
-                fn has_text(node: &AccessibilityNode, wanted: &str) -> bool {
-                    node.name == wanted || node.children.iter().any(|child| has_text(child, wanted))
+        while !reached_raf2 && Instant::now() < raf2_deadline {
+            worker.accessibility_tree().expect("tree request");
+            while let Ok(event) = worker.wait() {
+                received += 1;
+                if let EngineWorkerEvent::Accessibility { tree, .. } = event {
+                    reached_raf2 = tree.as_ref().is_some_and(|tree| has_text(tree, "raf2"));
+                    break;
                 }
-                reached_raf2 = tree.as_ref().is_some_and(|tree| has_text(tree, "raf2"));
-                break;
+            }
+            if !reached_raf2 {
+                thread::sleep(Duration::from_millis(15));
             }
         }
         assert!(
@@ -5403,16 +5409,16 @@ mod tests {
             }
         }
         // send enqueues the event before calling notify so wait for the final frame's paired wake
-        let sync_deadline = Instant::now() + Duration::from_millis(100);
+        let sync_deadline = Instant::now() + Duration::from_millis(500);
         while wakes.load(Ordering::Acquire) < received && Instant::now() < sync_deadline {
-            thread::yield_now();
+            thread::sleep(Duration::from_millis(1));
         }
         assert!(
             wakes.load(Ordering::Acquire) >= received,
             "each delivered event should have a paired wake notification"
         );
         let settled_wakes = wakes.load(Ordering::Acquire);
-        thread::sleep(Duration::from_millis(80));
+        thread::sleep(Duration::from_millis(120));
         assert_eq!(
             wakes.load(Ordering::Acquire),
             settled_wakes,

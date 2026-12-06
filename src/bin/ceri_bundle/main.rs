@@ -5,7 +5,7 @@ mod setup;
 
 use serde::Deserialize;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     env,
     error::Error,
     ffi::{OsStr, OsString},
@@ -13,6 +13,9 @@ use std::{
     path::{Component, Path, PathBuf},
     process::{Command, ExitCode},
 };
+
+const MAX_BUNDLE_FILES: usize = 4096;
+const MAX_BUNDLE_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
 
 const HELP: &str = "Usage: ceri_bundle [--debug] [--project PATH] [--output PATH]\n\
 \n\
@@ -53,6 +56,10 @@ struct Config {
     resources: BTreeMap<PathBuf, PathBuf>,
     #[serde(default)]
     sign_command: Vec<String>,
+    #[serde(default)]
+    mime_types: Vec<String>,
+    #[serde(default)]
+    categories: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -93,6 +100,17 @@ struct Project {
     icons: Vec<PathBuf>,
     resources: Vec<(PathBuf, PathBuf)>,
     sign_command: Vec<String>,
+    #[cfg_attr(not(target_os = "linux"), expect(dead_code))]
+    mime_types: Vec<String>,
+    #[cfg_attr(not(target_os = "linux"), expect(dead_code))]
+    categories: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BundleManifestSummary {
+    file_count: usize,
+    total_bytes: u64,
+    executable_bytes: u64,
 }
 
 fn main() -> ExitCode {
@@ -134,6 +152,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
     }
     project.sign(&executable)?;
+    verify_bundle_manifest(&app, &executable_name(&project.binary))?;
     println!("{}", executable.display());
     #[cfg(target_os = "windows")]
     println!("{}", setup::write(&project, &app, &output)?.display());
@@ -243,6 +262,12 @@ impl Project {
         check_identifier(&config.identifier)?;
         let name = config.name.unwrap_or_else(|| package.name.clone());
         check_name(&name)?;
+        for mime in &config.mime_types {
+            check_mime_type(mime)?;
+        }
+        for category in &config.categories {
+            check_category(category)?;
+        }
         let publisher = config.publisher.or_else(|| {
             let author = package.authors.first()?;
             Some(
@@ -254,22 +279,7 @@ impl Project {
                     .to_string(),
             )
         });
-        let resources = config
-            .resources
-            .into_iter()
-            .map(|(source, destination)| {
-                let inside = destination
-                    .components()
-                    .all(|component| matches!(component, Component::Normal(_)));
-                match inside && destination.components().next().is_some() {
-                    true => Ok((root.join(source), destination)),
-                    false => Err(format!(
-                        "the resource destination {} must be a relative path inside the app",
-                        destination.display()
-                    )),
-                }
-            })
-            .collect::<Result<_, _>>()?;
+        let resources = validate_resource_entries(&root, &binary, &config.resources)?;
 
         Ok(Self {
             manifest,
@@ -284,6 +294,8 @@ impl Project {
             icons: config.icons.iter().map(|icon| root.join(icon)).collect(),
             resources,
             sign_command: config.sign_command,
+            mime_types: config.mime_types,
+            categories: config.categories,
         })
     }
 
@@ -316,12 +328,45 @@ impl Project {
     }
 }
 
+fn is_windows_reserved_name(segment: &str) -> bool {
+    let trimmed = segment.trim_end_matches(['.', ' ']);
+    let stem = trimmed.split('.').next().unwrap_or(trimmed);
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 // the same rule the runtime holds the identifier to, since it names folders and registry keys
 fn check_identifier(identifier: &str) -> Result<(), String> {
     let usable = !identifier.is_empty()
         && identifier.len() <= 128
         && !identifier.starts_with('.')
         && !identifier.ends_with('.')
+        && !identifier.contains("..")
+        && !is_windows_reserved_name(identifier)
         && identifier
             .chars()
             .all(|character| character.is_ascii_alphanumeric() || "._-".contains(character));
@@ -336,16 +381,179 @@ fn check_identifier(identifier: &str) -> Result<(), String> {
 // the name becomes the install folder and the start menu entry
 fn check_name(name: &str) -> Result<(), String> {
     let usable = !name.trim().is_empty()
+        && name.len() <= 128
+        && !name.starts_with(' ')
         && !name.ends_with(['.', ' '])
+        && !is_windows_reserved_name(name)
         && !name
             .chars()
             .any(|character| character.is_control() || "<>:\"/\\|?*".contains(character));
     match usable {
         true => Ok(()),
         false => Err(format!(
-            "the name {name:?} cannot hold control characters, <>:\"/\\|?* or end in a dot or space"
+            "the name {name:?} cannot hold control characters, <>:\"/\\|?*, reserved names, or end in a dot or space"
         )),
     }
+}
+
+fn check_mime_type(mime: &str) -> Result<(), String> {
+    let is_token = |part: &str| {
+        !part.is_empty()
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'-' | b'_'))
+    };
+    let valid = mime.len() <= 127
+        && mime
+            .split_once('/')
+            .is_some_and(|(kind, sub)| !sub.contains('/') && is_token(kind) && is_token(sub));
+    match valid {
+        true => Ok(()),
+        false => Err(format!(
+            "invalid mime type {mime:?}; expected type/subtype token"
+        )),
+    }
+}
+
+fn check_category(category: &str) -> Result<(), String> {
+    let valid = !category.is_empty()
+        && category.len() <= 64
+        && category
+            .bytes()
+            .next()
+            .is_some_and(|first| first.is_ascii_alphabetic())
+        && category
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    match valid {
+        true => Ok(()),
+        false => Err(format!(
+            "invalid desktop category {category:?}; expected ascii letters, digits, and hyphens"
+        )),
+    }
+}
+
+fn check_relative_bundle_path(path: &Path) -> Result<String, String> {
+    let mut parts = Vec::new();
+    for component in path.components() {
+        let Component::Normal(segment) = component else {
+            return Err(format!(
+                "path {} must be relative without traversal or root prefixes",
+                path.display()
+            ));
+        };
+        let Some(text) = segment.to_str() else {
+            return Err(format!("path {} must be valid utf-8", path.display()));
+        };
+        if text.is_empty()
+            || text.ends_with(['.', ' '])
+            || is_windows_reserved_name(text)
+            || text
+                .chars()
+                .any(|c| c.is_control() || "<>:\"/\\|?*".contains(c))
+        {
+            return Err(format!("path segment {text:?} is not portable across oses"));
+        }
+        parts.push(text);
+    }
+    if parts.is_empty() {
+        return Err("bundle path cannot be empty".to_string());
+    }
+    Ok(parts.join("/"))
+}
+
+fn validate_resource_entries(
+    root: &Path,
+    binary: &str,
+    entries: &BTreeMap<PathBuf, PathBuf>,
+) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+    let binary_file = executable_name(binary).to_ascii_lowercase();
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::with_capacity(entries.len());
+    for (source, destination) in entries {
+        if source.is_absolute()
+            || source
+                .components()
+                .any(|component| matches!(component, Component::ParentDir))
+        {
+            return Err(format!(
+                "resource source {} must stay inside the project directory",
+                source.display()
+            ));
+        }
+        let normalized_dest = check_relative_bundle_path(destination)?;
+        let lower = normalized_dest.to_ascii_lowercase();
+        if lower == binary_file {
+            return Err(format!(
+                "resource destination {normalized_dest} collides with main executable"
+            ));
+        }
+        if !seen.insert(lower) {
+            return Err(format!(
+                "duplicate case-insensitive resource destination {normalized_dest}"
+            ));
+        }
+        out.push((root.join(source), destination.clone()));
+    }
+    Ok(out)
+}
+
+fn verify_bundle_manifest(app: &Path, executable: &str) -> Result<BundleManifestSummary, String> {
+    let files = app_files(app).map_err(|error| error.to_string())?;
+    if files.is_empty() {
+        return Err("bundle app directory contains no files".to_string());
+    }
+    if files.len() > MAX_BUNDLE_FILES {
+        return Err(format!(
+            "bundle contains {} files, exceeding {MAX_BUNDLE_FILES} limit",
+            files.len()
+        ));
+    }
+    let mut seen = BTreeSet::new();
+    let mut total_bytes: u64 = 0;
+    let mut executable_bytes: Option<u64> = None;
+    for (relative, full_path) in &files {
+        if relative.contains('\\') {
+            return Err(format!("bundle entry {relative:?} contains a backslash"));
+        }
+        check_relative_bundle_path(Path::new(relative))?;
+        let lower = relative.to_ascii_lowercase();
+        if !seen.insert(lower) {
+            return Err(format!(
+                "bundle contains duplicate case-insensitive path {relative}"
+            ));
+        }
+        let meta = std::fs::symlink_metadata(full_path)
+            .map_err(|error| format!("cannot stat {}: {error}", full_path.display()))?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(format!(
+                "bundle entry {} must be a regular file",
+                full_path.display()
+            ));
+        }
+        let len = meta.len();
+        total_bytes = total_bytes
+            .checked_add(len)
+            .ok_or_else(|| "bundle total size overflow".to_string())?;
+        if total_bytes > MAX_BUNDLE_TOTAL_BYTES {
+            return Err(format!(
+                "bundle size {total_bytes} exceeds {MAX_BUNDLE_TOTAL_BYTES} byte limit"
+            ));
+        }
+        if relative.eq_ignore_ascii_case(executable) {
+            executable_bytes = Some(len);
+        }
+    }
+    let executable_bytes = executable_bytes
+        .ok_or_else(|| format!("bundle manifest is missing main executable {executable}"))?;
+    if executable_bytes == 0 {
+        return Err(format!("main executable {executable} is empty"));
+    }
+    Ok(BundleManifestSummary {
+        file_count: files.len(),
+        total_bytes,
+        executable_bytes,
+    })
 }
 
 fn cargo() -> OsString {
@@ -405,9 +613,20 @@ fn app_files(app: &Path) -> io::Result<Vec<(String, PathBuf)>> {
     let mut pending = vec![app.to_path_buf()];
     while let Some(directory) = pending.pop() {
         for entry in std::fs::read_dir(&directory)? {
-            let path = entry?.path();
-            if path.is_dir() {
+            let entry = entry?;
+            let file_type = entry.file_type()?;
+            let path = entry.path();
+            if file_type.is_symlink() {
+                return Err(invalid_input(format!(
+                    "app bundle cannot contain symbolic links: {}",
+                    path.display()
+                )));
+            }
+            if file_type.is_dir() {
                 pending.push(path);
+                continue;
+            }
+            if !file_type.is_file() {
                 continue;
             }
             let relative = path
@@ -532,5 +751,83 @@ mod tests {
 
         std::fs::remove_file(marker).unwrap();
         std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn rejects_reserved_names_traversal_and_bad_desktop_metadata() {
+        for reserved in ["CON", "prn", "Aux.txt", "NUL.", "COM1", "lpt9.exe"] {
+            assert!(is_windows_reserved_name(reserved), "{reserved}");
+            assert!(check_name(reserved).is_err(), "{reserved}");
+        }
+        assert!(check_identifier("CON").is_err());
+        assert!(check_identifier("com.app..evil").is_err());
+        assert!(check_name(" leading").is_err());
+
+        assert!(check_mime_type("text/plain").is_ok());
+        assert!(check_mime_type("application/vnd.ceri+json").is_ok());
+        assert!(check_mime_type("text/plain;charset=utf-8").is_err());
+        assert!(check_mime_type("text/plain\nExec=evil").is_err());
+        assert!(check_mime_type("noslash").is_err());
+
+        assert!(check_category("Utility").is_ok());
+        assert!(check_category("AudioVideo").is_ok());
+        assert!(check_category("1Bad").is_err());
+        assert!(check_category("Utility;Evil").is_err());
+
+        let root = Path::new("proj");
+        let mut ok_map = BTreeMap::new();
+        ok_map.insert(
+            PathBuf::from("assets/logo.png"),
+            PathBuf::from("assets/logo.png"),
+        );
+        assert!(validate_resource_entries(root, "myapp", &ok_map).is_ok());
+
+        let mut dup_case = BTreeMap::new();
+        dup_case.insert(PathBuf::from("a"), PathBuf::from("assets/Data.json"));
+        dup_case.insert(PathBuf::from("b"), PathBuf::from("assets/data.json"));
+        assert!(validate_resource_entries(root, "myapp", &dup_case).is_err());
+
+        let mut escape = BTreeMap::new();
+        escape.insert(PathBuf::from("../secret"), PathBuf::from("secret"));
+        assert!(validate_resource_entries(root, "myapp", &escape).is_err());
+
+        let mut collision = BTreeMap::new();
+        collision.insert(
+            PathBuf::from("fake"),
+            PathBuf::from(executable_name("myapp")),
+        );
+        assert!(validate_resource_entries(root, "myapp", &collision).is_err());
+
+        let mut reserved_dest = BTreeMap::new();
+        reserved_dest.insert(PathBuf::from("ok"), PathBuf::from("assets/CON.txt"));
+        assert!(validate_resource_entries(root, "myapp", &reserved_dest).is_err());
+    }
+
+    #[test]
+    fn verifies_bundle_manifest_sizes_and_rejects_missing_or_empty_executable() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = env::temp_dir().join(format!("ceri-manifest-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(dir.join("assets")).unwrap();
+        let exe = executable_name("demo");
+
+        // missing main binary fails
+        std::fs::write(dir.join("assets/readme.txt"), b"hello").unwrap();
+        assert!(verify_bundle_manifest(&dir, &exe).is_err());
+
+        // empty main binary fails
+        std::fs::write(dir.join(&exe), b"").unwrap();
+        assert!(verify_bundle_manifest(&dir, &exe).is_err());
+
+        // valid executable + asset produces exact byte summary
+        std::fs::write(dir.join(&exe), b"ELF_OR_PE_PAYLOAD").unwrap();
+        let summary = verify_bundle_manifest(&dir, &exe).expect("valid bundle manifest");
+        assert_eq!(summary.file_count, 2);
+        assert_eq!(summary.executable_bytes, 17);
+        assert_eq!(summary.total_bytes, 22);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

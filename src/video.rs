@@ -6871,38 +6871,133 @@ mod platform {
             })
         }
 
-        fn default_render_node() -> Option<String> {
-            if let Ok(explicit) = std::env::var("CERI_VAAPI_DEVICE")
-                && !explicit.is_empty()
-            {
-                return Some(explicit);
-            }
-            let Ok(entries) = std::fs::read_dir("/dev/dri") else {
-                return None;
+        // returns /dev/dri/renderD<n> entries sorted numerically so renderD128 precedes renderD1000
+        pub(in crate::video) fn enumerate_render_nodes_in(dir: &std::path::Path) -> Vec<String> {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return Vec::new();
             };
-            let mut nodes: Vec<String> = entries
+            let mut nodes: Vec<(u32, String)> = entries
                 .filter_map(|entry| {
                     let path = entry.ok()?.path();
                     let name = path.file_name()?.to_str()?;
-                    name.starts_with("renderD")
-                        .then(|| path.to_string_lossy().into_owned())
+                    let suffix = name.strip_prefix("renderD")?;
+                    if suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+                        return None;
+                    }
+                    let number = suffix.parse::<u32>().ok()?;
+                    Some((number, path.to_string_lossy().into_owned()))
                 })
                 .collect();
-            nodes.sort();
-            nodes.into_iter().next()
+            nodes.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            nodes.into_iter().map(|(_, path)| path).collect()
+        }
+
+        pub(in crate::video) fn select_vaapi_candidates(
+            device_override: Option<&str>,
+            env_override: Option<&str>,
+            enumerated: &[String],
+        ) -> Vec<String> {
+            if let Some(explicit) = device_override.map(str::trim).filter(|s| !s.is_empty()) {
+                return vec![explicit.to_string()];
+            }
+            if let Some(explicit) = env_override.map(str::trim).filter(|s| !s.is_empty()) {
+                return vec![explicit.to_string()];
+            }
+            enumerated.to_vec()
+        }
+
+        fn candidate_render_nodes(device_override: Option<&str>) -> Vec<String> {
+            let env_override = std::env::var("CERI_VAAPI_DEVICE").ok();
+            let enumerated = if device_override.is_some()
+                || env_override
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+            {
+                Vec::new()
+            } else {
+                enumerate_render_nodes_in(std::path::Path::new("/dev/dri"))
+            };
+            select_vaapi_candidates(device_override, env_override.as_deref(), &enumerated)
+        }
+
+        struct VaapiDeviceCreated {
+            node: Option<String>,
+            ctx: *mut c_void,
+        }
+
+        struct VaapiDeviceErr {
+            node: Option<String>,
+            status: c_int,
+        }
+
+        unsafe fn create_vaapi_hwdevice(
+            vaapi: &VaapiApi,
+            candidates: &[String],
+        ) -> Result<VaapiDeviceCreated, VaapiDeviceErr> {
+            let mut last_err = -1;
+            let mut last_node = None;
+            if candidates.is_empty() {
+                let mut hw_ctx = std::ptr::null_mut();
+                // safety: hw_ctx is an out-pointer owned by caller on success
+                let status = unsafe {
+                    (vaapi.av_hwdevice_ctx_create)(
+                        &mut hw_ctx,
+                        vaapi.vaapi_device_type,
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                        0,
+                    )
+                };
+                if status == 0 && !hw_ctx.is_null() {
+                    return Ok(VaapiDeviceCreated {
+                        node: None,
+                        ctx: hw_ctx,
+                    });
+                }
+                return Err(VaapiDeviceErr { node: None, status });
+            }
+            for node in candidates {
+                let Ok(c_node) = CString::new(node.as_str()) else {
+                    last_node = Some(node.clone());
+                    last_err = -22;
+                    continue;
+                };
+                let mut hw_ctx = std::ptr::null_mut();
+                // safety: hw_ctx is an out-pointer owned by caller on success
+                let status = unsafe {
+                    (vaapi.av_hwdevice_ctx_create)(
+                        &mut hw_ctx,
+                        vaapi.vaapi_device_type,
+                        c_node.as_ptr(),
+                        std::ptr::null_mut(),
+                        0,
+                    )
+                };
+                if status == 0 && !hw_ctx.is_null() {
+                    return Ok(VaapiDeviceCreated {
+                        node: Some(node.clone()),
+                        ctx: hw_ctx,
+                    });
+                }
+                last_node = Some(node.clone());
+                last_err = status;
+            }
+            Err(VaapiDeviceErr {
+                node: last_node,
+                status: last_err,
+            })
         }
 
         pub(in crate::video) fn probe_vaapi_device(device_override: Option<&str>) -> VaapiProbe {
             let libva_loaded = libva_runtime_present();
-            let render_node = device_override
-                .map(str::to_string)
-                .or_else(default_render_node);
+            let candidates = candidate_render_nodes(device_override);
+            let default_node = candidates.first().cloned();
             let Ok(ff) = api() else {
                 return VaapiProbe {
                     libva_loaded,
                     ffmpeg_vaapi_type: None,
                     hw_device_ctx_offset: None,
-                    render_node,
+                    render_node: default_node,
                     device_ready: false,
                     detail: "ffmpeg libraries are not installed".to_string(),
                 };
@@ -6912,37 +7007,28 @@ mod platform {
                     libva_loaded,
                     ffmpeg_vaapi_type: None,
                     hw_device_ctx_offset: None,
-                    render_node,
+                    render_node: default_node,
                     device_ready: false,
                     detail: "ffmpeg va-api hwcontext symbols are unavailable".to_string(),
                 };
             };
-            let c_node = render_node
-                .as_deref()
-                .and_then(|node| CString::new(node).ok());
-            let mut hw_ctx = std::ptr::null_mut();
-            // safety: hw_ctx is an out-pointer owned and immediately released below on success
-            let status = unsafe {
-                (vaapi.av_hwdevice_ctx_create)(
-                    &mut hw_ctx,
-                    vaapi.vaapi_device_type,
-                    c_node
-                        .as_ref()
-                        .map_or(std::ptr::null(), |path| path.as_ptr()),
-                    std::ptr::null_mut(),
-                    0,
-                )
-            };
-            let (device_ready, detail) = if status == 0 && !hw_ctx.is_null() {
-                // safety: hw_ctx was just allocated by av_hwdevice_ctx_create
-                unsafe { (vaapi.av_buffer_unref)(&mut hw_ctx) };
-                (true, "va-api hardware device ready".to_string())
-            } else {
-                (
-                    false,
-                    format!("va-api device unavailable (averror {status})"),
-                )
-            };
+            // safety: create_vaapi_hwdevice returns an owned hw_ctx released immediately below
+            let (render_node, device_ready, detail) =
+                match unsafe { create_vaapi_hwdevice(vaapi, &candidates) } {
+                    Ok(mut created) => {
+                        unsafe { (vaapi.av_buffer_unref)(&mut created.ctx) };
+                        (
+                            created.node,
+                            true,
+                            "va-api hardware device ready".to_string(),
+                        )
+                    }
+                    Err(err) => (
+                        err.node.or(default_node),
+                        false,
+                        format!("va-api device unavailable (averror {})", err.status),
+                    ),
+                };
             VaapiProbe {
                 libva_loaded,
                 ffmpeg_vaapi_type: Some(vaapi.vaapi_device_type),
@@ -8919,16 +9005,9 @@ mod platform {
                         && codec_supports_vaapi(ff, decoder)
                         && let Some(vaapi) = ff.vaapi.as_ref()
                     {
-                        let node = default_render_node().and_then(|path| CString::new(path).ok());
-                        let mut hw_dev = std::ptr::null_mut();
-                        let created = (vaapi.av_hwdevice_ctx_create)(
-                            &mut hw_dev,
-                            vaapi.vaapi_device_type,
-                            node.as_ref().map_or(std::ptr::null(), |path| path.as_ptr()),
-                            std::ptr::null_mut(),
-                            0,
-                        );
-                        if created == 0 && !hw_dev.is_null() {
+                        let candidates = candidate_render_nodes(None);
+                        if let Ok(mut created) = create_vaapi_hwdevice(vaapi, &candidates) {
+                            let hw_dev = created.ctx;
                             let hw_codec = (ff.avcodec_alloc_context3)(decoder);
                             if !hw_codec.is_null() {
                                 let copied = (ff.avcodec_parameters_to_context)(
@@ -8960,7 +9039,7 @@ mod platform {
                                     (ff.avcodec_free_context)(&mut to_free);
                                 }
                             }
-                            (vaapi.av_buffer_unref)(&mut hw_dev);
+                            (vaapi.av_buffer_unref)(&mut created.ctx);
                         }
                     }
 
@@ -12197,6 +12276,69 @@ mod tests {
             .expect("frame 0 present");
         assert_eq!((frame.width, frame.height), (64, 32));
         assert_eq!(frame.bgra.len(), 64 * 32 * 4);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn vaapi_render_node_enumeration_sorts_numerically_and_precedence_falls_back_cleanly() {
+        use super::platform::ffmpeg;
+
+        let dir = std::env::temp_dir().join(format!(
+            "ceri-vaapi-enum-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dri dir");
+        for name in [
+            "card0",
+            "controlD64",
+            "renderD",
+            "renderDabc",
+            "renderD1000",
+            "renderD129",
+            "renderD128",
+            "renderD128a",
+        ] {
+            std::fs::write(dir.join(name), b"").expect("create mock dri node");
+        }
+        let enumerated = ffmpeg::enumerate_render_nodes_in(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let names: Vec<&str> = enumerated
+            .iter()
+            .filter_map(|p| std::path::Path::new(p).file_name()?.to_str())
+            .collect();
+        assert_eq!(names, vec!["renderD128", "renderD129", "renderD1000"]);
+
+        // explicit device override takes precedence over env and enumerated render nodes
+        assert_eq!(
+            ffmpeg::select_vaapi_candidates(
+                Some("/dev/dri/renderD129"),
+                Some("/dev/dri/renderD128"),
+                &enumerated
+            ),
+            vec!["/dev/dri/renderD129".to_string()]
+        );
+        // env override takes precedence over enumerated nodes when no explicit override is set
+        assert_eq!(
+            ffmpeg::select_vaapi_candidates(None, Some("/dev/dri/renderD130"), &enumerated),
+            vec!["/dev/dri/renderD130".to_string()]
+        );
+        // blank override/env falls back to full numerically-sorted candidate list
+        assert_eq!(
+            ffmpeg::select_vaapi_candidates(Some("   "), Some(""), &enumerated),
+            enumerated
+        );
+
+        let missing = ffmpeg::probe_vaapi_device(Some("/dev/dri/ceri-nonexistent-999"));
+        assert!(!missing.device_ready);
+        assert_eq!(
+            missing.render_node.as_deref(),
+            Some("/dev/dri/ceri-nonexistent-999")
+        );
     }
 
     #[test]

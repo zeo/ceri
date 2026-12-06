@@ -2,12 +2,19 @@
 // bounded restart, and engine-owned recovery page fallback
 
 use crate::assets::{AssetOrigin, AssetRoute, RequestTarget};
+use crate::print::PdfPrintProvider;
 use crate::sandbox::{SandboxedChild, SandboxedCommand};
+use crate::video::DesktopVideo;
 use ceri_engine::{
     APP_ORIGIN, AccessibilityAction, AccessibilityNode, AppUrl, Browser, Capabilities, CommandCall,
-    CommandError, CommandReply, CommandResult, CommandRouter, ENGINE_STACK, EngineHost, Grant,
-    HostBridge, HostRuntimeInfo, InputEvent, KeyModifiers, NavigationError, PointerButton,
-    Resource, ResourceBundle, ResourceProvider, ScriptDialogs, Size, mime_type_for, png_from_rgba,
+    CommandError, CommandReply, CommandResult, CommandRouter, ENGINE_STACK, EncodedChunkKind,
+    EncodedVideoChunk, EngineHost, GpuAdapterOptions, GpuBindGroupDescriptor, GpuBindGroupEntry,
+    GpuBindingResource, GpuBufferDescriptor, GpuBufferUsage, GpuComputePipelineDescriptor,
+    GpuShaderSource, Grant, HardwareAcceleration, HostBridge, HostGpu, HostImageDecoder,
+    HostRuntimeInfo, ImageDecodeOptions, ImageDecoderConfig, InputEvent, KeyModifiers, MediaBytes,
+    NavigationError, PointerButton, PrintOptions, PrintProvider, Resource, ResourceBundle,
+    ResourceProvider, ScriptDialogs, Size, VideoDecoderConfig, VideoDecoderQueue, mime_type_for,
+    png_from_rgba,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
@@ -32,11 +39,25 @@ const FRAME_RESOURCE: u8 = 3;
 const FRAME_RGBA_DELTA: u8 = 4;
 const FRAME_COMMAND: u8 = 5;
 const FRAME_RENDER_REQ: u8 = 6;
+const FRAME_SERVICE_REQ: u8 = 7;
+const FRAME_SERVICE_RESP: u8 = 8;
 const HEADER_LEN: usize = 8;
 const IPC_PIPE_BUF_SIZE: usize = 256 * 1024;
 
+const SERVICE_IMAGE_DECODE: u8 = 1;
+const SERVICE_GPU_COMPUTE: u8 = 2;
+const SERVICE_VIDEO_DECODE: u8 = 3;
+const SERVICE_PRINT_PDF: u8 = 4;
+const SERVICE_HEADER_LEN: usize = 24;
+
 const MAX_JSON_FRAME: usize = 4 * 1024 * 1024;
 const MAX_BINARY_FRAME: usize = 64 * 1024 * 1024;
+const MAX_SERVICE_META_BYTES: usize = 1024 * 1024;
+const MAX_IMAGE_IPC_BYTES: usize = 16 * 1024 * 1024;
+const MAX_GPU_IPC_BYTES: usize = 8 * 1024 * 1024;
+const MAX_GPU_WGSL_BYTES: usize = 64 * 1024;
+const MAX_VIDEO_IPC_BYTES: usize = 16 * 1024 * 1024;
+const MAX_PRINT_IPC_PDF_BYTES: usize = 32 * 1024 * 1024;
 const MAX_DIMENSION: u32 = 16_384;
 const MAX_DELTA_RECTS: usize = 64;
 const MAX_TITLE_BYTES: usize = 64 * 1024;
@@ -85,9 +106,277 @@ fn frame_size_limit(tag: u8) -> Result<usize, IpcError> {
     match tag {
         FRAME_JSON => Ok(MAX_JSON_FRAME),
         FRAME_RENDER_REQ => Ok(8),
-        FRAME_RGBA | FRAME_RESOURCE | FRAME_RGBA_DELTA | FRAME_COMMAND => Ok(MAX_BINARY_FRAME),
+        FRAME_RGBA | FRAME_RESOURCE | FRAME_RGBA_DELTA | FRAME_COMMAND | FRAME_SERVICE_REQ
+        | FRAME_SERVICE_RESP => Ok(MAX_BINARY_FRAME),
         other => Err(IpcError::Protocol(format!("unknown ipc frame tag {other}"))),
     }
+}
+
+fn service_blob_limit(kind: u8, is_response: bool) -> Result<usize, IpcError> {
+    match (kind, is_response) {
+        (SERVICE_IMAGE_DECODE, false) => Ok(MAX_IMAGE_IPC_BYTES),
+        (SERVICE_IMAGE_DECODE, true) => Ok(MAX_BINARY_FRAME - MAX_SERVICE_META_BYTES - 64),
+        (SERVICE_GPU_COMPUTE, _) => Ok(MAX_GPU_IPC_BYTES),
+        (SERVICE_VIDEO_DECODE, false) => Ok(MAX_VIDEO_IPC_BYTES),
+        (SERVICE_VIDEO_DECODE, true) => Ok(MAX_BINARY_FRAME - MAX_SERVICE_META_BYTES - 64),
+        (SERVICE_PRINT_PDF, false) => Ok(0),
+        (SERVICE_PRINT_PDF, true) => Ok(MAX_PRINT_IPC_PDF_BYTES),
+        _ => Err(IpcError::Protocol(format!(
+            "unknown ipc service kind {kind}"
+        ))),
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ServiceHeader {
+    request_id: u64,
+    epoch: u64,
+    kind: u8,
+    ok: bool,
+    is_response: bool,
+}
+
+#[derive(Clone, Debug)]
+struct ServiceFrame {
+    request_id: u64,
+    epoch: u64,
+    kind: u8,
+    ok: bool,
+    meta: Vec<u8>,
+    blob: Vec<u8>,
+}
+
+fn encode_service_header_into(
+    header: ServiceHeader,
+    meta: &[u8],
+    blob_len: usize,
+    out: &mut Vec<u8>,
+) -> Result<(), IpcError> {
+    if meta.len() > MAX_SERVICE_META_BYTES {
+        return Err(IpcError::Protocol(format!(
+            "service metadata {} exceeds limit {MAX_SERVICE_META_BYTES}",
+            meta.len()
+        )));
+    }
+    let blob_limit = service_blob_limit(header.kind, header.is_response)?;
+    if blob_len > blob_limit {
+        return Err(IpcError::Protocol(format!(
+            "service blob {blob_len} exceeds limit {blob_limit} for kind {}",
+            header.kind
+        )));
+    }
+    let meta_len = u32::try_from(meta.len())
+        .map_err(|_| IpcError::Protocol("service metadata length exceeds u32".into()))?;
+    let blob_len_u32 = u32::try_from(blob_len)
+        .map_err(|_| IpcError::Protocol("service blob length exceeds u32".into()))?;
+    out.clear();
+    out.reserve(SERVICE_HEADER_LEN + meta.len() + 4);
+    out.extend_from_slice(&header.request_id.to_le_bytes());
+    out.extend_from_slice(&header.epoch.to_le_bytes());
+    out.push(header.kind);
+    out.push(u8::from(header.ok));
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&meta_len.to_le_bytes());
+    out.extend_from_slice(meta);
+    out.extend_from_slice(&blob_len_u32.to_le_bytes());
+    Ok(())
+}
+
+fn decode_service_frame(mut data: &[u8], is_response: bool) -> Result<ServiceFrame, IpcError> {
+    let head = take_bytes(&mut data, SERVICE_HEADER_LEN, "service header")?;
+    let request_id = u64::from_le_bytes(head[0..8].try_into().unwrap());
+    let epoch = u64::from_le_bytes(head[8..16].try_into().unwrap());
+    let kind = head[16];
+    let ok_flag = head[17];
+    if ok_flag > 1 {
+        return Err(IpcError::Protocol(format!(
+            "invalid service ok flag {ok_flag}"
+        )));
+    }
+    if head[18..20] != [0, 0] {
+        return Err(IpcError::Protocol(
+            "non-zero reserved bytes in service header".into(),
+        ));
+    }
+    let blob_limit = service_blob_limit(kind, is_response)?;
+    let meta_len = u32::from_le_bytes(head[20..24].try_into().unwrap()) as usize;
+    if meta_len > MAX_SERVICE_META_BYTES {
+        return Err(IpcError::Protocol(format!(
+            "service metadata {meta_len} exceeds limit {MAX_SERVICE_META_BYTES}"
+        )));
+    }
+    let meta = take_bytes(&mut data, meta_len, "service metadata")?.to_vec();
+    let blob_len = u32::from_le_bytes(
+        take_bytes(&mut data, 4, "service blob length")?
+            .try_into()
+            .unwrap(),
+    ) as usize;
+    if blob_len > blob_limit {
+        return Err(IpcError::Protocol(format!(
+            "service blob {blob_len} exceeds limit {blob_limit} for kind {kind}"
+        )));
+    }
+    let blob = take_bytes(&mut data, blob_len, "service blob")?.to_vec();
+    if !data.is_empty() {
+        return Err(IpcError::Protocol(format!(
+            "trailing {} bytes in service frame",
+            data.len()
+        )));
+    }
+    Ok(ServiceFrame {
+        request_id,
+        epoch,
+        kind,
+        ok: ok_flag != 0,
+        meta,
+        blob,
+    })
+}
+
+#[derive(Clone, Debug)]
+pub struct ImageDecodeIpcRequest {
+    pub mime_type: String,
+    pub data: Vec<u8>,
+    pub frame_index: u32,
+    pub complete_frames_only: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageDecodeIpcReply {
+    pub epoch: u64,
+    pub width: u32,
+    pub height: u32,
+    pub frame_count: usize,
+    pub duration_us: u64,
+    pub animated: bool,
+    pub rgba: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
+pub struct GpuComputeIpcRequest {
+    pub wgsl: String,
+    pub entry_point: String,
+    pub workgroups: [u32; 3],
+    pub input: Vec<u8>,
+    pub uniform: Option<Vec<u8>>,
+    pub output_bytes: u32,
+    pub prefer_software: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GpuComputeIpcReply {
+    pub epoch: u64,
+    pub backend: String,
+    pub output: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
+pub struct VideoDecodeIpcRequest {
+    pub codec: String,
+    pub coded_width: Option<u32>,
+    pub coded_height: Option<u32>,
+    pub description: Option<Vec<u8>>,
+    pub chunk_data: Vec<u8>,
+    pub timestamp_us: i64,
+    pub duration_us: Option<u64>,
+    pub keyframe: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VideoFrameIpcMeta {
+    pub width: u32,
+    pub height: u32,
+    pub timestamp_us: i64,
+    pub duration_us: Option<u64>,
+    pub byte_offset: usize,
+    pub byte_len: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VideoDecodeIpcReply {
+    pub epoch: u64,
+    pub supported: bool,
+    pub hardware: bool,
+    pub frames: Vec<VideoFrameIpcMeta>,
+    pub bgra_blob: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrintPdfIpcReply {
+    pub epoch: u64,
+    pub page_count: usize,
+    pub pdf: Vec<u8>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct WireImageDecodeReq {
+    mime_type: String,
+    frame_index: u32,
+    complete_frames_only: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct WireImageDecodeResp {
+    width: u32,
+    height: u32,
+    frame_count: usize,
+    duration_us: u64,
+    animated: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct WireGpuComputeReq {
+    wgsl: String,
+    entry_point: String,
+    workgroups: [u32; 3],
+    uniform: Option<Vec<u8>>,
+    output_bytes: u32,
+    prefer_software: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct WireGpuComputeResp {
+    backend: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct WireVideoDecodeReq {
+    codec: String,
+    coded_width: Option<u32>,
+    coded_height: Option<u32>,
+    description: Option<Vec<u8>>,
+    timestamp_us: i64,
+    duration_us: Option<u64>,
+    keyframe: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct WireVideoDecodeResp {
+    supported: bool,
+    hardware: bool,
+    frames: Vec<VideoFrameIpcMeta>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct WirePrintPdfReq {
+    paper_width_pt: f32,
+    paper_height_pt: f32,
+    margins_pt: [f32; 4],
+    landscape: bool,
+    scale: f32,
+    dpi: f32,
+    print_background: bool,
+    max_pages: usize,
+}
+
+#[derive(Serialize, Deserialize)]
+struct WirePrintPdfResp {
+    page_count: usize,
+}
+
+#[derive(Serialize, Deserialize)]
+struct WireServiceError {
+    detail: String,
 }
 
 fn write_frame_parts(
@@ -1095,6 +1384,8 @@ enum WireDialogKind {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 enum HostMessage {
     Init {
+        #[serde(default)]
+        epoch: u64,
         width: f32,
         height: f32,
         scale: f32,
@@ -1147,6 +1438,8 @@ enum HostMessage {
         status: u16,
         detail: String,
     },
+    #[serde(skip)]
+    Service(Box<ServiceFrame>),
     Shutdown,
 }
 
@@ -1717,6 +2010,10 @@ fn recv_host_message(
                 .map_err(|error| format!("invalid host message: {error}"))?;
             Ok(Some(message))
         }
+        FRAME_SERVICE_REQ => {
+            let frame = decode_service_frame(rx_buf, false).map_err(|error| error.to_string())?;
+            Ok(Some(HostMessage::Service(Box::new(frame))))
+        }
         other => Err(format!("unexpected host frame tag {other}")),
     }
 }
@@ -2055,6 +2352,407 @@ fn worker_handle_a11y_action(
 }
 
 #[inline(never)]
+fn worker_send_service_response(
+    channel: &SharedChannel,
+    encode_buf: &mut Vec<u8>,
+    header: ServiceHeader,
+    meta: &[u8],
+    blob: &[u8],
+) -> Result<(), String> {
+    encode_service_header_into(header, meta, blob.len(), encode_buf)
+        .map_err(|error| error.to_string())?;
+    let sent = channel
+        .send_frame_parts(FRAME_SERVICE_RESP, encode_buf, blob)
+        .map_err(|error| error.to_string());
+    shrink_buffer_if_oversized(
+        encode_buf,
+        meta.len().saturating_add(SERVICE_HEADER_LEN + 4),
+    );
+    sent
+}
+
+#[inline(never)]
+fn worker_exec_image_decode(meta: &[u8], blob: Vec<u8>) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let req: WireImageDecodeReq =
+        serde_json::from_slice(meta).map_err(|e| format!("invalid image decode request: {e}"))?;
+    if req.mime_type.len() > 128 {
+        return Err("image mime type exceeds 128 bytes".to_string());
+    }
+    if blob.is_empty() || blob.len() > MAX_IMAGE_IPC_BYTES {
+        return Err(format!(
+            "image payload {} outside 1..={MAX_IMAGE_IPC_BYTES}",
+            blob.len()
+        ));
+    }
+    let mut decoder = HostImageDecoder::new(ImageDecoderConfig {
+        mime_type: req.mime_type,
+        data: MediaBytes::from(blob),
+        prefer_animation: None,
+    })?;
+    let track = decoder.track().clone();
+    let decoded = decoder.decode(ImageDecodeOptions {
+        frame_index: req.frame_index,
+        complete_frames_only: req.complete_frames_only,
+    })?;
+    let limit = service_blob_limit(SERVICE_IMAGE_DECODE, true).map_err(|e| e.to_string())?;
+    if decoded.rgba.len() > limit {
+        return Err(format!(
+            "decoded image rgba {} exceeds ipc limit {limit}",
+            decoded.rgba.len()
+        ));
+    }
+    let resp = WireImageDecodeResp {
+        width: decoded.width,
+        height: decoded.height,
+        frame_count: track.frame_count as usize,
+        duration_us: decoded.duration_us,
+        animated: track.animated,
+    };
+    let resp_meta = serde_json::to_vec(&resp)
+        .map_err(|e| format!("image decode response encode failed: {e}"))?;
+    Ok((resp_meta, decoded.rgba))
+}
+
+#[inline(never)]
+fn worker_exec_gpu_compute(meta: &[u8], input: Vec<u8>) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let req: WireGpuComputeReq =
+        serde_json::from_slice(meta).map_err(|e| format!("invalid gpu compute request: {e}"))?;
+    if req.wgsl.is_empty() || req.wgsl.len() > MAX_GPU_WGSL_BYTES {
+        return Err(format!(
+            "gpu wgsl length {} outside 1..={MAX_GPU_WGSL_BYTES}",
+            req.wgsl.len()
+        ));
+    }
+    if req.entry_point.is_empty() || req.entry_point.len() > 256 {
+        return Err("gpu compute entry point length outside 1..=256".to_string());
+    }
+    if req.output_bytes == 0
+        || req.output_bytes as usize > MAX_GPU_IPC_BYTES
+        || !req.output_bytes.is_multiple_of(4)
+    {
+        return Err(format!(
+            "gpu output_bytes {} must be non-zero, 4-byte aligned, and <= {MAX_GPU_IPC_BYTES}",
+            req.output_bytes
+        ));
+    }
+    if !input.is_empty() && (input.len() > MAX_GPU_IPC_BYTES || !input.len().is_multiple_of(4)) {
+        return Err(format!(
+            "gpu input length {} must be 4-byte aligned and <= {MAX_GPU_IPC_BYTES}",
+            input.len()
+        ));
+    }
+    if let Some(ref uniform) = req.uniform
+        && (uniform.is_empty() || uniform.len() > 64 * 1024 || !uniform.len().is_multiple_of(4))
+    {
+        return Err(format!(
+            "gpu uniform length {} must be 1..=65536 and 4-byte aligned",
+            uniform.len()
+        ));
+    }
+    let [wx, wy, wz] = req.workgroups;
+    let total_groups = u64::from(wx)
+        .saturating_mul(u64::from(wy))
+        .saturating_mul(u64::from(wz));
+    if wx == 0 || wy == 0 || wz == 0 || total_groups > 65_535 {
+        return Err(format!(
+            "gpu workgroups [{wx}, {wy}, {wz}] outside ipc dispatch cap (total <= 65535)"
+        ));
+    }
+
+    let (adapter, (device, queue)) = if req.prefer_software {
+        let adapter = HostGpu::request_adapter(&GpuAdapterOptions::software())?;
+        let pair = adapter.request_device()?;
+        (adapter, pair)
+    } else {
+        let primary = HostGpu::request_adapter(&GpuAdapterOptions::default())?;
+        match primary.request_device() {
+            Ok(pair) => (primary, pair),
+            Err(_) => {
+                let sw = HostGpu::request_adapter(&GpuAdapterOptions::software())?;
+                let pair = sw.request_device()?;
+                (sw, pair)
+            }
+        }
+    };
+
+    let shader = device.create_shader_module(GpuShaderSource::Wgsl(req.wgsl))?;
+    let pipeline = device.create_compute_pipeline(&GpuComputePipelineDescriptor {
+        label: Some("ipc-compute".to_string()),
+        module: shader,
+        entry_point: req.entry_point,
+    })?;
+
+    let mut entries = Vec::with_capacity(3);
+    let mut binding = 0u32;
+    if !input.is_empty() {
+        let in_buf = device.create_buffer(&GpuBufferDescriptor {
+            label: Some("ipc-in".to_string()),
+            size: input.len() as u64,
+            usage: GpuBufferUsage::STORAGE | GpuBufferUsage::COPY_DST,
+            mapped_at_creation: false,
+        })?;
+        queue.write_buffer(in_buf, 0, &input)?;
+        entries.push(GpuBindGroupEntry {
+            binding,
+            resource: GpuBindingResource::Buffer {
+                buffer: in_buf,
+                offset: 0,
+                size: None,
+            },
+        });
+        binding += 1;
+    }
+
+    let out_buf = device.create_buffer(&GpuBufferDescriptor {
+        label: Some("ipc-out".to_string()),
+        size: u64::from(req.output_bytes),
+        usage: GpuBufferUsage::STORAGE | GpuBufferUsage::COPY_SRC | GpuBufferUsage::COPY_DST,
+        mapped_at_creation: false,
+    })?;
+    entries.push(GpuBindGroupEntry {
+        binding,
+        resource: GpuBindingResource::Buffer {
+            buffer: out_buf,
+            offset: 0,
+            size: None,
+        },
+    });
+    binding += 1;
+
+    if let Some(ref uniform) = req.uniform {
+        let uni_buf = device.create_buffer(&GpuBufferDescriptor {
+            label: Some("ipc-uniform".to_string()),
+            size: uniform.len() as u64,
+            usage: GpuBufferUsage::UNIFORM | GpuBufferUsage::COPY_DST,
+            mapped_at_creation: false,
+        })?;
+        queue.write_buffer(uni_buf, 0, uniform)?;
+        entries.push(GpuBindGroupEntry {
+            binding,
+            resource: GpuBindingResource::Buffer {
+                buffer: uni_buf,
+                offset: 0,
+                size: None,
+            },
+        });
+    }
+
+    let bind_group = device.create_bind_group(&GpuBindGroupDescriptor {
+        label: Some("ipc-bg0".to_string()),
+        entries,
+    })?;
+
+    let mut encoder = device.create_command_encoder();
+    {
+        let mut pass = encoder.begin_compute_pass();
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, bind_group);
+        pass.dispatch_workgroups(wx, wy, wz);
+    }
+    queue.submit(&[encoder.finish()])?;
+
+    let output = device.read_buffer(out_buf, 0, u64::from(req.output_bytes))?;
+    let resp = WireGpuComputeResp {
+        backend: format!("{:?}", adapter.info().backend),
+    };
+    let resp_meta = serde_json::to_vec(&resp)
+        .map_err(|e| format!("gpu compute response encode failed: {e}"))?;
+    Ok((resp_meta, output))
+}
+
+#[inline(never)]
+fn worker_exec_video_decode(
+    meta: &[u8],
+    chunk_data: Vec<u8>,
+) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let req: WireVideoDecodeReq =
+        serde_json::from_slice(meta).map_err(|e| format!("invalid video decode request: {e}"))?;
+    if req.codec.len() > 128 {
+        return Err("video codec string exceeds 128 bytes".to_string());
+    }
+    if req
+        .description
+        .as_ref()
+        .is_some_and(|d| d.len() > 64 * 1024)
+    {
+        return Err("video decoder description exceeds 64 KiB".to_string());
+    }
+    if chunk_data.len() > MAX_VIDEO_IPC_BYTES {
+        return Err(format!(
+            "video chunk {} exceeds ipc limit {MAX_VIDEO_IPC_BYTES}",
+            chunk_data.len()
+        ));
+    }
+    let config = VideoDecoderConfig {
+        codec: req.codec,
+        coded_width: req.coded_width,
+        coded_height: req.coded_height,
+        description: req.description.map(MediaBytes::from),
+        hardware_acceleration: HardwareAcceleration::NoPreference,
+        optimize_for_latency: true,
+    };
+    let queue = VideoDecoderQueue::new(Arc::new(DesktopVideo), None);
+    let support = queue.is_config_supported(&config);
+    if !support.supported || chunk_data.is_empty() {
+        queue.close();
+        let resp = WireVideoDecodeResp {
+            supported: support.supported,
+            hardware: support.hardware_accelerated,
+            frames: Vec::new(),
+        };
+        let resp_meta = serde_json::to_vec(&resp)
+            .map_err(|e| format!("video decode response encode failed: {e}"))?;
+        return Ok((resp_meta, Vec::new()));
+    }
+
+    let decode_result = (|| -> Result<Vec<ceri_engine::DecodedVideoFrame>, String> {
+        queue.configure(config)?;
+        queue.decode(EncodedVideoChunk {
+            kind: if req.keyframe {
+                EncodedChunkKind::Key
+            } else {
+                EncodedChunkKind::Delta
+            },
+            timestamp_us: req.timestamp_us,
+            duration_us: req.duration_us,
+            data: MediaBytes::from(chunk_data),
+        })?;
+        let token = queue.flush()?;
+        queue.wait_flush(token, Duration::from_secs(10))?;
+        Ok(queue.drain_frames())
+    })();
+    queue.close();
+    let decoded = decode_result?;
+
+    let limit = service_blob_limit(SERVICE_VIDEO_DECODE, true).map_err(|e| e.to_string())?;
+    let mut frames = Vec::with_capacity(decoded.len());
+    let mut bgra_blob = Vec::new();
+    for item in decoded {
+        let len = item.frame.bgra.len();
+        let next_total = bgra_blob
+            .len()
+            .checked_add(len)
+            .ok_or_else(|| "video decode output size overflow".to_string())?;
+        if next_total > limit {
+            return Err(format!(
+                "video decode output {next_total} exceeds ipc limit {limit}"
+            ));
+        }
+        let byte_offset = bgra_blob.len();
+        bgra_blob.extend_from_slice(&item.frame.bgra);
+        frames.push(VideoFrameIpcMeta {
+            width: item.frame.width,
+            height: item.frame.height,
+            timestamp_us: item.timestamp_us,
+            duration_us: item.duration_us,
+            byte_offset,
+            byte_len: len,
+        });
+    }
+    let resp = WireVideoDecodeResp {
+        supported: true,
+        hardware: support.hardware_accelerated,
+        frames,
+    };
+    let resp_meta = serde_json::to_vec(&resp)
+        .map_err(|e| format!("video decode response encode failed: {e}"))?;
+    Ok((resp_meta, bgra_blob))
+}
+
+#[inline(never)]
+fn worker_exec_print_pdf(
+    host: &mut Option<Box<EngineHost>>,
+    meta: &[u8],
+) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let Some(engine) = host.as_deref_mut() else {
+        return Err("renderer worker is not initialized".to_string());
+    };
+    let req: WirePrintPdfReq =
+        serde_json::from_slice(meta).map_err(|e| format!("invalid print pdf request: {e}"))?;
+    let options = PrintOptions {
+        paper_width_pt: req.paper_width_pt,
+        paper_height_pt: req.paper_height_pt,
+        margins_pt: req.margins_pt,
+        landscape: req.landscape,
+        scale: req.scale,
+        dpi: req.dpi,
+        print_background: req.print_background,
+        max_pages: req.max_pages.min(200),
+    };
+    let doc = engine.render_print_pages(options)?;
+    let page_count = doc.pages.len();
+    let pdf = PdfPrintProvider.render_pdf(&doc)?;
+    if pdf.len() > MAX_PRINT_IPC_PDF_BYTES {
+        return Err(format!(
+            "rendered pdf {} exceeds ipc limit {MAX_PRINT_IPC_PDF_BYTES}",
+            pdf.len()
+        ));
+    }
+    let resp = WirePrintPdfResp { page_count };
+    let resp_meta =
+        serde_json::to_vec(&resp).map_err(|e| format!("print pdf response encode failed: {e}"))?;
+    Ok((resp_meta, pdf))
+}
+
+#[inline(never)]
+fn worker_handle_service(
+    host: &mut Option<Box<EngineHost>>,
+    worker_epoch: u64,
+    encode_buf: &mut Vec<u8>,
+    channel: &SharedChannel,
+    frame: ServiceFrame,
+) -> Result<(), String> {
+    let request_id = frame.request_id;
+    let kind = frame.kind;
+    let result = if worker_epoch == 0 || frame.epoch != worker_epoch {
+        Err(format!(
+            "stale service request epoch {} (worker epoch {worker_epoch})",
+            frame.epoch
+        ))
+    } else {
+        match kind {
+            SERVICE_IMAGE_DECODE => worker_exec_image_decode(&frame.meta, frame.blob),
+            SERVICE_GPU_COMPUTE => worker_exec_gpu_compute(&frame.meta, frame.blob),
+            SERVICE_VIDEO_DECODE => worker_exec_video_decode(&frame.meta, frame.blob),
+            SERVICE_PRINT_PDF => worker_exec_print_pdf(host, &frame.meta),
+            other => Err(format!("unknown ipc service kind {other}")),
+        }
+    };
+    match result {
+        Ok((resp_meta, resp_blob)) => worker_send_service_response(
+            channel,
+            encode_buf,
+            ServiceHeader {
+                request_id,
+                epoch: worker_epoch,
+                kind,
+                ok: true,
+                is_response: true,
+            },
+            &resp_meta,
+            &resp_blob,
+        ),
+        Err(detail) => {
+            let err_meta = serde_json::to_vec(&WireServiceError { detail })
+                .map_err(|e| format!("service error encode failed: {e}"))?;
+            worker_send_service_response(
+                channel,
+                encode_buf,
+                ServiceHeader {
+                    request_id,
+                    epoch: worker_epoch,
+                    kind,
+                    ok: false,
+                    is_response: true,
+                },
+                &err_meta,
+                &[],
+            )
+        }
+    }
+}
+
+#[inline(never)]
 fn worker_handle_recovery(
     host: &mut Option<Box<EngineHost>>,
     channel: &SharedChannel,
@@ -2090,6 +2788,7 @@ fn worker_loop(
         .map_err(|error| error.to_string())?;
 
     let mut host: Option<Box<EngineHost>> = None;
+    let mut worker_epoch: u64 = 0;
     let mut last_sent: Option<(u64, u32, u32)> = None;
     let mut encode_buf: Vec<u8> = Vec::new();
     let mut rx_buf: Vec<u8> = Vec::new();
@@ -2097,6 +2796,7 @@ fn worker_loop(
     while let Some(message) = recv_host_message(&channel, &mut rx_buf)? {
         match message {
             HostMessage::Init {
+                epoch,
                 width,
                 height,
                 scale,
@@ -2111,6 +2811,7 @@ fn worker_loop(
                 enable_script_dialogs,
                 grants,
             } => {
+                worker_epoch = epoch;
                 last_sent = None;
                 host = Some(worker_handle_init(
                     &channel,
@@ -2172,6 +2873,9 @@ fn worker_loop(
             } => {
                 last_sent = None;
                 worker_handle_recovery(&mut host, &channel, request_id, status, &detail)?;
+            }
+            HostMessage::Service(frame) => {
+                worker_handle_service(&mut host, worker_epoch, &mut encode_buf, &channel, *frame)?;
             }
             HostMessage::Shutdown => {
                 let _ = channel.send_json(&WorkerMessage::ShutdownAck);
@@ -2308,6 +3012,7 @@ pub struct SandboxedRenderer {
     restarts: u8,
     crashes: Vec<CrashReport>,
     recovery: Option<RecoveryState>,
+    epoch: u64,
     next_request_id: u64,
 }
 
@@ -2358,6 +3063,7 @@ impl SandboxedRenderer {
             restarts: 0,
             crashes: Vec::new(),
             recovery: None,
+            epoch: 0,
             next_request_id: 1,
         };
         renderer.start_worker()?;
@@ -2408,6 +3114,7 @@ impl SandboxedRenderer {
             restarts: 0,
             crashes: Vec::new(),
             recovery: None,
+            epoch: 0,
             next_request_id: 1,
         };
         if let Err(error) = renderer.start_worker() {
@@ -2474,6 +3181,10 @@ impl SandboxedRenderer {
 
     pub fn restarts(&self) -> u8 {
         self.restarts
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch
     }
 
     pub fn crashes(&self) -> &[CrashReport] {
@@ -2821,6 +3532,292 @@ impl SandboxedRenderer {
         }
     }
 
+    pub fn decode_image(
+        &mut self,
+        request: &ImageDecodeIpcRequest,
+    ) -> Result<ImageDecodeIpcReply, String> {
+        self.decode_image_inner(request, None)
+    }
+
+    pub fn decode_image_at_epoch(
+        &mut self,
+        expected_epoch: u64,
+        request: &ImageDecodeIpcRequest,
+    ) -> Result<ImageDecodeIpcReply, String> {
+        self.decode_image_inner(request, Some(expected_epoch))
+    }
+
+    #[inline(never)]
+    fn decode_image_inner(
+        &mut self,
+        request: &ImageDecodeIpcRequest,
+        expected_epoch: Option<u64>,
+    ) -> Result<ImageDecodeIpcReply, String> {
+        if request.mime_type.len() > 128 {
+            return Err("image mime type exceeds 128 bytes".to_string());
+        }
+        if request.data.is_empty() || request.data.len() > MAX_IMAGE_IPC_BYTES {
+            return Err(format!(
+                "image payload {} outside 1..={MAX_IMAGE_IPC_BYTES}",
+                request.data.len()
+            ));
+        }
+        let wire_req = WireImageDecodeReq {
+            mime_type: request.mime_type.clone(),
+            frame_index: request.frame_index,
+            complete_frames_only: request.complete_frames_only,
+        };
+        let meta = serde_json::to_vec(&wire_req)
+            .map_err(|e| format!("image decode request encode failed: {e}"))?;
+        let (epoch, resp_meta, rgba) =
+            self.send_service_request(SERVICE_IMAGE_DECODE, &meta, &request.data, expected_epoch)?;
+        let resp: WireImageDecodeResp = serde_json::from_slice(&resp_meta)
+            .map_err(|e| format!("invalid image decode response metadata: {e}"))?;
+        let expected_rgba = (resp.width as usize)
+            .checked_mul(resp.height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| "decoded image dimensions overflow".to_string())?;
+        if rgba.len() != expected_rgba {
+            return Err(format!(
+                "decoded image rgba length {} does not match {}x{}x4",
+                rgba.len(),
+                resp.width,
+                resp.height
+            ));
+        }
+        Ok(ImageDecodeIpcReply {
+            epoch,
+            width: resp.width,
+            height: resp.height,
+            frame_count: resp.frame_count,
+            duration_us: resp.duration_us,
+            animated: resp.animated,
+            rgba,
+        })
+    }
+
+    pub fn run_gpu_compute(
+        &mut self,
+        request: &GpuComputeIpcRequest,
+    ) -> Result<GpuComputeIpcReply, String> {
+        self.run_gpu_compute_inner(request, None)
+    }
+
+    pub fn run_gpu_compute_at_epoch(
+        &mut self,
+        expected_epoch: u64,
+        request: &GpuComputeIpcRequest,
+    ) -> Result<GpuComputeIpcReply, String> {
+        self.run_gpu_compute_inner(request, Some(expected_epoch))
+    }
+
+    #[inline(never)]
+    fn run_gpu_compute_inner(
+        &mut self,
+        request: &GpuComputeIpcRequest,
+        expected_epoch: Option<u64>,
+    ) -> Result<GpuComputeIpcReply, String> {
+        if request.wgsl.is_empty() || request.wgsl.len() > MAX_GPU_WGSL_BYTES {
+            return Err(format!(
+                "gpu wgsl length {} outside 1..={MAX_GPU_WGSL_BYTES}",
+                request.wgsl.len()
+            ));
+        }
+        if request.entry_point.is_empty() || request.entry_point.len() > 256 {
+            return Err("gpu compute entry point length outside 1..=256".to_string());
+        }
+        if request.output_bytes == 0
+            || request.output_bytes as usize > MAX_GPU_IPC_BYTES
+            || !request.output_bytes.is_multiple_of(4)
+        {
+            return Err(format!(
+                "gpu output_bytes {} must be non-zero, 4-byte aligned, and <= {MAX_GPU_IPC_BYTES}",
+                request.output_bytes
+            ));
+        }
+        if !request.input.is_empty()
+            && (request.input.len() > MAX_GPU_IPC_BYTES || !request.input.len().is_multiple_of(4))
+        {
+            return Err(format!(
+                "gpu input length {} must be 4-byte aligned and <= {MAX_GPU_IPC_BYTES}",
+                request.input.len()
+            ));
+        }
+        if let Some(ref uniform) = request.uniform
+            && (uniform.is_empty() || uniform.len() > 64 * 1024 || !uniform.len().is_multiple_of(4))
+        {
+            return Err(format!(
+                "gpu uniform length {} must be 1..=65536 and 4-byte aligned",
+                uniform.len()
+            ));
+        }
+        let [wx, wy, wz] = request.workgroups;
+        let total_groups = u64::from(wx)
+            .saturating_mul(u64::from(wy))
+            .saturating_mul(u64::from(wz));
+        if wx == 0 || wy == 0 || wz == 0 || total_groups > 65_535 {
+            return Err(format!(
+                "gpu workgroups [{wx}, {wy}, {wz}] outside ipc dispatch cap (total <= 65535)"
+            ));
+        }
+        let wire_req = WireGpuComputeReq {
+            wgsl: request.wgsl.clone(),
+            entry_point: request.entry_point.clone(),
+            workgroups: request.workgroups,
+            uniform: request.uniform.clone(),
+            output_bytes: request.output_bytes,
+            prefer_software: request.prefer_software,
+        };
+        let meta = serde_json::to_vec(&wire_req)
+            .map_err(|e| format!("gpu compute request encode failed: {e}"))?;
+        let (epoch, resp_meta, output) =
+            self.send_service_request(SERVICE_GPU_COMPUTE, &meta, &request.input, expected_epoch)?;
+        let resp: WireGpuComputeResp = serde_json::from_slice(&resp_meta)
+            .map_err(|e| format!("invalid gpu compute response metadata: {e}"))?;
+        if output.len() != request.output_bytes as usize {
+            return Err(format!(
+                "gpu compute output length {} does not match requested {}",
+                output.len(),
+                request.output_bytes
+            ));
+        }
+        Ok(GpuComputeIpcReply {
+            epoch,
+            backend: resp.backend,
+            output,
+        })
+    }
+
+    pub fn decode_video_chunk(
+        &mut self,
+        request: &VideoDecodeIpcRequest,
+    ) -> Result<VideoDecodeIpcReply, String> {
+        self.decode_video_chunk_inner(request, None)
+    }
+
+    pub fn decode_video_chunk_at_epoch(
+        &mut self,
+        expected_epoch: u64,
+        request: &VideoDecodeIpcRequest,
+    ) -> Result<VideoDecodeIpcReply, String> {
+        self.decode_video_chunk_inner(request, Some(expected_epoch))
+    }
+
+    #[inline(never)]
+    fn decode_video_chunk_inner(
+        &mut self,
+        request: &VideoDecodeIpcRequest,
+        expected_epoch: Option<u64>,
+    ) -> Result<VideoDecodeIpcReply, String> {
+        if request.codec.len() > 128 {
+            return Err("video codec string exceeds 128 bytes".to_string());
+        }
+        if request
+            .description
+            .as_ref()
+            .is_some_and(|d| d.len() > 64 * 1024)
+        {
+            return Err("video decoder description exceeds 64 KiB".to_string());
+        }
+        if request.chunk_data.len() > MAX_VIDEO_IPC_BYTES {
+            return Err(format!(
+                "video chunk {} exceeds ipc limit {MAX_VIDEO_IPC_BYTES}",
+                request.chunk_data.len()
+            ));
+        }
+        let wire_req = WireVideoDecodeReq {
+            codec: request.codec.clone(),
+            coded_width: request.coded_width,
+            coded_height: request.coded_height,
+            description: request.description.clone(),
+            timestamp_us: request.timestamp_us,
+            duration_us: request.duration_us,
+            keyframe: request.keyframe,
+        };
+        let meta = serde_json::to_vec(&wire_req)
+            .map_err(|e| format!("video decode request encode failed: {e}"))?;
+        let (epoch, resp_meta, bgra_blob) = self.send_service_request(
+            SERVICE_VIDEO_DECODE,
+            &meta,
+            &request.chunk_data,
+            expected_epoch,
+        )?;
+        let resp: WireVideoDecodeResp = serde_json::from_slice(&resp_meta)
+            .map_err(|e| format!("invalid video decode response metadata: {e}"))?;
+        for frame in &resp.frames {
+            let expected_bytes = (frame.width as usize)
+                .checked_mul(frame.height as usize)
+                .and_then(|px| px.checked_mul(4))
+                .ok_or_else(|| "decoded video frame dimensions overflow".to_string())?;
+            let end = frame
+                .byte_offset
+                .checked_add(frame.byte_len)
+                .ok_or_else(|| "decoded video frame range overflow".to_string())?;
+            if frame.byte_len != expected_bytes || end > bgra_blob.len() {
+                return Err(format!(
+                    "decoded video frame slice {}..{} invalid for {}x{} blob of {} bytes",
+                    frame.byte_offset,
+                    end,
+                    frame.width,
+                    frame.height,
+                    bgra_blob.len()
+                ));
+            }
+        }
+        Ok(VideoDecodeIpcReply {
+            epoch,
+            supported: resp.supported,
+            hardware: resp.hardware,
+            frames: resp.frames,
+            bgra_blob,
+        })
+    }
+
+    pub fn print_pdf(&mut self, options: PrintOptions) -> Result<PrintPdfIpcReply, String> {
+        self.print_pdf_inner(options, None)
+    }
+
+    pub fn print_pdf_at_epoch(
+        &mut self,
+        expected_epoch: u64,
+        options: PrintOptions,
+    ) -> Result<PrintPdfIpcReply, String> {
+        self.print_pdf_inner(options, Some(expected_epoch))
+    }
+
+    #[inline(never)]
+    fn print_pdf_inner(
+        &mut self,
+        options: PrintOptions,
+        expected_epoch: Option<u64>,
+    ) -> Result<PrintPdfIpcReply, String> {
+        options.validate()?;
+        let wire_req = WirePrintPdfReq {
+            paper_width_pt: options.paper_width_pt,
+            paper_height_pt: options.paper_height_pt,
+            margins_pt: options.margins_pt,
+            landscape: options.landscape,
+            scale: options.scale,
+            dpi: options.dpi,
+            print_background: options.print_background,
+            max_pages: options.max_pages.min(200),
+        };
+        let meta = serde_json::to_vec(&wire_req)
+            .map_err(|e| format!("print pdf request encode failed: {e}"))?;
+        let (epoch, resp_meta, pdf) =
+            self.send_service_request(SERVICE_PRINT_PDF, &meta, &[], expected_epoch)?;
+        let resp: WirePrintPdfResp = serde_json::from_slice(&resp_meta)
+            .map_err(|e| format!("invalid print pdf response metadata: {e}"))?;
+        if resp.page_count == 0 || !pdf.starts_with(b"%PDF-") {
+            return Err("renderer returned malformed pdf payload".to_string());
+        }
+        Ok(PrintPdfIpcReply {
+            epoch,
+            page_count: resp.page_count,
+            pdf,
+        })
+    }
+
     pub fn shutdown(&mut self) {
         let already_exited = self
             .child
@@ -2919,9 +3916,11 @@ impl SandboxedRenderer {
             return Err(format!("expected worker Ready message, got {ready:?}"));
         };
 
+        let next_epoch = self.epoch.saturating_add(1);
         write_json(
             &mut writer,
             &HostMessage::Init {
+                epoch: next_epoch,
                 width: self.config.viewport.width,
                 height: self.config.viewport.height,
                 scale: self.config.scale,
@@ -2943,6 +3942,7 @@ impl SandboxedRenderer {
         self.reader = Some(reader);
         self.writer = Some(writer);
         self.worker_sandboxed = sandboxed;
+        self.epoch = next_epoch;
         self.last_frame = None;
         Ok(())
     }
@@ -3118,6 +4118,191 @@ impl SandboxedRenderer {
                 other => {
                     return Err(IpcError::Protocol(format!(
                         "unexpected frame tag {other} during render"
+                    )));
+                }
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn send_service_request(
+        &mut self,
+        kind: u8,
+        meta_bytes: &[u8],
+        blob: &[u8],
+        expected_epoch: Option<u64>,
+    ) -> Result<(u64, Vec<u8>, Vec<u8>), String> {
+        if meta_bytes.len() > MAX_SERVICE_META_BYTES {
+            return Err(format!(
+                "service metadata {} exceeds limit {MAX_SERVICE_META_BYTES}",
+                meta_bytes.len()
+            ));
+        }
+        let blob_limit = service_blob_limit(kind, false).map_err(|e| e.to_string())?;
+        if blob.len() > blob_limit {
+            return Err(format!(
+                "service blob {} exceeds limit {blob_limit} for kind {kind}",
+                blob.len()
+            ));
+        }
+        if let Some(expected) = expected_epoch
+            && self.epoch != expected
+        {
+            return Err(format!(
+                "stale renderer epoch: expected {expected}, active {}",
+                self.epoch
+            ));
+        }
+        if self.recovery.is_some() {
+            return Err("sandboxed renderer is in recovery mode".to_string());
+        }
+        let mut retried = false;
+        loop {
+            if let Some(expected) = expected_epoch
+                && self.epoch != expected
+            {
+                return Err(format!(
+                    "stale renderer epoch: expected {expected}, active {}",
+                    self.epoch
+                ));
+            }
+            let active_epoch = self.epoch;
+            let request_id = self.next_id();
+            let header = ServiceHeader {
+                request_id,
+                epoch: active_epoch,
+                kind,
+                ok: true,
+                is_response: false,
+            };
+            match self.send_and_recv_service_once(header, meta_bytes, blob) {
+                Ok(resp) => {
+                    if !resp.ok {
+                        let detail = serde_json::from_slice::<WireServiceError>(&resp.meta)
+                            .map(|err| err.detail)
+                            .unwrap_or_else(|_| "renderer service request failed".to_string());
+                        return Err(detail);
+                    }
+                    return Ok((resp.epoch, resp.meta, resp.blob));
+                }
+                Err(error) => {
+                    let restarted = self.handle_crash(error.to_string());
+                    if let Some(expected) = expected_epoch {
+                        return Err(format!(
+                            "renderer epoch {expected} fenced after worker crash (active epoch {}): {error}",
+                            self.epoch
+                        ));
+                    }
+                    if restarted && !retried {
+                        retried = true;
+                        continue;
+                    }
+                    return Err(format!(
+                        "sandboxed renderer service request failed after crash: {error}"
+                    ));
+                }
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn send_and_recv_service_once(
+        &mut self,
+        header: ServiceHeader,
+        meta_bytes: &[u8],
+        blob: &[u8],
+    ) -> Result<ServiceFrame, IpcError> {
+        let mut head = Vec::new();
+        encode_service_header_into(header, meta_bytes, blob.len(), &mut head)?;
+        let writer = self
+            .writer
+            .as_mut()
+            .ok_or_else(|| IpcError::Disconnected("no active renderer pipe".into()))?;
+        write_frame_parts(writer, FRAME_SERVICE_REQ, &head, blob)?;
+
+        let mut callbacks = 0usize;
+        loop {
+            let tag = self.read_next_frame_into_buf()?;
+            match tag {
+                FRAME_SERVICE_RESP => {
+                    let resp = decode_service_frame(&self.rx_buf, true)?;
+                    shrink_buffer_if_oversized(&mut self.rx_buf, MIN_STAGING_KEEP_BYTES);
+                    if resp.request_id != header.request_id {
+                        return Err(IpcError::Protocol(format!(
+                            "service response id mismatch: expected {}, got {}",
+                            header.request_id, resp.request_id
+                        )));
+                    }
+                    if resp.epoch != header.epoch {
+                        return Err(IpcError::Protocol(format!(
+                            "service response epoch mismatch: expected {}, got {}",
+                            header.epoch, resp.epoch
+                        )));
+                    }
+                    if resp.kind != header.kind {
+                        return Err(IpcError::Protocol(format!(
+                            "service response kind mismatch: expected {}, got {}",
+                            header.kind, resp.kind
+                        )));
+                    }
+                    return Ok(resp);
+                }
+                FRAME_COMMAND => {
+                    callbacks += 1;
+                    if callbacks > MAX_CALLBACKS_PER_REQUEST {
+                        return Err(IpcError::Protocol(
+                            "worker exceeded per-request callback limit".into(),
+                        ));
+                    }
+                    let payload = std::mem::take(&mut self.rx_buf);
+                    let res = self.answer_command(&payload);
+                    self.rx_buf = payload;
+                    res?;
+                }
+                FRAME_JSON => {
+                    let reply: WorkerMessage = serde_json::from_slice(&self.rx_buf)
+                        .map_err(|error| IpcError::Protocol(error.to_string()))?;
+                    match reply {
+                        WorkerMessage::ResourceRequest { id, url } => {
+                            callbacks += 1;
+                            if callbacks > MAX_CALLBACKS_PER_REQUEST {
+                                return Err(IpcError::Protocol(
+                                    "worker exceeded per-request callback limit".into(),
+                                ));
+                            }
+                            self.answer_resource(id, &url)?;
+                        }
+                        WorkerMessage::DialogRequest { id, kind } => {
+                            callbacks += 1;
+                            if callbacks > MAX_CALLBACKS_PER_REQUEST {
+                                return Err(IpcError::Protocol(
+                                    "worker exceeded per-request callback limit".into(),
+                                ));
+                            }
+                            self.answer_dialog(id, kind)?;
+                        }
+                        WorkerMessage::PageEvent { name, payload, .. } => {
+                            callbacks += 1;
+                            if callbacks > MAX_CALLBACKS_PER_REQUEST {
+                                return Err(IpcError::Protocol(
+                                    "worker exceeded per-request callback limit".into(),
+                                ));
+                            }
+                            self.record_page_event(name, payload);
+                        }
+                        WorkerMessage::Error { detail, .. } => {
+                            return Err(IpcError::Protocol(detail));
+                        }
+                        other => {
+                            return Err(IpcError::Protocol(format!(
+                                "unexpected reply during service request: {other:?}"
+                            )));
+                        }
+                    }
+                }
+                other => {
+                    return Err(IpcError::Protocol(format!(
+                        "unexpected frame tag {other} during service request"
                     )));
                 }
             }
@@ -3655,6 +4840,110 @@ impl SandboxedRendererPool {
         events
     }
 
+    pub fn window_epoch(&self, label: &str) -> Option<u64> {
+        self.windows.get(label).map(SandboxedRenderer::epoch)
+    }
+
+    pub fn decode_image(
+        &mut self,
+        label: &str,
+        request: &ImageDecodeIpcRequest,
+    ) -> Result<ImageDecodeIpcReply, String> {
+        let window = self
+            .windows
+            .get_mut(label)
+            .ok_or_else(|| format!("unknown window '{label}'"))?;
+        window.decode_image(request)
+    }
+
+    pub fn decode_image_at_epoch(
+        &mut self,
+        label: &str,
+        expected_epoch: u64,
+        request: &ImageDecodeIpcRequest,
+    ) -> Result<ImageDecodeIpcReply, String> {
+        let window = self
+            .windows
+            .get_mut(label)
+            .ok_or_else(|| format!("unknown window '{label}'"))?;
+        window.decode_image_at_epoch(expected_epoch, request)
+    }
+
+    pub fn run_gpu_compute(
+        &mut self,
+        label: &str,
+        request: &GpuComputeIpcRequest,
+    ) -> Result<GpuComputeIpcReply, String> {
+        let window = self
+            .windows
+            .get_mut(label)
+            .ok_or_else(|| format!("unknown window '{label}'"))?;
+        window.run_gpu_compute(request)
+    }
+
+    pub fn run_gpu_compute_at_epoch(
+        &mut self,
+        label: &str,
+        expected_epoch: u64,
+        request: &GpuComputeIpcRequest,
+    ) -> Result<GpuComputeIpcReply, String> {
+        let window = self
+            .windows
+            .get_mut(label)
+            .ok_or_else(|| format!("unknown window '{label}'"))?;
+        window.run_gpu_compute_at_epoch(expected_epoch, request)
+    }
+
+    pub fn decode_video_chunk(
+        &mut self,
+        label: &str,
+        request: &VideoDecodeIpcRequest,
+    ) -> Result<VideoDecodeIpcReply, String> {
+        let window = self
+            .windows
+            .get_mut(label)
+            .ok_or_else(|| format!("unknown window '{label}'"))?;
+        window.decode_video_chunk(request)
+    }
+
+    pub fn decode_video_chunk_at_epoch(
+        &mut self,
+        label: &str,
+        expected_epoch: u64,
+        request: &VideoDecodeIpcRequest,
+    ) -> Result<VideoDecodeIpcReply, String> {
+        let window = self
+            .windows
+            .get_mut(label)
+            .ok_or_else(|| format!("unknown window '{label}'"))?;
+        window.decode_video_chunk_at_epoch(expected_epoch, request)
+    }
+
+    pub fn print_pdf(
+        &mut self,
+        label: &str,
+        options: PrintOptions,
+    ) -> Result<PrintPdfIpcReply, String> {
+        let window = self
+            .windows
+            .get_mut(label)
+            .ok_or_else(|| format!("unknown window '{label}'"))?;
+        window.print_pdf(options)
+    }
+
+    pub fn print_pdf_at_epoch(
+        &mut self,
+        label: &str,
+        expected_epoch: u64,
+        options: PrintOptions,
+    ) -> Result<PrintPdfIpcReply, String> {
+        let window = self
+            .windows
+            .get_mut(label)
+            .ok_or_else(|| format!("unknown window '{label}'"))?;
+        window.print_pdf_at_epoch(expected_epoch, options)
+    }
+
     pub fn check_all_alive(&mut self) -> Vec<(String, CrashReport)> {
         let mut crashed = Vec::new();
         for (label, window) in &mut self.windows {
@@ -3716,6 +5005,7 @@ mod tests {
     const TEST_WORKER_ENV: &str = "CERI_TEST_RENDERER_WORKER";
     const TEST_WORKER_HANG_ENV: &str = "CERI_TEST_RENDERER_HANG";
     const TEST_WORKER_BAD_HANDSHAKE_ENV: &str = "CERI_TEST_RENDERER_BAD_HANDSHAKE";
+    const TEST_WORKER_BAD_EPOCH_ENV: &str = "CERI_TEST_RENDERER_BAD_EPOCH";
 
     fn test_worker_config(viewport: Size) -> RendererConfig {
         let exe = std::env::current_exe().expect("test executable");
@@ -3774,6 +5064,46 @@ mod tests {
             );
             let _ = read_frame(&mut r);
             std::thread::sleep(std::time::Duration::from_secs(30));
+            return;
+        }
+        if std::env::var_os(TEST_WORKER_BAD_EPOCH_ENV).is_some() {
+            // accept ready + init, then answer the first service request with a spoofed epoch
+            let mut r = BufReader::new(reader);
+            let mut w = BufWriter::new(writer);
+            let _ = write_json(
+                &mut w,
+                &WorkerMessage::Ready {
+                    pid: std::process::id(),
+                    sandboxed: true,
+                },
+            );
+            let _ = read_frame(&mut r);
+            if let Ok((FRAME_SERVICE_REQ, payload)) = read_frame(&mut r)
+                && let Ok(req) = decode_service_frame(&payload, false)
+            {
+                let mut head = Vec::new();
+                let resp_meta = serde_json::to_vec(&WireImageDecodeResp {
+                    width: 1,
+                    height: 1,
+                    frame_count: 1,
+                    duration_us: 0,
+                    animated: false,
+                })
+                .expect("encode spoof meta");
+                let _ = encode_service_header_into(
+                    ServiceHeader {
+                        request_id: req.request_id,
+                        epoch: req.epoch.wrapping_add(99),
+                        kind: req.kind,
+                        ok: true,
+                        is_response: true,
+                    },
+                    &resp_meta,
+                    4,
+                    &mut head,
+                );
+                let _ = write_frame_parts(&mut w, FRAME_SERVICE_RESP, &head, &[1, 2, 3, 4]);
+            }
             return;
         }
         run_worker_on_pipes(reader, writer, true).expect("worker loop should finish cleanly");
@@ -5226,5 +6556,520 @@ mod tests {
         ] {
             assert_eq!(origin_of_url(bad_url), None, "{bad_url:?}");
         }
+    }
+
+    #[test]
+    fn adversarial_service_frame_fuzz_and_strict_limits_never_panic_or_smuggle() {
+        let mut head = Vec::new();
+        let meta = br#"{"mime_type":"image/png","frame_index":0,"complete_frames_only":true}"#;
+        let blob = vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4];
+        encode_service_header_into(
+            ServiceHeader {
+                request_id: 77,
+                epoch: 3,
+                kind: SERVICE_IMAGE_DECODE,
+                ok: true,
+                is_response: false,
+            },
+            meta,
+            blob.len(),
+            &mut head,
+        )
+        .expect("encode service header");
+        let mut valid_req = head.clone();
+        valid_req.extend_from_slice(&blob);
+
+        let decoded = decode_service_frame(&valid_req, false).expect("decode valid service frame");
+        assert_eq!(decoded.request_id, 77);
+        assert_eq!(decoded.epoch, 3);
+        assert_eq!(decoded.kind, SERVICE_IMAGE_DECODE);
+        assert!(decoded.ok);
+        assert_eq!(decoded.meta, meta);
+        assert_eq!(decoded.blob, blob);
+
+        // non-zero reserved bytes in service header must fail
+        let mut bad_reserved = valid_req.clone();
+        bad_reserved[18] = 1;
+        assert!(decode_service_frame(&bad_reserved, false).is_err());
+
+        // invalid ok flag outside 0..=1 must fail
+        let mut bad_ok = valid_req.clone();
+        bad_ok[17] = 2;
+        assert!(decode_service_frame(&bad_ok, false).is_err());
+
+        // unknown service kind must fail
+        let mut bad_kind = valid_req.clone();
+        bad_kind[16] = 99;
+        assert!(decode_service_frame(&bad_kind, false).is_err());
+
+        // trailing bytes after blob must fail
+        let mut trailing = valid_req.clone();
+        trailing.push(0);
+        assert!(decode_service_frame(&trailing, false).is_err());
+
+        // print pdf requests disallow any incoming blob payload
+        assert!(
+            encode_service_header_into(
+                ServiceHeader {
+                    request_id: 1,
+                    epoch: 1,
+                    kind: SERVICE_PRINT_PDF,
+                    ok: true,
+                    is_response: false,
+                },
+                b"{}",
+                1,
+                &mut head,
+            )
+            .is_err()
+        );
+
+        // oversized metadata and oversized blobs must be rejected before encoding
+        let huge_meta = vec![b'a'; MAX_SERVICE_META_BYTES + 1];
+        assert!(
+            encode_service_header_into(
+                ServiceHeader {
+                    request_id: 1,
+                    epoch: 1,
+                    kind: SERVICE_IMAGE_DECODE,
+                    ok: true,
+                    is_response: false,
+                },
+                &huge_meta,
+                0,
+                &mut head,
+            )
+            .is_err()
+        );
+        assert!(
+            encode_service_header_into(
+                ServiceHeader {
+                    request_id: 1,
+                    epoch: 1,
+                    kind: SERVICE_GPU_COMPUTE,
+                    ok: true,
+                    is_response: false,
+                },
+                b"{}",
+                MAX_GPU_IPC_BYTES + 1,
+                &mut head,
+            )
+            .is_err()
+        );
+
+        let mut valid_wire_req = Vec::new();
+        write_frame(&mut valid_wire_req, FRAME_SERVICE_REQ, &valid_req).expect("write wire req");
+        let valid_cmd = encode_command_invoke(
+            9,
+            &CommandCall {
+                window: "main".into(),
+                origin: APP_ORIGIN.into(),
+                command: "ping".into(),
+                payload: "{}".into(),
+                body: Some(vec![1, 2, 3]),
+                headers: vec![("X-Test".into(), "1".into())],
+            },
+        )
+        .expect("encode cmd");
+        let valid_res = encode_resource_reply(
+            12,
+            &ResourceReply::Ok {
+                mime_type: "text/plain".into(),
+                body: b"hello".to_vec(),
+            },
+        );
+
+        let mut rng: u64 = 0x517c_c1b7_2722_0a95;
+        let mut next_u64 = || -> u64 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        let mut rx = Vec::new();
+        for iter in 0..3000usize {
+            let mut mutated = match iter % 5 {
+                0 => valid_req.clone(),
+                1 => valid_wire_req.clone(),
+                2 => valid_cmd.clone(),
+                3 => valid_res.clone(),
+                _ => {
+                    let len = (next_u64() as usize) % 320;
+                    (0..len).map(|_| next_u64() as u8).collect()
+                }
+            };
+            if !mutated.is_empty() {
+                let flips = 1 + ((next_u64() as usize) % 5);
+                for _ in 0..flips {
+                    let idx = (next_u64() as usize) % mutated.len();
+                    mutated[idx] ^= 1u8 << ((next_u64() % 8) as u8);
+                }
+                if next_u64() & 3 == 0 {
+                    let new_len = (next_u64() as usize) % (mutated.len() + 1);
+                    mutated.truncate(new_len);
+                }
+            }
+            let _ = read_frame_into(&mut Cursor::new(&mutated), &mut rx);
+            if let Ok(frame) = decode_service_frame(&mutated, false) {
+                assert!(frame.meta.len() <= MAX_SERVICE_META_BYTES);
+                assert!(frame.blob.len() <= service_blob_limit(frame.kind, false).unwrap());
+            }
+            if let Ok(frame) = decode_service_frame(&mutated, true) {
+                assert!(frame.meta.len() <= MAX_SERVICE_META_BYTES);
+                assert!(frame.blob.len() <= service_blob_limit(frame.kind, true).unwrap());
+            }
+            let _ = decode_command_invoke(&mutated);
+            let _ = decode_resource_reply(&mutated);
+        }
+    }
+
+    #[test]
+    fn sandboxed_pool_routes_image_gpu_video_and_print_services_with_epoch_fencing_and_crash_recovery()
+     {
+        let html = b"<title>Pool Print</title>\
+            <style>\
+                @page { size: 400pt 300pt; margin: 20pt; }\
+                html, body { margin: 0; padding: 0; background: #ffffff; }\
+                .p1 { height: 120px; background: #cc2222; }\
+                .p2 { break-before: page; height: 120px; background: #2244cc; }\
+            </style>\
+            <div class='p1'></div><div class='p2'></div>";
+        let broker: Arc<dyn HostResourceBroker> = Arc::new(MapBroker::new().insert(
+            "/index.html",
+            "text/html; charset=utf-8",
+            html.to_vec(),
+        ));
+
+        let mut alpha_cfg = test_worker_config(Size {
+            width: 320.0,
+            height: 240.0,
+        });
+        alpha_cfg.window_label = "alpha".into();
+        alpha_cfg.max_restarts = 2;
+
+        let mut beta_cfg = test_worker_config(Size {
+            width: 320.0,
+            height: 240.0,
+        });
+        beta_cfg.window_label = "beta".into();
+        beta_cfg.focused = false;
+        beta_cfg.max_restarts = 1;
+
+        let mut pool = SandboxedRendererPool::new();
+        pool.open_window(alpha_cfg, broker.clone(), RendererBridges::default())
+            .expect("open alpha");
+        pool.open_window(beta_cfg, broker, RendererBridges::default())
+            .expect("open beta");
+        assert_eq!(pool.window_epoch("alpha"), Some(1));
+        assert_eq!(pool.window_epoch("beta"), Some(1));
+
+        let nav_a = pool
+            .window_mut("alpha")
+            .unwrap()
+            .navigate("https://app.ceri.invalid/")
+            .expect("navigate alpha");
+        assert!(nav_a.ok);
+        let nav_b = pool
+            .window_mut("beta")
+            .unwrap()
+            .navigate("https://app.ceri.invalid/")
+            .expect("navigate beta");
+        assert!(nav_b.ok);
+
+        // image decode service over sandboxed ipc
+        let mut raw_rgba = Vec::with_capacity(4 * 4 * 4);
+        for y in 0..4u8 {
+            for x in 0..4u8 {
+                raw_rgba.extend_from_slice(&[x * 60, y * 60, 128, 255]);
+            }
+        }
+        let png_bytes = png_from_rgba(4, 4, &raw_rgba);
+        let img_req = ImageDecodeIpcRequest {
+            mime_type: "image/png".into(),
+            data: png_bytes,
+            frame_index: 0,
+            complete_frames_only: true,
+        };
+        let img_reply = pool
+            .decode_image_at_epoch("alpha", 1, &img_req)
+            .expect("ipc image decode");
+        assert_eq!(img_reply.epoch, 1);
+        assert_eq!(img_reply.width, 4);
+        assert_eq!(img_reply.height, 4);
+        assert_eq!(img_reply.frame_count, 1);
+        assert!(!img_reply.animated);
+        assert_eq!(img_reply.rgba, raw_rgba);
+
+        // malformed image returns a service error without crashing or bumping epoch
+        let bad_img = ImageDecodeIpcRequest {
+            mime_type: "image/png".into(),
+            data: b"not-a-png".to_vec(),
+            frame_index: 0,
+            complete_frames_only: true,
+        };
+        assert!(pool.decode_image_at_epoch("alpha", 1, &bad_img).is_err());
+        assert_eq!(pool.window_epoch("alpha"), Some(1));
+        assert_eq!(pool.window("alpha").unwrap().restarts(), 0);
+
+        // gpu compute service over sandboxed ipc
+        let wgsl = r#"
+@group(0) @binding(0) var<storage, read> src: array<u32>;
+@group(0) @binding(1) var<storage, read_write> dst: array<u32>;
+@group(0) @binding(2) var<uniform> factor: vec4<u32>;
+
+@compute @workgroup_size(4)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    dst[i] = src[i] * factor.x + 7u;
+}
+"#;
+        let input_u32: [u32; 4] = [3, 5, 11, 20];
+        let mut input_bytes = Vec::with_capacity(16);
+        for v in input_u32 {
+            input_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut uniform_bytes = Vec::with_capacity(16);
+        for v in [4u32, 0, 0, 0] {
+            uniform_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let gpu_req = GpuComputeIpcRequest {
+            wgsl: wgsl.to_string(),
+            entry_point: "main".into(),
+            workgroups: [1, 1, 1],
+            input: input_bytes,
+            uniform: Some(uniform_bytes),
+            output_bytes: 16,
+            prefer_software: true,
+        };
+        let gpu_reply = pool
+            .run_gpu_compute_at_epoch("alpha", 1, &gpu_req)
+            .expect("ipc gpu compute");
+        assert_eq!(gpu_reply.epoch, 1);
+        assert_eq!(gpu_reply.backend, "Software");
+        let out_u32: Vec<u32> = gpu_reply
+            .output
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        assert_eq!(out_u32, vec![19, 27, 51, 87]);
+
+        // invalid wgsl returns a service error without crashing the worker
+        let bad_gpu = GpuComputeIpcRequest {
+            wgsl: "fn broken(".into(),
+            ..gpu_req.clone()
+        };
+        assert!(pool.run_gpu_compute_at_epoch("alpha", 1, &bad_gpu).is_err());
+        assert_eq!(pool.window_epoch("alpha"), Some(1));
+
+        // video decoder queue capability probe over sandboxed ipc
+        let unsupported_video = VideoDecodeIpcRequest {
+            codec: "unknown.codec.xyz".into(),
+            coded_width: Some(64),
+            coded_height: Some(64),
+            description: None,
+            chunk_data: Vec::new(),
+            timestamp_us: 0,
+            duration_us: None,
+            keyframe: true,
+        };
+        let unsupported_reply = pool
+            .decode_video_chunk_at_epoch("alpha", 1, &unsupported_video)
+            .expect("unsupported codec probe");
+        assert_eq!(unsupported_reply.epoch, 1);
+        assert!(!unsupported_reply.supported);
+        assert!(unsupported_reply.frames.is_empty());
+
+        let h264_probe = VideoDecodeIpcRequest {
+            codec: "avc1.42001E".into(),
+            coded_width: Some(64),
+            coded_height: Some(64),
+            description: None,
+            chunk_data: Vec::new(),
+            timestamp_us: 0,
+            duration_us: None,
+            keyframe: true,
+        };
+        let probe_reply = pool
+            .decode_video_chunk_at_epoch("alpha", 1, &h264_probe)
+            .expect("h264 capability probe");
+        assert_eq!(probe_reply.epoch, 1);
+        assert!(probe_reply.frames.is_empty());
+
+        // when platform h264 encode+decode is present, verify real encoded chunk decode over ipc
+        if probe_reply.supported {
+            let enc = ceri_engine::VideoEncoderHost::new(Arc::new(DesktopVideo), None);
+            let enc_cfg = ceri_engine::VideoEncoderConfig::new("avc1.42001E", 64, 64);
+            if enc.is_config_supported(&enc_cfg).supported && enc.configure(enc_cfg).is_ok() {
+                let frame = ceri_engine::VideoFrame {
+                    time: 0.0,
+                    width: 64,
+                    height: 64,
+                    bgra: [40u8, 120, 210, 255].repeat(64 * 64),
+                    surface: None,
+                };
+                if enc
+                    .encode(
+                        frame,
+                        0,
+                        Some(33_333),
+                        ceri_engine::VideoEncodeOptions { key_frame: true },
+                    )
+                    .is_ok()
+                    && let Ok(tok) = enc.flush()
+                    && enc.wait_flush(tok, Duration::from_secs(5)).is_ok()
+                    && let Some(pkt) = enc.drain_packets().into_iter().next()
+                {
+                    let decode_req = VideoDecodeIpcRequest {
+                        codec: "avc1.42001E".into(),
+                        coded_width: Some(64),
+                        coded_height: Some(64),
+                        description: pkt
+                            .decoder_config
+                            .and_then(|c| c.description)
+                            .map(|d| d.to_vec()),
+                        chunk_data: pkt.chunk.data.to_vec(),
+                        timestamp_us: pkt.chunk.timestamp_us,
+                        duration_us: pkt.chunk.duration_us,
+                        keyframe: pkt.chunk.kind == EncodedChunkKind::Key,
+                    };
+                    if let Ok(decoded_video) =
+                        pool.decode_video_chunk_at_epoch("alpha", 1, &decode_req)
+                    {
+                        assert_eq!(decoded_video.epoch, 1);
+                        assert!(decoded_video.supported);
+                        for meta in &decoded_video.frames {
+                            assert_eq!(meta.width, 64);
+                            assert_eq!(meta.height, 64);
+                            assert_eq!(meta.byte_len, 64 * 64 * 4);
+                        }
+                    }
+                }
+            }
+            enc.close();
+        }
+
+        // multi-page pdf print service over sandboxed ipc
+        let print_opts = PrintOptions {
+            dpi: 96.0,
+            ..PrintOptions::a4()
+        };
+        let pdf_reply = pool
+            .print_pdf_at_epoch("alpha", 1, print_opts)
+            .expect("ipc print pdf");
+        assert_eq!(pdf_reply.epoch, 1);
+        assert_eq!(pdf_reply.page_count, 2);
+        let summary =
+            crate::print::validate_pdf_structure(&pdf_reply.pdf).expect("valid ipc pdf 1.4");
+        assert_eq!(summary.page_count, 2);
+
+        // strict payload caps enforced on host without hurting worker epoch
+        let oversized_img = ImageDecodeIpcRequest {
+            mime_type: "image/png".into(),
+            data: vec![0u8; MAX_IMAGE_IPC_BYTES + 1],
+            frame_index: 0,
+            complete_frames_only: true,
+        };
+        assert!(pool.decode_image("alpha", &oversized_img).is_err());
+        let oversized_wgsl = GpuComputeIpcRequest {
+            wgsl: "a".repeat(MAX_GPU_WGSL_BYTES + 1),
+            ..gpu_req.clone()
+        };
+        assert!(pool.run_gpu_compute("alpha", &oversized_wgsl).is_err());
+        let oversized_groups = GpuComputeIpcRequest {
+            workgroups: [65_536, 1, 1],
+            ..gpu_req.clone()
+        };
+        assert!(pool.run_gpu_compute("alpha", &oversized_groups).is_err());
+        let bad_print = PrintOptions {
+            dpi: 0.0,
+            ..PrintOptions::a4()
+        };
+        assert!(pool.print_pdf("alpha", bad_print).is_err());
+        assert_eq!(pool.window_epoch("alpha"), Some(1));
+        assert_eq!(pool.window("alpha").unwrap().restarts(), 0);
+
+        // crash-restart and epoch fencing across sibling windows
+        pool.window_mut("alpha")
+            .unwrap()
+            .terminate_child()
+            .expect("kill alpha worker");
+        let fenced_err = pool
+            .decode_image_at_epoch("alpha", 1, &img_req)
+            .expect_err("fenced request must not silently run on restarted epoch");
+        assert!(
+            fenced_err.contains("fenced") || fenced_err.contains("epoch"),
+            "unexpected fenced error: {fenced_err}"
+        );
+        assert_eq!(pool.window_epoch("alpha"), Some(2));
+        assert_eq!(pool.window("alpha").unwrap().restarts(), 1);
+        assert_eq!(pool.window_epoch("beta"), Some(1));
+        assert_eq!(pool.window("beta").unwrap().restarts(), 0);
+
+        // stale epoch 1 request is rejected immediately without restarting worker again
+        let stale_err = pool
+            .run_gpu_compute_at_epoch("alpha", 1, &gpu_req)
+            .expect_err("stale epoch must fail fast");
+        assert!(stale_err.contains("stale renderer epoch"));
+        assert_eq!(pool.window_epoch("alpha"), Some(2));
+        assert_eq!(pool.window("alpha").unwrap().restarts(), 1);
+
+        // unfenced service request transparently restarts, re-navigates, and retries on new epoch
+        pool.window_mut("alpha")
+            .unwrap()
+            .terminate_child()
+            .expect("kill alpha worker second time");
+        let recovered_pdf = pool
+            .print_pdf("alpha", print_opts)
+            .expect("unfenced print recovers across crash");
+        assert_eq!(recovered_pdf.epoch, 3);
+        assert_eq!(recovered_pdf.page_count, 2);
+        assert_eq!(pool.window("alpha").unwrap().restarts(), 2);
+
+        // sibling window beta stayed completely isolated at epoch 1
+        let beta_gpu = pool
+            .run_gpu_compute_at_epoch("beta", 1, &gpu_req)
+            .expect("beta unaffected by alpha crashes");
+        assert_eq!(beta_gpu.epoch, 1);
+        assert_eq!(beta_gpu.output, gpu_reply.output);
+
+        pool.shutdown_all();
+    }
+
+    #[test]
+    fn spoofed_service_response_epoch_is_rejected_and_fences_worker() {
+        let mut cfg = test_worker_config(Size {
+            width: 160.0,
+            height: 120.0,
+        });
+        cfg.max_restarts = 0;
+        cfg.envs.push((
+            OsString::from(TEST_WORKER_BAD_EPOCH_ENV),
+            OsString::from("1"),
+        ));
+        let broker: Arc<dyn HostResourceBroker> = Arc::new(MapBroker::new());
+        let mut renderer = SandboxedRenderer::spawn(cfg, broker).expect("spawn spoof worker");
+        assert_eq!(renderer.epoch(), 1);
+
+        let png = png_from_rgba(1, 1, &[10, 20, 30, 255]);
+        let err = renderer
+            .decode_image_at_epoch(
+                1,
+                &ImageDecodeIpcRequest {
+                    mime_type: "image/png".into(),
+                    data: png,
+                    frame_index: 0,
+                    complete_frames_only: true,
+                },
+            )
+            .expect_err("spoofed epoch response must be rejected");
+        assert!(
+            err.contains("epoch mismatch") || err.contains("fenced"),
+            "unexpected spoof error: {err}"
+        );
+        assert!(renderer.is_in_recovery());
+        assert_eq!(renderer.crashes().len(), 1);
     }
 }
