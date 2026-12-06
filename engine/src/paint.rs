@@ -752,6 +752,7 @@ impl Canvas {
             }
             _ => None,
         };
+        let mut ramp_table: Option<Option<&RampTable>> = None;
         let mut columns: Option<DownColumns> = None;
         let whole_all = device.contains_whole_rect(left, top, right, bottom);
         // rows clear of all four corner curves and half a pixel inside top/bottom share one whole_run
@@ -799,6 +800,7 @@ impl Canvas {
                 if unmasked_all {
                     let row_pixels = &mut self.pixels
                         [pixel_y as usize * stride..(pixel_y as usize + 1) * stride];
+                    let pixels = row_pixels.as_chunks_mut::<4>().0;
                     for pixel_x in (left..whole.start).chain(whole.end..right) {
                         let center = (pixel_x as f32 + 0.5, row);
                         let coverage = device.coverage(center);
@@ -809,11 +811,10 @@ impl Canvas {
                         if color.alpha == 0 {
                             continue;
                         }
-                        let at = pixel_x as usize * 4;
-                        let pixel: &mut [u8; 4] = (&mut row_pixels[at..at + 4])
-                            .try_into()
-                            .expect("four bytes per pixel");
-                        blend_rgba(pixel, color.scale_alpha(coverage.min(1.0)));
+                        blend_rgba(
+                            &mut pixels[pixel_x as usize],
+                            color.scale_alpha(coverage.min(1.0)),
+                        );
                     }
                 } else {
                     for pixel_x in (left..whole.start).chain(whole.end..right) {
@@ -979,9 +980,12 @@ impl Canvas {
                                 if active.is_empty() {
                                     continue;
                                 }
-                                let table =
-                                    ramp.table.get_or_init(|| RampTable::new(ramp)).as_ref();
-                                for pixel_x in active {
+                                let table = *ramp_table.get_or_insert_with(|| {
+                                    ramp.table.get_or_init(|| RampTable::new(ramp)).as_ref()
+                                });
+                                let active_pixels = &mut row_pixels.as_chunks_mut::<4>().0
+                                    [active.start as usize..active.end as usize];
+                                for (pixel_x, pixel) in active.zip(active_pixels) {
                                     let x = (pixel_x as f32 + 0.5 - ramp.corner.0) / ramp.scale;
                                     let dx = (x - center.0) / radii.0;
                                     let d2 = dx * dx + dy2;
@@ -998,10 +1002,6 @@ impl Canvas {
                                         )
                                     };
                                     if color.alpha != 0 {
-                                        let at = pixel_x as usize * 4;
-                                        let pixel: &mut [u8; 4] = (&mut row_pixels[at..at + 4])
-                                            .try_into()
-                                            .expect("four bytes per pixel");
                                         blend_rgba(pixel, color);
                                     }
                                 }
@@ -1029,8 +1029,9 @@ impl Canvas {
                                     }
                                     continue;
                                 }
-                                let table =
-                                    ramp.table.get_or_init(|| RampTable::new(ramp)).as_ref();
+                                let table = *ramp_table.get_or_insert_with(|| {
+                                    ramp.table.get_or_init(|| RampTable::new(ramp)).as_ref()
+                                });
                                 if let Some(table) = table
                                     && (first..last).contains(&o0)
                                     && (first..last).contains(&o1)
@@ -1049,7 +1050,9 @@ impl Canvas {
                                         continue;
                                     }
                                 }
-                                for pixel_x in unmasked {
+                                let unmasked_pixels = &mut row_pixels.as_chunks_mut::<4>().0
+                                    [unmasked.start as usize..unmasked.end as usize];
+                                for (pixel_x, pixel) in unmasked.zip(unmasked_pixels) {
                                     let x = (pixel_x as f32 + 0.5 - ramp.corner.0) / ramp.scale;
                                     let offset = (x - start.0) * axis.0 + y_term;
                                     let color = ramp.lookup_non_repeating(
@@ -1061,10 +1064,6 @@ impl Canvas {
                                         at_or_after_last,
                                     );
                                     if color.alpha != 0 {
-                                        let at = pixel_x as usize * 4;
-                                        let pixel: &mut [u8; 4] = (&mut row_pixels[at..at + 4])
-                                            .try_into()
-                                            .expect("four bytes per pixel");
                                         blend_rgba(pixel, color);
                                     }
                                 }
@@ -1074,13 +1073,11 @@ impl Canvas {
                     }
                     let row_pixels = &mut self.pixels
                         [pixel_y as usize * stride..(pixel_y as usize + 1) * stride];
-                    for pixel_x in unmasked {
+                    let unmasked_pixels = &mut row_pixels.as_chunks_mut::<4>().0
+                        [unmasked.start as usize..unmasked.end as usize];
+                    for (pixel_x, pixel) in unmasked.zip(unmasked_pixels) {
                         let color = paint.pixel_color(steady, (pixel_x as f32 + 0.5, row));
                         if color.alpha != 0 {
-                            let at = pixel_x as usize * 4;
-                            let pixel: &mut [u8; 4] = (&mut row_pixels[at..at + 4])
-                                .try_into()
-                                .expect("four bytes per pixel");
                             blend_rgba(pixel, color);
                         }
                     }
@@ -1215,6 +1212,7 @@ impl Canvas {
                             if unmasked_all[i] {
                                 let row_pixels = &mut self.pixels
                                     [pixel_y as usize * stride..(pixel_y as usize + 1) * stride];
+                                let pixels = row_pixels.as_chunks_mut::<4>().0;
                                 for pixel_x in (left..whole.start).chain(whole.end..right) {
                                     let center = (pixel_x as f32 + 0.5, row);
                                     let coverage = device.coverage(center);
@@ -1225,11 +1223,10 @@ impl Canvas {
                                     if color.alpha == 0 {
                                         continue;
                                     }
-                                    let at = pixel_x as usize * 4;
-                                    let pixel: &mut [u8; 4] = (&mut row_pixels[at..at + 4])
-                                        .try_into()
-                                        .expect("four bytes per pixel");
-                                    blend_rgba(pixel, color.scale_alpha(coverage.min(1.0)));
+                                    blend_rgba(
+                                        &mut pixels[pixel_x as usize],
+                                        color.scale_alpha(coverage.min(1.0)),
+                                    );
                                 }
                             } else {
                                 for pixel_x in (left..whole.start).chain(whole.end..right) {
@@ -1389,6 +1386,7 @@ impl Canvas {
                                 if unmasked_all {
                                     let row_pixels = &mut this.pixels[pixel_y as usize * stride
                                         ..(pixel_y as usize + 1) * stride];
+                                    let pixels = row_pixels.as_chunks_mut::<4>().0;
                                     for pixel_x in (left..whole.start).chain(whole.end..right) {
                                         let center = (pixel_x as f32 + 0.5, row);
                                         let coverage = device.coverage(center);
@@ -1399,11 +1397,10 @@ impl Canvas {
                                         if color.alpha == 0 {
                                             continue;
                                         }
-                                        let at = pixel_x as usize * 4;
-                                        let pixel: &mut [u8; 4] = (&mut row_pixels[at..at + 4])
-                                            .try_into()
-                                            .expect("four bytes per pixel");
-                                        blend_rgba(pixel, color.scale_alpha(coverage.min(1.0)));
+                                        blend_rgba(
+                                            &mut pixels[pixel_x as usize],
+                                            color.scale_alpha(coverage.min(1.0)),
+                                        );
                                     }
                                 } else {
                                     for pixel_x in (left..whole.start).chain(whole.end..right) {

@@ -1047,7 +1047,7 @@ fn has_node_transition(state: &StyleState, node: NodeId) -> bool {
     if state.transitions.is_empty() || state.reduced_motion {
         return false;
     }
-    let range = (node, AnimatableProperty::All)..=(node, AnimatableProperty::Perspective);
+    let range = (node, AnimatableProperty::FIRST)..=(node, AnimatableProperty::LAST);
     state.transitions.range(range).next().is_some()
 }
 
@@ -1748,6 +1748,73 @@ impl Default for SharedText {
     }
 }
 
+impl InheritedText {
+    fn matches_style(&self, style: &Style) -> bool {
+        let Self {
+            transform,
+            letter_spacing,
+            family,
+            visibility,
+            cursor,
+            drag_region,
+            pointer_events,
+            selectable,
+            keep_colors,
+            list_style_type,
+            list_inside,
+            border_collapse,
+            border_spacing,
+            caption_bottom,
+            accent_color,
+            scrollbar_color,
+            text_fill,
+            text_align,
+            line_height,
+            space_collapse,
+            wrap,
+            word_break,
+            overflow_wrap,
+            rtl,
+            italic,
+            font_variations,
+            optical_sizing,
+            font_features,
+            decoration,
+            svg,
+        } = self;
+        *text_align == style.text_align
+            && *line_height == style.line_height
+            && *cursor == style.cursor
+            && *letter_spacing == style.letter_spacing
+            && *family == style.font_family
+            && *svg == style.svg
+            && *transform == style.text_transform
+            && *visibility == style.visibility
+            && *drag_region == style.drag_region
+            && *pointer_events == style.pointer_events
+            && *selectable == style.selectable
+            && *keep_colors == style.keep_colors
+            && *list_style_type == style.list_style_type
+            && *list_inside == style.list_inside
+            && *border_collapse == style.border_collapse
+            && *border_spacing == style.border_spacing
+            && *caption_bottom == style.caption_bottom
+            && *accent_color == style.accent_color
+            && *scrollbar_color == style.scrollbar_color
+            && *text_fill == style.text_fill
+            && *space_collapse == style.space_collapse
+            && *wrap == style.wrap
+            && *word_break == style.word_break
+            && *overflow_wrap == style.overflow_wrap
+            && *rtl == style.rtl
+            && *italic == style.italic
+            && *font_variations == style.font_variations
+            && *optical_sizing == style.optical_sizing
+            && *font_features == style.font_features
+            && *decoration == style.text_decoration
+    }
+}
+
 impl SharedText {
     pub(crate) fn of(text: &InheritedText) -> Self {
         const KEPT_TEXTS: usize = 64;
@@ -1756,22 +1823,28 @@ impl SharedText {
         }
         TEXTS.with(|texts| {
             let mut texts = texts.borrow_mut();
-            let shared = match texts.iter().position(|known| **known == *text) {
-                Some(at) => texts.remove(at),
-                None => Rc::new(*text),
-            };
-            texts.truncate(KEPT_TEXTS - 1);
-            texts.insert(0, shared.clone());
+            if let Some(at) = texts.iter().position(|known| **known == *text) {
+                if at != 0 {
+                    texts.swap(0, at);
+                }
+                return Self(Rc::clone(&texts[0]));
+            }
+            let shared = Rc::new(*text);
+            if texts.len() >= KEPT_TEXTS {
+                texts.pop();
+            }
+            texts.push(Rc::clone(&shared));
+            let last = texts.len() - 1;
+            texts.swap(0, last);
             Self(shared)
         })
     }
 
     pub(crate) fn child(&self, style: &Style) -> Self {
-        let next = inherited_text(style);
-        if next == *self.0 {
+        if self.0.matches_style(style) {
             self.clone()
         } else {
-            Self::of(&next)
+            Self::of(&inherited_text(style))
         }
     }
 }
@@ -2557,7 +2630,6 @@ pub(crate) struct Style {
     pub grid_row: GridPlacement,
     pub justify_items: AlignItems,
     pub justify_self: Option<AlignItems>,
-    pub transitions: [Option<Transition>; MAX_TRANSITIONS],
     // only translation is expressed today, which the visual offset model already carries
     pub translate: (Length, Length),
     pub border_radius: CornerLengths,
@@ -2760,7 +2832,6 @@ impl Style {
             grid_row: GridPlacement::AUTO,
             justify_items: AlignItems::Stretch,
             justify_self: None,
-            transitions: [None; MAX_TRANSITIONS],
             translate: (Length::px(0.0), Length::px(0.0)),
             border_radius: SQUARE_CORNERS,
             opacity: 1.0,
@@ -3050,17 +3121,35 @@ fn styled_pseudo_elements(rules: &[Rule]) -> Vec<PseudoElement> {
     found
 }
 
+fn is_zero_duration_list(value: &str) -> bool {
+    let parts = split_top_level(value);
+    !parts.is_empty()
+        && parts.into_iter().all(|part| {
+            let trimmed = part.trim();
+            trimmed == "0" || parse_duration(&trimmed.to_ascii_lowercase()) == Some(0)
+        })
+}
+
+fn rule_declares_transition(rule: &Rule) -> bool {
+    rule.declarations.iter().any(|declaration| {
+        declaration.property == "transition"
+            || (declaration.property == "transition-duration"
+                && !is_zero_duration_list(&declaration.value))
+    })
+}
+
 fn motion_rules(rules: &[Rule]) -> Vec<usize> {
     rules
         .iter()
         .enumerate()
         .filter(|(_, rule)| {
-            rule.declarations.iter().any(|declaration| {
-                matches!(
-                    declaration.property.as_str(),
-                    "transition" | "animation" | "animation-name"
-                )
-            })
+            rule_declares_transition(rule)
+                || rule.declarations.iter().any(|declaration| {
+                    matches!(
+                        declaration.property.as_str(),
+                        "animation" | "animation-name"
+                    )
+                })
         })
         .map(|(index, _)| index)
         .collect()
@@ -3235,6 +3324,7 @@ struct BucketSet {
     by_attr: HashMap<String, Vec<SelectorEntry>>,
     root_only: Vec<SelectorEntry>,
     universal: Vec<SelectorEntry>,
+    class_bloom: u64,
 }
 
 impl BucketSet {
@@ -3246,7 +3336,7 @@ impl BucketSet {
                 && subject
                     .id_attr()
                     .is_some_and(|id| self.by_id.contains_key(id)))
-            || (!self.by_class.is_empty()
+            || ((subject.class_bloom() & self.class_bloom) != 0
                 && subject
                     .classes()
                     .any(|class| self.by_class.contains_key(class)))
@@ -3291,7 +3381,7 @@ impl BucketSet {
         {
             return true;
         }
-        if !self.by_class.is_empty() {
+        if (subject.class_bloom() & self.class_bloom) != 0 {
             for class in subject.classes() {
                 if let Some(bucket) = self.by_class.get(class)
                     && bucket.iter().any(|&entry| check(entry))
@@ -3355,7 +3445,7 @@ impl BucketSet {
                 visit(entry);
             }
         }
-        if !self.by_class.is_empty() {
+        if (subject.class_bloom() & self.class_bloom) != 0 {
             for class in subject.classes() {
                 if let Some(bucket) = self.by_class.get(class) {
                     for &entry in bucket {
@@ -3461,6 +3551,7 @@ impl RuleIndex {
                             })
                             .unwrap_or(&subject.classes[0])
                     };
+                    target.class_bloom |= crate::dom::class_bloom_mask(chosen);
                     target
                         .by_class
                         .entry(chosen.clone())
@@ -3679,39 +3770,71 @@ pub(crate) fn parse_timing(value: &str) -> Option<Timing> {
     })
 }
 
-// the properties a transition can drive in this engine; All stands for every one of them
+// the properties a transition can drive in this engine; All and shorthands expand to longhands
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum AnimatableProperty {
     All,
-    Color,
     Background,
-    BackgroundColor,
-    BackgroundPosition,
-    BackgroundSize,
+    Border,
+    BorderTop,
+    BorderRight,
+    BorderBottom,
+    BorderLeft,
     BorderColor,
     BorderRadius,
     BorderWidth,
+    Margin,
+    Padding,
+    Inset,
+    Gap,
+    Flex,
+    Outline,
+    Color,
+    BackgroundColor,
+    BackgroundImage,
+    BackgroundPosition,
+    BackgroundSize,
+    BorderTopColor,
+    BorderRightColor,
+    BorderBottomColor,
+    BorderLeftColor,
+    BorderTopWidth,
+    BorderRightWidth,
+    BorderBottomWidth,
+    BorderLeftWidth,
+    BorderTopLeftRadius,
+    BorderTopRightRadius,
+    BorderBottomRightRadius,
+    BorderBottomLeftRadius,
+    OutlineColor,
+    OutlineWidth,
+    OutlineOffset,
     BoxShadow,
+    TextShadow,
     Opacity,
     Width,
     Height,
-    Margin,
+    MinWidth,
+    MaxWidth,
+    MinHeight,
+    MaxHeight,
     MarginTop,
     MarginRight,
     MarginBottom,
     MarginLeft,
-    Padding,
     PaddingTop,
     PaddingRight,
     PaddingBottom,
     PaddingLeft,
-    Inset,
     Top,
     Right,
     Bottom,
     Left,
-    Gap,
+    RowGap,
+    ColumnGap,
     FlexGrow,
+    FlexShrink,
+    FlexBasis,
     ZIndex,
     LetterSpacing,
     FontSize,
@@ -3724,39 +3847,87 @@ pub(crate) enum AnimatableProperty {
     Perspective,
 }
 
-const ANIMATABLE: [(AnimatableProperty, &str); 39] = [
-    (AnimatableProperty::Color, "color"),
+const ANIMATABLE_SHORTHANDS: [(AnimatableProperty, &str); 16] = [
     (AnimatableProperty::Background, "background"),
+    (AnimatableProperty::Border, "border"),
+    (AnimatableProperty::BorderTop, "border-top"),
+    (AnimatableProperty::BorderRight, "border-right"),
+    (AnimatableProperty::BorderBottom, "border-bottom"),
+    (AnimatableProperty::BorderLeft, "border-left"),
+    (AnimatableProperty::BorderColor, "border-color"),
+    (AnimatableProperty::BorderRadius, "border-radius"),
+    (AnimatableProperty::BorderWidth, "border-width"),
+    (AnimatableProperty::Margin, "margin"),
+    (AnimatableProperty::Padding, "padding"),
+    (AnimatableProperty::Inset, "inset"),
+    (AnimatableProperty::Gap, "gap"),
+    (AnimatableProperty::Gap, "grid-gap"),
+    (AnimatableProperty::Flex, "flex"),
+    (AnimatableProperty::Outline, "outline"),
+];
+
+const ANIMATABLE_LONGHANDS: [(AnimatableProperty, &str); 56] = [
+    (AnimatableProperty::Color, "color"),
     (AnimatableProperty::BackgroundColor, "background-color"),
+    (AnimatableProperty::BackgroundImage, "background-image"),
     (
         AnimatableProperty::BackgroundPosition,
         "background-position",
     ),
     (AnimatableProperty::BackgroundSize, "background-size"),
-    (AnimatableProperty::BorderColor, "border-color"),
-    (AnimatableProperty::BorderRadius, "border-radius"),
-    (AnimatableProperty::BorderWidth, "border-width"),
+    (AnimatableProperty::BorderTopColor, "border-top-color"),
+    (AnimatableProperty::BorderRightColor, "border-right-color"),
+    (AnimatableProperty::BorderBottomColor, "border-bottom-color"),
+    (AnimatableProperty::BorderLeftColor, "border-left-color"),
+    (AnimatableProperty::BorderTopWidth, "border-top-width"),
+    (AnimatableProperty::BorderRightWidth, "border-right-width"),
+    (AnimatableProperty::BorderBottomWidth, "border-bottom-width"),
+    (AnimatableProperty::BorderLeftWidth, "border-left-width"),
+    (
+        AnimatableProperty::BorderTopLeftRadius,
+        "border-top-left-radius",
+    ),
+    (
+        AnimatableProperty::BorderTopRightRadius,
+        "border-top-right-radius",
+    ),
+    (
+        AnimatableProperty::BorderBottomRightRadius,
+        "border-bottom-right-radius",
+    ),
+    (
+        AnimatableProperty::BorderBottomLeftRadius,
+        "border-bottom-left-radius",
+    ),
+    (AnimatableProperty::OutlineColor, "outline-color"),
+    (AnimatableProperty::OutlineWidth, "outline-width"),
+    (AnimatableProperty::OutlineOffset, "outline-offset"),
     (AnimatableProperty::BoxShadow, "box-shadow"),
+    (AnimatableProperty::TextShadow, "text-shadow"),
     (AnimatableProperty::Opacity, "opacity"),
     (AnimatableProperty::Width, "width"),
     (AnimatableProperty::Height, "height"),
-    (AnimatableProperty::Margin, "margin"),
+    (AnimatableProperty::MinWidth, "min-width"),
+    (AnimatableProperty::MaxWidth, "max-width"),
+    (AnimatableProperty::MinHeight, "min-height"),
+    (AnimatableProperty::MaxHeight, "max-height"),
     (AnimatableProperty::MarginTop, "margin-top"),
     (AnimatableProperty::MarginRight, "margin-right"),
     (AnimatableProperty::MarginBottom, "margin-bottom"),
     (AnimatableProperty::MarginLeft, "margin-left"),
-    (AnimatableProperty::Padding, "padding"),
     (AnimatableProperty::PaddingTop, "padding-top"),
     (AnimatableProperty::PaddingRight, "padding-right"),
     (AnimatableProperty::PaddingBottom, "padding-bottom"),
     (AnimatableProperty::PaddingLeft, "padding-left"),
-    (AnimatableProperty::Inset, "inset"),
     (AnimatableProperty::Top, "top"),
     (AnimatableProperty::Right, "right"),
     (AnimatableProperty::Bottom, "bottom"),
     (AnimatableProperty::Left, "left"),
-    (AnimatableProperty::Gap, "gap"),
+    (AnimatableProperty::RowGap, "row-gap"),
+    (AnimatableProperty::ColumnGap, "column-gap"),
     (AnimatableProperty::FlexGrow, "flex-grow"),
+    (AnimatableProperty::FlexShrink, "flex-shrink"),
+    (AnimatableProperty::FlexBasis, "flex-basis"),
     (AnimatableProperty::ZIndex, "z-index"),
     (AnimatableProperty::LetterSpacing, "letter-spacing"),
     (AnimatableProperty::FontSize, "font-size"),
@@ -3769,31 +3940,109 @@ const ANIMATABLE: [(AnimatableProperty, &str); 39] = [
     (AnimatableProperty::Perspective, "perspective"),
 ];
 
+const CONCRETE_ANIMATABLE: [AnimatableProperty; 56] = {
+    let mut out = [AnimatableProperty::Color; 56];
+    let mut i = 0;
+    while i < 56 {
+        out[i] = ANIMATABLE_LONGHANDS[i].0;
+        i += 1;
+    }
+    out
+};
+
 impl AnimatableProperty {
+    const FIRST: Self = Self::All;
+    const LAST: Self = Self::Perspective;
+
     pub(crate) fn name(self) -> &'static str {
-        ANIMATABLE
+        if let Some((_, name)) = ANIMATABLE_LONGHANDS
+            .iter()
+            .find(|(property, _)| *property == self)
+        {
+            return name;
+        }
+        ANIMATABLE_SHORTHANDS
             .iter()
             .find(|(property, _)| *property == self)
             .map_or("all", |(_, name)| name)
     }
 
     fn parse(name: &str) -> Option<Self> {
-        if name == "all" {
-            return Some(Self::All);
+        match name {
+            "all" => return Some(Self::All),
+            "grid-row-gap" => return Some(Self::RowGap),
+            "grid-column-gap" => return Some(Self::ColumnGap),
+            _ => {}
         }
-        ANIMATABLE
+        ANIMATABLE_LONGHANDS
             .iter()
+            .chain(ANIMATABLE_SHORTHANDS.iter())
             .find(|(_, candidate)| *candidate == name)
             .map(|(property, _)| *property)
     }
 
-    // the concrete properties this one covers
+    // the concrete longhand properties this one covers
     pub(crate) fn expand(self) -> impl Iterator<Item = Self> {
-        let all = self == Self::All;
-        ANIMATABLE
-            .iter()
-            .map(|(property, _)| *property)
-            .filter(move |property| all || *property == self)
+        let slice: &'static [Self] = match self {
+            Self::All => &CONCRETE_ANIMATABLE,
+            Self::Background => &[
+                Self::BackgroundColor,
+                Self::BackgroundImage,
+                Self::BackgroundPosition,
+                Self::BackgroundSize,
+            ],
+            Self::Border => &[
+                Self::BorderTopWidth,
+                Self::BorderRightWidth,
+                Self::BorderBottomWidth,
+                Self::BorderLeftWidth,
+                Self::BorderTopColor,
+                Self::BorderRightColor,
+                Self::BorderBottomColor,
+                Self::BorderLeftColor,
+            ],
+            Self::BorderTop => &[Self::BorderTopWidth, Self::BorderTopColor],
+            Self::BorderRight => &[Self::BorderRightWidth, Self::BorderRightColor],
+            Self::BorderBottom => &[Self::BorderBottomWidth, Self::BorderBottomColor],
+            Self::BorderLeft => &[Self::BorderLeftWidth, Self::BorderLeftColor],
+            Self::BorderColor => &[
+                Self::BorderTopColor,
+                Self::BorderRightColor,
+                Self::BorderBottomColor,
+                Self::BorderLeftColor,
+            ],
+            Self::BorderWidth => &[
+                Self::BorderTopWidth,
+                Self::BorderRightWidth,
+                Self::BorderBottomWidth,
+                Self::BorderLeftWidth,
+            ],
+            Self::BorderRadius => &[
+                Self::BorderTopLeftRadius,
+                Self::BorderTopRightRadius,
+                Self::BorderBottomRightRadius,
+                Self::BorderBottomLeftRadius,
+            ],
+            Self::Margin => &[
+                Self::MarginTop,
+                Self::MarginRight,
+                Self::MarginBottom,
+                Self::MarginLeft,
+            ],
+            Self::Padding => &[
+                Self::PaddingTop,
+                Self::PaddingRight,
+                Self::PaddingBottom,
+                Self::PaddingLeft,
+            ],
+            Self::Inset => &[Self::Top, Self::Right, Self::Bottom, Self::Left],
+            Self::Gap => &[Self::RowGap, Self::ColumnGap],
+            Self::Flex => &[Self::FlexGrow, Self::FlexShrink, Self::FlexBasis],
+            Self::Outline => &[Self::OutlineWidth, Self::OutlineColor],
+            _ => &[],
+        };
+        let single = slice.is_empty().then_some(self);
+        slice.iter().copied().chain(single)
     }
 }
 
@@ -3805,7 +4054,7 @@ pub(crate) struct Transition {
     pub(crate) timing: Timing,
 }
 
-pub(crate) const MAX_TRANSITIONS: usize = 6;
+pub(crate) const MAX_TRANSITIONS: usize = 12;
 
 impl Animation {
     // milliseconds from a time since the animation started until its output next changes:
@@ -4071,11 +4320,7 @@ impl Stylesheet {
         let custom_prop_index = RuleIndex::build_subset(&rules, &custom_rules);
         let content_rules = generated_content_rules(&rules);
         let generated_content_index = RuleIndex::build_subset(&rules, &content_rules);
-        let has_transitions = rules.iter().any(|rule| {
-            rule.declarations
-                .iter()
-                .any(|declaration| declaration.property == "transition")
-        });
+        let has_transitions = rules.iter().any(rule_declares_transition);
         let has_animations = !keyframes.is_empty()
             && rules.iter().any(|rule| {
                 rule.declarations.iter().any(|declaration| {
@@ -4151,11 +4396,7 @@ impl Stylesheet {
         let custom_prop_index = RuleIndex::build_subset(&rules, &custom_rules);
         let content_rules = generated_content_rules(&rules);
         let generated_content_index = RuleIndex::build_subset(&rules, &content_rules);
-        let has_transitions = rules.iter().any(|rule| {
-            rule.declarations
-                .iter()
-                .any(|declaration| declaration.property == "transition")
-        });
+        let has_transitions = rules.iter().any(rule_declares_transition);
         let has_animations = !keyframes.is_empty()
             && rules.iter().any(|rule| {
                 rule.declarations.iter().any(|declaration| {
@@ -5104,7 +5345,7 @@ impl Stylesheet {
         let custom_properties = custom_properties.unwrap_or(&empty_properties);
         // motion state belongs to the element itself, not to its generated boxes
         let own = pseudo.is_none().then_some(node);
-        let mut animation = None;
+        let mut animation_builder = AnimationBuilder::default();
         let mut base_values = BTreeMap::new();
         // declarations apply in cascade order, so a later shorthand overrides an earlier
         // longhand and the reverse; color comes first for currentColor
@@ -5112,10 +5353,10 @@ impl Stylesheet {
             .iter()
             .filter(|(property, _)| !property.starts_with("--"))
             .collect::<Vec<_>>();
-        let needs_base = !state.reduced_motion
-            && values
-                .iter()
-                .any(|(property, _)| *property == "animation" || *property == "animation-name");
+        let has_animation = values
+            .iter()
+            .any(|(property, _)| *property == "animation" || *property == "animation-name");
+        let needs_base = !state.reduced_motion && has_animation;
         let inherited = style;
         let initial = || {
             Style::default_for(
@@ -5152,6 +5393,9 @@ impl Stylesheet {
                 continue;
             };
             if let Some(keyword) = css_wide_keyword(&value) {
+                if has_animation && animation_builder.apply(property, &value) {
+                    continue;
+                }
                 let from = if keyword == "initial" {
                     initial()
                 } else {
@@ -5172,12 +5416,16 @@ impl Stylesheet {
                 }
                 continue;
             }
-            if property == "animation" || property == "animation-name" {
-                animation = parse_animation(&value);
+            if has_animation && animation_builder.apply(property, &value) {
                 continue;
             }
             apply_declaration(&mut style, property, &value);
             if needs_base {
+                if let Some(expanded) = expand_shorthand_entries(property, &value) {
+                    for (longhand, part) in expanded {
+                        base_values.insert(longhand.to_string(), part);
+                    }
+                }
                 base_values.insert(property.clone(), value.into_owned());
             }
         }
@@ -5186,7 +5434,7 @@ impl Stylesheet {
             && !state.transitions.is_empty()
             && !state.reduced_motion
         {
-            let range = (node, AnimatableProperty::All)..=(node, AnimatableProperty::Perspective);
+            let range = (node, AnimatableProperty::FIRST)..=(node, AnimatableProperty::LAST);
             for ((_, property), active) in state.transitions.range(range) {
                 note_motion(own, std::iter::once(property.name()));
                 let elapsed = state.clock.saturating_sub(active.started);
@@ -5213,7 +5461,8 @@ impl Stylesheet {
             }
         }
         // animated values win over the normal cascade, as the animation origin requires
-        if let Some(animation) = animation.filter(|_| !state.reduced_motion) {
+        let animation = animation_builder.finish();
+        if let Some(animation) = animation.filter(|a| !state.reduced_motion && a.duration > 0) {
             *shareable = false;
             let started = own
                 .and_then(|node| state.animation_starts.get(&node).copied())
@@ -5654,6 +5903,9 @@ impl Stylesheet {
                 scope_proximity_bits(hops)
             };
             let specificity = selector.specificity();
+            if values.is_empty() && !rule.declarations.is_empty() {
+                values.reserve(16.max(rule.declarations.len()));
+            }
             // later declarations in a rule follow earlier ones in the cascade order
             for (position, declaration) in rule.declarations.iter().enumerate() {
                 let candidate = (
@@ -5661,11 +5913,16 @@ impl Stylesheet {
                     proximity | (rule.order << 16) | position,
                     Cow::Borrowed(declaration.value.as_str()),
                 );
-                let replace = values
-                    .get(declaration.property.as_str())
-                    .is_none_or(|current| (candidate.0, candidate.1) >= (current.0, current.1));
-                if replace {
-                    values.insert(Cow::Borrowed(declaration.property.as_str()), candidate);
+                match values.entry(Cow::Borrowed(declaration.property.as_str())) {
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        slot.insert(candidate);
+                    }
+                    std::collections::hash_map::Entry::Occupied(mut slot) => {
+                        let current = slot.get_mut();
+                        if (candidate.0, candidate.1) >= (current.0, current.1) {
+                            *current = candidate;
+                        }
+                    }
                 }
             }
         });
@@ -6152,11 +6409,26 @@ impl Stylesheet {
                 continue;
             };
             let selector = &rule.selectors[sel_idx as usize];
-            if !rule.applies(document, slot, state)
-                || !selector.matches_slotted(document, slotted, slot, pseudo, state)
-            {
+            if !rule.applies(document, slot, state) {
                 continue;
             }
+            let proximity = if rule.scopes == 0 {
+                if !selector.matches_slotted(document, slotted, slot, pseudo, state) {
+                    continue;
+                }
+                0
+            } else {
+                let Some(hops) = match_scoped_predicate(
+                    &self.scope_chains[rule.scopes as usize - 1],
+                    document,
+                    slot,
+                    state,
+                    || selector.matches_slotted(document, slotted, slot, pseudo, state),
+                ) else {
+                    continue;
+                };
+                scope_proximity_bits(hops)
+            };
             let specificity = selector.specificity();
             for (position, declaration) in rule.declarations.iter().enumerate() {
                 insert_shadow_declaration(
@@ -6164,7 +6436,7 @@ impl Stylesheet {
                     &declaration.property,
                     depth,
                     specificity.ranked(declaration.important, rule.layer),
-                    (rule.order << 16) | position,
+                    proximity | (rule.order << 16) | position,
                     &declaration.value,
                 );
             }
@@ -6188,18 +6460,42 @@ impl Stylesheet {
                 continue;
             };
             let selector = &rule.selectors[sel_idx as usize];
-            if !rule.applies(document, host, state)
-                || !selector.matches_part_selector(
+            if !rule.applies(document, host, state) {
+                continue;
+            }
+            let proximity = if rule.scopes == 0 {
+                if !selector.matches_part_selector(
                     document,
                     part_node,
                     host,
                     exposed_parts,
                     pseudo,
                     state,
-                )
-            {
-                continue;
-            }
+                ) {
+                    continue;
+                }
+                0
+            } else {
+                let Some(hops) = match_scoped_predicate(
+                    &self.scope_chains[rule.scopes as usize - 1],
+                    document,
+                    host,
+                    state,
+                    || {
+                        selector.matches_part_selector(
+                            document,
+                            part_node,
+                            host,
+                            exposed_parts,
+                            pseudo,
+                            state,
+                        )
+                    },
+                ) else {
+                    continue;
+                };
+                scope_proximity_bits(hops)
+            };
             let specificity = selector.specificity();
             for (position, declaration) in rule.declarations.iter().enumerate() {
                 insert_shadow_declaration(
@@ -6207,7 +6503,7 @@ impl Stylesheet {
                     &declaration.property,
                     depth,
                     specificity.ranked(declaration.important, rule.layer),
-                    (rule.order << 16) | position,
+                    proximity | (rule.order << 16) | position,
                     &declaration.value,
                 );
             }
@@ -8200,8 +8496,44 @@ fn parse_attribute_value(source: &str, cursor: &mut usize) -> Result<String, Str
 }
 
 // css fills a missing 0% or 100% keyframe with the element's own value for that property
+fn normalize_keyframe_declarations(declarations: &[Declaration]) -> Vec<Declaration> {
+    let mut normalized: Vec<Declaration> = Vec::with_capacity(declarations.len());
+    let mut put = |property: String, value: String| {
+        if let Some(existing) = normalized
+            .iter_mut()
+            .find(|entry| entry.property == property)
+        {
+            existing.value = value;
+        } else {
+            normalized.push(Declaration {
+                property,
+                value,
+                important: false,
+            });
+        }
+    };
+    for declaration in declarations {
+        if let Some(expanded) = expand_shorthand_entries(&declaration.property, &declaration.value)
+        {
+            for (longhand, value) in expanded {
+                put(longhand.to_string(), value);
+            }
+        } else {
+            put(declaration.property.clone(), declaration.value.clone());
+        }
+    }
+    normalized
+}
+
 fn with_synthesized_endpoints(keyframes: &Keyframes, base: &BTreeMap<String, String>) -> Keyframes {
-    let mut stops = keyframes.stops.clone();
+    let mut stops: Vec<KeyframeStop> = keyframes
+        .stops
+        .iter()
+        .map(|stop| KeyframeStop {
+            progress: stop.progress,
+            declarations: normalize_keyframe_declarations(&stop.declarations),
+        })
+        .collect();
     let animated: Vec<String> = {
         let mut properties: Vec<String> = stops
             .iter()
@@ -8216,11 +8548,14 @@ fn with_synthesized_endpoints(keyframes: &Keyframes, base: &BTreeMap<String, Str
         declarations: animated
             .iter()
             .filter_map(|property| {
-                base.get(property).map(|value| Declaration {
-                    property: property.clone(),
-                    value: value.clone(),
-                    important: false,
-                })
+                base.get(property)
+                    .cloned()
+                    .or_else(|| initial_animatable_value(property).map(str::to_string))
+                    .map(|value| Declaration {
+                        property: property.clone(),
+                        value,
+                        important: false,
+                    })
             })
             .collect(),
     };
@@ -8334,14 +8669,21 @@ fn add_lengths(left: Length, right: Length) -> Option<Length> {
 }
 
 // transition: <property> <duration> [timing] [delay], repeated for each comma separated entry
-fn parse_transitions(value: &str) -> [Option<Transition>; MAX_TRANSITIONS] {
-    let mut transitions = [None; MAX_TRANSITIONS];
+#[derive(Clone, Copy, Debug)]
+struct ParsedTransitionItem {
+    property: Option<AnimatableProperty>,
+    duration: u64,
+    delay: u64,
+    timing: Timing,
+}
+
+fn parse_transition_shorthand_items(value: &str) -> Vec<ParsedTransitionItem> {
     if value.trim().eq_ignore_ascii_case("none") {
-        return transitions;
+        return Vec::new();
     }
-    let mut next = 0;
+    let mut items = Vec::new();
     for entry in split_top_level(value) {
-        let mut property = None;
+        let mut property: Option<Option<AnimatableProperty>> = None;
         let mut durations = Vec::new();
         let mut timing = Timing::EASE;
         for token in split_words(entry) {
@@ -8350,23 +8692,47 @@ fn parse_transitions(value: &str) -> [Option<Transition>; MAX_TRANSITIONS] {
                 durations.push(duration);
             } else if let Some(parsed) = parse_timing(&lowered) {
                 timing = parsed;
+            } else if matches!(lowered.as_str(), "normal" | "allow-discrete") {
+                continue;
+            } else if lowered == "none" {
+                property = Some(None);
             } else if let Some(parsed) = AnimatableProperty::parse(&lowered) {
-                property = Some(parsed);
+                property = Some(Some(parsed));
+            } else if property.is_none() {
+                property = Some(None);
             }
         }
         // a missing property means all, as the shorthand's initial value does
-        let property = property.unwrap_or(AnimatableProperty::All);
-        let Some(&duration) = durations.first() else {
+        let property = property.unwrap_or(Some(AnimatableProperty::All));
+        items.push(ParsedTransitionItem {
+            property,
+            duration: durations.first().copied().unwrap_or(0),
+            delay: durations.get(1).copied().unwrap_or(0),
+            timing,
+        });
+    }
+    items
+}
+
+#[cfg(test)]
+fn parse_transitions(value: &str) -> [Option<Transition>; MAX_TRANSITIONS] {
+    let mut transitions = [None; MAX_TRANSITIONS];
+    let mut next = 0;
+    for item in parse_transition_shorthand_items(value) {
+        let Some(property) = item.property else {
             continue;
         };
+        if item.duration == 0 && item.delay == 0 {
+            continue;
+        }
         if next >= transitions.len() {
             break;
         }
         transitions[next] = Some(Transition {
             property,
-            duration,
-            delay: durations.get(1).copied().unwrap_or(0),
-            timing,
+            duration: item.duration,
+            delay: item.delay,
+            timing: item.timing,
         });
         next += 1;
     }
@@ -8418,14 +8784,20 @@ fn parse_animation(value: &str) -> Option<Animation> {
 }
 
 fn parse_duration(value: &str) -> Option<u64> {
-    if let Some(seconds) = value.strip_suffix("ms") {
-        return seconds.trim().parse::<f32>().ok().map(|value| value as u64);
+    if let Some(milliseconds) = value.strip_suffix("ms") {
+        return milliseconds
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|value| value.is_finite() && *value >= 0.0)
+            .map(|value| value as u64);
     }
     if let Some(seconds) = value.strip_suffix('s') {
         return seconds
             .trim()
             .parse::<f32>()
             .ok()
+            .filter(|value| value.is_finite() && *value >= 0.0)
             .map(|value| (value * 1000.0) as u64);
     }
     None
@@ -8574,17 +8946,16 @@ impl Rule {
 
 #[cold]
 #[inline(never)]
-fn match_scoped_rule(
+fn match_scoped_predicate(
     scopes: &[Rc<ScopeBlock>],
-    selector: &Selector,
     document: &Document,
-    node: NodeId,
-    pseudo: Option<PseudoElement>,
+    anchor: NodeId,
     state: &StyleState,
+    mut matches: impl FnMut() -> bool,
 ) -> Option<usize> {
-    // chain[0] is node, chain[hops] is the ancestor `hops` generations up
+    // chain[0] is anchor, chain[hops] is the ancestor `hops` generations up
     let mut chain = Vec::with_capacity(8);
-    let mut current = Some(node);
+    let mut current = Some(anchor);
     while let Some(id) = current {
         if document.element(id).is_some() {
             chain.push(id);
@@ -8594,28 +8965,36 @@ fn match_scoped_rule(
     if chain.is_empty() {
         return None;
     }
-    match_nested_scopes(
+    match_nested_scopes_with(
         scopes,
         &chain,
         chain.len() - 1,
-        selector,
         document,
-        node,
-        pseudo,
         state,
+        &mut matches,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn match_nested_scopes(
+fn match_scoped_rule(
     scopes: &[Rc<ScopeBlock>],
-    chain: &[NodeId],
-    max_hops: usize,
     selector: &Selector,
     document: &Document,
     node: NodeId,
     pseudo: Option<PseudoElement>,
     state: &StyleState,
+) -> Option<usize> {
+    match_scoped_predicate(scopes, document, node, state, || {
+        selector.matches_checked(document, node, pseudo, state)
+    })
+}
+
+fn match_nested_scopes_with(
+    scopes: &[Rc<ScopeBlock>],
+    chain: &[NodeId],
+    max_hops: usize,
+    document: &Document,
+    state: &StyleState,
+    matches: &mut impl FnMut() -> bool,
 ) -> Option<usize> {
     let (scope, rest) = scopes.split_first()?;
     let mut best: Option<usize> = None;
@@ -8646,11 +9025,11 @@ fn match_nested_scopes(
             }
         }
         if rest.is_empty() {
-            if selector.matches_checked(document, node, pseudo, state) {
+            if matches() {
                 return Some(hops);
             }
         } else if let Some(inner_hops) =
-            match_nested_scopes(rest, chain, hops, selector, document, node, pseudo, state)
+            match_nested_scopes_with(rest, chain, hops, document, state, matches)
         {
             best = Some(best.map_or(inner_hops, |current| current.min(inner_hops)));
             if inner_hops == 0 {
@@ -8986,16 +9365,22 @@ fn parse_at_rule(
                 ))))
         }
         "scope" => {
-            let Some(block) = parse_scope_prelude(prelude) else {
+            let resolved_prelude = match inner.parent.as_deref() {
+                Some(parent) => {
+                    replace_ampersand_outside_strings(prelude, &format!(":is({parent})")).0
+                }
+                None => prelude.to_string(),
+            };
+            let Some(mut block) = parse_scope_prelude(&resolved_prelude) else {
                 return sink.drop_or_fail(format!("unsupported @scope prelude: {header}"));
             };
+            if let Some(parent) = inner.parent.take()
+                && block.start.is_none()
+            {
+                block.start = Selector::parse_list(&parent).ok();
+            }
             inner.scopes = sink.push_scope(inner.scopes, Rc::new(block));
-            return match inner.parent.clone() {
-                Some(parent) => {
-                    parse_rule_body(&parent, inner.parent_header.clone(), body, &inner, sink)
-                }
-                None => parse_scope_body(sink.span(header), body, &inner, sink),
-            };
+            return parse_scope_body(sink.span(header), body, &inner, sink);
         }
         "supports" => {
             if !crate::media::supports(prelude) {
@@ -9119,6 +9504,61 @@ fn parse_scope_selector_list(source: &str) -> Vec<Selector> {
         .collect()
 }
 
+// replaces nesting & tokens outside quoted strings and attribute brackets
+fn replace_ampersand_outside_strings(input: &str, replacement: &str) -> (String, bool) {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut quote: Option<u8> = None;
+    let mut bracket_depth = 0_usize;
+    let mut replaced = false;
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if let Some(q) = quote {
+            if byte == b'\\' && index + 1 < bytes.len() {
+                out.push_str(&input[index..index + 2]);
+                index += 2;
+                continue;
+            }
+            if byte == q {
+                quote = None;
+            }
+            let ch = input[index..].chars().next().unwrap();
+            out.push(ch);
+            index += ch.len_utf8();
+            continue;
+        }
+        match byte {
+            b'"' | b'\'' => {
+                quote = Some(byte);
+                out.push(byte as char);
+                index += 1;
+            }
+            b'[' => {
+                bracket_depth += 1;
+                out.push('[');
+                index += 1;
+            }
+            b']' => {
+                bracket_depth = bracket_depth.saturating_sub(1);
+                out.push(']');
+                index += 1;
+            }
+            b'&' if bracket_depth == 0 => {
+                out.push_str(replacement);
+                replaced = true;
+                index += 1;
+            }
+            _ => {
+                let ch = input[index..].chars().next().unwrap();
+                out.push(ch);
+                index += ch.len_utf8();
+            }
+        }
+    }
+    (out, replaced)
+}
+
 fn normalize_scoped_selector(header: &str) -> String {
     let Ok(parts) = split_selector_list(header) else {
         return header.to_string();
@@ -9127,10 +9567,12 @@ fn normalize_scoped_selector(header: &str) -> String {
         .into_iter()
         .map(|part| {
             let trimmed = part.trim();
-            if trimmed.starts_with(['>', '+', '~']) {
-                format!(":scope {trimmed}")
-            } else if trimmed.contains('&') {
-                trimmed.replace('&', ":scope")
+            let (with_scope, had_amp) =
+                replace_ampersand_outside_strings(trimmed, ":where(:scope)");
+            if with_scope.starts_with(['>', '+', '~']) {
+                format!(":where(:scope) {with_scope}")
+            } else if had_amp {
+                with_scope
             } else {
                 trimmed.to_string()
             }
@@ -9206,13 +9648,15 @@ fn nest_selector(header: &str, parent: Option<&str>) -> String {
     let Ok(parts) = split_selector_list(header) else {
         return header.to_string();
     };
+    let wrapped = format!(":is({parent})");
     parts
         .into_iter()
         .map(|part| {
-            if part.contains('&') {
-                part.replace('&', &format!(":is({parent})"))
+            let (replaced, had_amp) = replace_ampersand_outside_strings(part, &wrapped);
+            if had_amp {
+                replaced
             } else {
-                format!(":is({parent}) {part}")
+                format!("{wrapped} {part}")
             }
         })
         .collect::<Vec<_>>()
@@ -10583,6 +11027,7 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
                 style.filter = None;
                 style.svg.set_filter_url(0);
             } else if let Some(id) = crate::svg::parse_url_ref(value) {
+                style.filter = None;
                 style.svg.set_filter_url(id);
             } else if let Some(parsed) = parse_filter_list(value) {
                 style.filter = parsed;
@@ -10717,6 +11162,12 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
             }
         }
         "background-image" | "background-size" | "background-position" | "background-repeat" => {
+            if property == "background-image"
+                && style.backgrounds.is_none()
+                && value.trim().eq_ignore_ascii_case("none")
+            {
+                return;
+            }
             if let Some(list) = edit_layers(style.backgrounds, property, value) {
                 style.backgrounds = Some(list);
             }
@@ -10726,6 +11177,7 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
                 style.masks = None;
                 style.svg.set_mask_url(0);
             } else if let Some(id) = crate::svg::parse_url_ref(value) {
+                style.masks = None;
                 style.svg.set_mask_url(id);
             } else if let Some((layers, _)) = parse_layer_shorthand(value, true) {
                 style.masks = Some(intern_layers(None, property, value, layers));
@@ -10771,6 +11223,7 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
                 style.clip_path = None;
                 style.svg.set_clip_path_url(0);
             } else if let Some(id) = crate::svg::parse_url_ref(value) {
+                style.clip_path = None;
                 style.svg.set_clip_path_url(id);
             } else if let Some(path) = crate::clip_path::ClipPath::parse(value) {
                 style.clip_path = Some(path);
@@ -10840,9 +11293,11 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
             "visible" => style.backface_hidden = false,
             _ => {}
         },
-        "transition" => {
-            style.transitions = parse_transitions(value);
-        }
+        "transition"
+        | "transition-property"
+        | "transition-duration"
+        | "transition-timing-function"
+        | "transition-delay" => {}
         "opacity" => {
             if let Some(opacity) = parse_number(value) {
                 style.opacity = opacity.clamp(0.0, 1.0);
@@ -11768,10 +12223,557 @@ fn parse_number(value: &str) -> Option<f32> {
     value.trim().parse().ok()
 }
 
+fn initial_animatable_value(property: &str) -> Option<&'static str> {
+    Some(match property {
+        "margin-top"
+        | "margin-right"
+        | "margin-bottom"
+        | "margin-left"
+        | "padding-top"
+        | "padding-right"
+        | "padding-bottom"
+        | "padding-left"
+        | "border-top-left-radius"
+        | "border-top-right-radius"
+        | "border-bottom-right-radius"
+        | "border-bottom-left-radius"
+        | "outline-offset"
+        | "row-gap"
+        | "column-gap" => "0px",
+        "border-top-width"
+        | "border-right-width"
+        | "border-bottom-width"
+        | "border-left-width"
+        | "outline-width" => "3px",
+        "opacity" | "flex-shrink" => "1",
+        "flex-grow" => "0",
+        "box-shadow" | "text-shadow" | "transform" | "translate" | "rotate" | "scale" => "none",
+        "background-color" => "transparent",
+        _ => return None,
+    })
+}
+
+fn covering_shorthands(property: &str) -> &'static [&'static str] {
+    match property {
+        "margin-top" | "margin-right" | "margin-bottom" | "margin-left" => &["margin"],
+        "padding-top" | "padding-right" | "padding-bottom" | "padding-left" => &["padding"],
+        "top" | "right" | "bottom" | "left" => &["inset"],
+        "border-top-left-radius"
+        | "border-top-right-radius"
+        | "border-bottom-right-radius"
+        | "border-bottom-left-radius" => &["border-radius"],
+        "border-top-width" => &["border-width", "border-top", "border"],
+        "border-right-width" => &["border-width", "border-right", "border"],
+        "border-bottom-width" => &["border-width", "border-bottom", "border"],
+        "border-left-width" => &["border-width", "border-left", "border"],
+        "border-top-color" => &["border-color", "border-top", "border"],
+        "border-right-color" => &["border-color", "border-right", "border"],
+        "border-bottom-color" => &["border-color", "border-bottom", "border"],
+        "border-left-color" => &["border-color", "border-left", "border"],
+        "outline-width" | "outline-color" => &["outline"],
+        "row-gap" => &["grid-row-gap", "gap", "grid-gap"],
+        "column-gap" => &["grid-column-gap", "gap", "grid-gap"],
+        "flex-grow" | "flex-shrink" | "flex-basis" => &["flex"],
+        "background-color" | "background-image" | "background-position" | "background-size" => {
+            &["background"]
+        }
+        _ => &[],
+    }
+}
+
+fn normalize_border_width_token(value: &str) -> Cow<'_, str> {
+    let trimmed = value.trim();
+    if trimmed.eq_ignore_ascii_case("thin") {
+        Cow::Borrowed("1px")
+    } else if trimmed.eq_ignore_ascii_case("medium") {
+        Cow::Borrowed("3px")
+    } else if trimmed.eq_ignore_ascii_case("thick") {
+        Cow::Borrowed("5px")
+    } else {
+        Cow::Borrowed(trimmed)
+    }
+}
+
+fn is_border_style_word(word: &str) -> bool {
+    matches!(
+        word.to_ascii_lowercase().as_str(),
+        "none"
+            | "hidden"
+            | "solid"
+            | "dashed"
+            | "dotted"
+            | "double"
+            | "groove"
+            | "ridge"
+            | "inset"
+            | "outset"
+            | "auto"
+    )
+}
+
+fn is_border_width_word(word: &str) -> bool {
+    matches!(
+        word.to_ascii_lowercase().as_str(),
+        "thin" | "medium" | "thick"
+    ) || parse_length(word)
+        .filter(|length| !length.has_percent())
+        .and_then(|length| length.resolve(0.0, 16.0))
+        .is_some_and(|width| width >= 0.0)
+}
+
+fn extract_border_side_parts(value: &str) -> Option<(String, String)> {
+    let mut width: Option<String> = None;
+    let mut color: Option<String> = None;
+    let mut seen_any = false;
+    for word in split_words(value) {
+        seen_any = true;
+        if is_border_style_word(word) {
+            continue;
+        }
+        if is_border_width_word(word) {
+            width = Some(normalize_border_width_token(word).into_owned());
+        } else if word.eq_ignore_ascii_case("currentcolor") || Color::parse(word).is_some() {
+            color = Some(word.to_string());
+        } else {
+            return None;
+        }
+    }
+    if !seen_any {
+        return None;
+    }
+    Some((
+        width.unwrap_or_else(|| "3px".to_string()),
+        color.unwrap_or_else(|| "currentcolor".to_string()),
+    ))
+}
+
+fn expand_four_side_words(value: &str) -> Option<[&str; 4]> {
+    let words = split_words(value);
+    crate::border::expand(&words)
+}
+
+fn expand_radius_corners(value: &str) -> Option<[String; 4]> {
+    let (h_raw, v_raw) = match value.split_once('/') {
+        Some((h, v)) => (h, Some(v)),
+        None => (value, None),
+    };
+    let h = expand_four_side_words(h_raw)?;
+    let v = match v_raw {
+        Some(v) => expand_four_side_words(v)?,
+        None => h,
+    };
+    Some([0, 1, 2, 3].map(|corner| {
+        if h[corner] == v[corner] {
+            h[corner].to_string()
+        } else {
+            format!("{} {}", h[corner], v[corner])
+        }
+    }))
+}
+
+fn extract_flex_parts(value: &str) -> Option<(String, String, String)> {
+    let trimmed = value.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "none" => return Some(("0".to_string(), "0".to_string(), "auto".to_string())),
+        "auto" => return Some(("1".to_string(), "1".to_string(), "auto".to_string())),
+        "initial" => return Some(("0".to_string(), "1".to_string(), "auto".to_string())),
+        _ => {}
+    }
+    let mut numbers = Vec::new();
+    let mut basis: Option<&str> = None;
+    for word in value.split_ascii_whitespace() {
+        if let Some(number) = parse_number(word) {
+            numbers.push(number);
+        } else if word.eq_ignore_ascii_case("content") {
+            basis = Some("auto");
+        } else if parse_length(word).is_some() {
+            basis = Some(word);
+        } else {
+            return None;
+        }
+    }
+    let grow = numbers.first().copied();
+    let shrink = numbers.get(1).copied();
+    if grow.is_none() && basis.is_none() {
+        return None;
+    }
+    let basis = basis.unwrap_or(if grow.is_some() { "0px" } else { "auto" });
+    Some((
+        format!("{}", grow.unwrap_or(1.0).max(0.0)),
+        format!("{}", shrink.unwrap_or(1.0).max(0.0)),
+        basis.to_string(),
+    ))
+}
+
+fn extract_background_parts(value: &str) -> Option<(String, String, String, String)> {
+    let parts = split_top_level(value);
+    let mut images = Vec::with_capacity(parts.len());
+    let mut positions = Vec::with_capacity(parts.len());
+    let mut sizes = Vec::with_capacity(parts.len());
+    let mut color = "transparent".to_string();
+    for (index, layer) in parts.iter().enumerate() {
+        let mut depth = 0_usize;
+        let slash = layer.char_indices().find_map(|(at, ch)| {
+            match ch {
+                '(' => depth += 1,
+                ')' => depth = depth.saturating_sub(1),
+                '/' if depth == 0 => return Some(at),
+                _ => {}
+            }
+            None
+        });
+        let (place, size) = match slash {
+            Some(at) => (&layer[..at], Some(&layer[at + 1..])),
+            None => (*layer, None),
+        };
+        let mut size_words = Vec::new();
+        let mut trailing = Vec::new();
+        for word in size.map(split_words).unwrap_or_default() {
+            let is_size = matches!(
+                word.to_ascii_lowercase().as_str(),
+                "auto" | "cover" | "contain"
+            ) || parse_length(word).is_some();
+            if is_size && size_words.len() < 2 && trailing.is_empty() {
+                size_words.push(word);
+            } else {
+                trailing.push(word);
+            }
+        }
+        let mut image_word: Option<&str> = None;
+        let mut pos_words = Vec::new();
+        for word in split_words(place).into_iter().chain(trailing) {
+            let lower = word.to_ascii_lowercase();
+            if image_word.is_none() && parse_layer_image(word).is_some() {
+                image_word = Some(word);
+            } else if matches!(
+                lower.as_str(),
+                "repeat" | "no-repeat" | "repeat-x" | "repeat-y"
+            ) {
+                continue;
+            } else if index + 1 == parts.len()
+                && (word.eq_ignore_ascii_case("currentcolor") || Color::parse(word).is_some())
+            {
+                color = word.to_string();
+            } else if !matches!(
+                lower.as_str(),
+                "border-box" | "padding-box" | "content-box" | "scroll" | "fixed" | "local"
+            ) {
+                pos_words.push(word);
+            }
+        }
+        images.push(image_word.unwrap_or("none").to_string());
+        positions.push(if pos_words.is_empty() {
+            "0% 0%".to_string()
+        } else {
+            pos_words.join(" ")
+        });
+        sizes.push(if size_words.is_empty() {
+            "auto".to_string()
+        } else {
+            size_words.join(" ")
+        });
+    }
+    Some((
+        color,
+        images.join(", "),
+        positions.join(", "),
+        sizes.join(", "),
+    ))
+}
+
+fn expand_shorthand_entries(property: &str, value: &str) -> Option<Vec<(&'static str, String)>> {
+    match property {
+        "margin" => {
+            let sides = expand_four_side_words(value)?;
+            Some(vec![
+                ("margin-top", sides[0].to_string()),
+                ("margin-right", sides[1].to_string()),
+                ("margin-bottom", sides[2].to_string()),
+                ("margin-left", sides[3].to_string()),
+            ])
+        }
+        "padding" => {
+            let sides = expand_four_side_words(value)?;
+            Some(vec![
+                ("padding-top", sides[0].to_string()),
+                ("padding-right", sides[1].to_string()),
+                ("padding-bottom", sides[2].to_string()),
+                ("padding-left", sides[3].to_string()),
+            ])
+        }
+        "inset" => {
+            let sides = expand_four_side_words(value)?;
+            Some(vec![
+                ("top", sides[0].to_string()),
+                ("right", sides[1].to_string()),
+                ("bottom", sides[2].to_string()),
+                ("left", sides[3].to_string()),
+            ])
+        }
+        "border-radius" => {
+            let corners = expand_radius_corners(value)?;
+            Some(vec![
+                ("border-top-left-radius", corners[0].clone()),
+                ("border-top-right-radius", corners[1].clone()),
+                ("border-bottom-right-radius", corners[2].clone()),
+                ("border-bottom-left-radius", corners[3].clone()),
+            ])
+        }
+        "border-width" => {
+            let sides = expand_four_side_words(value)?;
+            Some(vec![
+                (
+                    "border-top-width",
+                    normalize_border_width_token(sides[0]).into_owned(),
+                ),
+                (
+                    "border-right-width",
+                    normalize_border_width_token(sides[1]).into_owned(),
+                ),
+                (
+                    "border-bottom-width",
+                    normalize_border_width_token(sides[2]).into_owned(),
+                ),
+                (
+                    "border-left-width",
+                    normalize_border_width_token(sides[3]).into_owned(),
+                ),
+            ])
+        }
+        "border-color" => {
+            let sides = expand_four_side_words(value)?;
+            Some(vec![
+                ("border-top-color", sides[0].to_string()),
+                ("border-right-color", sides[1].to_string()),
+                ("border-bottom-color", sides[2].to_string()),
+                ("border-left-color", sides[3].to_string()),
+            ])
+        }
+        "border" => {
+            let (width, color) = extract_border_side_parts(value)?;
+            Some(vec![
+                ("border-top-width", width.clone()),
+                ("border-right-width", width.clone()),
+                ("border-bottom-width", width.clone()),
+                ("border-left-width", width),
+                ("border-top-color", color.clone()),
+                ("border-right-color", color.clone()),
+                ("border-bottom-color", color.clone()),
+                ("border-left-color", color),
+            ])
+        }
+        "border-top" => {
+            let (width, color) = extract_border_side_parts(value)?;
+            Some(vec![
+                ("border-top-width", width),
+                ("border-top-color", color),
+            ])
+        }
+        "border-right" => {
+            let (width, color) = extract_border_side_parts(value)?;
+            Some(vec![
+                ("border-right-width", width),
+                ("border-right-color", color),
+            ])
+        }
+        "border-bottom" => {
+            let (width, color) = extract_border_side_parts(value)?;
+            Some(vec![
+                ("border-bottom-width", width),
+                ("border-bottom-color", color),
+            ])
+        }
+        "border-left" => {
+            let (width, color) = extract_border_side_parts(value)?;
+            Some(vec![
+                ("border-left-width", width),
+                ("border-left-color", color),
+            ])
+        }
+        "outline" => {
+            let (width, color) = extract_border_side_parts(value)?;
+            Some(vec![("outline-width", width), ("outline-color", color)])
+        }
+        "gap" | "grid-gap" => {
+            let words = split_words(value);
+            let row = *words.first()?;
+            let col = *words.get(1).unwrap_or(&row);
+            Some(vec![
+                ("row-gap", row.to_string()),
+                ("column-gap", col.to_string()),
+            ])
+        }
+        "flex" => {
+            let (grow, shrink, basis) = extract_flex_parts(value)?;
+            Some(vec![
+                ("flex-grow", grow),
+                ("flex-shrink", shrink),
+                ("flex-basis", basis),
+            ])
+        }
+        "background" => {
+            let (color, image, position, size) = extract_background_parts(value)?;
+            Some(vec![
+                ("background-color", color),
+                ("background-image", image),
+                ("background-position", position),
+                ("background-size", size),
+            ])
+        }
+        _ => None,
+    }
+}
+
+fn extract_longhand_from_shorthand(shorthand: &str, value: &str, longhand: &str) -> Option<String> {
+    match shorthand {
+        "margin" | "padding" | "inset" => {
+            let sides = expand_four_side_words(value)?;
+            let index = match longhand {
+                "margin-top" | "padding-top" | "top" => 0,
+                "margin-right" | "padding-right" | "right" => 1,
+                "margin-bottom" | "padding-bottom" | "bottom" => 2,
+                "margin-left" | "padding-left" | "left" => 3,
+                _ => return None,
+            };
+            Some(sides[index].to_string())
+        }
+        "border-radius" => {
+            let corners = expand_radius_corners(value)?;
+            let index = match longhand {
+                "border-top-left-radius" => 0,
+                "border-top-right-radius" => 1,
+                "border-bottom-right-radius" => 2,
+                "border-bottom-left-radius" => 3,
+                _ => return None,
+            };
+            Some(corners[index].clone())
+        }
+        "border-width" => {
+            let sides = expand_four_side_words(value)?;
+            let index = match longhand {
+                "border-top-width" => 0,
+                "border-right-width" => 1,
+                "border-bottom-width" => 2,
+                "border-left-width" => 3,
+                _ => return None,
+            };
+            Some(normalize_border_width_token(sides[index]).into_owned())
+        }
+        "border-color" => {
+            let sides = expand_four_side_words(value)?;
+            let index = match longhand {
+                "border-top-color" => 0,
+                "border-right-color" => 1,
+                "border-bottom-color" => 2,
+                "border-left-color" => 3,
+                _ => return None,
+            };
+            Some(sides[index].to_string())
+        }
+        "border" | "border-top" | "border-right" | "border-bottom" | "border-left" | "outline" => {
+            let (width, color) = extract_border_side_parts(value)?;
+            if longhand.ends_with("-width") {
+                Some(width)
+            } else if longhand.ends_with("-color") {
+                Some(color)
+            } else {
+                None
+            }
+        }
+        "grid-row-gap" => Some(value.trim().to_string()),
+        "grid-column-gap" => Some(value.trim().to_string()),
+        "gap" | "grid-gap" => {
+            let words = split_words(value);
+            let row = *words.first()?;
+            let col = *words.get(1).unwrap_or(&row);
+            Some(if longhand == "row-gap" { row } else { col }.to_string())
+        }
+        "flex" => {
+            let (grow, shrink, basis) = extract_flex_parts(value)?;
+            match longhand {
+                "flex-grow" => Some(grow),
+                "flex-shrink" => Some(shrink),
+                "flex-basis" => Some(basis),
+                _ => None,
+            }
+        }
+        "background" => {
+            let (color, image, position, size) = extract_background_parts(value)?;
+            match longhand {
+                "background-color" => Some(color),
+                "background-image" => Some(image),
+                "background-position" => Some(position),
+                "background-size" => Some(size),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn parse_transition_property_list(value: &str) -> Vec<Option<AnimatableProperty>> {
+    let trimmed = value.trim();
+    if trimmed.eq_ignore_ascii_case("none") {
+        return Vec::new();
+    }
+    split_top_level(trimmed)
+        .into_iter()
+        .map(|part| {
+            let lowered = part.trim().to_ascii_lowercase();
+            if lowered == "none" {
+                None
+            } else {
+                AnimatableProperty::parse(&lowered)
+            }
+        })
+        .collect()
+}
+
+fn parse_duration_list(value: &str) -> Vec<u64> {
+    split_top_level(value)
+        .into_iter()
+        .map(|part| {
+            let lowered = part.trim().to_ascii_lowercase();
+            parse_duration(&lowered).unwrap_or(0)
+        })
+        .collect()
+}
+
+fn parse_timing_list(value: &str) -> Vec<Timing> {
+    split_top_level(value)
+        .into_iter()
+        .map(|part| parse_timing(&part.trim().to_ascii_lowercase()).unwrap_or(Timing::EASE))
+        .collect()
+}
+
 // an element without its own entry reads its nearest ancestor's properties
 impl CascadeIdentity {
     pub(crate) fn ptr(&self) -> usize {
         Rc::as_ptr(&self.0) as usize
+    }
+
+    fn all_cutoff(&self) -> Option<(Specificity, usize)> {
+        self.0.get("all").map(|(rank, order, _)| (*rank, *order))
+    }
+
+    fn raw_entry<'a>(
+        &'a self,
+        property: &str,
+        cutoff: Option<(Specificity, usize)>,
+        custom_properties: Option<&BTreeMap<String, String>>,
+    ) -> Option<(Specificity, usize, Cow<'a, str>)> {
+        let (rank, order, raw) = self.0.get(property)?;
+        if cutoff.is_some_and(|cut| (*rank, *order) <= cut) {
+            return None;
+        }
+        let resolved = match custom_properties {
+            Some(properties) => resolve_custom_value(raw, properties)?,
+            None => {
+                let empty = BTreeMap::new();
+                resolve_custom_value(raw, &empty)?
+            }
+        };
+        Some((*rank, *order, resolved))
     }
 
     pub(crate) fn value<'a>(
@@ -11779,31 +12781,311 @@ impl CascadeIdentity {
         property: &str,
         custom_properties: Option<&BTreeMap<String, String>>,
     ) -> Option<Cow<'a, str>> {
-        let (_, _, raw) = self.0.get(property)?;
-        match custom_properties {
-            Some(properties) => resolve_custom_value(raw, properties),
-            None => {
-                let empty = BTreeMap::new();
-                resolve_custom_value(raw, &empty)
+        let cutoff = self.all_cutoff();
+        let mut best: Option<(&str, Specificity, usize, Cow<'a, str>)> = self
+            .raw_entry(property, cutoff, custom_properties)
+            .map(|(rank, order, value)| (property, rank, order, value));
+        for &shorthand in covering_shorthands(property) {
+            if let Some((rank, order, value)) = self.raw_entry(shorthand, cutoff, custom_properties)
+                && best
+                    .as_ref()
+                    .is_none_or(|(_, br, bo, _)| (rank, order) > (*br, *bo))
+            {
+                best = Some((shorthand, rank, order, value));
             }
         }
+        let Some((winner, _, _, resolved)) = best else {
+            return initial_animatable_value(property).map(Cow::Borrowed);
+        };
+        if let Some(keyword) = css_wide_keyword(&resolved) {
+            if matches!(keyword, "initial" | "unset") {
+                return initial_animatable_value(property).map(Cow::Borrowed);
+            }
+            return None;
+        }
+        if winner == property {
+            if matches!(
+                property,
+                "border-top-width"
+                    | "border-right-width"
+                    | "border-bottom-width"
+                    | "border-left-width"
+                    | "outline-width"
+            ) {
+                return match normalize_border_width_token(&resolved) {
+                    Cow::Borrowed(text) if text.len() == resolved.len() => Some(resolved),
+                    Cow::Borrowed(text) => Some(Cow::Owned(text.to_string())),
+                    Cow::Owned(text) => Some(Cow::Owned(text)),
+                };
+            }
+            return Some(resolved);
+        }
+        extract_longhand_from_shorthand(winner, &resolved, property).map(Cow::Owned)
     }
 
     pub(crate) fn transitions(
         &self,
         custom_properties: Option<&BTreeMap<String, String>>,
     ) -> [Option<Transition>; MAX_TRANSITIONS] {
-        self.value("transition", custom_properties)
-            .map_or([None; MAX_TRANSITIONS], |value| parse_transitions(&value))
+        let cutoff = self.all_cutoff();
+        let shorthand = self.raw_entry("transition", cutoff, custom_properties);
+        let sh_rank = shorthand.as_ref().map(|(rank, order, _)| (*rank, *order));
+        let prop_entry = self
+            .raw_entry("transition-property", cutoff, custom_properties)
+            .filter(|(r, o, _)| sh_rank.is_none_or(|sh| (*r, *o) > sh));
+        let dur_entry = self
+            .raw_entry("transition-duration", cutoff, custom_properties)
+            .filter(|(r, o, _)| sh_rank.is_none_or(|sh| (*r, *o) > sh));
+        let timing_entry = self
+            .raw_entry("transition-timing-function", cutoff, custom_properties)
+            .filter(|(r, o, _)| sh_rank.is_none_or(|sh| (*r, *o) > sh));
+        let delay_entry = self
+            .raw_entry("transition-delay", cutoff, custom_properties)
+            .filter(|(r, o, _)| sh_rank.is_none_or(|sh| (*r, *o) > sh));
+        if shorthand.is_none()
+            && prop_entry.is_none()
+            && dur_entry.is_none()
+            && timing_entry.is_none()
+            && delay_entry.is_none()
+        {
+            return [None; MAX_TRANSITIONS];
+        }
+        let (mut props, mut durations, mut timings, mut delays) = match shorthand {
+            Some((_, _, value)) => {
+                let items = parse_transition_shorthand_items(&value);
+                let props = items.iter().map(|item| item.property).collect::<Vec<_>>();
+                let durations = items.iter().map(|item| item.duration).collect::<Vec<_>>();
+                let timings = items.iter().map(|item| item.timing).collect::<Vec<_>>();
+                let delays = items.iter().map(|item| item.delay).collect::<Vec<_>>();
+                (props, durations, timings, delays)
+            }
+            None => (
+                vec![Some(AnimatableProperty::All)],
+                vec![0],
+                vec![Timing::EASE],
+                vec![0],
+            ),
+        };
+        if let Some((_, _, value)) = prop_entry {
+            props = parse_transition_property_list(&value);
+        }
+        if let Some((_, _, value)) = dur_entry {
+            durations = parse_duration_list(&value);
+        }
+        if let Some((_, _, value)) = timing_entry {
+            timings = parse_timing_list(&value);
+        }
+        if let Some((_, _, value)) = delay_entry {
+            delays = parse_duration_list(&value);
+        }
+        if props.is_empty() || durations.is_empty() {
+            return [None; MAX_TRANSITIONS];
+        }
+        if timings.is_empty() {
+            timings.push(Timing::EASE);
+        }
+        if delays.is_empty() {
+            delays.push(0);
+        }
+        let mut collected = Vec::with_capacity(props.len().min(MAX_TRANSITIONS));
+        for (index, property) in props.into_iter().enumerate() {
+            let Some(property) = property else {
+                continue;
+            };
+            let duration = durations[index % durations.len()];
+            let timing = timings[index % timings.len()];
+            let delay = delays[index % delays.len()];
+            collected.push(Transition {
+                property,
+                duration,
+                delay,
+                timing,
+            });
+            if collected.len() >= MAX_TRANSITIONS {
+                break;
+            }
+        }
+        // reverse so the last matching css transition entry wins in sample_transitions
+        collected.reverse();
+        let mut out = [None; MAX_TRANSITIONS];
+        for (slot, item) in out.iter_mut().zip(collected) {
+            *slot = Some(item);
+        }
+        out
     }
 
     pub(crate) fn animation(
         &self,
         custom_properties: Option<&BTreeMap<String, String>>,
     ) -> Option<Animation> {
-        self.value("animation", custom_properties)
-            .or_else(|| self.value("animation-name", custom_properties))
-            .and_then(|value| parse_animation(&value))
+        if !self.0.contains_key("animation") && !self.0.contains_key("animation-name") {
+            return None;
+        }
+        let cutoff = self.all_cutoff();
+        let mut entries = [
+            "animation",
+            "animation-name",
+            "animation-duration",
+            "animation-delay",
+            "animation-timing-function",
+            "animation-iteration-count",
+            "animation-direction",
+        ]
+        .into_iter()
+        .filter_map(|property| {
+            self.raw_entry(property, cutoff, custom_properties)
+                .map(|(rank, order, value)| (rank, order, property, value))
+        })
+        .collect::<Vec<_>>();
+        if entries.is_empty() {
+            return None;
+        }
+        entries.sort_unstable_by_key(|(rank, order, _, _)| (*rank, *order));
+        let mut builder = AnimationBuilder::default();
+        for (_, _, property, value) in entries {
+            builder.apply(property, &value);
+        }
+        builder.finish()
+    }
+}
+
+#[derive(Default)]
+struct AnimationBuilder {
+    animation: Option<Animation>,
+    duration: Option<u64>,
+    delay: Option<u64>,
+    timing: Option<Timing>,
+    iterations: Option<Option<f32>>,
+    alternate: Option<bool>,
+}
+
+fn first_top_level_item(value: &str) -> &str {
+    let mut depth = 0_usize;
+    for (index, byte) in value.bytes().enumerate() {
+        match byte {
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => return value[..index].trim(),
+            _ => {}
+        }
+    }
+    value.trim()
+}
+
+impl AnimationBuilder {
+    fn apply(&mut self, property: &str, value: &str) -> bool {
+        let wide = css_wide_keyword(value).is_some();
+        match property {
+            "animation" => {
+                self.animation = if wide { None } else { parse_animation(value) };
+                self.duration = None;
+                self.delay = None;
+                self.timing = None;
+                self.iterations = None;
+                self.alternate = None;
+                true
+            }
+            "animation-name" => {
+                let first = first_top_level_item(value);
+                if wide || first.is_empty() || first.eq_ignore_ascii_case("none") {
+                    self.animation = None;
+                } else if let Some(animation) = &mut self.animation {
+                    animation.name = first.to_string();
+                } else {
+                    self.animation = Some(Animation {
+                        name: first.to_string(),
+                        duration: 0,
+                        delay: 0,
+                        timing: Timing::EASE,
+                        iterations: Some(1.0),
+                        alternate: false,
+                    });
+                }
+                true
+            }
+            "animation-duration" => {
+                if wide {
+                    self.duration = Some(0);
+                } else {
+                    let first = first_top_level_item(value).to_ascii_lowercase();
+                    if first == "auto" {
+                        self.duration = Some(0);
+                    } else if let Some(duration) = parse_duration(&first) {
+                        self.duration = Some(duration);
+                    }
+                }
+                true
+            }
+            "animation-delay" => {
+                if wide {
+                    self.delay = Some(0);
+                } else if let Some(delay) =
+                    parse_duration(&first_top_level_item(value).to_ascii_lowercase())
+                {
+                    self.delay = Some(delay);
+                }
+                true
+            }
+            "animation-timing-function" => {
+                if wide {
+                    self.timing = Some(Timing::EASE);
+                } else if let Some(timing) =
+                    parse_timing(&first_top_level_item(value).to_ascii_lowercase())
+                {
+                    self.timing = Some(timing);
+                }
+                true
+            }
+            "animation-iteration-count" => {
+                if wide {
+                    self.iterations = Some(Some(1.0));
+                } else {
+                    let first = first_top_level_item(value).to_ascii_lowercase();
+                    if first == "infinite" {
+                        self.iterations = Some(None);
+                    } else if let Ok(count) = first.parse::<f32>()
+                        && count.is_finite()
+                        && count >= 0.0
+                    {
+                        self.iterations = Some(Some(count));
+                    }
+                }
+                true
+            }
+            "animation-direction" => {
+                if wide {
+                    self.alternate = Some(false);
+                } else {
+                    match first_top_level_item(value).to_ascii_lowercase().as_str() {
+                        "alternate" | "alternate-reverse" => self.alternate = Some(true),
+                        "normal" | "reverse" => self.alternate = Some(false),
+                        _ => {}
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn finish(self) -> Option<Animation> {
+        let mut animation = self.animation?;
+        if let Some(duration) = self.duration {
+            animation.duration = duration;
+        }
+        if let Some(delay) = self.delay {
+            animation.delay = delay;
+        }
+        if let Some(timing) = self.timing {
+            animation.timing = timing;
+        }
+        if let Some(iterations) = self.iterations {
+            animation.iterations = iterations;
+        }
+        if let Some(alternate) = self.alternate {
+            animation.alternate = alternate;
+        }
+        Some(animation)
     }
 }
 
@@ -14255,5 +15537,210 @@ mod tests {
         drop(_memo);
         let _memo2 = memoize_styles();
         assert_eq!(color_of(&doc, "in-slot"), Color::opaque(0x00, 0xaa, 0x00));
+    }
+
+    #[test]
+    fn scope_specificity_ampersand_in_attr_nested_scope_url_clear_and_shadow_scope() {
+        let sheet = Stylesheet::parse(
+            r#"
+            @scope (.card) {
+                > p { color: #ff0000; }
+                & a[href*="a&b"] { color: #00aa00; }
+            }
+            p.explicit { color: #0000ff; }
+            .host-wrap {
+                @scope (&) to (.stop) {
+                    > span { color: #cc6600; }
+                }
+            }
+            #fx {
+                filter: blur(4px);
+                filter: url(#f);
+                mask: linear-gradient(#000, #fff);
+                mask: url(#m);
+                clip-path: inset(4px);
+                clip-path: url(#c);
+            }
+            "#,
+        )
+        .expect("stylesheet should parse");
+        let doc = Document::parse_markup(
+            r#"<html><body>
+                <div class="card">
+                    <p id="p1" class="explicit">x</p>
+                    <a id="a1" href="https://example.com/?a&amp;b=1">y</a>
+                </div>
+                <div class="host-wrap">
+                    <span id="s1">in</span>
+                    <div class="stop"><span id="s2">out</span></div>
+                </div>
+                <div id="fx"></div>
+            </body></html>"#,
+        )
+        .expect("document should parse");
+        let state = StyleState::default();
+        // > p inside @scope desugars to :where(:scope) > p (0,0,1), so p.explicit (0,1,1) wins
+        let p1 = doc.find_element_by_id("p1").unwrap();
+        assert_eq!(
+            sheet.style_for(document_context(&doc, p1, &state)).color,
+            Color::opaque(0, 0, 255)
+        );
+        // & inside attribute value is preserved while leading & becomes :where(:scope)
+        let a1 = doc.find_element_by_id("a1").unwrap();
+        assert_eq!(
+            sheet.style_for(document_context(&doc, a1, &state)).color,
+            Color::opaque(0, 0xaa, 0)
+        );
+        // nested @scope inside a style rule normalizes > span and respects to (.stop)
+        let s1 = doc.find_element_by_id("s1").unwrap();
+        let s2 = doc.find_element_by_id("s2").unwrap();
+        assert_eq!(
+            sheet.style_for(document_context(&doc, s1, &state)).color,
+            Color::opaque(0xcc, 0x66, 0)
+        );
+        assert_eq!(
+            sheet.style_for(document_context(&doc, s2, &state)).color,
+            Color::BLACK
+        );
+        // url(#id) clears css filter, mask, and clip-path
+        let fx = doc.find_element_by_id("fx").unwrap();
+        let fx_style = sheet.style_for(document_context(&doc, fx, &state));
+        assert!(fx_style.filter.is_none() && fx_style.svg.filter_url() != 0);
+        assert!(fx_style.masks.is_none() && fx_style.svg.mask_url() != 0);
+        assert!(fx_style.clip_path.is_none() && fx_style.svg.clip_path_url() != 0);
+
+        // @scope wrapping ::part and ::slotted restricts matching to scoped hosts and slots
+        let mut sdoc = Document::parse_markup(
+            r#"<html><body>
+                <div class="zone"><div id="h1"><em id="l1">a</em></div></div>
+                <div id="h2"><em id="l2">b</em></div>
+            </body></html>"#,
+        )
+        .expect("shadow doc");
+        let h1 = sdoc.find_element_by_id("h1").unwrap();
+        let h2 = sdoc.find_element_by_id("h2").unwrap();
+        let sr1 = sdoc.attach_shadow(h1, true).unwrap();
+        let sr2 = sdoc.attach_shadow(h2, true).unwrap();
+        let populate_shadow = |doc: &mut Document, sr: NodeId, wrapper_class: &str| -> NodeId {
+            let style_el = doc.create_element("style");
+            let text = doc.create_text("@scope (.in) { ::slotted(em) { color: #00cc44; } }");
+            doc.append_child(style_el, text).unwrap();
+            doc.append_child(sr, style_el).unwrap();
+            let wrap = doc.create_element("div");
+            doc.set_attribute(wrap, "class", wrapper_class.to_string());
+            let slot = doc.create_element("slot");
+            doc.append_child(wrap, slot).unwrap();
+            doc.append_child(sr, wrap).unwrap();
+            let part = doc.create_element("span");
+            doc.set_attribute(part, "part", "p".to_string());
+            doc.append_child(sr, part).unwrap();
+            part
+        };
+        let p_in_zone = populate_shadow(&mut sdoc, sr1, "in");
+        let p_out_zone = populate_shadow(&mut sdoc, sr2, "other");
+        let outer = Stylesheet::parse("@scope (.zone) { ::part(p) { color: #aa0055; } }")
+            .expect("outer sheet");
+        assert_eq!(
+            outer
+                .style_for(document_context(&sdoc, p_in_zone, &state))
+                .color,
+            Color::opaque(0xaa, 0, 0x55)
+        );
+        assert_eq!(
+            outer
+                .style_for(document_context(&sdoc, p_out_zone, &state))
+                .color,
+            Color::BLACK
+        );
+        let l1 = sdoc.find_element_by_id("l1").unwrap();
+        let l2 = sdoc.find_element_by_id("l2").unwrap();
+        assert_eq!(
+            outer.style_for(document_context(&sdoc, l1, &state)).color,
+            Color::opaque(0, 0xcc, 0x44)
+        );
+        assert_eq!(
+            outer.style_for(document_context(&sdoc, l2, &state)).color,
+            Color::BLACK
+        );
+    }
+
+    #[test]
+    fn shorthand_longhand_cascade_values_and_transition_longhand_cycling() {
+        let sheet = Stylesheet::parse(
+            r#"
+            #a {
+                margin: 10px 20px 30px;
+                margin-top: 5px;
+                border: thin solid #ff0000;
+                border-left-width: thick;
+                border-radius: 4px 8px / 2px;
+                gap: 6px 12px;
+                flex: 2 0 40px;
+                background: linear-gradient(90deg, #000, #fff) 10px 20px / 50px 60px #112233;
+                transition-property: margin, opacity, box-shadow;
+                transition-duration: 100ms, 300ms;
+                transition-timing-function: linear;
+                transition-delay: 10ms;
+            }
+            "#,
+        )
+        .expect("sheet");
+        let doc =
+            Document::parse_markup(r#"<html><body><div id="a"></div></body></html>"#).expect("doc");
+        let a = doc.find_element_by_id("a").unwrap();
+        let state = StyleState::default();
+        let id = sheet.cascade_identity(document_context(&doc, a, &state));
+        assert_eq!(id.value("margin-top", None).as_deref(), Some("5px"));
+        assert_eq!(id.value("margin-right", None).as_deref(), Some("20px"));
+        assert_eq!(id.value("margin-bottom", None).as_deref(), Some("30px"));
+        assert_eq!(id.value("margin-left", None).as_deref(), Some("20px"));
+        assert_eq!(id.value("border-top-width", None).as_deref(), Some("1px"));
+        assert_eq!(id.value("border-left-width", None).as_deref(), Some("5px"));
+        assert_eq!(
+            id.value("border-top-color", None).as_deref(),
+            Some("#ff0000")
+        );
+        assert_eq!(
+            id.value("border-top-left-radius", None).as_deref(),
+            Some("4px 2px")
+        );
+        assert_eq!(
+            id.value("border-top-right-radius", None).as_deref(),
+            Some("8px 2px")
+        );
+        assert_eq!(id.value("row-gap", None).as_deref(), Some("6px"));
+        assert_eq!(id.value("column-gap", None).as_deref(), Some("12px"));
+        assert_eq!(id.value("flex-grow", None).as_deref(), Some("2"));
+        assert_eq!(id.value("flex-shrink", None).as_deref(), Some("0"));
+        assert_eq!(id.value("flex-basis", None).as_deref(), Some("40px"));
+        assert_eq!(
+            id.value("background-color", None).as_deref(),
+            Some("#112233")
+        );
+        assert_eq!(
+            id.value("background-position", None).as_deref(),
+            Some("10px 20px")
+        );
+        assert_eq!(
+            id.value("background-size", None).as_deref(),
+            Some("50px 60px")
+        );
+        assert_eq!(id.value("box-shadow", None).as_deref(), Some("none"));
+
+        // transitions are reversed so last-match wins; cycled durations are [100, 300, 100]
+        let list: Vec<_> = id.transitions(None).into_iter().flatten().collect();
+        assert_eq!(list.len(), 3);
+        assert_eq!(
+            (list[0].property, list[0].duration, list[0].delay),
+            (AnimatableProperty::BoxShadow, 100, 10)
+        );
+        assert_eq!(
+            (list[1].property, list[1].duration, list[1].delay),
+            (AnimatableProperty::Opacity, 300, 10)
+        );
+        assert_eq!(
+            (list[2].property, list[2].duration, list[2].delay),
+            (AnimatableProperty::Margin, 100, 10)
+        );
     }
 }

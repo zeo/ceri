@@ -1132,6 +1132,30 @@ pub(crate) fn parse_path(data: &str) -> Vec<Segment> {
     path.segments
 }
 
+fn parse_path_cached(data: &str) -> Rc<[Segment]> {
+    const MAX_CACHED_PATHS: usize = 512;
+    const MAX_CACHED_LEN: usize = 4096;
+    if data.len() > MAX_CACHED_LEN {
+        return Rc::from(parse_path(data));
+    }
+    thread_local! {
+        static CACHE: RefCell<HashMap<String, Rc<[Segment]>>> =
+            RefCell::new(HashMap::default());
+    }
+    CACHE.with(|cache| {
+        if let Some(found) = cache.borrow().get(data) {
+            return Rc::clone(found);
+        }
+        let parsed: Rc<[Segment]> = Rc::from(parse_path(data));
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= MAX_CACHED_PATHS {
+            cache.clear();
+        }
+        cache.insert(data.to_owned(), Rc::clone(&parsed));
+        parsed
+    })
+}
+
 const KAPPA: f32 = 0.552_284_8;
 
 fn ellipse(cx: f32, cy: f32, rx: f32, ry: f32) -> Vec<Segment> {
@@ -1267,7 +1291,7 @@ fn text_path(
     style: &Style,
     font_size: f32,
     viewport: Point,
-) -> Option<Vec<Segment>> {
+) -> Option<Rc<[Segment]>> {
     let text = svg_text_content(document, node);
     if text.is_empty() {
         return None;
@@ -1315,16 +1339,16 @@ fn text_path(
             (left + gx * scale, y - gy * scale)
         });
     }
-    (!path.is_empty()).then_some(path)
+    (!path.is_empty()).then(|| Rc::from(path))
 }
 
-fn shape_path(element: &Element, viewport: Point, font_size: f32) -> Option<Vec<Segment>> {
+fn shape_path(element: &Element, viewport: Point, font_size: f32) -> Option<Rc<[Segment]>> {
     let diagonal = (viewport.0.hypot(viewport.1)) / std::f32::consts::SQRT_2;
     let length = |name: &str, reference: f32| length_attribute(element, name, reference, font_size);
     let x = |name: &str| length(name, viewport.0).unwrap_or(0.0);
     let y = |name: &str| length(name, viewport.1).unwrap_or(0.0);
     match element.name.as_str() {
-        "path" => Some(parse_path(element.attr("d")?)),
+        "path" => Some(parse_path_cached(element.attr("d")?)),
         "rect" => {
             let width = length("width", viewport.0)?;
             let height = length("height", viewport.1)?;
@@ -1338,29 +1362,29 @@ fn shape_path(element: &Element, viewport: Point, font_size: f32) -> Option<Vec<
                 (Some(radius), None) | (None, Some(radius)) => (radius, radius),
                 (None, None) => (0.0, 0.0),
             };
-            Some(rounded_rect(
+            Some(Rc::from(rounded_rect(
                 x("x"),
                 y("y"),
                 width,
                 height,
                 rx.min(width / 2.0),
                 ry.min(height / 2.0),
-            ))
+            )))
         }
         "circle" => {
             let radius = length("r", diagonal).filter(|radius| *radius > 0.0)?;
-            Some(ellipse(x("cx"), y("cy"), radius, radius))
+            Some(Rc::from(ellipse(x("cx"), y("cy"), radius, radius)))
         }
         "ellipse" => {
             let rx = length("rx", viewport.0).filter(|rx| *rx > 0.0);
             let ry = length("ry", viewport.1).filter(|ry| *ry > 0.0);
             let (rx, ry) = (rx.or(ry)?, ry.or(rx)?);
-            Some(ellipse(x("cx"), y("cy"), rx, ry))
+            Some(Rc::from(ellipse(x("cx"), y("cy"), rx, ry)))
         }
-        "line" => Some(vec![
+        "line" => Some(Rc::from([
             Segment::Move((x("x1"), y("y1"))),
             Segment::Line((x("x2"), y("y2"))),
-        ]),
+        ])),
         "polyline" | "polygon" => {
             let mut cursor = Cursor::new(element.attr("points")?);
             let mut segments = Vec::new();
@@ -1374,7 +1398,7 @@ fn shape_path(element: &Element, viewport: Point, font_size: f32) -> Option<Vec<
             if element.name == "polygon" && !segments.is_empty() {
                 segments.push(Segment::Close);
             }
-            Some(segments)
+            Some(Rc::from(segments))
         }
         _ => None,
     }
@@ -1436,7 +1460,7 @@ struct Stroke {
 
 #[derive(Clone, Debug, PartialEq)]
 struct Shape {
-    path: Vec<Segment>,
+    path: Rc<[Segment]>,
     transform: Affine,
     fill: Option<(FillPaint, bool)>,
     stroke: Option<Stroke>,
@@ -1444,7 +1468,7 @@ struct Shape {
 
 #[derive(Clone, Debug, PartialEq)]
 struct ClipRegion {
-    shapes: Vec<(Vec<Segment>, Affine, bool)>,
+    shapes: Vec<(Rc<[Segment]>, Affine, bool)>,
     nested: Option<Box<ClipRegion>>,
 }
 
@@ -1544,7 +1568,7 @@ pub(crate) struct Scene {
     frames: Vec<(NodeId, Affine)>,
     // each shape's outline in its own user space, with that space's matrix; a use owns what
     // it copies
-    outlines: Vec<(NodeId, Vec<Segment>, Affine)>,
+    outlines: Vec<(NodeId, Rc<[Segment]>, Affine)>,
 }
 
 pub(crate) fn invert(matrix: Affine) -> Option<Affine> {
@@ -1593,59 +1617,68 @@ fn union(first: Option<Extent>, second: Option<Extent>) -> Option<Extent> {
 
 // the box around a path once `matrix` has placed it, with curves taken to their furthest reach
 fn extent(path: &[Segment], matrix: Affine) -> Option<Extent> {
+    fn reach(bounds: &mut Option<Extent>, point: Point) {
+        *bounds = union(*bounds, Some([point.0, point.1, point.0, point.1]));
+    }
     let mut bounds = None;
-    let mut reach = |point: Point| {
-        bounds = union(bounds, Some([point.0, point.1, point.0, point.1]));
-    };
     let (mut from, mut start) = ((0.0, 0.0), (0.0, 0.0));
     for segment in path {
         match *segment {
             Segment::Move(point) => {
                 from = map(matrix, point);
                 start = from;
-                reach(from);
+                reach(&mut bounds, from);
             }
             Segment::Line(point) => {
                 from = map(matrix, point);
-                reach(from);
+                reach(&mut bounds, from);
             }
             Segment::Cubic(first, second, end) => {
                 let (first, second, end) =
                     (map(matrix, first), map(matrix, second), map(matrix, end));
+                let start_pt = from;
+                reach(&mut bounds, end);
                 let at = |t: f32| {
                     let u = 1.0 - t;
                     let (a, b, c, d) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
                     (
-                        a * from.0 + b * first.0 + c * second.0 + d * end.0,
-                        a * from.1 + b * first.1 + c * second.1 + d * end.1,
+                        a * start_pt.0 + b * first.0 + c * second.0 + d * end.0,
+                        a * start_pt.1 + b * first.1 + c * second.1 + d * end.1,
                     )
                 };
-                // where the curve turns back along either axis
-                for (p0, p1, p2, p3) in [
-                    (from.0, first.0, second.0, end.0),
-                    (from.1, first.1, second.1, end.1),
+                // where the curve turns back along either axis; skip axes whose control hull is already inside bounds
+                let current = bounds.unwrap_or([end.0, end.1, end.0, end.1]);
+                for (p0, p1, p2, p3, lo, hi) in [
+                    (start_pt.0, first.0, second.0, end.0, current[0], current[2]),
+                    (start_pt.1, first.1, second.1, end.1, current[1], current[3]),
                 ] {
+                    if p1 >= lo && p1 <= hi && p2 >= lo && p2 <= hi {
+                        continue;
+                    }
                     let (a, b, c) = (
                         (p3 - p2) - 2.0 * (p2 - p1) + (p1 - p0),
                         2.0 * ((p2 - p1) - (p1 - p0)),
                         p1 - p0,
                     );
-                    let root = (b * b - 4.0 * a * c).max(0.0).sqrt();
-                    let turns = if a.abs() > f32::EPSILON {
-                        [(-b + root) / (2.0 * a), (-b - root) / (2.0 * a)]
+                    let disc = b * b - 4.0 * a * c;
+                    if disc < 0.0 {
+                        continue;
+                    }
+                    if a.abs() > f32::EPSILON {
+                        let root = disc.sqrt();
+                        for t in [(-b + root) / (2.0 * a), (-b - root) / (2.0 * a)] {
+                            if t > 0.0 && t < 1.0 {
+                                reach(&mut bounds, at(t));
+                            }
+                        }
                     } else if b.abs() > f32::EPSILON {
-                        [-c / b; 2]
-                    } else {
-                        [0.0; 2]
-                    };
-                    for t in turns {
-                        if b * b >= 4.0 * a * c && t > 0.0 && t < 1.0 {
-                            reach(at(t));
+                        let t = -c / b;
+                        if t > 0.0 && t < 1.0 {
+                            reach(&mut bounds, at(t));
                         }
                     }
                 }
                 from = end;
-                reach(end);
             }
             Segment::Close => from = start,
         }
@@ -1671,7 +1704,7 @@ struct Walk<'a> {
     using: Vec<NodeId>,
     extents: Vec<(NodeId, Extent)>,
     frames: Vec<(NodeId, Affine)>,
-    outlines: Vec<(NodeId, Vec<Segment>, Affine)>,
+    outlines: Vec<(NodeId, Rc<[Segment]>, Affine)>,
     // the use element whose copy is being drawn, which owns the copied outlines
     use_owner: Option<NodeId>,
 }
@@ -1728,8 +1761,8 @@ fn render_children(
     frame: Frame,
     items: &mut Vec<Item>,
 ) -> Option<Extent> {
-    let children = walk.document.element_children(node).collect::<Vec<_>>();
-    children.into_iter().fold(None, |all, child| {
+    let document = walk.document;
+    document.element_children(node).fold(None, |all, child| {
         union(all, render(walk, child, style, frame, items))
     })
 }
@@ -2009,7 +2042,7 @@ fn render_use(
 
 fn painted(
     walk: &mut Walk<'_>,
-    path: Vec<Segment>,
+    path: Rc<[Segment]>,
     bbox: Option<Extent>,
     frame: Frame,
     style: &Style,
@@ -2324,13 +2357,13 @@ fn collect_clip_shapes(
     node: NodeId,
     parent_style: (&Style, f32),
     frame: Frame,
-    out: &mut Vec<(Vec<Segment>, Affine, bool)>,
+    out: &mut Vec<(Rc<[Segment]>, Affine, bool)>,
 ) {
     if walk.budget == 0 || frame.depth >= MAX_DEPTH {
         return;
     }
-    let children = walk.document.element_children(node).collect::<Vec<_>>();
-    for child in children {
+    let document = walk.document;
+    for child in document.element_children(node) {
         let Some(element) = walk
             .document
             .element(child)
@@ -2521,13 +2554,18 @@ fn parse_box_region(
         let y = coord("y", 1.0, -0.1, -0.1);
         let w = coord("width", 1.0, 1.2, 1.2);
         let h = coord("height", 1.0, 1.2, 1.2);
-        let extent = [
-            bx + x * bw,
-            by + y * bh,
-            bx + (x + w) * bw,
-            by + (y + h) * bh,
-        ];
-        Some((extent, frame.transform))
+        // keep degenerate zero-size axes unclipped so stroked axis-aligned lines remain visible
+        let (x0, x1) = if bw > 0.0 {
+            (bx + x * bw, bx + (x + w) * bw)
+        } else {
+            (f32::NEG_INFINITY, f32::INFINITY)
+        };
+        let (y0, y1) = if bh > 0.0 {
+            (by + y * bh, by + (y + h) * bh)
+        } else {
+            (f32::NEG_INFINITY, f32::INFINITY)
+        };
+        Some(([x0, y0, x1, y1], frame.transform))
     } else {
         let (vw, vh) = frame.size;
         let x = coord("x", vw, -0.1, -0.1 * vw);
@@ -2836,6 +2874,9 @@ fn paint_items(items: &[Item], image: &mut Image, transform: Affine, fade: f32, 
                     }
                 }
             }
+            Item::Clip { children, .. } if layers >= MAX_LAYERS => {
+                paint_items(children, image, transform, fade, layers);
+            }
             Item::Clip { region, children } => {
                 let size = (image.width, image.height);
                 let Some(mask) = rasterize_clip_region(region, transform, size) else {
@@ -2852,6 +2893,9 @@ fn paint_items(items: &[Item], image: &mut Image, transform: Affine, fade: f32, 
                         image.blend_pixel(x, y, color.scale_alpha(alpha));
                     }
                 }
+            }
+            Item::Mask { children, .. } if layers >= MAX_LAYERS => {
+                paint_items(children, image, transform, fade, layers);
             }
             Item::Mask {
                 alpha_mode,
@@ -2897,6 +2941,9 @@ fn paint_items(items: &[Item], image: &mut Image, transform: Affine, fade: f32, 
                         image.blend_pixel(x, y, color.scale_alpha(fade * factor));
                     }
                 }
+            }
+            Item::Filter { children, .. } if layers >= MAX_LAYERS => {
+                paint_items(children, image, transform, fade, layers);
             }
             Item::Filter {
                 primitives,
@@ -3413,16 +3460,19 @@ pub(crate) struct Pen<'a> {
 
 // the pieces of a line that a dash pattern draws, each an open line of its own
 fn dashed(points: &[Point], closed: bool, dash: &[f32], offset: f32) -> Vec<Vec<Point>> {
+    const MAX_DASH_PIECES: usize = 16_384;
     let period: f32 = dash.iter().sum();
-    if dash.is_empty() || !period.is_finite() || period <= 0.0 {
+    if points.len() < 2 || dash.is_empty() || !period.is_finite() || period <= 0.0 {
         return vec![points.to_vec()];
     }
     // where in the pattern the line starts: which length, and how far into it
     let mut along = offset.rem_euclid(period);
     let mut index = 0;
-    while along >= dash[index] {
+    let mut advances = 0;
+    while along >= dash[index] && advances < dash.len() {
         along -= dash[index];
         index = (index + 1) % dash.len();
+        advances += 1;
     }
     let mut left = dash[index] - along;
     let mut pieces = Vec::new();
@@ -3431,18 +3481,46 @@ fn dashed(points: &[Point], closed: bool, dash: &[f32], offset: f32) -> Vec<Vec<
     let mut from = points[0];
     for to in ends.skip(1) {
         let mut length = (to.0 - from.0).hypot(to.1 - from.1);
-        while length > 0.0 {
+        if !length.is_finite() || length <= 0.0 {
+            from = to;
+            continue;
+        }
+        while length > 0.0 && pieces.len() < MAX_DASH_PIECES {
+            // skip consecutive zero-length entries without aborting patterns such as "0 0 5 5"
+            if left <= 0.0 {
+                let mut skipped = 0;
+                while left <= 0.0 && skipped < dash.len() {
+                    if index % 2 == 0 && !piece.is_empty() {
+                        pieces.push(std::mem::take(&mut piece));
+                    }
+                    index = (index + 1) % dash.len();
+                    left = dash[index];
+                    skipped += 1;
+                }
+                if left <= 0.0 {
+                    return pieces;
+                }
+            }
             let drawn = index % 2 == 0;
             if drawn && piece.is_empty() {
                 piece.push(from);
             }
             let step = left.min(length);
+            let next_length = length - step;
+            // guard against tiny dashes underflowing f32 subtraction on huge segments
+            if next_length >= length {
+                if drawn {
+                    piece.push(to);
+                    pieces.push(std::mem::take(&mut piece));
+                }
+                break;
+            }
             let share = step / length;
             from = (
                 from.0 + (to.0 - from.0) * share,
                 from.1 + (to.1 - from.1) * share,
             );
-            length -= step;
+            length = next_length;
             left -= step;
             if drawn {
                 piece.push(from);
@@ -3453,15 +3531,14 @@ fn dashed(points: &[Point], closed: bool, dash: &[f32], offset: f32) -> Vec<Vec<
                 }
                 index = (index + 1) % dash.len();
                 left = dash[index];
-                // a pattern of nothing but zeros would never move on
-                if left <= 0.0 && dash[(index + 1) % dash.len()] <= 0.0 {
-                    return pieces;
-                }
             }
+        }
+        if pieces.len() >= MAX_DASH_PIECES {
+            break;
         }
         from = to;
     }
-    if piece.len() > 1 {
+    if piece.len() > 1 && pieces.len() < MAX_DASH_PIECES {
         pieces.push(piece);
     }
     pieces
@@ -4085,5 +4162,71 @@ mod tests {
         // at x = 19 (t = 1.95), reflect maps back near red
         let back_red = sample_gradient(&grad, IDENTITY, 19, 0);
         assert!(back_red.red > 220 && back_red.blue < 35, "{back_red:?}");
+    }
+
+    #[test]
+    fn dashed_handles_consecutive_zeros_and_tiny_dash_on_huge_segment() {
+        let pieces = dashed(
+            &[(0.0, 0.0), (20.0, 0.0)],
+            false,
+            &[0.0, 0.0, 5.0, 5.0],
+            0.0,
+        );
+        assert_eq!(pieces.len(), 2, "0 0 5 5 should draw two 5px dashes");
+        assert!((pieces[0][0].0 - 0.0).abs() < 1e-4 && (pieces[0][1].0 - 5.0).abs() < 1e-4);
+        assert!((pieces[1][0].0 - 10.0).abs() < 1e-4 && (pieces[1][1].0 - 15.0).abs() < 1e-4);
+
+        // tiny dash on a huge segment terminates without spinning or oom
+        let huge = dashed(&[(0.0, 0.0), (1e12, 0.0)], false, &[1.0, 1.0], 0.0);
+        assert!(!huge.is_empty() && huge.len() <= 16_384);
+    }
+
+    #[test]
+    fn object_bbox_region_keeps_axis_aligned_lines_visible_and_caps_layer_depth() {
+        let mut el = Element::new("filter");
+        el.attrs.insert("id".to_string(), "f".to_string());
+        let frame = Frame {
+            transform: IDENTITY,
+            size: (100.0, 100.0),
+            depth: 0,
+        };
+        let (ext, _) = parse_box_region(
+            &el,
+            "filterUnits",
+            frame,
+            Some([10.0, 20.0, 90.0, 20.0]),
+            16.0,
+        )
+        .expect("degenerate y bbox should still return a region");
+        assert!(ext[0] < 10.0 && ext[2] > 90.0);
+        assert!(ext[1].is_infinite() && ext[1].is_sign_negative());
+        assert!(ext[3].is_infinite() && ext[3].is_sign_positive());
+
+        // deeply nested clips/masks/filters terminate and still paint leaf shapes at MAX_LAYERS
+        let leaf = Item::Shape(Shape {
+            path: Rc::from([
+                Segment::Move((2.0, 2.0)),
+                Segment::Line((8.0, 2.0)),
+                Segment::Line((8.0, 8.0)),
+                Segment::Line((2.0, 8.0)),
+                Segment::Close,
+            ]),
+            transform: IDENTITY,
+            fill: Some((FillPaint::Solid(Color::opaque(255, 0, 0)), false)),
+            stroke: None,
+        });
+        let mut wrapped = vec![leaf];
+        for _ in 0..8 {
+            wrapped = vec![Item::Filter {
+                primitives: Vec::new(),
+                region: None,
+                user_to_scene: IDENTITY,
+                children: wrapped,
+            }];
+        }
+        let mut image = Image::new(10, 10);
+        paint_items(&wrapped, &mut image, IDENTITY, 1.0, 0);
+        let px = image.pixels[5 * 10 + 5];
+        assert_eq!(px, Color::opaque(255, 0, 0));
     }
 }

@@ -328,6 +328,9 @@ pub(crate) fn resolve_corner_radii(
     height: f32,
     font_size: f32,
 ) -> CornerRadii {
+    if radii == crate::border::SQUARE_CORNERS {
+        return [(0.0, 0.0); 4];
+    }
     let mut resolved = radii.map(|(horizontal, vertical)| {
         (
             horizontal.resolve(width, font_size).unwrap_or(0.0).max(0.0),
@@ -2504,7 +2507,7 @@ fn viewport_block(viewport: Size) -> ContainingBlock {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct ResolvedInsets {
     top: Option<f32>,
     right: Option<f32>,
@@ -2513,6 +2516,9 @@ struct ResolvedInsets {
 }
 
 fn resolve_insets(edges: Edges, containing: ContainingBlock, font_size: f32) -> ResolvedInsets {
+    if edges == Edges::auto() {
+        return ResolvedInsets::default();
+    }
     ResolvedInsets {
         top: edges.top.resolve(containing.height, font_size),
         right: edges.right.resolve(containing.width, font_size),
@@ -4446,14 +4452,12 @@ fn layout_element_with_gutter(
             size
         }
     };
-    let inset = resolve_insets(style.inset, position_block, font_size);
-    let control_size = control_content_size(
-        node,
-        style,
-        font_size,
-        used_line_height(style, font_size),
-        style_state,
-    );
+    let inset = if mode == LayoutMode::Flow {
+        ResolvedInsets::default()
+    } else {
+        resolve_insets(style.inset, position_block, font_size)
+    };
+    let control_size = control_content_size(node, style, font_size, style_state);
     // an out-of-flow box with both block insets set stretches between them
     let explicit_height = resolve_height(style.height, containing_height, font_size)
         .map(inner_height)
@@ -10878,12 +10882,12 @@ fn control_content_size(
     node: Subject<'_>,
     style: &Style,
     font_size: f32,
-    line_height: f32,
     style_state: &StyleState,
 ) -> (Option<f32>, Option<f32>) {
     let Some(control) = control_type(node, style_state) else {
         return (None, None);
     };
+    let line_height = used_line_height(style, font_size);
     let element = node.element();
     let measure = |text: &str| {
         measure_text(
@@ -11231,13 +11235,7 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
             .unwrap_or(0.0);
         return extras + bounded(intrinsic);
     }
-    if let (Some(width), _) = control_content_size(
-        node,
-        &style,
-        font_size,
-        used_line_height(&style, font_size),
-        style_state,
-    ) {
+    if let (Some(width), _) = control_content_size(node, &style, font_size, style_state) {
         return extras + width;
     }
     // a row of flex items, or of table cells, sits side by side as inline content does
@@ -14033,6 +14031,9 @@ fn resolve_height(length: Length, containing_height: Option<f32>, font_size: f32
 
 // margins may be negative, and auto reads as zero until a layout mode gives it a size
 fn resolve_margins(edges: Edges, containing_width: f32, font_size: f32) -> ResolvedEdges {
+    if edges == Edges::zero() {
+        return ResolvedEdges::default();
+    }
     let side = |length: Length| length.resolve(containing_width, font_size).unwrap_or(0.0);
     ResolvedEdges {
         top: side(edges.top),
@@ -14132,6 +14133,9 @@ fn collapse_margins(first: f32, second: f32) -> f32 {
 }
 
 pub(crate) fn resolve_edges(edges: Edges, containing_width: f32, font_size: f32) -> ResolvedEdges {
+    if edges == Edges::zero() {
+        return ResolvedEdges::default();
+    }
     ResolvedEdges {
         top: edges
             .top

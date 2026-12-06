@@ -2,7 +2,7 @@
 // mix number by number and color by color, transform lists fall back to a 2D matrix
 // decomposition, and anything else switches halfway as CSS discrete animation does
 
-use crate::css::Color;
+use crate::css::{Color, split_top_level, split_words};
 use crate::transform::{Matrix, TransformOp, parse_transform_list};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -25,7 +25,29 @@ pub(crate) fn interpolate_value(
         return Some(from.to_string());
     }
     if let (Some(start), Some(end)) = (Color::parse(from), Color::parse(to)) {
-        return Some(color_text(start.mix(end, progress)));
+        return Some(color_text(premul_mix(start, end, progress)));
+    }
+    if property == "box-shadow" {
+        return Some(
+            interpolate_shadow_list(from, to, progress, true)
+                .unwrap_or_else(|| if progress < 0.5 { from } else { to }.to_string()),
+        );
+    }
+    if property == "text-shadow" {
+        return Some(
+            interpolate_shadow_list(from, to, progress, false)
+                .unwrap_or_else(|| if progress < 0.5 { from } else { to }.to_string()),
+        );
+    }
+    if is_corner_radius_property(property)
+        && let Some(blended) = interpolate_corner_radius(from, to, progress)
+    {
+        return Some(blended);
+    }
+    if property == "border-radius"
+        && let Some(blended) = interpolate_border_radius(from, to, progress)
+    {
+        return Some(blended);
     }
     if is_transform_property(property)
         && let Some(blended) = interpolate_transform(from, to, progress)
@@ -48,11 +70,62 @@ fn is_transform_property(property: &str) -> bool {
     property == "transform"
 }
 
+fn is_corner_radius_property(property: &str) -> bool {
+    matches!(
+        property,
+        "border-top-left-radius"
+            | "border-top-right-radius"
+            | "border-bottom-right-radius"
+            | "border-bottom-left-radius"
+    )
+}
+
+fn premul_mix(left: Color, right: Color, progress: f32) -> Color {
+    let ratio = progress.clamp(0.0, 1.0);
+    if left.alpha == 255 && right.alpha == 255 {
+        return left.mix(right, ratio);
+    }
+    let a0 = f32::from(left.alpha) / 255.0;
+    let a1 = f32::from(right.alpha) / 255.0;
+    let alpha = a0 + (a1 - a0) * ratio;
+    if alpha <= 1e-6 {
+        return Color::transparent();
+    }
+    let inv = 1.0 / alpha;
+    let channel = |c0: u8, c1: u8| {
+        let premul = f32::from(c0) * a0 * (1.0 - ratio) + f32::from(c1) * a1 * ratio;
+        (premul * inv).round().clamp(0.0, 255.0) as u8
+    };
+    Color::rgba(
+        channel(left.red, right.red),
+        channel(left.green, right.green),
+        channel(left.blue, right.blue),
+        (alpha * 255.0).round().clamp(0.0, 255.0) as u8,
+    )
+}
+
 fn color_text(color: Color) -> String {
     format!(
         "#{:02x}{:02x}{:02x}{:02x}",
         color.red, color.green, color.blue, color.alpha
     )
+}
+
+fn matching_paren_end(value: &str, open: usize) -> Option<usize> {
+    let mut depth = 0_usize;
+    for (offset, byte) in value.as_bytes()[open..].iter().enumerate() {
+        match byte {
+            b'(' => depth += 1,
+            b')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(open + offset + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn tokenize(value: &str) -> Option<Vec<Token<'_>>> {
@@ -121,9 +194,20 @@ fn tokenize(value: &str) -> Option<Vec<Token<'_>>> {
             let word = &value[start..index];
             let lowered = word.to_ascii_lowercase();
             if bytes.get(index) == Some(&b'(')
-                && matches!(lowered.as_str(), "rgb" | "rgba" | "hsl" | "hsla")
+                && matches!(
+                    lowered.as_str(),
+                    "rgb"
+                        | "rgba"
+                        | "hsl"
+                        | "hsla"
+                        | "oklab"
+                        | "oklch"
+                        | "lab"
+                        | "lch"
+                        | "color-mix"
+                )
             {
-                let close = value[index..].find(')')? + index + 1;
+                let close = matching_paren_end(value, index)?;
                 tokens.push(Token::Color(Color::parse(&value[start..close])?));
                 index = close;
                 continue;
@@ -153,7 +237,7 @@ fn interpolate_tokens(from: &str, to: &str, progress: f32) -> Option<String> {
                 output.push_str(left);
             }
             (Token::Color(left), Token::Color(right)) => {
-                output.push_str(&color_text(left.mix(right, progress)));
+                output.push_str(&color_text(premul_mix(left, right, progress)));
             }
             (Token::Number(left, left_unit), Token::Number(right, right_unit)) => {
                 output.push_str(&blend_numbers(
@@ -166,6 +250,258 @@ fn interpolate_tokens(from: &str, to: &str, progress: f32) -> Option<String> {
         }
     }
     Some(output)
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ShadowColor {
+    Explicit(Color),
+    Current,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ShadowItem<'a> {
+    inset: bool,
+    offset_x: (f32, &'a str),
+    offset_y: (f32, &'a str),
+    blur: (f32, &'a str),
+    has_blur: bool,
+    spread: (f32, &'a str),
+    has_spread: bool,
+    color: ShadowColor,
+}
+
+impl<'a> ShadowItem<'a> {
+    fn ghost(inset: bool, has_blur: bool, has_spread: bool) -> Self {
+        Self {
+            inset,
+            offset_x: (0.0, ""),
+            offset_y: (0.0, ""),
+            blur: (0.0, ""),
+            has_blur,
+            spread: (0.0, ""),
+            has_spread,
+            color: ShadowColor::Explicit(Color::transparent()),
+        }
+    }
+}
+
+fn parse_length_token(token: &str) -> Option<(f32, &str)> {
+    let tokens = tokenize(token.trim())?;
+    match tokens.as_slice() {
+        [Token::Number(value, unit)]
+            if unit.is_empty() && *value == 0.0
+                || LENGTH_UNITS.contains(&unit.to_ascii_lowercase().as_str()) =>
+        {
+            Some((*value, *unit))
+        }
+        _ => None,
+    }
+}
+
+fn parse_shadow_item<'a>(item: &'a str, allow_inset_and_spread: bool) -> Option<ShadowItem<'a>> {
+    let mut inset = false;
+    let mut lengths = [(0.0_f32, ""); 4];
+    let mut length_count = 0;
+    let mut color = None;
+    let max_lengths = if allow_inset_and_spread { 4 } else { 3 };
+    for word in split_words(item) {
+        if allow_inset_and_spread && word.eq_ignore_ascii_case("inset") && !inset {
+            inset = true;
+        } else if let Some(length) = parse_length_token(word) {
+            if length_count >= max_lengths {
+                return None;
+            }
+            lengths[length_count] = length;
+            length_count += 1;
+        } else if color.is_none() {
+            if word.eq_ignore_ascii_case("currentcolor") {
+                color = Some(ShadowColor::Current);
+            } else {
+                color = Some(ShadowColor::Explicit(Color::parse(word)?));
+            }
+        } else {
+            return None;
+        }
+    }
+    if length_count < 2 {
+        return None;
+    }
+    Some(ShadowItem {
+        inset,
+        offset_x: lengths[0],
+        offset_y: lengths[1],
+        blur: if length_count >= 3 {
+            lengths[2]
+        } else {
+            (0.0, "")
+        },
+        has_blur: length_count >= 3,
+        spread: if length_count >= 4 {
+            lengths[3]
+        } else {
+            (0.0, "")
+        },
+        has_spread: length_count >= 4,
+        color: color.unwrap_or(ShadowColor::Current),
+    })
+}
+
+fn parse_shadow_list(value: &str, allow_inset_and_spread: bool) -> Option<Vec<ShadowItem<'_>>> {
+    let trimmed = value.trim();
+    if trimmed.eq_ignore_ascii_case("none") {
+        return Some(Vec::new());
+    }
+    split_top_level(trimmed)
+        .into_iter()
+        .map(|part| parse_shadow_item(part, allow_inset_and_spread))
+        .collect()
+}
+
+fn blend_non_negative_length(
+    (left, left_unit): (f32, &str),
+    (right, right_unit): (f32, &str),
+    progress: f32,
+) -> Option<String> {
+    let mix = |a: f32, b: f32| (a + (b - a) * progress).max(0.0);
+    if left_unit.eq_ignore_ascii_case(right_unit) {
+        return Some(format!("{}{left_unit}", mix(left, right)));
+    }
+    if left == 0.0 && left_unit.is_empty() {
+        return Some(format!("{}{right_unit}", mix(0.0, right)));
+    }
+    if right == 0.0 && right_unit.is_empty() {
+        return Some(format!("{}{left_unit}", mix(left, 0.0)));
+    }
+    blend_numbers((left, left_unit), (right, right_unit), progress)
+}
+
+fn blend_shadow_color(left: ShadowColor, right: ShadowColor, progress: f32) -> Option<String> {
+    let ratio = progress.clamp(0.0, 1.0);
+    match (left, right) {
+        (ShadowColor::Explicit(a), ShadowColor::Explicit(b)) => {
+            Some(color_text(premul_mix(a, b, ratio)))
+        }
+        (ShadowColor::Current, ShadowColor::Current) => None,
+        (ShadowColor::Current, ShadowColor::Explicit(b)) => Some(format!(
+            "color-mix(in srgb, currentcolor {}%, {} {}%)",
+            (1.0 - ratio) * 100.0,
+            color_text(b),
+            ratio * 100.0
+        )),
+        (ShadowColor::Explicit(a), ShadowColor::Current) => Some(format!(
+            "color-mix(in srgb, {} {}%, currentcolor {}%)",
+            color_text(a),
+            (1.0 - ratio) * 100.0,
+            ratio * 100.0
+        )),
+    }
+}
+
+// per css transitions, shorter shadow lists pad with transparent zero shadows matching inset,
+// while an inset mismatch between paired items makes the whole list animate discretely
+fn interpolate_shadow_list(
+    from: &str,
+    to: &str,
+    progress: f32,
+    allow_inset_and_spread: bool,
+) -> Option<String> {
+    let start = parse_shadow_list(from, allow_inset_and_spread)?;
+    let end = parse_shadow_list(to, allow_inset_and_spread)?;
+    let count = start.len().max(end.len());
+    if count == 0 {
+        return Some("none".to_string());
+    }
+    let mut rendered = Vec::with_capacity(count);
+    for index in 0..count {
+        let (left, right) = match (start.get(index).copied(), end.get(index).copied()) {
+            (Some(a), Some(b)) => {
+                if a.inset != b.inset {
+                    return None;
+                }
+                (a, b)
+            }
+            (Some(a), None) => (a, ShadowItem::ghost(a.inset, a.has_blur, a.has_spread)),
+            (None, Some(b)) => (ShadowItem::ghost(b.inset, b.has_blur, b.has_spread), b),
+            (None, None) => unreachable!(),
+        };
+        let x = blend_numbers(left.offset_x, right.offset_x, progress)?;
+        let y = blend_numbers(left.offset_y, right.offset_y, progress)?;
+        let emit_spread = allow_inset_and_spread && (left.has_spread || right.has_spread);
+        let emit_blur = emit_spread || left.has_blur || right.has_blur;
+        let mut parts = Vec::with_capacity(6);
+        if left.inset {
+            parts.push("inset".to_string());
+        }
+        parts.push(x);
+        parts.push(y);
+        if emit_blur {
+            parts.push(blend_non_negative_length(left.blur, right.blur, progress)?);
+        }
+        if emit_spread {
+            parts.push(blend_numbers(left.spread, right.spread, progress)?);
+        }
+        if let Some(color) = blend_shadow_color(left.color, right.color, progress) {
+            parts.push(color);
+        }
+        rendered.push(parts.join(" "));
+    }
+    Some(rendered.join(", "))
+}
+
+fn interpolate_corner_radius(from: &str, to: &str, progress: f32) -> Option<String> {
+    fn parse_pair(value: &str) -> Option<[(f32, &str); 2]> {
+        let words = split_words(value);
+        match words.as_slice() {
+            [both] => {
+                let len = parse_length_token(both)?;
+                Some([len, len])
+            }
+            [h, v] => Some([parse_length_token(h)?, parse_length_token(v)?]),
+            _ => None,
+        }
+    }
+    let left = parse_pair(from)?;
+    let right = parse_pair(to)?;
+    let h = blend_non_negative_length(left[0], right[0], progress)?;
+    let v = blend_non_negative_length(left[1], right[1], progress)?;
+    Some(if h == v { h } else { format!("{h} {v}") })
+}
+
+fn expand_four_tokens<'a>(words: &[&'a str]) -> Option<[(f32, &'a str); 4]> {
+    let parsed = words
+        .iter()
+        .map(|word| parse_length_token(word))
+        .collect::<Option<Vec<_>>>()?;
+    crate::border::expand(&parsed)
+}
+
+fn interpolate_border_radius(from: &str, to: &str, progress: f32) -> Option<String> {
+    type RadiusAxes<'a> = ([(f32, &'a str); 4], [(f32, &'a str); 4]);
+    fn parse_axes(value: &str) -> Option<RadiusAxes<'_>> {
+        let (h_raw, v_raw) = match value.split_once('/') {
+            Some((h, v)) => (h, Some(v)),
+            None => (value, None),
+        };
+        let h = expand_four_tokens(&split_words(h_raw))?;
+        let v = match v_raw {
+            Some(v) => expand_four_tokens(&split_words(v))?,
+            None => h,
+        };
+        Some((h, v))
+    }
+    let (lh, lv) = parse_axes(from)?;
+    let (rh, rv) = parse_axes(to)?;
+    let mut h_out = Vec::with_capacity(4);
+    let mut v_out = Vec::with_capacity(4);
+    for i in 0..4 {
+        h_out.push(blend_non_negative_length(lh[i], rh[i], progress)?);
+        v_out.push(blend_non_negative_length(lv[i], rv[i], progress)?);
+    }
+    if h_out == v_out {
+        Some(h_out.join(" "))
+    } else {
+        Some(format!("{} / {}", h_out.join(" "), v_out.join(" ")))
+    }
 }
 
 fn blend_numbers(
@@ -434,5 +770,86 @@ mod tests {
         for (left, right) in matrix.iter().zip(expected) {
             assert!((left - right).abs() < 1e-4, "{start}");
         }
+    }
+
+    #[test]
+    fn box_shadows_interpolate_across_different_lengths_none_order_and_inset() {
+        assert_eq!(
+            at(
+                "box-shadow",
+                "0 2px 4px #000000",
+                "0 6px 12px 4px #ff0000, inset 2px 4px 8px #00ff00",
+                0.5
+            ),
+            "0 4px 8px 2px #800000ff, inset 1px 2px 4px #00ff0080"
+        );
+        assert_eq!(
+            at("box-shadow", "none", "4px 8px 12px 2px #ff0000", 0.5),
+            "2px 4px 6px 1px #ff000080"
+        );
+        assert_eq!(
+            at("box-shadow", "inset 4px 8px #0000ff", "none", 0.5),
+            "inset 2px 4px #0000ff80"
+        );
+        assert_eq!(
+            at("box-shadow", "#000000 0px 2px", "4px 6px 8px #ff0000", 0.5),
+            "2px 4px 4px #800000ff"
+        );
+        // inset mismatch falls back to discrete switch at midpoint
+        assert_eq!(
+            at(
+                "box-shadow",
+                "0 2px 4px #000000",
+                "inset 0 2px 4px #ff0000",
+                0.25
+            ),
+            "0 2px 4px #000000"
+        );
+        assert_eq!(
+            at(
+                "box-shadow",
+                "0 2px 4px #000000",
+                "inset 0 2px 4px #ff0000",
+                0.75
+            ),
+            "inset 0 2px 4px #ff0000"
+        );
+        // negative overshoot clamps blur to zero
+        assert_eq!(
+            at(
+                "box-shadow",
+                "0px 0px 4px #000000",
+                "0px 0px 0px #000000",
+                1.5
+            ),
+            "0px 0px 0px #000000ff"
+        );
+        // currentcolor shadow fades against transparent ghost via color-mix
+        let faded = at("box-shadow", "none", "4px 8px 12px", 0.5);
+        assert!(
+            faded.starts_with("2px 4px 6px color-mix(in srgb,"),
+            "{faded}"
+        );
+    }
+
+    #[test]
+    fn text_shadows_and_corner_radii_interpolate_across_shapes() {
+        assert_eq!(
+            at(
+                "text-shadow",
+                "2px 4px #000000",
+                "6px 8px 4px #ff0000, 0px 2px 6px #0000ff",
+                0.5
+            ),
+            "4px 6px 2px #800000ff, 0px 1px 3px #0000ff80"
+        );
+        assert_eq!(
+            at("border-top-left-radius", "10px", "20px 30px", 0.5),
+            "15px 20px"
+        );
+        assert_eq!(
+            at("border-radius", "10px", "20px 30px / 4px 8px", 0.5),
+            "15px 20px 15px 20px / 7px 9px 7px 9px"
+        );
     }
 }

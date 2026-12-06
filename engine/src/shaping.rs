@@ -61,18 +61,19 @@ fn coverage(data: &[u8], table: usize, glyph: u16) -> Option<usize> {
         }
         2 => {
             let count = usize::from(u16_at(data, table + 2)?);
-            for range in 0..count {
-                let record = table + 4 + range * 6;
-                let (start, end, index) = (
-                    u16_at(data, record)?,
-                    u16_at(data, record + 2)?,
-                    u16_at(data, record + 4)?,
-                );
-                if (start..=end).contains(&glyph) {
-                    return Some(usize::from(index) + usize::from(glyph - start));
-                }
-                if start > glyph {
-                    break;
+            let (mut low, mut high) = (0, count);
+            while low < high {
+                let middle = (low + high) / 2;
+                let record = table + 4 + middle * 6;
+                let start = u16_at(data, record)?;
+                if glyph < start {
+                    high = middle;
+                } else if glyph > u16_at(data, record + 2)? {
+                    low = middle + 1;
+                } else {
+                    return Some(
+                        usize::from(u16_at(data, record + 4)?) + usize::from(glyph - start),
+                    );
                 }
             }
             None
@@ -95,9 +96,16 @@ fn class_of(data: &[u8], table: usize, glyph: u16) -> u16 {
             }
             2 => {
                 let count = usize::from(u16_at(data, table + 2)?);
-                for range in 0..count {
-                    let record = table + 4 + range * 6;
-                    if (u16_at(data, record)?..=u16_at(data, record + 2)?).contains(&glyph) {
+                let (mut low, mut high) = (0, count);
+                while low < high {
+                    let middle = (low + high) / 2;
+                    let record = table + 4 + middle * 6;
+                    let start = u16_at(data, record)?;
+                    if glyph < start {
+                        high = middle;
+                    } else if glyph > u16_at(data, record + 2)? {
+                        low = middle + 1;
+                    } else {
                         return u16_at(data, record + 4);
                     }
                 }
@@ -448,36 +456,35 @@ impl<'a> Shaper<'a> {
             return None;
         }
         let mut at = subtable + 2;
-        let mut read_coverages = || -> Option<Vec<usize>> {
+        let mut read_range = || -> Option<(usize, usize)> {
             let count = usize::from(u16_at(data, at)?);
-            let tables = (0..count)
-                .map(|position| {
-                    u16_at(data, at + 2 + position * 2).map(|offset| subtable + usize::from(offset))
-                })
-                .collect::<Option<Vec<_>>>()?;
-            at += 2 + count * 2;
-            Some(tables)
+            let offsets = at + 2;
+            let next = offsets.checked_add(count * 2)?;
+            if next > data.len() {
+                return None;
+            }
+            at = next;
+            Some((offsets, count))
         };
-        let backtrack = read_coverages()?;
-        let input = read_coverages()?;
-        let lookahead = read_coverages()?;
-        if input.is_empty() || index + input.len() > glyphs.len() || index < backtrack.len() {
+        let (backtrack_at, backtrack_len) = read_range()?;
+        let (input_at, input_len) = read_range()?;
+        let (lookahead_at, lookahead_len) = read_range()?;
+        if input_len == 0
+            || index + input_len > glyphs.len()
+            || index < backtrack_len
+            || index + input_len + lookahead_len > glyphs.len()
+        {
             return None;
         }
-        let matches =
-            |position: usize, table: usize| coverage(data, table, glyphs[position].id).is_some();
-        if !input
-            .iter()
-            .enumerate()
-            .all(|(offset, table)| matches(index + offset, *table))
-            || !backtrack
-                .iter()
-                .enumerate()
-                .all(|(offset, table)| matches(index - 1 - offset, *table))
-            || !lookahead.iter().enumerate().all(|(offset, table)| {
-                index + input.len() + offset < glyphs.len()
-                    && matches(index + input.len() + offset, *table)
+        let matches = |offsets: usize, offset: usize, position: usize| {
+            u16_at(data, offsets + offset * 2).is_some_and(|table| {
+                coverage(data, subtable + usize::from(table), glyphs[position].id).is_some()
             })
+        };
+        if !(0..input_len).all(|offset| matches(input_at, offset, index + offset))
+            || !(0..backtrack_len).all(|offset| matches(backtrack_at, offset, index - 1 - offset))
+            || !(0..lookahead_len)
+                .all(|offset| matches(lookahead_at, offset, index + input_len + offset))
         {
             return None;
         }
@@ -505,7 +512,7 @@ impl<'a> Shaper<'a> {
                 }
             }
         }
-        Some(input.len())
+        Some(input_len)
     }
 
     // pair kerning from GPOS, or from the kern table when the font has no GPOS kerning
@@ -581,10 +588,14 @@ fn pair_adjustment(data: &[u8], subtable: usize, first: u16, second: u16) -> Opt
             let set = subtable + usize::from(u16_at(data, subtable + 10 + covered * 2)?);
             let count = usize::from(u16_at(data, set)?);
             let record_size = 2 + size(value_format1) + size(value_format2);
-            for pair in 0..count {
-                let record = set + 2 + pair * record_size;
-                if u16_at(data, record)? == second {
-                    return advance_in(record + 2);
+            let (mut low, mut high) = (0, count);
+            while low < high {
+                let middle = (low + high) / 2;
+                let record = set + 2 + middle * record_size;
+                match u16_at(data, record)?.cmp(&second) {
+                    std::cmp::Ordering::Equal => return advance_in(record + 2),
+                    std::cmp::Ordering::Less => low = middle + 1,
+                    std::cmp::Ordering::Greater => high = middle,
                 }
             }
             None
