@@ -63,9 +63,9 @@ Apps also get frameless and transparent windows, a tray, native dialogs, notific
 
 ## The engine
 
-HTML and a live DOM; CSS with flex, grid, tables, transforms, animations and transitions; canvas 2D and WebGL 1 and 2; SVG; PNG, JPEG, GIF and WebP, animated ones included; audio and video through the system decoders on Windows; and an ES2022 JavaScript engine with modules, workers, fetch, IndexedDB and Web Crypto digests. [engine/README.md](engine/README.md) lists what is covered.
+HTML and a live DOM with Shadow DOM (`::slotted()`, `::part()`, `exportparts`); CSS with `@scope`, logical properties, `writing-mode` and `text-orientation`, flex, grid and `subgrid`, `content-visibility`, tables, 2D and 3D transforms, animations, and shorthand and multi-shadow transitions; canvas 2D and WebGL 1 and 2; SVG 2 shapes, gradients, `<clipPath>`, `<mask>`, `<filter>`, and dashed strokes; PNG, JPEG, GIF and WebP, animated ones included; audio and video through Media Foundation and D3D11 NV12 shaders on Windows and FFmpeg, ALSA and optional VA-API on Linux; WebAssembly 1.0 (bulk memory, multi-value, shared tables, memories and globals, and execution fuel); PDF printing (`--ceri-print-pdf`); Windows UIA, Linux AT-SPI2, macOS NSAccessibility and CDP `Accessibility.*` adapters; sandboxed renderer workers (`--ceri-sandboxed-renderer`, Job Objects, restricted tokens and non-Microsoft-binary mitigations on Windows, `seccomp-bpf` and user/net/ipc namespaces on Linux); and a multi-realm JavaScript engine (JIT, GC, modules, workers, fetch, IndexedDB and Web Crypto digests) passing 99.81% of non-skipped `test262` (28,640 of 28,695 tests). [engine/README.md](engine/README.md) lists what is covered.
 
-Not covered yet: WebGPU, WebCodecs, multisampled WebGL, video on Linux, depth-sorted `preserve-3d`, full WebAssembly, printing, platform accessibility adapters and a sandboxed renderer process.
+Not covered yet: WebGPU, WebCodecs, multisampled WebGL, depth-sorted `preserve-3d`, and WebAssembly SIMD and threads.
 
 ## License
 
