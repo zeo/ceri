@@ -1,9 +1,12 @@
-use crate::bidi::{BidiClass, bidi_class, mirrored, resolve_levels, visual_order};
+use crate::bidi::{
+    BidiClass, bidi_class, first_strong_direction, mirrored, resolve_levels, resolve_levels_chars,
+    visual_order,
+};
 use crate::border::{BorderSide, BorderStyle, CornerLengths};
 use crate::css::{
     AlignContent, AlignItems, Color, Display, Edges, FontWeight, InheritedText, JustifyContent,
     Length, LengthTerms, Overflow, Position, PseudoElement, SharedText, Style, StyleContext,
-    StyleState, Stylesheet, TextAlign, inherited_text,
+    StyleState, Stylesheet, TextAlign, UnicodeBidi, inherited_text,
 };
 use crate::css::{
     BreakEdge, BreakInside, BulletKind, Clear, ColumnFill, ContentResult, ContentSize,
@@ -186,9 +189,8 @@ pub struct LayoutBox {
     pub(crate) scrollbar: Scrollbar,
     // scrollbar-gutter: stable, which keeps the room of a vertical bar that is not showing
     pub(crate) stable_gutter: bool,
-    // how far below its top a flex row's baseline lies: that of its first item, or the
-    // item's bottom edge when it holds no line of text
-    pub(crate) row_baseline: Option<f32>,
+    // mutually exclusive flow metadata: flex row baseline or block margin collapse state
+    pub(crate) flow_meta: BoxFlowMeta,
     pub(crate) margin: ResolvedEdges,
     // deferred translation accumulated for descendants during layout and flushed once at the end
     pub(crate) child_shift: (f32, f32),
@@ -200,6 +202,15 @@ pub struct LayoutBox {
     pub(crate) has_blend_subtree: bool,
     pub(crate) has_auto_visibility: bool,
     pub(crate) has_anchor_data: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) enum BoxFlowMeta {
+    #[default]
+    None,
+    RowBaseline(f32),
+    BottomMarginNeg(f32),
+    SelfCollapsing(f32),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -371,6 +382,12 @@ pub(crate) struct ResolvedEdges {
     pub(crate) left: f32,
 }
 
+#[derive(Clone, Copy)]
+enum LineStrut {
+    Pending(f32, FontStack, f32),
+    Resolved(f32, f32),
+}
+
 struct InlineLine {
     y: f32,
     used: f32,
@@ -380,21 +397,70 @@ struct InlineLine {
     right: f32,
     // the block's line height, the band a fresh line checks floats against
     band: f32,
-    // the block's own font above and below the baseline, which every line holds
-    strut: (f32, f32),
+    // the block's own font above and below the baseline, resolved lazily on first flushed line
+    strut: LineStrut,
     floats: Option<Rc<FloatArea>>,
     // inline elements seen in this block, and those still open at the start of the line
     decorations: Vec<InlineDecoration>,
     open_inlines: Vec<usize>,
     // whether the text appended so far ended on whitespace, which decides word joining
     trailing_space: bool,
+    trailing_space_level: u8,
     // the paragraph runs right to left
     rtl: bool,
+    // pre-resolved paragraph bidi levels across text/inline boundaries when bidi is active
+    bidi: Option<ParagraphBidi>,
     // text-overflow: ellipsis on a block that clips its overflow
     ellipsis: bool,
     fragments: Vec<InlineFragment>,
     // inline-block and replaced boxes already placed by a flushed line
     placed: Vec<LayoutBox>,
+}
+
+struct ParagraphBidi {
+    paragraphs: Vec<u8>,
+    paragraph_cursor: usize,
+    text_levels: Vec<Vec<u8>>,
+    text_cursor: usize,
+    atomic_levels: Vec<u8>,
+    atomic_cursor: usize,
+    edge_levels: Vec<u8>,
+    edge_cursor: usize,
+}
+
+impl ParagraphBidi {
+    fn current_base(&self) -> u8 {
+        self.paragraphs
+            .get(self.paragraph_cursor)
+            .copied()
+            .or_else(|| self.paragraphs.last().copied())
+            .unwrap_or(0)
+    }
+
+    fn advance_paragraph(&mut self) -> u8 {
+        if self.paragraph_cursor + 1 < self.paragraphs.len() {
+            self.paragraph_cursor += 1;
+        }
+        self.current_base()
+    }
+
+    fn take_text_levels(&mut self) -> Option<Vec<u8>> {
+        let slot = self.text_levels.get_mut(self.text_cursor)?;
+        self.text_cursor += 1;
+        Some(std::mem::take(slot))
+    }
+
+    fn take_atomic_level(&mut self) -> Option<u8> {
+        let level = self.atomic_levels.get(self.atomic_cursor).copied()?;
+        self.atomic_cursor += 1;
+        Some(level)
+    }
+
+    fn take_edge_level(&mut self) -> Option<u8> {
+        let level = self.edge_levels.get(self.edge_cursor).copied()?;
+        self.edge_cursor += 1;
+        Some(level)
+    }
 }
 
 // an inline element, whose boxes come from the lines it lands on
@@ -431,9 +497,30 @@ impl InlineLine {
             .filter(|fragment| fragment.atomic.is_none())
     }
 
+    fn advance_bidi_paragraph(&mut self) {
+        if let Some(bidi) = self.bidi.as_mut() {
+            self.rtl = bidi.advance_paragraph() == 1;
+        }
+    }
+
+    fn take_atomic_level(&mut self) -> u8 {
+        self.bidi
+            .as_mut()
+            .and_then(ParagraphBidi::take_atomic_level)
+            .unwrap_or_else(|| self.base_level())
+    }
+
+    fn take_edge_level(&mut self) -> u8 {
+        self.bidi
+            .as_mut()
+            .and_then(ParagraphBidi::take_edge_level)
+            .unwrap_or_else(|| self.base_level())
+    }
+
     // the start or end of an inline element: a fragment as wide as its margin, border and
     // padding on that side
     fn push_edge(&mut self, decoration: usize, opening: bool, width: f32) {
+        let level = self.take_edge_level();
         self.used += width;
         self.fragments.push(InlineFragment {
             text: String::new(),
@@ -451,7 +538,7 @@ impl InlineLine {
             line_height: 0.0,
             atomic: None,
             edge: Some((decoration, opening)),
-            level: self.base_level(),
+            level,
             leading: 0.0,
             baseline: 0.0,
             shift: LineShift::Raise(0.0),
@@ -498,6 +585,31 @@ impl InlineLine {
 #[derive(Default)]
 struct FloatArea {
     placed: std::cell::RefCell<Vec<(Rect, Float)>>,
+}
+
+thread_local! {
+    static FLOAT_AREA_POOL: std::cell::RefCell<Vec<Rc<FloatArea>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[inline]
+fn acquire_float_area() -> Rc<FloatArea> {
+    FLOAT_AREA_POOL
+        .with(|pool| pool.borrow_mut().pop())
+        .unwrap_or_else(|| Rc::new(FloatArea::default()))
+}
+
+#[inline]
+fn release_float_area(area: Rc<FloatArea>) {
+    if Rc::strong_count(&area) == 1 {
+        area.placed.borrow_mut().clear();
+        FLOAT_AREA_POOL.with(|pool| {
+            let mut pool = pool.borrow_mut();
+            if pool.len() < 64 {
+                pool.push(area);
+            }
+        });
+    }
 }
 
 impl FloatArea {
@@ -954,6 +1066,7 @@ struct Subject<'a> {
     generated: Option<(PseudoElement, &'a str)>,
 }
 
+#[derive(Clone, Copy)]
 enum Child<'a> {
     Text(Option<NodeId>, &'a str),
     Element(Subject<'a>),
@@ -1098,6 +1211,60 @@ impl<'a> Subject<'a> {
         items.extend(generated_box(PseudoElement::After, &generated[1]));
         items
     }
+
+    // zero-allocation child traversal for the common light-dom path
+    fn for_each_child(
+        self,
+        generated: &'a [Option<String>; 2],
+        stylesheet: &Stylesheet,
+        parent: &ParentStyle,
+        state: &StyleState,
+        mut visit: impl FnMut(Child<'a>),
+    ) {
+        if let Some((_, content)) = self.generated {
+            if !content.is_empty() {
+                visit(Child::Text(None, content));
+            }
+            return;
+        }
+        if self.svg_root().is_some() || matches!(self.name(), "canvas" | "video") {
+            return;
+        }
+        if let Some(content) = generated[0].as_deref() {
+            visit(Child::Element(Subject {
+                document: self.document,
+                node: self.node,
+                generated: Some((PseudoElement::Before, content)),
+            }));
+        }
+        if !self.document.has_shadow_roots() {
+            let raw = self.document.children(self.node);
+            let has_top_layer = HAS_TOP_LAYER.with(std::cell::Cell::get);
+            for &child in raw {
+                match self.document.kind(child) {
+                    Some(NodeKind::Text(text)) => visit(Child::Text(Some(child), text)),
+                    Some(NodeKind::Element(_))
+                        if !has_top_layer
+                            || !TOP_LAYER.with(|layer| layer.borrow().contains(&child)) =>
+                    {
+                        visit(Child::Element(Subject::new(self.document, child)))
+                    }
+                    _ => {}
+                }
+            }
+        } else {
+            for child in self.children(generated, stylesheet, parent, state) {
+                visit(child);
+            }
+        }
+        if let Some(content) = generated[1].as_deref() {
+            visit(Child::Element(Subject {
+                document: self.document,
+                node: self.node,
+                generated: Some((PseudoElement::After, content)),
+            }));
+        }
+    }
 }
 
 fn push_flat_children<'a>(
@@ -1122,7 +1289,7 @@ fn push_flat_children<'a>(
                     && document.shadow_host(document.tree_root(child)).is_some()
                 {
                     let slot = Subject::new(document, child);
-                    let slot_style = stylesheet.style_for(slot.style_context(parent, state));
+                    let slot_style = stylesheet.style_for_rc(slot.style_context(parent, state));
                     match slot_style.display {
                         Display::None => continue,
                         Display::Inline => {
@@ -1491,7 +1658,7 @@ pub fn layout_with_state(
         svg: None,
         scrollbar: Scrollbar::default(),
         stable_gutter: false,
-        row_baseline: None,
+        flow_meta: BoxFlowMeta::None,
         margin: ResolvedEdges::default(),
         child_shift: (0.0, 0.0),
         has_child_shift: false,
@@ -2956,12 +3123,14 @@ fn layout_document_children(
                 left: 0.0,
                 right: 0.0,
                 band: 1.0,
-                strut: (0.0, 0.0),
+                strut: LineStrut::Resolved(0.0, 0.0),
                 floats: Some(root_floats.clone()),
                 decorations: Vec::new(),
                 open_inlines: Vec::new(),
                 trailing_space: false,
+                trailing_space_level: 0,
                 rtl: false,
+                bidi: None,
                 ellipsis: false,
                 fragments: Vec::new(),
                 placed: Vec::new(),
@@ -4363,25 +4532,34 @@ fn hit_test_context_in_local(
         return None;
     }
     let inside_layout = contains_point(rect, x, y);
-    let mut contexts = stacking_context_entries(layout, clip, ancestor_offset);
-    contexts.sort_by_key(|entry| (entry.z_index, entry.order));
-    for entry in contexts.iter().rev().filter(|entry| entry.z_index >= 0) {
-        let hit = if entry.layout.creates_stacking_context {
-            hit_test_context(entry.layout, x, y, entry.clip, entry.ancestor_offset)
-        } else {
-            hit_test_non_context(entry.layout, x, y, entry.clip, entry.ancestor_offset)
-        };
-        if let Some(path) = hit {
+    if inside_overflow_corners(layout, rect, x, y) {
+        let mut contexts = stacking_context_entries(layout, clip, ancestor_offset);
+        contexts.sort_by_key(|entry| (entry.z_index, entry.order));
+        for entry in contexts.iter().rev().filter(|entry| entry.z_index >= 0) {
+            if !entry_inside_clippers(entry, x, y) {
+                continue;
+            }
+            let hit = if entry.layout.creates_stacking_context {
+                hit_test_context(entry.layout, x, y, entry.clip, entry.ancestor_offset)
+            } else {
+                hit_test_non_context(entry.layout, x, y, entry.clip, entry.ancestor_offset)
+            };
+            if let Some(path) = hit {
+                return Some(path);
+            }
+        }
+        if let Some(path) = hit_test_non_context_children(layout, x, y, clip, visual_offset) {
             return Some(path);
         }
-    }
-    if let Some(path) = hit_test_non_context_children(layout, x, y, clip, visual_offset) {
-        return Some(path);
-    }
-    for entry in contexts.iter().rev().filter(|entry| entry.z_index < 0) {
-        if let Some(path) = hit_test_context(entry.layout, x, y, entry.clip, entry.ancestor_offset)
-        {
-            return Some(path);
+        for entry in contexts.iter().rev().filter(|entry| entry.z_index < 0) {
+            if !entry_inside_clippers(entry, x, y) {
+                continue;
+            }
+            if let Some(path) =
+                hit_test_context(entry.layout, x, y, entry.clip, entry.ancestor_offset)
+            {
+                return Some(path);
+            }
         }
     }
     (inside_layout && hit_target(layout, rect, x, y)).then_some(Hit {
@@ -4608,6 +4786,51 @@ fn inside_corners(rect: Rect, radii: CornerRadii, x: f32, y: f32) -> bool {
         || (along_x / radius_x).powi(2) + (along_y / radius_y).powi(2) <= 1.0
 }
 
+fn inset_corner_radii(radii: CornerRadii, border: ResolvedEdges) -> CornerRadii {
+    [
+        (
+            (radii[0].0 - border.left).max(0.0),
+            (radii[0].1 - border.top).max(0.0),
+        ),
+        (
+            (radii[1].0 - border.right).max(0.0),
+            (radii[1].1 - border.top).max(0.0),
+        ),
+        (
+            (radii[2].0 - border.right).max(0.0),
+            (radii[2].1 - border.bottom).max(0.0),
+        ),
+        (
+            (radii[3].0 - border.left).max(0.0),
+            (radii[3].1 - border.bottom).max(0.0),
+        ),
+    ]
+}
+
+// whether a point falls inside a clipping box's rounded padding-box curve
+fn inside_overflow_corners(layout: &LayoutBox, rect: Rect, x: f32, y: f32) -> bool {
+    if !layout.overflow_axes.iter().all(|axis| axis.clips())
+        || !layout.radii.iter().any(|&(rx, ry)| rx > 0.0 && ry > 0.0)
+    {
+        return true;
+    }
+    let border = layout.border.widths;
+    let padding_rect = Rect {
+        x: rect.x + border.left,
+        y: rect.y + border.top,
+        width: (rect.width - border.left - border.right).max(0.0),
+        height: (rect.height - border.top - border.bottom).max(0.0),
+    };
+    contains_point(padding_rect, x, y)
+        && inside_corners(padding_rect, inset_corner_radii(layout.radii, border), x, y)
+}
+
+fn entry_inside_clippers(entry: &StackingContextEntry<'_>, x: f32, y: f32) -> bool {
+    entry.clippers.iter().all(|&(clipper, offset)| {
+        inside_overflow_corners(clipper, visual_rect_for(clipper, offset), x, y)
+    })
+}
+
 fn hit_test_non_context_children(
     layout: &LayoutBox,
     x: f32,
@@ -4642,7 +4865,9 @@ fn hit_test_non_context(
     }
     let visual_offset = visual_offset_for(layout, ancestor_offset);
     let rect = visual_rect_for(layout, ancestor_offset);
-    if let Some(path) = hit_test_non_context_children(layout, x, y, clip, visual_offset) {
+    if inside_overflow_corners(layout, rect, x, y)
+        && let Some(path) = hit_test_non_context_children(layout, x, y, clip, visual_offset)
+    {
         return Some(path);
     }
     (contains_point(rect, x, y) && hit_target(layout, rect, x, y)).then_some(Hit {
@@ -4872,20 +5097,22 @@ fn scroll_target_box(
     if !inside_clip_path(layout, rect, x, y) {
         return None;
     }
-    let inside_layout = contains_point(rect, x, y);
-    let child_clip = if layout.overflow.clips() || layout.is_document() {
-        intersect_rect(
-            clip,
-            translate_rect(overflow_clip_rect(layout), visual_offset),
-        )
-    } else {
-        clip
-    };
-    for index in paint_order(&layout.children).into_iter().rev() {
-        if let Some(target) =
-            scroll_target_box(&layout.children[index], x, y, child_clip, visual_offset)
-        {
-            return Some(target);
+    let inside_layout = contains_point(rect, x, y) && inside_corners(rect, layout.radii, x, y);
+    if inside_overflow_corners(layout, rect, x, y) {
+        let child_clip = if layout.overflow.clips() || layout.is_document() {
+            intersect_rect(
+                clip,
+                translate_rect(overflow_clip_rect(layout), visual_offset),
+            )
+        } else {
+            clip
+        };
+        for index in paint_order(&layout.children).into_iter().rev() {
+            if let Some(target) =
+                scroll_target_box(&layout.children[index], x, y, child_clip, visual_offset)
+            {
+                return Some(target);
+            }
         }
     }
     if inside_layout {
@@ -4952,17 +5179,20 @@ fn thumb_drag_box(
         clip
     };
     let visual_offset = visual_offset_for(layout_box, ancestor_offset);
-    let child_clip = if layout_box.overflow.clips() || layout_box.is_document() {
-        intersect_rect(
-            clip,
-            translate_rect(overflow_clip_rect(layout_box), visual_offset),
-        )
-    } else {
-        clip
-    };
-    for child in &layout_box.children {
-        if let Some(target) = thumb_drag_box(child, x, y, child_clip, visual_offset) {
-            return Some(target);
+    let rect = visual_rect_for(layout_box, ancestor_offset);
+    if inside_overflow_corners(layout_box, rect, x, y) {
+        let child_clip = if layout_box.overflow.clips() || layout_box.is_document() {
+            intersect_rect(
+                clip,
+                translate_rect(overflow_clip_rect(layout_box), visual_offset),
+            )
+        } else {
+            clip
+        };
+        for child in &layout_box.children {
+            if let Some(target) = thumb_drag_box(child, x, y, child_clip, visual_offset) {
+                return Some(target);
+            }
         }
     }
     let metrics = scrollbar_metrics(layout_box);
@@ -5159,6 +5389,7 @@ struct TableRowMeta {
     all_border_max: [f32; 4],
     cell_border_tb: [f32; 2],
     has_rowspan: bool,
+    has_hidden_border: bool,
 }
 
 #[derive(Clone)]
@@ -6066,6 +6297,7 @@ fn layout_element_with_gutter(
                                 containing_width,
                                 own_width: true,
                                 definite: true,
+                                pre_style: None,
                             },
                             minimum,
                         )
@@ -6109,6 +6341,7 @@ fn layout_element_with_gutter(
             (false, false) => {}
         }
     }
+    let unclamped_height = explicit_height;
     let explicit_height = size_override.1.or_else(|| {
         explicit_height
             .or_else(|| style.aspect_ratio.map(|ratio| content_width / ratio))
@@ -6120,19 +6353,42 @@ fn layout_element_with_gutter(
     // a block child of a block lets the margins of its first and last children through an
     // edge with no border or padding, where they collapse with its own
     let in_block_flow = floats.is_some();
-    let leading = in_block_flow
-        .then(|| {
-            leading_margin(
-                node,
-                style,
-                font_size,
-                content_width,
-                (stylesheet, style_state),
-            )
-        })
-        .flatten();
-    if let Some((_, inner)) = leading {
-        margin.top = collapse_margins(margin.top, inner);
+    let generated = if skip_contents
+        || matches!(
+            style.display,
+            Display::Flex
+                | Display::InlineFlex
+                | Display::Table
+                | Display::InlineTable
+                | Display::Grid
+                | Display::InlineGrid
+        )
+        || style.writing_mode.is_vertical()
+        || style.is_multicol()
+    {
+        [None, None]
+    } else {
+        node.generated_content(stylesheet, style_state)
+    };
+    let can_pass_top = in_block_flow
+        && margins_pass_through(node, style)
+        && border.top == 0.0
+        && padding.top == 0.0
+        && generated[0].is_none();
+    let mut top_collapse = MarginCollapse::of(margin.top);
+    if can_pass_top {
+        let scan = scan_leading_children(
+            node,
+            style,
+            font_size,
+            content_width,
+            explicit_height,
+            (stylesheet, style_state),
+        );
+        if scan.any {
+            top_collapse = top_collapse.join(scan.margin);
+            margin.top = top_collapse.total();
+        }
     }
     let rect = Rect {
         x: if mode == LayoutMode::Flow {
@@ -6211,7 +6467,7 @@ fn layout_element_with_gutter(
             scroll_offset: (0.0, 0.0),
             svg: None,
             stable_gutter: style.scrollbar_gutter,
-            row_baseline: None,
+            flow_meta: BoxFlowMeta::None,
             scrollbar: scrollbar_for(
                 stylesheet,
                 (node.document, node.node),
@@ -6447,14 +6703,15 @@ fn layout_element_with_gutter(
     }
     let line_height = used_line_height(style, font_size);
     // a box that starts a formatting context keeps a float area of its own
-    let float_area = match floats {
-        Some(area) if !establishes_formatting_context(style) => area,
-        _ => Rc::new(FloatArea::default()),
+    let (float_area, owns_floats) = match floats {
+        Some(area) if !establishes_formatting_context(style) => (area, false),
+        _ => (acquire_float_area(), true),
     };
-    let owns_floats = Rc::strong_count(&float_area) == 1;
     let mut line = InlineLine {
         trailing_space: false,
+        trailing_space_level: u8::from(style.rtl),
         rtl: style.rtl,
+        bidi: None,
         ellipsis: style.text_overflow_ellipsis && style.overflow_axes()[0].clips(),
         y: content_y,
         used: 0.0,
@@ -6462,7 +6719,7 @@ fn layout_element_with_gutter(
         left: 0.0,
         right: 0.0,
         band: line_height,
-        strut: line_extent(line_height, style.font_family, font_size),
+        strut: LineStrut::Pending(line_height, style.font_family, font_size),
         floats: Some(float_area.clone()),
         decorations: Vec::new(),
         open_inlines: Vec::new(),
@@ -6557,7 +6814,10 @@ fn layout_element_with_gutter(
     let mut children: Vec<Rc<LayoutBox>> = Vec::new();
     let mut positioned = Vec::new();
     // the bottom margin of the last block child, which collapses with the next block's top
-    let mut pending_margin: Option<f32> = None;
+    let mut pending_margin: Option<MarginCollapse> = None;
+    let mut at_top_edge = can_pass_top;
+    let mut has_in_flow_content = control_placeholder.is_some() || control_display_value.is_some();
+    let mut has_in_flow_block = false;
     let inline_context = InlineContext {
         font_size,
         line_height,
@@ -6577,7 +6837,6 @@ fn layout_element_with_gutter(
         text: child_text.clone(),
         opacity: 1.0,
     };
-    let generated = node.generated_content(stylesheet, style_state);
     // an ordered list counts its items from start, or down from the item count when reversed
     let reversed_list = name == "ol"
         && node
@@ -6723,9 +6982,15 @@ fn layout_element_with_gutter(
             None => {}
         }
     }
+    if style.display == Display::ListItem && style.list_inside && marker_render.is_some() {
+        at_top_edge = false;
+        has_in_flow_content = true;
+    }
     // a push button, select or file field shows a label of its own instead of its children
     let control = control_type(node, style_state);
     if let Some(label) = control.as_ref().and_then(control_label) {
+        at_top_edge = false;
+        has_in_flow_content = true;
         append_inline_text(
             &label,
             inline_context,
@@ -6738,13 +7003,43 @@ fn layout_element_with_gutter(
         );
     }
     let own_children = !matches!(name, "textarea" | "select");
-    for child in node.children(&generated, stylesheet, &child_parent, style_state) {
+    let block_bidi_active =
+        style.rtl || style.unicode_bidi != UnicodeBidi::Normal || element_dir_auto(node);
+    let doc_may_bidi = own_children
+        && (block_bidi_active
+            || stylesheet.has_bidi_properties()
+            || node.document.has_bidi_content()
+            || generated[0]
+                .as_deref()
+                .is_some_and(crate::dom::text_has_bidi_trigger)
+            || generated[1]
+                .as_deref()
+                .is_some_and(crate::dom::text_has_bidi_trigger));
+    let mut visit_child = |child, bidi_tail: Option<&[Child<'_>]>| {
         match child {
             Child::Text(text_node, value) if own_children => {
-                if !value.trim().is_empty()
-                    && let Some(pending) = pending_margin.take()
+                if let Some(tail) = bidi_tail
+                    && line.bidi.is_none()
                 {
-                    line.y += pending;
+                    attach_paragraph_bidi(
+                        &mut line,
+                        tail,
+                        node,
+                        style,
+                        &child_parent,
+                        stylesheet,
+                        style_state,
+                    );
+                }
+                let visible_text = !value.is_empty()
+                    && (style.space_collapse != SpaceCollapse::Collapse
+                        || !value.trim().is_empty());
+                if visible_text {
+                    at_top_edge = false;
+                    has_in_flow_content = true;
+                    if let Some(pending) = pending_margin.take() {
+                        line.y += pending.total();
+                    }
                 }
                 let source = InlineSource {
                     node: text_node,
@@ -6760,15 +7055,15 @@ fn layout_element_with_gutter(
                     stylesheet.style_for_rc(child.style_context(&child_parent, style_state));
                 let child_momentary = crate::css::moment_reports() != before_style;
                 if child_style.display == Display::None {
-                    continue;
+                    return;
                 }
                 if child_style.position.is_out_of_flow() {
                     positioned.push(child);
-                    continue;
+                    return;
                 }
                 if child_style.float != Float::None {
                     if let Some(pending) = pending_margin.take() {
-                        line.y += pending;
+                        line.y += pending.total();
                         line.fit_to_floats(content_x, content_width);
                     }
                     place_float(
@@ -6785,7 +7080,7 @@ fn layout_element_with_gutter(
                         &child_style,
                         &mut line,
                     );
-                    continue;
+                    return;
                 }
                 if !child_style.display.is_inline_level() {
                     let list_ordinal = if child_style.display == Display::ListItem {
@@ -6809,36 +7104,52 @@ fn layout_element_with_gutter(
                         content_width,
                         style.text_align,
                     );
+                    line.bidi = None;
+                    line.rtl = style.rtl;
                     children.extend(line.placed.drain(..).map(Rc::new));
+                    has_in_flow_block = true;
                     // adjacent vertical margins collapse into the larger one
                     let child_font_size = child_style
                         .font_size
                         .resolve(font_size, font_size)
                         .unwrap_or(font_size)
                         .max(0.0);
-                    let child_top = flow_top_margin(
+                    let child_top = flow_top_info(
                         child,
                         &child_style,
                         child_font_size,
                         content_width,
+                        explicit_height,
                         (stylesheet, style_state),
-                    );
-                    let mut child_y = match pending_margin.take() {
-                        Some(pending) => line.y + collapse_margins(pending, child_top) - child_top,
+                    )
+                    .top;
+                    let child_top_total = child_top.total();
+                    let collapsed_with_top = at_top_edge && child_style.clear == Clear::None;
+                    let prev_pending = pending_margin.take();
+                    let mut child_y = if let Some(pending) = prev_pending {
+                        line.y + pending.join(child_top).total() - child_top_total
+                    } else if collapsed_with_top {
                         // the margin that went through this box's top edge is its own now
-                        None if leading.is_some_and(|(first, _)| first == child.node) => {
-                            line.y - child_top
-                        }
-                        None => line.y,
+                        line.y - child_top_total
+                    } else {
+                        line.y
                     };
                     // clearance drops the border box below the floats it clears
-                    if let Some(clear_to) = float_area.clearance(child_style.clear) {
-                        child_y = child_y.max(clear_to - child_top);
+                    let mut had_clearance = false;
+                    if let Some(clear_to) = float_area.clearance(child_style.clear)
+                        && clear_to > child_y + child_top_total
+                    {
+                        child_y = clear_to - child_top_total;
+                        had_clearance = true;
                     }
                     // a box with its own formatting context sits beside floats, not under them
                     let (child_x, child_width) = if establishes_formatting_context(&child_style) {
-                        let (left, right) =
-                            float_area.insets(child_y + child_top, 1.0, content_x, content_width);
+                        let (left, right) = float_area.insets(
+                            child_y + child_top_total,
+                            1.0,
+                            content_x,
+                            content_width,
+                        );
                         (content_x + left, (content_width - left - right).max(0.0))
                     } else {
                         (content_x, content_width)
@@ -6861,10 +7172,26 @@ fn layout_element_with_gutter(
                             style_state,
                             track_viewport,
                         },
-                        pre_style: Some((child_style, child_momentary)),
+                        pre_style: Some((child_style.clone(), child_momentary)),
                     }) {
-                        line.y = child_box.rect.bottom();
-                        pending_margin = Some(child_box.margin.bottom);
+                        if child_style.clear != Clear::None {
+                            has_in_flow_content = true;
+                        }
+                        if child_box.is_self_collapsing() && !had_clearance {
+                            if !collapsed_with_top {
+                                let child_collapse = child_box.bottom_collapse();
+                                pending_margin = Some(match prev_pending {
+                                    Some(pending) => pending.join(child_collapse),
+                                    None => child_collapse,
+                                });
+                                at_top_edge = false;
+                            }
+                        } else {
+                            at_top_edge = false;
+                            has_in_flow_content = true;
+                            line.y = child_box.rect.bottom();
+                            pending_margin = Some(child_box.bottom_collapse());
+                        }
                         line.used = 0.0;
                         line.height = line_height;
                         line.fragments.clear();
@@ -6872,8 +7199,23 @@ fn layout_element_with_gutter(
                         children.push(child_box);
                     }
                 } else {
+                    if let Some(tail) = bidi_tail
+                        && line.bidi.is_none()
+                    {
+                        attach_paragraph_bidi(
+                            &mut line,
+                            tail,
+                            node,
+                            style,
+                            &child_parent,
+                            stylesheet,
+                            style_state,
+                        );
+                    }
+                    at_top_edge = false;
+                    has_in_flow_content = true;
                     if let Some(pending) = pending_margin.take() {
-                        line.y += pending;
+                        line.y += pending.total();
                     }
                     append_inline_element(
                         InlineElementInput {
@@ -6892,6 +7234,25 @@ fn layout_element_with_gutter(
                 }
             }
         }
+    };
+    if own_children {
+        if doc_may_bidi {
+            let raw_children = node.children(&generated, stylesheet, &child_parent, style_state);
+            let block_may_bidi = slice_may_need_bidi(&raw_children, block_bidi_active, stylesheet);
+            for (child_idx, child) in raw_children.iter().copied().enumerate() {
+                visit_child(child, block_may_bidi.then_some(&raw_children[child_idx..]));
+            }
+        } else {
+            node.for_each_child(
+                &generated,
+                stylesheet,
+                &child_parent,
+                style_state,
+                |child| {
+                    visit_child(child, None);
+                },
+            );
+        }
     }
     flush_line(
         &mut line,
@@ -6901,23 +7262,50 @@ fn layout_element_with_gutter(
         style.text_align,
     );
     children.extend(line.placed.drain(..).map(Rc::new));
+    let self_collapsing = in_block_flow
+        && !has_in_flow_content
+        && margins_pass_through(node, style)
+        && border.top == 0.0
+        && border.bottom == 0.0
+        && padding.top == 0.0
+        && padding.bottom == 0.0
+        && style.aspect_ratio.is_none()
+        && min_height == 0.0
+        && generated[0].is_none()
+        && generated[1].is_none()
+        && if has_in_flow_block {
+            unclamped_height.is_none()
+        } else {
+            unclamped_height.is_none_or(|h| h == 0.0)
+        };
+    let mut bottom_collapse = MarginCollapse::of(margin.bottom);
     if let Some(pending) = pending_margin.take() {
         // the last child's margin goes through a bottom edge that nothing holds in place
         if in_block_flow
             && margins_pass_through(node, style)
             && border.bottom == 0.0
             && padding.bottom == 0.0
-            && explicit_height.is_none()
+            && unclamped_height.is_none()
             && min_height == 0.0
+            && generated[1].is_none()
         {
-            margin.bottom = collapse_margins(margin.bottom, pending);
+            bottom_collapse = bottom_collapse.join(pending);
+            margin.bottom = bottom_collapse.total();
         } else {
-            line.y += pending;
+            line.y += pending.total();
         }
     }
+    if self_collapsing {
+        bottom_collapse = bottom_collapse.join(top_collapse);
+        margin.bottom = bottom_collapse.total();
+    }
     // a formatting context grows to hold its floats
-    if owns_floats && let Some(bottom) = float_area.bottom() {
-        line.y = line.y.max(bottom);
+    if owns_floats {
+        if let Some(bottom) = float_area.bottom() {
+            line.y = line.y.max(bottom);
+        }
+        line.floats = None;
+        release_float_area(float_area);
     }
     let content_height = explicit_height
         .unwrap_or_else(|| {
@@ -7090,7 +7478,13 @@ fn layout_element_with_gutter(
         scroll_offset: (0.0, 0.0),
         svg,
         stable_gutter: style.scrollbar_gutter,
-        row_baseline: None,
+        flow_meta: if self_collapsing {
+            BoxFlowMeta::SelfCollapsing(bottom_collapse.neg)
+        } else if bottom_collapse.neg < 0.0 {
+            BoxFlowMeta::BottomMarginNeg(bottom_collapse.neg)
+        } else {
+            BoxFlowMeta::None
+        },
         scrollbar: scrollbar_for(
             stylesheet,
             (node.document, node.node),
@@ -7307,7 +7701,7 @@ fn anonymous_box(
         svg: None,
         scrollbar: Scrollbar::default(),
         stable_gutter: false,
-        row_baseline: None,
+        flow_meta: BoxFlowMeta::None,
         margin: ResolvedEdges::default(),
         child_shift: (0.0, 0.0),
         has_child_shift: false,
@@ -7468,16 +7862,31 @@ fn layout_text_item(
         left: 0.0,
         right: 0.0,
         band: context.line_height,
-        strut: line_extent(context.line_height, context.text.family, context.font_size),
+        strut: LineStrut::Pending(context.line_height, context.text.family, context.font_size),
         floats: None,
         decorations: Vec::new(),
         open_inlines: Vec::new(),
         trailing_space: false,
+        trailing_space_level: u8::from(context.text.rtl),
         rtl: context.text.rtl,
+        bidi: None,
         ellipsis: false,
         fragments: Vec::new(),
         placed: Vec::new(),
     };
+    if pieces.len() > 1
+        && (context.text.rtl
+            || pieces
+                .iter()
+                .any(|(_, value)| value.bytes().any(|b| b >= 0xD6)))
+    {
+        attach_text_pieces_bidi(
+            &mut line,
+            pieces,
+            context.text.space_collapse,
+            context.text.rtl,
+        );
+    }
     let mut text = Vec::new();
     for &(text_node, value) in pieces {
         append_inline_text(
@@ -7633,7 +8042,7 @@ fn last_baseline(layout: &LayoutBox) -> Option<f32> {
 }
 
 fn first_baseline_at(layout: &LayoutBox, shift_y: f32) -> Option<f32> {
-    if let Some(offset) = layout.row_baseline {
+    if let Some(offset) = layout.row_baseline() {
         return Some(layout.rect.y + shift_y + offset);
     }
     let fonts = crate::font::active_fonts();
@@ -7655,7 +8064,7 @@ fn first_baseline_at(layout: &LayoutBox, shift_y: f32) -> Option<f32> {
 }
 
 fn last_baseline_at(layout: &LayoutBox, shift_y: f32) -> Option<f32> {
-    if let Some(offset) = layout.row_baseline {
+    if let Some(offset) = layout.row_baseline() {
         return Some(layout.rect.y + shift_y + offset);
     }
     let fonts = crate::font::active_fonts();
@@ -7897,19 +8306,6 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         text: child_text.clone(),
         opacity: 1.0,
     };
-    let line_height = used_line_height(style, font_size);
-    let text_context = InlineContext {
-        font_size,
-        line_height,
-        color: text_color(style),
-        weight: style.font_weight,
-        text: *child_text,
-        opacity: 1.0,
-        content_width,
-        content_x: 0.0,
-        align: style.text_align,
-        raise: 0.0,
-    };
     let box_opacity = style.opacity * parent_opacity;
     let item_block = if style.position == Position::Static {
         inherited_containing_block
@@ -7956,65 +8352,14 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
 
     // the items, element children and runs of text, in order-modified document order
     let generated = node.generated_content(stylesheet, style_state);
-    let mut sources = Vec::new();
+    let mut items = Vec::new();
     let mut positioned = Vec::new();
+    let mut pending_text: Option<(Option<NodeId>, &str)> = None;
     let mut run: Vec<(Option<NodeId>, &str)> = Vec::new();
-    for child in node.children(&generated, stylesheet, &child_parent, style_state) {
-        match child {
-            Child::Text(text_node, value) => run.push((text_node, value)),
-            Child::Element(child) => {
-                let before_style = crate::css::moment_reports();
-                let child_style =
-                    stylesheet.style_for_rc(child.style_context(&child_parent, style_state));
-                let child_momentary = crate::css::moment_reports() != before_style;
-                if child_style.display == Display::None {
-                    continue;
-                }
-                if run.iter().any(|(_, value)| !value.trim().is_empty()) {
-                    sources.push((FlexSource::Text(std::mem::take(&mut run)), None));
-                }
-                run.clear();
-                if child_style.position.is_out_of_flow() {
-                    positioned.push(child);
-                    continue;
-                }
-                sources.push((
-                    FlexSource::Element(child),
-                    Some((child_style, child_momentary)),
-                ));
-            }
-        }
-    }
-    if run.iter().any(|(_, value)| !value.trim().is_empty()) {
-        sources.push((FlexSource::Text(run), None));
-    }
+    let mut has_text_item = false;
     // an anonymous item inherits text styles and none of the container's box
     let mut anonymous_style: Option<Rc<Style>> = None;
-    let mut items = Vec::with_capacity(sources.len());
-    for (source, child_style) in sources {
-        let (child_style, style_momentary) = child_style.unwrap_or_else(|| {
-            let anon = anonymous_style.get_or_insert_with(|| {
-                let mut anon = *style;
-                anon.margin = Edges::zero();
-                anon.padding = Edges::zero();
-                anon.width = Length::Auto;
-                anon.height = Length::Auto;
-                anon.min_width = Length::Auto;
-                anon.max_width = Length::Auto;
-                anon.min_height = Length::Auto;
-                anon.max_height = Length::Auto;
-                anon.box_sizing = crate::css::BoxSizing::ContentBox;
-                anon.border = [BorderSide::INITIAL; 4];
-                anon.overflow = Overflow::Visible;
-                anon.flex_grow = 0.0;
-                anon.flex_shrink = 1.0;
-                anon.flex_basis = Length::Auto;
-                anon.order = 0;
-                anon.align_self = None;
-                Rc::new(anon)
-            });
-            (anon.clone(), false)
-        });
+    let build_flex_item = |source, child_style: Rc<Style>, style_momentary: bool| -> FlexItem<'_> {
         let child_font_size = child_style
             .font_size
             .resolve(font_size, font_size)
@@ -8046,7 +8391,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
             if cross_reverse { ce } else { cs },
             if cross_reverse { cs } else { ce },
         ];
-        items.push(FlexItem {
+        FlexItem {
             source,
             style: child_style,
             style_momentary,
@@ -8062,8 +8407,118 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
             target: 0.0,
             frozen: false,
             layout: None,
-        });
+        }
+    };
+    fn flush_text_pieces<'t>(
+        pending: &mut Option<(Option<NodeId>, &'t str)>,
+        run: &mut Vec<(Option<NodeId>, &'t str)>,
+    ) -> Option<Vec<(Option<NodeId>, &'t str)>> {
+        if run.is_empty() {
+            match pending.take() {
+                Some((n, v)) if !v.trim().is_empty() => Some(vec![(n, v)]),
+                _ => None,
+            }
+        } else if run.iter().any(|(_, value)| !value.trim().is_empty()) {
+            Some(std::mem::take(run))
+        } else {
+            run.clear();
+            None
+        }
     }
+    let anon_flex_style = |slot: &mut Option<Rc<Style>>| -> Rc<Style> {
+        slot.get_or_insert_with(|| {
+            let mut anon = *style;
+            anon.margin = Edges::zero();
+            anon.padding = Edges::zero();
+            anon.width = Length::Auto;
+            anon.height = Length::Auto;
+            anon.min_width = Length::Auto;
+            anon.max_width = Length::Auto;
+            anon.min_height = Length::Auto;
+            anon.max_height = Length::Auto;
+            anon.box_sizing = crate::css::BoxSizing::ContentBox;
+            anon.border = [BorderSide::INITIAL; 4];
+            anon.overflow = Overflow::Visible;
+            anon.flex_grow = 0.0;
+            anon.flex_shrink = 1.0;
+            anon.flex_basis = Length::Auto;
+            anon.order = 0;
+            anon.align_self = None;
+            Rc::new(anon)
+        })
+        .clone()
+    };
+    node.for_each_child(
+        &generated,
+        stylesheet,
+        &child_parent,
+        style_state,
+        |child| match child {
+            Child::Text(text_node, value) => {
+                if run.is_empty() {
+                    if let Some(first) = pending_text.take() {
+                        run.push(first);
+                        run.push((text_node, value));
+                    } else {
+                        pending_text = Some((text_node, value));
+                    }
+                } else {
+                    run.push((text_node, value));
+                }
+            }
+            Child::Element(child) => {
+                let before_style = crate::css::moment_reports();
+                let child_style =
+                    stylesheet.style_for_rc(child.style_context(&child_parent, style_state));
+                let child_momentary = crate::css::moment_reports() != before_style;
+                if child_style.display == Display::None {
+                    return;
+                }
+                if let Some(pieces) = flush_text_pieces(&mut pending_text, &mut run) {
+                    has_text_item = true;
+                    items.push(build_flex_item(
+                        FlexSource::Text(pieces),
+                        anon_flex_style(&mut anonymous_style),
+                        false,
+                    ));
+                }
+                if child_style.position.is_out_of_flow() {
+                    positioned.push(child);
+                    return;
+                }
+                items.push(build_flex_item(
+                    FlexSource::Element(child),
+                    child_style,
+                    child_momentary,
+                ));
+            }
+        },
+    );
+    if let Some(pieces) = flush_text_pieces(&mut pending_text, &mut run) {
+        has_text_item = true;
+        items.push(build_flex_item(
+            FlexSource::Text(pieces),
+            anon_flex_style(&mut anonymous_style),
+            false,
+        ));
+    }
+    let line_height = if has_text_item {
+        used_line_height(style, font_size)
+    } else {
+        0.0
+    };
+    let text_context = InlineContext {
+        font_size,
+        line_height,
+        color: text_color(style),
+        weight: style.font_weight,
+        text: *child_text,
+        opacity: 1.0,
+        content_width,
+        content_x: 0.0,
+        align: style.text_align,
+        raise: 0.0,
+    };
     if items.iter().any(|item| item.style.order != 0) {
         items.sort_by_key(|item| item.style.order);
     }
@@ -8137,6 +8592,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
                         containing_width: content_width,
                         own_width: false,
                         definite: true,
+                        pre_style: Some((item.style.clone(), item.style_momentary)),
                     },
                     minimum,
                 ) - extras)
@@ -8601,7 +9057,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         scroll_offset: (0.0, 0.0),
         svg: None,
         stable_gutter: style.scrollbar_gutter,
-        row_baseline: None,
+        flow_meta: BoxFlowMeta::None,
         scrollbar: scrollbar_for(
             stylesheet,
             (node.document, node.node),
@@ -8621,12 +9077,14 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         has_anchor_data,
     };
     if row {
-        layout.row_baseline = layout
+        layout.flow_meta = layout
             .children
             .iter()
             .find(|item| !item.position.is_out_of_flow())
-            .map(|item| {
-                first_baseline(item).unwrap_or(item.rect.y + item.rect.height) - layout.rect.y
+            .map_or(BoxFlowMeta::None, |item| {
+                BoxFlowMeta::RowBaseline(
+                    first_baseline(item).unwrap_or(item.rect.y + item.rect.height) - layout.rect.y,
+                )
             });
     }
     if mode != LayoutMode::Flow {
@@ -8709,19 +9167,6 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         text: child_text.clone(),
         opacity: 1.0,
     };
-    let line_height = used_line_height(style, font_size);
-    let text_context = InlineContext {
-        font_size,
-        line_height,
-        color: text_color(style),
-        weight: style.font_weight,
-        text: *child_text,
-        opacity: 1.0,
-        content_width,
-        content_x: 0.0,
-        align: style.text_align,
-        raise: 0.0,
-    };
     let box_opacity = style.opacity * parent_opacity;
     let item_block = if style.position == Position::Static {
         inherited_containing_block
@@ -8741,81 +9186,138 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
 
     // the items, element children and runs of text, in order-modified document order
     let generated = node.generated_content(stylesheet, style_state);
-    let mut sources = Vec::new();
+    let mut items = Vec::new();
     let mut positioned = Vec::new();
+    let mut pending_text: Option<(Option<NodeId>, &str)> = None;
     let mut run: Vec<(Option<NodeId>, &str)> = Vec::new();
-    for child in node.children(&generated, stylesheet, &child_parent, style_state) {
-        match child {
-            Child::Text(text_node, value) => run.push((text_node, value)),
+    let mut has_text_item = false;
+    // an anonymous item inherits text styles and none of the container's box or placement
+    let mut anonymous_style: Option<Rc<Style>> = None;
+    let build_grid_item = |source, child_style: Rc<Style>, style_momentary: bool| -> GridItem<'_> {
+        let child_font_size = child_style
+            .font_size
+            .resolve(font_size, font_size)
+            .unwrap_or(font_size)
+            .max(0.0);
+        let margin = resolve_margins(child_style.margin, content_width, child_font_size);
+        let padding = resolve_edges(child_style.padding, content_width, child_font_size);
+        let border = used_border(&child_style);
+        GridItem {
+            source,
+            style: child_style,
+            style_momentary,
+            margin,
+            padding,
+            border,
+            area: [(0, 1); 2],
+            width: None,
+            layout: None,
+        }
+    };
+    fn flush_text_pieces<'t>(
+        pending: &mut Option<(Option<NodeId>, &'t str)>,
+        run: &mut Vec<(Option<NodeId>, &'t str)>,
+    ) -> Option<Vec<(Option<NodeId>, &'t str)>> {
+        if run.is_empty() {
+            match pending.take() {
+                Some((n, v)) if !v.trim().is_empty() => Some(vec![(n, v)]),
+                _ => None,
+            }
+        } else if run.iter().any(|(_, value)| !value.trim().is_empty()) {
+            Some(std::mem::take(run))
+        } else {
+            run.clear();
+            None
+        }
+    }
+    let anon_grid_style = |slot: &mut Option<Rc<Style>>| -> Rc<Style> {
+        slot.get_or_insert_with(|| {
+            let mut anon = *style;
+            anon.margin = Edges::zero();
+            anon.padding = Edges::zero();
+            anon.width = Length::Auto;
+            anon.height = Length::Auto;
+            anon.border = [BorderSide::INITIAL; 4];
+            anon.order = 0;
+            anon.align_self = None;
+            anon.justify_self = None;
+            anon.grid_column = GridPlacement::AUTO;
+            anon.grid_row = GridPlacement::AUTO;
+            Rc::new(anon)
+        })
+        .clone()
+    };
+    node.for_each_child(
+        &generated,
+        stylesheet,
+        &child_parent,
+        style_state,
+        |child| match child {
+            Child::Text(text_node, value) => {
+                if run.is_empty() {
+                    if let Some(first) = pending_text.take() {
+                        run.push(first);
+                        run.push((text_node, value));
+                    } else {
+                        pending_text = Some((text_node, value));
+                    }
+                } else {
+                    run.push((text_node, value));
+                }
+            }
             Child::Element(child) => {
                 let before_style = crate::css::moment_reports();
                 let child_style =
                     stylesheet.style_for_rc(child.style_context(&child_parent, style_state));
                 let child_momentary = crate::css::moment_reports() != before_style;
                 if child_style.display == Display::None {
-                    continue;
+                    return;
                 }
-                if run.iter().any(|(_, value)| !value.trim().is_empty()) {
-                    sources.push((FlexSource::Text(std::mem::take(&mut run)), None));
+                if let Some(pieces) = flush_text_pieces(&mut pending_text, &mut run) {
+                    has_text_item = true;
+                    items.push(build_grid_item(
+                        FlexSource::Text(pieces),
+                        anon_grid_style(&mut anonymous_style),
+                        false,
+                    ));
                 }
-                run.clear();
                 if child_style.position.is_out_of_flow() {
                     positioned.push(child);
-                    continue;
+                    return;
                 }
-                sources.push((
+                items.push(build_grid_item(
                     FlexSource::Element(child),
-                    Some((child_style, child_momentary)),
+                    child_style,
+                    child_momentary,
                 ));
             }
-        }
+        },
+    );
+    if let Some(pieces) = flush_text_pieces(&mut pending_text, &mut run) {
+        has_text_item = true;
+        items.push(build_grid_item(
+            FlexSource::Text(pieces),
+            anon_grid_style(&mut anonymous_style),
+            false,
+        ));
     }
-    if run.iter().any(|(_, value)| !value.trim().is_empty()) {
-        sources.push((FlexSource::Text(run), None));
-    }
-    // an anonymous item inherits text styles and none of the container's box or placement
-    let mut anonymous_style: Option<Rc<Style>> = None;
-    let mut items = sources
-        .into_iter()
-        .map(|(source, child_style)| {
-            let (child_style, style_momentary) = child_style.unwrap_or_else(|| {
-                let anon = anonymous_style.get_or_insert_with(|| {
-                    let mut anon = *style;
-                    anon.margin = Edges::zero();
-                    anon.padding = Edges::zero();
-                    anon.width = Length::Auto;
-                    anon.height = Length::Auto;
-                    anon.border = [BorderSide::INITIAL; 4];
-                    anon.order = 0;
-                    anon.align_self = None;
-                    anon.justify_self = None;
-                    anon.grid_column = GridPlacement::AUTO;
-                    anon.grid_row = GridPlacement::AUTO;
-                    Rc::new(anon)
-                });
-                (anon.clone(), false)
-            });
-            let child_font_size = child_style
-                .font_size
-                .resolve(font_size, font_size)
-                .unwrap_or(font_size)
-                .max(0.0);
-            let margin = resolve_margins(child_style.margin, content_width, child_font_size);
-            let padding = resolve_edges(child_style.padding, content_width, child_font_size);
-            let border = used_border(&child_style);
-            GridItem {
-                source,
-                style: child_style,
-                style_momentary,
-                margin,
-                padding,
-                border,
-                area: [(0, 1); 2],
-                width: None,
-                layout: None,
-            }
-        })
-        .collect::<Vec<_>>();
+    let line_height = if has_text_item {
+        used_line_height(style, font_size)
+    } else {
+        0.0
+    };
+    let text_context = InlineContext {
+        font_size,
+        line_height,
+        color: text_color(style),
+        weight: style.font_weight,
+        text: *child_text,
+        opacity: 1.0,
+        content_width,
+        content_x: 0.0,
+        align: style.text_align,
+        raise: 0.0,
+    };
     if items.iter().any(|item| item.style.order != 0) {
         items.sort_by_key(|item| item.style.order);
     }
@@ -8960,6 +9462,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
                     containing_width: content_width,
                     own_width: true,
                     definite: false,
+                    pre_style: Some((item.style.clone(), item.style_momentary)),
                 },
                 minimum,
             ),
@@ -9526,7 +10029,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         scroll_offset: (0.0, 0.0),
         svg: None,
         stable_gutter: style.scrollbar_gutter,
-        row_baseline: None,
+        flow_meta: BoxFlowMeta::None,
         scrollbar: scrollbar_for(
             stylesheet,
             (node.document, node.node),
@@ -10553,7 +11056,7 @@ fn layout_vertical_block_element(
         scroll_offset: (0.0, 0.0),
         svg: None,
         stable_gutter: style.scrollbar_gutter,
-        row_baseline: None,
+        flow_meta: BoxFlowMeta::None,
         scrollbar: scrollbar_for(
             stylesheet,
             (node.document, node.node),
@@ -11254,7 +11757,9 @@ fn layout_multicol_element(
     let mut inline_text: Vec<TextRun> = Vec::new();
     let mut inline_line = InlineLine {
         trailing_space: false,
+        trailing_space_level: u8::from(style.rtl),
         rtl: style.rtl,
+        bidi: None,
         ellipsis: style.text_overflow_ellipsis && style.overflow_axes()[0].clips(),
         y: 0.0,
         used: 0.0,
@@ -11262,7 +11767,7 @@ fn layout_multicol_element(
         left: 0.0,
         right: 0.0,
         band: line_height,
-        strut: line_extent(line_height, style.font_family, font_size),
+        strut: LineStrut::Pending(line_height, style.font_family, font_size),
         floats: None,
         decorations: Vec::new(),
         open_inlines: Vec::new(),
@@ -11441,9 +11946,24 @@ fn layout_multicol_element(
         atoms.clear();
     };
 
-    for child in node.children(&generated, stylesheet, &child_parent, style_state) {
+    let raw_children = node.children(&generated, stylesheet, &child_parent, style_state);
+    let block_bidi_active =
+        style.rtl || style.unicode_bidi != UnicodeBidi::Normal || element_dir_auto(node);
+    let block_may_bidi = slice_may_need_bidi(&raw_children, block_bidi_active, stylesheet);
+    for (child_idx, child) in raw_children.iter().copied().enumerate() {
         match child {
             Child::Text(text_node, value) => {
+                if block_may_bidi && inline_line.bidi.is_none() {
+                    attach_paragraph_bidi(
+                        &mut inline_line,
+                        &raw_children[child_idx..],
+                        node,
+                        style,
+                        &child_parent,
+                        stylesheet,
+                        style_state,
+                    );
+                }
                 append_inline_text(
                     value,
                     inline_context,
@@ -11469,6 +11989,8 @@ fn layout_multicol_element(
                 }
                 if !child_style.display.is_inline_level() && child_style.is_column_span_all() {
                     flush_inline_into_atoms(&mut inline_line, &mut inline_text, &mut seg_atoms);
+                    inline_line.bidi = None;
+                    inline_line.rtl = style.rtl;
                     flush_segment(&mut seg_atoms, true, &mut cur_y, &mut text, &mut children);
                     if let Some(spanner) = layout_element_rc(ElementLayoutInput {
                         node: child,
@@ -11495,6 +12017,8 @@ fn layout_multicol_element(
                     }
                 } else if !child_style.display.is_inline_level() {
                     flush_inline_into_atoms(&mut inline_line, &mut inline_text, &mut seg_atoms);
+                    inline_line.bidi = None;
+                    inline_line.rtl = style.rtl;
                     let bb = child_style.break_before;
                     let ba = child_style.break_after;
                     let bi = child_style.break_inside;
@@ -11528,6 +12052,17 @@ fn layout_multicol_element(
                         );
                     }
                 } else {
+                    if block_may_bidi && inline_line.bidi.is_none() {
+                        attach_paragraph_bidi(
+                            &mut inline_line,
+                            &raw_children[child_idx..],
+                            node,
+                            style,
+                            &child_parent,
+                            stylesheet,
+                            style_state,
+                        );
+                    }
                     append_inline_element(
                         InlineElementInput {
                             node: child,
@@ -11623,7 +12158,7 @@ fn layout_multicol_element(
         scroll_offset: (0.0, 0.0),
         svg: None,
         stable_gutter: style.scrollbar_gutter,
-        row_baseline: None,
+        flow_meta: BoxFlowMeta::None,
         scrollbar: scrollbar_for(
             stylesheet,
             (node.document, node.node),
@@ -12107,8 +12642,12 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
     let mut sources = Vec::new();
     let mut positioned = Vec::new();
     let mut run: Vec<(Option<NodeId>, &str)> = Vec::new();
-    for child in node.children(&generated, stylesheet, &child_parent, style_state) {
-        match child {
+    node.for_each_child(
+        &generated,
+        stylesheet,
+        &child_parent,
+        style_state,
+        |child| match child {
             Child::Text(text_node, value) => run.push((text_node, value)),
             Child::Element(child) => {
                 let before_style = crate::css::moment_reports();
@@ -12116,7 +12655,7 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
                     stylesheet.style_for_rc(child.style_context(&child_parent, style_state));
                 let child_momentary = crate::css::moment_reports() != before_style;
                 if child_style.display == Display::None {
-                    continue;
+                    return;
                 }
                 if run.iter().any(|(_, value)| !value.trim().is_empty()) {
                     sources.push((FlexSource::Text(std::mem::take(&mut run)), None));
@@ -12124,15 +12663,15 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
                 run.clear();
                 if child_style.position.is_out_of_flow() {
                     positioned.push(child);
-                    continue;
+                    return;
                 }
                 sources.push((
                     FlexSource::Element(child),
                     Some((child_style, child_momentary)),
                 ));
             }
-        }
-    }
+        },
+    );
     if run.iter().any(|(_, value)| !value.trim().is_empty()) {
         sources.push((FlexSource::Text(run), None));
     }
@@ -12583,7 +13122,7 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         scroll_offset: (0.0, 0.0),
         svg: None,
         stable_gutter: style.scrollbar_gutter,
-        row_baseline: None,
+        flow_meta: BoxFlowMeta::None,
         scrollbar: scrollbar_for(
             stylesheet,
             (node.document, node.node),
@@ -12812,6 +13351,7 @@ fn grid_item_width_contribution(
                 containing_width: content_width,
                 own_width: true,
                 definite: false,
+                pre_style: Some((item.style.clone(), item.style_momentary)),
             },
             minimum,
         ),
@@ -14073,7 +14613,7 @@ fn finalize_subgrid(
         scroll_offset: (0.0, 0.0),
         svg: None,
         stable_gutter: sub.style.scrollbar_gutter,
-        row_baseline: None,
+        flow_meta: BoxFlowMeta::None,
         scrollbar: scrollbar_for(
             env.stylesheet,
             (sub.node.document, sub.node.node),
@@ -14132,15 +14672,15 @@ fn finalize_subgrid(
 
 // a row of a table: its element, or none for cells placed straight into a group or table
 struct TableRow<'a> {
-    node: Option<(Subject<'a>, Style)>,
+    node: Option<(Subject<'a>, Rc<Style>)>,
     group: usize,
-    cells: Vec<(Subject<'a>, Style)>,
+    cells: Vec<(Subject<'a>, Rc<Style>)>,
     momentary: bool,
 }
 
 struct TableCellSlot<'a> {
     node: Subject<'a>,
-    style: Style,
+    style: Rc<Style>,
     row: usize,
     column: usize,
     rows: usize,
@@ -14161,8 +14701,611 @@ fn table_span(cell: Subject<'_>, attribute: &str, limit: usize) -> usize {
         })
 }
 
+fn table_col_span(node: Subject<'_>) -> usize {
+    node.element()
+        .and_then(|element| element.attr("span"))
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|&span| span >= 1)
+        .map_or(1, |span| span.min(1000))
+}
+
+struct TableColumnSlot {
+    col_style: Option<Rc<Style>>,
+    group_style: Option<Rc<Style>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CollapsedEdge {
+    width: f32,
+    style: BorderStyle,
+    color: Color,
+    // css 2.1 17.6.2.1 element priority: cell(6) > row(5) > rowgroup(4) > col(3) > colgroup(2) > table(1)
+    element_rank: u8,
+}
+
+impl CollapsedEdge {
+    const NONE: Self = Self {
+        width: 0.0,
+        style: BorderStyle::None,
+        color: Color::transparent(),
+        element_rank: 0,
+    };
+
+    const HIDDEN: Self = Self {
+        width: 0.0,
+        style: BorderStyle::Hidden,
+        color: Color::transparent(),
+        element_rank: 7,
+    };
+
+    fn from_side(side: crate::border::BorderSide, fallback_color: Color, element_rank: u8) -> Self {
+        if side.style == BorderStyle::Hidden {
+            return Self::HIDDEN;
+        }
+        let width = side.used_width();
+        if width <= 0.0 || side.style == BorderStyle::None {
+            return Self::NONE;
+        }
+        Self {
+            width,
+            style: side.style,
+            color: side.color.unwrap_or(fallback_color),
+            element_rank,
+        }
+    }
+
+    fn style_rank(style: BorderStyle) -> u8 {
+        match style {
+            BorderStyle::Double => 8,
+            BorderStyle::Solid => 7,
+            BorderStyle::Dashed => 6,
+            BorderStyle::Dotted => 5,
+            BorderStyle::Ridge => 4,
+            BorderStyle::Outset => 3,
+            BorderStyle::Groove => 2,
+            BorderStyle::Inset => 1,
+            BorderStyle::None | BorderStyle::Hidden => 0,
+        }
+    }
+
+    // css 2.1 17.6.2.1 conflict resolution; ties go to self (top or inline-start)
+    fn resolve(self, other: Self) -> Self {
+        if self.style == BorderStyle::Hidden || other.style == BorderStyle::Hidden {
+            return Self::HIDDEN;
+        }
+        if other.style == BorderStyle::None {
+            return self;
+        }
+        if self.style == BorderStyle::None {
+            return other;
+        }
+        if other.width > self.width {
+            return other;
+        }
+        if self.width > other.width {
+            return self;
+        }
+        let self_style = Self::style_rank(self.style);
+        let other_style = Self::style_rank(other.style);
+        if other_style > self_style {
+            return other;
+        }
+        if self_style > other_style {
+            return self;
+        }
+        if other.element_rank > self.element_rank {
+            return other;
+        }
+        self
+    }
+
+    fn paint_style(self) -> BorderStyle {
+        match self.style {
+            BorderStyle::Inset => BorderStyle::Groove,
+            BorderStyle::Outset => BorderStyle::Ridge,
+            BorderStyle::Hidden => BorderStyle::None,
+            other => other,
+        }
+    }
+
+    fn visible_width(self) -> f32 {
+        if matches!(self.style, BorderStyle::None | BorderStyle::Hidden) {
+            0.0
+        } else {
+            self.width
+        }
+    }
+}
+
+struct CollapsedBorderGrid {
+    rows: usize,
+    columns: usize,
+    h_edges: Vec<CollapsedEdge>,
+    v_edges: Vec<CollapsedEdge>,
+    h_widths: Vec<f32>,
+    v_widths: Vec<f32>,
+}
+
+type TableGroupEntry<'a> = (Option<(Subject<'a>, Rc<Style>)>, u8);
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_collapsed_borders(
+    table_style: &Style,
+    groups: &[TableGroupEntry<'_>],
+    rows: &[TableRow<'_>],
+    table_columns: &[TableColumnSlot],
+    col_groups: &[(Rc<Style>, std::ops::Range<usize>)],
+    cells: &[TableCellSlot<'_>],
+    row_count: usize,
+    column_count: usize,
+) -> CollapsedBorderGrid {
+    let mut h_edges = vec![CollapsedEdge::NONE; (row_count + 1) * column_count];
+    let mut v_edges = vec![CollapsedEdge::NONE; row_count * (column_count + 1)];
+    let mut interior_h = vec![false; (row_count + 1) * column_count];
+    let mut interior_v = vec![false; row_count * (column_count + 1)];
+    let rtl = table_style.rtl;
+
+    let apply_h = |h: &mut [CollapsedEdge], r: usize, c: usize, edge: CollapsedEdge| {
+        if r <= row_count && c < column_count {
+            let slot = &mut h[r * column_count + c];
+            *slot = slot.resolve(edge);
+        }
+    };
+    let apply_v = |v: &mut [CollapsedEdge], r: usize, c: usize, edge: CollapsedEdge| {
+        if r < row_count && c <= column_count {
+            let slot = &mut v[r * (column_count + 1) + c];
+            *slot = slot.resolve(edge);
+        }
+    };
+
+    // feed cells in tie-break order: top-to-bottom for horizontal, inline-start first for vertical
+    for cell in cells {
+        let r_end = (cell.row + cell.rows).min(row_count);
+        let c_end = (cell.column + cell.columns).min(column_count);
+        for r in cell.row + 1..r_end {
+            for c in cell.column..c_end {
+                interior_h[r * column_count + c] = true;
+            }
+        }
+        for r in cell.row..r_end {
+            for c in cell.column + 1..c_end {
+                interior_v[r * (column_count + 1) + c] = true;
+            }
+        }
+    }
+    // horizontal cell edges: bottom of above cell before top of below cell so above wins ties
+    for cell in cells {
+        let bottom = CollapsedEdge::from_side(cell.style.border[2], cell.style.color, 6);
+        let r_end = (cell.row + cell.rows).min(row_count);
+        let c_end = (cell.column + cell.columns).min(column_count);
+        for c in cell.column..c_end {
+            apply_h(&mut h_edges, r_end, c, bottom);
+        }
+    }
+    for cell in cells {
+        let top = CollapsedEdge::from_side(cell.style.border[0], cell.style.color, 6);
+        let c_end = (cell.column + cell.columns).min(column_count);
+        for c in cell.column..c_end {
+            apply_h(&mut h_edges, cell.row, c, top);
+        }
+    }
+    // vertical cell edges: inline-start neighbor before inline-end neighbor
+    if !rtl {
+        for cell in cells {
+            let right = CollapsedEdge::from_side(cell.style.border[1], cell.style.color, 6);
+            let r_end = (cell.row + cell.rows).min(row_count);
+            let c_end = (cell.column + cell.columns).min(column_count);
+            for r in cell.row..r_end {
+                apply_v(&mut v_edges, r, c_end, right);
+            }
+        }
+        for cell in cells {
+            let left = CollapsedEdge::from_side(cell.style.border[3], cell.style.color, 6);
+            let r_end = (cell.row + cell.rows).min(row_count);
+            for r in cell.row..r_end {
+                apply_v(&mut v_edges, r, cell.column, left);
+            }
+        }
+    } else {
+        for cell in cells {
+            let left = CollapsedEdge::from_side(cell.style.border[3], cell.style.color, 6);
+            let r_end = (cell.row + cell.rows).min(row_count);
+            for r in cell.row..r_end {
+                apply_v(&mut v_edges, r, cell.column, left);
+            }
+        }
+        for cell in cells {
+            let right = CollapsedEdge::from_side(cell.style.border[1], cell.style.color, 6);
+            let r_end = (cell.row + cell.rows).min(row_count);
+            let c_end = (cell.column + cell.columns).min(column_count);
+            for r in cell.row..r_end {
+                apply_v(&mut v_edges, r, c_end, right);
+            }
+        }
+    }
+
+    // row borders (rank 5): bottom of row above before top of row below
+    for (r, row) in rows.iter().enumerate() {
+        let Some((_, ref row_style)) = row.node else {
+            continue;
+        };
+        let bottom = CollapsedEdge::from_side(row_style.border[2], row_style.color, 5);
+        for c in 0..column_count {
+            apply_h(&mut h_edges, r + 1, c, bottom);
+        }
+        let left = CollapsedEdge::from_side(row_style.border[3], row_style.color, 5);
+        let right = CollapsedEdge::from_side(row_style.border[1], row_style.color, 5);
+        apply_v(&mut v_edges, r, 0, left);
+        apply_v(&mut v_edges, r, column_count, right);
+    }
+    for (r, row) in rows.iter().enumerate() {
+        let Some((_, ref row_style)) = row.node else {
+            continue;
+        };
+        let top = CollapsedEdge::from_side(row_style.border[0], row_style.color, 5);
+        for c in 0..column_count {
+            apply_h(&mut h_edges, r, c, top);
+        }
+    }
+
+    // row group borders (rank 4) over contiguous visual spans
+    let mut group_spans = Vec::new();
+    let mut r = 0;
+    while r < row_count {
+        let g = rows[r].group;
+        let start = r;
+        while r < row_count && rows[r].group == g {
+            r += 1;
+        }
+        if let Some((_, ref group_style)) = groups[g].0 {
+            group_spans.push((group_style.as_ref(), start..r));
+        }
+    }
+    for (group_style, span) in &group_spans {
+        let bottom = CollapsedEdge::from_side(group_style.border[2], group_style.color, 4);
+        for c in 0..column_count {
+            apply_h(&mut h_edges, span.end, c, bottom);
+        }
+        let left = CollapsedEdge::from_side(group_style.border[3], group_style.color, 4);
+        let right = CollapsedEdge::from_side(group_style.border[1], group_style.color, 4);
+        for row_idx in span.clone() {
+            apply_v(&mut v_edges, row_idx, 0, left);
+            apply_v(&mut v_edges, row_idx, column_count, right);
+        }
+    }
+    for (group_style, span) in &group_spans {
+        let top = CollapsedEdge::from_side(group_style.border[0], group_style.color, 4);
+        for c in 0..column_count {
+            apply_h(&mut h_edges, span.start, c, top);
+        }
+    }
+
+    // column borders (rank 3)
+    let col_limit = table_columns.len().min(column_count);
+    for (c, slot) in table_columns[..col_limit].iter().enumerate() {
+        let Some(ref col_style) = slot.col_style else {
+            continue;
+        };
+        let top = CollapsedEdge::from_side(col_style.border[0], col_style.color, 3);
+        let bottom = CollapsedEdge::from_side(col_style.border[2], col_style.color, 3);
+        apply_h(&mut h_edges, 0, c, top);
+        apply_h(&mut h_edges, row_count, c, bottom);
+    }
+    if !rtl {
+        for (c, slot) in table_columns[..col_limit].iter().enumerate() {
+            let Some(ref col_style) = slot.col_style else {
+                continue;
+            };
+            let right = CollapsedEdge::from_side(col_style.border[1], col_style.color, 3);
+            for row_idx in 0..row_count {
+                apply_v(&mut v_edges, row_idx, c + 1, right);
+            }
+        }
+        for (c, slot) in table_columns[..col_limit].iter().enumerate() {
+            let Some(ref col_style) = slot.col_style else {
+                continue;
+            };
+            let left = CollapsedEdge::from_side(col_style.border[3], col_style.color, 3);
+            for row_idx in 0..row_count {
+                apply_v(&mut v_edges, row_idx, c, left);
+            }
+        }
+    } else {
+        for (c, slot) in table_columns[..col_limit].iter().enumerate() {
+            let Some(ref col_style) = slot.col_style else {
+                continue;
+            };
+            let left = CollapsedEdge::from_side(col_style.border[3], col_style.color, 3);
+            for row_idx in 0..row_count {
+                apply_v(&mut v_edges, row_idx, c, left);
+            }
+        }
+        for (c, slot) in table_columns[..col_limit].iter().enumerate() {
+            let Some(ref col_style) = slot.col_style else {
+                continue;
+            };
+            let right = CollapsedEdge::from_side(col_style.border[1], col_style.color, 3);
+            for row_idx in 0..row_count {
+                apply_v(&mut v_edges, row_idx, c + 1, right);
+            }
+        }
+    }
+
+    // column group borders (rank 2)
+    for (cg_style, span) in col_groups {
+        let start = span.start.min(column_count);
+        let end = span.end.min(column_count);
+        if start >= end {
+            continue;
+        }
+        let top = CollapsedEdge::from_side(cg_style.border[0], cg_style.color, 2);
+        let bottom = CollapsedEdge::from_side(cg_style.border[2], cg_style.color, 2);
+        for c in start..end {
+            apply_h(&mut h_edges, 0, c, top);
+            apply_h(&mut h_edges, row_count, c, bottom);
+        }
+    }
+    if !rtl {
+        for (cg_style, span) in col_groups {
+            let start = span.start.min(column_count);
+            let end = span.end.min(column_count);
+            if start >= end {
+                continue;
+            }
+            let right = CollapsedEdge::from_side(cg_style.border[1], cg_style.color, 2);
+            for row_idx in 0..row_count {
+                apply_v(&mut v_edges, row_idx, end, right);
+            }
+        }
+        for (cg_style, span) in col_groups {
+            let start = span.start.min(column_count);
+            let end = span.end.min(column_count);
+            if start >= end {
+                continue;
+            }
+            let left = CollapsedEdge::from_side(cg_style.border[3], cg_style.color, 2);
+            for row_idx in 0..row_count {
+                apply_v(&mut v_edges, row_idx, start, left);
+            }
+        }
+    } else {
+        for (cg_style, span) in col_groups {
+            let start = span.start.min(column_count);
+            let end = span.end.min(column_count);
+            if start >= end {
+                continue;
+            }
+            let left = CollapsedEdge::from_side(cg_style.border[3], cg_style.color, 2);
+            for row_idx in 0..row_count {
+                apply_v(&mut v_edges, row_idx, start, left);
+            }
+        }
+        for (cg_style, span) in col_groups {
+            let start = span.start.min(column_count);
+            let end = span.end.min(column_count);
+            if start >= end {
+                continue;
+            }
+            let right = CollapsedEdge::from_side(cg_style.border[1], cg_style.color, 2);
+            for row_idx in 0..row_count {
+                apply_v(&mut v_edges, row_idx, end, right);
+            }
+        }
+    }
+
+    // table outer borders (rank 1)
+    let t_top = CollapsedEdge::from_side(table_style.border[0], table_style.color, 1);
+    let t_right = CollapsedEdge::from_side(table_style.border[1], table_style.color, 1);
+    let t_bottom = CollapsedEdge::from_side(table_style.border[2], table_style.color, 1);
+    let t_left = CollapsedEdge::from_side(table_style.border[3], table_style.color, 1);
+    for c in 0..column_count {
+        apply_h(&mut h_edges, 0, c, t_top);
+        apply_h(&mut h_edges, row_count, c, t_bottom);
+    }
+    for row_idx in 0..row_count {
+        apply_v(&mut v_edges, row_idx, 0, t_left);
+        apply_v(&mut v_edges, row_idx, column_count, t_right);
+    }
+
+    // clear interior edges crossed by spanning cells
+    for (edge, &inside) in h_edges.iter_mut().zip(&interior_h) {
+        if inside {
+            *edge = CollapsedEdge::NONE;
+        }
+    }
+    for (edge, &inside) in v_edges.iter_mut().zip(&interior_v) {
+        if inside {
+            *edge = CollapsedEdge::NONE;
+        }
+    }
+
+    let mut h_widths = vec![0.0_f32; row_count + 1];
+    for (r, slot) in h_widths.iter_mut().enumerate() {
+        let mut max_w = 0.0_f32;
+        for c in 0..column_count {
+            max_w = max_w.max(h_edges[r * column_count + c].visible_width());
+        }
+        *slot = max_w;
+    }
+    let mut v_widths = vec![0.0_f32; column_count + 1];
+    for (c, slot) in v_widths.iter_mut().enumerate() {
+        let mut max_w = 0.0_f32;
+        for row_idx in 0..row_count {
+            max_w = max_w.max(v_edges[row_idx * (column_count + 1) + c].visible_width());
+        }
+        *slot = max_w;
+    }
+
+    CollapsedBorderGrid {
+        rows: row_count,
+        columns: column_count,
+        h_edges,
+        v_edges,
+        h_widths,
+        v_widths,
+    }
+}
+
+fn collapsed_border_strips(
+    node: NodeId,
+    grid: &CollapsedBorderGrid,
+    table_x: f32,
+    vx: &[f32],
+    hy: &[f32],
+    box_style: (f32, Cursor),
+    opacity: f32,
+) -> Vec<Rc<LayoutBox>> {
+    let (font_size, cursor) = box_style;
+    struct Strip {
+        rect: Rect,
+        horizontal: bool,
+        edge: CollapsedEdge,
+    }
+    let mut strips = Vec::new();
+    for (r, &row_y) in hy.iter().enumerate().take(grid.rows + 1) {
+        let mut c = 0;
+        while c < grid.columns {
+            let edge = grid.h_edges[r * grid.columns + c];
+            let w = edge.visible_width();
+            if w <= 0.0 {
+                c += 1;
+                continue;
+            }
+            let start = c;
+            c += 1;
+            while c < grid.columns {
+                let next = grid.h_edges[r * grid.columns + c];
+                if next.visible_width() == w
+                    && next.paint_style() == edge.paint_style()
+                    && next.color == edge.color
+                    && next.element_rank == edge.element_rank
+                {
+                    c += 1;
+                } else {
+                    break;
+                }
+            }
+            let x = table_x + vx[start];
+            let right = table_x + vx[c] + grid.v_widths[c];
+            let y = row_y + (grid.h_widths[r] - w) * 0.5;
+            strips.push(Strip {
+                rect: Rect {
+                    x,
+                    y,
+                    width: (right - x).max(0.0),
+                    height: w,
+                },
+                horizontal: true,
+                edge,
+            });
+        }
+    }
+    for (c, &col_x) in vx.iter().enumerate().take(grid.columns + 1) {
+        let mut r = 0;
+        while r < grid.rows {
+            let edge = grid.v_edges[r * (grid.columns + 1) + c];
+            let w = edge.visible_width();
+            if w <= 0.0 {
+                r += 1;
+                continue;
+            }
+            let start = r;
+            r += 1;
+            while r < grid.rows {
+                let next = grid.v_edges[r * (grid.columns + 1) + c];
+                if next.visible_width() == w
+                    && next.paint_style() == edge.paint_style()
+                    && next.color == edge.color
+                    && next.element_rank == edge.element_rank
+                {
+                    r += 1;
+                } else {
+                    break;
+                }
+            }
+            let x = table_x + col_x + (grid.v_widths[c] - w) * 0.5;
+            let y = hy[start];
+            let bottom = hy[r] + grid.h_widths[r];
+            strips.push(Strip {
+                rect: Rect {
+                    x,
+                    y,
+                    width: w,
+                    height: (bottom - y).max(0.0),
+                },
+                horizontal: false,
+                edge,
+            });
+        }
+    }
+    // draw lower-priority borders first so higher-priority borders paint on top at junctions
+    strips.sort_by_key(|strip| {
+        (
+            strip.edge.width.to_bits(),
+            CollapsedEdge::style_rank(strip.edge.style),
+            strip.edge.element_rank,
+        )
+    });
+    strips
+        .into_iter()
+        .map(|strip| {
+            let mut bx = anonymous_box(node, strip.rect, Vec::new(), (font_size, cursor), opacity);
+            bx.tag = "::border".to_string();
+            bx.pointer_events = false;
+            bx.selectable = false;
+            let w = strip.edge.visible_width();
+            let paint_style = strip.edge.paint_style();
+            let color = strip.edge.color;
+            bx.border = if strip.horizontal {
+                BoxBorder {
+                    widths: ResolvedEdges {
+                        top: w,
+                        right: 0.0,
+                        bottom: 0.0,
+                        left: 0.0,
+                    },
+                    styles: [
+                        paint_style,
+                        BorderStyle::None,
+                        BorderStyle::None,
+                        BorderStyle::None,
+                    ],
+                    colors: [
+                        color,
+                        Color::transparent(),
+                        Color::transparent(),
+                        Color::transparent(),
+                    ],
+                }
+            } else {
+                BoxBorder {
+                    widths: ResolvedEdges {
+                        top: 0.0,
+                        right: 0.0,
+                        bottom: 0.0,
+                        left: w,
+                    },
+                    styles: [
+                        BorderStyle::None,
+                        BorderStyle::None,
+                        BorderStyle::None,
+                        paint_style,
+                    ],
+                    colors: [
+                        Color::transparent(),
+                        Color::transparent(),
+                        Color::transparent(),
+                        color,
+                    ],
+                }
+            };
+            Rc::new(bx)
+        })
+        .collect()
+}
+
 // a table, laid out by the automatic table layout algorithm (or the fixed one) of CSS 2.1
-// with separated borders, or collapsed borders that overlap by the widest cell border
+// with separated borders, or collapsed borders with per-edge conflict resolution
 fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
     let GridLayoutInput {
         content_height,
@@ -14203,7 +15346,7 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
         containing_block
     };
     let style_of = |child: Subject<'_>, parent: &ParentStyle| {
-        stylesheet.style_for(child.style_context(parent, style_state))
+        stylesheet.style_for_rc(child.style_context(parent, style_state))
     };
     let parent_of = |child_style: &Style, base: &ParentStyle| ParentStyle {
         font_size: child_style
@@ -14217,116 +15360,168 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
         opacity: 1.0,
     };
 
-    // captions, then row groups in header, body, footer order, each with its rows and cells
+    // captions, columns, then row groups in header, body, footer order, each with its rows and cells
     let mut captions = Vec::new();
     let mut positioned = Vec::new();
-    let mut groups: Vec<(Option<(Subject<'_>, Style)>, u8)> = Vec::new();
+    let mut table_columns: Vec<TableColumnSlot> = Vec::new();
+    let mut col_groups: Vec<(Rc<Style>, std::ops::Range<usize>)> = Vec::new();
+    let mut groups: Vec<TableGroupEntry<'_>> = Vec::new();
     let mut rows: Vec<TableRow<'_>> = Vec::new();
-    let anonymous_group = |groups: &mut Vec<(Option<(Subject<'_>, Style)>, u8)>| {
+    let anonymous_group = |groups: &mut Vec<TableGroupEntry<'_>>| {
         if !matches!(groups.last(), Some((None, _))) {
             groups.push((None, 1));
         }
         groups.len() - 1
     };
-    for child in node.children(
+    node.for_each_child(
         &NO_GENERATED_CONTENT,
         stylesheet,
         &child_parent,
         style_state,
-    ) {
-        let Child::Element(child) = child else {
-            continue;
-        };
-        let before_child = crate::css::moment_reports();
-        let child_style = style_of(child, &child_parent);
-        let child_momentary = crate::css::moment_reports() != before_child;
-        if child_style.display == Display::None {
-            continue;
-        }
-        if child_style.position.is_out_of_flow() {
-            positioned.push(child);
-            continue;
-        }
-        match child_style.display {
-            Display::TableCaption => captions.push((child, child_style)),
-            Display::TableColumn | Display::TableColumnGroup => {}
-            Display::TableHeaderGroup | Display::TableRowGroup | Display::TableFooterGroup => {
-                let kind = match child_style.display {
-                    Display::TableHeaderGroup => 0,
-                    Display::TableFooterGroup => 2,
-                    _ => 1,
-                };
-                groups.push((Some((child, child_style)), kind));
-                let group = groups.len() - 1;
-                let group_parent = parent_of(&child_style, &child_parent);
-                let mut loose: Option<usize> = None;
-                for grandchild in child.children(
-                    &NO_GENERATED_CONTENT,
-                    stylesheet,
-                    &group_parent,
-                    style_state,
-                ) {
-                    let Child::Element(grandchild) = grandchild else {
-                        continue;
-                    };
-                    let before_grandchild = crate::css::moment_reports();
-                    let grandchild_style = style_of(grandchild, &group_parent);
-                    let row_momentary =
-                        child_momentary || crate::css::moment_reports() != before_grandchild;
-                    if grandchild_style.display == Display::None {
-                        continue;
-                    }
-                    if grandchild_style.display == Display::TableRow {
-                        loose = None;
-                        rows.push(TableRow {
-                            node: Some((grandchild, grandchild_style)),
-                            group,
-                            cells: Vec::new(),
-                            momentary: row_momentary,
+        |child| {
+            let Child::Element(child) = child else {
+                return;
+            };
+            let before_child = crate::css::moment_reports();
+            let child_style = style_of(child, &child_parent);
+            let child_momentary = crate::css::moment_reports() != before_child;
+            if child_style.display == Display::None {
+                return;
+            }
+            if child_style.position.is_out_of_flow() {
+                positioned.push(child);
+                return;
+            }
+            match child_style.display {
+                Display::TableCaption => captions.push((child, child_style)),
+                Display::TableColumn => {
+                    let span = table_col_span(child);
+                    for _ in 0..span {
+                        table_columns.push(TableColumnSlot {
+                            col_style: Some(child_style.clone()),
+                            group_style: None,
                         });
-                    } else {
-                        let row = *loose.get_or_insert_with(|| {
-                            rows.push(TableRow {
-                                node: None,
-                                group,
-                                cells: Vec::new(),
-                                momentary: false,
-                            });
-                            rows.len() - 1
-                        });
-                        rows[row].cells.push((grandchild, grandchild_style));
                     }
                 }
-            }
-            Display::TableRow => {
-                let group = anonymous_group(&mut groups);
-                rows.push(TableRow {
-                    node: Some((child, child_style)),
-                    group,
-                    cells: Vec::new(),
-                    momentary: child_momentary,
-                });
-            }
-            _ => {
-                // anything else becomes a cell of an anonymous row
-                let group = anonymous_group(&mut groups);
-                let reuse = rows
-                    .last()
-                    .is_some_and(|row| row.node.is_none() && row.group == group);
-                if !reuse {
+                Display::TableColumnGroup => {
+                    let cg_start = table_columns.len();
+                    let cg_parent = parent_of(&child_style, &child_parent);
+                    let mut had_cols = false;
+                    child.for_each_child(
+                        &NO_GENERATED_CONTENT,
+                        stylesheet,
+                        &cg_parent,
+                        style_state,
+                        |grandchild| {
+                            let Child::Element(grandchild) = grandchild else {
+                                return;
+                            };
+                            let col_style = style_of(grandchild, &cg_parent);
+                            if col_style.display == Display::None {
+                                return;
+                            }
+                            if col_style.display == Display::TableColumn {
+                                had_cols = true;
+                                let span = table_col_span(grandchild);
+                                for _ in 0..span {
+                                    table_columns.push(TableColumnSlot {
+                                        col_style: Some(col_style.clone()),
+                                        group_style: Some(child_style.clone()),
+                                    });
+                                }
+                            }
+                        },
+                    );
+                    if !had_cols {
+                        let span = table_col_span(child);
+                        for _ in 0..span {
+                            table_columns.push(TableColumnSlot {
+                                col_style: None,
+                                group_style: Some(child_style.clone()),
+                            });
+                        }
+                    }
+                    col_groups.push((child_style, cg_start..table_columns.len()));
+                }
+                Display::TableHeaderGroup | Display::TableRowGroup | Display::TableFooterGroup => {
+                    let kind = match child_style.display {
+                        Display::TableHeaderGroup => 0,
+                        Display::TableFooterGroup => 2,
+                        _ => 1,
+                    };
+                    let group_parent = parent_of(&child_style, &child_parent);
+                    groups.push((Some((child, child_style)), kind));
+                    let group = groups.len() - 1;
+                    let mut loose: Option<usize> = None;
+                    child.for_each_child(
+                        &NO_GENERATED_CONTENT,
+                        stylesheet,
+                        &group_parent,
+                        style_state,
+                        |grandchild| {
+                            let Child::Element(grandchild) = grandchild else {
+                                return;
+                            };
+                            let before_grandchild = crate::css::moment_reports();
+                            let grandchild_style = style_of(grandchild, &group_parent);
+                            let row_momentary = child_momentary
+                                || crate::css::moment_reports() != before_grandchild;
+                            if grandchild_style.display == Display::None {
+                                return;
+                            }
+                            if grandchild_style.display == Display::TableRow {
+                                loose = None;
+                                rows.push(TableRow {
+                                    node: Some((grandchild, grandchild_style)),
+                                    group,
+                                    cells: Vec::new(),
+                                    momentary: row_momentary,
+                                });
+                            } else {
+                                let row = *loose.get_or_insert_with(|| {
+                                    rows.push(TableRow {
+                                        node: None,
+                                        group,
+                                        cells: Vec::new(),
+                                        momentary: false,
+                                    });
+                                    rows.len() - 1
+                                });
+                                rows[row].cells.push((grandchild, grandchild_style));
+                            }
+                        },
+                    );
+                }
+                Display::TableRow => {
+                    let group = anonymous_group(&mut groups);
                     rows.push(TableRow {
-                        node: None,
+                        node: Some((child, child_style)),
                         group,
                         cells: Vec::new(),
-                        momentary: false,
+                        momentary: child_momentary,
                     });
                 }
-                if let Some(row) = rows.last_mut() {
-                    row.cells.push((child, child_style));
+                _ => {
+                    // anything else becomes a cell of an anonymous row
+                    let group = anonymous_group(&mut groups);
+                    let reuse = rows
+                        .last()
+                        .is_some_and(|row| row.node.is_none() && row.group == group);
+                    if !reuse {
+                        rows.push(TableRow {
+                            node: None,
+                            group,
+                            cells: Vec::new(),
+                            momentary: false,
+                        });
+                    }
+                    if let Some(row) = rows.last_mut() {
+                        row.cells.push((child, child_style));
+                    }
                 }
             }
-        }
-    }
+        },
+    );
     // headers first and footers last, keeping document order otherwise
     let mut group_order = (0..groups.len()).collect::<Vec<_>>();
     group_order.sort_by_key(|group| groups[*group].1);
@@ -14349,13 +15544,27 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
     let zero_font = crate::css::zero_font();
     let environment = crate::css::layout_environment();
     let font_size_bits = font_size.to_bits();
+    let has_side_border = |s: &Style| s.border.iter().any(|side| side.style != BorderStyle::None);
+    let non_cell_border = style.border_collapse
+        && (has_side_border(style)
+            || groups
+                .iter()
+                .any(|(g, _)| g.as_ref().is_some_and(|(_, s)| has_side_border(s)))
+            || rows
+                .iter()
+                .any(|r| r.node.as_ref().is_some_and(|(_, s)| has_side_border(s)))
+            || table_columns.iter().any(|c| {
+                c.col_style.as_deref().is_some_and(has_side_border)
+                    || c.group_style.as_deref().is_some_and(has_side_border)
+            }));
     // fixed-layout tables only inspect row 0 for column widths, so unwritten rows after row 0
     // reuse their cached column count and border widths without styling their cells; auto-layout
     // tables reuse cached per-row metadata and cell intrinsic widths for unwritten rows
     let fixed_meta_eligible =
-        style.table_fixed && style.width != Length::Auto && kept_pass.is_some();
-    let auto_meta_eligible =
-        !(style.table_fixed && style.width != Length::Auto) && kept_pass.is_some();
+        !non_cell_border && style.table_fixed && style.width != Length::Auto && kept_pass.is_some();
+    let auto_meta_eligible = !non_cell_border
+        && !(style.table_fixed && style.width != Length::Auto)
+        && kept_pass.is_some();
     let auto_inputs = auto_meta_eligible.then(|| TableAutoRowInputs {
         containing_width: content_width.to_bits(),
         font_size: font_size_bits,
@@ -14381,6 +15590,7 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
     let mut cells: Vec<TableCellSlot<'_>> = Vec::new();
     let mut column_count: usize = 0;
     let mut max_borders = [0.0_f32; 4];
+    let mut any_cell_hidden = false;
     let mut ends_at = if style.border_collapse {
         vec![0.0_f32; row_count]
     } else {
@@ -14399,7 +15609,7 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
             && !row_has_rowspan[row_index]
             && !row.momentary
             && row.cells.is_empty()
-            && let Some((row_node, _)) = row.node
+            && let Some((row_node, _)) = row.node.as_ref()
             && let Some((pass, _, _)) = kept_pass
         {
             KEPT.with(|kept| {
@@ -14428,6 +15638,7 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
             && !cfg!(feature = "recheck")
         {
             column_count = column_count.max(meta.columns);
+            any_cell_hidden |= meta.has_hidden_border;
             for (max_border, side_width) in max_borders.iter_mut().zip(meta.all_border_max) {
                 *max_border = max_border.max(side_width);
             }
@@ -14447,7 +15658,7 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
             && !row_has_rowspan[row_index]
             && !row.momentary
             && row.cells.is_empty()
-            && let Some((row_node, _)) = row.node
+            && let Some((row_node, _)) = row.node.as_ref()
             && let Some((pass, _, works)) = kept_pass
             && let (Some(inputs), Some(anywhere)) = (&auto_inputs, &auto_anywhere)
         {
@@ -14463,6 +15674,7 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
                 row_auto_cached[row_index] = Some((auto_meta, earlier));
                 if !cfg!(feature = "recheck") {
                     column_count = column_count.max(meta.columns);
+                    any_cell_hidden |= meta.has_hidden_border;
                     for (max_border, side_width) in max_borders.iter_mut().zip(meta.all_border_max)
                     {
                         *max_border = max_border.max(side_width);
@@ -14485,21 +15697,26 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
                 }
             }
         }
-        if let Some((row_node, row_style)) = row.node {
+        if let Some((row_node, ref row_style)) = row.node {
             let before_cells = crate::css::moment_reports();
             let before_refers = crate::svg::reference_reads();
-            let row_parent = parent_of(&row_style, &child_parent);
-            for cell in
-                row_node.children(&NO_GENERATED_CONTENT, stylesheet, &row_parent, style_state)
-            {
-                let Child::Element(cell) = cell else {
-                    continue;
-                };
-                let cell_style = style_of(cell, &row_parent);
-                if cell_style.display != Display::None && !cell_style.position.is_out_of_flow() {
-                    row.cells.push((cell, cell_style));
-                }
-            }
+            let row_parent = parent_of(row_style, &child_parent);
+            row_node.for_each_child(
+                &NO_GENERATED_CONTENT,
+                stylesheet,
+                &row_parent,
+                style_state,
+                |cell| {
+                    let Child::Element(cell) = cell else {
+                        return;
+                    };
+                    let cell_style = style_of(cell, &row_parent);
+                    if cell_style.display != Display::None && !cell_style.position.is_out_of_flow()
+                    {
+                        row.cells.push((cell, cell_style));
+                    }
+                },
+            );
             if crate::css::moment_reports() != before_cells {
                 row.momentary = true;
             }
@@ -14516,7 +15733,8 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
         let mut row_all_border_max = [0.0_f32; 4];
         let mut row_cell_border_tb = [0.0_f32; 2];
         let mut row_has_unclamped_rowspan = row_has_rowspan[row_index];
-        for &(cell, cell_style) in &row.cells {
+        let mut row_has_hidden_border = false;
+        for &(cell, ref cell_style) in &row.cells {
             while occupied[row_index].get(column).copied().unwrap_or(false) {
                 column += 1;
             }
@@ -14545,7 +15763,15 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
                     slots[column..column + columns].fill(true);
                 }
             }
-            let cell_border = used_border(&cell_style);
+            if cell_style
+                .border
+                .iter()
+                .any(|side| side.style == BorderStyle::Hidden)
+            {
+                row_has_hidden_border = true;
+                any_cell_hidden = true;
+            }
+            let cell_border = used_border(cell_style);
             let sides = [
                 cell_border.top,
                 cell_border.right,
@@ -14571,7 +15797,7 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
             }
             cells.push(TableCellSlot {
                 node: cell,
-                style: cell_style,
+                style: cell_style.clone(),
                 row: row_index,
                 column,
                 rows: spanned_rows,
@@ -14588,6 +15814,7 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
             all_border_max: row_all_border_max,
             cell_border_tb: row_cell_border_tb,
             has_rowspan: row_has_unclamped_rowspan,
+            has_hidden_border: row_has_hidden_border,
         };
         if let Some(meta) = cached_meta {
             assert_eq!(
@@ -14597,6 +15824,104 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
         }
         row_metas[row_index] = Some(fresh_meta);
     }
+    column_count = column_count.max(table_columns.len());
+
+    let has_cell_conflict = style.border_collapse
+        && (any_cell_hidden
+            || (max_borders[1] > 0.0 && max_borders[3] > 0.0)
+            || (1..row_count).any(|r| ends_at[r] > 0.0 && starts_at[r] > 0.0));
+    let use_collapsed_grid = style.border_collapse
+        && row_count > 0
+        && column_count > 0
+        && (non_cell_border || has_cell_conflict);
+    // materialize any skipped rows before resolving collapsed border conflicts across the grid
+    if use_collapsed_grid && skipped_cells.iter().any(|&skipped| skipped) {
+        let mut rebuilt_cells = Vec::with_capacity(cells.len());
+        let mut rebuilt_ranges = vec![0..0; row_count];
+        for row_index in 0..row_count {
+            let start = rebuilt_cells.len();
+            if skipped_cells[row_index] {
+                if let Some((row_node, ref row_style)) = rows[row_index].node {
+                    let row_parent = parent_of(row_style, &child_parent);
+                    let mut column = 0;
+                    for cell in row_node.children(
+                        &NO_GENERATED_CONTENT,
+                        stylesheet,
+                        &row_parent,
+                        style_state,
+                    ) {
+                        let Child::Element(cell) = cell else {
+                            continue;
+                        };
+                        let cell_style = style_of(cell, &row_parent);
+                        if cell_style.display == Display::None
+                            || cell_style.position.is_out_of_flow()
+                        {
+                            continue;
+                        }
+                        let spans = cell_style.display == Display::TableCell;
+                        let columns = if spans {
+                            table_span(cell, "colspan", 1000)
+                        } else {
+                            1
+                        };
+                        rebuilt_cells.push(TableCellSlot {
+                            node: cell,
+                            style: cell_style,
+                            row: row_index,
+                            column,
+                            rows: 1,
+                            columns,
+                            layout: None,
+                        });
+                        column += columns;
+                    }
+                }
+                skipped_cells[row_index] = false;
+            } else {
+                let range = row_cell_ranges[row_index].clone();
+                for cell in &cells[range] {
+                    rebuilt_cells.push(TableCellSlot {
+                        node: cell.node,
+                        style: cell.style.clone(),
+                        row: cell.row,
+                        column: cell.column,
+                        rows: cell.rows,
+                        columns: cell.columns,
+                        layout: None,
+                    });
+                }
+            }
+            rebuilt_ranges[row_index] = start..rebuilt_cells.len();
+        }
+        cells = rebuilt_cells;
+        row_cell_ranges = rebuilt_ranges;
+    }
+    let collapsed_grid = use_collapsed_grid.then(|| {
+        resolve_collapsed_borders(
+            style,
+            &groups,
+            &rows,
+            &table_columns,
+            &col_groups,
+            &cells,
+            row_count,
+            column_count,
+        )
+    });
+    let col_width_of = |column: usize| -> Option<Length> {
+        let slot = table_columns.get(column)?;
+        slot.col_style
+            .as_ref()
+            .filter(|s| s.width != Length::Auto)
+            .map(|s| s.width)
+            .or_else(|| {
+                slot.group_style
+                    .as_ref()
+                    .filter(|s| s.width != Length::Auto)
+                    .map(|s| s.width)
+            })
+    };
 
     // collapsed borders share their width between neighbours, so two that meet overlap by
     // the narrower and a border that meets none keeps its room; separated ones keep spacing
@@ -14612,37 +15937,80 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
     let edge_y = spacing_y.max(0.0);
     // the room between each row and the next: collapsed rows overlap by the narrower of the
     // borders that meet there, the widest under the one and the widest over the other
-    let row_gaps = if !style.border_collapse {
+    let row_gaps = if let Some(ref grid) = collapsed_grid {
+        (1..row_count).map(|below| grid.h_widths[below]).collect()
+    } else if !style.border_collapse {
         vec![spacing_y; row_count.saturating_sub(1)]
     } else {
         (1..row_count)
             .map(|below| -ends_at[below].min(starts_at[below]))
             .collect()
     };
+    let top_edge_y = collapsed_grid
+        .as_ref()
+        .map_or(edge_y, |grid| grid.h_widths[0]);
+    let bottom_edge_y = collapsed_grid
+        .as_ref()
+        .map_or(edge_y, |grid| grid.h_widths[row_count]);
     let gaps = |rows: std::ops::Range<usize>| {
         row_gaps[rows.start.min(row_gaps.len())..(rows.end.max(1) - 1).min(row_gaps.len())]
             .iter()
             .sum::<f32>()
     };
 
-    let spacing_total = edge_x * 2.0 + spacing_x * column_count.saturating_sub(1) as f32;
+    let effective_content_width = if use_collapsed_grid {
+        content_width + border.left + border.right
+    } else {
+        content_width
+    };
+    let effective_content_height = if use_collapsed_grid {
+        content_height.map(|height| height + border.top + border.bottom)
+    } else {
+        content_height
+    };
+    let spacing_total = if let Some(ref grid) = collapsed_grid {
+        grid.v_widths.iter().sum::<f32>()
+    } else {
+        edge_x * 2.0 + spacing_x * column_count.saturating_sub(1) as f32
+    };
     let (table_width, mut column_widths) = if style.table_fixed && style.width != Length::Auto {
         // a fixed table is as wide as it is told to be, whatever its cells hold, and reads
-        // column widths from the first row alone without measuring cell content widths
-        let table_width = content_width;
+        // column widths from <col>/<colgroup> first and then the first row without measuring cells
+        let table_width = effective_content_width;
         let available = (table_width - spacing_total).max(0.0);
         let mut widths = vec![None; column_count];
+        let mut col_shared = vec![false; column_count];
+        for column in 0..column_count {
+            if let Some(len) = col_width_of(column)
+                && let Some(width) = len.resolve(available, font_size)
+            {
+                widths[column] = Some(width.max(0.0));
+                col_shared[column] = len.has_percent();
+            }
+        }
         for cell in cells
             .iter()
             .filter(|cell| cell.row == 0 && cell.columns == 1)
         {
+            if widths[cell.column].is_some() {
+                continue;
+            }
             widths[cell.column] = cell.style.width.resolve(available, font_size).map(|width| {
                 if cell.style.box_sizing == crate::css::BoxSizing::BorderBox {
-                    width
+                    if use_collapsed_grid {
+                        let edges = used_border(&cell.style);
+                        (width - edges.left - edges.right).max(0.0)
+                    } else {
+                        width
+                    }
                 } else {
                     let inner = resolve_edges(cell.style.padding, available, font_size);
-                    let edges = used_border(&cell.style);
-                    width + inner.left + inner.right + edges.left + edges.right
+                    if use_collapsed_grid {
+                        width + inner.left + inner.right
+                    } else {
+                        let edges = used_border(&cell.style);
+                        width + inner.left + inner.right + edges.left + edges.right
+                    }
                 }
             });
         }
@@ -14656,12 +16024,13 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
         // with every column given a width and room left over, the columns sized in lengths
         // grow in proportion, and those sized as a share of the table keep it
         let shared = |column: usize| {
-            cells.iter().any(|cell| {
-                cell.row == 0
-                    && cell.columns == 1
-                    && cell.column == column
-                    && cell.style.width.has_percent()
-            })
+            col_shared[column]
+                || cells.iter().any(|cell| {
+                    cell.row == 0
+                        && cell.columns == 1
+                        && cell.column == column
+                        && cell.style.width.has_percent()
+                })
         };
         let lengths = (0..column_count)
             .filter(|&column| !shared(column))
@@ -14685,20 +16054,27 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
     } else {
         // column widths from the cells' minimum and maximum content widths
         let intrinsic = |cell: &TableCellSlot<'_>, minimum: bool| {
-            intrinsic_width(
+            let width = intrinsic_width(
                 MaxContentInput {
                     node: cell.node,
                     stylesheet,
                     style_state,
                     parent: child_parent.clone(),
-                    containing_width: content_width,
+                    containing_width: effective_content_width,
                     // a width in percent is a share of the table, set once the table is as wide
                     // as it will be, so the cell counts by its content alone
                     own_width: !cell.style.width.has_percent(),
                     definite: true,
+                    pre_style: None,
                 },
                 minimum,
-            )
+            );
+            if use_collapsed_grid {
+                let edges = used_border(&cell.style);
+                (width - edges.left - edges.right).max(0.0)
+            } else {
+                width
+            }
         };
         let mut auto_cells: Vec<TableAutoCellMeta> = Vec::with_capacity(cells.len());
         for row_index in 0..row_count {
@@ -14710,6 +16086,7 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
             }
             let range = row_cell_ranges[row_index].clone();
             let can_cache = auto_meta_eligible
+                && !use_collapsed_grid
                 && !row_has_rowspan[row_index]
                 && rows[row_index].node.is_some()
                 && row_metas[row_index].is_some_and(|meta| !meta.has_rowspan);
@@ -14794,9 +16171,23 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
         }
         let mut column_min = vec![0.0_f32; column_count];
         let mut column_max = vec![0.0_f32; column_count];
-        // the share of the table a column was given by a cell of its own
+        // the share of the table a column was given by a cell or <col>/<colgroup>
         let mut column_share = vec![0.0_f32; column_count];
         let mut column_sized = vec![false; column_count];
+        for column in 0..column_count {
+            if let Some(len) = col_width_of(column) {
+                column_sized[column] = true;
+                if len.has_percent() {
+                    let at = |basis: f32| len.resolve(basis, font_size).unwrap_or(0.0);
+                    let pct = at(1.0) - at(0.0);
+                    if pct > 0.0 {
+                        column_share[column] = column_share[column].max(pct);
+                    }
+                } else if let Some(width) = len.resolve(effective_content_width, font_size) {
+                    column_max[column] = column_max[column].max(width.max(0.0));
+                }
+            }
+        }
         for cell in &auto_cells {
             if cell.columns == 1 {
                 if cell.percent_share > 0.0 {
@@ -14813,7 +16204,13 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
             let cell = &auto_cells[index];
             let (minimum, maximum) = (cell.min_width, cell.max_width.max(cell.min_width));
             let range = cell.column..cell.column + cell.columns;
-            let gaps = spacing_x * (cell.columns - 1) as f32;
+            let gaps = if let Some(ref grid) = collapsed_grid {
+                grid.v_widths[cell.column + 1..cell.column + cell.columns]
+                    .iter()
+                    .sum::<f32>()
+            } else {
+                spacing_x * (cell.columns - 1) as f32
+            };
             let have_min = column_min[range.clone()].iter().sum::<f32>() + gaps;
             let have_max = column_max[range.clone()].iter().sum::<f32>() + gaps;
             let share = |extra: f32| (extra / cell.columns as f32).max(0.0);
@@ -14828,10 +16225,10 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
         let sum_max = column_max.iter().sum::<f32>();
         let table_width = if style.width == Length::Auto {
             (sum_max + spacing_total)
-                .min(content_width)
+                .min(effective_content_width)
                 .max(sum_min + spacing_total)
         } else {
-            content_width.max(sum_min + spacing_total)
+            effective_content_width.max(sum_min + spacing_total)
         };
         let available = (table_width - spacing_total).max(0.0);
         // a column given a share of the table takes it, down to its narrowest content, and
@@ -14896,20 +16293,37 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
     if column_widths.is_empty() {
         column_widths.push(0.0);
     }
-    let mut column_x = Vec::with_capacity(column_count);
-    let mut x = edge_x;
-    for width in &column_widths {
-        column_x.push(x);
-        x += width + spacing_x;
+    let mut column_x = Vec::with_capacity(column_count.max(1));
+    let mut vx = Vec::new();
+    if let Some(ref grid) = collapsed_grid {
+        vx.reserve(column_count + 1);
+        let mut x = 0.0;
+        for (column, width) in column_widths.iter().take(column_count).enumerate() {
+            vx.push(x);
+            let left = x + grid.v_widths[column];
+            column_x.push(left);
+            x = left + width;
+        }
+        vx.push(x);
+    } else {
+        let mut x = edge_x;
+        for width in &column_widths {
+            column_x.push(x);
+            x += width + spacing_x;
+        }
     }
     let span_width = |cell: &TableCellSlot<'_>| {
-        column_widths[cell.column..cell.column + cell.columns]
-            .iter()
-            .sum::<f32>()
-            + spacing_x * (cell.columns - 1) as f32
+        if collapsed_grid.is_some() {
+            (vx[cell.column + cell.columns] - column_x[cell.column]).max(0.0)
+        } else {
+            column_widths[cell.column..cell.column + cell.columns]
+                .iter()
+                .sum::<f32>()
+                + spacing_x * (cell.columns - 1) as f32
+        }
     };
 
-    let free = content_width - table_width;
+    let free = effective_content_width - table_width;
     let margin_shift = if mode == LayoutMode::Flow && free > 0.0 {
         match (
             style.margin.left == Length::Auto,
@@ -14922,10 +16336,19 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
     } else {
         0.0
     };
-    let table_x = content_x + margin_shift;
-    let mut cursor_y = content_y;
+    let table_x = if use_collapsed_grid {
+        rect.x + padding.left + margin_shift
+    } else {
+        content_x + margin_shift
+    };
+    let table_y_origin = if use_collapsed_grid {
+        rect.y + padding.top
+    } else {
+        content_y
+    };
+    let mut cursor_y = table_y_origin;
     let mut children: Vec<Rc<LayoutBox>> = Vec::new();
-    let caption_box = |caption: &(Subject<'_>, Style), y: f32| {
+    let caption_box = |caption: &(Subject<'_>, Rc<Style>), y: f32| {
         layout_element_rc(ElementLayoutInput {
             node: caption.0,
             containing_x: table_x,
@@ -14992,8 +16415,12 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
     let lay_out_cell = |cell: &TableCellSlot<'_>, cell_x: f32, cell_y: f32| {
         let width = span_width(cell);
         let inner_padding = resolve_edges(cell.style.padding, width, font_size);
-        let edges = used_border(&cell.style);
-        layout_element_rc(ElementLayoutInput {
+        let edges = if use_collapsed_grid {
+            ResolvedEdges::default()
+        } else {
+            used_border(&cell.style)
+        };
+        let mut laid_out = layout_element_rc(ElementLayoutInput {
             node: cell.node,
             containing_x: cell_x,
             containing_y: cell_y,
@@ -15018,12 +16445,44 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
                 track_viewport,
             },
             pre_style: None,
-        })
+        });
+        // in the collapsed border grid, resolved edge strips paint borders instead of each cell
+        if use_collapsed_grid && let Some(ref mut cell_box) = laid_out {
+            let orig_b = cell_box.border.widths;
+            if !cell_box.border.is_none()
+                || orig_b.left != 0.0
+                || orig_b.top != 0.0
+                || orig_b.right != 0.0
+                || orig_b.bottom != 0.0
+            {
+                let laid = Rc::make_mut(cell_box);
+                laid.border = BoxBorder::NONE;
+                laid.rect.width = (laid.rect.width - orig_b.left - orig_b.right).max(0.0);
+                laid.rect.height = (laid.rect.height - orig_b.top - orig_b.bottom).max(0.0);
+                if orig_b.left != 0.0 || orig_b.top != 0.0 {
+                    for run in &mut laid.text {
+                        run.x -= orig_b.left;
+                        run.y -= orig_b.top;
+                    }
+                    if let Some((ox, oy)) = &mut laid.control_text_origin {
+                        *ox -= orig_b.left;
+                        *oy -= orig_b.top;
+                    }
+                    if !laid.children.is_empty() {
+                        laid.child_shift.0 -= orig_b.left;
+                        laid.child_shift.1 -= orig_b.top;
+                        laid.has_child_shift = true;
+                    }
+                }
+            }
+        }
+        laid_out
     };
     let mut row_heights = rows
         .iter()
         .map(|row| {
             row.node
+                .as_ref()
                 .and_then(|(_, row_style)| resolve_height(row_style.height, None, font_size))
                 .unwrap_or(0.0)
         })
@@ -15033,7 +16492,7 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
     let mut built_rows: Vec<Option<Rc<LayoutBox>>> = vec![None; row_count];
     let columns_bits = SharedColumns(column_widths.iter().map(|w| w.to_bits()).collect());
     let mut cell_cursor = 0;
-    let mut y = grid_top + edge_y;
+    let mut y = grid_top + top_edge_y;
     for row_index in 0..row_count {
         row_y.push(y);
         let row_start = cell_cursor;
@@ -15041,9 +16500,10 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
             cell_cursor += 1;
         }
         let row_end = cell_cursor;
-        if content_height.is_none()
+        if !use_collapsed_grid
+            && content_height.is_none()
             && !row_has_rowspan[row_index]
-            && let Some((row_node, row_style)) = rows[row_index].node
+            && let Some((row_node, ref row_style)) = rows[row_index].node
         {
             let row_cells_slice = &cells[row_start..row_end];
             let base_height = row_heights[row_index];
@@ -15051,41 +16511,42 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
             let build_row = |row_top: f32| -> Rc<LayoutBox> {
                 let lazy_cells: Vec<TableCellSlot<'_>>;
                 let active_cells = if row_skipped {
-                    let row_parent = parent_of(&row_style, &child_parent);
+                    let row_parent = parent_of(row_style, &child_parent);
                     let mut column = 0;
                     let mut built_cells = Vec::new();
-                    for cell in row_node.children(
+                    row_node.for_each_child(
                         &NO_GENERATED_CONTENT,
                         stylesheet,
                         &row_parent,
                         style_state,
-                    ) {
-                        let Child::Element(cell) = cell else {
-                            continue;
-                        };
-                        let cell_style = style_of(cell, &row_parent);
-                        if cell_style.display == Display::None
-                            || cell_style.position.is_out_of_flow()
-                        {
-                            continue;
-                        }
-                        let spans = cell_style.display == Display::TableCell;
-                        let columns = if spans {
-                            table_span(cell, "colspan", 1000)
-                        } else {
-                            1
-                        };
-                        built_cells.push(TableCellSlot {
-                            node: cell,
-                            style: cell_style,
-                            row: row_index,
-                            column,
-                            rows: 1,
-                            columns,
-                            layout: None,
-                        });
-                        column += columns;
-                    }
+                        |cell| {
+                            let Child::Element(cell) = cell else {
+                                return;
+                            };
+                            let cell_style = style_of(cell, &row_parent);
+                            if cell_style.display == Display::None
+                                || cell_style.position.is_out_of_flow()
+                            {
+                                return;
+                            }
+                            let spans = cell_style.display == Display::TableCell;
+                            let columns = if spans {
+                                table_span(cell, "colspan", 1000)
+                            } else {
+                                1
+                            };
+                            built_cells.push(TableCellSlot {
+                                node: cell,
+                                style: cell_style,
+                                row: row_index,
+                                column,
+                                rows: 1,
+                                columns,
+                                layout: None,
+                            });
+                            column += columns;
+                        },
+                    );
                     lazy_cells = built_cells;
                     &lazy_cells[..]
                 } else {
@@ -15153,7 +16614,7 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
                     }
                     finished.push(laid_out);
                 }
-                let mut row_box = section_box(row_node, &row_style, row_top, height);
+                let mut row_box = section_box(row_node, row_style, row_top, height);
                 row_box.children = finished;
                 let flags = child_flags(&row_box.children);
                 row_box.has_child_shift = false;
@@ -15232,6 +16693,7 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
                         all_border_max: [0.0; 4],
                         cell_border_tb: [0.0; 2],
                         has_rowspan: true,
+                        has_hidden_border: false,
                     });
                     KEPT.with(|kept| {
                         let mut kept = kept.borrow_mut();
@@ -15295,9 +16757,10 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
         }
         y += row_heights[row_index] + row_gaps.get(row_index).copied().unwrap_or(0.0);
     }
-    let rows_total = row_heights.iter().sum::<f32>() + edge_y * 2.0 + gaps(0..row_count);
+    let rows_total =
+        row_heights.iter().sum::<f32>() + top_edge_y + bottom_edge_y + gaps(0..row_count);
     // a taller specified table height grows its rows evenly
-    if let Some(height) = content_height
+    if let Some(height) = effective_content_height
         && height > rows_total
         && row_count > 0
     {
@@ -15306,16 +16769,26 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
             *row_height += extra;
         }
         row_y.clear();
-        y = grid_top + edge_y;
+        y = grid_top + top_edge_y;
         for (row, height) in row_heights.iter().enumerate() {
             row_y.push(y);
             y += height + row_gaps.get(row).copied().unwrap_or(0.0);
         }
     }
     let grid_height = if row_count > 0 {
-        y + edge_y - grid_top
+        y + bottom_edge_y - grid_top
     } else {
         0.0
+    };
+    let hy = if collapsed_grid.is_some() {
+        let mut lines = Vec::with_capacity(row_count + 1);
+        lines.push(grid_top);
+        for row in 0..row_count {
+            lines.push(row_y[row] + row_heights[row]);
+        }
+        lines
+    } else {
+        Vec::new()
     };
 
     // cells take their row span's height and place their content by vertical-align
@@ -15385,9 +16858,25 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
             continue;
         }
         match row.node {
-            Some((row_node, row_style)) => {
-                let mut row_box =
-                    section_box(row_node, &row_style, row_y[index], row_heights[index]);
+            Some((row_node, ref row_style)) => {
+                let (box_top, box_height) = if let Some(ref grid) = collapsed_grid {
+                    let top = if starts_at[index] > 0.0 || (index == 0 && grid.h_widths[0] > 0.0) {
+                        hy[index]
+                    } else {
+                        row_y[index]
+                    };
+                    let bottom = if index + 1 < row_count && ends_at[index + 1] > 0.0 {
+                        hy[index + 1] + grid.h_widths[index + 1]
+                    } else if index + 1 == row_count {
+                        hy[row_count] + grid.h_widths[row_count]
+                    } else {
+                        hy[index + 1]
+                    };
+                    (top, (bottom - top).max(0.0))
+                } else {
+                    (row_y[index], row_heights[index])
+                };
+                let mut row_box = section_box(row_node, row_style, box_top, box_height);
                 row_box.children = cells_here;
                 let flags = child_flags(&row_box.children);
                 row_box.has_child_shift = flags.has_child_shift;
@@ -15412,7 +16901,7 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
             continue;
         }
         match groups[group].0 {
-            Some((group_node, group_style)) => {
+            Some((group_node, ref group_style)) => {
                 let top = contents
                     .iter()
                     .map(|row| row.rect.y)
@@ -15421,7 +16910,7 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
                     .iter()
                     .map(|row| row.rect.bottom())
                     .fold(f32::NEG_INFINITY, f32::max);
-                let mut group_box = section_box(group_node, &group_style, top, bottom - top);
+                let mut group_box = section_box(group_node, group_style, top, bottom - top);
                 group_box.children = contents;
                 let flags = child_flags(&group_box.children);
                 group_box.has_child_shift = flags.has_child_shift;
@@ -15439,6 +16928,17 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
             None => children.extend(contents),
         }
     }
+    if let Some(ref grid) = collapsed_grid {
+        children.extend(collapsed_border_strips(
+            node.node,
+            grid,
+            table_x,
+            &vx,
+            &hy,
+            (font_size, style.cursor),
+            box_opacity,
+        ));
+    }
     cursor_y = grid_top + grid_height;
     if style.caption_bottom {
         for caption in &captions {
@@ -15450,11 +16950,22 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
     }
 
     // an auto-width table shrinks to its columns, and auto margins center what is left
-    let content_height = content_height.unwrap_or(0.0).max(cursor_y - content_y);
+    let final_content_height = effective_content_height
+        .unwrap_or(0.0)
+        .max(cursor_y - table_y_origin);
+    let table_border = if use_collapsed_grid {
+        ResolvedEdges::default()
+    } else {
+        border
+    };
     let rect = Rect {
         x: rect.x + margin_shift,
-        width: table_width + padding.left + padding.right + border.left + border.right,
-        height: content_height + padding.top + padding.bottom + border.top + border.bottom,
+        width: table_width + padding.left + padding.right + table_border.left + table_border.right,
+        height: final_content_height
+            + padding.top
+            + padding.bottom
+            + table_border.top
+            + table_border.bottom,
         ..rect
     };
     let flags = child_flags(&children);
@@ -15489,7 +17000,11 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
         mix_blend_mode: style.mix_blend_mode,
         shadows: resolve_shadows(style.shadows, content_width, font_size),
         filters,
-        border: BoxBorder::of(style),
+        border: if use_collapsed_grid {
+            BoxBorder::NONE
+        } else {
+            BoxBorder::of(style)
+        },
         outline: box_outline(style),
         text: Vec::new(),
         control_value: None,
@@ -15518,7 +17033,7 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
         scroll_offset: (0.0, 0.0),
         svg: None,
         stable_gutter: style.scrollbar_gutter,
-        row_baseline: None,
+        flow_meta: BoxFlowMeta::None,
         scrollbar: scrollbar_for(
             stylesheet,
             (node.document, node.node),
@@ -15845,6 +17360,7 @@ struct MaxContentInput<'a> {
     // whether containing_width is the box's own containing block; inside another box's
     // measurement it is not, and a percentage width there is cyclic and counts as auto
     definite: bool,
+    pre_style: Option<(Rc<Style>, bool)>,
 }
 
 // the widest the element can be before wrapping, used for auto grid tracks
@@ -15910,7 +17426,9 @@ fn intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
         }
         if cfg!(feature = "recheck") {
             let reported = crate::css::moment_reports();
-            let fresh = measure_intrinsic_width(input, minimum);
+            let mut fresh_input = input;
+            fresh_input.pre_style = None;
+            let fresh = measure_intrinsic_width(fresh_input, minimum);
             assert!(fresh == width, "a kept width went stale: {node:?}");
             assert!(
                 !earlier || reported == crate::css::moment_reports(),
@@ -15920,9 +17438,10 @@ fn intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
         return width;
     }
     let (reported, looked_up) = (crate::css::moment_reports(), crate::svg::reference_reads());
+    let style_momentary = input.pre_style.as_ref().is_some_and(|(_, m)| *m);
     let percents = PERCENT_READS.with(std::cell::Cell::get);
     let width = measure_intrinsic_width(input, minimum);
-    let momentary = crate::css::moment_reports() != reported;
+    let momentary = style_momentary || crate::css::moment_reports() != reported;
     let refers = crate::svg::reference_reads() != looked_up;
     let reads = PERCENT_READS.with(std::cell::Cell::get) != percents;
     KEPT.with(|kept| {
@@ -15961,8 +17480,11 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
         containing_width,
         own_width,
         definite,
+        pre_style,
     } = input;
-    let style = stylesheet.style_for(node.style_context(&parent, style_state));
+    let style = pre_style
+        .map(|(style, _)| style)
+        .unwrap_or_else(|| stylesheet.style_for_rc(node.style_context(&parent, style_state)));
     if style.display == Display::None {
         return 0.0;
     }
@@ -16065,6 +17587,13 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
             return margin.left + margin.right + measured.rect.width;
         }
     }
+    if node.generated.is_none()
+        && !node.document.has_shadow_roots()
+        && node.document.children(node.node).is_empty()
+        && !matches!(style.display, Display::Grid | Display::InlineGrid)
+    {
+        return extras + bounded(0.0);
+    }
     // a row of flex items, or of table cells, sits side by side as inline content does
     let row_flex = (matches!(style.display, Display::Flex | Display::InlineFlex)
         && style.flex_direction.is_row())
@@ -16109,7 +17638,10 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
             let Child::Element(child) = *child else {
                 continue;
             };
-            let child_style = stylesheet.style_for(child.style_context(&child_parent, style_state));
+            let before_style = crate::css::moment_reports();
+            let child_style =
+                stylesheet.style_for_rc(child.style_context(&child_parent, style_state));
+            let child_momentary = crate::css::moment_reports() != before_style;
             if child_style.display == Display::None || child_style.position.is_out_of_flow() {
                 continue;
             }
@@ -16130,6 +17662,7 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
                     containing_width,
                     own_width: true,
                     definite: false,
+                    pre_style: Some((child_style, child_momentary)),
                 },
                 minimum,
             );
@@ -16157,11 +17690,17 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
         match *child {
             Child::Text(_, value) => {
                 // adjacent text nodes read as one, so spaces at their seams survive collapsing
-                joined.push_str(value);
-                if matches!(children.get(index + 1), Some(Child::Text(..))) {
-                    continue;
-                }
-                let value = style.text_transform.apply(&std::mem::take(&mut joined));
+                let next_is_text = matches!(children.get(index + 1), Some(Child::Text(..)));
+                let raw_text = if next_is_text || !joined.is_empty() {
+                    joined.push_str(value);
+                    if next_is_text {
+                        continue;
+                    }
+                    std::borrow::Cow::Owned(std::mem::take(&mut joined))
+                } else {
+                    std::borrow::Cow::Borrowed(value)
+                };
+                let value = style.text_transform.apply(&raw_text);
                 let measure = |text: &str| {
                     measure_text(text, style.font_family, font_size, font, letter_spacing)
                 };
@@ -16188,16 +17727,22 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
                         2 if value.trim_ascii().is_empty() => 1,
                         count => count,
                     };
-                    inline += widest + spaces as f32 * measure(" ");
+                    inline += widest;
+                    if spaces > 0 {
+                        inline += spaces as f32 * measure(" ");
+                    }
                 }
             }
             Child::Element(child) => {
                 // a box taken out of the flow adds nothing to the width of what holds it
+                let before_style = crate::css::moment_reports();
                 let child_style =
-                    stylesheet.style_for(child.style_context(&child_parent, style_state));
+                    stylesheet.style_for_rc(child.style_context(&child_parent, style_state));
+                let child_momentary = crate::css::moment_reports() != before_style;
                 if child_style.position.is_out_of_flow() {
                     continue;
                 }
+                let child_display = child_style.display;
                 after_element = true;
                 let width = intrinsic_width(
                     MaxContentInput {
@@ -16208,10 +17753,10 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
                         containing_width,
                         own_width: true,
                         definite: false,
+                        pre_style: Some((child_style, child_momentary)),
                     },
                     minimum,
                 );
-                let child_display = child_style.display;
                 let side_by_side = if minimum {
                     nowrap_row
                 } else {
@@ -16238,31 +17783,42 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
                 }
                 // a space that ends an inline child's text, or starts it after a sibling that
                 // did not end in one, keeps its width between the two
-                let words = |at: usize| match children.get(at) {
-                    Some(Child::Element(other)) if other.generated.is_none() => {
-                        Some(other.document.text_content(other.node))
-                    }
-                    _ => None,
-                };
-                let spaced = |text: &Option<String>, end: bool| {
-                    text.as_deref().is_some_and(|text| {
-                        let edge = if end {
-                            text.chars().next_back()
-                        } else {
-                            text.chars().next()
-                        };
-                        !text.trim_ascii().is_empty()
-                            && edge.is_some_and(|c| c.is_ascii_whitespace())
-                    })
-                };
                 if !minimum && keeps_spaces && child_display == Display::Inline {
+                    let words = |at: usize| match children.get(at) {
+                        Some(Child::Element(other)) if other.generated.is_none() => {
+                            Some(other.document.text_content(other.node))
+                        }
+                        _ => None,
+                    };
+                    let spaced = |text: &Option<String>, end: bool| {
+                        text.as_deref().is_some_and(|text| {
+                            let edge = if end {
+                                text.chars().next_back()
+                            } else {
+                                text.chars().next()
+                            };
+                            !text.trim_ascii().is_empty()
+                                && edge.is_some_and(|c| c.is_ascii_whitespace())
+                        })
+                    };
                     let own = words(index);
-                    let before = index.checked_sub(1).and_then(words);
-                    let after = spaced(&own, true) && words(index + 1).is_some();
-                    let ahead = spaced(&own, false) && before.is_some() && !spaced(&before, true);
-                    let space =
-                        measure_text(" ", style.font_family, font_size, font, letter_spacing);
-                    inline += (usize::from(after) + usize::from(ahead)) as f32 * space;
+                    let has_next_elem = matches!(
+                        children.get(index + 1),
+                        Some(Child::Element(other)) if other.generated.is_none()
+                    );
+                    let after = has_next_elem && spaced(&own, true);
+                    let ahead = if spaced(&own, false) {
+                        let before = index.checked_sub(1).and_then(words);
+                        before.is_some() && !spaced(&before, true)
+                    } else {
+                        false
+                    };
+                    let count = usize::from(after) + usize::from(ahead);
+                    if count > 0 {
+                        let space =
+                            measure_text(" ", style.font_family, font_size, font, letter_spacing);
+                        inline += count as f32 * space;
+                    }
                 }
                 if side_by_side && row_flex && child_display != Display::None {
                     flex_items += 1;
@@ -17564,6 +19120,507 @@ fn flush_sticky_child_shifts(layout: &mut LayoutBox) {
     layout.has_child_shift = still_has_shift;
 }
 
+fn element_dir_auto(node: Subject<'_>) -> bool {
+    node.element()
+        .and_then(|element| element.attr("dir"))
+        .is_some_and(|dir| dir.trim().eq_ignore_ascii_case("auto"))
+}
+
+fn inline_dir_auto(node: Subject<'_>, style_rtl: bool, parent_rtl: bool) -> bool {
+    let Some(element) = node.element() else {
+        return false;
+    };
+    match element.attr("dir") {
+        Some(dir) => dir.trim().eq_ignore_ascii_case("auto"),
+        None => element.name == "bdi" && style_rtl == parent_rtl,
+    }
+}
+
+fn contains_ascii_ci(haystack: &str, needle: &[u8]) -> bool {
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+fn text_may_need_bidi(text: &str) -> bool {
+    crate::dom::text_has_bidi_trigger(text)
+}
+
+fn dom_subtree_may_need_bidi(subject: Subject<'_>, depth: usize) -> bool {
+    if depth > 64 {
+        return true;
+    }
+    if let Some((_, content)) = subject.generated {
+        return text_may_need_bidi(content);
+    }
+    if let Some(element) = subject.element() {
+        if matches!(element.name.as_str(), "bdo" | "bdi") || element.attr("dir").is_some() {
+            return true;
+        }
+        if let Some(inline_style) = element.attr("style")
+            && (contains_ascii_ci(inline_style, b"direction")
+                || contains_ascii_ci(inline_style, b"unicode-bidi"))
+        {
+            return true;
+        }
+    }
+    for &child in subject.document.children(subject.node) {
+        match subject.document.kind(child) {
+            Some(NodeKind::Text(text)) if text_may_need_bidi(text) => return true,
+            Some(NodeKind::Element(_))
+                if dom_subtree_may_need_bidi(Subject::new(subject.document, child), depth + 1) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn slice_may_need_bidi(
+    slice: &[Child<'_>],
+    block_bidi_active: bool,
+    stylesheet: &Stylesheet,
+) -> bool {
+    if block_bidi_active || stylesheet.has_bidi_properties() {
+        return true;
+    }
+    slice.iter().any(|child| match child {
+        Child::Text(_, value) => text_may_need_bidi(value),
+        Child::Element(el) => dom_subtree_may_need_bidi(*el, 0),
+    })
+}
+
+fn block_auto_direction(node: Subject<'_>) -> u8 {
+    fn walk(doc: &Document, id: NodeId, root: bool, depth: usize) -> Option<u8> {
+        if depth > 64 {
+            return None;
+        }
+        for &child in doc.children(id) {
+            match doc.kind(child) {
+                Some(NodeKind::Text(text)) => {
+                    if let Some(level) = first_strong_direction(text) {
+                        return Some(level);
+                    }
+                }
+                Some(NodeKind::Element(el)) => {
+                    if matches!(el.name.as_str(), "bdi" | "script" | "style" | "textarea") {
+                        continue;
+                    }
+                    if !root && el.attr("dir").is_some() {
+                        continue;
+                    }
+                    if let Some(level) = walk(doc, child, false, depth + 1) {
+                        return Some(level);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+    walk(node.document, node.node, true, 0).unwrap_or(0)
+}
+
+#[derive(Clone, Copy)]
+struct BidiScope {
+    open: [Option<char>; 2],
+    close: [Option<char>; 2],
+    isolate_like: bool,
+}
+
+impl BidiScope {
+    fn for_inline(bidi: UnicodeBidi, rtl: bool, auto_dir: bool) -> Self {
+        match bidi {
+            UnicodeBidi::Normal => Self {
+                open: [None, None],
+                close: [None, None],
+                isolate_like: false,
+            },
+            UnicodeBidi::Embed => Self {
+                open: [Some(if rtl { '\u{202B}' } else { '\u{202A}' }), None],
+                close: [Some('\u{202C}'), None],
+                isolate_like: false,
+            },
+            UnicodeBidi::Isolate => Self {
+                open: [
+                    Some(if auto_dir {
+                        '\u{2068}'
+                    } else if rtl {
+                        '\u{2067}'
+                    } else {
+                        '\u{2066}'
+                    }),
+                    None,
+                ],
+                close: [Some('\u{2069}'), None],
+                isolate_like: true,
+            },
+            UnicodeBidi::BidiOverride => Self {
+                open: [Some(if rtl { '\u{202E}' } else { '\u{202D}' }), None],
+                close: [Some('\u{202C}'), None],
+                isolate_like: false,
+            },
+            UnicodeBidi::IsolateOverride => Self {
+                open: [
+                    Some('\u{2068}'),
+                    Some(if rtl { '\u{202E}' } else { '\u{202D}' }),
+                ],
+                close: [Some('\u{202C}'), Some('\u{2069}')],
+                isolate_like: true,
+            },
+            UnicodeBidi::Plaintext => Self {
+                open: [Some('\u{2068}'), None],
+                close: [Some('\u{2069}'), None],
+                isolate_like: true,
+            },
+        }
+    }
+}
+
+enum EdgeLevelRef {
+    Char(usize),
+    FirstContent(usize, usize),
+    LastContent(usize, usize),
+}
+
+struct BidiBuilder {
+    para_base: Option<u8>,
+    block_override: Option<char>,
+    chars: Vec<char>,
+    is_content: Vec<bool>,
+    text_entries: Vec<(usize, usize, usize, usize)>,
+    atomic_entries: Vec<(usize, usize)>,
+    edge_entries: Vec<(usize, EdgeLevelRef)>,
+    control_stack: Vec<BidiScope>,
+    paragraphs: Vec<u8>,
+    text_levels: Vec<Vec<u8>>,
+    atomic_levels: Vec<u8>,
+    edge_levels: Vec<u8>,
+}
+
+impl BidiBuilder {
+    fn new(para_base: Option<u8>, block_override: Option<char>) -> Self {
+        let mut builder = Self {
+            para_base,
+            block_override,
+            chars: Vec::new(),
+            is_content: Vec::new(),
+            text_entries: Vec::new(),
+            atomic_entries: Vec::new(),
+            edge_entries: Vec::new(),
+            control_stack: Vec::new(),
+            paragraphs: Vec::new(),
+            text_levels: Vec::new(),
+            atomic_levels: Vec::new(),
+            edge_levels: Vec::new(),
+        };
+        builder.begin_paragraph();
+        builder
+    }
+
+    fn push_control(&mut self, ch: char) -> usize {
+        let pos = self.chars.len();
+        self.chars.push(ch);
+        self.is_content.push(false);
+        pos
+    }
+
+    fn push_content(&mut self, ch: char) -> usize {
+        let pos = self.chars.len();
+        self.chars.push(ch);
+        self.is_content.push(true);
+        pos
+    }
+
+    fn begin_paragraph(&mut self) {
+        if let Some(ch) = self.block_override {
+            self.push_control(ch);
+        }
+        let active: Vec<BidiScope> = self.control_stack.clone();
+        for scope in active {
+            for ch in scope.open.into_iter().flatten() {
+                self.push_control(ch);
+            }
+        }
+    }
+
+    fn finish_paragraph(&mut self) {
+        let active: Vec<BidiScope> = self.control_stack.clone();
+        for scope in active.into_iter().rev() {
+            for ch in scope.close.into_iter().flatten() {
+                self.push_control(ch);
+            }
+        }
+        if self.block_override.is_some() {
+            self.push_control('\u{202C}');
+        }
+        let (base, levels) = resolve_levels_chars(&self.chars, self.para_base);
+        self.paragraphs.push(base);
+        for &(slot, utf16_start, char_pos, utf16_len) in &self.text_entries {
+            let level = levels.get(char_pos).copied().unwrap_or(base);
+            let target = &mut self.text_levels[slot];
+            let end = (utf16_start + utf16_len).min(target.len());
+            target[utf16_start..end].fill(level);
+        }
+        for &(slot, char_pos) in &self.atomic_entries {
+            self.atomic_levels[slot] = levels.get(char_pos).copied().unwrap_or(base);
+        }
+        for (slot, edge_ref) in self.edge_entries.drain(..) {
+            let level = match edge_ref {
+                EdgeLevelRef::Char(pos) => levels.get(pos).copied().unwrap_or(base),
+                EdgeLevelRef::FirstContent(start, end) => {
+                    let end = end.min(levels.len());
+                    (start..end)
+                        .find(|&idx| self.is_content[idx])
+                        .or_else(|| (start < end).then_some(start))
+                        .map_or(base, |idx| levels[idx])
+                }
+                EdgeLevelRef::LastContent(start, end) => {
+                    let end = end.min(levels.len());
+                    (start..end)
+                        .rev()
+                        .find(|&idx| self.is_content[idx])
+                        .or_else(|| (end > start).then_some(end - 1))
+                        .map_or(base, |idx| levels[idx])
+                }
+            };
+            self.edge_levels[slot] = level;
+        }
+        self.chars.clear();
+        self.is_content.clear();
+        self.text_entries.clear();
+        self.atomic_entries.clear();
+    }
+
+    fn paragraph_break(&mut self) {
+        self.finish_paragraph();
+        self.begin_paragraph();
+    }
+
+    fn push_text(&mut self, value: &str, space_collapse: SpaceCollapse) {
+        let slot = self.text_levels.len();
+        let utf16_total = value.encode_utf16().count();
+        self.text_levels.push(vec![0; utf16_total]);
+        let keep_breaks = space_collapse != SpaceCollapse::Collapse;
+        let mut utf16_offset = 0;
+        for ch in value.chars() {
+            let ulen = ch.len_utf16();
+            if keep_breaks && ch == '\n' {
+                let pos = self.push_control('\n');
+                self.text_entries.push((slot, utf16_offset, pos, ulen));
+                self.paragraph_break();
+            } else {
+                // collapsed newlines and tabs act as spaces rather than bidi paragraph breaks
+                let mapped = if !keep_breaks && matches!(ch, '\n' | '\r' | '\t' | '\x0C') {
+                    ' '
+                } else {
+                    ch
+                };
+                let pos = self.push_content(mapped);
+                self.text_entries.push((slot, utf16_offset, pos, ulen));
+            }
+            utf16_offset += ulen;
+        }
+    }
+
+    fn push_atomic(&mut self) {
+        let slot = self.atomic_levels.len();
+        self.atomic_levels.push(0);
+        let pos = self.push_content('\u{FFFC}');
+        self.atomic_entries.push((slot, pos));
+    }
+
+    fn visit_inline(
+        &mut self,
+        node: Subject<'_>,
+        parent: &ParentStyle,
+        stylesheet: &Stylesheet,
+        style_state: &StyleState,
+        depth: usize,
+    ) {
+        if node.name() == "br" {
+            self.paragraph_break();
+            return;
+        }
+        let style = stylesheet.style_for_rc(node.style_context(parent, style_state));
+        if style.display == Display::None {
+            return;
+        }
+        if style.float != Float::None && !style.position.is_out_of_flow() {
+            return;
+        }
+        if matches!(
+            style.display,
+            Display::InlineBlock | Display::InlineFlex | Display::InlineGrid | Display::InlineTable
+        ) || node.replaced()
+        {
+            self.push_atomic();
+            return;
+        }
+        let font_size = style
+            .font_size
+            .resolve(parent.font_size, parent.font_size)
+            .unwrap_or(parent.font_size)
+            .max(0.0);
+        let child_parent = parent.child(&style, font_size, style.opacity * parent.opacity);
+        let auto_dir = inline_dir_auto(node, style.rtl, parent.text.rtl);
+        let scope = BidiScope::for_inline(style.unicode_bidi, style.rtl, auto_dir);
+
+        let open_slot = self.edge_levels.len();
+        self.edge_levels.push(0);
+        let open_para = self.paragraphs.len();
+        let mut first_open_pos = None;
+        for ch in scope.open.into_iter().flatten() {
+            let pos = self.push_control(ch);
+            if first_open_pos.is_none() {
+                first_open_pos = Some(pos);
+            }
+        }
+        let content_start = self.chars.len();
+        let open_entry_idx = if scope.isolate_like
+            && let Some(pos) = first_open_pos
+        {
+            self.edge_entries.push((open_slot, EdgeLevelRef::Char(pos)));
+            None
+        } else {
+            let idx = self.edge_entries.len();
+            self.edge_entries.push((
+                open_slot,
+                EdgeLevelRef::FirstContent(content_start, content_start),
+            ));
+            Some(idx)
+        };
+        if scope.open[0].is_some() {
+            self.control_stack.push(scope);
+        }
+
+        if depth < 64 {
+            let generated = node.generated_content(stylesheet, style_state);
+            for child in node.children(&generated, stylesheet, &child_parent, style_state) {
+                match child {
+                    Child::Text(_, value) => self.push_text(value, style.space_collapse),
+                    Child::Element(child) => {
+                        self.visit_inline(child, &child_parent, stylesheet, style_state, depth + 1);
+                    }
+                }
+            }
+        }
+
+        let content_end = self.chars.len();
+        if let Some(idx) = open_entry_idx
+            && self.paragraphs.len() == open_para
+            && idx < self.edge_entries.len()
+        {
+            self.edge_entries[idx].1 = EdgeLevelRef::FirstContent(content_start, content_end);
+        }
+        if scope.open[0].is_some() {
+            self.control_stack.pop();
+        }
+        let mut last_close_pos = None;
+        for ch in scope.close.into_iter().flatten() {
+            last_close_pos = Some(self.push_control(ch));
+        }
+        let close_slot = self.edge_levels.len();
+        self.edge_levels.push(0);
+        if scope.isolate_like
+            && let Some(pos) = last_close_pos
+        {
+            self.edge_entries
+                .push((close_slot, EdgeLevelRef::Char(pos)));
+        } else {
+            let start = if self.paragraphs.len() == open_para {
+                content_start
+            } else {
+                0
+            };
+            self.edge_entries
+                .push((close_slot, EdgeLevelRef::LastContent(start, content_end)));
+        }
+    }
+
+    fn finish(mut self) -> ParagraphBidi {
+        self.finish_paragraph();
+        ParagraphBidi {
+            paragraphs: self.paragraphs,
+            paragraph_cursor: 0,
+            text_levels: self.text_levels,
+            text_cursor: 0,
+            atomic_levels: self.atomic_levels,
+            atomic_cursor: 0,
+            edge_levels: self.edge_levels,
+            edge_cursor: 0,
+        }
+    }
+}
+
+fn attach_paragraph_bidi(
+    line: &mut InlineLine,
+    slice: &[Child<'_>],
+    block_node: Subject<'_>,
+    block_style: &Style,
+    parent: &ParentStyle,
+    stylesheet: &Stylesheet,
+    style_state: &StyleState,
+) {
+    let para_base = match block_style.unicode_bidi {
+        UnicodeBidi::Plaintext => None,
+        _ if element_dir_auto(block_node) && !block_style.rtl => {
+            Some(block_auto_direction(block_node))
+        }
+        _ => Some(u8::from(block_style.rtl)),
+    };
+    let block_override = match block_style.unicode_bidi {
+        UnicodeBidi::BidiOverride | UnicodeBidi::IsolateOverride => Some(if block_style.rtl {
+            '\u{202E}'
+        } else {
+            '\u{202D}'
+        }),
+        _ => None,
+    };
+    let mut builder = BidiBuilder::new(para_base, block_override);
+    for &child in slice {
+        match child {
+            Child::Text(_, value) => builder.push_text(value, block_style.space_collapse),
+            Child::Element(el) => {
+                let child_style = stylesheet.style_for_rc(el.style_context(parent, style_state));
+                if child_style.display == Display::None
+                    || child_style.position.is_out_of_flow()
+                    || child_style.float != Float::None
+                {
+                    continue;
+                }
+                if !child_style.display.is_inline_level() {
+                    break;
+                }
+                builder.visit_inline(el, parent, stylesheet, style_state, 0);
+            }
+        }
+    }
+    let bidi = builder.finish();
+    line.rtl = bidi.current_base() == 1;
+    line.trailing_space_level = bidi.current_base();
+    line.bidi = Some(bidi);
+}
+
+fn attach_text_pieces_bidi(
+    line: &mut InlineLine,
+    pieces: &[(Option<NodeId>, &str)],
+    space_collapse: SpaceCollapse,
+    rtl: bool,
+) {
+    let mut builder = BidiBuilder::new(Some(u8::from(rtl)), None);
+    for &(_, value) in pieces {
+        builder.push_text(value, space_collapse);
+    }
+    let bidi = builder.finish();
+    line.rtl = bidi.current_base() == 1;
+    line.trailing_space_level = bidi.current_base();
+    line.bidi = Some(bidi);
+}
+
 fn append_inline_element(
     input: InlineElementInput<'_>,
     text: &mut Vec<TextRun>,
@@ -17583,6 +19640,7 @@ fn append_inline_element(
                 input.context.align,
             );
         }
+        line.advance_bidi_paragraph();
         return;
     }
     let style = input
@@ -17660,8 +19718,12 @@ fn append_inline_element(
     });
     line.push_edge(decoration, true, margin.left + border.left + padding.left);
     let generated = node.generated_content(stylesheet, style_state);
-    for child in node.children(&generated, stylesheet, &child_parent, style_state) {
-        match child {
+    node.for_each_child(
+        &generated,
+        stylesheet,
+        &child_parent,
+        style_state,
+        |child| match child {
             Child::Text(text_node, value) => {
                 let source = InlineSource {
                     node: text_node,
@@ -17683,8 +19745,8 @@ fn append_inline_element(
                 text,
                 line,
             ),
-        }
-    }
+        },
+    );
     line.push_edge(
         decoration,
         false,
@@ -17713,8 +19775,11 @@ fn append_inline_text(
         leading: half_leading(context.line_height, context.text.family, context.font_size),
     };
     placer.space = placer.measure(" ");
-    // right-to-left text, or any text in a right-to-left paragraph, resolves its levels
-    if line.rtl || value.chars().any(|character| u32::from(character) >= 0x590) {
+    if let Some(levels) = line.bidi.as_mut().and_then(ParagraphBidi::take_text_levels) {
+        if line.rtl || levels.iter().any(|level| *level > 0) {
+            placer.levels = Some(levels);
+        }
+    } else if line.rtl || value.chars().any(|character| u32::from(character) >= 0x590) {
         let (_, levels) = resolve_levels(value, Some(u8::from(line.rtl)));
         if levels.iter().any(|level| *level > 0) {
             placer.levels = Some(levels_by_utf16(value, &levels));
@@ -17813,6 +19878,7 @@ impl TextPlacer {
             line.height = 0.0;
             line.fit_to_floats(self.context.content_x, self.context.content_width);
         }
+        line.advance_bidi_paragraph();
     }
 
     // white space collapses to single spaces between words; under pre-line, line feeds stay
@@ -17834,6 +19900,13 @@ impl TextPlacer {
                     pending_space = false;
                 } else {
                     pending_space = true;
+                    if let Some(levels) = &self.levels {
+                        let rel = units.saturating_sub(self.source.offset);
+                        line.trailing_space_level = levels
+                            .get(rel + spaces.len().saturating_sub(1))
+                            .copied()
+                            .unwrap_or(line.base_level());
+                    }
                 }
                 units += spaces.len();
                 rest = &rest[space_end..];
@@ -17870,12 +19943,13 @@ impl TextPlacer {
         let spaces_break = self.context.text.space_collapse == SpaceCollapse::BreakSpaces;
         let wrap = self.context.text.wrap;
         let mut units = self.source.offset;
-        for (index, segment) in value.split('\n').enumerate() {
+        for (index, raw_segment) in value.split('\n').enumerate() {
             if index > 0 {
                 self.forced_break(text, line);
                 units += 1;
             }
-            let segment = segment.strip_suffix('\r').unwrap_or(segment);
+            let had_cr = raw_segment.ends_with('\r');
+            let segment = raw_segment.strip_suffix('\r').unwrap_or(raw_segment);
             let mut rest = segment;
             let mut after_space = false;
             while !rest.is_empty() {
@@ -17920,6 +19994,9 @@ impl TextPlacer {
                 }
                 after_space = false;
                 rest = &rest[word_end..];
+            }
+            if had_cr {
+                units += 1;
             }
         }
         line.trailing_space = false;
@@ -18001,14 +20078,76 @@ impl TextPlacer {
             // the space that broke the line is not drawn at the start of the next
             space_width = 0.0;
         }
-        if space_width > 0.0
-            && after_opening
-            && let Some(previous) = line.text_before_edges()
-        {
-            previous.text.push(' ');
-            previous.width += space_width;
-            line.used += space_width;
-            space_width = 0.0;
+        if space_width > 0.0 && after_opening {
+            let space_level = self.space_level_at(offset, line);
+            let same_level = line.text_before_edges().map(|previous| {
+                if self.levels.is_none() || previous.level == space_level {
+                    previous.text.push(' ');
+                    previous.width += space_width;
+                    (true, None)
+                } else {
+                    (
+                        false,
+                        Some((
+                            previous.font,
+                            previous.font_stack,
+                            previous.font_size,
+                            previous.letter_spacing,
+                            previous.line_height,
+                            previous.leading,
+                            previous.baseline,
+                            previous.shift,
+                        )),
+                    )
+                }
+            });
+            if let Some((merged, split_props)) = same_level {
+                if merged {
+                    line.used += space_width;
+                } else if let Some((
+                    prev_font,
+                    prev_stack,
+                    prev_size,
+                    prev_spacing,
+                    prev_lh,
+                    prev_leading,
+                    prev_baseline,
+                    prev_shift,
+                )) = split_props
+                {
+                    let insert_at = line
+                        .fragments
+                        .iter()
+                        .rposition(|f| f.edge.is_none())
+                        .map_or(line.fragments.len(), |i| i + 1);
+                    line.used += space_width;
+                    line.fragments.insert(
+                        insert_at,
+                        InlineFragment {
+                            text: " ".to_string(),
+                            width: space_width,
+                            font_size: prev_size,
+                            letter_spacing: prev_spacing,
+                            font_stack: prev_stack,
+                            color: Color::transparent(),
+                            font: prev_font,
+                            node: None,
+                            node_offset: 0,
+                            source_len: 0,
+                            rtl: false,
+                            decoration: Default::default(),
+                            line_height: prev_lh,
+                            atomic: None,
+                            edge: None,
+                            level: space_level,
+                            leading: prev_leading,
+                            baseline: prev_baseline,
+                            shift: prev_shift,
+                        },
+                    );
+                }
+                space_width = 0.0;
+            }
         }
         let source_len = source_text.encode_utf16().count();
         // a word too wide for any line breaks between its characters when overflow-wrap allows
@@ -18018,7 +20157,8 @@ impl TextPlacer {
             && word.chars().nth(1).is_some()
         {
             if space_width > 0.0 {
-                self.push(" ".to_string(), space_width, offset, 0, line);
+                let space_level = self.space_level_at(offset, line);
+                self.push_at_level(" ".to_string(), space_width, offset, 0, space_level, line);
             }
             let mut piece = String::new();
             let mut piece_offset = offset;
@@ -18030,8 +20170,8 @@ impl TextPlacer {
                 {
                     let width = self.measure(&piece);
                     let length = piece.encode_utf16().count();
-                    self.push(
-                        std::mem::take(&mut piece),
+                    self.push_segmented(
+                        &std::mem::take(&mut piece),
                         width,
                         piece_offset,
                         length,
@@ -18045,8 +20185,16 @@ impl TextPlacer {
             if !piece.is_empty() {
                 let width = self.measure(&piece);
                 let length = piece.encode_utf16().count();
-                self.push(piece, width, piece_offset, length, line);
+                self.push_segmented(&piece, width, piece_offset, length, line);
             }
+            return;
+        }
+        if self.levels.is_some() {
+            if space_width > 0.0 {
+                let space_level = self.space_level_at(offset, line);
+                self.push_at_level(" ".to_string(), space_width, offset, 0, space_level, line);
+            }
+            self.push_segmented(word, word_width, offset, source_len, line);
             return;
         }
         let shown = if space_width > 0.0 {
@@ -18060,6 +20208,89 @@ impl TextPlacer {
             word_width
         };
         self.push(shown, width, offset, source_len, line);
+    }
+
+    fn space_level_at(&self, offset: usize, line: &InlineLine) -> u8 {
+        self.levels.as_ref().map_or(line.base_level(), |levels| {
+            let rel = offset.saturating_sub(self.source.offset);
+            if rel > 0 {
+                levels.get(rel - 1).copied().unwrap_or(line.base_level())
+            } else {
+                line.trailing_space_level
+            }
+        })
+    }
+
+    // splits a word across bidi level changes so mixed runs reorder inside a single word
+    fn push_segmented(
+        &self,
+        word: &str,
+        word_width: f32,
+        offset: usize,
+        source_len: usize,
+        line: &mut InlineLine,
+    ) {
+        let Some(levels) = &self.levels else {
+            self.push(word.to_string(), word_width, offset, source_len, line);
+            return;
+        };
+        let rel = offset.saturating_sub(self.source.offset);
+        let fallback = line.base_level();
+        let mut chars = word.char_indices();
+        let Some((first_byte, first_ch)) = chars.next() else {
+            return;
+        };
+        let mut run_byte_start = first_byte;
+        let mut run_utf16_start = 0usize;
+        let mut run_utf16_len = first_ch.len_utf16();
+        let mut run_level = levels.get(rel).copied().unwrap_or(fallback);
+        let mut utf16_pos = run_utf16_len;
+        let mut split = false;
+        for (byte_idx, ch) in chars {
+            let lvl = levels.get(rel + utf16_pos).copied().unwrap_or(fallback);
+            let ulen = ch.len_utf16();
+            if lvl != run_level {
+                split = true;
+                let sub = &word[run_byte_start..byte_idx];
+                let width = self.measure(sub);
+                self.push_at_level(
+                    sub.to_string(),
+                    width,
+                    offset + run_utf16_start,
+                    run_utf16_len,
+                    run_level,
+                    line,
+                );
+                run_byte_start = byte_idx;
+                run_utf16_start = utf16_pos;
+                run_utf16_len = ulen;
+                run_level = lvl;
+            } else {
+                run_utf16_len += ulen;
+            }
+            utf16_pos += ulen;
+        }
+        if !split {
+            self.push_at_level(
+                word.to_string(),
+                word_width,
+                offset,
+                source_len,
+                run_level,
+                line,
+            );
+        } else {
+            let sub = &word[run_byte_start..];
+            let width = self.measure(sub);
+            self.push_at_level(
+                sub.to_string(),
+                width,
+                offset + run_utf16_start,
+                run_utf16_len,
+                run_level,
+                line,
+            );
+        }
     }
 
     fn push(
@@ -18076,6 +20307,18 @@ impl TextPlacer {
                 .copied()
                 .unwrap_or(line.base_level())
         });
+        self.push_at_level(shown, width, offset, source_len, level, line);
+    }
+
+    fn push_at_level(
+        &self,
+        shown: String,
+        width: f32,
+        offset: usize,
+        source_len: usize,
+        level: u8,
+        line: &mut InlineLine,
+    ) {
         line.used += width;
         line.height = line.height.max(self.context.line_height);
         let (color, decoration) = self.context.glyph_paint();
@@ -18148,6 +20391,7 @@ fn append_atomic(
                 containing_width: context.content_width,
                 own_width: true,
                 definite: true,
+                pre_style: None,
             })
             .min(context.content_width)
         } else {
@@ -18212,10 +20456,17 @@ fn append_atomic(
             None => measure_text(" ", context.text.family, context.font_size, font, 0.0),
         };
         if !line.overflows(line.used + space + outer_width, context.content_width) {
-            if let Some(previous) = line.text_before_edges() {
+            if line.bidi.is_none()
+                && let Some(previous) = line.text_before_edges()
+            {
                 previous.text.push(' ');
                 previous.width += space;
             } else {
+                let space_level = if line.bidi.is_some() {
+                    line.trailing_space_level
+                } else {
+                    line.base_level()
+                };
                 line.fragments.push(InlineFragment {
                     text: " ".to_string(),
                     width: space,
@@ -18232,7 +20483,7 @@ fn append_atomic(
                     line_height: context.line_height,
                     atomic: None,
                     edge: None,
-                    level: line.base_level(),
+                    level: space_level,
                     leading: half_leading(
                         context.line_height,
                         context.text.family,
@@ -18303,6 +20554,7 @@ fn append_atomic(
         (outer_height, baseline),
         (font_size, line_height),
     );
+    let atomic_level = line.take_atomic_level();
     line.used += outer_width;
     line.height = line.height.max(outer_height);
     line.trailing_space = false;
@@ -18322,7 +20574,7 @@ fn append_atomic(
         line_height: outer_height,
         atomic: Some(Box::new(laid_out)),
         edge: None,
-        level: line.base_level(),
+        level: atomic_level,
         leading: 0.0,
         baseline,
         shift,
@@ -18357,7 +20609,14 @@ fn flush_line(
     };
     let mut x = content_x + line.left + offset;
     let line_start = x;
-    let (mut above, mut below) = line.strut;
+    let (mut above, mut below) = match line.strut {
+        LineStrut::Resolved(a, b) => (a, b),
+        LineStrut::Pending(lh, family, fs) => {
+            let (a, b) = line_extent(lh, family, fs);
+            line.strut = LineStrut::Resolved(a, b);
+            (a, b)
+        }
+    };
     let mut pinned = 0.0_f32;
     for fragment in line
         .fragments
@@ -18375,20 +20634,21 @@ fn flush_line(
     let height = (above + below).max(pinned);
     let baseline_y = line.y + above;
     let mut active = line.open_inlines.clone();
-    let mut starts = HashMap::default();
-    let mut ends = HashMap::default();
+    let mut open_edges: HashMap<usize, (f32, f32)> = HashMap::default();
+    let mut close_edges: HashMap<usize, (f32, f32)> = HashMap::default();
     let mut fragments = std::mem::take(&mut line.fragments);
     if line.rtl || fragments.iter().any(|fragment| fragment.level > 0) {
         fragments = visual_fragments(fragments, line.base_level());
     }
     for fragment in fragments {
         if let Some((decoration, opening)) = fragment.edge {
-            let margin = line.decorations[decoration].margin;
             if opening {
-                starts.insert(decoration, x + margin.left);
-                active.push(decoration);
+                open_edges.insert(decoration, (x, x + fragment.width));
             } else {
-                ends.insert(decoration, x + fragment.width - margin.right);
+                close_edges.insert(decoration, (x, x + fragment.width));
+            }
+            if !active.contains(&decoration) {
+                active.push(decoration);
             }
             x += fragment.width;
             continue;
@@ -18427,15 +20687,36 @@ fn flush_line(
         x += fragment.width;
     }
     for &decoration in &active {
-        let start = starts.get(&decoration).copied().unwrap_or(line_start);
-        let end = ends.get(&decoration).copied().unwrap_or(x);
+        let margin = line.decorations[decoration].margin;
+        let (start, end, first, last) =
+            match (open_edges.get(&decoration), close_edges.get(&decoration)) {
+                (Some(&(open_x, open_end)), Some(&(close_x, close_end))) => {
+                    if open_x <= close_x {
+                        (open_x + margin.left, close_end - margin.right, true, true)
+                    } else {
+                        (close_x + margin.left, open_end - margin.right, true, true)
+                    }
+                }
+                (Some(&(open_x, open_end)), None) => {
+                    if line.rtl {
+                        (line_start, open_end - margin.right, false, true)
+                    } else {
+                        (open_x + margin.left, x, true, false)
+                    }
+                }
+                (None, Some(&(close_x, close_end))) => {
+                    if line.rtl {
+                        (close_x + margin.left, x, true, false)
+                    } else {
+                        (line_start, close_end - margin.right, false, true)
+                    }
+                }
+                (None, None) => (line_start, x, false, false),
+            };
         let fragment = inline_fragment_box(
             &line.decorations[decoration],
             (start, end),
-            (
-                starts.contains_key(&decoration),
-                ends.contains_key(&decoration),
-            ),
+            (first, last),
             {
                 let decoration = &line.decorations[decoration];
                 baseline_y
@@ -18448,7 +20729,7 @@ fn flush_line(
     }
     line.open_inlines = active
         .into_iter()
-        .filter(|decoration| !ends.contains_key(decoration))
+        .filter(|decoration| !close_edges.contains_key(decoration))
         .collect();
     line.y += height.max(0.0);
     line.used = 0.0;
@@ -18636,13 +20917,14 @@ fn bullet_marker(
 // L2 of the bidi algorithm over a line's fragments: runs reverse by level, and right-to-left
 // text reads backwards, with mirrored brackets
 fn visual_fragments(fragments: Vec<InlineFragment>, base: u8) -> Vec<InlineFragment> {
-    // trailing spaces go back to the paragraph level, as L1 asks
+    // trailing spaces and flanking edges go back to the paragraph level, as l1 asks
     let mut levels = fragments
         .iter()
         .map(|fragment| fragment.level)
         .collect::<Vec<_>>();
     for (index, fragment) in fragments.iter().enumerate().rev() {
-        if fragment.atomic.is_none() && fragment.text.trim().is_empty() {
+        if fragment.edge.is_some() || (fragment.atomic.is_none() && fragment.text.trim().is_empty())
+        {
             levels[index] = base;
         } else {
             break;
@@ -18654,14 +20936,14 @@ fn visual_fragments(fragments: Vec<InlineFragment>, base: u8) -> Vec<InlineFragm
         .into_iter()
         .filter_map(|index| {
             let mut fragment = slots[index].take()?;
-            if levels[index] % 2 == 1 && fragment.atomic.is_none() {
+            if levels[index] % 2 == 1 && fragment.atomic.is_none() && fragment.edge.is_none() {
                 if crate::font::active_fonts().is_builtin() {
                     fragment.text = reversed_for_display(&fragment.text);
                 } else {
                     // shaping needs logical order, so the run is drawn backwards instead; in a
-                    // left-to-right paragraph the space joining it to the text before stays on
-                    // the left
+                    // left-to-right paragraph a leading space glued onto a word stays on the left
                     if base.is_multiple_of(2)
+                        && fragment.text.len() > 1
                         && let Some(rest) = fragment.text.strip_prefix(' ')
                     {
                         fragment.text = format!("{rest} ");
@@ -18807,6 +21089,7 @@ fn place_float(input: InlineElementInput<'_>, style: &Style, line: &mut InlineLi
                     containing_width: content_width,
                     own_width: true,
                     definite: true,
+                    pre_style: None,
                 },
                 minimum,
             )
@@ -18917,7 +21200,81 @@ fn resolve_margins(edges: Edges, containing_width: f32, font_size: f32) -> Resol
     }
 }
 
-// two adjoining vertical margins: the largest positive plus the most negative
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct MarginCollapse {
+    pos: f32,
+    neg: f32,
+}
+
+impl MarginCollapse {
+    #[inline]
+    fn of(margin: f32) -> Self {
+        Self {
+            pos: margin.max(0.0),
+            neg: margin.min(0.0),
+        }
+    }
+
+    #[inline]
+    fn from_total_and_neg(total: f32, neg: f32) -> Self {
+        let neg = neg.min(total).min(0.0);
+        Self {
+            pos: (total - neg).max(0.0),
+            neg,
+        }
+    }
+
+    #[inline]
+    fn join(self, other: Self) -> Self {
+        Self {
+            pos: self.pos.max(other.pos),
+            neg: self.neg.min(other.neg),
+        }
+    }
+
+    #[inline]
+    fn total(self) -> f32 {
+        self.pos + self.neg
+    }
+}
+
+impl LayoutBox {
+    #[inline]
+    fn row_baseline(&self) -> Option<f32> {
+        match self.flow_meta {
+            BoxFlowMeta::RowBaseline(offset) => Some(offset),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn is_self_collapsing(&self) -> bool {
+        matches!(self.flow_meta, BoxFlowMeta::SelfCollapsing(_))
+    }
+
+    #[inline]
+    fn bottom_collapse(&self) -> MarginCollapse {
+        let neg = match self.flow_meta {
+            BoxFlowMeta::BottomMarginNeg(neg) | BoxFlowMeta::SelfCollapsing(neg) => neg,
+            _ => 0.0,
+        };
+        MarginCollapse::from_total_and_neg(self.margin.bottom, neg)
+    }
+}
+
+struct LeadingScan {
+    margin: MarginCollapse,
+    any: bool,
+    all_self_collapsing: bool,
+    had_in_flow_block: bool,
+}
+
+struct FlowTopInfo {
+    top: MarginCollapse,
+    through: MarginCollapse,
+    self_collapsing: bool,
+}
+
 // whether a block is of a kind that lets its children's margins through its edges; its
 // border, padding and height decide the rest
 fn margins_pass_through(node: Subject<'_>, style: &Style) -> bool {
@@ -18927,48 +21284,66 @@ fn margins_pass_through(node: Subject<'_>, style: &Style) -> bool {
         && node.document.document_element() != Some(node.node)
         && node.document.shadow_root(node.node).is_none()
         && node.svg_root().is_none()
-        && !matches!(node.name(), "textarea" | "select" | "canvas" | "video")
+        && !matches!(
+            node.name(),
+            "textarea"
+                | "select"
+                | "canvas"
+                | "video"
+                | "input"
+                | "button"
+                | "img"
+                | "iframe"
+                | "progress"
+                | "meter"
+                | "audio"
+                | "embed"
+                | "object"
+        )
 }
 
-// the first child whose top margin reaches a block's top edge, and that margin as it shows
-// there: collapsed with whatever reaches the child's own top edge in turn
-fn leading_margin(
+// walks leading in-flow block children whose top margins reach this block's top edge,
+// continuing past self-collapsing empty blocks
+fn scan_leading_children(
     node: Subject<'_>,
     style: &Style,
     font_size: f32,
     width: f32,
+    containing_height: Option<f32>,
     styles: (&Stylesheet, &StyleState),
-) -> Option<(NodeId, f32)> {
+) -> LeadingScan {
     let (stylesheet, style_state) = styles;
-    if !margins_pass_through(node, style)
-        || used_border(style).top != 0.0
-        || style
-            .padding
-            .top
-            .resolve(width, font_size)
-            .unwrap_or(0.0)
-            .max(0.0)
-            != 0.0
-        || node.generated_content(stylesheet, style_state)[0].is_some()
-    {
-        return None;
-    }
-    let parent = ParentStyle {
-        font_size,
-        color: style.color,
-        weight: style.font_weight,
-        text: SharedText::of(&inherited_text(style)),
-        opacity: 1.0,
-    };
-    for &child in node.document.children(node.node) {
-        match node.document.kind(child) {
-            Some(crate::dom::NodeKind::Text(text)) if text.trim().is_empty() => continue,
+    let raw = node.document.children(node.node);
+    let mut margin = MarginCollapse::default();
+    let mut any = false;
+    let mut all_self_collapsing = true;
+    let mut had_in_flow_block = false;
+    let mut parent: Option<ParentStyle> = None;
+    for &child_id in raw {
+        match node.document.kind(child_id) {
+            Some(crate::dom::NodeKind::Text(text))
+                if text.is_empty()
+                    || (style.space_collapse == SpaceCollapse::Collapse
+                        && text.trim().is_empty()) =>
+            {
+                continue;
+            }
             Some(crate::dom::NodeKind::Element(_)) => {}
-            Some(crate::dom::NodeKind::Text(_)) => return None,
+            Some(crate::dom::NodeKind::Text(_)) => {
+                all_self_collapsing = false;
+                break;
+            }
             _ => continue,
         }
-        let child = Subject::new(node.document, child);
-        let child_style = stylesheet.style_for(child.style_context(&parent, style_state));
+        let parent = parent.get_or_insert_with(|| ParentStyle {
+            font_size,
+            color: style.color,
+            weight: style.font_weight,
+            text: SharedText::of(&inherited_text(style)),
+            opacity: 1.0,
+        });
+        let child = Subject::new(node.document, child_id);
+        let child_style = stylesheet.style_for_rc(child.style_context(parent, style_state));
         if child_style.display == Display::None
             || child_style.position.is_out_of_flow()
             || child_style.float != Float::None
@@ -18977,34 +21352,137 @@ fn leading_margin(
         }
         // text on a line of its own, or a child moved clear of floats, keeps the margins apart
         if child_style.display.is_inline_level() || child_style.clear != Clear::None {
-            return None;
+            all_self_collapsing = false;
+            break;
         }
+        had_in_flow_block = true;
         let child_font_size = child_style
             .font_size
             .resolve(font_size, font_size)
             .unwrap_or(font_size)
             .max(0.0);
-        return Some((
-            child.node,
-            flow_top_margin(child, &child_style, child_font_size, width, styles),
-        ));
+        let info = flow_top_info(
+            child,
+            &child_style,
+            child_font_size,
+            width,
+            containing_height,
+            styles,
+        );
+        if info.self_collapsing {
+            margin = if any {
+                margin.join(info.through)
+            } else {
+                info.through
+            };
+            any = true;
+        } else {
+            margin = if any { margin.join(info.top) } else { info.top };
+            any = true;
+            all_self_collapsing = false;
+            break;
+        }
     }
-    None
+    LeadingScan {
+        margin,
+        any,
+        all_self_collapsing,
+        had_in_flow_block,
+    }
 }
 
-// the top margin a block child shows to what lies above it: its own, collapsed with the
-// margins that reach its top edge from inside
-fn flow_top_margin(
+// the top margin a block child shows above it and whether margins collapse through it
+fn flow_top_info(
     node: Subject<'_>,
     style: &Style,
     font_size: f32,
     width: f32,
+    containing_height: Option<f32>,
     styles: (&Stylesheet, &StyleState),
-) -> f32 {
-    let own = style.margin.top.resolve(width, font_size).unwrap_or(0.0);
-    match leading_margin(node, style, font_size, width, styles) {
-        Some((_, inner)) => collapse_margins(own, inner),
-        None => own,
+) -> FlowTopInfo {
+    let (stylesheet, style_state) = styles;
+    let own_top = style.margin.top.resolve(width, font_size).unwrap_or(0.0);
+    let own_top_collapse = MarginCollapse::of(own_top);
+    let border = used_border(style);
+    let padding_top = style
+        .padding
+        .top
+        .resolve(width, font_size)
+        .unwrap_or(0.0)
+        .max(0.0);
+    if !margins_pass_through(node, style) || border.top != 0.0 || padding_top != 0.0 {
+        return FlowTopInfo {
+            top: own_top_collapse,
+            through: own_top_collapse,
+            self_collapsing: false,
+        };
+    }
+    let generated = node.generated_content(stylesheet, style_state);
+    if generated[0].is_some() {
+        return FlowTopInfo {
+            top: own_top_collapse,
+            through: own_top_collapse,
+            self_collapsing: false,
+        };
+    }
+    let padding_bottom = style
+        .padding
+        .bottom
+        .resolve(width, font_size)
+        .unwrap_or(0.0)
+        .max(0.0);
+    let vertical_inner = border.top + border.bottom + padding_top + padding_bottom;
+    let inner_height = |size: f32| {
+        if style.box_sizing == crate::css::BoxSizing::BorderBox {
+            (size - vertical_inner).max(0.0)
+        } else {
+            size
+        }
+    };
+    let min_height = resolve_height(style.min_height, containing_height, font_size)
+        .map(inner_height)
+        .unwrap_or(0.0);
+    let unclamped_height =
+        resolve_height(style.height, containing_height, font_size).map(inner_height);
+    let max_height = resolve_height(style.max_height, containing_height, font_size)
+        .map(inner_height)
+        .unwrap_or(f32::INFINITY);
+    let child_containing_height =
+        unclamped_height.map(|height| height.min(max_height).max(min_height));
+    let scan = scan_leading_children(
+        node,
+        style,
+        font_size,
+        width,
+        child_containing_height,
+        styles,
+    );
+    let top = if scan.any {
+        own_top_collapse.join(scan.margin)
+    } else {
+        own_top_collapse
+    };
+    let self_collapsing = scan.all_self_collapsing
+        && border.bottom == 0.0
+        && padding_bottom == 0.0
+        && style.aspect_ratio.is_none()
+        && min_height == 0.0
+        && generated[1].is_none()
+        && if scan.had_in_flow_block {
+            unclamped_height.is_none()
+        } else {
+            unclamped_height.is_none_or(|h| h == 0.0)
+        };
+    let through = if self_collapsing {
+        let own_bottom = style.margin.bottom.resolve(width, font_size).unwrap_or(0.0);
+        top.join(MarginCollapse::of(own_bottom))
+    } else {
+        top
+    };
+    FlowTopInfo {
+        top,
+        through,
+        self_collapsing,
     }
 }
 
@@ -19323,6 +21801,9 @@ fn measure_text(
     font: FontStyle,
     letter_spacing: f32,
 ) -> f32 {
+    if text.is_empty() {
+        return 0.0;
+    }
     let _profile = crate::profile::scope("layout: measure text");
     let fonts = crate::font::active_fonts();
     if fonts.is_builtin() {
@@ -19548,7 +22029,7 @@ impl LayoutBox {
             svg,
             scrollbar,
             stable_gutter,
-            row_baseline: _,
+            flow_meta: _,
             margin: _,
             child_shift: _,
             has_child_shift: _,
@@ -22513,12 +24994,14 @@ mod tests {
             left: 0.0,
             right: 0.0,
             band: 1.0,
-            strut: (0.0, 0.0),
+            strut: LineStrut::Resolved(0.0, 0.0),
             floats: None,
             decorations: Vec::new(),
             open_inlines: Vec::new(),
             trailing_space: false,
+            trailing_space_level: 0,
             rtl: false,
+            bidi: None,
             ellipsis: false,
             fragments: Vec::new(),
             placed: Vec::new(),

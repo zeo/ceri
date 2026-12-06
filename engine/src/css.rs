@@ -738,6 +738,31 @@ impl TextOrientation {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum UnicodeBidi {
+    #[default]
+    Normal,
+    Embed,
+    Isolate,
+    BidiOverride,
+    IsolateOverride,
+    Plaintext,
+}
+
+impl UnicodeBidi {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "normal" => Some(Self::Normal),
+            "embed" => Some(Self::Embed),
+            "isolate" => Some(Self::Isolate),
+            "bidi-override" => Some(Self::BidiOverride),
+            "isolate-override" => Some(Self::IsolateOverride),
+            "plaintext" => Some(Self::Plaintext),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Float {
     None,
@@ -4364,6 +4389,7 @@ pub(crate) struct Style {
     pub overflow_wrap: OverflowWrap,
     // direction: rtl
     pub rtl: bool,
+    pub unicode_bidi: UnicodeBidi,
     pub writing_mode: WritingMode,
     pub text_orientation: TextOrientation,
     // font-style italic or oblique
@@ -4612,6 +4638,7 @@ impl Style {
             word_break: parent_text.word_break,
             overflow_wrap: parent_text.overflow_wrap,
             rtl: parent_text.rtl,
+            unicode_bidi: UnicodeBidi::Normal,
             writing_mode: parent_text.writing_mode,
             text_orientation: parent_text.text_orientation,
             italic: parent_text.italic,
@@ -4723,6 +4750,7 @@ pub struct Stylesheet {
     has_container_queries: bool,
     has_auto_content_visibility: bool,
     has_logical_properties: bool,
+    has_bidi_properties: bool,
     has_generated_content: bool,
     has_css_counters: bool,
     // a number no differently parsed sheet has
@@ -5166,6 +5194,7 @@ struct BucketSet {
     root_only: Vec<SelectorEntry>,
     universal: Vec<SelectorEntry>,
     class_bloom: u64,
+    attr_bloom: u64,
 }
 
 impl BucketSet {
@@ -5184,7 +5213,7 @@ impl BucketSet {
         {
             return true;
         }
-        if !self.by_attr.is_empty() && !subject.attrs.is_empty() {
+        if (subject.attr_bloom() & self.attr_bloom) != 0 {
             if self.by_attr.len() <= subject.attrs.len() {
                 return self.by_attr.keys().any(|name| subject.attr(name).is_some());
             }
@@ -5231,7 +5260,7 @@ impl BucketSet {
                 }
             }
         }
-        if !self.by_attr.is_empty() && !subject.attrs.is_empty() {
+        if (subject.attr_bloom() & self.attr_bloom) != 0 {
             if self.by_attr.len() <= subject.attrs.len() {
                 for (name, bucket) in &self.by_attr {
                     if subject.attr(name).is_some() && bucket.iter().any(|&entry| check(entry)) {
@@ -5295,7 +5324,7 @@ impl BucketSet {
                 }
             }
         }
-        if !self.by_attr.is_empty() && !subject.attrs.is_empty() {
+        if (subject.attr_bloom() & self.attr_bloom) != 0 {
             if self.by_attr.len() <= subject.attrs.len() {
                 for (name, bucket) in &self.by_attr {
                     if subject.attr(name).is_some() {
@@ -5403,11 +5432,9 @@ impl RuleIndex {
                 } else if let Some(attribute) = subject.attributes.first() {
                     let (AttributeSelector::Exists(name) | AttributeSelector::Match { name, .. }) =
                         attribute;
-                    target
-                        .by_attr
-                        .entry(name.to_ascii_lowercase())
-                        .or_default()
-                        .push(entry);
+                    let lower = name.to_ascii_lowercase();
+                    target.attr_bloom |= crate::dom::attr_bloom_mask(&lower);
+                    target.by_attr.entry(lower).or_default().push(entry);
                 } else if subject
                     .pseudo_classes
                     .iter()
@@ -6202,6 +6229,11 @@ impl Stylesheet {
                     || map_logical_pair(p, WritingMode::HorizontalTb, false).is_some()
             })
         });
+        let has_bidi_properties = rules.iter().any(|rule| {
+            rule.declarations.iter().any(|declaration| {
+                matches!(declaration.property.as_str(), "direction" | "unicode-bidi")
+            })
+        });
         let has_css_counters = rules_use_css_counters(&rules);
         let styled_pseudo = styled_pseudo_elements(&rules);
         Ok(Self {
@@ -6229,6 +6261,7 @@ impl Stylesheet {
             has_container_queries,
             has_auto_content_visibility,
             has_logical_properties,
+            has_bidi_properties,
             has_generated_content,
             has_css_counters,
             shadow_sheets: RefCell::default(),
@@ -6313,6 +6346,11 @@ impl Stylesheet {
                     || map_logical_pair(p, WritingMode::HorizontalTb, false).is_some()
             })
         });
+        let has_bidi_properties = rules.iter().any(|rule| {
+            rule.declarations.iter().any(|declaration| {
+                matches!(declaration.property.as_str(), "direction" | "unicode-bidi")
+            })
+        });
         let has_css_counters = rules_use_css_counters(&rules);
         let styled_pseudo = styled_pseudo_elements(&rules);
         (
@@ -6341,6 +6379,7 @@ impl Stylesheet {
                 has_container_queries,
                 has_auto_content_visibility,
                 has_logical_properties,
+                has_bidi_properties,
                 has_generated_content,
                 has_css_counters,
                 shadow_sheets: RefCell::default(),
@@ -6357,6 +6396,10 @@ impl Stylesheet {
 
     pub(crate) fn has_css_counters(&self) -> bool {
         self.has_css_counters
+    }
+
+    pub(crate) fn has_bidi_properties(&self) -> bool {
+        self.has_bidi_properties
     }
 
     #[inline]
@@ -7571,31 +7614,32 @@ impl Stylesheet {
     }
 
     pub(crate) fn style_for_rc(&self, context: StyleContext<'_>) -> Rc<Style> {
-        if !STYLE_MEMO.with(|memo| memo.borrow().is_some()) {
-            return Rc::new(self.compute_style(context));
-        }
         let key = (context.node, context.pseudo);
         let environment = layout_environment();
         let zero_font = ZERO_FONT.with(std::cell::Cell::get);
-        let known = STYLE_MEMO.with(|memo| {
-            memo.borrow()
-                .as_ref()?
-                .entries
-                .get(&key)?
-                .iter()
-                .find(|(seen, _, _, _)| {
-                    seen.stylesheet == self
-                        && seen.document == context.document
-                        && seen.state == context.state
-                        && seen.parent.0 == context.parent_font_size
-                        && seen.parent.1 == context.parent_color
-                        && seen.parent.2 == context.parent_weight
-                        && seen.parent.3 == context.parent_text
-                        && seen.environment == environment
-                        && seen.zero_font == zero_font
-                })
-                .map(|(_, style, wake, moving)| (style.clone(), *wake, *moving))
+        let lookup = STYLE_MEMO.with(|memo| {
+            let borrow = memo.borrow();
+            let memo = borrow.as_ref()?;
+            Some(memo.entries.get(&key).and_then(|entries| {
+                entries
+                    .iter()
+                    .find(|(seen, _, _, _)| {
+                        seen.stylesheet == self
+                            && seen.document == context.document
+                            && seen.state == context.state
+                            && seen.parent.0 == context.parent_font_size
+                            && seen.parent.1 == context.parent_color
+                            && seen.parent.2 == context.parent_weight
+                            && seen.parent.3 == context.parent_text
+                            && seen.environment == environment
+                            && seen.zero_font == zero_font
+                    })
+                    .map(|(_, style, wake, moving)| (style.clone(), *wake, *moving))
+            }))
         });
+        let Some(known) = lookup else {
+            return Rc::new(self.compute_style(context));
+        };
         if let Some((style, wake, moving)) = known {
             if let Some(delay) = wake {
                 note_animation_wake(delay);
@@ -14849,6 +14893,7 @@ fn reset_property(style: &mut Style, from: &Style, property: &str) {
         "perspective-origin" => style.perspective_origin = from.perspective_origin,
         "backface-visibility" => style.backface_hidden = from.backface_hidden,
         "text-overflow" => style.text_overflow_ellipsis = from.text_overflow_ellipsis,
+        "unicode-bidi" => style.unicode_bidi = from.unicode_bidi,
         "vertical-align" => style.vertical_align = from.vertical_align,
         _ => {}
     }
@@ -15021,6 +15066,7 @@ const SUPPORTED_PROPERTIES: &[&str] = &[
     "text-anchor",
     "dominant-baseline",
     "direction",
+    "unicode-bidi",
     "word-wrap",
     "overflow-wrap",
     "word-break",
@@ -15606,6 +15652,12 @@ pub(crate) fn supports_declaration(property: &str, value: &str) -> bool {
                 || lower.contains("var(")
                 || TextOrientation::parse(&lower).is_some()
         }
+        "unicode-bidi" => {
+            let lower = value.trim().to_ascii_lowercase();
+            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
+                || lower.contains("var(")
+                || UnicodeBidi::parse(&lower).is_some()
+        }
         "mix-blend-mode" => {
             let lower = value.trim().to_ascii_lowercase();
             CSS_WIDE_KEYWORDS.contains(&lower.as_str())
@@ -15965,8 +16017,11 @@ sub { vertical-align: sub }
 sup { vertical-align: super }
 code, kbd, pre, samp, tt, listing, xmp, plaintext { font-family: monospace }
 pre, listing, xmp, plaintext { white-space: pre }
-[dir="rtl" i] { direction: rtl }
-[dir="ltr" i] { direction: ltr }
+[dir="rtl" i] { direction: rtl; unicode-bidi: isolate }
+[dir="ltr" i] { direction: ltr; unicode-bidi: isolate }
+[dir="auto" i], bdi { unicode-bidi: isolate }
+bdo, bdo[dir] { unicode-bidi: isolate-override }
+textarea[dir="auto" i], pre[dir="auto" i] { unicode-bidi: plaintext }
 textarea { white-space: pre-wrap }
 nobr { white-space: nowrap }
 td[nowrap], th[nowrap] { white-space: nowrap }
@@ -16352,6 +16407,11 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
             "ltr" => style.rtl = false,
             _ => {}
         },
+        "unicode-bidi" => {
+            if let Some(bidi) = UnicodeBidi::parse(value) {
+                style.unicode_bidi = bidi;
+            }
+        }
         "writing-mode" => {
             if let Some(mode) = WritingMode::parse(value) {
                 style.writing_mode = mode;

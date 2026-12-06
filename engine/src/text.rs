@@ -9,12 +9,40 @@ enum Class {
     Other,
 }
 
+fn is_word_mark(character: char) -> bool {
+    let point = character as u32;
+    matches!(
+        point,
+        0x0901..=0x0903
+            | 0x093A..=0x094F
+            | 0x0951..=0x0957
+            | 0x0962..=0x0963
+            | 0x0981..=0x0983
+            | 0x09BC..=0x09CD
+            | 0x09D7
+            | 0x0A01..=0x0A03
+            | 0x0A3C..=0x0A51
+            | 0x0A81..=0x0A83
+            | 0x0ABC..=0x0ACD
+            | 0x0B01..=0x0B03
+            | 0x0B3C..=0x0B4D
+            | 0x0B82..=0x0BCD
+            | 0x0C00..=0x0C04
+            | 0x0C3C..=0x0C4D
+            | 0x0C81..=0x0C83
+            | 0x0CBC..=0x0CCD
+            | 0x0D00..=0x0D03
+            | 0x0D3B..=0x0D4D
+            | 0x200C..=0x200D
+    ) || crate::bidi::bidi_class(character) == crate::bidi::BidiClass::Nsm
+}
+
 fn class_of(character: char) -> Class {
     if character.is_whitespace() {
         Class::Space
     } else if is_ideograph(character) {
         Class::Ideograph
-    } else if character.is_alphanumeric() || character == '_' {
+    } else if character.is_alphanumeric() || character == '_' || is_word_mark(character) {
         Class::Word
     } else {
         Class::Other

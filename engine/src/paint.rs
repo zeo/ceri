@@ -5613,7 +5613,7 @@ fn paint_outline(
 // an overflow clip with rounded corners clips to the padding box's curves as well
 // the rounded padding box a clipping box masks its content to, snapped as its background is
 fn overflow_mask(canvas: &Canvas, layout_box: &LayoutBox, rect: Rect) -> Option<Shape> {
-    let clips = layout_box.overflow.clips();
+    let clips = layout_box.overflow_axes.iter().all(|axis| axis.clips());
     let padding_box =
         Shape::from_rect(canvas.snap_rect(rect), layout_box.radii).inset(layout_box.border.widths);
     (clips && !padding_box.is_square()).then_some(padding_box)
@@ -7970,15 +7970,12 @@ fn paint_context_entry_multi(
     if active.is_empty() {
         return;
     }
-    let masks = entry
-        .clippers
-        .iter()
-        .filter_map(|&(clipper, offset)| {
-            overflow_mask(canvas, clipper, visual_rect_for(clipper, offset))
-        })
-        .collect::<Vec<_>>();
-    for &mask in &masks {
-        canvas.push_mask(mask);
+    let mut pushed_masks = 0usize;
+    for &(clipper, offset) in &entry.clippers {
+        if let Some(mask) = overflow_mask(canvas, clipper, visual_rect_for(clipper, offset)) {
+            canvas.push_mask(mask);
+            pushed_masks += 1;
+        }
     }
     let opaque = canvas.opaque;
     canvas.opaque &= !entry
@@ -8030,7 +8027,7 @@ fn paint_context_entry_multi(
         );
     }
     canvas.opaque = opaque;
-    for _ in &masks {
+    for _ in 0..pushed_masks {
         canvas.pop_mask();
     }
 }
@@ -8795,15 +8792,12 @@ fn paint_context_entry(
             return;
         }
     }
-    let masks = entry
-        .clippers
-        .iter()
-        .filter_map(|&(clipper, offset)| {
-            overflow_mask(canvas, clipper, visual_rect_for(clipper, offset))
-        })
-        .collect::<Vec<_>>();
-    for &mask in &masks {
-        canvas.push_mask(mask);
+    let mut pushed_masks = 0usize;
+    for &(clipper, offset) in &entry.clippers {
+        if let Some(mask) = overflow_mask(canvas, clipper, visual_rect_for(clipper, offset)) {
+            canvas.push_mask(mask);
+            pushed_masks += 1;
+        }
     }
     let opaque = canvas.opaque;
     canvas.opaque &= !entry
@@ -8832,7 +8826,7 @@ fn paint_context_entry(
         );
     }
     canvas.opaque = opaque;
-    for _ in &masks {
+    for _ in 0..pushed_masks {
         canvas.pop_mask();
     }
 }
@@ -12819,7 +12813,7 @@ mod tests {
                 svg: None,
                 scrollbar: Default::default(),
                 stable_gutter: false,
-                row_baseline: None,
+                flow_meta: crate::layout::BoxFlowMeta::None,
                 margin: Default::default(),
                 child_shift: (0.0, 0.0),
                 has_child_shift: false,
@@ -13533,7 +13527,7 @@ mod tests {
                 svg: None,
                 scrollbar: Default::default(),
                 stable_gutter: false,
-                row_baseline: None,
+                flow_meta: crate::layout::BoxFlowMeta::None,
                 margin: Default::default(),
                 child_shift: (0.0, 0.0),
                 has_child_shift: false,
@@ -13709,7 +13703,7 @@ mod tests {
                 svg: None,
                 scrollbar: Default::default(),
                 stable_gutter: false,
-                row_baseline: None,
+                flow_meta: crate::layout::BoxFlowMeta::None,
                 margin: Default::default(),
                 child_shift: (0.0, 0.0),
                 has_child_shift: false,

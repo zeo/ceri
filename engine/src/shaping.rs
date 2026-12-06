@@ -134,7 +134,17 @@ fn feature_lookups(
     scripts: &[&[u8; 4]],
     features: &[Feature],
 ) -> Vec<(u16, Feature)> {
-    let find = || -> Option<Vec<(u16, Feature)>> {
+    feature_lookups_with_script(data, table, scripts, features).1
+}
+
+fn feature_lookups_with_script(
+    data: &[u8],
+    table: usize,
+    scripts: &[&[u8; 4]],
+    features: &[Feature],
+) -> (Option<[u8; 4]>, Vec<(u16, Feature)>) {
+    type ScriptFeatures = ([u8; 4], Vec<(u16, Feature)>);
+    let find = || -> Option<ScriptFeatures> {
         let script_list = table + usize::from(u16_at(data, table + 4)?);
         let feature_list = table + usize::from(u16_at(data, table + 6)?);
         let script_count = usize::from(u16_at(data, script_list)?);
@@ -143,12 +153,15 @@ fn feature_lookups(
             for index in 0..script_count {
                 let record = script_list + 2 + index * 6;
                 if data.get(record..record + 4)? == wanted.as_slice() {
-                    script = Some(script_list + usize::from(u16_at(data, record + 4)?));
+                    script = Some((
+                        **wanted,
+                        script_list + usize::from(u16_at(data, record + 4)?),
+                    ));
                     break 'wanted;
                 }
             }
         }
-        let script = script?;
+        let (matched_tag, script) = script?;
         let default = u16_at(data, script)?;
         if default == 0 {
             return None;
@@ -171,9 +184,12 @@ fn feature_lookups(
         }
         lookups.sort_unstable_by_key(|(index, _)| *index);
         lookups.dedup_by_key(|(index, _)| *index);
-        Some(lookups)
+        Some((matched_tag, lookups))
     };
-    find().unwrap_or_default()
+    match find() {
+        Some((tag, lookups)) => (Some(tag), lookups),
+        None => (None, Vec::new()),
+    }
 }
 
 // a lookup's kind, flag, optional mark filtering set, and subtables (unwrapping extensions)
@@ -404,19 +420,45 @@ fn subtable_coverage_filter(data: &[u8], kind: u16, subtable: usize) -> Coverage
         1..=4 => u16_at(data, subtable + 2)
             .map(|offset| coverage_filter(data, subtable + usize::from(offset)))
             .unwrap_or(CoverageFilter::EMPTY),
+        5 => {
+            let extract = || -> Option<CoverageFilter> {
+                match u16_at(data, subtable)? {
+                    1 | 2 => Some(coverage_filter(
+                        data,
+                        subtable + usize::from(u16_at(data, subtable + 2)?),
+                    )),
+                    3 => {
+                        let glyph_count = usize::from(u16_at(data, subtable + 2)?);
+                        if glyph_count == 0 {
+                            return Some(CoverageFilter::EMPTY);
+                        }
+                        let first_cov = u16_at(data, subtable + 6)?;
+                        Some(coverage_filter(data, subtable + usize::from(first_cov)))
+                    }
+                    _ => Some(CoverageFilter::EMPTY),
+                }
+            };
+            extract().unwrap_or(CoverageFilter::EMPTY)
+        }
         6 => {
             let extract = || -> Option<CoverageFilter> {
-                if u16_at(data, subtable)? != 3 {
-                    return Some(CoverageFilter::EMPTY);
+                match u16_at(data, subtable)? {
+                    1 | 2 => Some(coverage_filter(
+                        data,
+                        subtable + usize::from(u16_at(data, subtable + 2)?),
+                    )),
+                    3 => {
+                        let bt_count = usize::from(u16_at(data, subtable + 2)?);
+                        let input_at = subtable + 4 + bt_count * 2;
+                        let input_count = usize::from(u16_at(data, input_at)?);
+                        if input_count == 0 {
+                            return Some(CoverageFilter::EMPTY);
+                        }
+                        let first_cov = u16_at(data, input_at + 2)?;
+                        Some(coverage_filter(data, subtable + usize::from(first_cov)))
+                    }
+                    _ => Some(CoverageFilter::EMPTY),
                 }
-                let bt_count = usize::from(u16_at(data, subtable + 2)?);
-                let input_at = subtable + 4 + bt_count * 2;
-                let input_count = usize::from(u16_at(data, input_at)?);
-                if input_count == 0 {
-                    return Some(CoverageFilter::EMPTY);
-                }
-                let first_cov = u16_at(data, input_at + 2)?;
-                Some(coverage_filter(data, subtable + usize::from(first_cov)))
             };
             extract().unwrap_or(CoverageFilter::EMPTY)
         }
@@ -440,9 +482,33 @@ enum ScriptHint {
     Hebrew,
     Cyrillic,
     Greek,
+    Devanagari,
+    Bengali,
+    Gurmukhi,
+    Gujarati,
+    Oriya,
+    Tamil,
+    Telugu,
+    Kannada,
+    Malayalam,
 }
 
 impl ScriptHint {
+    fn is_indic(self) -> bool {
+        matches!(
+            self,
+            Self::Devanagari
+                | Self::Bengali
+                | Self::Gurmukhi
+                | Self::Gujarati
+                | Self::Oriya
+                | Self::Tamil
+                | Self::Telugu
+                | Self::Kannada
+                | Self::Malayalam
+        )
+    }
+
     fn detect(characters: &[char]) -> (Self, bool) {
         let mut fallback = Self::Latin;
         for &c in characters {
@@ -452,8 +518,35 @@ impl ScriptHint {
             if joining_type(c).is_some() {
                 return (Self::Arabic, true);
             }
+            let u = u32::from(c);
+            if matches!(u, 0x0900..=0x097F | 0xA8E0..=0xA8FF) {
+                return (Self::Devanagari, false);
+            }
+            if matches!(u, 0x0980..=0x09FF) {
+                return (Self::Bengali, false);
+            }
+            if matches!(u, 0x0A00..=0x0A7F) {
+                return (Self::Gurmukhi, false);
+            }
+            if matches!(u, 0x0A80..=0x0AFF) {
+                return (Self::Gujarati, false);
+            }
+            if matches!(u, 0x0B00..=0x0B7F) {
+                return (Self::Oriya, false);
+            }
+            if matches!(u, 0x0B80..=0x0BFF) {
+                return (Self::Tamil, false);
+            }
+            if matches!(u, 0x0C00..=0x0C7F) {
+                return (Self::Telugu, false);
+            }
+            if matches!(u, 0x0C80..=0x0CFF) {
+                return (Self::Kannada, false);
+            }
+            if matches!(u, 0x0D00..=0x0D7F) {
+                return (Self::Malayalam, false);
+            }
             if fallback == Self::Latin {
-                let u = u32::from(c);
                 if matches!(u, 0x0590..=0x05FF) {
                     fallback = Self::Hebrew;
                 } else if matches!(u, 0x0400..=0x052F) {
@@ -472,6 +565,15 @@ impl ScriptHint {
             Self::Hebrew => &[b"hebr", b"DFLT", b"latn"],
             Self::Cyrillic => &[b"cyrl", b"DFLT", b"latn"],
             Self::Greek => &[b"grek", b"DFLT", b"latn"],
+            Self::Devanagari => &[b"dev2", b"deva", b"DFLT", b"latn"],
+            Self::Bengali => &[b"bng2", b"beng", b"DFLT", b"latn"],
+            Self::Gurmukhi => &[b"gur2", b"guru", b"DFLT", b"latn"],
+            Self::Gujarati => &[b"gjr2", b"gujr", b"DFLT", b"latn"],
+            Self::Oriya => &[b"ory2", b"orya", b"DFLT", b"latn"],
+            Self::Tamil => &[b"tml2", b"taml", b"DFLT", b"latn"],
+            Self::Telugu => &[b"tel2", b"telu", b"DFLT", b"latn"],
+            Self::Kannada => &[b"knd2", b"knda", b"DFLT", b"latn"],
+            Self::Malayalam => &[b"mlm2", b"mlym", b"DFLT", b"latn"],
             Self::Latin => &[b"latn", b"DFLT", b"cyrl", b"grek"],
         }
     }
@@ -668,11 +770,66 @@ fn fill_low_classes(data: &[u8], table: usize, out: &mut [u8; 128]) {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum IndicCat {
+    #[default]
+    Other,
+    Consonant,
+    Ra,
+    Vowel,
+    Nukta,
+    Halant,
+    Matra,
+    Modifier,
+    Zwj,
+    Zwnj,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum IndicPos {
+    #[default]
+    Start,
+    RaToBecomeReph,
+    PreM,
+    PreC,
+    BaseC,
+    AfterMain,
+    BelowC,
+    BelowM,
+    AboveM,
+    PostC,
+    PostM,
+    Smvd,
+}
+
+const MASK_RPHF: u16 = 1 << 0;
+const MASK_HALF: u16 = 1 << 1;
+const MASK_BLWF: u16 = 1 << 2;
+const MASK_PSTF: u16 = 1 << 3;
+const MASK_PREF: u16 = 1 << 4;
+const MASK_ABVF: u16 = 1 << 5;
+
+struct IndicPlan {
+    is_v2: bool,
+    pre_reorder: Vec<CachedGsubLookup>,
+    rphf: Vec<CachedGsubLookup>,
+    rkrf: Vec<CachedGsubLookup>,
+    pref: Vec<CachedGsubLookup>,
+    blwf: Vec<CachedGsubLookup>,
+    abvf: Vec<CachedGsubLookup>,
+    half: Vec<CachedGsubLookup>,
+    pstf: Vec<CachedGsubLookup>,
+    vatu: Vec<CachedGsubLookup>,
+    cjct: Vec<CachedGsubLookup>,
+    post_reorder: Vec<CachedGsubLookup>,
+}
+
 struct ShapingPlan {
     key: PlanKey,
     gdef: CachedGdef,
     gsub: Option<usize>,
     gsub_lookups: Vec<CachedGsubLookup>,
+    indic: Option<IndicPlan>,
     gpos_has_placement: bool,
     legacy_kern: Option<usize>,
     gpos_lookups: Vec<CachedGposLookup>,
@@ -703,6 +860,136 @@ fn gpos_subtable_has_placement(data: &[u8], kind: u16, subtable: usize) -> bool 
             (vf1 & 0x0003 != 0) || (vf2 & 0x0003 != 0)
         }
         _ => false,
+    }
+}
+
+fn compile_gsub_lookups(
+    data: &[u8],
+    gsub_table: usize,
+    scripts: &[&[u8; 4]],
+    features: &[Feature],
+    arabic: bool,
+) -> (Option<[u8; 4]>, Vec<CachedGsubLookup>) {
+    let (matched_script, raw_lookups) =
+        feature_lookups_with_script(data, gsub_table, scripts, features);
+    let mut out = Vec::new();
+    for (lookup, (feature, value)) in raw_lookups {
+        let Some((kind, flag, mark_filter_set, raw_subtables)) =
+            lookup_table_info(data, gsub_table, lookup, 7)
+        else {
+            continue;
+        };
+        if !matches!(kind, 1..=6) {
+            continue;
+        }
+        let wanted_form = if arabic {
+            match &feature {
+                b"isol" => Some(Form::Isolated),
+                b"init" => Some(Form::Initial),
+                b"medi" => Some(Form::Medial),
+                b"fina" => Some(Form::Final),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let mut lookup_filter = CoverageFilter::EMPTY;
+        let mut subtables = Vec::with_capacity(raw_subtables.len());
+        for offset in raw_subtables {
+            let filter = subtable_coverage_filter(data, kind, offset);
+            if filter.is_empty() {
+                continue;
+            }
+            lookup_filter = lookup_filter.union(filter);
+            subtables.push(CachedSubtable { offset, filter });
+        }
+        if !subtables.is_empty() {
+            out.push(CachedGsubLookup {
+                kind,
+                flag,
+                mark_filter_set,
+                wanted_form,
+                value,
+                filter: lookup_filter,
+                subtables,
+            });
+        }
+    }
+    (matched_script, out)
+}
+
+fn indic_stage_features(base: &[[u8; 4]], overrides: &[Feature]) -> Vec<Feature> {
+    let mut out: Vec<Feature> = base.iter().map(|&tag| (tag, 1)).collect();
+    for &(tag, value) in overrides {
+        if let Some(pos) = out.iter().position(|(known, _)| *known == tag) {
+            if value == 0 {
+                out.remove(pos);
+            } else {
+                out[pos].1 = value;
+            }
+        }
+    }
+    out
+}
+
+fn build_indic_plan(
+    data: &[u8],
+    gsub_table: usize,
+    scripts: &[&[u8; 4]],
+    overrides: &[Feature],
+) -> IndicPlan {
+    let stage = |tags: &[[u8; 4]]| {
+        let feats = indic_stage_features(tags, overrides);
+        compile_gsub_lookups(data, gsub_table, scripts, &feats, false)
+    };
+    let (matched_pre, pre_reorder) = stage(&[*b"locl", *b"ccmp", *b"nukt", *b"akhn"]);
+    let (matched_rphf, rphf) = stage(&[*b"rphf"]);
+    let (_, rkrf) = stage(&[*b"rkrf"]);
+    let (_, pref) = stage(&[*b"pref"]);
+    let (_, blwf) = stage(&[*b"blwf"]);
+    let (_, abvf) = stage(&[*b"abvf"]);
+    let (_, half) = stage(&[*b"half"]);
+    let (_, pstf) = stage(&[*b"pstf"]);
+    let (_, vatu) = stage(&[*b"vatu"]);
+    let (_, cjct) = stage(&[*b"cjct"]);
+
+    const BASIC_TAGS: &[[u8; 4]] = &[
+        *b"locl", *b"ccmp", *b"nukt", *b"akhn", *b"rphf", *b"rkrf", *b"pref", *b"blwf", *b"abvf",
+        *b"half", *b"pstf", *b"vatu", *b"cjct",
+    ];
+    let mut post_feats = indic_stage_features(
+        &[
+            *b"init", *b"pres", *b"abvs", *b"blws", *b"psts", *b"haln", *b"calt", *b"clig",
+            *b"rlig", *b"liga",
+        ],
+        overrides,
+    );
+    for &(tag, value) in overrides {
+        if value != 0
+            && !BASIC_TAGS.contains(&tag)
+            && !post_feats.iter().any(|(known, _)| *known == tag)
+        {
+            post_feats.push((tag, value));
+        }
+    }
+    let (matched_post, post_reorder) =
+        compile_gsub_lookups(data, gsub_table, scripts, &post_feats, false);
+    let matched_script = matched_pre.or(matched_rphf).or(matched_post);
+    // indic v2 script tags end with '2' (dev2, bng2, etc); default to v2 if script is dflt
+    let is_v2 = matched_script.is_none_or(|tag| tag[3] == b'2' || &tag == b"DFLT");
+    IndicPlan {
+        is_v2,
+        pre_reorder,
+        rphf,
+        rkrf,
+        pref,
+        blwf,
+        abvf,
+        half,
+        pstf,
+        vatu,
+        cjct,
+        post_reorder,
     }
 }
 
@@ -760,48 +1047,25 @@ fn build_shaping_plan(
     let has_kern_feature = gpos_features.iter().any(|(tag, _)| tag == b"kern");
     let scripts = script.tags();
 
-    let mut gsub_lookups = Vec::new();
-    if let Some(gsub_table) = gsub {
-        for (lookup, (feature, value)) in feature_lookups(data, gsub_table, scripts, &gsub_features)
-        {
-            let Some((kind, flag, mark_filter_set, raw_subtables)) =
-                lookup_table_info(data, gsub_table, lookup, 7)
-            else {
-                continue;
-            };
-            if !matches!(kind, 1..=4 | 6) {
-                continue;
-            }
-            let wanted_form = match &feature {
-                b"isol" => Some(Form::Isolated),
-                b"init" => Some(Form::Initial),
-                b"medi" => Some(Form::Medial),
-                b"fina" => Some(Form::Final),
-                _ => None,
-            };
-            let mut lookup_filter = CoverageFilter::EMPTY;
-            let mut subtables = Vec::with_capacity(raw_subtables.len());
-            for offset in raw_subtables {
-                let filter = subtable_coverage_filter(data, kind, offset);
-                if filter.is_empty() {
-                    continue;
-                }
-                lookup_filter = lookup_filter.union(filter);
-                subtables.push(CachedSubtable { offset, filter });
-            }
-            if !subtables.is_empty() {
-                gsub_lookups.push(CachedGsubLookup {
-                    kind,
-                    flag,
-                    mark_filter_set,
-                    wanted_form,
-                    value,
-                    filter: lookup_filter,
-                    subtables,
-                });
-            }
+    let (gsub_lookups, indic) = if let Some(gsub_table) = gsub {
+        if script.is_indic() {
+            (
+                Vec::new(),
+                Some(build_indic_plan(data, gsub_table, scripts, overrides)),
+            )
+        } else {
+            let (_, lookups) = compile_gsub_lookups(
+                data,
+                gsub_table,
+                scripts,
+                &gsub_features,
+                script == ScriptHint::Arabic,
+            );
+            (lookups, None)
         }
-    }
+    } else {
+        (Vec::new(), None)
+    };
 
     let mut gpos_has_kern_lookups = false;
     let mut gpos_has_placement = false;
@@ -867,6 +1131,7 @@ fn build_shaping_plan(
         gdef,
         gsub,
         gsub_lookups,
+        indic,
         gpos_has_placement,
         legacy_kern,
         gpos_lookups,
@@ -881,6 +1146,7 @@ fn build_shaping_plan(
     plan
 }
 
+#[derive(Clone, Copy)]
 struct Glyph {
     id: u16,
     cluster: usize,
@@ -889,6 +1155,9 @@ struct Glyph {
     lig_id: u16,
     lig_comp: u16,
     lig_components: u16,
+    indic_cat: IndicCat,
+    indic_pos: IndicPos,
+    indic_mask: u16,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -902,13 +1171,14 @@ struct GlyphPos {
 struct GlyphOffsetEntry {
     data_ptr: usize,
     data_len: usize,
+    sfnt_head: [u8; 64],
     overrides: Vec<Feature>,
     glyphs: Vec<u16>,
     // (x_offset_ltr, x_offset_rtl, y_offset) in font units
     offsets: Rc<[(f32, f32, f32)]>,
 }
 
-const MAX_GLYPH_OFFSET_ENTRIES: usize = 256;
+const MAX_GLYPH_OFFSET_ENTRIES: usize = 512;
 
 thread_local! {
     static ANY_GLYPH_OFFSETS: Cell<bool> = const { Cell::new(false) };
@@ -924,6 +1194,7 @@ fn cache_glyph_offsets(data: &[u8], overrides: &[Feature], shaped: &[ShapedGlyph
     ANY_GLYPH_OFFSETS.with(|flag| flag.set(true));
     let data_ptr = data.as_ptr() as usize;
     let data_len = data.len();
+    let sfnt_head = head_bytes::<64>(data, 0);
     let glyphs: Vec<u16> = shaped.iter().map(|g| g.glyph).collect();
     let offsets: Rc<[(f32, f32, f32)]> = shaped
         .iter()
@@ -935,6 +1206,7 @@ fn cache_glyph_offsets(data: &[u8], overrides: &[Feature], shaped: &[ShapedGlyph
         if let Some(existing) = table.iter_mut().find(|e| {
             e.data_ptr == data_ptr
                 && e.data_len == data_len
+                && e.sfnt_head == sfnt_head
                 && e.glyphs == glyphs
                 && e.overrides.as_slice() == overrides
         }) {
@@ -947,6 +1219,7 @@ fn cache_glyph_offsets(data: &[u8], overrides: &[Feature], shaped: &[ShapedGlyph
         table.push(GlyphOffsetEntry {
             data_ptr,
             data_len,
+            sfnt_head,
             overrides: overrides.to_vec(),
             glyphs,
             offsets,
@@ -968,10 +1241,12 @@ pub(crate) fn lookup_glyph_offsets(
     let data = face.data();
     let data_ptr = data.as_ptr() as usize;
     let data_len = data.len();
+    let sfnt_head = head_bytes::<64>(data, 0);
     if let Some(cached) = GLYPH_OFFSETS.with(|table| {
         table.borrow().iter().find_map(|e| {
             (e.data_ptr == data_ptr
                 && e.data_len == data_len
+                && e.sfnt_head == sfnt_head
                 && e.glyphs.as_slice() == glyph_ids
                 && e.overrides.as_slice() == overrides)
                 .then(|| Rc::clone(&e.offsets))
@@ -985,12 +1260,18 @@ pub(crate) fn lookup_glyph_offsets(
         );
     }
     // fallback if evicted from cache: recompute gpos placement over the already-shaped glyphs
-    let script = if rtl {
+    let primary_script = if rtl {
         ScriptHint::Arabic
     } else {
         ScriptHint::Latin
     };
-    let plan = build_shaping_plan(face, script, overrides);
+    let mut plan = build_shaping_plan(face, primary_script, overrides);
+    if !plan.gpos_has_placement && !rtl {
+        let dev = build_shaping_plan(face, ScriptHint::Devanagari, overrides);
+        if dev.gpos_has_placement {
+            plan = dev;
+        }
+    }
     if !plan.gpos_has_placement {
         return None;
     }
@@ -1005,6 +1286,9 @@ pub(crate) fn lookup_glyph_offsets(
             lig_id: 0,
             lig_comp: 0,
             lig_components: 0,
+            indic_cat: IndicCat::Other,
+            indic_pos: IndicPos::Start,
+            indic_mask: 0,
         })
         .collect();
     let mut shaped: Vec<ShapedGlyph> = glyph_ids
@@ -1066,6 +1350,9 @@ impl<'a> Shaper<'a> {
                 lig_id: 0,
                 lig_comp: 0,
                 lig_components: 0,
+                indic_cat: IndicCat::Other,
+                indic_pos: IndicPos::Start,
+                indic_mask: 0,
             })
             .collect::<Vec<_>>();
         let (script, arabic) = ScriptHint::detect(characters);
@@ -1074,32 +1361,50 @@ impl<'a> Shaper<'a> {
         }
         let plan = build_shaping_plan(self.face, script, overrides);
         let mut next_lig_id = 1_u16;
-        let mut run_set = if plan.gsub.is_some() && !plan.gsub_lookups.is_empty() {
-            Some(RunGlyphSet::from_glyphs(self.data, &plan.gdef, &glyphs))
-        } else {
-            None
-        };
-        if let Some(gsub) = plan.gsub {
-            for lookup in &plan.gsub_lookups {
-                let current_set = run_set.expect("initialized when gsub lookups present");
-                if !lookup.filter.may_overlap(current_set) {
-                    continue;
-                }
-                if self.substitute_cached(
+        let run_set = if let Some(indic) = &plan.indic {
+            if let Some(gsub) = plan.gsub {
+                self.shape_indic(
                     gsub,
                     &plan.gdef,
-                    lookup,
-                    current_set,
+                    indic,
+                    characters,
                     &mut glyphs,
                     &mut next_lig_id,
-                ) {
-                    run_set = Some(RunGlyphSet::from_glyphs(self.data, &plan.gdef, &glyphs));
-                }
-                if glyphs.len() > MAX_SHAPED_GLYPHS {
-                    break;
+                );
+            } else {
+                reorder_indic_plain(characters, &mut glyphs);
+            }
+            Some(RunGlyphSet::from_glyphs(self.data, &plan.gdef, &glyphs))
+        } else {
+            let mut run_set = if plan.gsub.is_some() && !plan.gsub_lookups.is_empty() {
+                Some(RunGlyphSet::from_glyphs(self.data, &plan.gdef, &glyphs))
+            } else {
+                None
+            };
+            if let Some(gsub) = plan.gsub {
+                for lookup in &plan.gsub_lookups {
+                    let current_set = run_set.expect("initialized when gsub lookups present");
+                    if !lookup.filter.may_overlap(current_set) {
+                        continue;
+                    }
+                    if self.substitute_cached(
+                        gsub,
+                        &plan.gdef,
+                        lookup,
+                        current_set,
+                        0,
+                        &mut glyphs,
+                        &mut next_lig_id,
+                    ) {
+                        run_set = Some(RunGlyphSet::from_glyphs(self.data, &plan.gdef, &glyphs));
+                    }
+                    if glyphs.len() > MAX_SHAPED_GLYPHS {
+                        break;
+                    }
                 }
             }
-        }
+            run_set
+        };
         let mut shaped = glyphs
             .iter()
             .map(|glyph| ShapedGlyph {
@@ -1122,12 +1427,14 @@ impl<'a> Shaper<'a> {
         shaped
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn substitute_cached(
         &self,
         gsub: usize,
         gdef: &CachedGdef,
         lookup: &CachedGsubLookup,
         run_set: RunGlyphSet,
+        required_mask: u16,
         glyphs: &mut Vec<Glyph>,
         next_lig_id: &mut u16,
     ) -> bool {
@@ -1138,6 +1445,7 @@ impl<'a> Shaper<'a> {
         while index < glyphs.len() {
             let g = glyphs[index].id;
             if !lookup.filter.may_contain(g)
+                || (required_mask != 0 && glyphs[index].indic_mask & required_mask == 0)
                 || lookup
                     .wanted_form
                     .is_some_and(|form| glyphs[index].form != form)
@@ -1161,6 +1469,7 @@ impl<'a> Shaper<'a> {
                         lookup.value,
                     ),
                     can_skip,
+                    required_mask,
                     sub.offset,
                     glyphs,
                     index,
@@ -1188,6 +1497,7 @@ impl<'a> Shaper<'a> {
         gdef: &CachedGdef,
         (kind, flag, mark_filter_set, value): (u16, u16, Option<u16>, u32),
         can_skip: bool,
+        required_mask: u16,
         subtable: usize,
         glyphs: &mut Vec<Glyph>,
         index: usize,
@@ -1217,17 +1527,19 @@ impl<'a> Shaper<'a> {
                 )?;
                 let sequence = subtable + usize::from(u16_at(data, subtable + 6 + covered * 2)?);
                 let count = usize::from(u16_at(data, sequence)?);
-                let cluster = glyphs[index].cluster;
-                let form = glyphs[index].form;
+                let orig = glyphs[index];
                 let replacement = (0..count)
                     .map(|position| {
                         u16_at(data, sequence + 2 + position * 2).map(|id| Glyph {
                             id,
-                            cluster,
-                            form,
+                            cluster: orig.cluster,
+                            form: orig.form,
                             lig_id: 0,
                             lig_comp: 0,
                             lig_components: 0,
+                            indic_cat: orig.indic_cat,
+                            indic_pos: orig.indic_pos,
+                            indic_mask: orig.indic_mask,
                         })
                     })
                     .collect::<Option<Vec<_>>>()?;
@@ -1279,6 +1591,7 @@ impl<'a> Shaper<'a> {
                             }
                         }
                         if next >= glyphs.len()
+                            || (required_mask != 0 && glyphs[next].indic_mask & required_mask == 0)
                             || Some(glyphs[next].id) != u16_at(data, table + 2 + component * 2)
                         {
                             matched = false;
@@ -1330,91 +1643,968 @@ impl<'a> Shaper<'a> {
                 }
                 None
             }
-            6 => self.chained_context(gsub, gdef, value, subtable, glyphs, index, next_lig_id),
+            5 => self.context_subst(
+                gsub,
+                gdef,
+                (flag, mark_filter_set, value),
+                can_skip,
+                required_mask,
+                subtable,
+                glyphs,
+                index,
+                next_lig_id,
+            ),
+            6 => self.chained_context(
+                gsub,
+                gdef,
+                (flag, mark_filter_set, value),
+                can_skip,
+                required_mask,
+                subtable,
+                glyphs,
+                index,
+                next_lig_id,
+            ),
             _ => None,
         }
     }
 
-    // chained context format 3: coverage tables for the backtrack, input and lookahead, then
-    // nested lookups at input positions
     #[allow(clippy::too_many_arguments)]
-    fn chained_context(
+    fn collect_input_positions(
+        &self,
+        gdef: &CachedGdef,
+        flag: u16,
+        mark_filter_set: Option<u16>,
+        can_skip: bool,
+        required_mask: u16,
+        glyphs: &[Glyph],
+        index: usize,
+        count: usize,
+    ) -> Option<Vec<usize>> {
+        if count == 0 || index >= glyphs.len() {
+            return None;
+        }
+        let mut positions = Vec::with_capacity(count);
+        positions.push(index);
+        let mut cur = index + 1;
+        for _ in 1..count {
+            if can_skip {
+                while cur < glyphs.len()
+                    && gdef.skipped(self.data, flag, mark_filter_set, glyphs[cur].id)
+                {
+                    cur += 1;
+                }
+            }
+            if cur >= glyphs.len()
+                || (required_mask != 0 && glyphs[cur].indic_mask & required_mask == 0)
+            {
+                return None;
+            }
+            positions.push(cur);
+            cur += 1;
+        }
+        Some(positions)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_backtrack_positions(
+        &self,
+        gdef: &CachedGdef,
+        flag: u16,
+        mark_filter_set: Option<u16>,
+        can_skip: bool,
+        glyphs: &[Glyph],
+        index: usize,
+        count: usize,
+    ) -> Option<Vec<usize>> {
+        let mut positions = Vec::with_capacity(count);
+        let mut cur = index;
+        for _ in 0..count {
+            if cur == 0 {
+                return None;
+            }
+            cur -= 1;
+            if can_skip {
+                while gdef.skipped(self.data, flag, mark_filter_set, glyphs[cur].id) {
+                    if cur == 0 {
+                        return None;
+                    }
+                    cur -= 1;
+                }
+            }
+            positions.push(cur);
+        }
+        Some(positions)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_lookahead_positions(
+        &self,
+        gdef: &CachedGdef,
+        flag: u16,
+        mark_filter_set: Option<u16>,
+        can_skip: bool,
+        glyphs: &[Glyph],
+        after: usize,
+        count: usize,
+    ) -> Option<Vec<usize>> {
+        let mut positions = Vec::with_capacity(count);
+        let mut cur = after + 1;
+        for _ in 0..count {
+            if can_skip {
+                while cur < glyphs.len()
+                    && gdef.skipped(self.data, flag, mark_filter_set, glyphs[cur].id)
+                {
+                    cur += 1;
+                }
+            }
+            if cur >= glyphs.len() {
+                return None;
+            }
+            positions.push(cur);
+            cur += 1;
+        }
+        Some(positions)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_seq_lookups(
         &self,
         gsub: usize,
         gdef: &CachedGdef,
         value: u32,
+        records_at: usize,
+        record_count: usize,
+        mut input_positions: Vec<usize>,
+        glyphs: &mut Vec<Glyph>,
+        next_lig_id: &mut u16,
+    ) -> usize {
+        let data = self.data;
+        let start = input_positions[0];
+        let mut end = *input_positions.last().unwrap_or(&start) + 1;
+        for record in 0..record_count {
+            let Some(seq_idx) = u16_at(data, records_at + record * 4).map(usize::from) else {
+                break;
+            };
+            let Some(lookup) = u16_at(data, records_at + 2 + record * 4) else {
+                break;
+            };
+            let Some(&target_pos) = input_positions.get(seq_idx) else {
+                continue;
+            };
+            if target_pos >= glyphs.len() {
+                continue;
+            }
+            if let Some((kind, flag, mark_filter_set, subtables)) =
+                lookup_table_info(data, gsub, lookup, 7)
+            {
+                // nested contexts are not followed further
+                if matches!(kind, 5 | 6) {
+                    continue;
+                }
+                let before_len = glyphs.len();
+                for nested in subtables {
+                    if self
+                        .apply_substitution(
+                            gsub,
+                            gdef,
+                            (kind, flag, mark_filter_set, value),
+                            flag & 0xFF1E != 0,
+                            0,
+                            nested,
+                            glyphs,
+                            target_pos,
+                            next_lig_id,
+                        )
+                        .is_some()
+                    {
+                        let delta = glyphs.len() as isize - before_len as isize;
+                        if delta != 0 {
+                            for pos in &mut input_positions {
+                                if *pos > target_pos {
+                                    *pos = (*pos as isize + delta).max(0) as usize;
+                                }
+                            }
+                            end = (end as isize + delta).max(start as isize + 1) as usize;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        end.saturating_sub(start).max(1)
+    }
+
+    // contextual substitution (gsub type 5): formats 1 (glyph), 2 (class), and 3 (coverage)
+    #[allow(clippy::too_many_arguments)]
+    fn context_subst(
+        &self,
+        gsub: usize,
+        gdef: &CachedGdef,
+        (flag, mark_filter_set, value): (u16, Option<u16>, u32),
+        can_skip: bool,
+        required_mask: u16,
         subtable: usize,
         glyphs: &mut Vec<Glyph>,
         index: usize,
         next_lig_id: &mut u16,
     ) -> Option<usize> {
         let data = self.data;
-        if u16_at(data, subtable)? != 3 {
-            return None;
-        }
-        let mut at = subtable + 2;
-        let mut read_range = || -> Option<(usize, usize)> {
-            let count = usize::from(u16_at(data, at)?);
-            let offsets = at + 2;
-            let next = offsets.checked_add(count * 2)?;
-            if next > data.len() {
-                return None;
-            }
-            at = next;
-            Some((offsets, count))
-        };
-        let (backtrack_at, backtrack_len) = read_range()?;
-        let (input_at, input_len) = read_range()?;
-        let (lookahead_at, lookahead_len) = read_range()?;
-        if input_len == 0
-            || index + input_len > glyphs.len()
-            || index < backtrack_len
-            || index + input_len + lookahead_len > glyphs.len()
-        {
-            return None;
-        }
-        let matches = |offsets: usize, offset: usize, position: usize| {
-            u16_at(data, offsets + offset * 2).is_some_and(|table| {
-                coverage(data, subtable + usize::from(table), glyphs[position].id).is_some()
-            })
-        };
-        if !(0..input_len).all(|offset| matches(input_at, offset, index + offset))
-            || !(0..backtrack_len).all(|offset| matches(backtrack_at, offset, index - 1 - offset))
-            || !(0..lookahead_len)
-                .all(|offset| matches(lookahead_at, offset, index + input_len + offset))
-        {
-            return None;
-        }
-        let count = usize::from(u16_at(data, at)?);
-        for record in 0..count {
-            let position = usize::from(u16_at(data, at + 2 + record * 4)?);
-            let lookup = u16_at(data, at + 4 + record * 4)?;
-            if let Some((kind, flag, mark_filter_set, subtables)) =
-                lookup_table_info(data, gsub, lookup, 7)
-            {
-                for nested in subtables {
-                    // nested contexts are not followed further
-                    if kind != 6
-                        && index + position < glyphs.len()
-                        && self
-                            .apply_substitution(
-                                gsub,
-                                gdef,
-                                (kind, flag, mark_filter_set, value),
-                                flag & 0xFF1E != 0,
-                                nested,
-                                glyphs,
-                                index + position,
-                                next_lig_id,
-                            )
-                            .is_some()
-                    {
-                        break;
+        let glyph = glyphs[index].id;
+        match u16_at(data, subtable)? {
+            1 => {
+                let cov_idx = coverage(
+                    data,
+                    subtable + usize::from(u16_at(data, subtable + 2)?),
+                    glyph,
+                )?;
+                let set_count = usize::from(u16_at(data, subtable + 4)?);
+                if cov_idx >= set_count {
+                    return None;
+                }
+                let set_off = u16_at(data, subtable + 6 + cov_idx * 2)?;
+                if set_off == 0 {
+                    return None;
+                }
+                let set = subtable + usize::from(set_off);
+                let rule_count = usize::from(u16_at(data, set)?);
+                for r in 0..rule_count {
+                    let rule = set + usize::from(u16_at(data, set + 2 + r * 2)?);
+                    let glyph_count = usize::from(u16_at(data, rule)?);
+                    let seq_count = usize::from(u16_at(data, rule + 2)?);
+                    let Some(input_pos) = self.collect_input_positions(
+                        gdef,
+                        flag,
+                        mark_filter_set,
+                        can_skip,
+                        required_mask,
+                        glyphs,
+                        index,
+                        glyph_count,
+                    ) else {
+                        continue;
+                    };
+                    let matched = (1..glyph_count).all(|i| {
+                        u16_at(data, rule + 4 + (i - 1) * 2) == Some(glyphs[input_pos[i]].id)
+                    });
+                    if matched {
+                        let records_at = rule + 4 + (glyph_count - 1) * 2;
+                        return Some(self.apply_seq_lookups(
+                            gsub,
+                            gdef,
+                            value,
+                            records_at,
+                            seq_count,
+                            input_pos,
+                            glyphs,
+                            next_lig_id,
+                        ));
                     }
+                }
+                None
+            }
+            2 => {
+                coverage(
+                    data,
+                    subtable + usize::from(u16_at(data, subtable + 2)?),
+                    glyph,
+                )?;
+                let class_def = subtable + usize::from(u16_at(data, subtable + 4)?);
+                let set_count = usize::from(u16_at(data, subtable + 6)?);
+                let first_class = usize::from(class_of(data, class_def, glyph));
+                if first_class >= set_count {
+                    return None;
+                }
+                let set_off = u16_at(data, subtable + 8 + first_class * 2)?;
+                if set_off == 0 {
+                    return None;
+                }
+                let set = subtable + usize::from(set_off);
+                let rule_count = usize::from(u16_at(data, set)?);
+                for r in 0..rule_count {
+                    let rule = set + usize::from(u16_at(data, set + 2 + r * 2)?);
+                    let glyph_count = usize::from(u16_at(data, rule)?);
+                    let seq_count = usize::from(u16_at(data, rule + 2)?);
+                    let Some(input_pos) = self.collect_input_positions(
+                        gdef,
+                        flag,
+                        mark_filter_set,
+                        can_skip,
+                        required_mask,
+                        glyphs,
+                        index,
+                        glyph_count,
+                    ) else {
+                        continue;
+                    };
+                    let matched = (1..glyph_count).all(|i| {
+                        u16_at(data, rule + 4 + (i - 1) * 2)
+                            == Some(class_of(data, class_def, glyphs[input_pos[i]].id))
+                    });
+                    if matched {
+                        let records_at = rule + 4 + (glyph_count - 1) * 2;
+                        return Some(self.apply_seq_lookups(
+                            gsub,
+                            gdef,
+                            value,
+                            records_at,
+                            seq_count,
+                            input_pos,
+                            glyphs,
+                            next_lig_id,
+                        ));
+                    }
+                }
+                None
+            }
+            3 => {
+                let glyph_count = usize::from(u16_at(data, subtable + 2)?);
+                let seq_count = usize::from(u16_at(data, subtable + 4)?);
+                let input_pos = self.collect_input_positions(
+                    gdef,
+                    flag,
+                    mark_filter_set,
+                    can_skip,
+                    required_mask,
+                    glyphs,
+                    index,
+                    glyph_count,
+                )?;
+                let matched = (0..glyph_count).all(|i| {
+                    u16_at(data, subtable + 6 + i * 2).is_some_and(|off| {
+                        coverage(data, subtable + usize::from(off), glyphs[input_pos[i]].id)
+                            .is_some()
+                    })
+                });
+                if !matched {
+                    return None;
+                }
+                let records_at = subtable + 6 + glyph_count * 2;
+                Some(self.apply_seq_lookups(
+                    gsub,
+                    gdef,
+                    value,
+                    records_at,
+                    seq_count,
+                    input_pos,
+                    glyphs,
+                    next_lig_id,
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    // chained contextual substitution (gsub type 6): formats 1 (glyph), 2 (class), and 3 (coverage)
+    #[allow(clippy::too_many_arguments)]
+    fn chained_context(
+        &self,
+        gsub: usize,
+        gdef: &CachedGdef,
+        (flag, mark_filter_set, value): (u16, Option<u16>, u32),
+        can_skip: bool,
+        required_mask: u16,
+        subtable: usize,
+        glyphs: &mut Vec<Glyph>,
+        index: usize,
+        next_lig_id: &mut u16,
+    ) -> Option<usize> {
+        let data = self.data;
+        let glyph = glyphs[index].id;
+        match u16_at(data, subtable)? {
+            1 => {
+                let cov_idx = coverage(
+                    data,
+                    subtable + usize::from(u16_at(data, subtable + 2)?),
+                    glyph,
+                )?;
+                let set_count = usize::from(u16_at(data, subtable + 4)?);
+                if cov_idx >= set_count {
+                    return None;
+                }
+                let set_off = u16_at(data, subtable + 6 + cov_idx * 2)?;
+                if set_off == 0 {
+                    return None;
+                }
+                let set = subtable + usize::from(set_off);
+                let rule_count = usize::from(u16_at(data, set)?);
+                for r in 0..rule_count {
+                    let rule = set + usize::from(u16_at(data, set + 2 + r * 2)?);
+                    let mut at = rule;
+                    let bt_count = usize::from(u16_at(data, at)?);
+                    let bt_at = at + 2;
+                    at = bt_at.checked_add(bt_count * 2)?;
+                    let in_count = usize::from(u16_at(data, at)?);
+                    let in_at = at + 2;
+                    at = in_at.checked_add(in_count.saturating_sub(1) * 2)?;
+                    let la_count = usize::from(u16_at(data, at)?);
+                    let la_at = at + 2;
+                    at = la_at.checked_add(la_count * 2)?;
+                    let seq_count = usize::from(u16_at(data, at)?);
+                    let records_at = at + 2;
+                    let (Some(in_pos), Some(bt_pos)) = (
+                        self.collect_input_positions(
+                            gdef,
+                            flag,
+                            mark_filter_set,
+                            can_skip,
+                            required_mask,
+                            glyphs,
+                            index,
+                            in_count,
+                        ),
+                        self.collect_backtrack_positions(
+                            gdef,
+                            flag,
+                            mark_filter_set,
+                            can_skip,
+                            glyphs,
+                            index,
+                            bt_count,
+                        ),
+                    ) else {
+                        continue;
+                    };
+                    let Some(la_pos) = self.collect_lookahead_positions(
+                        gdef,
+                        flag,
+                        mark_filter_set,
+                        can_skip,
+                        glyphs,
+                        *in_pos.last()?,
+                        la_count,
+                    ) else {
+                        continue;
+                    };
+                    let ok = (1..in_count)
+                        .all(|i| u16_at(data, in_at + (i - 1) * 2) == Some(glyphs[in_pos[i]].id))
+                        && (0..bt_count)
+                            .all(|i| u16_at(data, bt_at + i * 2) == Some(glyphs[bt_pos[i]].id))
+                        && (0..la_count)
+                            .all(|i| u16_at(data, la_at + i * 2) == Some(glyphs[la_pos[i]].id));
+                    if ok {
+                        return Some(self.apply_seq_lookups(
+                            gsub,
+                            gdef,
+                            value,
+                            records_at,
+                            seq_count,
+                            in_pos,
+                            glyphs,
+                            next_lig_id,
+                        ));
+                    }
+                }
+                None
+            }
+            2 => {
+                coverage(
+                    data,
+                    subtable + usize::from(u16_at(data, subtable + 2)?),
+                    glyph,
+                )?;
+                let bt_class_def = subtable + usize::from(u16_at(data, subtable + 4)?);
+                let in_class_def = subtable + usize::from(u16_at(data, subtable + 6)?);
+                let la_class_def = subtable + usize::from(u16_at(data, subtable + 8)?);
+                let set_count = usize::from(u16_at(data, subtable + 10)?);
+                let first_class = usize::from(class_of(data, in_class_def, glyph));
+                if first_class >= set_count {
+                    return None;
+                }
+                let set_off = u16_at(data, subtable + 12 + first_class * 2)?;
+                if set_off == 0 {
+                    return None;
+                }
+                let set = subtable + usize::from(set_off);
+                let rule_count = usize::from(u16_at(data, set)?);
+                for r in 0..rule_count {
+                    let rule = set + usize::from(u16_at(data, set + 2 + r * 2)?);
+                    let mut at = rule;
+                    let bt_count = usize::from(u16_at(data, at)?);
+                    let bt_at = at + 2;
+                    at = bt_at.checked_add(bt_count * 2)?;
+                    let in_count = usize::from(u16_at(data, at)?);
+                    let in_at = at + 2;
+                    at = in_at.checked_add(in_count.saturating_sub(1) * 2)?;
+                    let la_count = usize::from(u16_at(data, at)?);
+                    let la_at = at + 2;
+                    at = la_at.checked_add(la_count * 2)?;
+                    let seq_count = usize::from(u16_at(data, at)?);
+                    let records_at = at + 2;
+                    let (Some(in_pos), Some(bt_pos)) = (
+                        self.collect_input_positions(
+                            gdef,
+                            flag,
+                            mark_filter_set,
+                            can_skip,
+                            required_mask,
+                            glyphs,
+                            index,
+                            in_count,
+                        ),
+                        self.collect_backtrack_positions(
+                            gdef,
+                            flag,
+                            mark_filter_set,
+                            can_skip,
+                            glyphs,
+                            index,
+                            bt_count,
+                        ),
+                    ) else {
+                        continue;
+                    };
+                    let Some(la_pos) = self.collect_lookahead_positions(
+                        gdef,
+                        flag,
+                        mark_filter_set,
+                        can_skip,
+                        glyphs,
+                        *in_pos.last()?,
+                        la_count,
+                    ) else {
+                        continue;
+                    };
+                    let ok = (1..in_count).all(|i| {
+                        u16_at(data, in_at + (i - 1) * 2)
+                            == Some(class_of(data, in_class_def, glyphs[in_pos[i]].id))
+                    }) && (0..bt_count).all(|i| {
+                        u16_at(data, bt_at + i * 2)
+                            == Some(class_of(data, bt_class_def, glyphs[bt_pos[i]].id))
+                    }) && (0..la_count).all(|i| {
+                        u16_at(data, la_at + i * 2)
+                            == Some(class_of(data, la_class_def, glyphs[la_pos[i]].id))
+                    });
+                    if ok {
+                        return Some(self.apply_seq_lookups(
+                            gsub,
+                            gdef,
+                            value,
+                            records_at,
+                            seq_count,
+                            in_pos,
+                            glyphs,
+                            next_lig_id,
+                        ));
+                    }
+                }
+                None
+            }
+            3 => {
+                let mut at = subtable + 2;
+                let mut read_range = || -> Option<(usize, usize)> {
+                    let count = usize::from(u16_at(data, at)?);
+                    let offsets = at + 2;
+                    let next = offsets.checked_add(count * 2)?;
+                    if next > data.len() {
+                        return None;
+                    }
+                    at = next;
+                    Some((offsets, count))
+                };
+                let (backtrack_at, backtrack_len) = read_range()?;
+                let (input_at, input_len) = read_range()?;
+                let (lookahead_at, lookahead_len) = read_range()?;
+                let in_pos = self.collect_input_positions(
+                    gdef,
+                    flag,
+                    mark_filter_set,
+                    can_skip,
+                    required_mask,
+                    glyphs,
+                    index,
+                    input_len,
+                )?;
+                let bt_pos = self.collect_backtrack_positions(
+                    gdef,
+                    flag,
+                    mark_filter_set,
+                    can_skip,
+                    glyphs,
+                    index,
+                    backtrack_len,
+                )?;
+                let la_pos = self.collect_lookahead_positions(
+                    gdef,
+                    flag,
+                    mark_filter_set,
+                    can_skip,
+                    glyphs,
+                    *in_pos.last()?,
+                    lookahead_len,
+                )?;
+                let matches = |offsets: usize, offset: usize, position: usize| {
+                    u16_at(data, offsets + offset * 2).is_some_and(|table| {
+                        coverage(data, subtable + usize::from(table), glyphs[position].id).is_some()
+                    })
+                };
+                if !(0..input_len).all(|offset| matches(input_at, offset, in_pos[offset]))
+                    || !(0..backtrack_len)
+                        .all(|offset| matches(backtrack_at, offset, bt_pos[offset]))
+                    || !(0..lookahead_len)
+                        .all(|offset| matches(lookahead_at, offset, la_pos[offset]))
+                {
+                    return None;
+                }
+                let seq_count = usize::from(u16_at(data, at)?);
+                Some(self.apply_seq_lookups(
+                    gsub,
+                    gdef,
+                    value,
+                    at + 2,
+                    seq_count,
+                    in_pos,
+                    glyphs,
+                    next_lig_id,
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    // checks whether any lookup in a feature stage matches an exact glyph sequence
+    fn would_substitute(&self, lookups: &[CachedGsubLookup], seq: &[u16]) -> bool {
+        if seq.is_empty() || lookups.is_empty() {
+            return false;
+        }
+        let first = seq[0];
+        let data = self.data;
+        for lookup in lookups {
+            if !lookup.filter.may_contain(first) {
+                continue;
+            }
+            for sub in &lookup.subtables {
+                if !sub.filter.may_contain(first) {
+                    continue;
+                }
+                let subtable = sub.offset;
+                match (lookup.kind, seq.len()) {
+                    (1, 1) => {
+                        if u16_at(data, subtable + 2)
+                            .and_then(|off| coverage(data, subtable + usize::from(off), first))
+                            .is_some()
+                        {
+                            return true;
+                        }
+                    }
+                    (4, len) if len >= 2 => {
+                        let Some(cov_idx) = u16_at(data, subtable + 2)
+                            .and_then(|off| coverage(data, subtable + usize::from(off), first))
+                        else {
+                            continue;
+                        };
+                        let Some(set_off) = u16_at(data, subtable + 6 + cov_idx * 2) else {
+                            continue;
+                        };
+                        let set = subtable + usize::from(set_off);
+                        let Some(count) = u16_at(data, set).map(usize::from) else {
+                            continue;
+                        };
+                        for lig in 0..count {
+                            let Some(lig_off) = u16_at(data, set + 2 + lig * 2) else {
+                                continue;
+                            };
+                            let table = set + usize::from(lig_off);
+                            let Some(comp_count) = u16_at(data, table + 2).map(usize::from) else {
+                                continue;
+                            };
+                            if comp_count == len
+                                && (1..len).all(|c| u16_at(data, table + 2 + c * 2) == Some(seq[c]))
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
-        Some(input_len)
+        false
+    }
+
+    fn apply_lookup_list(
+        &self,
+        gsub: usize,
+        gdef: &CachedGdef,
+        lookups: &[CachedGsubLookup],
+        required_mask: u16,
+        glyphs: &mut Vec<Glyph>,
+        next_lig_id: &mut u16,
+    ) -> bool {
+        if lookups.is_empty() || glyphs.is_empty() {
+            return false;
+        }
+        let mut any = false;
+        let mut run_set = RunGlyphSet::from_glyphs(self.data, gdef, glyphs);
+        for lookup in lookups {
+            if !lookup.filter.may_overlap(run_set) {
+                continue;
+            }
+            if self.substitute_cached(
+                gsub,
+                gdef,
+                lookup,
+                run_set,
+                required_mask,
+                glyphs,
+                next_lig_id,
+            ) {
+                any = true;
+                run_set = RunGlyphSet::from_glyphs(self.data, gdef, glyphs);
+            }
+            if glyphs.len() > MAX_SHAPED_GLYPHS {
+                break;
+            }
+        }
+        any
+    }
+
+    // opentype indic syllable reordering and staged gsub pipeline (dev2/deva and sibling scripts)
+    fn shape_indic(
+        &self,
+        gsub: usize,
+        gdef: &CachedGdef,
+        indic: &IndicPlan,
+        characters: &[char],
+        glyphs: &mut Vec<Glyph>,
+        next_lig_id: &mut u16,
+    ) {
+        classify_indic_glyphs(characters, glyphs);
+        // stage 1: locl, ccmp, nukt, akhn run before syllable base selection
+        self.apply_lookup_list(gsub, gdef, &indic.pre_reorder, 0, glyphs, next_lig_id);
+
+        let syllables = segment_indic_syllables(glyphs);
+        let mut out: Vec<Glyph> = Vec::with_capacity(glyphs.len());
+        for (start, end, is_syllable) in syllables {
+            if !is_syllable {
+                out.extend_from_slice(&glyphs[start..end]);
+                continue;
+            }
+            let mut syl: Vec<Glyph> = glyphs[start..end].to_vec();
+            let syl_cluster = syl.iter().map(|g| g.cluster).min().unwrap_or(0);
+
+            // detect leading ra + halant reph candidate when followed by another consonant
+            let mut limit = 0;
+            let has_reph_candidate = syl.len() >= 3
+                && syl[0].indic_cat == IndicCat::Ra
+                && syl[1].indic_cat == IndicCat::Halant
+                && !matches!(syl[2].indic_cat, IndicCat::Zwj | IndicCat::Zwnj)
+                && syl[2..]
+                    .iter()
+                    .any(|g| matches!(g.indic_cat, IndicCat::Consonant | IndicCat::Ra))
+                && (self.would_substitute(&indic.rphf, &[syl[0].id, syl[1].id])
+                    || indic
+                        .rphf
+                        .iter()
+                        .any(|l| matches!(l.kind, 5 | 6) && l.filter.may_contain(syl[0].id)));
+            if has_reph_candidate {
+                syl[0].indic_pos = IndicPos::RaToBecomeReph;
+                syl[1].indic_pos = IndicPos::RaToBecomeReph;
+                syl[0].indic_mask |= MASK_RPHF;
+                syl[1].indic_mask |= MASK_RPHF;
+                limit = 2;
+            }
+
+            // locate base consonant right-to-left, skipping below-base/post-base/pre-base forms
+            let mut base = None;
+            let mut i = syl.len();
+            while i > limit {
+                i -= 1;
+                if !matches!(syl[i].indic_cat, IndicCat::Consonant | IndicCat::Ra) {
+                    continue;
+                }
+                let prev_halant = i > limit && syl[i - 1].indic_cat == IndicCat::Halant;
+                if prev_halant && base.is_none() {
+                    let h_id = syl[i - 1].id;
+                    let c_id = syl[i].id;
+                    let pair = if indic.is_v2 {
+                        [h_id, c_id]
+                    } else {
+                        [c_id, h_id]
+                    };
+                    let has_prev_cons = i >= limit + 2
+                        && matches!(syl[i - 2].indic_cat, IndicCat::Consonant | IndicCat::Ra);
+                    let is_rkrf = has_prev_cons
+                        && syl[i].indic_cat == IndicCat::Ra
+                        && (self.would_substitute(&indic.rkrf, &[syl[i - 2].id, h_id, c_id])
+                            || !indic.vatu.is_empty());
+                    let is_blwf = self.would_substitute(&indic.blwf, &pair)
+                        || (syl[i].indic_cat == IndicCat::Ra && !indic.blwf.is_empty());
+                    let is_pstf = self.would_substitute(&indic.pstf, &pair);
+                    let is_pref = self.would_substitute(&indic.pref, &pair);
+                    if is_blwf || is_pstf || is_pref || is_rkrf {
+                        let (pos, mask) = if is_pstf {
+                            (IndicPos::PostC, MASK_PSTF)
+                        } else if is_pref {
+                            (IndicPos::BelowC, MASK_PREF)
+                        } else {
+                            (IndicPos::BelowC, MASK_BLWF)
+                        };
+                        syl[i - 1].indic_pos = pos;
+                        syl[i].indic_pos = pos;
+                        syl[i - 1].indic_mask |= mask;
+                        syl[i].indic_mask |= mask;
+                        continue;
+                    }
+                }
+                if base.is_none() {
+                    base = Some(i);
+                    break;
+                }
+            }
+            if base.is_none() {
+                base = (limit..syl.len()).find(|&idx| {
+                    matches!(
+                        syl[idx].indic_cat,
+                        IndicCat::Consonant | IndicCat::Ra | IndicCat::Vowel
+                    )
+                });
+            }
+
+            if let Some(base_idx) = base {
+                syl[base_idx].indic_pos = IndicPos::BaseC;
+                // consonants before base take half forms unless blocked by zwnj
+                let mut k = limit;
+                while k < base_idx {
+                    let is_c = matches!(syl[k].indic_cat, IndicCat::Consonant | IndicCat::Ra);
+                    if is_c {
+                        let mut end_c = k + 1;
+                        if end_c < base_idx && syl[end_c].indic_cat == IndicCat::Nukta {
+                            end_c += 1;
+                        }
+                        if end_c < base_idx && syl[end_c].indic_cat == IndicCat::Halant {
+                            let blocked_zwnj =
+                                end_c + 1 < syl.len() && syl[end_c + 1].indic_cat == IndicCat::Zwnj;
+                            for g in &mut syl[k..=end_c] {
+                                g.indic_pos = IndicPos::PreC;
+                                if !blocked_zwnj {
+                                    g.indic_mask |= MASK_HALF;
+                                }
+                            }
+                            k = end_c + 1;
+                            continue;
+                        }
+                    }
+                    if syl[k].indic_pos == IndicPos::Start {
+                        syl[k].indic_pos = IndicPos::PreC;
+                    }
+                    k += 1;
+                }
+                // explicit trailing halant + zwj requests half form on the base consonant
+                if base_idx + 2 < syl.len()
+                    && syl[base_idx + 1].indic_cat == IndicCat::Halant
+                    && syl[base_idx + 2].indic_cat == IndicCat::Zwj
+                {
+                    syl[base_idx].indic_mask |= MASK_HALF;
+                    syl[base_idx + 1].indic_mask |= MASK_HALF;
+                }
+                // post-base halant + consonant entries take below/post/above/pre forms
+                let mut k = base_idx + 1;
+                while k < syl.len() {
+                    if syl[k].indic_cat == IndicCat::Halant
+                        && k + 1 < syl.len()
+                        && matches!(syl[k + 1].indic_cat, IndicCat::Consonant | IndicCat::Ra)
+                    {
+                        if syl[k].indic_mask == 0 {
+                            syl[k].indic_mask |= MASK_BLWF | MASK_PSTF | MASK_PREF | MASK_ABVF;
+                            syl[k + 1].indic_mask |= MASK_BLWF | MASK_PSTF | MASK_PREF | MASK_ABVF;
+                        }
+                        // legacy v1 fonts expect consonant before halant for blwf/pstf/pref
+                        if !indic.is_v2 {
+                            syl.swap(k, k + 1);
+                        }
+                        k += 2;
+                        continue;
+                    }
+                    k += 1;
+                }
+            }
+
+            // initial reordering: move pre-base matras before the consonant cluster (after reph and zwnj)
+            let pre_m_indices: Vec<usize> = syl
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, g)| (g.indic_pos == IndicPos::PreM).then_some(idx))
+                .collect();
+            if !pre_m_indices.is_empty() {
+                let mut target = limit;
+                // zwnj after a dead consonant stops pre-base matra from crossing it
+                if let Some(zwnj_pos) = syl[limit..]
+                    .iter()
+                    .rposition(|g| g.indic_cat == IndicCat::Zwnj)
+                {
+                    target = (limit + zwnj_pos + 1).min(syl.len());
+                }
+                let mut moved_offset = 0;
+                for orig_idx in pre_m_indices {
+                    let cur_idx = orig_idx;
+                    if cur_idx > target + moved_offset {
+                        let matra = syl.remove(cur_idx);
+                        syl.insert(target + moved_offset, matra);
+                        moved_offset += 1;
+                    }
+                }
+            }
+
+            // stage 2: basic shaping features in strict opentype indic order
+            let before_rphf = (syl.len(), syl.first().map(|g| g.id));
+            let rphf_applied =
+                self.apply_lookup_list(gsub, gdef, &indic.rphf, MASK_RPHF, &mut syl, next_lig_id);
+            let has_reph = has_reph_candidate
+                && (rphf_applied
+                    || syl.len() != before_rphf.0
+                    || syl.first().map(|g| g.id) != before_rphf.1);
+
+            self.apply_lookup_list(gsub, gdef, &indic.rkrf, 0, &mut syl, next_lig_id);
+            let pref_applied =
+                self.apply_lookup_list(gsub, gdef, &indic.pref, MASK_PREF, &mut syl, next_lig_id);
+            self.apply_lookup_list(gsub, gdef, &indic.blwf, MASK_BLWF, &mut syl, next_lig_id);
+            self.apply_lookup_list(gsub, gdef, &indic.abvf, MASK_ABVF, &mut syl, next_lig_id);
+            self.apply_lookup_list(gsub, gdef, &indic.half, MASK_HALF, &mut syl, next_lig_id);
+            self.apply_lookup_list(gsub, gdef, &indic.pstf, MASK_PSTF, &mut syl, next_lig_id);
+            self.apply_lookup_list(gsub, gdef, &indic.vatu, 0, &mut syl, next_lig_id);
+            self.apply_lookup_list(gsub, gdef, &indic.cjct, 0, &mut syl, next_lig_id);
+
+            // final reordering: place reph after base, below/post forms, and matras (before modifiers)
+            if has_reph && !syl.is_empty() && syl[0].indic_pos == IndicPos::RaToBecomeReph {
+                let mut dest = 1;
+                while dest < syl.len() && syl[dest].indic_pos != IndicPos::Smvd {
+                    dest += 1;
+                }
+                if dest > 1 {
+                    let reph = syl.remove(0);
+                    syl.insert(dest - 1, reph);
+                }
+            }
+            // move any pref-formed pre-base consonant before the base/pre-base cluster
+            if pref_applied {
+                let mut idx = 0;
+                while idx < syl.len() {
+                    if syl[idx].indic_mask & MASK_PREF != 0 && idx > 0 {
+                        let target = syl
+                            .iter()
+                            .position(|g| matches!(g.indic_pos, IndicPos::PreC | IndicPos::BaseC))
+                            .unwrap_or(0);
+                        if idx > target {
+                            let g = syl.remove(idx);
+                            syl.insert(target, g);
+                        }
+                    }
+                    idx += 1;
+                }
+            }
+
+            // drop joiners after basic shaping so presentation lookups and marks see adjacent glyphs
+            syl.retain(|g| !matches!(g.indic_cat, IndicCat::Zwj | IndicCat::Zwnj));
+            for g in &mut syl {
+                g.cluster = syl_cluster;
+            }
+            out.extend(syl);
+        }
+
+        *glyphs = out;
+        // stage 3: presentation features across the reordered glyph run
+        self.apply_lookup_list(gsub, gdef, &indic.post_reorder, 0, glyphs, next_lig_id);
     }
 
     // applies gpos lookups (single, pair, mark-to-base, mark-to-ligature, mark-to-mark) and
@@ -2062,6 +3252,176 @@ fn assign_forms(characters: &[char], glyphs: &mut [Glyph]) {
     }
 }
 
+fn classify_indic_char(character: char) -> (IndicCat, IndicPos) {
+    let u = u32::from(character);
+    match u {
+        0x200D => (IndicCat::Zwj, IndicPos::AfterMain),
+        0x200C => (IndicCat::Zwnj, IndicPos::AfterMain),
+        // devanagari (0900..=097f)
+        0x0930 => (IndicCat::Ra, IndicPos::Start),
+        0x0915..=0x092F | 0x0931..=0x0939 | 0x0958..=0x095F | 0x0978..=0x097F => {
+            (IndicCat::Consonant, IndicPos::Start)
+        }
+        0x0904..=0x0914 | 0x0960..=0x0961 | 0x0972..=0x0977 => (IndicCat::Vowel, IndicPos::BaseC),
+        0x093C => (IndicCat::Nukta, IndicPos::AfterMain),
+        0x094D => (IndicCat::Halant, IndicPos::AfterMain),
+        0x093F | 0x094E => (IndicCat::Matra, IndicPos::PreM),
+        0x0941..=0x0944 | 0x0962..=0x0963 => (IndicCat::Matra, IndicPos::BelowM),
+        0x093A | 0x0945..=0x0948 | 0x0955 => (IndicCat::Matra, IndicPos::AboveM),
+        0x093B | 0x093E | 0x0940 | 0x0949..=0x094C | 0x094F => (IndicCat::Matra, IndicPos::PostM),
+        0x0900..=0x0903 | 0x0951..=0x0954 | 0xA8E0..=0xA8F1 => (IndicCat::Modifier, IndicPos::Smvd),
+        // bengali (0980..=09ff)
+        0x09B0 | 0x09F0 => (IndicCat::Ra, IndicPos::Start),
+        0x0995..=0x09AF | 0x09B2 | 0x09B6..=0x09B9 | 0x09DC..=0x09DF | 0x09F1 => {
+            (IndicCat::Consonant, IndicPos::Start)
+        }
+        0x0985..=0x0994 | 0x09E0..=0x09E1 => (IndicCat::Vowel, IndicPos::BaseC),
+        0x09BC => (IndicCat::Nukta, IndicPos::AfterMain),
+        0x09CD => (IndicCat::Halant, IndicPos::AfterMain),
+        0x09BF | 0x09C7 | 0x09C8 => (IndicCat::Matra, IndicPos::PreM),
+        0x09C1..=0x09C4 | 0x09E2..=0x09E3 => (IndicCat::Matra, IndicPos::BelowM),
+        0x09BE | 0x09C0 | 0x09CB..=0x09CC | 0x09D7 => (IndicCat::Matra, IndicPos::PostM),
+        0x0981..=0x0983 => (IndicCat::Modifier, IndicPos::Smvd),
+        // gurmukhi (0a00..=0a7f)
+        0x0A30 => (IndicCat::Ra, IndicPos::Start),
+        0x0A15..=0x0A2F | 0x0A32..=0x0A39 | 0x0A59..=0x0A5E => {
+            (IndicCat::Consonant, IndicPos::Start)
+        }
+        0x0A05..=0x0A14 => (IndicCat::Vowel, IndicPos::BaseC),
+        0x0A3C => (IndicCat::Nukta, IndicPos::AfterMain),
+        0x0A4D => (IndicCat::Halant, IndicPos::AfterMain),
+        0x0A3F => (IndicCat::Matra, IndicPos::PreM),
+        0x0A41..=0x0A42 => (IndicCat::Matra, IndicPos::BelowM),
+        0x0A47..=0x0A48 | 0x0A4B..=0x0A4C => (IndicCat::Matra, IndicPos::AboveM),
+        0x0A3E | 0x0A40 => (IndicCat::Matra, IndicPos::PostM),
+        0x0A01..=0x0A03 | 0x0A70..=0x0A71 => (IndicCat::Modifier, IndicPos::Smvd),
+        // gujarati (0a80..=0aff)
+        0x0AB0 => (IndicCat::Ra, IndicPos::Start),
+        0x0A95..=0x0AAF | 0x0AB2..=0x0AB9 => (IndicCat::Consonant, IndicPos::Start),
+        0x0A85..=0x0A94 | 0x0AE0..=0x0AE1 => (IndicCat::Vowel, IndicPos::BaseC),
+        0x0ABC => (IndicCat::Nukta, IndicPos::AfterMain),
+        0x0ACD => (IndicCat::Halant, IndicPos::AfterMain),
+        0x0ABF => (IndicCat::Matra, IndicPos::PreM),
+        0x0AC1..=0x0AC4 | 0x0AE2..=0x0AE3 => (IndicCat::Matra, IndicPos::BelowM),
+        0x0AC5 | 0x0AC7..=0x0AC8 => (IndicCat::Matra, IndicPos::AboveM),
+        0x0ABE | 0x0AC0 | 0x0AC9 | 0x0ACB..=0x0ACC => (IndicCat::Matra, IndicPos::PostM),
+        0x0A81..=0x0A83 => (IndicCat::Modifier, IndicPos::Smvd),
+        // oriya, tamil, telugu, kannada, malayalam core viramas and pre-base matras
+        0x0B30 | 0x0BB0 | 0x0C30 | 0x0CB0 | 0x0D30 => (IndicCat::Ra, IndicPos::Start),
+        0x0B15..=0x0B39 | 0x0B95..=0x0BB9 | 0x0C15..=0x0C39 | 0x0C95..=0x0CB9 | 0x0D15..=0x0D3A => {
+            (IndicCat::Consonant, IndicPos::Start)
+        }
+        0x0B05..=0x0B14 | 0x0B85..=0x0B94 | 0x0C05..=0x0C14 | 0x0C85..=0x0C94 | 0x0D05..=0x0D14 => {
+            (IndicCat::Vowel, IndicPos::BaseC)
+        }
+        0x0B3C | 0x0CBC => (IndicCat::Nukta, IndicPos::AfterMain),
+        0x0B4D | 0x0BCD | 0x0C4D | 0x0CCD | 0x0D4D => (IndicCat::Halant, IndicPos::AfterMain),
+        0x0B47 | 0x0BC6..=0x0BC8 | 0x0D46..=0x0D48 => (IndicCat::Matra, IndicPos::PreM),
+        0x0B3E..=0x0B4C | 0x0BBE..=0x0BCC | 0x0C3E..=0x0C4C | 0x0CBE..=0x0CCC | 0x0D3E..=0x0D4C => {
+            (IndicCat::Matra, IndicPos::PostM)
+        }
+        0x0B01..=0x0B03 | 0x0B82..=0x0B83 | 0x0C00..=0x0C04 | 0x0C80..=0x0C83 | 0x0D00..=0x0D03 => {
+            (IndicCat::Modifier, IndicPos::Smvd)
+        }
+        _ => (IndicCat::Other, IndicPos::Start),
+    }
+}
+
+fn classify_indic_glyphs(characters: &[char], glyphs: &mut [Glyph]) {
+    for glyph in glyphs.iter_mut() {
+        if let Some(&ch) = characters.get(glyph.cluster) {
+            let (cat, pos) = classify_indic_char(ch);
+            glyph.indic_cat = cat;
+            glyph.indic_pos = pos;
+        }
+    }
+}
+
+fn segment_indic_syllables(glyphs: &[Glyph]) -> Vec<(usize, usize, bool)> {
+    let mut out = Vec::new();
+    let len = glyphs.len();
+    let mut i = 0;
+    while i < len {
+        let cat = glyphs[i].indic_cat;
+        if matches!(cat, IndicCat::Consonant | IndicCat::Ra) {
+            let start = i;
+            // (c [n]? h [zwj|zwnj]?)* c [n]? ([h [zwj|zwnj]?] | m* sm*)
+            loop {
+                i += 1;
+                if i < len && glyphs[i].indic_cat == IndicCat::Nukta {
+                    i += 1;
+                }
+                if i < len && glyphs[i].indic_cat == IndicCat::Halant {
+                    i += 1;
+                    if i < len && matches!(glyphs[i].indic_cat, IndicCat::Zwj | IndicCat::Zwnj) {
+                        i += 1;
+                    }
+                    if i < len && matches!(glyphs[i].indic_cat, IndicCat::Consonant | IndicCat::Ra)
+                    {
+                        continue;
+                    }
+                    // trailing halant (optionally followed by joiner) closes the syllable
+                    break;
+                }
+                break;
+            }
+            while i < len && matches!(glyphs[i].indic_cat, IndicCat::Matra | IndicCat::Nukta) {
+                i += 1;
+            }
+            while i < len && glyphs[i].indic_cat == IndicCat::Modifier {
+                i += 1;
+            }
+            out.push((start, i, true));
+        } else if cat == IndicCat::Vowel {
+            let start = i;
+            i += 1;
+            if i < len && glyphs[i].indic_cat == IndicCat::Nukta {
+                i += 1;
+            }
+            while i < len && glyphs[i].indic_cat == IndicCat::Matra {
+                i += 1;
+            }
+            while i < len && glyphs[i].indic_cat == IndicCat::Modifier {
+                i += 1;
+            }
+            out.push((start, i, true));
+        } else {
+            let start = i;
+            i += 1;
+            while i < len
+                && !matches!(
+                    glyphs[i].indic_cat,
+                    IndicCat::Consonant | IndicCat::Ra | IndicCat::Vowel
+                )
+            {
+                i += 1;
+            }
+            out.push((start, i, false));
+        }
+    }
+    out
+}
+
+fn reorder_indic_plain(characters: &[char], glyphs: &mut [Glyph]) {
+    classify_indic_glyphs(characters, glyphs);
+    let syllables = segment_indic_syllables(glyphs);
+    for (start, end, is_syllable) in syllables {
+        if !is_syllable {
+            continue;
+        }
+        let slice = &mut glyphs[start..end];
+        let mut moved = 0;
+        for idx in 0..slice.len() {
+            if slice[idx].indic_pos == IndicPos::PreM && idx > moved {
+                let g = slice[idx];
+                slice.copy_within(moved..idx, moved + 1);
+                slice[moved] = g;
+                moved += 1;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2524,5 +3884,257 @@ mod tests {
         assert_eq!((shaped[1].offset, shaped[1].y_offset), (-500.0, 200.0));
         // comp 1: (450 - 50 - 600, 750 - 500) = (-200, 250)
         assert_eq!((shaped[2].offset, shaped[2].y_offset), (-200.0, 250.0));
+    }
+
+    fn build_single_sub_f2(pairs: &[(u16, u16)]) -> Vec<u8> {
+        let mut sorted = pairs.to_vec();
+        sorted.sort_by_key(|&(from, _)| from);
+        let froms: Vec<u16> = sorted.iter().map(|&(f, _)| f).collect();
+        let cov = build_cov_f1(&froms);
+        let mut out = Vec::new();
+        push_u16(&mut out, 2);
+        push_u16(&mut out, (6 + sorted.len() * 2) as u16);
+        push_u16(&mut out, sorted.len() as u16);
+        for &(_, to) in &sorted {
+            push_u16(&mut out, to);
+        }
+        out.extend(cov);
+        out
+    }
+
+    fn build_lig_sub_f1(first: u16, lig_gid: u16, rest: &[u16]) -> Vec<u8> {
+        let cov = build_cov_f1(&[first]);
+        let mut set = Vec::new();
+        push_u16(&mut set, 1);
+        push_u16(&mut set, 4);
+        push_u16(&mut set, lig_gid);
+        push_u16(&mut set, (rest.len() + 1) as u16);
+        for &g in rest {
+            push_u16(&mut set, g);
+        }
+        let mut out = Vec::new();
+        push_u16(&mut out, 1);
+        push_u16(&mut out, 8);
+        push_u16(&mut out, 1);
+        push_u16(&mut out, 8 + cov.len() as u16);
+        out.extend(cov);
+        out.extend(set);
+        out
+    }
+
+    #[test]
+    fn gsub_context_and_chained_context_formats_with_mark_skipping() {
+        // 1='a', 2='b', 3='c', 4=mark(u+0301), 5='b_alt', 6='c_alt'
+        let gdef = build_gdef_classes(&[0, 1, 1, 1, 3, 1, 1]);
+        // lookup 0: single sub 2 -> 5
+        let sub_b = build_single_sub_f2(&[(2, 5)]);
+        // lookup 1: single sub 3 -> 6
+        let sub_c = build_single_sub_f2(&[(3, 6)]);
+
+        // lookup 2: type 6 format 3 (chained context coverage, ignoremarks=0x0008):
+        // backtrack [1 ('a')], input [2 ('b')], lookahead [3 ('c')] -> apply lookup 0 at seq 0
+        let bt_cov = build_cov_f1(&[1]);
+        let in_cov = build_cov_f1(&[2]);
+        let la_cov = build_cov_f1(&[3]);
+        // header: fmt(2) + bt_cnt(2) + bt_off(2) + in_cnt(2) + in_off(2) + la_cnt(2) + la_off(2) + seq_cnt(2) + seq_rec(4) = 20
+        let o_bt = 20_u16;
+        let o_in = o_bt + bt_cov.len() as u16;
+        let o_la = o_in + in_cov.len() as u16;
+        let mut chain6 = Vec::new();
+        push_u16(&mut chain6, 3); // format 3
+        push_u16(&mut chain6, 1);
+        push_u16(&mut chain6, o_bt);
+        push_u16(&mut chain6, 1);
+        push_u16(&mut chain6, o_in);
+        push_u16(&mut chain6, 1);
+        push_u16(&mut chain6, o_la);
+        push_u16(&mut chain6, 1);
+        push_u16(&mut chain6, 0);
+        push_u16(&mut chain6, 0);
+        chain6.extend(bt_cov);
+        chain6.extend(in_cov);
+        chain6.extend(la_cov);
+
+        // lookup 3: type 5 format 3 (context coverage, ignoremarks=0x0008):
+        // input [5 ('b_alt'), 3 ('c')] -> apply lookup 1 at seq 1
+        let c5_cov0 = build_cov_f1(&[5]);
+        let c5_cov1 = build_cov_f1(&[3]);
+        // header: fmt(2) + glyph_cnt(2) + seq_cnt(2) + 2*off(4) + seq_rec(4) = 14
+        let o_c0 = 14_u16;
+        let o_c1 = o_c0 + c5_cov0.len() as u16;
+        let mut ctx5 = Vec::new();
+        push_u16(&mut ctx5, 3);
+        push_u16(&mut ctx5, 2);
+        push_u16(&mut ctx5, 1);
+        push_u16(&mut ctx5, o_c0);
+        push_u16(&mut ctx5, o_c1);
+        push_u16(&mut ctx5, 1);
+        push_u16(&mut ctx5, 1);
+        ctx5.extend(c5_cov0);
+        ctx5.extend(c5_cov1);
+
+        let gsub = build_ot_layout(
+            *b"latn",
+            &[(*b"calt", vec![2, 3])],
+            &[
+                (1, 0, vec![sub_b]),
+                (1, 0, vec![sub_c]),
+                (6, 0x0008, vec![chain6]),
+                (5, 0x0008, vec![ctx5]),
+            ],
+        );
+        let face = build_test_font(
+            &[
+                (b'a' as u16, 1),
+                (b'b' as u16, 2),
+                (b'c' as u16, 3),
+                (0x0301, 4),
+            ],
+            &[500, 500, 500, 500, 0, 500, 500],
+            Some(gdef),
+            Some(gsub),
+            None,
+        );
+        let shaper = Shaper::new(&face);
+        // marks between a, b, c are skipped by ignoremarks so both type 6 and type 5 match
+        let shaped = shaper.shape(&['a', '\u{0301}', 'b', '\u{0301}', 'c'], &[]);
+        let gids: Vec<u16> = shaped.iter().map(|g| g.glyph).collect();
+        assert_eq!(gids, vec![1, 4, 5, 4, 6]);
+        // without leading 'a', chained backtrack fails and neither substitution fires
+        let unmatched = shaper.shape(&['b', 'c'], &[]);
+        let ugids: Vec<u16> = unmatched.iter().map(|g| g.glyph).collect();
+        assert_eq!(ugids, vec![2, 3]);
+    }
+
+    #[test]
+    fn indic_devanagari_reph_prebase_matra_and_conjunct_stages() {
+        // 1=ka, 2=ssa, 3=halant, 4=ra, 5=ya, 6=matra_i, 7=matra_e
+        // 8=reph, 9=ka_half, 10=kssa, 11=ra_blwf, 12=ya_pstf, 13=ka_ra_blws, 14=ka_e_abvs, 15=ka_ya_psts
+        let rphf = build_lig_sub_f1(4, 8, &[3]);
+        let half = build_lig_sub_f1(1, 9, &[3]);
+        let blwf = build_lig_sub_f1(3, 11, &[4]);
+        let pstf = build_lig_sub_f1(3, 12, &[5]);
+        let pres = build_lig_sub_f1(9, 10, &[2]);
+        let blws = build_lig_sub_f1(1, 13, &[11]);
+        let abvs = build_lig_sub_f1(1, 14, &[7]);
+        let psts = build_lig_sub_f1(1, 15, &[12]);
+
+        let gsub = build_ot_layout(
+            *b"dev2",
+            &[
+                (*b"rphf", vec![0]),
+                (*b"half", vec![1]),
+                (*b"blwf", vec![2]),
+                (*b"pstf", vec![3]),
+                (*b"pres", vec![4]),
+                (*b"blws", vec![5]),
+                (*b"abvs", vec![6]),
+                (*b"psts", vec![7]),
+            ],
+            &[
+                (4, 0, vec![rphf]),
+                (4, 0, vec![half]),
+                (4, 0, vec![blwf]),
+                (4, 0, vec![pstf]),
+                (4, 0, vec![pres]),
+                (4, 0, vec![blws]),
+                (4, 0, vec![abvs]),
+                (4, 0, vec![psts]),
+            ],
+        );
+        let face = build_test_font(
+            &[
+                (0x0915, 1),
+                (0x0937, 2),
+                (0x094D, 3),
+                (0x0930, 4),
+                (0x092F, 5),
+                (0x093F, 6),
+                (0x0947, 7),
+            ],
+            &[500; 16],
+            None,
+            Some(gsub),
+            None,
+        );
+        let shaper = Shaper::new(&face);
+        let gids = |chars: &[char]| -> Vec<u16> {
+            shaper.shape(chars, &[]).iter().map(|g| g.glyph).collect()
+        };
+
+        // reph + ka + pre-base matra i -> [matra_i(6), ka(1), reph(8)]
+        assert_eq!(
+            gids(&['\u{0930}', '\u{094D}', '\u{0915}', '\u{093F}']),
+            vec![6, 1, 8]
+        );
+        // half + pres conjunct (kssa)
+        assert_eq!(gids(&['\u{0915}', '\u{094D}', '\u{0937}']), vec![10]);
+        // zwnj blocks half/pres and is stripped from final glyph stream
+        assert_eq!(
+            gids(&['\u{0915}', '\u{094D}', '\u{200C}', '\u{0937}']),
+            vec![1, 3, 2]
+        );
+        // trailing halant + zwj requests half form
+        assert_eq!(gids(&['\u{0915}', '\u{094D}', '\u{200D}']), vec![9]);
+        // blwf + blws, abvs, pstf + psts
+        assert_eq!(gids(&['\u{0915}', '\u{094D}', '\u{0930}']), vec![13]);
+        assert_eq!(gids(&['\u{0915}', '\u{0947}']), vec![14]);
+        assert_eq!(gids(&['\u{0915}', '\u{094D}', '\u{092F}']), vec![15]);
+    }
+
+    #[test]
+    fn indic_devanagari_legacy_v1_deva_swaps_halant_consonant() {
+        // v1 deva expects consonant before halant for blwf: ra(2) + halant(3) -> ra_v1(4)
+        let blwf_v1 = build_lig_sub_f1(2, 4, &[3]);
+        let gsub = build_ot_layout(*b"deva", &[(*b"blwf", vec![0])], &[(4, 0, vec![blwf_v1])]);
+        let face = build_test_font(
+            &[(0x0915, 1), (0x0930, 2), (0x094D, 3)],
+            &[500, 600, 600, 400, 100],
+            None,
+            Some(gsub),
+            None,
+        );
+        let shaper = Shaper::new(&face);
+        let gids: Vec<u16> = shaper
+            .shape(&['\u{0915}', '\u{094D}', '\u{0930}'], &[])
+            .iter()
+            .map(|g| g.glyph)
+            .collect();
+        assert_eq!(gids, vec![1, 4]);
+    }
+
+    #[test]
+    fn glyph_offset_cache_rejects_recycled_pointer_with_different_sfnt_head() {
+        let mut buf = vec![0x11_u8; 128];
+        let shaped = [ShapedGlyph {
+            glyph: 7,
+            advance: 500.0,
+            offset: 25.0,
+            y_offset: 120.0,
+            cluster: 0,
+        }];
+        cache_glyph_offsets(&buf, &[], &shaped, &[25.0]);
+        let ptr = buf.as_ptr() as usize;
+        let len = buf.len();
+        let has_hit = |data: &[u8]| {
+            let head = head_bytes::<64>(data, 0);
+            GLYPH_OFFSETS.with(|table| {
+                table.borrow().iter().any(|e| {
+                    e.data_ptr == ptr
+                        && e.data_len == len
+                        && e.sfnt_head == head
+                        && e.glyphs.as_slice() == [7]
+                        && e.overrides.is_empty()
+                })
+            })
+        };
+        assert!(has_hit(&buf));
+
+        // mutate sfnt header in place at the exact same pointer and length
+        buf[0] = 0x22;
+        assert!(
+            !has_hit(&buf),
+            "recycled buffer with different sfnt header must miss cache"
+        );
     }
 }

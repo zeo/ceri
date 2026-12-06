@@ -4823,3 +4823,1443 @@ mod svg_text_tspan_and_markers {
         assert_eq!(&pixel_at(&canvas, 120, 92)[..3], &[0, 0, 0]); // stroke line only, not blue
     }
 }
+
+mod bidi_uax9_paragraphs {
+    use super::*;
+    use synth_ttf::build;
+
+    // uniform 500-upm block glyphs so visual order can be verified directly by span color
+    fn bidi_block_font() -> Vec<u8> {
+        let cps: &[u16] = &[
+            b' ' as u16,
+            b'-' as u16,
+            b'1' as u16,
+            b'2' as u16,
+            b'3' as u16,
+            b'A' as u16,
+            b'B' as u16,
+            0x05D0, // hebrew alef
+            0x05D1, // hebrew bet
+        ];
+        let mut cmap = Vec::with_capacity(cps.len());
+        let mut glyphs = vec![(500, None)];
+        for (idx, &cp) in cps.iter().enumerate() {
+            let gid = (idx + 1) as u16;
+            cmap.push((cp, gid));
+            let rect = if cp == b' ' as u16 {
+                None
+            } else {
+                Some((50, 0, 450, 400))
+            };
+            glyphs.push((500, rect));
+        }
+        build(&cmap, &glyphs, None, None, None)
+    }
+
+    #[test]
+    fn bidi_paragraph_cross_inline_boundaries_and_numbers() {
+        let html = r#"<!doctype html><html><head><style>
+            @font-face { font-family: "WptBidi"; src: url(/fonts/bidi.ttf); }
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            .row { font: 50px/50px "WptBidi"; width: 200px; position: absolute; left: 0; }
+            #rtl_para { top: 0; direction: rtl; }
+            #ltr_para { top: 60px; direction: ltr; }
+        </style></head><body>
+            <div id="rtl_para" class="row"><span style="color:#ff0000">&#x05D0;</span><span style="color:#0000ff">&#x05D1;</span><span style="color:#00aa00">A</span><span style="color:#aa00aa">B</span></div>
+            <div id="ltr_para" class="row"><span style="color:#ff0000">&#x05D0;</span><span style="color:#00aa00">1</span><span style="color:#0000ff">&#x05D1;</span></div>
+        </body></html>"#;
+
+        let mut host = open_host_with_font(html, "/fonts/bidi.ttf", bidi_block_font(), VIEWPORT);
+        let canvas = render_frame(&mut host);
+
+        // rtl paragraph (25px per glyph, right-aligned at x=[100..200], glyph body y=[20..40]):
+        // logical [alef(l1), bet(l1), a(l2), b(l2)] -> visual l->r: a(green), b(purple), bet(blue), alef(red)
+        assert_eq!(&pixel_at(&canvas, 112, 30)[..3], &[0, 170, 0]);
+        assert_eq!(&pixel_at(&canvas, 137, 30)[..3], &[170, 0, 170]);
+        assert_eq!(&pixel_at(&canvas, 162, 30)[..3], &[0, 0, 255]);
+        assert_eq!(&pixel_at(&canvas, 187, 30)[..3], &[255, 0, 0]);
+
+        // ltr paragraph with rtl spans split across a digit (x=[0..75], y=[80..100]):
+        // levels [alef(1), 1(2), bet(1)] -> visual l->r: bet(blue), 1(green), alef(red)
+        assert_eq!(&pixel_at(&canvas, 12, 90)[..3], &[0, 0, 255]);
+        assert_eq!(&pixel_at(&canvas, 37, 90)[..3], &[0, 170, 0]);
+        assert_eq!(&pixel_at(&canvas, 62, 90)[..3], &[255, 0, 0]);
+    }
+
+    #[test]
+    fn bidi_unicode_bidi_embed_override_and_isolate_override() {
+        let html = r#"<!doctype html><html><head><style>
+            @font-face { font-family: "WptBidi"; src: url(/fonts/bidi.ttf); }
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            .row { font: 50px/50px "WptBidi"; width: 200px; position: absolute; left: 0; }
+            #ov { top: 0; }
+            #bdo_row { top: 60px; }
+            #emb_on { top: 120px; }
+            #emb_off { top: 180px; }
+        </style></head><body>
+            <div id="ov" class="row"><span style="unicode-bidi: bidi-override; direction: rtl"><span style="color:#ff0000">A</span><span style="color:#0000ff">B</span></span></div>
+            <div id="bdo_row" class="row"><bdo dir="rtl"><span style="color:#ff0000">A</span><span style="color:#0000ff">B</span></bdo></div>
+            <div id="emb_on" class="row"><span style="unicode-bidi: embed; direction: rtl"><span style="color:#00aa00">&#x05D0;</span><span style="color:#ff0000">A</span></span></div>
+            <div id="emb_off" class="row"><span style="unicode-bidi: normal; direction: rtl"><span style="color:#00aa00">&#x05D0;</span><span style="color:#ff0000">A</span></span></div>
+            <div id="out"></div>
+            <script>
+                document.getElementById("out").textContent = [
+                    CSS.supports("unicode-bidi", "normal"),
+                    CSS.supports("unicode-bidi", "embed"),
+                    CSS.supports("unicode-bidi", "isolate"),
+                    CSS.supports("unicode-bidi", "bidi-override"),
+                    CSS.supports("unicode-bidi", "isolate-override"),
+                    CSS.supports("unicode-bidi", "plaintext"),
+                    CSS.supports("unicode-bidi", "invalid-mode")
+                ].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host_with_font(html, "/fonts/bidi.ttf", bidi_block_font(), VIEWPORT);
+        let canvas = render_frame(&mut host);
+
+        assert_eq!(
+            text_of(&mut host, "out"),
+            "true,true,true,true,true,true,false"
+        );
+        // bidi-override rtl reverses latin spans across boundaries: b(blue) then a(red)
+        assert_eq!(&pixel_at(&canvas, 12, 30)[..3], &[0, 0, 255]);
+        assert_eq!(&pixel_at(&canvas, 37, 30)[..3], &[255, 0, 0]);
+        // <bdo dir="rtl"> uses ua isolate-override: b(blue) then a(red)
+        assert_eq!(&pixel_at(&canvas, 12, 90)[..3], &[0, 0, 255]);
+        assert_eq!(&pixel_at(&canvas, 37, 90)[..3], &[255, 0, 0]);
+        // unicode-bidi: embed with direction: rtl creates level 1 embedding: a(red, l2) then alef(green, l1)
+        assert_eq!(&pixel_at(&canvas, 12, 150)[..3], &[255, 0, 0]);
+        assert_eq!(&pixel_at(&canvas, 37, 150)[..3], &[0, 170, 0]);
+        // unicode-bidi: normal ignores inline direction: rtl in ltr block: alef(green, l1) then a(red, l0)
+        assert_eq!(&pixel_at(&canvas, 12, 210)[..3], &[0, 170, 0]);
+        assert_eq!(&pixel_at(&canvas, 37, 210)[..3], &[255, 0, 0]);
+    }
+
+    #[test]
+    fn bidi_unicode_bidi_isolate_and_bdi_prevents_neutral_bleed() {
+        let html = r#"<!doctype html><html><head><style>
+            @font-face { font-family: "WptBidi"; src: url(/fonts/bidi.ttf); }
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            .row { font: 50px/50px "WptBidi"; width: 200px; position: absolute; left: 0; }
+            #plain { top: 0; }
+            #bdi_row { top: 60px; }
+            #iso_row { top: 120px; }
+            .iso { unicode-bidi: isolate; }
+        </style></head><body>
+            <div id="plain" class="row"><span style="color:#ff0000">&#x05D0;</span><span style="color:#00aa00">1</span><span style="color:#0000ff">&#x05D1;</span></div>
+            <div id="bdi_row" class="row"><bdi style="color:#ff0000">&#x05D0;</bdi><span style="color:#00aa00">1</span><bdi style="color:#0000ff">&#x05D1;</bdi></div>
+            <div id="iso_row" class="row"><span class="iso" style="color:#ff0000">&#x05D0;</span><span style="color:#00aa00">1</span><span class="iso" style="color:#0000ff">&#x05D1;</span></div>
+        </body></html>"#;
+
+        let mut host = open_host_with_font(html, "/fonts/bidi.ttf", bidi_block_font(), VIEWPORT);
+        let canvas = render_frame(&mut host);
+
+        // non-isolated rtl runs bridge across the digit: bet(blue), 1(green), alef(red)
+        assert_eq!(&pixel_at(&canvas, 12, 30)[..3], &[0, 0, 255]);
+        assert_eq!(&pixel_at(&canvas, 37, 30)[..3], &[0, 170, 0]);
+        assert_eq!(&pixel_at(&canvas, 62, 30)[..3], &[255, 0, 0]);
+        // <bdi> isolates prevent outer reordering: alef(red), 1(green), bet(blue)
+        assert_eq!(&pixel_at(&canvas, 12, 90)[..3], &[255, 0, 0]);
+        assert_eq!(&pixel_at(&canvas, 37, 90)[..3], &[0, 170, 0]);
+        assert_eq!(&pixel_at(&canvas, 62, 90)[..3], &[0, 0, 255]);
+        // explicit unicode-bidi: isolate matches <bdi>: alef(red), 1(green), bet(blue)
+        assert_eq!(&pixel_at(&canvas, 12, 150)[..3], &[255, 0, 0]);
+        assert_eq!(&pixel_at(&canvas, 37, 150)[..3], &[0, 170, 0]);
+        assert_eq!(&pixel_at(&canvas, 62, 150)[..3], &[0, 0, 255]);
+    }
+
+    #[test]
+    fn bidi_unicode_bidi_plaintext_and_dir_auto_per_paragraph() {
+        let html = r#"<!doctype html><html><head><style>
+            @font-face { font-family: "WptBidi"; src: url(/fonts/bidi.ttf); }
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            .row { font: 50px/50px "WptBidi"; width: 200px; position: absolute; left: 0; }
+            #auto_rtl { top: 0; }
+            #auto_ltr { top: 60px; }
+            #pt { top: 120px; white-space: pre; unicode-bidi: plaintext; }
+        </style></head><body>
+            <div id="auto_rtl" class="row" dir="auto"><span style="color:#ff0000">&#x05D0;</span><span style="color:#0000ff">A</span></div>
+            <div id="auto_ltr" class="row" dir="auto"><span style="color:#00aa00">1</span><span style="color:#ff0000">A</span><span style="color:#0000ff">&#x05D0;</span></div>
+            <pre id="pt" class="row"><span style="color:#ff0000">&#x05D0;</span><span style="color:#0000ff">A</span>
+<span style="color:#ff0000">A</span><span style="color:#0000ff">&#x05D0;</span></pre>
+        </body></html>"#;
+
+        let mut host = open_host_with_font(html, "/fonts/bidi.ttf", bidi_block_font(), VIEWPORT);
+        let canvas = render_frame(&mut host);
+
+        // dir="auto" starting with hebrew resolves rtl: a(blue) at x=[150..175], alef(red) at x=[175..200]
+        assert_eq!(&pixel_at(&canvas, 12, 30)[..3], &[255, 255, 255]);
+        assert_eq!(&pixel_at(&canvas, 162, 30)[..3], &[0, 0, 255]);
+        assert_eq!(&pixel_at(&canvas, 187, 30)[..3], &[255, 0, 0]);
+
+        // dir="auto" skips weak digit '1', finds strong 'a' -> ltr left-aligned: 1(green), a(red), alef(blue)
+        assert_eq!(&pixel_at(&canvas, 12, 90)[..3], &[0, 170, 0]);
+        assert_eq!(&pixel_at(&canvas, 37, 90)[..3], &[255, 0, 0]);
+        assert_eq!(&pixel_at(&canvas, 62, 90)[..3], &[0, 0, 255]);
+
+        // unicode-bidi: plaintext resolves each hard-break paragraph independently
+        // line 1 starts with hebrew -> rtl paragraph order: a(blue) to the left of alef(red)
+        let mut l1_blue_x = None;
+        let mut l1_red_x = None;
+        for x in 0..200 {
+            let p = pixel_at(&canvas, x, 150);
+            if p[2] > 200 && p[0] < 40 && l1_blue_x.is_none() {
+                l1_blue_x = Some(x);
+            }
+            if p[0] > 200 && p[2] < 40 && l1_red_x.is_none() {
+                l1_red_x = Some(x);
+            }
+        }
+        assert!(
+            l1_blue_x.is_some() && l1_red_x.is_some() && l1_blue_x.unwrap() < l1_red_x.unwrap(),
+            "plaintext line 1 should order A left of alef: blue={l1_blue_x:?} red={l1_red_x:?}"
+        );
+        // line 2 starts with latin -> ltr paragraph order: a(red) to the left of alef(blue)
+        let mut l2_red_x = None;
+        let mut l2_blue_x = None;
+        for x in 0..200 {
+            let p = pixel_at(&canvas, x, 200);
+            if p[0] > 200 && p[2] < 40 && l2_red_x.is_none() {
+                l2_red_x = Some(x);
+            }
+            if p[2] > 200 && p[0] < 40 && l2_blue_x.is_none() {
+                l2_blue_x = Some(x);
+            }
+        }
+        assert!(
+            l2_red_x.is_some() && l2_blue_x.is_some() && l2_red_x.unwrap() < l2_blue_x.unwrap(),
+            "plaintext line 2 should order A left of alef: red={l2_red_x:?} blue={l2_blue_x:?}"
+        );
+    }
+
+    #[test]
+    fn bidi_inline_background_box_and_atomic_inline_in_rtl() {
+        let html = r#"<!doctype html><html><head><style>
+            @font-face { font-family: "WptBidi"; src: url(/fonts/bidi.ttf); }
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            .row { font: 50px/50px "WptBidi"; width: 200px; direction: rtl; position: absolute; left: 0; }
+            #atomic { top: 0; }
+            #ib { display: inline-block; width: 30px; height: 20px; background: #00aa00; }
+            #boxed { top: 80px; }
+            #dec { background: #eeeeee; border-left: 10px solid #ff8800; border-right: 10px solid #00aaaa; }
+        </style></head><body>
+            <div id="atomic" class="row"><span style="color:#ff0000">&#x05D0;</span><span id="ib"></span><span style="color:#0000ff">&#x05D1;</span></div>
+            <div id="boxed" class="row"><span id="dec"><span style="color:#ff0000">&#x05D0;</span><span style="color:#0000ff">&#x05D1;</span></span></div>
+        </body></html>"#;
+
+        let mut host = open_host_with_font(html, "/fonts/bidi.ttf", bidi_block_font(), VIEWPORT);
+        let canvas = render_frame(&mut host);
+
+        // rtl row width 200, total 25+30+25=80 -> x=[120..200]: bet(blue 120..145), ib(green 145..175), alef(red 175..200)
+        assert_eq!(&pixel_at(&canvas, 132, 30)[..3], &[0, 0, 255]);
+        assert_eq!(&pixel_at(&canvas, 160, 30)[..3], &[0, 170, 0]);
+        assert_eq!(&pixel_at(&canvas, 187, 30)[..3], &[255, 0, 0]);
+
+        // inline box in rtl keeps physical left border on visual left and right border on visual right
+        // total width = 10 + 25 + 25 + 10 = 70 -> x=[130..200]
+        assert_eq!(&pixel_at(&canvas, 135, 105)[..3], &[255, 136, 0]);
+        assert_eq!(&pixel_at(&canvas, 152, 110)[..3], &[0, 0, 255]);
+        assert_eq!(&pixel_at(&canvas, 177, 110)[..3], &[255, 0, 0]);
+        assert_eq!(&pixel_at(&canvas, 195, 105)[..3], &[0, 170, 170]);
+    }
+}
+
+mod opentype_indic_shaping {
+    use super::*;
+    use synth_ttf::{anchor, build, cov_f1, gdef_classes, ot_layout, push_u16};
+
+    fn single_sub_f2(pairs: &[(u16, u16)]) -> Vec<u8> {
+        let mut sorted = pairs.to_vec();
+        sorted.sort_by_key(|&(from, _)| from);
+        let froms: Vec<u16> = sorted.iter().map(|&(f, _)| f).collect();
+        let cov = cov_f1(&froms);
+        let mut out = Vec::new();
+        push_u16(&mut out, 2);
+        push_u16(&mut out, (6 + sorted.len() * 2) as u16);
+        push_u16(&mut out, sorted.len() as u16);
+        for &(_, to) in &sorted {
+            push_u16(&mut out, to);
+        }
+        out.extend(cov);
+        out
+    }
+
+    type LigRule<'a> = (u16, &'a [(u16, &'a [u16])]);
+
+    fn lig_sub_f1(rules: &[LigRule<'_>]) -> Vec<u8> {
+        let mut sorted: Vec<_> = rules.to_vec();
+        sorted.sort_by_key(|&(first, _)| first);
+        let firsts: Vec<u16> = sorted.iter().map(|&(f, _)| f).collect();
+        let cov = cov_f1(&firsts);
+        let cov_off = (6 + sorted.len() * 2) as u16;
+        let mut set_tables = Vec::new();
+        let mut set_rel = usize::from(cov_off) + cov.len();
+        let mut set_offs = Vec::new();
+        for &(_, ligs) in &sorted {
+            set_offs.push(set_rel as u16);
+            let mut st = Vec::new();
+            push_u16(&mut st, ligs.len() as u16);
+            let mut l_rel = 2 + ligs.len() * 2;
+            let mut l_tables = Vec::new();
+            for &(lig_gid, rest) in ligs {
+                push_u16(&mut st, l_rel as u16);
+                let mut lt = Vec::new();
+                push_u16(&mut lt, lig_gid);
+                push_u16(&mut lt, (rest.len() + 1) as u16);
+                for &g in rest {
+                    push_u16(&mut lt, g);
+                }
+                l_rel += lt.len();
+                l_tables.push(lt);
+            }
+            for lt in l_tables {
+                st.extend(lt);
+            }
+            set_rel += st.len();
+            set_tables.push(st);
+        }
+        let mut out = Vec::new();
+        push_u16(&mut out, 1);
+        push_u16(&mut out, cov_off);
+        push_u16(&mut out, sorted.len() as u16);
+        for off in set_offs {
+            push_u16(&mut out, off);
+        }
+        out.extend(cov);
+        for st in set_tables {
+            out.extend(st);
+        }
+        out
+    }
+
+    fn mark_to_base_f1(
+        mark_gid: u16,
+        base_gid: u16,
+        mark_anchor: (i16, i16),
+        base_anchor: (i16, i16),
+    ) -> Vec<u8> {
+        let mc = cov_f1(&[mark_gid]);
+        let bc = cov_f1(&[base_gid]);
+        let mut ma = Vec::new();
+        push_u16(&mut ma, 1);
+        push_u16(&mut ma, 0);
+        push_u16(&mut ma, 6);
+        ma.extend(anchor(mark_anchor.0, mark_anchor.1));
+        let mut ba = Vec::new();
+        push_u16(&mut ba, 1);
+        push_u16(&mut ba, 4);
+        ba.extend(anchor(base_anchor.0, base_anchor.1));
+        let o1 = 12_u16;
+        let o2 = o1 + mc.len() as u16;
+        let o3 = o2 + bc.len() as u16;
+        let o4 = o3 + ma.len() as u16;
+        let mut out = Vec::new();
+        push_u16(&mut out, 1);
+        push_u16(&mut out, o1);
+        push_u16(&mut out, o2);
+        push_u16(&mut out, 1);
+        push_u16(&mut out, o3);
+        push_u16(&mut out, o4);
+        out.extend(mc);
+        out.extend(bc);
+        out.extend(ma);
+        out.extend(ba);
+        out
+    }
+
+    type ScriptSpec<'a> = ([u8; 4], &'a [([u8; 4], &'a [u16])]);
+
+    fn ot_layout_scripts(
+        scripts: &[ScriptSpec<'_>],
+        lookups: &[(u16, u16, Vec<Vec<u8>>)],
+    ) -> Vec<u8> {
+        let mut sorted: Vec<_> = scripts.to_vec();
+        sorted.sort_by_key(|&(tag, _)| tag);
+
+        let mut all_features: Vec<([u8; 4], Vec<u16>)> = Vec::new();
+        let mut script_feat_indices: Vec<Vec<u16>> = Vec::new();
+        for &(_, feats) in &sorted {
+            let mut idxs = Vec::new();
+            for &(ftag, lidxs) in feats {
+                idxs.push(all_features.len() as u16);
+                all_features.push((ftag, lidxs.to_vec()));
+            }
+            script_feat_indices.push(idxs);
+        }
+
+        let mut out = vec![0_u8; 10];
+        out[0..4].copy_from_slice(&0x0001_0000_u32.to_be_bytes());
+        let script_list_off = out.len() as u16;
+        out[4..6].copy_from_slice(&script_list_off.to_be_bytes());
+        push_u16(&mut out, sorted.len() as u16);
+        let mut st_rel = 2 + sorted.len() * 6;
+        let mut script_tables = Vec::new();
+        for ((tag, _), fidxs) in sorted.iter().zip(script_feat_indices.iter()) {
+            out.extend(tag);
+            push_u16(&mut out, st_rel as u16);
+            let mut st = Vec::new();
+            push_u16(&mut st, 4); // defaultlangsys offset
+            push_u16(&mut st, 0); // langsyscount
+            push_u16(&mut st, 0); // lookuporder
+            push_u16(&mut st, 0xFFFF); // reqfeatureindex
+            push_u16(&mut st, fidxs.len() as u16);
+            for &fi in fidxs {
+                push_u16(&mut st, fi);
+            }
+            st_rel += st.len();
+            script_tables.push(st);
+        }
+        for st in script_tables {
+            out.extend(st);
+        }
+
+        let feature_list_off = out.len() as u16;
+        out[6..8].copy_from_slice(&feature_list_off.to_be_bytes());
+        push_u16(&mut out, all_features.len() as u16);
+        let mut feat_tables = Vec::new();
+        let mut rel = 2 + all_features.len() * 6;
+        for (tag, lidxs) in &all_features {
+            out.extend(tag);
+            push_u16(&mut out, rel as u16);
+            let mut ft = Vec::new();
+            push_u16(&mut ft, 0);
+            push_u16(&mut ft, lidxs.len() as u16);
+            for &li in lidxs {
+                push_u16(&mut ft, li);
+            }
+            rel += ft.len();
+            feat_tables.push(ft);
+        }
+        for ft in feat_tables {
+            out.extend(ft);
+        }
+
+        let lookup_list_off = out.len() as u16;
+        out[8..10].copy_from_slice(&lookup_list_off.to_be_bytes());
+        push_u16(&mut out, lookups.len() as u16);
+        let mut ltables = Vec::new();
+        let mut lrel = 2 + lookups.len() * 2;
+        for (kind, flag, subs) in lookups {
+            push_u16(&mut out, lrel as u16);
+            let mut lt = Vec::new();
+            push_u16(&mut lt, *kind);
+            push_u16(&mut lt, *flag);
+            push_u16(&mut lt, subs.len() as u16);
+            let mut srel = 6 + subs.len() * 2;
+            for sub in subs {
+                push_u16(&mut lt, srel as u16);
+                srel += sub.len();
+            }
+            for sub in subs {
+                lt.extend(sub);
+            }
+            lrel += lt.len();
+            ltables.push(lt);
+        }
+        for lt in ltables {
+            out.extend(lt);
+        }
+        out
+    }
+
+    #[test]
+    fn indic_devanagari_reph_rphf_and_prebase_matra_reordering() {
+        // ka(1): adv 600 [100..500, 0..300]; ra(2): adv 600; halant(3): adv 400
+        // matra i(4): adv 400 tall rect [0..300, 0..450]; reph(5): mark adv 0 [0..200, 0..150]
+        let gdef = gdef_classes(&[0, 1, 1, 3, 1, 3]);
+        let rphf = lig_sub_f1(&[(2, &[(5, &[3])])]);
+        let gsub = ot_layout(*b"dev2", &[(*b"rphf", vec![0])], &[(4, 0, vec![rphf])]);
+        let abvm = mark_to_base_f1(5, 1, (100, 0), (300, 450));
+        let gpos = ot_layout(*b"dev2", &[(*b"abvm", vec![0])], &[(4, 0, vec![abvm])]);
+        let ttf = build(
+            &[(0x0915, 1), (0x0930, 2), (0x094D, 3), (0x093F, 4)],
+            &[
+                (500, None),
+                (600, Some((100, 0, 500, 300))),
+                (600, Some((100, 0, 500, 300))),
+                (400, Some((0, 0, 200, 100))),
+                (400, Some((0, 0, 300, 450))),
+                (0, Some((0, 0, 200, 150))),
+            ],
+            Some(gdef),
+            Some(gsub),
+            Some(gpos),
+        );
+
+        let html = r#"<!doctype html><html><head><style>
+            @font-face { font-family: "WptDeva"; src: url(/fonts/deva.ttf); }
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            .s { font: 100px/100px "WptDeva"; color: #000000; position: absolute; left: 20px; display: inline-block; }
+            #reph { top: 20px; }
+            #matra { top: 140px; }
+            #both { left: 180px; top: 20px; }
+        </style></head><body>
+            <span id="reph" class="s">&#x0930;&#x094D;&#x0915;</span>
+            <span id="matra" class="s">&#x0915;&#x093F;</span>
+            <span id="both" class="s">&#x0930;&#x094D;&#x0915;&#x093F;</span>
+            <div id="out"></div>
+            <script>
+                const w = id => Math.round(document.getElementById(id).getBoundingClientRect().width);
+                document.getElementById("out").textContent = [w("reph"), w("matra"), w("both")].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host_with_font(html, "/fonts/deva.ttf", ttf, VIEWPORT);
+        let canvas = render_frame(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "60,100,100");
+
+        // #reph baseline y=100: ka at x=[30..70], y=[70..100]; reph moved after ka and attached above at x=[40..60], y=[40..55]
+        assert!(pixel_at(&canvas, 50, 85)[0] < 40, "ka base should paint");
+        assert!(
+            pixel_at(&canvas, 50, 48)[0] < 40,
+            "reph should reorder after ka and attach via abvm"
+        );
+
+        // #matra baseline y=220: pre-base matra i reordered first at x=[20..50], tall y=[175..220]; ka at x=[70..110], y=[190..220]
+        assert!(
+            pixel_at(&canvas, 35, 182)[0] < 40,
+            "tall pre-base matra i should paint to the left of ka"
+        );
+        assert_eq!(&pixel_at(&canvas, 90, 182)[..3], &[255, 255, 255]);
+        assert!(
+            pixel_at(&canvas, 90, 205)[0] < 40,
+            "ka should paint after reordered pre-base matra i"
+        );
+
+        // #both baseline y=100, left=180: matra i at x=[180..210], ka at x=[230..270], reph above ka at x=[240..260], y=[40..55]
+        assert!(pixel_at(&canvas, 195, 62)[0] < 40, "matra i on left");
+        assert!(pixel_at(&canvas, 250, 85)[0] < 40, "ka in middle");
+        assert!(pixel_at(&canvas, 250, 48)[0] < 40, "reph above ka");
+    }
+
+    #[test]
+    fn indic_devanagari_half_blwf_pstf_and_conjunct_pres_abvs_blws_psts() {
+        let half = lig_sub_f1(&[(1, &[(9, &[3])])]); // ka + halant -> ka_half(9)
+        let blwf = lig_sub_f1(&[(3, &[(11, &[4])])]); // halant + ra -> ra_blwf(11)
+        let pstf = lig_sub_f1(&[(3, &[(12, &[5])])]); // halant + ya -> ya_pstf(12)
+        let pres = lig_sub_f1(&[(9, &[(10, &[2])])]); // ka_half + ssa -> kssa(10)
+        let blws = lig_sub_f1(&[(1, &[(13, &[11])])]); // ka + ra_blwf -> ka_ra_blws(13)
+        let abvs = lig_sub_f1(&[(1, &[(14, &[7])])]); // ka + matra_e -> ka_e_abvs(14)
+        let psts = lig_sub_f1(&[(1, &[(15, &[12])])]); // ka + ya_pstf -> ka_ya_psts(15)
+
+        let gsub = ot_layout(
+            *b"dev2",
+            &[
+                (*b"blwf", vec![1]),
+                (*b"half", vec![0]),
+                (*b"pstf", vec![2]),
+                (*b"pres", vec![3]),
+                (*b"abvs", vec![5]),
+                (*b"blws", vec![4]),
+                (*b"psts", vec![6]),
+            ],
+            &[
+                (4, 0, vec![half]),
+                (4, 0, vec![blwf]),
+                (4, 0, vec![pstf]),
+                (4, 0, vec![pres]),
+                (4, 0, vec![blws]),
+                (4, 0, vec![abvs]),
+                (4, 0, vec![psts]),
+            ],
+        );
+        let ttf = build(
+            &[
+                (0x0915, 1), // ka
+                (0x0937, 2), // ssa
+                (0x094D, 3), // halant
+                (0x0930, 4), // ra
+                (0x092F, 5), // ya
+                (0x0941, 6), // matra u
+                (0x0947, 7), // matra e
+                (0x093E, 8), // matra aa
+            ],
+            &[
+                (500, None),
+                (600, Some((0, 0, 500, 300))), // 1 ka
+                (600, Some((0, 0, 500, 300))), // 2 ssa
+                (400, Some((0, 0, 200, 100))), // 3 halant
+                (600, Some((0, 0, 500, 300))), // 4 ra
+                (600, Some((0, 0, 500, 300))), // 5 ya
+                (300, Some((0, 0, 200, 100))), // 6 matra u
+                (300, Some((0, 0, 200, 100))), // 7 matra e
+                (300, Some((0, 0, 200, 100))), // 8 matra aa
+                (400, Some((0, 0, 350, 300))), // 9 ka_half
+                (700, Some((0, 0, 650, 300))), // 10 kssa (half + pres)
+                (100, Some((0, 0, 100, 100))), // 11 ra_blwf
+                (300, Some((0, 0, 250, 300))), // 12 ya_pstf
+                (650, Some((0, 0, 600, 300))), // 13 ka_ra_blws (blwf + blws)
+                (550, Some((0, 0, 500, 300))), // 14 ka_e_abvs (abvs)
+                (750, Some((0, 0, 700, 300))), // 15 ka_ya_psts (pstf + psts)
+            ],
+            None,
+            Some(gsub),
+            None,
+        );
+
+        let html = r#"<!doctype html><html><head><style>
+            @font-face { font-family: "WptConj"; src: url(/fonts/conj.ttf); }
+            * { margin: 0; padding: 0; }
+            span { font: 100px/100px "WptConj"; display: inline-block; }
+        </style></head><body>
+            <span id="kssa">&#x0915;&#x094D;&#x0937;</span>
+            <span id="half_only">&#x0915;&#x094D;&#x0915;</span>
+            <span id="blw">&#x0915;&#x094D;&#x0930;</span>
+            <span id="abv">&#x0915;&#x0947;</span>
+            <span id="pst">&#x0915;&#x094D;&#x092F;</span>
+            <div id="out"></div>
+            <script>
+                const w = id => Math.round(document.getElementById(id).getBoundingClientRect().width);
+                document.getElementById("out").textContent = [
+                    w("kssa"), w("half_only"), w("blw"), w("abv"), w("pst")
+                ].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host_with_font(html, "/fonts/conj.ttf", ttf, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // kssa: 70 (half+pres); half_only: 40+60=100; blw: 65 (blwf+blws); abv: 55 (abvs); pst: 75 (pstf+psts)
+        assert_eq!(text_of(&mut host, "out"), "70,100,65,55,75");
+    }
+
+    #[test]
+    fn indic_devanagari_zwnj_blocks_conjunct_and_v1_deva_fallback() {
+        // dev2 font: half (ka+halant->ka_half 400) + pres (ka_half+ssa->kssa 700)
+        let half = lig_sub_f1(&[(1, &[(4, &[3])])]);
+        let pres = lig_sub_f1(&[(4, &[(5, &[2])])]);
+        let gsub_v2 = ot_layout(
+            *b"dev2",
+            &[(*b"half", vec![0]), (*b"pres", vec![1])],
+            &[(4, 0, vec![half]), (4, 0, vec![pres])],
+        );
+        let ttf_v2 = build(
+            &[(0x0915, 1), (0x0937, 2), (0x094D, 3)],
+            &[
+                (500, None),
+                (600, Some((0, 0, 500, 300))),
+                (600, Some((0, 0, 500, 300))),
+                (400, Some((0, 0, 200, 100))),
+                (400, Some((0, 0, 350, 300))),
+                (700, Some((0, 0, 650, 300))),
+            ],
+            None,
+            Some(gsub_v2),
+            None,
+        );
+
+        // legacy deva v1 font: blwf matches ra(2) + halant(3) -> ra_v1(4, adv 100) after v1 h+c swap
+        let blwf_v1 = lig_sub_f1(&[(2, &[(4, &[3])])]);
+        let gsub_v1 = ot_layout(*b"deva", &[(*b"blwf", vec![0])], &[(4, 0, vec![blwf_v1])]);
+        let ttf_v1 = build(
+            &[(0x0915, 1), (0x0930, 2), (0x094D, 3)],
+            &[
+                (500, None),
+                (600, Some((0, 0, 500, 300))),
+                (600, Some((0, 0, 500, 300))),
+                (400, Some((0, 0, 200, 100))),
+                (100, Some((0, 0, 100, 100))),
+            ],
+            None,
+            Some(gsub_v1),
+            None,
+        );
+
+        let html = r#"<!doctype html><html><head><style>
+            @font-face { font-family: "WptV2"; src: url(/fonts/v2.ttf); }
+            @font-face { font-family: "WptV1"; src: url(/fonts/v1.ttf); }
+            * { margin: 0; padding: 0; }
+            .v2 { font: 100px/100px "WptV2"; display: inline-block; }
+            .v1 { font: 100px/100px "WptV1"; display: inline-block; }
+        </style></head><body>
+            <span id="lig" class="v2">&#x0915;&#x094D;&#x0937;</span>
+            <span id="zwnj" class="v2">&#x0915;&#x094D;&#x200C;&#x0937;</span>
+            <span id="zwj" class="v2">&#x0915;&#x094D;&#x200D;</span>
+            <span id="deva_v1" class="v1">&#x0915;&#x094D;&#x0930;</span>
+            <div id="out"></div>
+            <script>
+                const w = id => Math.round(document.getElementById(id).getBoundingClientRect().width);
+                document.getElementById("out").textContent = [
+                    w("lig"), w("zwnj"), w("zwj"), w("deva_v1")
+                ].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut resources = bundle(html);
+        resources
+            .insert("/fonts/v2.ttf", "font/ttf", ttf_v2)
+            .expect("v2 font");
+        resources
+            .insert("/fonts/v1.ttf", "font/ttf", ttf_v1)
+            .expect("v1 font");
+        let mut host = EngineHost::new(Browser::new(resources), VIEWPORT);
+        host.navigate("https://app.ceri.invalid/index.html")
+            .expect("page should load");
+        let _ = render_frame(&mut host);
+        // lig: 70; zwnj blocks half+pres (60+40+60=160); trailing halant+zwj forces half (40); deva v1: ka(60)+ra_v1(10)=70
+        assert_eq!(text_of(&mut host, "out"), "70,160,40,70");
+    }
+
+    #[test]
+    fn indic_devanagari_coexists_with_arabic_and_latin_shaping() {
+        // multi-script font supporting latn (liga), arab (init/fina), and dev2 (half/pres) simultaneously
+        let latin_liga = lig_sub_f1(&[(1, &[(3, &[2])])]); // f(1) + i(2) -> fi(3, adv 700)
+        let arab_init = single_sub_f2(&[(4, 5)]); // beh(4, 600) -> init(5, 400)
+        let arab_fina = single_sub_f2(&[(4, 6)]); // beh(4, 600) -> fina(6, 450)
+        let deva_half = lig_sub_f1(&[(7, &[(10, &[9])])]); // ka(7) + halant(9) -> ka_half(10, 400)
+        let deva_pres = lig_sub_f1(&[(10, &[(11, &[8])])]); // ka_half(10) + ssa(8) -> kssa(11, 700)
+
+        let gsub = ot_layout_scripts(
+            &[
+                (*b"arab", &[(*b"init", &[1]), (*b"fina", &[2])]),
+                (*b"dev2", &[(*b"half", &[3]), (*b"pres", &[4])]),
+                (*b"latn", &[(*b"liga", &[0])]),
+            ],
+            &[
+                (4, 0, vec![latin_liga]),
+                (1, 0, vec![arab_init]),
+                (1, 0, vec![arab_fina]),
+                (4, 0, vec![deva_half]),
+                (4, 0, vec![deva_pres]),
+            ],
+        );
+        let ttf = build(
+            &[
+                (b'f' as u16, 1),
+                (b'i' as u16, 2),
+                (0x0628, 4), // arabic beh
+                (0x0915, 7), // devanagari ka
+                (0x0937, 8), // devanagari ssa
+                (0x094D, 9), // devanagari halant
+            ],
+            &[
+                (500, None),
+                (500, Some((0, 0, 400, 300))), // 1 f
+                (500, Some((0, 0, 400, 300))), // 2 i
+                (700, Some((0, 0, 600, 300))), // 3 fi
+                (600, Some((0, 0, 500, 300))), // 4 beh isolated
+                (400, Some((0, 0, 350, 300))), // 5 beh init
+                (450, Some((0, 0, 400, 300))), // 6 beh fina
+                (600, Some((0, 0, 500, 300))), // 7 ka
+                (600, Some((0, 0, 500, 300))), // 8 ssa
+                (400, Some((0, 0, 200, 100))), // 9 halant
+                (400, Some((0, 0, 350, 300))), // 10 ka_half
+                (700, Some((0, 0, 650, 300))), // 11 kssa
+            ],
+            None,
+            Some(gsub),
+            None,
+        );
+
+        let html = r#"<!doctype html><html><head><style>
+            @font-face { font-family: "WptMulti"; src: url(/fonts/multi.ttf); }
+            * { margin: 0; padding: 0; }
+            span { font: 100px/100px "WptMulti"; display: inline-block; }
+        </style></head><body>
+            <span id="lat">fi</span>
+            <span id="arb" dir="rtl">&#x0628;&#x0628;</span>
+            <span id="dev">&#x0915;&#x094D;&#x0937;</span>
+            <div id="out"></div>
+            <script>
+                const w = id => Math.round(document.getElementById(id).getBoundingClientRect().width);
+                document.getElementById("out").textContent = [w("lat"), w("arb"), w("dev")].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host_with_font(html, "/fonts/multi.ttf", ttf, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // latn fi: 70; arab init+fina: 40+45=85; dev2 half+pres: 70
+        assert_eq!(text_of(&mut host, "out"), "70,85,70");
+    }
+}
+
+mod margin_collapse_empty_blocks {
+    use super::*;
+
+    #[test]
+    fn margin_collapse_empty_block_self_collapses_between_siblings() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #a { height: 20px; margin-bottom: 25px; }
+            #empty { margin-top: 40px; margin-bottom: 15px; }
+            #b { height: 20px; margin-top: 10px; margin-bottom: 10px; }
+            #e1 { margin-top: 30px; margin-bottom: 5px; }
+            #e2 { margin-top: 8px; margin-bottom: 50px; }
+            #e3 { margin-top: 20px; margin-bottom: 15px; }
+            #c { height: 20px; margin-top: 12px; }
+        </style></head><body>
+            <div id="a"></div>
+            <div id="empty"></div>
+            <div id="b"></div>
+            <div id="e1"></div>
+            <div id="e2"></div>
+            <div id="e3"></div>
+            <div id="c"></div>
+            <div id="out"></div>
+            <script>
+                const top = id => Math.round(document.getElementById(id).getBoundingClientRect().top);
+                document.getElementById("out").textContent = [top("a"), top("b"), top("c")].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // a: 0..20; gap(a,b) = max(25,40,15,10) = 40 -> b: 60..80
+        // gap(b,c) = max(10,30,5,8,50,20,15,12) = 50 -> c: 130..150
+        assert_eq!(text_of(&mut host, "out"), "0,60,130");
+    }
+
+    #[test]
+    fn margin_collapse_empty_block_positive_and_negative_margins() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #a { height: 20px; margin-bottom: 30px; }
+            #e1 { margin-top: 20px; margin-bottom: -10px; }
+            #b { height: 30px; margin-top: 15px; margin-bottom: -5px; }
+            #e2 { margin-top: -15px; margin-bottom: -25px; }
+            #c { height: 30px; margin-top: -10px; margin-bottom: 40px; }
+            #e3 { margin-top: -12px; margin-bottom: -18px; }
+            #d { height: 20px; margin-top: 10px; }
+        </style></head><body>
+            <div id="a"></div>
+            <div id="e1"></div>
+            <div id="b"></div>
+            <div id="e2"></div>
+            <div id="c"></div>
+            <div id="e3"></div>
+            <div id="d"></div>
+            <div id="out"></div>
+            <script>
+                const top = id => Math.round(document.getElementById(id).getBoundingClientRect().top);
+                document.getElementById("out").textContent = [top("b"), top("c"), top("d")].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // a: 0..20; max(30,20,15)+min(-10) = 20 -> b: 40..70
+        // min(-5,-15,-25,-10) = -25 -> c: 45..75
+        // max(40,10)+min(-12,-18) = 22 -> d: 97..117
+        assert_eq!(text_of(&mut host, "out"), "40,45,97");
+    }
+
+    #[test]
+    fn margin_collapse_nested_empty_blocks_and_parent_edge_pass_through() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #lead_wrap { margin-top: 15px; }
+            #lead_empty { margin-top: 30px; margin-bottom: 45px; }
+            #lead_child { height: 20px; margin-top: 10px; margin-bottom: 10px; }
+            #nest_o { margin: 25px 0; }
+            #nest_m { margin: 35px 0; }
+            #nest_i { margin: 15px 0; }
+            #after_nest { height: 20px; margin-top: 5px; }
+            #bordered { border-top: 2px solid #000; border-bottom: 2px solid #000; }
+            #bordered_empty { margin-top: 30px; margin-bottom: 20px; }
+            #bot_only { border-bottom: 2px solid #000; }
+            #bot_empty { margin-top: 25px; margin-bottom: 40px; }
+        </style></head><body>
+            <div id="lead_wrap">
+                <div id="lead_empty"></div>
+                <div id="lead_child"></div>
+            </div>
+            <div id="nest_o"><div id="nest_m"><div id="nest_i"></div></div></div>
+            <div id="after_nest"></div>
+            <div id="bordered"><div id="bordered_empty"></div></div>
+            <div id="bot_only"><div id="bot_empty"></div></div>
+            <div id="out"></div>
+            <script>
+                const r = id => document.getElementById(id).getBoundingClientRect();
+                document.getElementById("out").textContent = [
+                    Math.round(r("lead_wrap").top),
+                    Math.round(r("lead_child").top),
+                    Math.round(r("after_nest").top),
+                    Math.round(r("bordered").height),
+                    Math.round(r("bot_only").top - r("bordered").bottom),
+                    Math.round(r("bot_only").height)
+                ].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // lead_wrap/lead_child collapse through top: max(15,30,45,10) = 45; lead_child ends at 65
+        // nested empty chain between lead_child(mb:10) and after_nest(mt:5): max(10,25,35,15,5) = 35 -> after_nest at 100
+        // bordered contains self-collapsing child: content height max(30,20) = 30 + 4 border = 34
+        // bot_only collapses child margin max(25,40)=40 through its open top edge, leaving 2px border-bottom height
+        assert_eq!(text_of(&mut host, "out"), "45,45,100,34,40,2");
+    }
+
+    #[test]
+    fn margin_collapse_barriers_prevent_self_collapsing() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            .row { height: 10px; }
+            .m { margin-top: 20px; margin-bottom: 30px; }
+            #b_border { border-top: 1px solid #000; }
+            #b_pad { padding-top: 1px; }
+            #b_minh { min-height: 1px; }
+            #b_bfc { overflow: hidden; }
+            #b_flow { display: flow-root; }
+            #zero_h { height: 0px; }
+        </style></head><body>
+            <div id="r0" class="row"></div><div id="b_border" class="m"></div>
+            <div id="r1" class="row"></div><div id="b_pad" class="m"></div>
+            <div id="r2" class="row"></div><div id="b_minh" class="m"></div>
+            <div id="r3" class="row"></div><div id="b_bfc" class="m"></div>
+            <div id="r4" class="row"></div><div id="b_flow" class="m"></div>
+            <div id="r5" class="row"></div><div id="zero_h" class="m"></div>
+            <div id="r6" class="row"></div>
+            <div id="out"></div>
+            <script>
+                const gap = (a, b) => Math.round(
+                    document.getElementById(b).getBoundingClientRect().top -
+                    document.getElementById(a).getBoundingClientRect().bottom
+                );
+                document.getElementById("out").textContent = [
+                    gap("r0", "r1"),
+                    gap("r1", "r2"),
+                    gap("r2", "r3"),
+                    gap("r3", "r4"),
+                    gap("r4", "r5"),
+                    gap("r5", "r6")
+                ].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // border(1), padding(1), min-height(1) -> 20+1+30=51; overflow:hidden and flow-root establish bfc -> 20+0+30=50
+        // explicit height: 0px without barriers still self-collapses -> max(20,30)=30
+        assert_eq!(text_of(&mut host, "out"), "51,51,51,50,50,30");
+    }
+}
+
+mod table_border_collapse_and_columns {
+    use super::*;
+
+    #[test]
+    fn table_border_collapse_hidden_and_width_conflict_priority() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            body { background: #ffffff; }
+            table { border-collapse: collapse; table-layout: fixed; position: absolute; left: 20px; }
+            td { width: 80px; height: 40px; background: #ffffff; }
+            #t_hid { top: 20px; }
+            #h1 { border-right: 10px solid #ff0000; }
+            #h2 { border-left: 1px hidden #0000ff; }
+            #t_wid { top: 100px; }
+            #w1 { border-right: 2px solid #ff0000; }
+            #w2 { border-left: 10px solid #0000ff; }
+        </style></head><body>
+            <table id="t_hid"><tr><td id="h1"></td><td id="h2"></td></tr></table>
+            <table id="t_wid"><tr><td id="w1"></td><td id="w2"></td></tr></table>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+
+        // hidden suppresses the competing 10px red solid border across the entire shared seam
+        for x in 90..112 {
+            assert_eq!(
+                &pixel_at(&canvas, x, 40)[..3],
+                &[255, 255, 255],
+                "hidden border must suppress red at x={x}"
+            );
+        }
+        // wider 10px blue beats 2px red with zero red bleed across the shared seam
+        let mut blue_px = 0;
+        for x in 90..112 {
+            let p = pixel_at(&canvas, x, 120);
+            assert!(
+                !(p[0] > 180 && p[2] < 60),
+                "losing 2px red border bled at x={x}: {p:?}"
+            );
+            if p[2] > 200 && p[0] < 40 {
+                blue_px += 1;
+            }
+        }
+        assert!(blue_px >= 8, "expected ~10px blue border, got {blue_px}");
+    }
+
+    #[test]
+    fn table_border_collapse_style_priority_chain() {
+        // loser placed on left, higher-priority winner placed on right so ltr left-tiebreak cannot mask bugs
+        let pairs = [
+            ("solid", "double"),
+            ("dashed", "solid"),
+            ("dotted", "dashed"),
+            ("ridge", "dotted"),
+            ("outset", "ridge"),
+            ("groove", "outset"),
+            ("inset", "groove"),
+        ];
+        let mut rows = String::new();
+        for (idx, (loser, winner)) in pairs.iter().enumerate() {
+            let top = 10 + idx * 38;
+            rows.push_str(&format!(
+                r#"<table style="top:{top}px"><tr>
+                    <td style="border-right: 8px {loser} #0000ff"></td>
+                    <td style="border-left: 8px {winner} #ff0000"></td>
+                </tr></table>"#
+            ));
+        }
+        let html = format!(
+            r#"<!doctype html><html><head><style>
+                * {{ margin: 0; padding: 0; box-sizing: border-box; }}
+                body {{ background: #ffffff; }}
+                table {{ border-collapse: collapse; table-layout: fixed; position: absolute; left: 20px; }}
+                td {{ width: 60px; height: 28px; background: #ffffff; }}
+            </style></head><body>{rows}</body></html>"#
+        );
+
+        let mut host = open_host(&html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+
+        for (idx, (loser, winner)) in pairs.iter().enumerate() {
+            let y0 = (10 + idx * 38) as u32;
+            let mut saw_red_tone = false;
+            let mut saw_blue_tone = false;
+            for y in (y0 + 2)..(y0 + 26) {
+                for x in 72..88 {
+                    let p = pixel_at(&canvas, x, y);
+                    if i16::from(p[0]) > i16::from(p[2]) + 60 {
+                        saw_red_tone = true;
+                    }
+                    if i16::from(p[2]) > i16::from(p[0]) + 60 {
+                        saw_blue_tone = true;
+                    }
+                }
+            }
+            assert!(
+                saw_red_tone && !saw_blue_tone,
+                "style priority {winner} > {loser} failed: red={saw_red_tone} blue={saw_blue_tone}"
+            );
+        }
+    }
+
+    #[test]
+    fn table_border_collapse_element_priority_and_tie_breakers() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            body { background: #ffffff; }
+            table { border-collapse: collapse; table-layout: fixed; position: absolute; }
+            td { width: 50px; height: 30px; background: #ffffff; }
+
+            /* element priority chain: td > tr > tbody > col > colgroup > table */
+            #e1 { left: 10px; top: 10px; }
+            #e1 tr { border-top: 8px solid #0000ff; }
+            #e1 td { border-top: 8px solid #ff0000; }
+
+            #e2 { left: 80px; top: 10px; }
+            #e2 tbody { border-top: 8px solid #0000ff; }
+            #e2 tr { border-top: 8px solid #00aa00; }
+
+            #e3 { left: 150px; top: 10px; }
+            #e3 col { border-top: 8px solid #0000ff; }
+            #e3 tbody { border-top: 8px solid #ff8800; }
+
+            #e4 { left: 220px; top: 10px; }
+            #e4 colgroup { border-top: 8px solid #0000ff; }
+            #e4 col { border-top: 8px solid #aa00aa; }
+
+            #e5 { left: 290px; top: 10px; border-top: 8px solid #0000ff; }
+            #e5 colgroup { border-top: 8px solid #00aaaa; }
+
+            /* same-element tie breakers: ltr left wins, rtl right wins, vertical top wins */
+            #t_ltr { left: 10px; top: 90px; direction: ltr; }
+            #t_rtl { left: 150px; top: 90px; direction: rtl; }
+            #t_ver { left: 290px; top: 90px; }
+        </style></head><body>
+            <table id="e1"><tbody><tr><td></td></tr></tbody></table>
+            <table id="e2"><tbody><tr><td></td></tr></tbody></table>
+            <table id="e3"><colgroup><col></colgroup><tbody><tr><td></td></tr></tbody></table>
+            <table id="e4"><colgroup><col></colgroup><tbody><tr><td></td></tr></tbody></table>
+            <table id="e5"><colgroup><col></colgroup><tbody><tr><td></td></tr></tbody></table>
+
+            <table id="t_ltr"><tr>
+                <td style="border-right: 8px solid #ff0000"></td>
+                <td style="border-left: 8px solid #0000ff"></td>
+            </tr></table>
+            <table id="t_rtl"><tr>
+                <td style="border-right: 8px solid #0000ff"></td>
+                <td style="border-left: 8px solid #ff0000"></td>
+            </tr></table>
+            <table id="t_ver">
+                <tr><td style="border-bottom: 8px solid #ff0000"></td></tr>
+                <tr><td style="border-top: 8px solid #0000ff"></td></tr>
+            </table>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+
+        let has_color_near = |x0: u32, y0: u32, w: u32, h: u32, target: [u8; 3]| -> bool {
+            for y in y0..(y0 + h) {
+                for x in x0..(x0 + w) {
+                    if pixel_at(&canvas, x, y)[..3] == target {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+
+        assert!(has_color_near(20, 6, 30, 12, [255, 0, 0]), "td > tr");
+        assert!(has_color_near(90, 6, 30, 12, [0, 170, 0]), "tr > tbody");
+        assert!(has_color_near(160, 6, 30, 12, [255, 136, 0]), "tbody > col");
+        assert!(
+            has_color_near(230, 6, 30, 12, [170, 0, 170]),
+            "col > colgroup"
+        );
+        assert!(
+            has_color_near(300, 6, 30, 12, [0, 170, 170]),
+            "colgroup > table"
+        );
+
+        // ltr seam at x~60: left red wins over right blue
+        assert!(has_color_near(54, 98, 12, 14, [255, 0, 0]));
+        assert!(!has_color_near(54, 98, 12, 14, [0, 0, 255]));
+        // rtl seam at x~200: first logical (right) cell red wins over second (left) cell blue
+        assert!(has_color_near(194, 98, 12, 14, [255, 0, 0]));
+        assert!(!has_color_near(194, 98, 12, 14, [0, 0, 255]));
+        // vertical seam at y~120: top red wins over bottom blue
+        assert!(has_color_near(300, 114, 30, 12, [255, 0, 0]));
+        assert!(!has_color_near(300, 114, 30, 12, [0, 0, 255]));
+    }
+
+    #[test]
+    fn table_border_collapse_colspan_rowspan_per_segment_resolution() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            body { background: #ffffff; }
+            table { border-collapse: collapse; table-layout: fixed; position: absolute; top: 20px; }
+            td { width: 60px; height: 40px; background: #ffffff; }
+            #t_col { left: 20px; }
+            #t_row { left: 180px; }
+        </style></head><body>
+            <table id="t_col">
+                <tr><td colspan="2" style="border-bottom: 6px solid #00aa00"></td></tr>
+                <tr>
+                    <td style="border-top: 10px solid #ff0000"></td>
+                    <td style="border-top: 2px solid #0000ff"></td>
+                </tr>
+            </table>
+            <table id="t_row">
+                <tr>
+                    <td rowspan="2" style="border: 6px solid #0000ff"></td>
+                    <td style="border: 6px solid #0000ff; border-bottom: 6px solid #ff0000"></td>
+                </tr>
+                <tr>
+                    <td style="border: 6px solid #0000ff; border-top: 6px solid #ff0000"></td>
+                </tr>
+            </table>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+
+        // #t_col seam at y~60: left segment (x=50) red 10px beats green 6px; right segment (x=110) green 6px beats blue 2px
+        let left_has_red = (54..68).any(|y| pixel_at(&canvas, 50, y)[..3] == [255, 0, 0]);
+        let right_has_green = (54..68).any(|y| pixel_at(&canvas, 110, y)[..3] == [0, 170, 0]);
+        let right_has_blue = (54..68).any(|y| pixel_at(&canvas, 110, y)[..3] == [0, 0, 255]);
+        assert!(left_has_red, "left colspan segment should resolve to red");
+        assert!(
+            right_has_green && !right_has_blue,
+            "right colspan segment should resolve to green without blue bleed"
+        );
+
+        // #t_row rowspan=2 cell interior at x=210, y~60 stays white while adjacent col 1 seam at x=270 paints red
+        for y in 52..68 {
+            assert_eq!(
+                &pixel_at(&canvas, 210, y)[..3],
+                &[255, 255, 255],
+                "rowspan interior must stay free of borders at y={y}"
+            );
+        }
+        assert!(
+            (54..68).any(|y| pixel_at(&canvas, 270, y)[..3] == [255, 0, 0]),
+            "adjacent non-spanned row seam should paint red"
+        );
+    }
+
+    #[test]
+    fn table_col_and_colgroup_widths_fixed_and_auto_layout() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            table { border-collapse: collapse; }
+            td { height: 20px; }
+            #t1 { table-layout: fixed; width: 300px; }
+            #t2 { table-layout: fixed; width: 240px; }
+            #t3 { table-layout: fixed; width: 200px; }
+            #t4 { table-layout: auto; width: 300px; }
+        </style></head><body>
+            <table id="t1">
+                <colgroup><col style="width:60px"><col style="width:140px"><col></colgroup>
+                <tr><td id="f0" style="width:120px"></td><td id="f1"></td><td id="f2"></td></tr>
+            </table>
+            <table id="t2">
+                <colgroup span="2" style="width:70px"></colgroup><col style="width:100px">
+                <tr><td id="g0"></td><td id="g1"></td><td id="g2"></td></tr>
+            </table>
+            <table id="t3">
+                <colgroup span="3" style="width:99px"><col style="width:50px"><col style="width:150px"></colgroup>
+                <tr><td id="i0"></td><td id="i1"></td></tr>
+            </table>
+            <table id="t4">
+                <col style="width:120px"><col style="width:30%"><col>
+                <tr><td id="a0">x</td><td id="a1">x</td><td id="a2">x</td></tr>
+            </table>
+            <div id="out"></div>
+            <script>
+                const w = id => Math.round(document.getElementById(id).getBoundingClientRect().width);
+                document.getElementById("out").textContent = [
+                    w("f0"), w("f1"), w("f2"),
+                    w("g0"), w("g1"), w("g2"),
+                    w("i0"), w("i1"),
+                    w("a0"), w("a1"), w("a0") + w("a1") + w("a2")
+                ].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        let vals: Vec<i32> = text_of(&mut host, "out")
+            .split(',')
+            .map(|s| s.parse::<i32>().expect("width int"))
+            .collect();
+        // fixed <col> beats row 0 cell width: 60, 140, 100
+        assert_eq!(&vals[0..3], &[60, 140, 100]);
+        // <colgroup span="2"> applies to first two columns: 70, 70, 100
+        assert_eq!(&vals[3..6], &[70, 70, 100]);
+        // <colgroup span> ignored when <col> children exist: 50, 150
+        assert_eq!(&vals[6..8], &[50, 150]);
+        // auto layout honors <col> px and % widths within 300px table
+        assert!(vals[8] >= 120, "auto col0 px width: {}", vals[8]);
+        assert!(vals[9] >= 90, "auto col1 % width: {}", vals[9]);
+        assert_eq!(vals[10], 300);
+    }
+}
+
+mod overflow_rounded_positioned_clip {
+    use super::*;
+
+    #[test]
+    fn overflow_rounded_clip_positioned_descendants_paint_and_hit_test() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            body { background: #ffffff; height: 300px; }
+            #clip {
+                position: relative;
+                width: 120px; height: 120px;
+                border-radius: 40px;
+                overflow: hidden;
+                background: #ffffff;
+            }
+            #rel {
+                position: relative; z-index: 1;
+                width: 120px; height: 120px;
+                background: #0000ff;
+            }
+            #abs {
+                position: absolute; left: 0; top: 0; z-index: 2;
+                width: 120px; height: 120px;
+                background: #ff0000;
+            }
+        </style></head><body>
+            <div id="clip">
+                <div id="rel"></div>
+                <div id="abs"></div>
+            </div>
+            <div id="out"></div>
+            <script>
+                const hit = (x, y) => {
+                    const el = document.elementFromPoint(x, y);
+                    return el ? (el.id || el.tagName) : "none";
+                };
+                document.getElementById("out").textContent = [
+                    hit(6, 6), hit(114, 6), hit(6, 114), hit(114, 114), hit(60, 60)
+                ].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+
+        // all four corners outside r=40 must clip both z-index positioned descendants
+        for (x, y) in [(6, 6), (114, 6), (6, 114), (114, 114)] {
+            assert_eq!(
+                &pixel_at(&canvas, x, y)[..3],
+                &[255, 255, 255],
+                "corner ({x},{y}) must be clipped"
+            );
+        }
+        assert_eq!(&pixel_at(&canvas, 60, 60)[..3], &[255, 0, 0]);
+        assert_eq!(text_of(&mut host, "out"), "BODY,BODY,BODY,BODY,abs");
+    }
+
+    #[test]
+    fn overflow_rounded_clip_stacking_context_border_inset_and_nested_clippers() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            body { background: #ffffff; height: 300px; }
+            #sc_clip {
+                position: relative; z-index: 1;
+                width: 120px; height: 120px;
+                border: 12px solid #00aa00;
+                border-radius: 40px;
+                overflow: hidden;
+                background: #ffffff;
+            }
+            #inner {
+                position: absolute; left: -12px; top: -12px; z-index: 5;
+                width: 120px; height: 120px;
+                background: #ff0000;
+            }
+            #outer_n {
+                position: absolute; left: 160px; top: 0;
+                width: 120px; height: 120px;
+                border-radius: 40px;
+                overflow: hidden;
+                background: #ffffff;
+            }
+            #inner_n {
+                position: relative; left: 30px; top: 0;
+                width: 120px; height: 120px;
+                border-radius: 40px;
+                overflow: hidden;
+            }
+            #nested_abs {
+                position: absolute; left: -30px; top: 0; z-index: 3;
+                width: 150px; height: 120px;
+                background: #0000ff;
+            }
+        </style></head><body>
+            <div id="sc_clip"><div id="inner"></div></div>
+            <div id="outer_n"><div id="inner_n"><div id="nested_abs"></div></div></div>
+            <div id="out"></div>
+            <script>
+                const hit = (x, y) => {
+                    const el = document.elementFromPoint(x, y);
+                    return el ? (el.id || el.tagName) : "none";
+                };
+                document.getElementById("out").textContent = [
+                    hit(4, 4), hit(60, 6), hit(16, 16), hit(60, 60),
+                    hit(196, 6), hit(274, 6), hit(230, 60)
+                ].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+
+        // #sc_clip: (4,4) outside outer r=40 white; (60,6) & (16,16) in green border outside padding r=28; (60,60) red
+        assert_eq!(&pixel_at(&canvas, 4, 4)[..3], &[255, 255, 255]);
+        assert_eq!(&pixel_at(&canvas, 60, 6)[..3], &[0, 170, 0]);
+        assert_eq!(&pixel_at(&canvas, 16, 16)[..3], &[0, 170, 0]);
+        assert_eq!(&pixel_at(&canvas, 60, 60)[..3], &[255, 0, 0]);
+
+        // nested clippers: (196,6) clipped by inner_n top-left curve; (274,6) clipped by outer_n top-right curve; (230,60) blue
+        assert_eq!(&pixel_at(&canvas, 196, 6)[..3], &[255, 255, 255]);
+        assert_eq!(&pixel_at(&canvas, 274, 6)[..3], &[255, 255, 255]);
+        assert_eq!(&pixel_at(&canvas, 230, 60)[..3], &[0, 0, 255]);
+
+        assert_eq!(
+            text_of(&mut host, "out"),
+            "BODY,sc_clip,sc_clip,inner,outer_n,BODY,nested_abs"
+        );
+    }
+
+    #[test]
+    fn overflow_rounded_clip_transformed_and_translucent_positioned_descendants() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            body { background: #ffffff; }
+            .clip {
+                position: absolute; top: 20px;
+                width: 100px; height: 100px;
+                border-radius: 36px;
+                overflow: hidden;
+                background: #ffffff;
+            }
+            #c1 { left: 10px; }
+            #c2 { left: 130px; }
+            #c3 { left: 250px; }
+            .child { position: absolute; left: 0; top: 0; width: 100px; height: 100px; }
+            #op { opacity: 0.5; background: #ff0000; }
+            #tr { transform: translate(0px, 0px); background: #0000ff; }
+            #fl { filter: brightness(1); background: #00aa00; }
+        </style></head><body>
+            <div id="c1" class="clip"><div id="op" class="child"></div></div>
+            <div id="c2" class="clip"><div id="tr" class="child"></div></div>
+            <div id="c3" class="clip"><div id="fl" class="child"></div></div>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+
+        // corners outside r=36 stay white across opacity, transform, and filter layers
+        assert_eq!(&pixel_at(&canvas, 14, 24)[..3], &[255, 255, 255]);
+        assert_eq!(&pixel_at(&canvas, 134, 24)[..3], &[255, 255, 255]);
+        assert_eq!(&pixel_at(&canvas, 254, 24)[..3], &[255, 255, 255]);
+
+        // centers paint their respective layers cleanly
+        let p1 = pixel_at(&canvas, 60, 70);
+        assert!(
+            p1[0] > 240 && p1[1] > 110 && p1[1] < 145 && p1[2] > 110 && p1[2] < 145,
+            "translucent child center: {p1:?}"
+        );
+        assert_eq!(&pixel_at(&canvas, 180, 70)[..3], &[0, 0, 255]);
+        assert_eq!(&pixel_at(&canvas, 300, 70)[..3], &[0, 170, 0]);
+    }
+
+    #[test]
+    fn overflow_single_axis_clip_with_border_radius_keeps_visible_axis() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            body { background: #ffffff; height: 300px; }
+            #xclip {
+                position: relative; left: 40px; top: 60px;
+                width: 100px; height: 100px;
+                border-radius: 28px;
+                overflow-x: clip;
+                overflow-y: visible;
+                background: #eeeeee;
+            }
+            #tall {
+                position: absolute; left: -20px; top: -30px; z-index: 2;
+                width: 140px; height: 160px;
+                background: #ff0000;
+            }
+        </style></head><body>
+            <div id="xclip"><div id="tall"></div></div>
+            <div id="out"></div>
+            <script>
+                const hit = (x, y) => {
+                    const el = document.elementFromPoint(x, y);
+                    return el ? (el.id || el.tagName) : "none";
+                };
+                document.getElementById("out").textContent = [
+                    hit(30, 100), hit(150, 100), hit(90, 45), hit(90, 175)
+                ].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+
+        // clipped horizontally outside x=[40..140]
+        assert_eq!(&pixel_at(&canvas, 30, 100)[..3], &[255, 255, 255]);
+        assert_eq!(&pixel_at(&canvas, 150, 100)[..3], &[255, 255, 255]);
+        // visible vertically above y=60 and below y=160
+        assert_eq!(&pixel_at(&canvas, 90, 45)[..3], &[255, 0, 0]);
+        assert_eq!(&pixel_at(&canvas, 90, 175)[..3], &[255, 0, 0]);
+        assert_eq!(text_of(&mut host, "out"), "BODY,BODY,tall,tall");
+    }
+}

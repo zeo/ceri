@@ -89,10 +89,20 @@ fn first_strong(classes: &[BidiClass]) -> Option<u8> {
     None
 }
 
+// the first strong direction in text, skipping isolates (p2), as a level
+pub(crate) fn first_strong_direction(text: &str) -> Option<u8> {
+    let classes: Vec<BidiClass> = text.chars().map(bidi_class).collect();
+    first_strong(&classes)
+}
+
 // the paragraph's embedding level and each character's resolved level; base is the paragraph
 // level, or none to take it from the first strong character
 pub(crate) fn resolve_levels(text: &str, base: Option<u8>) -> (u8, Vec<u8>) {
     let characters = text.chars().collect::<Vec<_>>();
+    resolve_levels_chars(&characters, base)
+}
+
+pub(crate) fn resolve_levels_chars(characters: &[char], base: Option<u8>) -> (u8, Vec<u8>) {
     let original = characters
         .iter()
         .map(|&character| bidi_class(character))
@@ -255,7 +265,7 @@ pub(crate) fn resolve_levels(text: &str, base: Option<u8>) -> (u8, Vec<u8>) {
     for sequence in &sequences {
         resolve_sequence(
             sequence,
-            &characters,
+            characters,
             &original,
             &mut classes,
             &mut levels,

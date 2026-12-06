@@ -83,6 +83,16 @@ pub(crate) fn id_bloom_mask(id: &str) -> u64 {
     bloom_bits(0x94d0_49bb_1331_11eb, id)
 }
 
+#[inline]
+pub(crate) fn attr_bloom_mask(name: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64 ^ 0xd6e8_feb8_6659_fd93;
+    for &byte in name.as_bytes() {
+        hash ^= u64::from(byte.to_ascii_lowercase());
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    (1_u64 << (hash & 63)) | (1_u64 << ((hash >> 6) & 63))
+}
+
 // cached byte ranges of whitespace-separated tokens inside the "class" attribute value
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 enum ClassSpans {
@@ -126,6 +136,7 @@ pub struct Attributes {
     class_index: Option<std::num::NonZeroU32>,
     id_index: Option<std::num::NonZeroU32>,
     class_bloom: u64,
+    attr_bloom: u64,
     class_spans: ClassSpans,
 }
 
@@ -232,6 +243,7 @@ impl Attributes {
                 Some(std::mem::replace(&mut self.entries[index].1, value)),
             ),
             None => {
+                self.attr_bloom |= attr_bloom_mask(&name);
                 let index = self.entries.len();
                 self.entries.push((name, value));
                 (index, None)
@@ -250,6 +262,7 @@ impl Attributes {
         if !self.contains_key(&name) {
             let is_class = name == "class";
             let is_id = !is_class && name == "id";
+            self.attr_bloom |= attr_bloom_mask(&name);
             let index = self.entries.len();
             self.entries.push((name, value));
             if is_class {
@@ -263,6 +276,11 @@ impl Attributes {
     pub fn remove(&mut self, name: &str) -> Option<String> {
         let index = self.entries.iter().position(|(key, _)| key == name)?;
         let removed = self.entries.remove(index).1;
+        let mut bloom = 0u64;
+        for (key, _) in &self.entries {
+            bloom |= attr_bloom_mask(key);
+        }
+        self.attr_bloom = bloom;
         if name == "class" {
             self.class_index = None;
             self.class_bloom = 0;
@@ -477,6 +495,38 @@ fn style_mentions_content_visibility(value: &str) -> bool {
             .any(|window| window.eq_ignore_ascii_case(NEEDLE))
 }
 
+fn contains_ascii_case_insensitive(haystack: &str, needle: &[u8]) -> bool {
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+fn style_mentions_bidi(value: &str) -> bool {
+    contains_ascii_case_insensitive(value, b"direction")
+        || contains_ascii_case_insensitive(value, b"unicode-bidi")
+}
+
+#[inline]
+pub(crate) fn text_has_bidi_trigger(text: &str) -> bool {
+    if text.is_ascii() {
+        return false;
+    }
+    text.chars().any(|ch| {
+        matches!(
+            ch,
+            '\u{0590}'..='\u{08FF}'
+                | '\u{200E}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FB1D}'..='\u{FDFF}'
+                | '\u{FE70}'..='\u{FEFF}'
+                | '\u{10800}'..='\u{10FFF}'
+                | '\u{1E800}'..='\u{1EFFF}'
+        )
+    })
+}
+
 #[derive(Clone, Debug)]
 pub struct Document {
     slots: Vec<Slot>,
@@ -533,6 +583,8 @@ pub struct Document {
     script_fonts_stamp: u64,
     // true once any element in the document carries an inline content-visibility declaration
     has_inline_content_visibility: bool,
+    // true once the document holds rtl/bidi text, dir attributes, bdo/bdi, or inline bidi css
+    has_bidi_content: bool,
 }
 
 // a face a FontFace object loaded and document.fonts holds
@@ -685,6 +737,7 @@ impl Document {
             script_fonts: Vec::new(),
             script_fonts_stamp: 0,
             has_inline_content_visibility: false,
+            has_bidi_content: false,
         };
         document.root = document.allocate(NodeKind::Document);
         document.orphans.clear();
@@ -822,6 +875,21 @@ impl Document {
                 .is_some_and(style_mentions_content_visibility)
         {
             self.has_inline_content_visibility = true;
+        }
+        if !self.has_bidi_content {
+            match &kind {
+                NodeKind::Text(text) if text_has_bidi_trigger(text) => {
+                    self.has_bidi_content = true;
+                }
+                NodeKind::Element(element)
+                    if matches!(element.name.as_str(), "bdo" | "bdi")
+                        || element.attr("dir").is_some()
+                        || element.attr("style").is_some_and(style_mentions_bidi) =>
+                {
+                    self.has_bidi_content = true;
+                }
+                _ => {}
+            }
         }
         let stamp = self.writing_stamp();
         let node = NodeData {
@@ -1043,6 +1111,11 @@ impl Document {
         self.has_inline_content_visibility
     }
 
+    #[inline]
+    pub(crate) fn has_bidi_content(&self) -> bool {
+        self.has_bidi_content
+    }
+
     fn note_selector_change(&mut self, id: NodeId, changed: Box<[String]>) {
         const KEPT_CHANGES: usize = 1024;
         if self.selector_changes.len() == KEPT_CHANGES
@@ -1160,12 +1233,19 @@ impl Document {
             if unchanged {
                 return true;
             }
+            let bidi_text = !self.has_bidi_content && text_has_bidi_trigger(&data);
             match &mut self
                 .data_mut(id)
                 .expect("character data was read above")
                 .kind
             {
-                NodeKind::Text(text) | NodeKind::Comment(text) => *text = data,
+                NodeKind::Text(text) => {
+                    *text = data;
+                    if bidi_text {
+                        self.has_bidi_content = true;
+                    }
+                }
+                NodeKind::Comment(text) => *text = data,
                 _ => unreachable!("only character data has text"),
             }
             self.version += 1;
@@ -1193,12 +1273,19 @@ impl Document {
             self.record(id, Mutation::CharacterData { old });
         }
         if !unchanged {
+            let bidi_text = !self.has_bidi_content && text_has_bidi_trigger(&replaced);
             match &mut self
                 .data_mut(id)
                 .expect("character data was read above")
                 .kind
             {
-                NodeKind::Text(text) | NodeKind::Comment(text) => *text = replaced,
+                NodeKind::Text(text) => {
+                    *text = replaced;
+                    if bidi_text {
+                        self.has_bidi_content = true;
+                    }
+                }
+                NodeKind::Comment(text) => *text = replaced,
                 _ => unreachable!("only character data has text"),
             }
             self.version += 1;
@@ -1321,10 +1408,16 @@ impl Document {
             let mentions_cv = attribute == "style"
                 && !self.has_inline_content_visibility
                 && new_value.is_some_and(style_mentions_content_visibility);
+            let mentions_bidi = !self.has_bidi_content
+                && ((attribute == "dir" && new_value.is_some())
+                    || (attribute == "style" && new_value.is_some_and(style_mentions_bidi)));
             self.version += 1;
             let changed = (attribute != "style")
                 .then(|| attribute_change(attribute, old.as_deref(), new_value));
             self.mark_written(id);
+            if mentions_bidi {
+                self.has_bidi_content = true;
+            }
             if attribute == "style" {
                 self.inline_style_version = next_stamp();
                 if mentions_cv {
@@ -2876,6 +2969,11 @@ impl Element {
     }
 
     #[inline]
+    pub(crate) fn attr_bloom(&self) -> u64 {
+        self.attrs.attr_bloom
+    }
+
+    #[inline]
     pub(crate) fn self_ancestor_bloom(&self) -> u128 {
         let tag_and_id =
             tag_bloom_mask(&self.name) | self.attrs.id_value().map_or(0, id_bloom_mask);
@@ -3397,16 +3495,25 @@ impl TreeBuilder {
 
     fn merge_attributes(document: &mut Document, id: NodeId, attrs: Attributes) {
         let mut mentions_cv = false;
+        let mut mentions_bidi = false;
         if let Some(NodeKind::Element(element)) = document.data_mut(id).map(|data| &mut data.kind) {
             for (name, value) in attrs {
                 if !mentions_cv && name == "style" && style_mentions_content_visibility(&value) {
                     mentions_cv = true;
+                }
+                if !mentions_bidi
+                    && (name == "dir" || (name == "style" && style_mentions_bidi(&value)))
+                {
+                    mentions_bidi = true;
                 }
                 element.attrs.insert_missing(name, value);
             }
         }
         if mentions_cv {
             document.has_inline_content_visibility = true;
+        }
+        if mentions_bidi {
+            document.has_bidi_content = true;
         }
     }
 
@@ -3451,6 +3558,9 @@ impl TreeBuilder {
                         document.data_mut(last).map(|data| &mut data.kind)
                 {
                     existing.push_str(&text);
+                    if !document.has_bidi_content && text_has_bidi_trigger(&text) {
+                        document.has_bidi_content = true;
+                    }
                     return;
                 }
                 let id = document.allocate(NodeKind::Text(text));
@@ -3568,7 +3678,7 @@ impl TreeBuilder {
                 return;
             }
             "tr" => {
-                if let Some(index) = self.in_table_scope(document, &["tr"]) {
+                if let Some(index) = self.in_table_scope(document, &["tr", "colgroup", "caption"]) {
                     self.stack.truncate(index);
                 }
                 if self.current(document).as_deref() == Some("table") {
@@ -3577,7 +3687,9 @@ impl TreeBuilder {
                 return;
             }
             "td" | "th" => {
-                if let Some(index) = self.in_table_scope(document, &["td", "th"]) {
+                if let Some(index) =
+                    self.in_table_scope(document, &["td", "th", "colgroup", "caption"])
+                {
                     self.stack.truncate(index);
                 }
                 if self.current(document).as_deref() == Some("table") {
