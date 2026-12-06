@@ -303,7 +303,7 @@ pub(crate) struct Presenter {
     // the uploaded box swizzled to BGRA, kept to avoid an allocation per frame
     staging: Vec<u8>,
     // decoder surfaces opened on this device, kept while the decoder's pool keeps them
-    opened: Vec<(Weak<dyn VideoSurface>, ID3D11Texture2D, IDXGIKeyedMutex)>,
+    opened: Vec<OpenedSurface>,
     // a factory that sees the displays as they are now, and whether the window's is in HDR
     outputs: IDXGIFactory1,
     display: Option<(HMONITOR, bool)>,
@@ -312,6 +312,13 @@ pub(crate) struct Presenter {
     sdr_only: bool,
     // lazily allocated hlsl nv12->bgra pipeline so windows without nv12 stay compact
     nv12: Option<Box<Nv12Converter>>,
+}
+
+struct OpenedSurface {
+    surface: Weak<dyn VideoSurface>,
+    texture: ID3D11Texture2D,
+    mutex: IDXGIKeyedMutex,
+    nv12_srvs: Option<(ID3D11ShaderResourceView, ID3D11ShaderResourceView)>,
 }
 
 // a video frame's swapchain, in a visual that places and scales it inside one that clips it
@@ -538,6 +545,9 @@ impl Presenter {
         let (columns, rows) = surface;
         let whole = [0, 0, columns, rows];
         if surface != self.size {
+            if let Some(nv12) = self.nv12.as_mut() {
+                nv12.rtv_cache = None;
+            }
             self.frame = None;
             self.shown = None;
             self.presented = false;
@@ -788,6 +798,9 @@ impl Presenter {
                 .map_err(|error| format!("the frame could not be presented: {error}"))?;
         }
         self.size = surface;
+        if let Some(nv12) = self.nv12.as_mut() {
+            nv12.rtv_cache = None;
+        }
         self.frame = Some(frame);
         // the frame no longer holds any canvas revision, and both back buffers need it whole
         self.shown = None;
@@ -919,12 +932,10 @@ impl Presenter {
                 .as_ref()
                 .is_some_and(|converter| converter.force_cpu);
             match (at, surface.nv12_info()) {
-                (Some(at), Some(nv12))
-                    if !hdr10 && !force_cpu && nv12.crop[2] == width && nv12.crop[3] == height =>
-                {
-                    let (_, texture, mutex) = &self.opened[at];
-                    let texture = texture.clone();
-                    let mutex = mutex.clone();
+                (Some(at), Some(nv12)) if !hdr10 && !force_cpu => {
+                    let texture = self.opened[at].texture.clone();
+                    let mutex = self.opened[at].mutex.clone();
+                    let cached_srvs = self.opened[at].nv12_srvs.clone();
                     let crop = Nv12Rect {
                         left: nv12.crop[0],
                         top: nv12.crop[1],
@@ -938,40 +949,48 @@ impl Presenter {
                     let converted = self
                         .nv12
                         .get_or_insert_with(|| Box::new(Nv12Converter::default()))
-                        .convert_gpu_texture(
+                        .convert_gpu_texture_scaled(
                             &self.device,
                             &self.context,
                             &texture,
+                            cached_srvs.as_ref(),
                             (nv12.coded, crop, nv12.color_space.into()),
                             &buffer,
+                            (width, height),
                         );
                     mutex
                         .ReleaseSync(0)
                         .map_err(failed("a video frame could not be unlocked"))?;
-                    if converted.is_err() {
-                        // fall back automatically to cpu unpack/readback when shader unpack fails
-                        let bgra = surface.read()?;
-                        if bgra.len() < width as usize * height as usize * 4 {
-                            return Err("a video frame is short of its size".to_string());
+                    match converted {
+                        Ok(Some(srvs)) => self.opened[at].nv12_srvs = Some(srvs),
+                        Ok(None) => {}
+                        Err(_) => {
+                            // fall back automatically to cpu unpack/readback when shader unpack fails
+                            let bgra = surface.read()?;
+                            if bgra.len() < width as usize * height as usize * 4 {
+                                return Err("a video frame is short of its size".to_string());
+                            }
+                            self.context.UpdateSubresource(
+                                &buffer,
+                                0,
+                                None,
+                                bgra.as_ptr().cast(),
+                                width * 4,
+                                0,
+                            );
                         }
-                        self.context.UpdateSubresource(
-                            &buffer,
-                            0,
-                            None,
-                            bgra.as_ptr().cast(),
-                            width * 4,
-                            0,
-                        );
                     }
                 }
                 (Some(at), None) => {
-                    let (_, texture, mutex) = &self.opened[at];
+                    let opened = &self.opened[at];
                     // windows-rs turns a timeout into success, so the wait is unbounded
-                    mutex
+                    opened
+                        .mutex
                         .AcquireSync(0, u32::MAX)
                         .map_err(failed("a video frame stayed locked"))?;
-                    self.context.CopyResource(&buffer, texture);
-                    mutex
+                    self.context.CopyResource(&buffer, &opened.texture);
+                    opened
+                        .mutex
                         .ReleaseSync(0)
                         .map_err(failed("a video frame could not be unlocked"))?;
                 }
@@ -998,11 +1017,11 @@ impl Presenter {
     }
 
     fn opened_at(&mut self, surface: &Arc<dyn VideoSurface>) -> Option<usize> {
-        self.opened.retain(|(kept, ..)| kept.strong_count() > 0);
+        self.opened.retain(|kept| kept.surface.strong_count() > 0);
         let known = self
             .opened
             .iter()
-            .position(|(kept, ..)| std::ptr::addr_eq(kept.as_ptr(), Arc::as_ptr(surface)));
+            .position(|kept| std::ptr::addr_eq(kept.surface.as_ptr(), Arc::as_ptr(surface)));
         known.or_else(|| {
             let opened = self.open_surface(surface)?;
             self.opened.push(opened);
@@ -1010,10 +1029,7 @@ impl Presenter {
         })
     }
 
-    fn open_surface(
-        &self,
-        surface: &Arc<dyn VideoSurface>,
-    ) -> Option<(Weak<dyn VideoSurface>, ID3D11Texture2D, IDXGIKeyedMutex)> {
+    fn open_surface(&self, surface: &Arc<dyn VideoSurface>) -> Option<OpenedSurface> {
         // SAFETY: the handle stays open while the surface lives, which outlasts the call
         unsafe {
             let texture: ID3D11Texture2D = self
@@ -1023,7 +1039,12 @@ impl Presenter {
                 .OpenSharedResource1(HANDLE(surface.shared_handle() as *mut _))
                 .ok()?;
             let mutex = texture.cast().ok()?;
-            Some((Arc::downgrade(surface), texture, mutex))
+            Some(OpenedSurface {
+                surface: Arc::downgrade(surface),
+                texture,
+                mutex,
+                nv12_srvs: None,
+            })
         }
     }
 
@@ -1125,9 +1146,35 @@ impl Presenter {
         crop: Nv12Rect,
         space: Nv12ColorSpace,
     ) -> Result<Nv12ConvertBackend, String> {
+        self.present_nv12_scaled(
+            y_plane,
+            y_stride,
+            uv_plane,
+            uv_stride,
+            coded,
+            crop,
+            space,
+            (crop.width, crop.height),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn present_nv12_scaled(
+        &mut self,
+        y_plane: &[u8],
+        y_stride: usize,
+        uv_plane: &[u8],
+        uv_stride: usize,
+        coded: (u32, u32),
+        crop: Nv12Rect,
+        space: Nv12ColorSpace,
+        target_size: (u32, u32),
+    ) -> Result<Nv12ConvertBackend, String> {
         validate_nv12_planes(y_plane, y_stride, uv_plane, uv_stride, coded, crop)?;
-        let surface = (crop.width, crop.height);
-        self.ensure_surface_ready(surface)?;
+        if target_size.0 == 0 || target_size.1 == 0 {
+            return Err("nv12 target size must be non-zero".to_string());
+        }
+        self.ensure_surface_ready(target_size)?;
         let frame = self
             .frame
             .as_ref()
@@ -1136,7 +1183,7 @@ impl Presenter {
         let backend = self
             .nv12
             .get_or_insert_with(|| Box::new(Nv12Converter::default()))
-            .convert_planes(
+            .convert_planes_scaled(
                 &self.device,
                 &self.context,
                 y_plane,
@@ -1147,14 +1194,18 @@ impl Presenter {
                 crop,
                 space,
                 &frame,
+                target_size,
             )?;
-        self.present_frame_texture(&frame, surface)?;
+        self.present_frame_texture(&frame, target_size)?;
         Ok(backend)
     }
 
     fn ensure_surface_ready(&mut self, surface: (u32, u32)) -> Result<(), String> {
         let surface = (surface.0.max(1), surface.1.max(1));
         if surface != self.size {
+            if let Some(nv12) = self.nv12.as_mut() {
+                nv12.rtv_cache = None;
+            }
             self.frame = None;
             self.shown = None;
             self.presented = false;
@@ -1394,8 +1445,8 @@ impl From<VideoColorSpace> for Nv12ColorSpace {
 }
 
 impl Nv12ColorSpace {
-    // 3x4 ycbcr-to-rgb matrix rows plus [crop.left, crop.top, coded.w, coded.h]
-    fn ycbcr_rows(self, crop: Nv12Rect, coded: (u32, u32)) -> [[f32; 4]; 4] {
+    // 3x4 ycbcr-to-rgb matrix rows plus frame, scale, luma clamp, and chroma clamp bounds
+    fn ycbcr_rows(self, crop: Nv12Rect, coded: (u32, u32), target: (u32, u32)) -> [[f32; 4]; 7] {
         let (kr, kb, studio) = match self {
             Self::Bt601Limited => (0.299, 0.114, true),
             Self::Bt601Full => (0.299, 0.114, false),
@@ -1418,6 +1469,17 @@ impl Nv12ColorSpace {
                 -black * luma - 128.0 / 255.0 * chroma * (u + v),
             ]
         };
+        let scaled = target != (crop.width, crop.height);
+        let scale_x = crop.width as f32 / target.0.max(1) as f32;
+        let scale_y = crop.height as f32 / target.1.max(1) as f32;
+        let min_x = crop.left as f32 + 0.5;
+        let min_y = crop.top as f32 + 0.5;
+        let max_x = (crop.left as f32 + crop.width as f32 - 0.5).max(min_x);
+        let max_y = (crop.top as f32 + crop.height as f32 - 0.5).max(min_y);
+        let uv_min_x = ((crop.left / 2) * 2 + 1) as f32;
+        let uv_min_y = ((crop.top / 2) * 2 + 1) as f32;
+        let uv_max_x = (((crop.left + crop.width - 1) / 2) * 2 + 1) as f32;
+        let uv_max_y = (((crop.top + crop.height - 1) / 2) * 2 + 1) as f32;
         [
             row(0.0, 2.0 * (1.0 - kr)),
             row(-2.0 * (1.0 - kb) * kb / kg, -2.0 * (1.0 - kr) * kr / kg),
@@ -1427,6 +1489,14 @@ impl Nv12ColorSpace {
                 crop.top as f32,
                 coded.0 as f32,
                 coded.1 as f32,
+            ],
+            [scale_x, scale_y, if scaled { 1.0 } else { 0.0 }, 0.0],
+            [min_x, min_y, max_x, max_y],
+            [
+                uv_min_x,
+                uv_min_y,
+                uv_max_x.max(uv_min_x),
+                uv_max_y.max(uv_min_y),
             ],
         ]
     }
@@ -1453,6 +1523,9 @@ cbuffer Matrix : register(b0) {
     float4 green;
     float4 blue;
     float4 frame;
+    float4 scale;
+    float4 clamp_box;
+    float4 uv_clamp;
 };
 Texture2D<float> luma : register(t0);
 Texture2D<float2> chroma : register(t1);
@@ -1464,10 +1537,18 @@ float4 vertices(uint id : SV_VertexID) : SV_Position {
 }
 
 float4 pixels(float4 at : SV_Position) : SV_Target {
-    float2 spot = at.xy + frame.xy;
+    float2 spot = at.xy * scale.xy + frame.xy;
+    float y_sample;
+    if (scale.z > 0.5) {
+        float2 clamped = clamp(spot, clamp_box.xy, clamp_box.zw);
+        y_sample = luma.SampleLevel(between, clamped / frame.zw, 0);
+    } else {
+        y_sample = luma.Load(int3(spot, 0));
+    }
+    float2 uv_spot = clamp(spot, uv_clamp.xy, uv_clamp.zw);
     float3 yuv = float3(
-        luma.Load(int3(spot, 0)),
-        chroma.SampleLevel(between, spot / frame.zw, 0)
+        y_sample,
+        chroma.SampleLevel(between, uv_spot / frame.zw, 0)
     );
     return float4(saturate(float3(
         dot(red.xyz, yuv) + red.w,
@@ -1584,7 +1665,7 @@ pub fn convert_nv12_to_bgra_cpu(
     space: Nv12ColorSpace,
 ) -> Result<Vec<u8>, String> {
     validate_nv12_planes(y_plane, y_stride, uv_plane, uv_stride, coded, crop)?;
-    let rows = space.ycbcr_rows(crop, coded);
+    let rows = space.ycbcr_rows(crop, coded, (crop.width, crop.height));
     const SCALE: f32 = 16_384.0;
     const CHROMA: f32 = SCALE / 16.0;
     let bias = |offset: f32| (offset * 255.0 * SCALE).round() as i32 + (SCALE as i32 / 2);
@@ -1600,15 +1681,17 @@ pub fn convert_nv12_to_bgra_cpu(
     let (cw, ch) = ((coded.0 / 2) as usize, (coded.1 / 2) as usize);
     let (left, top) = (crop.left as usize, crop.top as usize);
     let (width, height) = (crop.width as usize, crop.height as usize);
+    let (cx_min, cx_max) = (left / 2, ((left + width - 1) / 2).min(cw - 1));
+    let (cy_min, cy_max) = (top / 2, ((top + height - 1) / 2).min(ch - 1));
     let mut bgra = vec![0u8; width * height * 4];
     let mut uv_row = vec![0u16; cw * 2];
     for row in 0..height {
         let sy = top + row;
         let cy0 = sy / 2;
         let cy1 = if sy & 1 == 0 {
-            cy0.saturating_sub(1)
+            cy0.saturating_sub(1).max(cy_min)
         } else {
-            (cy0 + 1).min(ch - 1)
+            (cy0 + 1).min(cy_max)
         };
         let uv0 = &uv_plane[cy0 * uv_stride..cy0 * uv_stride + cw * 2];
         let uv1 = &uv_plane[cy1 * uv_stride..cy1 * uv_stride + cw * 2];
@@ -1625,9 +1708,9 @@ pub fn convert_nv12_to_bgra_cpu(
             let sx = left + col;
             let cx0 = sx / 2;
             let cx1 = if sx & 1 == 0 {
-                cx0.saturating_sub(1)
+                cx0.saturating_sub(1).max(cx_min)
             } else {
-                (cx0 + 1).min(cw - 1)
+                (cx0 + 1).min(cx_max)
             };
             let u16 = i32::from(uv_row[cx0 * 2]) * 3 + i32::from(uv_row[cx1 * 2]);
             let v16 = i32::from(uv_row[cx0 * 2 + 1]) * 3 + i32::from(uv_row[cx1 * 2 + 1]);
@@ -1639,6 +1722,49 @@ pub fn convert_nv12_to_bgra_cpu(
         }
     }
     Ok(bgra)
+}
+
+fn scale_bgra_bilinear_into(
+    src: &[u8],
+    (src_w, src_h): (u32, u32),
+    (dst_w, dst_h): (u32, u32),
+    out: &mut Vec<u8>,
+) {
+    let dst_len = dst_w as usize * dst_h as usize * 4;
+    out.resize(dst_len, 0);
+    if (src_w, src_h) == (dst_w, dst_h) {
+        out.copy_from_slice(&src[..dst_len]);
+        return;
+    }
+    let sx_scale = src_w as f32 / dst_w as f32;
+    let sy_scale = src_h as f32 / dst_h as f32;
+    let max_x = (src_w - 1) as f32;
+    let max_y = (src_h - 1) as f32;
+    for y in 0..dst_h as usize {
+        let fy = ((y as f32 + 0.5) * sy_scale - 0.5).clamp(0.0, max_y);
+        let y0 = fy.floor() as usize;
+        let y1 = (y0 + 1).min(src_h as usize - 1);
+        let wy = fy - y0 as f32;
+        let row0 = y0 * src_w as usize * 4;
+        let row1 = y1 * src_w as usize * 4;
+        let dst_row = &mut out[y * dst_w as usize * 4..(y + 1) * dst_w as usize * 4];
+        for (x, px) in dst_row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let fx = ((x as f32 + 0.5) * sx_scale - 0.5).clamp(0.0, max_x);
+            let x0 = fx.floor() as usize;
+            let x1 = (x0 + 1).min(src_w as usize - 1);
+            let wx = fx - x0 as f32;
+            let p00 = &src[row0 + x0 * 4..row0 + x0 * 4 + 4];
+            let p10 = &src[row0 + x1 * 4..row0 + x1 * 4 + 4];
+            let p01 = &src[row1 + x0 * 4..row1 + x0 * 4 + 4];
+            let p11 = &src[row1 + x1 * 4..row1 + x1 * 4 + 4];
+            for c in 0..3 {
+                let top = f32::from(p00[c]) * (1.0 - wx) + f32::from(p10[c]) * wx;
+                let bot = f32::from(p01[c]) * (1.0 - wx) + f32::from(p11[c]) * wx;
+                px[c] = (top * (1.0 - wy) + bot * wy).round().clamp(0.0, 255.0) as u8;
+            }
+            px[3] = 255;
+        }
+    }
 }
 
 struct Nv12GpuPipeline {
@@ -1666,7 +1792,7 @@ impl Nv12GpuPipeline {
             ..Default::default()
         };
         let cbuf_desc = D3D11_BUFFER_DESC {
-            ByteWidth: (size_of::<[[f32; 4]; 4]>()) as u32,
+            ByteWidth: (size_of::<[[f32; 4]; 7]>()) as u32,
             Usage: D3D11_USAGE_DEFAULT,
             BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
             ..Default::default()
@@ -1694,22 +1820,16 @@ impl Nv12GpuPipeline {
         })
     }
 
-    fn draw(
+    fn draw_rtv(
         &self,
-        device: &ID3D11Device,
         context: &ID3D11DeviceContext,
         (y_srv, uv_srv): (&ID3D11ShaderResourceView, &ID3D11ShaderResourceView),
-        rows: &[[f32; 4]; 4],
-        target: &ID3D11Texture2D,
+        rows: &[[f32; 4]; 7],
+        rtv: &ID3D11RenderTargetView,
         (width, height): (u32, u32),
-    ) -> Result<(), String> {
-        let mut rtv: Option<ID3D11RenderTargetView> = None;
-        // safety: target is a valid B8G8R8A8 render-target texture and shader resources stay bound only during Draw
+    ) {
+        // safety: rtv is a valid render target view and shader resources stay bound only during draw
         unsafe {
-            device
-                .CreateRenderTargetView(target, None, Some(&mut rtv))
-                .map_err(failed("nv12 render target view creation failed"))?;
-            let rtv = rtv.ok_or_else(|| "Direct3D returned no render target view".to_string())?;
             context.UpdateSubresource(&self.cbuffer, 0, None, rows.as_ptr().cast(), 0, 0);
             context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             context.IASetInputLayout(None);
@@ -1718,7 +1838,7 @@ impl Nv12GpuPipeline {
             context.PSSetConstantBuffers(0, Some(&[Some(self.cbuffer.clone())]));
             context.PSSetShaderResources(0, Some(&[Some(y_srv.clone()), Some(uv_srv.clone())]));
             context.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
-            context.OMSetRenderTargets(Some(&[Some(rtv)]), None);
+            context.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
             context.RSSetViewports(Some(&[D3D11_VIEWPORT {
                 Width: width as f32,
                 Height: height as f32,
@@ -1729,7 +1849,6 @@ impl Nv12GpuPipeline {
             context.PSSetShaderResources(0, Some(&[None, None]));
             context.OMSetRenderTargets(None, None);
         }
-        Ok(())
     }
 }
 
@@ -1808,6 +1927,10 @@ fn create_srv_texture(
 struct Nv12Converter {
     pipeline: Option<Result<Nv12GpuPipeline, String>>,
     upload: Option<Nv12UploadCache>,
+    rtv_cache: Option<(ID3D11Texture2D, ID3D11RenderTargetView)>,
+    cpu_scaled: Vec<u8>,
+    rtv_cache_hits: u64,
+    srv_cache_hits: u64,
     force_cpu: bool,
 }
 
@@ -1822,6 +1945,33 @@ impl Nv12Converter {
         state.as_ref().map_err(Clone::clone)
     }
 
+    fn resolve_rtv(
+        &mut self,
+        device: &ID3D11Device,
+        target: &ID3D11Texture2D,
+        cache: bool,
+    ) -> Result<ID3D11RenderTargetView, String> {
+        if cache
+            && let Some((cached_tex, cached_rtv)) = &self.rtv_cache
+            && cached_tex.as_raw() == target.as_raw()
+        {
+            self.rtv_cache_hits = self.rtv_cache_hits.saturating_add(1);
+            return Ok(cached_rtv.clone());
+        }
+        let mut rtv: Option<ID3D11RenderTargetView> = None;
+        // safety: target is a valid b8g8r8a8 render-target texture living across view creation
+        unsafe {
+            device
+                .CreateRenderTargetView(target, None, Some(&mut rtv))
+                .map_err(failed("nv12 render target view creation failed"))?;
+        }
+        let rtv = rtv.ok_or_else(|| "Direct3D returned no render target view".to_string())?;
+        if cache {
+            self.rtv_cache = Some((target.clone(), rtv.clone()));
+        }
+        Ok(rtv)
+    }
+
     fn ensure_upload_cache(
         &mut self,
         device: &ID3D11Device,
@@ -1833,7 +1983,7 @@ impl Nv12Converter {
             None => false,
         };
         if !matches {
-            // prefer native single DXGI_FORMAT_NV12 texture when driver supports R8/R8G8 SRVs
+            // prefer native single nv12 texture when driver supports r8/r8g8 srvs
             let single = create_srv_texture(device, coded, DXGI_FORMAT_NV12).and_then(|texture| {
                 let y_srv = create_plane_srv(device, &texture, DXGI_FORMAT_R8_UNORM)?;
                 let uv_srv = create_plane_srv(device, &texture, DXGI_FORMAT_R8G8_UNORM)?;
@@ -1870,31 +2020,59 @@ impl Nv12Converter {
         Ok(self.upload.as_mut().expect("upload cache initialized"))
     }
 
-    // zero-copy conversion of an existing GPU DXGI_FORMAT_NV12 texture into a BGRA render target
-    fn convert_gpu_texture(
+    // zero-copy conversion and optional direct scaling of a gpu nv12 texture into a bgra target
+    #[allow(clippy::too_many_arguments)]
+    fn convert_gpu_texture_scaled(
         &mut self,
         device: &ID3D11Device,
         context: &ID3D11DeviceContext,
         source_nv12: &ID3D11Texture2D,
+        cached_srvs: Option<&(ID3D11ShaderResourceView, ID3D11ShaderResourceView)>,
         (coded, crop, space): ((u32, u32), Nv12Rect, Nv12ColorSpace),
         target: &ID3D11Texture2D,
-    ) -> Result<(), String> {
-        let rows = space.ycbcr_rows(crop, coded);
-        let y_srv = create_plane_srv(device, source_nv12, DXGI_FORMAT_R8_UNORM)?;
-        let uv_srv = create_plane_srv(device, source_nv12, DXGI_FORMAT_R8G8_UNORM)?;
-        let pipeline = self.ensure_pipeline(device)?;
-        pipeline.draw(
+        target_size: (u32, u32),
+    ) -> Result<Option<(ID3D11ShaderResourceView, ID3D11ShaderResourceView)>, String> {
+        self.convert_gpu_texture_inner(
             device,
             context,
-            (&y_srv, &uv_srv),
-            &rows,
+            source_nv12,
+            cached_srvs,
+            (coded, crop, space),
             target,
-            (crop.width, crop.height),
+            target_size,
+            false,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn convert_planes(
+    fn convert_gpu_texture_inner(
+        &mut self,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        source_nv12: &ID3D11Texture2D,
+        cached_srvs: Option<&(ID3D11ShaderResourceView, ID3D11ShaderResourceView)>,
+        (coded, crop, space): ((u32, u32), Nv12Rect, Nv12ColorSpace),
+        target: &ID3D11Texture2D,
+        target_size: (u32, u32),
+        cache_rtv: bool,
+    ) -> Result<Option<(ID3D11ShaderResourceView, ID3D11ShaderResourceView)>, String> {
+        let rows = space.ycbcr_rows(crop, coded, target_size);
+        let (newly_created, y_srv, uv_srv) = if let Some((y, uv)) = cached_srvs {
+            self.srv_cache_hits = self.srv_cache_hits.saturating_add(1);
+            (None, y.clone(), uv.clone())
+        } else {
+            let y_srv = create_plane_srv(device, source_nv12, DXGI_FORMAT_R8_UNORM)?;
+            let uv_srv = create_plane_srv(device, source_nv12, DXGI_FORMAT_R8G8_UNORM)?;
+            (Some((y_srv.clone(), uv_srv.clone())), y_srv, uv_srv)
+        };
+        let rtv = self.resolve_rtv(device, target, cache_rtv)?;
+        let pipeline = self.ensure_pipeline(device)?;
+        pipeline.draw_rtv(context, (&y_srv, &uv_srv), &rows, &rtv, target_size);
+        Ok(newly_created)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn convert_planes_scaled(
         &mut self,
         device: &ID3D11Device,
         context: &ID3D11DeviceContext,
@@ -1906,19 +2084,48 @@ impl Nv12Converter {
         crop: Nv12Rect,
         space: Nv12ColorSpace,
         target: &ID3D11Texture2D,
+        target_size: (u32, u32),
     ) -> Result<Nv12ConvertBackend, String> {
         if !self.force_cpu
             && let Ok(backend) = self.try_convert_planes_gpu(
-                device, context, y_plane, y_stride, uv_plane, uv_stride, coded, crop, space, target,
+                device,
+                context,
+                y_plane,
+                y_stride,
+                uv_plane,
+                uv_stride,
+                coded,
+                crop,
+                space,
+                target,
+                target_size,
             )
         {
             return Ok(backend);
         }
         let bgra =
             convert_nv12_to_bgra_cpu(y_plane, y_stride, uv_plane, uv_stride, coded, crop, space)?;
-        // safety: target has dimensions (crop.width, crop.height) and B8G8R8A8_UNORM format
+        let upload_slice: &[u8] = if target_size == (crop.width, crop.height) {
+            &bgra
+        } else {
+            scale_bgra_bilinear_into(
+                &bgra,
+                (crop.width, crop.height),
+                target_size,
+                &mut self.cpu_scaled,
+            );
+            &self.cpu_scaled
+        };
+        // safety: target matches target_size in b8g8r8a8 unorm format
         unsafe {
-            context.UpdateSubresource(target, 0, None, bgra.as_ptr().cast(), crop.width * 4, 0);
+            context.UpdateSubresource(
+                target,
+                0,
+                None,
+                upload_slice.as_ptr().cast(),
+                target_size.0 * 4,
+                0,
+            );
         }
         Ok(Nv12ConvertBackend::CpuFallback)
     }
@@ -1936,10 +2143,11 @@ impl Nv12Converter {
         crop: Nv12Rect,
         space: Nv12ColorSpace,
         target: &ID3D11Texture2D,
+        target_size: (u32, u32),
     ) -> Result<Nv12ConvertBackend, String> {
         // initialize pipeline before allocating upload textures so shader failures exit early
         let _ = self.ensure_pipeline(device)?;
-        let rows = space.ycbcr_rows(crop, coded);
+        let rows = space.ycbcr_rows(crop, coded, target_size);
         let (backend, y_srv, uv_srv) = {
             let cache = self.ensure_upload_cache(device, coded)?;
             match cache {
@@ -1962,7 +2170,7 @@ impl Nv12Converter {
                     for row in 0..uv_h {
                         packed.extend_from_slice(&uv_plane[row * uv_stride..row * uv_stride + w]);
                     }
-                    // safety: packed holds tightly-packed Y followed immediately by UV at pitch coded.0
+                    // safety: packed holds tightly-packed y followed immediately by uv at pitch coded.0
                     unsafe {
                         context.UpdateSubresource(
                             &*texture,
@@ -2009,15 +2217,9 @@ impl Nv12Converter {
                 }
             }
         };
+        let rtv = self.resolve_rtv(device, target, true)?;
         let pipeline = self.ensure_pipeline(device)?;
-        pipeline.draw(
-            device,
-            context,
-            (&y_srv, &uv_srv),
-            &rows,
-            target,
-            (crop.width, crop.height),
-        )?;
+        pipeline.draw_rtv(context, (&y_srv, &uv_srv), &rows, &rtv, target_size);
         Ok(backend)
     }
 }
@@ -2049,8 +2251,14 @@ impl HeadlessD3d11Presenter {
             .force_cpu = force_cpu;
     }
 
+    pub fn nv12_cache_hits(&self) -> (u64, u64) {
+        self.0.nv12.as_ref().map_or((0, 0), |converter| {
+            (converter.rtv_cache_hits, converter.srv_cache_hits)
+        })
+    }
+
     // presents a decoder video surface directly through nv12 converter when its shared handle is
-    // openable nv12, falling back automatically to cpu readback otherwise
+    // openable nv12, scaling directly to size and falling back automatically to cpu readback
     pub fn present_video_surface(
         &mut self,
         surface: &Arc<dyn VideoSurface>,
@@ -2070,13 +2278,11 @@ impl HeadlessD3d11Presenter {
             .is_some_and(|converter| converter.force_cpu);
         let backend = if let Some(nv12) = surface.nv12_info()
             && !force_cpu
-            && nv12.crop[2] == size.0
-            && nv12.crop[3] == size.1
             && let Some(at) = self.0.opened_at(surface)
         {
-            let (_, texture, mutex) = &self.0.opened[at];
-            let texture = texture.clone();
-            let mutex = mutex.clone();
+            let texture = self.0.opened[at].texture.clone();
+            let mutex = self.0.opened[at].mutex.clone();
+            let cached_srvs = self.0.opened[at].nv12_srvs.clone();
             let crop = Nv12Rect {
                 left: nv12.crop[0],
                 top: nv12.crop[1],
@@ -2092,58 +2298,81 @@ impl HeadlessD3d11Presenter {
                     .0
                     .nv12
                     .get_or_insert_with(|| Box::new(Nv12Converter::default()))
-                    .convert_gpu_texture(
+                    .convert_gpu_texture_inner(
                         &self.0.device,
                         &self.0.context,
                         &texture,
+                        cached_srvs.as_ref(),
                         (nv12.coded, crop, nv12.color_space.into()),
                         &frame,
+                        size,
+                        true,
                     );
                 mutex
                     .ReleaseSync(0)
                     .map_err(failed("a video frame could not be unlocked"))?;
                 res
             };
-            if converted.is_ok() {
-                Nv12ConvertBackend::GpuNv12
-            } else {
-                let bgra = surface.read()?;
-                if bgra.len() < size.0 as usize * size.1 as usize * 4 {
-                    return Err("a video frame is short of its size".to_string());
+            match converted {
+                Ok(Some(srvs)) => {
+                    self.0.opened[at].nv12_srvs = Some(srvs);
+                    Nv12ConvertBackend::GpuNv12
                 }
-                // safety: frame matches size in b8g8r8a8 unorm format
-                unsafe {
-                    self.0.context.UpdateSubresource(
+                Ok(None) => Nv12ConvertBackend::GpuNv12,
+                Err(_) => {
+                    self.upload_surface_cpu_fallback(
+                        surface,
+                        Some((crop.width, crop.height)),
                         &frame,
-                        0,
-                        None,
-                        bgra.as_ptr().cast(),
-                        size.0 * 4,
-                        0,
-                    );
+                        size,
+                    )?;
+                    Nv12ConvertBackend::CpuFallback
                 }
-                Nv12ConvertBackend::CpuFallback
             }
         } else {
-            let bgra = surface.read()?;
-            if bgra.len() < size.0 as usize * size.1 as usize * 4 {
-                return Err("a video frame is short of its size".to_string());
-            }
-            // safety: frame matches size in b8g8r8a8 unorm format
-            unsafe {
-                self.0.context.UpdateSubresource(
-                    &frame,
-                    0,
-                    None,
-                    bgra.as_ptr().cast(),
-                    size.0 * 4,
-                    0,
-                );
-            }
+            let src_size = surface.nv12_info().map(|info| (info.crop[2], info.crop[3]));
+            self.upload_surface_cpu_fallback(surface, src_size, &frame, size)?;
             Nv12ConvertBackend::CpuFallback
         };
         self.0.present_frame_texture(&frame, size)?;
         Ok(backend)
+    }
+
+    fn upload_surface_cpu_fallback(
+        &mut self,
+        surface: &Arc<dyn VideoSurface>,
+        src_size: Option<(u32, u32)>,
+        frame: &ID3D11Texture2D,
+        size: (u32, u32),
+    ) -> Result<(), String> {
+        let bgra = surface.read()?;
+        let src_dim = src_size.unwrap_or(size);
+        let expected_src = src_dim.0 as usize * src_dim.1 as usize * 4;
+        if bgra.len() < expected_src {
+            return Err("a video frame is short of its size".to_string());
+        }
+        let converter = self
+            .0
+            .nv12
+            .get_or_insert_with(|| Box::new(Nv12Converter::default()));
+        let upload_slice: &[u8] = if src_dim == size {
+            &bgra
+        } else {
+            scale_bgra_bilinear_into(&bgra, src_dim, size, &mut converter.cpu_scaled);
+            &converter.cpu_scaled
+        };
+        // safety: frame matches size in b8g8r8a8 unorm format
+        unsafe {
+            self.0.context.UpdateSubresource(
+                frame,
+                0,
+                None,
+                upload_slice.as_ptr().cast(),
+                size.0 * 4,
+                0,
+            );
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2159,6 +2388,30 @@ impl HeadlessD3d11Presenter {
     ) -> Result<Nv12ConvertBackend, String> {
         self.0
             .present_nv12(y_plane, y_stride, uv_plane, uv_stride, coded, crop, space)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn present_nv12_scaled(
+        &mut self,
+        y_plane: &[u8],
+        y_stride: usize,
+        uv_plane: &[u8],
+        uv_stride: usize,
+        coded: (u32, u32),
+        crop: Nv12Rect,
+        space: Nv12ColorSpace,
+        target_size: (u32, u32),
+    ) -> Result<Nv12ConvertBackend, String> {
+        self.0.present_nv12_scaled(
+            y_plane,
+            y_stride,
+            uv_plane,
+            uv_stride,
+            coded,
+            crop,
+            space,
+            target_size,
+        )
     }
 
     pub fn present_damage(
@@ -2570,18 +2823,45 @@ mod tests {
             );
         }
         let target = presenter.0.frame.as_ref().expect("frame").clone();
-        presenter
+        let srvs = presenter
             .0
             .nv12
             .get_or_insert_with(|| Box::new(Nv12Converter::default()))
-            .convert_gpu_texture(
+            .convert_gpu_texture_inner(
                 &presenter.0.device,
                 &presenter.0.context,
                 &nv12_tex,
+                None,
                 (coded, crop, Nv12ColorSpace::Bt709Limited),
                 &target,
+                (crop.width, crop.height),
+                true,
             )
-            .expect("zero-copy nv12 texture convert");
+            .expect("zero-copy nv12 texture convert")
+            .expect("initial srvs created");
+        // second draw reuses both cached rtv and cached plane srvs
+        let reused = presenter
+            .0
+            .nv12
+            .as_mut()
+            .expect("nv12")
+            .convert_gpu_texture_inner(
+                &presenter.0.device,
+                &presenter.0.context,
+                &nv12_tex,
+                Some(&srvs),
+                (coded, crop, Nv12ColorSpace::Bt709Limited),
+                &target,
+                (crop.width, crop.height),
+                true,
+            )
+            .expect("cached zero-copy nv12 convert");
+        assert!(reused.is_none());
+        let (rtv_hits, srv_hits) = presenter.nv12_cache_hits();
+        assert!(
+            rtv_hits >= 1 && srv_hits >= 1,
+            "rtv={rtv_hits} srv={srv_hits}"
+        );
         let zc_bgra = presenter.readback_frame_bgra().expect("readback zero-copy");
         let max_diff = zc_bgra
             .iter()
@@ -2590,6 +2870,116 @@ mod tests {
             .max()
             .unwrap_or(u8::MAX);
         assert!(max_diff <= 1, "zero-copy nv12 diff {max_diff}");
+    }
+
+    #[test]
+    fn headless_d3d11_warp_nv12_direct_scaled_output_and_view_cache_reuse() {
+        let coded = (16u32, 16u32);
+        // surround crop with bright-red coded padding to prove scaled sampling clamps inside crop
+        let mut y_plane = vec![235u8; 16 * 16];
+        let mut uv_plane = vec![128u8; 16 * 8];
+        for row in 0..8 {
+            for col in 0..8 {
+                uv_plane[row * 16 + col * 2] = 60;
+                uv_plane[row * 16 + col * 2 + 1] = 240;
+            }
+        }
+        // interior crop [2..14, 2..14] is a smooth neutral grey gradient
+        for y in 2..14 {
+            for x in 2..14 {
+                y_plane[y * 16 + x] = (40 + (x - 2) * 12) as u8;
+            }
+        }
+        for cy in 1..7 {
+            for cx in 1..7 {
+                uv_plane[cy * 16 + cx * 2] = 128;
+                uv_plane[cy * 16 + cx * 2 + 1] = 128;
+            }
+        }
+        let crop = Nv12Rect {
+            left: 2,
+            top: 2,
+            width: 12,
+            height: 12,
+        };
+        let mut presenter = HeadlessD3d11Presenter::new(24, 24).expect("warp presenter");
+
+        // 2x upscale (12x12 -> 24x24) and 0.5x downscale (12x12 -> 6x6)
+        for target in [(24u32, 24u32), (6u32, 6u32)] {
+            presenter.set_nv12_cpu_fallback(false);
+            let backend = presenter
+                .present_nv12_scaled(
+                    &y_plane,
+                    16,
+                    &uv_plane,
+                    16,
+                    coded,
+                    crop,
+                    Nv12ColorSpace::Bt709Limited,
+                    target,
+                )
+                .expect("scaled gpu nv12");
+            assert_ne!(backend, Nv12ConvertBackend::CpuFallback);
+            // repeat on the same target size to verify cached rtv hit
+            let hits_before = presenter.nv12_cache_hits().0;
+            presenter
+                .present_nv12_scaled(
+                    &y_plane,
+                    16,
+                    &uv_plane,
+                    16,
+                    coded,
+                    crop,
+                    Nv12ColorSpace::Bt709Limited,
+                    target,
+                )
+                .expect("second scaled gpu nv12");
+            assert!(
+                presenter.nv12_cache_hits().0 > hits_before,
+                "repeated scaled present should reuse cached rtv"
+            );
+            let gpu_bgra = presenter
+                .readback_frame_bgra()
+                .expect("readback scaled gpu");
+            assert_eq!(gpu_bgra.len(), (target.0 * target.1 * 4) as usize);
+
+            // neutral grey interior must have zero red padding bleed at all borders
+            for px in gpu_bgra.as_chunks::<4>().0 {
+                assert!(
+                    px[2].abs_diff(px[0]) <= 3 && px[1].abs_diff(px[0]) <= 3,
+                    "coded padding bled into scaled output for {target:?}: {px:?}"
+                );
+            }
+
+            // cpu scaled fallback must agree with gpu shader within tight tolerance
+            presenter.set_nv12_cpu_fallback(true);
+            let fb_backend = presenter
+                .present_nv12_scaled(
+                    &y_plane,
+                    16,
+                    &uv_plane,
+                    16,
+                    coded,
+                    crop,
+                    Nv12ColorSpace::Bt709Limited,
+                    target,
+                )
+                .expect("scaled cpu fallback");
+            assert_eq!(fb_backend, Nv12ConvertBackend::CpuFallback);
+            let cpu_bgra = presenter
+                .readback_frame_bgra()
+                .expect("readback scaled cpu");
+            let max_diff = gpu_bgra
+                .iter()
+                .zip(&cpu_bgra)
+                .map(|(a, b)| a.abs_diff(*b))
+                .max()
+                .unwrap_or(u8::MAX);
+            assert!(
+                max_diff <= 2,
+                "scaled gpu vs cpu fallback differed by {max_diff} for {target:?}"
+            );
+        }
     }
 
     #[test]

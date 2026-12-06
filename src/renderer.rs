@@ -2149,6 +2149,7 @@ pub struct RendererConfig {
     pub grants: Vec<WireGrant>,
     pub max_restarts: u8,
     pub allow_jit: bool,
+    pub block_non_microsoft_binaries: bool,
 }
 
 impl RendererConfig {
@@ -2172,6 +2173,7 @@ impl RendererConfig {
             grants: Vec::new(),
             max_restarts: 1,
             allow_jit: true,
+            block_non_microsoft_binaries: false,
         })
     }
 }
@@ -2811,20 +2813,22 @@ impl SandboxedRenderer {
         {
             cmd.restricted_token(crate::sandbox::RestrictedTokenConfig::worker_initial_token())
                 .job_limits(crate::sandbox::JobLimits::renderer_default())
-                .mitigations(crate::sandbox::MitigationPolicy::renderer_default(
-                    self.config.allow_jit,
-                ));
+                .mitigations(crate::sandbox::MitigationPolicy {
+                    block_non_microsoft_binaries: self.config.block_non_microsoft_binaries,
+                    ..crate::sandbox::MitigationPolicy::renderer_default(self.config.allow_jit)
+                });
         }
         #[cfg(target_os = "linux")]
         {
-            cmd.no_new_privs(true).dumpable(false).resource_limits(
-                crate::sandbox::ResourceLimits {
+            cmd.namespaces(crate::sandbox::NamespaceConfig::renderer_default())
+                .no_new_privs(true)
+                .dumpable(false)
+                .resource_limits(crate::sandbox::ResourceLimits {
                     core_bytes: Some(0),
                     max_open_files: Some(256),
                     address_space_bytes: None,
                     max_processes: None,
-                },
-            );
+                });
         }
         cmd
     }
@@ -3612,6 +3616,7 @@ mod tests {
             grants: Vec::new(),
             max_restarts: 1,
             allow_jit: true,
+            block_non_microsoft_binaries: false,
         }
     }
 
@@ -4782,5 +4787,233 @@ mod tests {
         assert_eq!(pool.len(), 1);
         pool.shutdown_all();
         assert!(pool.is_empty());
+    }
+
+    #[test]
+    fn malformed_frame_packets_never_panic_or_corrupt_base_frame() {
+        let base_frame = RenderedFrame {
+            sequence: 1,
+            revision: 10,
+            base_revision: None,
+            viewport: Size {
+                width: 4.0,
+                height: 4.0,
+            },
+            scale: 1.0,
+            width: 4,
+            height: 4,
+            background: [12, 34, 56],
+            fullscreen: false,
+            title: Some("seed".into()),
+            rgba: [12, 34, 56, 255].repeat(16),
+            dirty_rects: vec![[0, 0, 4, 4]],
+            full_frame: true,
+        };
+
+        // oversized frame headers exceeding binary, json, or render request limits
+        let mut rx = Vec::new();
+        for (tag, bad_len) in [
+            (FRAME_RGBA, (MAX_BINARY_FRAME as u32) + 1),
+            (FRAME_RGBA_DELTA, u32::MAX),
+            (FRAME_JSON, (MAX_JSON_FRAME as u32) + 1),
+            (FRAME_RENDER_REQ, 9),
+            (FRAME_RENDER_REQ, 16),
+            (99u8, 4),
+        ] {
+            let mut hdr = [0u8; HEADER_LEN];
+            hdr[0] = tag;
+            hdr[4..8].copy_from_slice(&bad_len.to_le_bytes());
+            assert!(
+                matches!(
+                    read_frame_into(&mut Cursor::new(&hdr), &mut rx),
+                    Err(IpcError::Protocol(_))
+                ),
+                "tag={tag} len={bad_len} must fail protocol validation"
+            );
+        }
+
+        // every truncation prefix and trailing-byte corruption of a valid full frame fails cleanly
+        let valid_full = encode_rgba_frame(7, &base_frame).expect("encode full");
+        let mut slot = Some(base_frame.clone());
+        for cut in 0..valid_full.len() {
+            assert!(decode_rgba_frame_into(&valid_full[..cut], Some(7), &mut slot).is_err());
+            assert_eq!(slot.as_ref().unwrap(), &base_frame);
+        }
+        let mut trailing_full = valid_full.clone();
+        trailing_full.push(0xAA);
+        assert!(decode_rgba_frame_into(&trailing_full, Some(7), &mut slot).is_err());
+        assert_eq!(slot.as_ref().unwrap(), &base_frame);
+
+        // overflow dimensions, oversized sides, and invalid utf-8 title
+        for (w, h, pixel_len, title) in [
+            (u32::MAX, u32::MAX, 0u32, b"".as_slice()),
+            (MAX_DIMENSION + 1, 1, 0u32, b"".as_slice()),
+            (4, 4, 12u32, b"".as_slice()),
+            (4, 4, 64u32, &[0xFF, 0xFE][..]),
+        ] {
+            let mut pkt = Vec::new();
+            pkt.extend_from_slice(&7u64.to_le_bytes());
+            pkt.extend_from_slice(&2u64.to_le_bytes());
+            pkt.extend_from_slice(&11u64.to_le_bytes());
+            pkt.extend_from_slice(&4.0f32.to_le_bytes());
+            pkt.extend_from_slice(&4.0f32.to_le_bytes());
+            pkt.extend_from_slice(&1.0f32.to_le_bytes());
+            pkt.extend_from_slice(&w.to_le_bytes());
+            pkt.extend_from_slice(&h.to_le_bytes());
+            pkt.extend_from_slice(&[0, 0, 0, 2]);
+            pkt.extend_from_slice(&(title.len() as u32).to_le_bytes());
+            pkt.extend_from_slice(title);
+            pkt.extend_from_slice(&pixel_len.to_le_bytes());
+            pkt.resize(pkt.len() + pixel_len as usize, 0);
+            assert!(decode_rgba_frame_into(&pkt, Some(7), &mut slot).is_err());
+            assert_eq!(slot.as_ref().unwrap(), &base_frame);
+        }
+
+        // build a valid delta wire frame and verify every truncation, zero-rect, oversized count,
+        // overflow rect, and inverted rect leaves base untouched
+        let make_delta_header = |rect_count: u32| -> Vec<u8> {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(&9u64.to_le_bytes());
+            buf.extend_from_slice(&2u64.to_le_bytes());
+            buf.extend_from_slice(&11u64.to_le_bytes());
+            buf.extend_from_slice(&10u64.to_le_bytes());
+            buf.extend_from_slice(&4.0f32.to_le_bytes());
+            buf.extend_from_slice(&4.0f32.to_le_bytes());
+            buf.extend_from_slice(&1.0f32.to_le_bytes());
+            buf.extend_from_slice(&4u32.to_le_bytes());
+            buf.extend_from_slice(&4u32.to_le_bytes());
+            buf.extend_from_slice(&[12, 34, 56, 0]);
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            buf.extend_from_slice(&rect_count.to_le_bytes());
+            buf
+        };
+        let mut valid_delta = make_delta_header(1);
+        for v in [1u32, 1, 3, 3] {
+            valid_delta.extend_from_slice(&v.to_le_bytes());
+        }
+        valid_delta.extend_from_slice(&[200, 100, 50, 255].repeat(4));
+
+        let mut base = base_frame.clone();
+        for cut in 0..valid_delta.len() {
+            assert!(apply_rgba_delta_from_wire(&mut base, 9, &valid_delta[..cut]).is_err());
+            assert_eq!(base, base_frame);
+        }
+        let mut trailing_delta = valid_delta.clone();
+        trailing_delta.push(0);
+        assert!(apply_rgba_delta_from_wire(&mut base, 9, &trailing_delta).is_err());
+        assert_eq!(base, base_frame);
+
+        // zero rects and rect count above limit
+        assert!(apply_rgba_delta_from_wire(&mut base, 9, &make_delta_header(0)).is_err());
+        assert!(
+            apply_rgba_delta_from_wire(
+                &mut base,
+                9,
+                &make_delta_header((MAX_DELTA_RECTS + 1) as u32)
+            )
+            .is_err()
+        );
+        assert_eq!(base, base_frame);
+
+        // degenerate, inverted, oob, and overflow rects
+        for bad_rect in [
+            [2u32, 1, 2, 3],
+            [3, 1, 1, 3],
+            [0, 0, 5, 4],
+            [0, 0, 4, 5],
+            [0, 0, u32::MAX, u32::MAX],
+        ] {
+            let mut pkt = make_delta_header(1);
+            for v in bad_rect {
+                pkt.extend_from_slice(&v.to_le_bytes());
+            }
+            pkt.extend_from_slice(&[1, 2, 3, 4]);
+            assert!(apply_rgba_delta_from_wire(&mut base, 9, &pkt).is_err());
+            assert_eq!(base, base_frame);
+        }
+    }
+
+    #[test]
+    fn deterministic_fuzz_mutated_frames_never_panic_or_tear_state() {
+        let mut rng: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next_u64 = || -> u64 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        let seed_frame = RenderedFrame {
+            sequence: 1,
+            revision: 42,
+            base_revision: None,
+            viewport: Size {
+                width: 8.0,
+                height: 6.0,
+            },
+            scale: 1.0,
+            width: 8,
+            height: 6,
+            background: [1, 2, 3],
+            fullscreen: false,
+            title: Some("fuzz".into()),
+            rgba: [10, 20, 30, 255].repeat(48),
+            dirty_rects: vec![[0, 0, 8, 6]],
+            full_frame: true,
+        };
+        let valid_full = encode_rgba_frame(100, &seed_frame).expect("seed full");
+        let mut valid_delta = Vec::new();
+        valid_delta.extend_from_slice(&101u64.to_le_bytes());
+        valid_delta.extend_from_slice(&2u64.to_le_bytes());
+        valid_delta.extend_from_slice(&43u64.to_le_bytes());
+        valid_delta.extend_from_slice(&42u64.to_le_bytes());
+        valid_delta.extend_from_slice(&8.0f32.to_le_bytes());
+        valid_delta.extend_from_slice(&6.0f32.to_le_bytes());
+        valid_delta.extend_from_slice(&1.0f32.to_le_bytes());
+        valid_delta.extend_from_slice(&8u32.to_le_bytes());
+        valid_delta.extend_from_slice(&6u32.to_le_bytes());
+        valid_delta.extend_from_slice(&[1, 2, 3, 2]);
+        valid_delta.extend_from_slice(&4u32.to_le_bytes());
+        valid_delta.extend_from_slice(b"fuzz");
+        valid_delta.extend_from_slice(&1u32.to_le_bytes());
+        for v in [2u32, 1, 6, 4] {
+            valid_delta.extend_from_slice(&v.to_le_bytes());
+        }
+        valid_delta.extend_from_slice(&[99, 88, 77, 255].repeat(12));
+
+        let mut rx = Vec::new();
+        for iter in 0..2000usize {
+            let mut mutated = match iter % 3 {
+                0 => valid_full.clone(),
+                1 => valid_delta.clone(),
+                _ => {
+                    let len = (next_u64() as usize) % 256;
+                    (0..len).map(|_| next_u64() as u8).collect()
+                }
+            };
+            if !mutated.is_empty() {
+                let flips = 1 + ((next_u64() as usize) % 4);
+                for _ in 0..flips {
+                    let idx = (next_u64() as usize) % mutated.len();
+                    mutated[idx] ^= 1u8 << ((next_u64() % 8) as u8);
+                }
+                if next_u64() & 3 == 0 {
+                    let new_len = (next_u64() as usize) % (mutated.len() + 1);
+                    mutated.truncate(new_len);
+                }
+            }
+
+            let _ = read_frame_into(&mut Cursor::new(&mutated), &mut rx);
+
+            let mut slot = Some(seed_frame.clone());
+            if decode_rgba_frame_into(&mutated, Some(100), &mut slot).is_err() {
+                assert_eq!(slot.as_ref().unwrap(), &seed_frame);
+            }
+
+            let mut base = seed_frame.clone();
+            if apply_rgba_delta_from_wire(&mut base, 101, &mutated).is_err() {
+                assert_eq!(base, seed_frame);
+            }
+        }
     }
 }

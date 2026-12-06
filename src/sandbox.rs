@@ -33,6 +33,12 @@ const MITIGATION_NO_REMOTE_IMAGES: u32 = 1 << 0;
 const MITIGATION_NO_LOW_LABEL_IMAGES: u32 = 1 << 1;
 const MITIGATION_PREFER_SYSTEM32_IMAGES: u32 = 1 << 2;
 const MITIGATION_NO_CHILD_PROCESS_CREATION: u32 = 1 << 0;
+const MITIGATION_MICROSOFT_SIGNED_ONLY: u32 = 1 << 0;
+
+// linux namespace clone flags from linux/sched.h
+const CLONE_NEWIPC: i32 = 0x0800_0000;
+const CLONE_NEWUSER: i32 = 0x1000_0000;
+const CLONE_NEWNET: i32 = 0x4000_0000;
 
 // windows restricted token flags from winbase.h
 const TOKEN_FLAG_DISABLE_MAX_PRIVILEGE: u32 = 0x0000_0001;
@@ -214,6 +220,7 @@ pub struct MitigationPolicy {
     pub no_low_label_images: bool,
     pub prefer_system32_images: bool,
     pub no_child_process_creation: bool,
+    pub block_non_microsoft_binaries: bool,
 }
 
 impl MitigationPolicy {
@@ -226,6 +233,7 @@ impl MitigationPolicy {
             no_low_label_images: true,
             prefer_system32_images: true,
             no_child_process_creation: true,
+            block_non_microsoft_binaries: false,
         }
     }
 
@@ -275,6 +283,14 @@ impl MitigationPolicy {
         }
     }
 
+    pub const fn signature_flags(&self) -> u32 {
+        if self.block_non_microsoft_binaries {
+            MITIGATION_MICROSOFT_SIGNED_ONLY
+        } else {
+            0
+        }
+    }
+
     // 64-bit process creation mitigation policy bitmask from winbase.h
     pub const fn creation_mitigation_mask(&self) -> u64 {
         let mut mask = 0u64;
@@ -286,6 +302,9 @@ impl MitigationPolicy {
         }
         if self.prohibit_dynamic_code {
             mask |= 1u64 << 36;
+        }
+        if self.block_non_microsoft_binaries {
+            mask |= 1u64 << 44;
         }
         if self.no_remote_images {
             mask |= 1u64 << 52;
@@ -309,6 +328,46 @@ pub struct MitigationStatus {
     pub no_low_label_images: bool,
     pub prefer_system32_images: bool,
     pub no_child_process_creation: bool,
+    pub block_non_microsoft_binaries: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NamespaceConfig {
+    pub user: bool,
+    pub net: bool,
+    pub ipc: bool,
+    pub fallback_if_unsupported: bool,
+}
+
+impl NamespaceConfig {
+    pub const fn renderer_default() -> Self {
+        Self {
+            user: true,
+            net: true,
+            ipc: true,
+            fallback_if_unsupported: true,
+        }
+    }
+
+    pub const fn unshare_flags(self) -> i32 {
+        let mut flags = 0;
+        if self.user {
+            flags |= CLONE_NEWUSER;
+        }
+        if self.net {
+            flags |= CLONE_NEWNET;
+        }
+        if self.ipc {
+            flags |= CLONE_NEWIPC;
+        }
+        flags
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NamespaceCapabilities {
+    pub user_net_ipc: bool,
+    pub detail: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -598,7 +657,7 @@ impl SeccompFilter {
 }
 
 // second-stage linux seccomp policy installed by a renderer worker after exec and ipc fd open;
-// denies process spawning, tracing, namespace/mount escapes, and raw network sockets with eperm
+// denies process spawning, tracing, io_uring, bpf, kexec, namespace/mount escapes, and raw sockets
 pub fn renderer_seccomp_filter() -> Result<SeccompFilter, SandboxError> {
     const EPERM: u16 = 1;
     let arch = SeccompArch::current().ok_or_else(|| {
@@ -630,10 +689,19 @@ pub fn renderer_seccomp_filter() -> Result<SeccompFilter, SandboxError> {
             246, // kexec_load
             272, // unshare
             288, // accept4
+            298, // perf_event_open
+            304, // open_by_handle_at
             308, // setns
+            310, // process_vm_readv
+            311, // process_vm_writev
             313, // finit_module
+            320, // kexec_file_load
             321, // bpf
             322, // execveat
+            323, // userfaultfd
+            425, // io_uring_setup
+            426, // io_uring_enter
+            427, // io_uring_register
         ],
         SeccompArch::Aarch64 => &[
             39,  // umount2
@@ -654,11 +722,20 @@ pub fn renderer_seccomp_filter() -> Result<SeccompFilter, SandboxError> {
             221, // execve
             224, // swapon
             225, // swapoff
+            241, // perf_event_open
             242, // accept4
+            265, // open_by_handle_at
             268, // setns
+            270, // process_vm_readv
+            271, // process_vm_writev
             273, // finit_module
             280, // bpf
             281, // execveat
+            282, // userfaultfd
+            294, // kexec_file_load
+            425, // io_uring_setup
+            426, // io_uring_enter
+            427, // io_uring_register
         ],
     };
     let mut filter = SeccompFilter::new(arch, SeccompAction::Allow);
@@ -769,6 +846,7 @@ pub struct SandboxedCommand {
     no_new_privs: bool,
     dumpable: Option<bool>,
     seccomp: Option<SeccompFilter>,
+    namespaces: Option<NamespaceConfig>,
 }
 
 impl SandboxedCommand {
@@ -787,6 +865,7 @@ impl SandboxedCommand {
             no_new_privs: false,
             dumpable: None,
             seccomp: None,
+            namespaces: None,
         }
     }
 
@@ -872,6 +951,11 @@ impl SandboxedCommand {
 
     pub fn seccomp(&mut self, filter: SeccompFilter) -> &mut Self {
         self.seccomp = Some(filter);
+        self
+    }
+
+    pub fn namespaces(&mut self, config: NamespaceConfig) -> &mut Self {
+        self.namespaces = Some(config);
         self
     }
 
@@ -1094,8 +1178,9 @@ mod win {
         PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY,
         PROCESS_INFORMATION, PROCESS_MITIGATION_POLICY, ProcessChildProcessPolicy,
         ProcessDynamicCodePolicy, ProcessExtensionPointDisablePolicy, ProcessImageLoadPolicy,
-        ProcessStrictHandleCheckPolicy, ResumeThread, STARTUPINFOEXW, SetProcessMitigationPolicy,
-        TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+        ProcessSignaturePolicy, ProcessStrictHandleCheckPolicy, ResumeThread, STARTUPINFOEXW,
+        SetProcessMitigationPolicy, TerminateProcess, UpdateProcThreadAttribute,
+        WaitForSingleObject,
     };
     use windows::core::{PCWSTR, PWSTR, s, w};
 
@@ -1547,6 +1632,11 @@ mod win {
             policy.child_process_flags(),
             "SetProcessMitigationPolicy(child_process)",
         )?;
+        set_u32_mitigation(
+            ProcessSignaturePolicy,
+            policy.signature_flags(),
+            "SetProcessMitigationPolicy(signature)",
+        )?;
         Ok(())
     }
 
@@ -1576,6 +1666,11 @@ mod win {
             ProcessChildProcessPolicy,
             "GetProcessMitigationPolicy(child_process)",
         )?;
+        let signature = get_u32_mitigation(
+            process,
+            ProcessSignaturePolicy,
+            "GetProcessMitigationPolicy(signature)",
+        )?;
         Ok(MitigationStatus {
             prohibit_dynamic_code: dynamic & MITIGATION_PROHIBIT_DYNAMIC_CODE != 0,
             strict_handle_checks: handles & MITIGATION_STRICT_HANDLE_RAISE != 0,
@@ -1584,6 +1679,7 @@ mod win {
             no_low_label_images: image & MITIGATION_NO_LOW_LABEL_IMAGES != 0,
             prefer_system32_images: image & MITIGATION_PREFER_SYSTEM32_IMAGES != 0,
             no_child_process_creation: child & MITIGATION_NO_CHILD_PROCESS_CREATION != 0,
+            block_non_microsoft_binaries: signature & MITIGATION_MICROSOFT_SIGNED_ONLY != 0,
         })
     }
 
@@ -2144,10 +2240,67 @@ mod linux {
         fn setrlimit(resource: i32, rlim: *const RLimit) -> i32;
         fn pipe2(fds: *mut i32, flags: i32) -> i32;
         fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+        fn unshare(flags: i32) -> i32;
+        fn fork() -> i32;
+        fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+        fn _exit(status: i32) -> !;
     }
 
     const O_CLOEXEC: i32 = 0x80000;
     const F_SETFD: i32 = 2;
+
+    fn namespace_error_allows_fallback(errno: i32) -> bool {
+        // eperm, eacces, einval, enosys, eusers cover restricted/disabled user namespaces
+        matches!(errno, 1 | 13 | 22 | 38 | 87)
+    }
+
+    // probes unprivileged user+net+ipc namespace support in a throwaway child so parent stays intact
+    pub fn probe_user_namespaces() -> NamespaceCapabilities {
+        // safety: fork isolates unshare to a throwaway child that immediately calls _exit
+        let pid = unsafe { fork() };
+        if pid < 0 {
+            return NamespaceCapabilities {
+                user_net_ipc: false,
+                detail: Some(io::Error::last_os_error().to_string()),
+            };
+        }
+        if pid == 0 {
+            let flags = CLONE_NEWUSER | CLONE_NEWNET | CLONE_NEWIPC;
+            // safety: unshare and _exit are async-signal-safe syscalls
+            let rc = unsafe { unshare(flags) };
+            let code = if rc == 0 {
+                0
+            } else {
+                io::Error::last_os_error()
+                    .raw_os_error()
+                    .unwrap_or(1)
+                    .clamp(1, 250)
+            };
+            unsafe { _exit(code) };
+        }
+        let mut status = 0i32;
+        // safety: waitpid reaps the forked probe child
+        if unsafe { waitpid(pid, &raw mut status, 0) } != pid {
+            return NamespaceCapabilities {
+                user_net_ipc: false,
+                detail: Some(io::Error::last_os_error().to_string()),
+            };
+        }
+        let exited = (status & 0x7f) == 0;
+        let code = (status >> 8) & 0xff;
+        if exited && code == 0 {
+            NamespaceCapabilities {
+                user_net_ipc: true,
+                detail: None,
+            }
+        } else {
+            let err = io::Error::from_raw_os_error(code);
+            NamespaceCapabilities {
+                user_net_ipc: false,
+                detail: Some(err.to_string()),
+            }
+        }
+    }
 
     fn os_error(operation: &'static str) -> SandboxError {
         SandboxError::new(operation, io::Error::last_os_error().to_string())
@@ -2423,6 +2576,7 @@ mod linux {
 
         let rlimits = spec.resource_limits;
         let dumpable = spec.dumpable;
+        let namespaces = spec.namespaces;
         let want_no_new_privs = spec.no_new_privs || compiled_seccomp.is_some();
 
         let mut command = std::process::Command::new(&spec.program);
@@ -2440,14 +2594,27 @@ mod linux {
         if let Some(dir) = &spec.current_dir {
             command.current_dir(dir);
         }
-        // safety: closure invokes only async-signal-safe fcntl, prctl, and getrlimit/setrlimit
-        // syscalls with no heap allocations or locks after fork
+        // safety: closure invokes only async-signal-safe fcntl, unshare, prctl, and
+        // getrlimit/setrlimit syscalls with no heap allocations or locks after fork
         unsafe {
             command.pre_exec(move || {
                 if let Some((r_fd, w_fd)) = child_inherit_fds
                     && (fcntl(r_fd, F_SETFD, 0) != 0 || fcntl(w_fd, F_SETFD, 0) != 0)
                 {
                     return Err(io::Error::last_os_error());
+                }
+                if let Some(ns) = namespaces {
+                    let flags = ns.unshare_flags();
+                    if flags != 0 && unshare(flags) != 0 {
+                        let err = io::Error::last_os_error();
+                        let allow_fallback = ns.fallback_if_unsupported
+                            && err
+                                .raw_os_error()
+                                .is_some_and(namespace_error_allows_fallback);
+                        if !allow_fallback {
+                            return Err(err);
+                        }
+                    }
                 }
                 if let Some(flag) = dumpable {
                     let rc = prctl(PR_SET_DUMPABLE, usize::from(flag), 0usize, 0usize, 0usize);
@@ -2507,8 +2674,8 @@ mod linux {
 
 #[cfg(target_os = "linux")]
 pub use linux::{
-    SandboxedChild, apply_rlimits, is_dumpable, no_new_privs, query_rlimits, set_dumpable,
-    set_no_new_privs,
+    SandboxedChild, apply_rlimits, is_dumpable, no_new_privs, probe_user_namespaces, query_rlimits,
+    set_dumpable, set_no_new_privs,
 };
 
 #[cfg(test)]
@@ -2828,6 +2995,7 @@ mod tests {
 
         let with_jit = MitigationPolicy::renderer_default(true).creation_mitigation_mask();
         assert_eq!(with_jit & (1u64 << 36), 0);
+        assert_eq!(with_jit & (1u64 << 44), 0);
         assert_ne!(with_jit & (1u64 << 24), 0);
         assert_ne!(with_jit & (1u64 << 32), 0);
         assert_ne!(with_jit & (1u64 << 52), 0);
@@ -2836,6 +3004,57 @@ mod tests {
 
         let no_jit = MitigationPolicy::renderer_default(false).creation_mitigation_mask();
         assert_ne!(no_jit & (1u64 << 36), 0);
+
+        let ms_only = MitigationPolicy {
+            block_non_microsoft_binaries: true,
+            ..MitigationPolicy::renderer_default(true)
+        };
+        assert_eq!(ms_only.signature_flags(), MITIGATION_MICROSOFT_SIGNED_ONLY);
+        assert_ne!(ms_only.creation_mitigation_mask() & (1u64 << 44), 0);
+
+        let ns = NamespaceConfig::renderer_default();
+        assert_eq!(
+            ns.unshare_flags(),
+            CLONE_NEWUSER | CLONE_NEWNET | CLONE_NEWIPC
+        );
+        assert!(ns.fallback_if_unsupported);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_sandboxed_command_enforces_block_non_ms_dlls_and_child_process_block() {
+        let policy = MitigationPolicy {
+            block_non_microsoft_binaries: true,
+            no_child_process_creation: true,
+            ..MitigationPolicy::renderer_default(true)
+        };
+        let mut cmd = SandboxedCommand::new(r"C:\Windows\System32\cmd.exe");
+        cmd.args(["/c", "exit", "0"])
+            .clear_env(true)
+            .job_limits(JobLimits::renderer_default())
+            .mitigations(policy);
+        let mut child = cmd.spawn().expect("ms-signed cmd should spawn");
+        let mit = child.query_mitigations().expect("query child mitigations");
+        assert!(mit.block_non_microsoft_binaries);
+        assert!(mit.no_child_process_creation);
+        assert!(mit.strict_handle_checks);
+        assert_eq!(child.wait().expect("cmd exit"), 0);
+
+        // verify kernel blocks nested child process creation under no_child_process_creation
+        let mut nested = SandboxedCommand::new(r"C:\Windows\System32\cmd.exe");
+        nested
+            .args(["/c", r"C:\Windows\System32\cmd.exe", "/c", "exit", "0"])
+            .clear_env(true)
+            .mitigations(MitigationPolicy {
+                no_child_process_creation: true,
+                ..MitigationPolicy::default()
+            });
+        let mut blocked = nested.spawn().expect("outer cmd should spawn");
+        assert_ne!(
+            blocked.wait().expect("outer cmd exit"),
+            0,
+            "nested child process creation should fail under child-process block"
+        );
     }
 
     #[cfg(target_os = "windows")]
@@ -2888,22 +3107,31 @@ mod tests {
         let arch = filter.arch().audit_arch();
 
         #[cfg(target_arch = "x86_64")]
-        let (allow_read, deny_execve, deny_socket) = (0u32, 59u32, 41u32);
+        let (allow_read, denied): (u32, &[u32]) = (
+            0,
+            &[
+                41, 59, 101, 246, 298, 304, 310, 311, 320, 321, 323, 425, 426, 427,
+            ],
+        );
         #[cfg(target_arch = "aarch64")]
-        let (allow_read, deny_execve, deny_socket) = (63u32, 221u32, 198u32);
+        let (allow_read, denied): (u32, &[u32]) = (
+            63,
+            &[
+                104, 117, 198, 221, 241, 265, 270, 271, 280, 282, 294, 425, 426, 427,
+            ],
+        );
 
         assert_eq!(
             eval_bpf(&program, arch, allow_read),
             SeccompAction::Allow.raw()
         );
-        assert_eq!(
-            eval_bpf(&program, arch, deny_execve),
-            SeccompAction::Errno(1).raw()
-        );
-        assert_eq!(
-            eval_bpf(&program, arch, deny_socket),
-            SeccompAction::Errno(1).raw()
-        );
+        for &nr in denied {
+            assert_eq!(
+                eval_bpf(&program, arch, nr),
+                SeccompAction::Errno(1).raw(),
+                "syscall {nr} must be denied with eperm"
+            );
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -2915,9 +3143,25 @@ mod tests {
         #[cfg(target_arch = "x86_64")]
         const SYS_SOCKET: isize = 41;
         #[cfg(target_arch = "x86_64")]
+        const SYS_PTRACE: isize = 101;
+        #[cfg(target_arch = "x86_64")]
+        const SYS_KEXEC_LOAD: isize = 246;
+        #[cfg(target_arch = "x86_64")]
+        const SYS_BPF: isize = 321;
+        #[cfg(target_arch = "x86_64")]
+        const SYS_IO_URING_SETUP: isize = 425;
+        #[cfg(target_arch = "x86_64")]
         const SYS_EXIT_GROUP: isize = 231;
         #[cfg(target_arch = "aarch64")]
         const SYS_SOCKET: isize = 198;
+        #[cfg(target_arch = "aarch64")]
+        const SYS_PTRACE: isize = 117;
+        #[cfg(target_arch = "aarch64")]
+        const SYS_KEXEC_LOAD: isize = 104;
+        #[cfg(target_arch = "aarch64")]
+        const SYS_BPF: isize = 280;
+        #[cfg(target_arch = "aarch64")]
+        const SYS_IO_URING_SETUP: isize = 425;
         #[cfg(target_arch = "aarch64")]
         const SYS_EXIT_GROUP: isize = 94;
 
@@ -2947,12 +3191,28 @@ mod tests {
             if filter.install().is_err() {
                 exit_now(11);
             }
-            // safety: socket(AF_INET, SOCK_STREAM, 0) is intercepted by our seccomp filter
-            let rc = unsafe { syscall(SYS_SOCKET, AF_INET, SOCK_STREAM, 0isize) };
-            let err = unsafe { *__errno_location() };
-            if rc != -1 || err != EPERM {
-                exit_now(12);
-            }
+            let check_eperm = |rc: isize, fail_code: isize| {
+                // safety: __errno_location returns the calling thread's errno slot
+                let err = unsafe { *__errno_location() };
+                if rc != -1 || err != EPERM {
+                    exit_now(fail_code);
+                }
+            };
+            // safety: each blocked syscall is intercepted by our seccomp filter before kernel entry
+            check_eperm(
+                unsafe { syscall(SYS_SOCKET, AF_INET, SOCK_STREAM, 0isize) },
+                12,
+            );
+            check_eperm(
+                unsafe { syscall(SYS_PTRACE, 0isize, 0isize, 0isize, 0isize) },
+                13,
+            );
+            check_eperm(unsafe { syscall(SYS_IO_URING_SETUP, 0isize, 0isize) }, 14);
+            check_eperm(unsafe { syscall(SYS_BPF, 0isize, 0isize, 0isize) }, 15);
+            check_eperm(
+                unsafe { syscall(SYS_KEXEC_LOAD, 0isize, 0isize, 0isize, 0isize) },
+                16,
+            );
             exit_now(0);
         }
         let mut status = 0i32;
@@ -3103,6 +3363,18 @@ mod tests {
         let nnp = no_new_privs().expect("query no_new_privs");
         let leaked = std::env::var_os("HOME").is_some() || std::env::var_os("PATH").is_some();
         let kept = std::env::var("CERI_SANDBOX_LINUX_CHECK").ok();
+        if std::env::var_os("CERI_SANDBOX_LINUX_NS_CHECK").is_some() {
+            let net = std::fs::read_link("/proc/self/ns/net")
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let ipc = std::fs::read_link("/proc/self/ns/ipc")
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let line = format!("net={net};ipc={ipc}");
+            writer.write_all(line.as_bytes()).expect("write ns reply");
+            writer.flush().expect("flush ns reply");
+            return;
+        }
         let reply: &[u8] =
             if second_rejected && dumpable_off && nnp && !leaked && kept.as_deref() == Some("1") {
                 b"ok"
@@ -3142,5 +3414,91 @@ mod tests {
             "child exited with 0x{:08x}",
             exit_code as u32
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_namespace_capability_probe_and_isolated_child_spawn() {
+        use std::io::Read;
+
+        let caps = probe_user_namespaces();
+        let parent_net = std::fs::read_link("/proc/self/ns/net")
+            .expect("parent net ns")
+            .to_string_lossy()
+            .into_owned();
+        let parent_ipc = std::fs::read_link("/proc/self/ns/ipc")
+            .expect("parent ipc ns")
+            .to_string_lossy()
+            .into_owned();
+
+        let exe = std::env::current_exe().expect("test executable path");
+        let mut cmd = SandboxedCommand::new(&exe);
+        cmd.args([
+            "--exact",
+            "sandbox::tests::linux_post_exec_sandbox_child_entry",
+            "--ignored",
+            "--nocapture",
+        ])
+        .clear_env(true)
+        .env("CERI_SANDBOX_LINUX_CHECK", "1")
+        .env("CERI_SANDBOX_LINUX_NS_CHECK", "1")
+        .ipc_pipes(true)
+        .namespaces(NamespaceConfig::renderer_default())
+        .no_new_privs(true)
+        .dumpable(false)
+        .resource_limits(ResourceLimits::renderer_default());
+        let mut child = cmd.spawn().expect("namespace-isolated child should spawn");
+        let (mut reader, _writer) = child.take_ipc().expect("host ipc pipes");
+        let mut reply = String::new();
+        reader.read_to_string(&mut reply).expect("read ns reply");
+        assert_eq!(child.wait().expect("child exit"), 0);
+
+        let child_net = reply
+            .split(';')
+            .find_map(|part| part.strip_prefix("net="))
+            .unwrap_or("");
+        let child_ipc = reply
+            .split(';')
+            .find_map(|part| part.strip_prefix("ipc="))
+            .unwrap_or("");
+        assert!(!child_net.is_empty() && !child_ipc.is_empty(), "{reply}");
+        if caps.user_net_ipc {
+            assert_ne!(
+                child_net, parent_net,
+                "child should enter isolated network namespace"
+            );
+            assert_ne!(
+                child_ipc, parent_ipc,
+                "child should enter isolated ipc namespace"
+            );
+        }
+
+        // fallback_if_unsupported gracefully recovers when net-only unshare lacks cap_sys_admin
+        let mut fallback_cmd = SandboxedCommand::new(&exe);
+        fallback_cmd
+            .args([
+                "--exact",
+                "sandbox::tests::linux_post_exec_sandbox_child_entry",
+                "--ignored",
+                "--nocapture",
+            ])
+            .clear_env(true)
+            .env("CERI_SANDBOX_LINUX_CHECK", "1")
+            .ipc_pipes(true)
+            .namespaces(NamespaceConfig {
+                user: false,
+                net: true,
+                ipc: false,
+                fallback_if_unsupported: true,
+            })
+            .no_new_privs(true);
+        let mut fallback_child = fallback_cmd
+            .spawn()
+            .expect("fallback_if_unsupported must allow spawn when unprivileged net ns fails");
+        let (mut fb_reader, _fb_writer) = fallback_child.take_ipc().expect("fb pipes");
+        let mut fb_reply = String::new();
+        fb_reader.read_to_string(&mut fb_reply).expect("fb reply");
+        assert_eq!(fb_reply, "ok");
+        assert_eq!(fallback_child.wait().expect("fb exit"), 0);
     }
 }

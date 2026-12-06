@@ -3392,6 +3392,51 @@ mod platform {
         const AVIO_BUF_SIZE: usize = 32 * 1024;
         const NEAR: f64 = 0.0005;
         const FORWARD_STEP: f64 = 0.5;
+        const AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX: c_int = 0x01;
+
+        #[repr(C)]
+        struct AvCodecHwConfig {
+            pix_fmt: c_int,
+            methods: c_int,
+            device_type: c_int,
+        }
+
+        #[repr(C)]
+        struct AvOptionHead {
+            name: *const c_char,
+            help: *const c_char,
+            offset: c_int,
+            opt_type: c_int,
+        }
+
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        pub(in crate::video) struct VaapiProbe {
+            pub(in crate::video) libva_loaded: bool,
+            pub(in crate::video) ffmpeg_vaapi_type: Option<i32>,
+            pub(in crate::video) hw_device_ctx_offset: Option<usize>,
+            pub(in crate::video) render_node: Option<String>,
+            pub(in crate::video) device_ready: bool,
+            pub(in crate::video) detail: String,
+        }
+
+        struct VaapiApi {
+            av_hwdevice_ctx_create: unsafe extern "C" fn(
+                *mut *mut c_void,
+                c_int,
+                *const c_char,
+                *mut c_void,
+                c_int,
+            ) -> c_int,
+            av_hwframe_transfer_data:
+                unsafe extern "C" fn(*mut AvFrame, *const AvFrame, c_int) -> c_int,
+            av_buffer_ref: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+            av_buffer_unref: unsafe extern "C" fn(*mut *mut c_void),
+            avcodec_get_hw_config:
+                unsafe extern "C" fn(*const c_void, c_int) -> *const AvCodecHwConfig,
+            vaapi_device_type: c_int,
+            pix_fmt_vaapi: c_int,
+            hw_device_ctx_offset: usize,
+        }
 
         #[repr(C)]
         #[derive(Clone, Copy, Default)]
@@ -3674,6 +3719,7 @@ mod platform {
             pix_fmt_yuv420p10le: c_int,
             pix_fmt_p010le: c_int,
             sample_fmt_flt: c_int,
+            vaapi: Option<VaapiApi>,
         }
 
         unsafe fn load_sym<T>(library: *mut c_void, name: &std::ffi::CStr) -> Option<T> {
@@ -3736,10 +3782,77 @@ mod platform {
                     let pix_fmt_yuva420p = av_get_pix_fmt(c"yuva420p".as_ptr());
                     let pix_fmt_yuv420p10le = av_get_pix_fmt(c"yuv420p10le".as_ptr());
                     let pix_fmt_p010le = av_get_pix_fmt(c"p010le".as_ptr());
+                    let pix_fmt_vaapi = av_get_pix_fmt(c"vaapi".as_ptr());
                     let sample_fmt_flt = av_get_sample_fmt(c"flt".as_ptr());
                     if pix_fmt_bgra < 0 || sample_fmt_flt < 0 {
                         return None;
                     }
+
+                    // resolve optional va-api hwcontext symbols and verify hw_device_ctx offset via av_opt_find
+                    let vaapi = (|| -> Option<VaapiApi> {
+                        let av_hwdevice_find_type_by_name: unsafe extern "C" fn(
+                            *const c_char,
+                        )
+                            -> c_int = load_sym(avutil, c"av_hwdevice_find_type_by_name")?;
+                        let av_hwdevice_ctx_create = load_sym(avutil, c"av_hwdevice_ctx_create")?;
+                        let av_hwframe_transfer_data =
+                            load_sym(avutil, c"av_hwframe_transfer_data")?;
+                        let av_buffer_ref = load_sym(avutil, c"av_buffer_ref")?;
+                        let av_buffer_unref = load_sym(avutil, c"av_buffer_unref")?;
+                        let avcodec_get_hw_config = load_sym(avcodec, c"avcodec_get_hw_config")?;
+                        let avcodec_get_class: unsafe extern "C" fn() -> *const c_void =
+                            load_sym(avcodec, c"avcodec_get_class")?;
+                        let av_opt_find: unsafe extern "C" fn(
+                            *mut c_void,
+                            *const c_char,
+                            *const c_char,
+                            c_int,
+                            c_int,
+                        )
+                            -> *const AvOptionHead = load_sym(avutil, c"av_opt_find")?;
+                        let vaapi_device_type = av_hwdevice_find_type_by_name(c"vaapi".as_ptr());
+                        if vaapi_device_type <= 0 || pix_fmt_vaapi < 0 {
+                            return None;
+                        }
+                        let mut cls = avcodec_get_class();
+                        if cls.is_null() {
+                            return None;
+                        }
+                        let hwaccel_opt = av_opt_find(
+                            (&raw mut cls).cast(),
+                            c"hwaccel_flags".as_ptr(),
+                            std::ptr::null(),
+                            0,
+                            0,
+                        );
+                        let extra_opt = av_opt_find(
+                            (&raw mut cls).cast(),
+                            c"extra_hw_frames".as_ptr(),
+                            std::ptr::null(),
+                            0,
+                            0,
+                        );
+                        if hwaccel_opt.is_null() || extra_opt.is_null() {
+                            return None;
+                        }
+                        let hwaccel_off = (*hwaccel_opt).offset;
+                        let extra_off = (*extra_opt).offset;
+                        // in libavcodec 61, hw_frames_ctx and hw_device_ctx immediately precede hwaccel_flags
+                        if hwaccel_off < 16 || hwaccel_off % 8 != 0 || extra_off != hwaccel_off + 4
+                        {
+                            return None;
+                        }
+                        Some(VaapiApi {
+                            av_hwdevice_ctx_create,
+                            av_hwframe_transfer_data,
+                            av_buffer_ref,
+                            av_buffer_unref,
+                            avcodec_get_hw_config,
+                            vaapi_device_type,
+                            pix_fmt_vaapi,
+                            hw_device_ctx_offset: (hwaccel_off - 8) as usize,
+                        })
+                    })();
 
                     Some(Ffmpeg {
                         avformat_alloc_context: load_sym(avformat, c"avformat_alloc_context")?,
@@ -3805,11 +3918,156 @@ mod platform {
                         pix_fmt_yuv420p10le,
                         pix_fmt_p010le,
                         sample_fmt_flt,
+                        vaapi,
                     })
                 }
             })
             .as_ref()
             .ok_or_else(|| "ffmpeg libraries are not installed".to_string())
+        }
+
+        fn libva_runtime_present() -> bool {
+            static LOADED: OnceLock<bool> = OnceLock::new();
+            *LOADED.get_or_init(|| {
+                // safety: dlopen probes optional libva shared objects without unloading them
+                unsafe {
+                    !dlopen(c"libva.so.2".as_ptr(), RTLD_NOW).is_null()
+                        && !dlopen(c"libva-drm.so.2".as_ptr(), RTLD_NOW).is_null()
+                }
+            })
+        }
+
+        fn default_render_node() -> Option<String> {
+            if let Ok(explicit) = std::env::var("CERI_VAAPI_DEVICE")
+                && !explicit.is_empty()
+            {
+                return Some(explicit);
+            }
+            let Ok(entries) = std::fs::read_dir("/dev/dri") else {
+                return None;
+            };
+            let mut nodes: Vec<String> = entries
+                .filter_map(|entry| {
+                    let path = entry.ok()?.path();
+                    let name = path.file_name()?.to_str()?;
+                    name.starts_with("renderD")
+                        .then(|| path.to_string_lossy().into_owned())
+                })
+                .collect();
+            nodes.sort();
+            nodes.into_iter().next()
+        }
+
+        pub(in crate::video) fn probe_vaapi_device(device_override: Option<&str>) -> VaapiProbe {
+            let libva_loaded = libva_runtime_present();
+            let render_node = device_override
+                .map(str::to_string)
+                .or_else(default_render_node);
+            let Ok(ff) = api() else {
+                return VaapiProbe {
+                    libva_loaded,
+                    ffmpeg_vaapi_type: None,
+                    hw_device_ctx_offset: None,
+                    render_node,
+                    device_ready: false,
+                    detail: "ffmpeg libraries are not installed".to_string(),
+                };
+            };
+            let Some(vaapi) = ff.vaapi.as_ref() else {
+                return VaapiProbe {
+                    libva_loaded,
+                    ffmpeg_vaapi_type: None,
+                    hw_device_ctx_offset: None,
+                    render_node,
+                    device_ready: false,
+                    detail: "ffmpeg va-api hwcontext symbols are unavailable".to_string(),
+                };
+            };
+            let c_node = render_node
+                .as_deref()
+                .and_then(|node| CString::new(node).ok());
+            let mut hw_ctx = std::ptr::null_mut();
+            // safety: hw_ctx is an out-pointer owned and immediately released below on success
+            let status = unsafe {
+                (vaapi.av_hwdevice_ctx_create)(
+                    &mut hw_ctx,
+                    vaapi.vaapi_device_type,
+                    c_node
+                        .as_ref()
+                        .map_or(std::ptr::null(), |path| path.as_ptr()),
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            let (device_ready, detail) = if status == 0 && !hw_ctx.is_null() {
+                // safety: hw_ctx was just allocated by av_hwdevice_ctx_create
+                unsafe { (vaapi.av_buffer_unref)(&mut hw_ctx) };
+                (true, "va-api hardware device ready".to_string())
+            } else {
+                (
+                    false,
+                    format!("va-api device unavailable (averror {status})"),
+                )
+            };
+            VaapiProbe {
+                libva_loaded,
+                ffmpeg_vaapi_type: Some(vaapi.vaapi_device_type),
+                hw_device_ctx_offset: Some(vaapi.hw_device_ctx_offset),
+                render_node,
+                device_ready,
+                detail,
+            }
+        }
+
+        pub(in crate::video) fn probe_vaapi() -> VaapiProbe {
+            probe_vaapi_device(None)
+        }
+
+        fn vaapi_available() -> bool {
+            static AVAILABLE: OnceLock<bool> = OnceLock::new();
+            *AVAILABLE.get_or_init(|| {
+                if std::env::var_os("CERI_DISABLE_VAAPI").is_some() {
+                    return false;
+                }
+                probe_vaapi().device_ready
+            })
+        }
+
+        unsafe fn codec_supports_vaapi(ff: &Ffmpeg, decoder: *const c_void) -> bool {
+            let Some(vaapi) = ff.vaapi.as_ref() else {
+                return false;
+            };
+            for index in 0..64 {
+                // safety: avcodec_get_hw_config returns static descriptors or null past end
+                let cfg = unsafe { (vaapi.avcodec_get_hw_config)(decoder, index) };
+                if cfg.is_null() {
+                    break;
+                }
+                // safety: cfg is non-null and matches avcodec hw config layout
+                let hw = unsafe { &*cfg };
+                if hw.device_type == vaapi.vaapi_device_type
+                    && hw.pix_fmt == vaapi.pix_fmt_vaapi
+                    && (hw.methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX) != 0
+                {
+                    return true;
+                }
+            }
+            false
+        }
+
+        #[cfg(test)]
+        pub(in crate::video) fn decoder_name_supports_vaapi(name: &str) -> bool {
+            let Ok(ff) = api() else {
+                return false;
+            };
+            let Ok(c_name) = CString::new(name) else {
+                return false;
+            };
+            // safety: c_name is null-terminated and avcodec_find_decoder_by_name returns static codec
+            unsafe {
+                let decoder = (ff.avcodec_find_decoder_by_name)(c_name.as_ptr());
+                !decoder.is_null() && codec_supports_vaapi(ff, decoder)
+            }
         }
 
         struct MemoryIo {
@@ -3878,6 +4136,7 @@ mod platform {
             duration: f64,
             eof: bool,
             draining: bool,
+            using_vaapi: bool,
         }
 
         // safety: each Demuxer owns its ffmpeg contexts exclusively on one engine decode thread
@@ -3885,6 +4144,14 @@ mod platform {
 
         impl Demuxer {
             fn open(source: &MediaSource, media_type: c_int) -> Result<Self, String> {
+                Self::open_with_vaapi(source, media_type, media_type == AVMEDIA_TYPE_VIDEO)
+            }
+
+            fn open_with_vaapi(
+                source: &MediaSource,
+                media_type: c_int,
+                try_vaapi: bool,
+            ) -> Result<Self, String> {
                 let ff = api()?;
                 let mut demux = Self {
                     ff,
@@ -3899,6 +4166,7 @@ mod platform {
                     duration: f64::NAN,
                     eof: false,
                     draining: false,
+                    using_vaapi: false,
                 };
                 // safety: all ffmpeg pointers are null-checked and released in Drop
                 unsafe {
@@ -3991,6 +4259,7 @@ mod platform {
                     demux.duration = stream_duration(demux.fmt, stream);
 
                     // native vp8/vp9 decoders drop matroska alpha side data; prefer libvpx when alpha_mode=1
+                    let mut has_alpha_mode = false;
                     if media_type == AVMEDIA_TYPE_VIDEO && !(*stream).metadata.is_null() {
                         let alpha_tag = (ff.av_dict_get)(
                             (*stream).metadata,
@@ -3998,7 +4267,7 @@ mod platform {
                             std::ptr::null(),
                             0,
                         );
-                        let has_alpha_mode = !alpha_tag.is_null()
+                        has_alpha_mode = !alpha_tag.is_null()
                             && !(*alpha_tag).value.is_null()
                             && std::ffi::CStr::from_ptr((*alpha_tag).value).to_bytes() == b"1";
                         if has_alpha_mode {
@@ -4023,17 +4292,74 @@ mod platform {
                         }
                     }
 
-                    demux.codec = (ff.avcodec_alloc_context3)(decoder);
-                    if demux.codec.is_null() {
-                        return Err("ffmpeg could not allocate codec context".to_string());
+                    // try optional va-api hwdevice decode first and fall back cleanly to software
+                    let mut opened_hw = false;
+                    if try_vaapi
+                        && media_type == AVMEDIA_TYPE_VIDEO
+                        && !has_alpha_mode
+                        && vaapi_available()
+                        && codec_supports_vaapi(ff, decoder)
+                        && let Some(vaapi) = ff.vaapi.as_ref()
+                    {
+                        let node = default_render_node().and_then(|path| CString::new(path).ok());
+                        let mut hw_dev = std::ptr::null_mut();
+                        let created = (vaapi.av_hwdevice_ctx_create)(
+                            &mut hw_dev,
+                            vaapi.vaapi_device_type,
+                            node.as_ref().map_or(std::ptr::null(), |path| path.as_ptr()),
+                            std::ptr::null_mut(),
+                            0,
+                        );
+                        if created == 0 && !hw_dev.is_null() {
+                            let hw_codec = (ff.avcodec_alloc_context3)(decoder);
+                            if !hw_codec.is_null() {
+                                let copied = (ff.avcodec_parameters_to_context)(
+                                    hw_codec,
+                                    (*stream).codecpar,
+                                );
+                                let ref_dev = if copied >= 0 {
+                                    (vaapi.av_buffer_ref)(hw_dev)
+                                } else {
+                                    std::ptr::null_mut()
+                                };
+                                if !ref_dev.is_null() {
+                                    // safety: hw_device_ctx_offset was verified from av_opt_find
+                                    let slot = hw_codec
+                                        .cast::<u8>()
+                                        .add(vaapi.hw_device_ctx_offset)
+                                        .cast::<*mut c_void>();
+                                    *slot = ref_dev;
+                                    if (ff.avcodec_open2)(hw_codec, decoder, std::ptr::null_mut())
+                                        >= 0
+                                    {
+                                        demux.codec = hw_codec;
+                                        demux.using_vaapi = true;
+                                        opened_hw = true;
+                                    }
+                                }
+                                if !opened_hw {
+                                    let mut to_free = hw_codec;
+                                    (ff.avcodec_free_context)(&mut to_free);
+                                }
+                            }
+                            (vaapi.av_buffer_unref)(&mut hw_dev);
+                        }
                     }
-                    let copy = (ff.avcodec_parameters_to_context)(demux.codec, (*stream).codecpar);
-                    if copy < 0 {
-                        return Err(format!("ffmpeg could not copy codec parameters ({copy})"));
-                    }
-                    let opened = (ff.avcodec_open2)(demux.codec, decoder, std::ptr::null_mut());
-                    if opened < 0 {
-                        return Err(format!("ffmpeg could not open decoder ({opened})"));
+
+                    if !opened_hw {
+                        demux.codec = (ff.avcodec_alloc_context3)(decoder);
+                        if demux.codec.is_null() {
+                            return Err("ffmpeg could not allocate codec context".to_string());
+                        }
+                        let copy =
+                            (ff.avcodec_parameters_to_context)(demux.codec, (*stream).codecpar);
+                        if copy < 0 {
+                            return Err(format!("ffmpeg could not copy codec parameters ({copy})"));
+                        }
+                        let opened = (ff.avcodec_open2)(demux.codec, decoder, std::ptr::null_mut());
+                        if opened < 0 {
+                            return Err(format!("ffmpeg could not open decoder ({opened})"));
+                        }
                     }
 
                     demux.packet = (ff.av_packet_alloc)();
@@ -4253,6 +4579,7 @@ mod platform {
             demux: Demuxer,
             info: MediaInfo,
             sws: *mut c_void,
+            sw_frame: *mut AvFrame,
             sws_key: Option<(c_int, c_int, c_int, u32, u32, c_int, c_int)>,
             pending: Option<VideoFrame>,
             last: f64,
@@ -4263,7 +4590,17 @@ mod platform {
 
         impl Video {
             pub(in crate::video) fn open(source: &MediaSource) -> Result<Self, String> {
-                let demux = Demuxer::open(source, AVMEDIA_TYPE_VIDEO)?;
+                match Self::open_mode(source, true) {
+                    Ok(reader) => Ok(reader),
+                    Err(hw_err) if vaapi_available() => {
+                        Self::open_mode(source, false).map_err(|_| hw_err)
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+
+            fn open_mode(source: &MediaSource, try_vaapi: bool) -> Result<Self, String> {
+                let demux = Demuxer::open_with_vaapi(source, AVMEDIA_TYPE_VIDEO, try_vaapi)?;
                 let mut reader = Self {
                     info: MediaInfo {
                         duration: demux.duration,
@@ -4272,6 +4609,7 @@ mod platform {
                     },
                     demux,
                     sws: std::ptr::null_mut(),
+                    sw_frame: std::ptr::null_mut(),
                     sws_key: None,
                     pending: None,
                     last: 0.0,
@@ -4286,14 +4624,43 @@ mod platform {
                 Ok(reader)
             }
 
+            #[cfg(test)]
+            pub(in crate::video) fn uses_vaapi(&self) -> bool {
+                self.demux.using_vaapi
+            }
+
             fn decode_next(&mut self) -> Result<Option<VideoFrame>, String> {
                 if !self.demux.next_raw_frame()? {
                     return Ok(None);
                 }
                 let ff = self.demux.ff;
-                let frame = self.demux.frame;
+                let mut frame = self.demux.frame;
                 // safety: demux.frame holds a freshly decoded video picture until the next unref
                 unsafe {
+                    if let Some(vaapi) = ff.vaapi.as_ref()
+                        && (*frame).format == vaapi.pix_fmt_vaapi
+                    {
+                        if self.sw_frame.is_null() {
+                            self.sw_frame = (ff.av_frame_alloc)();
+                            if self.sw_frame.is_null() {
+                                return Err("ffmpeg could not allocate transfer frame".to_string());
+                            }
+                        }
+                        (ff.av_frame_unref)(self.sw_frame);
+                        let transferred = (vaapi.av_hwframe_transfer_data)(self.sw_frame, frame, 0);
+                        if transferred < 0 {
+                            return Err(format!(
+                                "ffmpeg va-api surface transfer failed ({transferred})"
+                            ));
+                        }
+                        if (*self.sw_frame).colorspace == 0 {
+                            (*self.sw_frame).colorspace = (*frame).colorspace;
+                        }
+                        if (*self.sw_frame).color_range == 0 {
+                            (*self.sw_frame).color_range = (*frame).color_range;
+                        }
+                        frame = self.sw_frame;
+                    }
                     let src_w = (*frame).width;
                     let src_h = (*frame).height;
                     let src_fmt = (*frame).format;
@@ -4479,6 +4846,10 @@ mod platform {
 
         impl Drop for Video {
             fn drop(&mut self) {
+                if !self.sw_frame.is_null() {
+                    // safety: self.sw_frame was allocated by av_frame_alloc and freed once
+                    unsafe { (self.demux.ff.av_frame_free)(&mut self.sw_frame) };
+                }
                 if !self.sws.is_null() {
                     // safety: self.sws was allocated by sws_getContext and freed once
                     unsafe { (self.demux.ff.sws_free_context)(self.sws) };
@@ -5376,6 +5747,30 @@ mod tests {
             Nv12ConvertBackend::GpuNv12,
             "presenter should convert shared mf dxgi nv12 surface on gpu"
         );
+        // second present of the same shared surface must reuse cached rtv and plane srvs
+        let backend_cached = presenter
+            .present_video_surface(&surface, (info.width, info.height))
+            .expect("present cached mf video surface");
+        assert_eq!(backend_cached, Nv12ConvertBackend::GpuNv12);
+        let (rtv_hits, srv_hits) = presenter.nv12_cache_hits();
+        assert!(
+            rtv_hits >= 1 && srv_hits >= 1,
+            "rtv={rtv_hits} srv={srv_hits}"
+        );
+
+        // scaled direct gpu present of the shared mf nv12 surface
+        let scaled = (info.width * 2, info.height * 2);
+        let scaled_backend = presenter
+            .present_video_surface(&surface, scaled)
+            .expect("present scaled mf video surface");
+        assert_eq!(scaled_backend, Nv12ConvertBackend::GpuNv12);
+        assert_eq!(
+            presenter
+                .readback_frame_bgra()
+                .expect("scaled readback")
+                .len(),
+            (scaled.0 * scaled.1 * 4) as usize
+        );
 
         // forced cpu fallback unpacks the same surface and matches within tight tolerance
         presenter.set_nv12_cpu_fallback(true);
@@ -5906,5 +6301,47 @@ mod tests {
         });
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn linux_vaapi_probe_and_software_decode_fallback() {
+        use super::platform::ffmpeg;
+        use ceri_engine::VideoReader;
+
+        if !ffmpeg::available() {
+            return;
+        }
+        let probe = ffmpeg::probe_vaapi();
+        assert!(
+            probe.ffmpeg_vaapi_type.is_some(),
+            "libavutil 59 should expose va-api hwdevice type: {probe:?}"
+        );
+        assert!(
+            probe.hw_device_ctx_offset.is_some(),
+            "libavcodec 61 hw_device_ctx offset should resolve via av_opt_find: {probe:?}"
+        );
+        assert!(ffmpeg::decoder_name_supports_vaapi("h264"));
+        assert!(!ffmpeg::decoder_name_supports_vaapi("rawvideo"));
+
+        // bogus render node path must fail cleanly without panicking
+        let missing = ffmpeg::probe_vaapi_device(Some("/dev/dri/ceri-missing-render-node"));
+        assert!(!missing.device_ready);
+
+        // decoding succeeds via va-api if hardware is present, or automatic software fallback otherwise
+        let mp4_path: PathBuf = [env!("CARGO_MANIFEST_DIR"), "tests", "fixtures", "reel.mp4"]
+            .iter()
+            .collect();
+        let mut reader =
+            ffmpeg::Video::open(&MediaSource::File(mp4_path)).expect("open h264 fixture");
+        if !probe.device_ready {
+            assert!(!reader.uses_vaapi());
+        }
+        let frame = reader
+            .read()
+            .expect("decode first frame")
+            .expect("frame 0 present");
+        assert_eq!((frame.width, frame.height), (64, 32));
+        assert_eq!(frame.bgra.len(), 64 * 32 * 4);
     }
 }
