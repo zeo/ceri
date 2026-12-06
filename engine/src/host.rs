@@ -580,10 +580,14 @@ fn run_live_engine_worker(
         commands: commands.clone(),
         queued: queued.clone(),
     }));
+    // enqueue the event before waking the ui loop so a woken non-blocking poll never misses it
     let send = |event| {
-        let sent = events.send(event).is_ok();
-        notify();
-        sent
+        if events.send(event).is_ok() {
+            notify();
+            true
+        } else {
+            false
+        }
     };
     let mut last_tick = Instant::now();
     let mut announced = false;
@@ -4721,9 +4725,10 @@ mod tests {
         let notify = {
             let wakes = wakes.clone();
             Arc::new(move || {
-                wakes.fetch_add(1, Ordering::Relaxed);
+                wakes.fetch_add(1, Ordering::Release);
             })
         };
+        let mut received = 0usize;
         let mut worker = EngineWorker::spawn_live(
             Size {
                 width: 200.0,
@@ -4752,13 +4757,17 @@ mod tests {
             .navigate("https://app.ceri.invalid/")
             .expect("navigate should queue");
         loop {
-            if matches!(worker.wait(), Ok(EngineWorkerEvent::Navigated { .. })) {
+            let event = worker.wait().expect("navigate event");
+            received += 1;
+            if matches!(event, EngineWorkerEvent::Navigated { .. }) {
                 break;
             }
         }
         worker.render().expect("initial render");
         loop {
-            if matches!(worker.wait(), Ok(EngineWorkerEvent::Frame { .. })) {
+            let event = worker.wait().expect("initial frame event");
+            received += 1;
+            if matches!(event, EngineWorkerEvent::Frame { .. }) {
                 break;
             }
         }
@@ -4770,13 +4779,17 @@ mod tests {
             .input(InputEvent::Click { x: 20.0, y: 20.0 })
             .expect("click should queue");
         loop {
-            if matches!(worker.wait(), Ok(EngineWorkerEvent::Input { .. })) {
+            let event = worker.wait().expect("click event");
+            received += 1;
+            if matches!(event, EngineWorkerEvent::Input { .. }) {
                 break;
             }
         }
         worker.render().expect("sync render");
         loop {
-            if matches!(worker.wait(), Ok(EngineWorkerEvent::Frame { .. })) {
+            let event = worker.wait().expect("sync frame event");
+            received += 1;
+            if matches!(event, EngineWorkerEvent::Frame { .. }) {
                 break;
             }
         }
@@ -4784,8 +4797,9 @@ mod tests {
         let wait_start = Instant::now();
         let mut saw_invalidated = false;
         while wait_start.elapsed() < Duration::from_millis(250) {
-            if worker
-                .poll()
+            let drained = worker.poll();
+            received += drained.len();
+            if drained
                 .iter()
                 .any(|event| matches!(event, EngineWorkerEvent::Invalidated))
             {
@@ -4804,6 +4818,7 @@ mod tests {
         worker.accessibility_tree().expect("tree request");
         let mut reached_raf2 = false;
         while let Ok(event) = worker.wait() {
+            received += 1;
             if let EngineWorkerEvent::Accessibility { tree, .. } = event {
                 fn has_text(node: &AccessibilityNode, wanted: &str) -> bool {
                     node.name == wanted || node.children.iter().any(|child| has_text(child, wanted))
@@ -4820,17 +4835,105 @@ mod tests {
         // once settled and rendered, the idle worker must not wake again
         worker.render().expect("final render");
         loop {
+            let event = worker.wait().expect("final frame event");
+            received += 1;
+            if matches!(event, EngineWorkerEvent::Frame { .. }) {
+                break;
+            }
+        }
+        // send enqueues the event before calling notify so wait for the final frame's paired wake
+        let sync_deadline = Instant::now() + Duration::from_millis(100);
+        while wakes.load(Ordering::Acquire) < received && Instant::now() < sync_deadline {
+            thread::yield_now();
+        }
+        assert!(
+            wakes.load(Ordering::Acquire) >= received,
+            "each delivered event should have a paired wake notification"
+        );
+        let settled_wakes = wakes.load(Ordering::Acquire);
+        thread::sleep(Duration::from_millis(80));
+        assert_eq!(
+            wakes.load(Ordering::Acquire),
+            settled_wakes,
+            "idle worker must not generate extra wakes once raf completes"
+        );
+        assert!(
+            worker.poll().is_empty(),
+            "idle worker must not enqueue events once settled"
+        );
+        worker.shutdown();
+    }
+
+    #[test]
+    fn live_worker_wake_always_observes_already_enqueued_event_and_settles() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+
+        let (wake_tx, wake_rx) = mpsc::channel();
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let notify = {
+            let wakes = wakes.clone();
+            Arc::new(move || {
+                wakes.fetch_add(1, Ordering::Release);
+                let _ = wake_tx.send(());
+            })
+        };
+        let mut worker = EngineWorker::spawn_live(
+            Size {
+                width: 160.0,
+                height: 90.0,
+            },
+            || Ok(Browser::new(bundle("<p>steady</p>"))),
+            notify,
+        )
+        .expect("live worker should start");
+
+        worker
+            .navigate("https://app.ceri.invalid/")
+            .expect("navigate should queue");
+        let mut navigated = false;
+        while !navigated {
+            wake_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("navigate wake");
+            let events = worker.poll();
+            assert!(
+                !events.is_empty(),
+                "event must already be readable from poll() when notify() fires"
+            );
+            navigated = events
+                .iter()
+                .any(|e| matches!(e, EngineWorkerEvent::Navigated { .. }));
+        }
+        // settle initial frame so no post-navigation Invalidated wake overlaps the loop below
+        worker.render().expect("initial render");
+        loop {
             if matches!(worker.wait(), Ok(EngineWorkerEvent::Frame { .. })) {
                 break;
             }
         }
-        let settled_wakes = wakes.load(Ordering::Relaxed);
-        thread::sleep(Duration::from_millis(80));
-        assert_eq!(
-            wakes.load(Ordering::Relaxed),
-            settled_wakes,
-            "idle worker must not generate extra wakes once raf completes"
-        );
+        thread::sleep(Duration::from_millis(25));
+        let _ = worker.poll();
+        while wake_rx.try_recv().is_ok() {}
+
+        for _ in 0..5 {
+            worker.render().expect("render should queue");
+            wake_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("render wake");
+            let events = worker.poll();
+            assert!(
+                events
+                    .iter()
+                    .any(|e| matches!(e, EngineWorkerEvent::Frame { .. })),
+                "frame event must already be readable from poll() when notify() fires"
+            );
+            while wake_rx.try_recv().is_ok() {}
+        }
+
+        let settled = wakes.load(Ordering::Acquire);
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(wakes.load(Ordering::Acquire), settled);
         worker.shutdown();
     }
 }

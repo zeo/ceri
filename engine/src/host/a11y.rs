@@ -136,6 +136,32 @@ struct LayoutMeta {
     range_fraction: Option<f32>,
 }
 
+fn find_range_track(
+    layout: &LayoutBox,
+    target: NodeId,
+    ancestor_offset: (f32, f32),
+) -> Option<(f32, f32, f32, f32)> {
+    let rect = visual_rect_for(layout, ancestor_offset);
+    if layout.node == target
+        && let Some(ControlPaint::Range {
+            fraction,
+            disabled: false,
+            travel: (start, length),
+            thumb,
+            ..
+        }) = layout.control
+    {
+        let track_start = rect.x + start + thumb / 2.0;
+        let center_y = rect.y + rect.height / 2.0;
+        return Some((track_start, length, fraction, center_y));
+    }
+    let offset = visual_offset_for(layout, ancestor_offset);
+    layout
+        .children
+        .iter()
+        .find_map(|child| find_range_track(child, target, offset))
+}
+
 fn union_rect(a: Rect, b: Rect) -> Rect {
     let x = a.x.min(b.x);
     let y = a.y.min(b.y);
@@ -637,6 +663,45 @@ impl EngineHost {
                 let node = &snapshot.nodes[index];
                 if !snapshot.supports_value(index) || node.disabled || node.read_only {
                     return Ok(false);
+                }
+                if node.role == "slider" {
+                    let Ok(target) = text.trim().parse::<f64>() else {
+                        return Ok(false);
+                    };
+                    if !target.is_finite() {
+                        return Ok(false);
+                    }
+                    let target_fraction = self
+                        .browser
+                        .document()
+                        .ok()
+                        .and_then(|doc| {
+                            doc.borrow()
+                                .element(node.node)
+                                .map(|el| crate::range::RangeBounds::of(el).fraction(target) as f32)
+                        })
+                        .unwrap_or_else(|| (target / 100.0).clamp(0.0, 1.0) as f32);
+                    let layout = self.browser.layout(self.viewport)?;
+                    let Some((track_start, length, current_fraction, y)) =
+                        find_range_track(&layout.root, node.node, (0.0, 0.0))
+                    else {
+                        return Ok(false);
+                    };
+                    let thumb_x = track_start + current_fraction * length;
+                    let target_x = track_start + target_fraction * length;
+                    // grab the thumb center so grab offset is zero before dragging to target_x
+                    let down = self.input(InputEvent::PointerDown {
+                        x: thumb_x,
+                        y,
+                        button: PointerButton::Primary,
+                    })?;
+                    let moved = self.input(InputEvent::PointerMove { x: target_x, y })?;
+                    let up = self.input(InputEvent::PointerUp {
+                        x: target_x,
+                        y,
+                        button: PointerButton::Primary,
+                    })?;
+                    return Ok(down.handled || moved.handled || up.handled);
                 }
                 let Some((x, y)) = snapshot.center_of(index) else {
                     return Ok(false);

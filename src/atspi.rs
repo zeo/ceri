@@ -143,10 +143,6 @@ impl WindowEntry {
     fn node_path(&self, raw_id: u64) -> String {
         format!("/org/a11y/atspi/accessible/w{}/n{raw_id}", self.id)
     }
-
-    fn snapshot(&self) -> Option<Arc<AccessibilitySnapshot>> {
-        self.shared.activate_and_fetch()
-    }
 }
 
 struct AdapterState {
@@ -748,19 +744,24 @@ fn properties_for(
         },
         TargetPath::Cache => Ok(Vec::new()),
         TargetPath::WindowFrame(win_id) => {
-            let (title, label, has_doc) = {
+            let (entry_title, label, shared) = {
                 let windows = state.lock_windows();
                 let entry = windows
                     .get(&win_id)
                     .ok_or_else(|| unknown_object(&format!("w{win_id}")))?;
-                let snap = entry.snapshot();
-                let has_doc = snap.as_ref().is_some_and(|s| !s.nodes.is_empty());
-                let title = if entry.title.is_empty() {
-                    snap.as_ref().map_or_else(String::new, |s| s.title.clone())
-                } else {
-                    entry.title.clone()
-                };
-                (title, entry.label.clone(), has_doc)
+                (
+                    entry.title.clone(),
+                    entry.label.clone(),
+                    entry.shared.clone(),
+                )
+            };
+            // drop windows mutex before potentially waiting on the engine worker snapshot
+            let snap = shared.activate_and_fetch();
+            let has_doc = snap.as_ref().is_some_and(|s| !s.nodes.is_empty());
+            let title = if entry_title.is_empty() {
+                snap.as_ref().map_or_else(String::new, |s| s.title.clone())
+            } else {
+                entry_title
             };
             match iface {
                 IFACE_ACCESSIBLE => Ok(vec![
@@ -896,7 +897,7 @@ fn dispatch_window_frame(
     body: &[Value],
 ) -> Reply {
     let on = |wanted: &str| interface.is_none_or(|iface| iface == wanted);
-    let (index_in_app, position, size, scale, frame_path, snapshot) = {
+    let (index_in_app, position, size, scale, frame_path, shared) = {
         let windows = state.lock_windows();
         let Some(entry) = windows.get(&win_id) else {
             return Err(unknown_object(&format!(
@@ -910,9 +911,10 @@ fn dispatch_window_frame(
             entry.size,
             entry.scale,
             entry.frame_path(),
-            entry.snapshot(),
+            entry.shared.clone(),
         )
     };
+    let snapshot = shared.activate_and_fetch();
     let doc_ref = snapshot
         .as_ref()
         .and_then(|s| s.nodes.first())
@@ -1057,10 +1059,65 @@ fn dispatch_node(
     let Some(index) = snapshot.index_of(raw_id) else {
         return Err(unknown_object(&node_path));
     };
-    let node = &snapshot.nodes[index];
 
-    match member {
-        "GetChildAtIndex" if on(IFACE_ACCESSIBLE) => {
+    if on(IFACE_ACCESSIBLE)
+        && let Some(reply) =
+            dispatch_node_accessible(bus_name, &frame_path, &snapshot, index, member, body)
+    {
+        return Ok(reply);
+    }
+    if on(IFACE_COMPONENT)
+        && let Some(reply) = dispatch_node_component(
+            bus_name,
+            &frame_path,
+            position,
+            scale,
+            &shared,
+            &snapshot,
+            index,
+            raw_id,
+            member,
+            body,
+        )
+    {
+        return Ok(reply);
+    }
+    if on(IFACE_ACTION)
+        && let Some(reply) = dispatch_node_action(&shared, &snapshot, index, raw_id, member, body)
+    {
+        return Ok(reply);
+    }
+    if on(IFACE_TEXT)
+        && let Some(reply) = dispatch_node_text(position, scale, &snapshot, index, member, body)
+    {
+        return Ok(reply);
+    }
+    if on(IFACE_EDITABLE_TEXT)
+        && let Some(reply) =
+            dispatch_node_editable_text(&shared, &snapshot, index, raw_id, member, body)
+    {
+        return Ok(reply);
+    }
+    if on(IFACE_DOCUMENT)
+        && let Some(reply) = dispatch_node_document(&snapshot, member, body)
+    {
+        return Ok(reply);
+    }
+    Err(unknown_method(&node_path, member))
+}
+
+#[inline(never)]
+fn dispatch_node_accessible(
+    bus_name: &str,
+    frame_path: &str,
+    snapshot: &AccessibilitySnapshot,
+    index: usize,
+    member: &str,
+    body: &[Value],
+) -> Option<Vec<Value>> {
+    let node = &snapshot.nodes[index];
+    Some(match member {
+        "GetChildAtIndex" => {
             let idx = body.first().and_then(Value::as_i64).unwrap_or(-1);
             let child = usize::try_from(idx)
                 .ok()
@@ -1072,9 +1129,9 @@ fn dispatch_node(
                     )
                 })
                 .unwrap_or_else(null_ref);
-            Ok(vec![child])
+            vec![child]
         }
-        "GetChildren" if on(IFACE_ACCESSIBLE) => {
+        "GetChildren" => {
             let children = snapshot
                 .children_of(index)
                 .into_iter()
@@ -1085,120 +1142,146 @@ fn dispatch_node(
                     )
                 })
                 .collect();
-            Ok(vec![Value::Array("(so)".into(), children)])
+            vec![Value::Array("(so)".into(), children)]
         }
-        "GetIndexInParent" if on(IFACE_ACCESSIBLE) => {
+        "GetIndexInParent" => {
             let pos = snapshot.index_in_parent(index).unwrap_or(0) as i32;
-            Ok(vec![Value::Int32(pos)])
+            vec![Value::Int32(pos)]
         }
-        "GetRelationSet" if on(IFACE_ACCESSIBLE) => {
-            Ok(vec![Value::Array("(ua(so))".into(), Vec::new())])
+        "GetRelationSet" => vec![Value::Array("(ua(so))".into(), Vec::new())],
+        "GetRole" => vec![Value::Uint32(atspi_role(node))],
+        "GetRoleName" | "GetLocalizedRoleName" => {
+            vec![Value::str(atspi_role_name(atspi_role(node)))]
         }
-        "GetRole" if on(IFACE_ACCESSIBLE) => Ok(vec![Value::Uint32(atspi_role(node))]),
-        "GetRoleName" | "GetLocalizedRoleName" if on(IFACE_ACCESSIBLE) => {
-            Ok(vec![Value::str(atspi_role_name(atspi_role(node)))])
-        }
-        "GetState" if on(IFACE_ACCESSIBLE) => Ok(vec![node_states(&snapshot, index).to_dbus()]),
-        "GetAttributes" if on(IFACE_ACCESSIBLE) => {
-            Ok(vec![Value::string_map(node_attributes(node))])
-        }
-        "GetApplication" if on(IFACE_ACCESSIBLE) => Ok(vec![obj_ref(bus_name, ROOT_PATH)]),
-        "GetInterfaces" if on(IFACE_ACCESSIBLE) => {
-            let ifaces = node_interfaces(&snapshot, index)
+        "GetState" => vec![node_states(snapshot, index).to_dbus()],
+        "GetAttributes" => vec![Value::string_map(node_attributes(node))],
+        "GetApplication" => vec![obj_ref(bus_name, ROOT_PATH)],
+        "GetInterfaces" => {
+            let ifaces = node_interfaces(snapshot, index)
                 .into_iter()
                 .map(Value::str)
                 .collect();
-            Ok(vec![Value::Array("s".into(), ifaces)])
+            vec![Value::Array("s".into(), ifaces)]
         }
+        _ => return None,
+    })
+}
 
-        // component interface
-        "GetExtents" if on(IFACE_COMPONENT) => {
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn dispatch_node_component(
+    bus_name: &str,
+    frame_path: &str,
+    position: (i32, i32),
+    scale: f64,
+    shared: &SharedAccessibility,
+    snapshot: &AccessibilitySnapshot,
+    index: usize,
+    raw_id: u64,
+    member: &str,
+    body: &[Value],
+) -> Option<Vec<Value>> {
+    let node = &snapshot.nodes[index];
+    Some(match member {
+        "GetExtents" => {
             let coord = body.first().and_then(Value::as_i64).unwrap_or(0) as u32;
-            let (x, y, w, h) = node_extents(&snapshot, index, position, scale, coord);
-            Ok(vec![Value::Struct(vec![
+            let (x, y, w, h) = node_extents(snapshot, index, position, scale, coord);
+            vec![Value::Struct(vec![
                 Value::Int32(x),
                 Value::Int32(y),
                 Value::Int32(w),
                 Value::Int32(h),
-            ])])
+            ])]
         }
-        "GetPosition" if on(IFACE_COMPONENT) => {
+        "GetPosition" => {
             let coord = body.first().and_then(Value::as_i64).unwrap_or(0) as u32;
-            let (x, y, _, _) = node_extents(&snapshot, index, position, scale, coord);
-            Ok(vec![Value::Int32(x), Value::Int32(y)])
+            let (x, y, _, _) = node_extents(snapshot, index, position, scale, coord);
+            vec![Value::Int32(x), Value::Int32(y)]
         }
-        "GetSize" if on(IFACE_COMPONENT) => {
-            let (_, _, w, h) = node_extents(&snapshot, index, position, scale, COORD_TYPE_WINDOW);
-            Ok(vec![Value::Int32(w), Value::Int32(h)])
+        "GetSize" => {
+            let (_, _, w, h) = node_extents(snapshot, index, position, scale, COORD_TYPE_WINDOW);
+            vec![Value::Int32(w), Value::Int32(h)]
         }
-        "Contains" if on(IFACE_COMPONENT) => {
+        "Contains" => {
             let x = body.first().and_then(Value::as_i64).unwrap_or(-1) as i32;
             let y = body.get(1).and_then(Value::as_i64).unwrap_or(-1) as i32;
             let coord = body.get(2).and_then(Value::as_i64).unwrap_or(0) as u32;
-            let rect = node_extents(&snapshot, index, position, scale, coord);
-            Ok(vec![Value::Bool(point_in_rect(x, y, rect))])
+            let rect = node_extents(snapshot, index, position, scale, coord);
+            vec![Value::Bool(point_in_rect(x, y, rect))]
         }
-        "GetAccessibleAtPoint" if on(IFACE_COMPONENT) => {
+        "GetAccessibleAtPoint" => {
             let x = body.first().and_then(Value::as_i64).unwrap_or(-1) as i32;
             let y = body.get(1).and_then(Value::as_i64).unwrap_or(-1) as i32;
             let coord = body.get(2).and_then(Value::as_i64).unwrap_or(0) as u32;
             let hit = hit_test_ref(
                 bus_name,
-                &frame_path,
+                frame_path,
                 position,
                 scale,
-                Some(&snapshot),
+                Some(snapshot),
                 x,
                 y,
                 coord,
             );
-            Ok(vec![hit])
+            vec![hit]
         }
-        "GetLayer" if on(IFACE_COMPONENT) => Ok(vec![Value::Uint32(LAYER_WIDGET)]),
-        "GetMDIZOrder" if on(IFACE_COMPONENT) => Ok(vec![Value::Int16(0)]),
-        "GrabFocus" if on(IFACE_COMPONENT) => {
+        "GetLayer" => vec![Value::Uint32(LAYER_WIDGET)],
+        "GetMDIZOrder" => vec![Value::Int16(0)],
+        "GrabFocus" => {
             if node.disabled || !node.focusable {
-                return Ok(vec![Value::Bool(false)]);
+                return Some(vec![Value::Bool(false)]);
             }
             let sent = shared.send_action(AccessibilityAction::Focus(raw_id));
-            Ok(vec![Value::Bool(sent)])
+            vec![Value::Bool(sent)]
         }
-        "GetAlpha" if on(IFACE_COMPONENT) => Ok(vec![Value::Double(1.0)]),
-        "ScrollTo" | "ScrollToPoint" if on(IFACE_COMPONENT) => Ok(vec![Value::Bool(false)]),
+        "GetAlpha" => vec![Value::Double(1.0)],
+        "ScrollTo" | "ScrollToPoint" => vec![Value::Bool(false)],
+        _ => return None,
+    })
+}
 
-        // action interface
-        "GetName" | "GetLocalizedName" if on(IFACE_ACTION) => {
+#[inline(never)]
+fn dispatch_node_action(
+    shared: &SharedAccessibility,
+    snapshot: &AccessibilitySnapshot,
+    index: usize,
+    raw_id: u64,
+    member: &str,
+    body: &[Value],
+) -> Option<Vec<Value>> {
+    Some(match member {
+        "GetName" | "GetLocalizedName" => {
             let idx = body.first().and_then(Value::as_i64).unwrap_or(-1);
             let name = if idx == 0 {
-                node_action(&snapshot, index).map_or("", |(n, _)| n)
+                node_action(snapshot, index).map_or("", |(n, _)| n)
             } else {
                 ""
             };
-            Ok(vec![Value::str(name)])
+            vec![Value::str(name)]
         }
-        "GetDescription" if on(IFACE_ACTION) => {
+        "GetDescription" => {
             let idx = body.first().and_then(Value::as_i64).unwrap_or(-1);
             let desc = if idx == 0 {
-                node_action(&snapshot, index).map_or("", |(_, d)| d)
+                node_action(snapshot, index).map_or("", |(_, d)| d)
             } else {
                 ""
             };
-            Ok(vec![Value::str(desc)])
+            vec![Value::str(desc)]
         }
-        "GetKeyBinding" if on(IFACE_ACTION) => Ok(vec![Value::str("")]),
-        "GetActions" if on(IFACE_ACTION) => {
-            let actions = node_action(&snapshot, index)
+        "GetKeyBinding" => vec![Value::str("")],
+        "GetActions" => {
+            let actions = node_action(snapshot, index)
                 .map(|(name, desc)| {
                     Value::Struct(vec![Value::str(name), Value::str(desc), Value::str("")])
                 })
                 .into_iter()
                 .collect();
-            Ok(vec![Value::Array("(sss)".into(), actions)])
+            vec![Value::Array("(sss)".into(), actions)]
         }
-        "DoAction" if on(IFACE_ACTION) => {
+        "DoAction" => {
             let idx = body.first().and_then(Value::as_i64).unwrap_or(-1);
             if idx != 0 {
-                return Ok(vec![Value::Bool(false)]);
+                return Some(vec![Value::Bool(false)]);
             }
             let action = if snapshot.supports_invoke(index) {
                 Some(AccessibilityAction::Invoke(raw_id))
@@ -1208,79 +1291,97 @@ fn dispatch_node(
                 None
             };
             let ok = action.is_some_and(|act| shared.send_action(act));
-            Ok(vec![Value::Bool(ok)])
+            vec![Value::Bool(ok)]
         }
+        _ => return None,
+    })
+}
 
-        // text interface
-        "GetText" if on(IFACE_TEXT) => {
+#[inline(never)]
+fn dispatch_node_text(
+    position: (i32, i32),
+    scale: f64,
+    snapshot: &AccessibilitySnapshot,
+    index: usize,
+    member: &str,
+    body: &[Value],
+) -> Option<Vec<Value>> {
+    let node = &snapshot.nodes[index];
+    Some(match member {
+        "GetText" => {
             let start = body.first().and_then(Value::as_i64).unwrap_or(0) as i32;
             let end = body.get(1).and_then(Value::as_i64).unwrap_or(-1) as i32;
-            let text = node_text(&snapshot, index);
-            Ok(vec![Value::str(slice_text(&text, start, end))])
+            let text = node_text(snapshot, index);
+            vec![Value::str(slice_text(&text, start, end))]
         }
-        "GetCharacterAtOffset" if on(IFACE_TEXT) => {
+        "GetCharacterAtOffset" => {
             let offset = body.first().and_then(Value::as_i64).unwrap_or(-1);
-            let text = node_text(&snapshot, index);
+            let text = node_text(snapshot, index);
             let ch = usize::try_from(offset)
                 .ok()
                 .and_then(|pos| text.chars().nth(pos))
                 .map_or(0, |c| c as i32);
-            Ok(vec![Value::Int32(ch)])
+            vec![Value::Int32(ch)]
         }
-        "GetStringAtOffset" | "GetTextAtOffset" if on(IFACE_TEXT) => {
+        "GetStringAtOffset" | "GetTextAtOffset" => {
             let offset = body.first().and_then(Value::as_i64).unwrap_or(0) as i32;
             let granularity = body.get(1).and_then(Value::as_i64).unwrap_or(0) as u32;
-            let text = node_text(&snapshot, index);
+            let text = node_text(snapshot, index);
             let (slice, start, end) = text_at_offset(&text, offset, granularity);
-            Ok(vec![
-                Value::str(slice),
-                Value::Int32(start),
-                Value::Int32(end),
-            ])
+            vec![Value::str(slice), Value::Int32(start), Value::Int32(end)]
         }
-        "GetTextBeforeOffset" | "GetTextAfterOffset" if on(IFACE_TEXT) => {
-            Ok(vec![Value::str(""), Value::Int32(0), Value::Int32(0)])
+        "GetTextBeforeOffset" | "GetTextAfterOffset" => {
+            vec![Value::str(""), Value::Int32(0), Value::Int32(0)]
         }
-        "SetCaretOffset" if on(IFACE_TEXT) => Ok(vec![Value::Bool(node.focusable)]),
-        "GetAttributes" if on(IFACE_TEXT) => {
-            let text = node_text(&snapshot, index);
+        "SetCaretOffset" => vec![Value::Bool(node.focusable)],
+        "GetAttributes" => {
+            let text = node_text(snapshot, index);
             let len = text.chars().count() as i32;
-            Ok(vec![
+            vec![
                 Value::string_map(Vec::<(&str, &str)>::new()),
                 Value::Int32(0),
                 Value::Int32(len),
-            ])
+            ]
         }
-        "GetDefaultAttributes" if on(IFACE_TEXT) => {
-            Ok(vec![Value::string_map(Vec::<(&str, &str)>::new())])
-        }
-        "GetAttributeValue" if on(IFACE_TEXT) => Ok(vec![Value::str("")]),
-        "GetNSelections" if on(IFACE_TEXT) => Ok(vec![Value::Int32(0)]),
-        "GetSelection" if on(IFACE_TEXT) => Ok(vec![Value::Int32(0), Value::Int32(0)]),
-        "AddSelection" | "RemoveSelection" | "SetSelection" if on(IFACE_TEXT) => {
-            Ok(vec![Value::Bool(false)])
-        }
-        "GetCharacterExtents" | "GetRangeExtents" if on(IFACE_TEXT) => {
+        "GetDefaultAttributes" => vec![Value::string_map(Vec::<(&str, &str)>::new())],
+        "GetAttributeValue" => vec![Value::str("")],
+        "GetNSelections" => vec![Value::Int32(0)],
+        "GetSelection" => vec![Value::Int32(0), Value::Int32(0)],
+        "AddSelection" | "RemoveSelection" | "SetSelection" => vec![Value::Bool(false)],
+        "GetCharacterExtents" | "GetRangeExtents" => {
             let coord_idx = if member == "GetCharacterExtents" {
                 1
             } else {
                 2
             };
             let coord = body.get(coord_idx).and_then(Value::as_i64).unwrap_or(0) as u32;
-            let (x, y, w, h) = node_extents(&snapshot, index, position, scale, coord);
-            Ok(vec![
+            let (x, y, w, h) = node_extents(snapshot, index, position, scale, coord);
+            vec![
                 Value::Int32(x),
                 Value::Int32(y),
                 Value::Int32(w),
                 Value::Int32(h),
-            ])
+            ]
         }
-        "GetOffsetAtPoint" if on(IFACE_TEXT) => Ok(vec![Value::Int32(0)]),
+        "GetOffsetAtPoint" => vec![Value::Int32(0)],
+        _ => return None,
+    })
+}
 
-        // editable text interface
-        "SetTextContents" if on(IFACE_EDITABLE_TEXT) => {
-            if !node_is_editable(&snapshot, index) {
-                return Ok(vec![Value::Bool(false)]);
+#[inline(never)]
+fn dispatch_node_editable_text(
+    shared: &SharedAccessibility,
+    snapshot: &AccessibilitySnapshot,
+    index: usize,
+    raw_id: u64,
+    member: &str,
+    body: &[Value],
+) -> Option<Vec<Value>> {
+    let node = &snapshot.nodes[index];
+    Some(match member {
+        "SetTextContents" => {
+            if !node_is_editable(snapshot, index) {
+                return Some(vec![Value::Bool(false)]);
             }
             let next = body
                 .first()
@@ -1288,11 +1389,11 @@ fn dispatch_node(
                 .unwrap_or_default()
                 .to_string();
             let sent = shared.send_action(AccessibilityAction::SetValue(raw_id, next));
-            Ok(vec![Value::Bool(sent)])
+            vec![Value::Bool(sent)]
         }
-        "InsertText" if on(IFACE_EDITABLE_TEXT) => {
-            if !node_is_editable(&snapshot, index) {
-                return Ok(vec![Value::Bool(false)]);
+        "InsertText" => {
+            if !node_is_editable(snapshot, index) {
+                return Some(vec![Value::Bool(false)]);
             }
             let pos = body.first().and_then(Value::as_i64).unwrap_or(0).max(0) as usize;
             let raw_insert = body.get(1).and_then(Value::as_str).unwrap_or_default();
@@ -1307,11 +1408,11 @@ fn dispatch_node(
             chars.splice(at..at, insert_chars);
             let updated: String = chars.into_iter().collect();
             let sent = shared.send_action(AccessibilityAction::SetValue(raw_id, updated));
-            Ok(vec![Value::Bool(sent)])
+            vec![Value::Bool(sent)]
         }
-        "DeleteText" if on(IFACE_EDITABLE_TEXT) => {
-            if !node_is_editable(&snapshot, index) {
-                return Ok(vec![Value::Bool(false)]);
+        "DeleteText" => {
+            if !node_is_editable(snapshot, index) {
+                return Some(vec![Value::Bool(false)]);
             }
             let start = body.first().and_then(Value::as_i64).unwrap_or(0).max(0) as usize;
             let end = body.get(1).and_then(Value::as_i64).unwrap_or(0).max(0) as usize;
@@ -1321,33 +1422,39 @@ fn dispatch_node(
             chars.drain(lo..hi);
             let updated: String = chars.into_iter().collect();
             let sent = shared.send_action(AccessibilityAction::SetValue(raw_id, updated));
-            Ok(vec![Value::Bool(sent)])
+            vec![Value::Bool(sent)]
         }
-        "CopyText" if on(IFACE_EDITABLE_TEXT) => Ok(Vec::new()),
-        "CutText" | "PasteText" if on(IFACE_EDITABLE_TEXT) => Ok(vec![Value::Bool(false)]),
+        "CopyText" => Vec::new(),
+        "CutText" | "PasteText" => vec![Value::Bool(false)],
+        _ => return None,
+    })
+}
 
-        // document interface
-        "GetLocale" if on(IFACE_DOCUMENT) => Ok(vec![Value::str(default_locale())]),
-        "GetAttributes" if on(IFACE_DOCUMENT) => Ok(vec![Value::string_map([
+#[inline(never)]
+fn dispatch_node_document(
+    snapshot: &AccessibilitySnapshot,
+    member: &str,
+    body: &[Value],
+) -> Option<Vec<Value>> {
+    Some(match member {
+        "GetLocale" => vec![Value::str(default_locale())],
+        "GetAttributes" => vec![Value::string_map([
             ("Title", snapshot.title.as_str()),
             ("Toolkit", "Ceri"),
-        ])]),
-        "GetAttributeValue" if on(IFACE_DOCUMENT) => {
+        ])],
+        "GetAttributeValue" => {
             let key = body.first().and_then(Value::as_str).unwrap_or_default();
             let val = match key {
                 "Title" => snapshot.title.as_str(),
                 "Toolkit" => "Ceri",
                 _ => "",
             };
-            Ok(vec![Value::str(val)])
+            vec![Value::str(val)]
         }
-        "GetTextSelections" if on(IFACE_DOCUMENT) => {
-            Ok(vec![Value::Array("((so)i(so)ib)".into(), Vec::new())])
-        }
-        "SetTextSelections" if on(IFACE_DOCUMENT) => Ok(vec![Value::Bool(false)]),
-
-        _ => Err(unknown_method(&node_path, member)),
-    }
+        "GetTextSelections" => vec![Value::Array("((so)i(so)ib)".into(), Vec::new())],
+        "SetTextSelections" => vec![Value::Bool(false)],
+        _ => return None,
+    })
 }
 
 fn set_node_numeric_value(
@@ -1356,6 +1463,9 @@ fn set_node_numeric_value(
     raw_id: u64,
     next: f64,
 ) -> Result<(), (&'static str, String)> {
+    if !next.is_finite() {
+        return Err(invalid_args("value must be finite"));
+    }
     let shared = {
         let windows = state.lock_windows();
         let entry = windows
@@ -1388,22 +1498,35 @@ fn set_node_numeric_value(
 fn build_cache_items(bus_name: &str, state: &AdapterState) -> Value {
     let app_ref = obj_ref(bus_name, ROOT_PATH);
     let (p_bus, p_path) = state.parent_ref();
-    let windows_snapshot: Vec<(String, String, i32, Option<Arc<AccessibilitySnapshot>>)> = {
+    let window_entries: Vec<(String, String, i32, Arc<SharedAccessibility>)> = {
         let windows = state.lock_windows();
         windows
             .values()
             .enumerate()
             .map(|(idx, entry)| {
-                let snap = entry.snapshot();
-                let title = if entry.title.is_empty() {
-                    snap.as_ref().map_or_else(String::new, |s| s.title.clone())
-                } else {
-                    entry.title.clone()
-                };
-                (entry.frame_path(), title, idx as i32, snap)
+                (
+                    entry.frame_path(),
+                    entry.title.clone(),
+                    idx as i32,
+                    entry.shared.clone(),
+                )
             })
             .collect()
     };
+    // fetch snapshots after releasing the windows mutex so ui hooks never stall
+    let windows_snapshot: Vec<(String, String, i32, Option<Arc<AccessibilitySnapshot>>)> =
+        window_entries
+            .into_iter()
+            .map(|(frame_path, entry_title, idx, shared)| {
+                let snap = shared.activate_and_fetch();
+                let title = if entry_title.is_empty() {
+                    snap.as_ref().map_or_else(String::new, |s| s.title.clone())
+                } else {
+                    entry_title
+                };
+                (frame_path, title, idx, snap)
+            })
+            .collect();
 
     let mut items = Vec::new();
     // application root cache entry
@@ -2672,7 +2795,7 @@ mod tests {
             })
         });
 
-        // Value interface exposes slider range and current value
+        // Value interface exposes slider range and current value and rejects non-finite updates
         let vol_cur = client
             .call(Message::call(
                 &app_bus,
@@ -2683,6 +2806,40 @@ mod tests {
             ))
             .expect("Value.CurrentValue");
         assert_eq!(vol_cur[0].as_f64(), Some(40.0));
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let err = client
+                .call(Message::call(
+                    &app_bus,
+                    vol_path,
+                    IFACE_PROPERTIES,
+                    "Set",
+                    vec![
+                        Value::str(IFACE_VALUE),
+                        Value::str("CurrentValue"),
+                        Value::variant(Value::Double(bad)),
+                    ],
+                ))
+                .expect_err("non-finite Value.CurrentValue must fail");
+            assert!(err.contains("InvalidArgs"), "unexpected error: {err}");
+        }
+        client
+            .call(Message::call(
+                &app_bus,
+                vol_path,
+                IFACE_PROPERTIES,
+                "Set",
+                vec![
+                    Value::str(IFACE_VALUE),
+                    Value::str("CurrentValue"),
+                    Value::variant(Value::Double(65.0)),
+                ],
+            ))
+            .expect("finite Value.CurrentValue Set");
+        wait_for_snapshot(&shared1, |snap| {
+            snap.nodes.iter().any(|n| {
+                n.automation_id.as_deref() == Some("vol") && n.value.as_deref() == Some("65")
+            })
+        });
 
         // update_title emits PropertyChange("accessible-name")
         handle.update_title("Renamed");

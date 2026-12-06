@@ -861,6 +861,229 @@ impl ResourceProvider for IpcResourceProvider {
     }
 }
 
+#[inline(never)]
+fn recv_host_message(channel: &SharedChannel) -> Result<Option<HostMessage>, String> {
+    let (tag, payload) = match channel.recv_frame() {
+        Ok(frame) => frame,
+        Err(IpcError::Disconnected(_)) => return Ok(None),
+        Err(error) => return Err(error.to_string()),
+    };
+    if tag != FRAME_JSON {
+        return Err(format!("unexpected host frame tag {tag}"));
+    }
+    let message = serde_json::from_slice(&payload)
+        .map_err(|error| format!("invalid host message: {error}"))?;
+    Ok(Some(message))
+}
+
+#[inline(never)]
+fn worker_send_not_initialized(channel: &SharedChannel, request_id: u64) -> Result<(), String> {
+    channel
+        .send_json(&WorkerMessage::Error {
+            request_id,
+            detail: "renderer worker is not initialized".into(),
+        })
+        .map_err(|error| error.to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn worker_handle_init(
+    channel: &Rc<SharedChannel>,
+    width: f32,
+    height: f32,
+    scale: f32,
+    see_through: bool,
+    content_security_policy: Option<String>,
+    locale: Option<String>,
+    runtime_name: Option<String>,
+    runtime_state: Option<String>,
+    runtime_session: Option<String>,
+) -> Box<EngineHost> {
+    let provider = Rc::new(IpcResourceProvider {
+        channel: channel.clone(),
+    });
+    let mut browser = Browser::with_resource_provider(ResourceBundle::default(), provider);
+    browser.set_see_through(see_through);
+    if let Some(policy) = content_security_policy {
+        browser = browser.with_content_security_policy(policy);
+    }
+    if let Some(locale) = locale {
+        browser = browser.with_locale(locale);
+    }
+    if let (Some(name), Some(state), Some(session)) = (runtime_name, runtime_state, runtime_session)
+    {
+        browser = browser.with_host_runtime_info(HostRuntimeInfo::new(name, state, session));
+    }
+    Box::new(EngineHost::with_scale(
+        browser,
+        Size { width, height },
+        scale,
+    ))
+}
+
+#[inline(never)]
+fn worker_handle_navigate(
+    host: &mut Option<Box<EngineHost>>,
+    channel: &SharedChannel,
+    request_id: u64,
+    url: &str,
+) -> Result<(), String> {
+    let Some(engine) = host.as_deref_mut() else {
+        return worker_send_not_initialized(channel, request_id);
+    };
+    let reply = match engine.navigate(url) {
+        Ok(status) => WorkerMessage::Navigated {
+            request_id,
+            ok: true,
+            status_text: status.to_string(),
+            title: engine.title(),
+            url: engine.browser().current_url().map(ToString::to_string),
+            error: None,
+            failure: engine.last_navigation_failure().map(|f| WireFailure {
+                url: f.url.to_string(),
+                status: f.status,
+                detail: f.detail.clone(),
+            }),
+        },
+        Err(error) => WorkerMessage::Navigated {
+            request_id,
+            ok: false,
+            status_text: String::new(),
+            title: engine.title(),
+            url: engine.browser().current_url().map(ToString::to_string),
+            error: Some(error.to_string()),
+            failure: engine.last_navigation_failure().map(|f| WireFailure {
+                url: f.url.to_string(),
+                status: f.status,
+                detail: f.detail.clone(),
+            }),
+        },
+    };
+    channel.send_json(&reply).map_err(|error| error.to_string())
+}
+
+#[inline(never)]
+fn worker_handle_input(
+    host: &mut Option<Box<EngineHost>>,
+    channel: &SharedChannel,
+    request_id: u64,
+    event: WireInputEvent,
+) -> Result<(), String> {
+    let Some(engine) = host.as_deref_mut() else {
+        return worker_send_not_initialized(channel, request_id);
+    };
+    let reply = match engine.input(event.into()) {
+        Ok(result) => WorkerMessage::InputAck {
+            request_id,
+            handled: result.handled,
+            tasks_run: result.tasks_run,
+            frame_requested: result.frame_requested,
+            error: None,
+        },
+        Err(error) => WorkerMessage::InputAck {
+            request_id,
+            handled: false,
+            tasks_run: 0,
+            frame_requested: false,
+            error: Some(error.to_string()),
+        },
+    };
+    channel.send_json(&reply).map_err(|error| error.to_string())
+}
+
+#[inline(never)]
+fn worker_handle_render(
+    host: &mut Option<Box<EngineHost>>,
+    channel: &SharedChannel,
+    request_id: u64,
+) -> Result<(), String> {
+    let Some(engine) = host.as_deref_mut() else {
+        return worker_send_not_initialized(channel, request_id);
+    };
+    match engine.render() {
+        Ok(Some(frame)) => {
+            let rendered = RenderedFrame::from_engine(&frame);
+            let encoded =
+                encode_rgba_frame(request_id, &rendered).map_err(|error| error.to_string())?;
+            channel
+                .send_frame(FRAME_RGBA, &encoded)
+                .map_err(|error| error.to_string())
+        }
+        Ok(None) => channel
+            .send_json(&WorkerMessage::NoFrame { request_id })
+            .map_err(|error| error.to_string()),
+        Err(error) => channel
+            .send_json(&WorkerMessage::Error {
+                request_id,
+                detail: error.to_string(),
+            })
+            .map_err(|error| error.to_string()),
+    }
+}
+
+#[inline(never)]
+fn worker_handle_a11y_tree(
+    host: &Option<Box<EngineHost>>,
+    channel: &SharedChannel,
+    request_id: u64,
+) -> Result<(), String> {
+    let tree = host
+        .as_deref()
+        .and_then(|engine| engine.accessibility_tree())
+        .map(|node| WireA11yNode::from_engine(&node));
+    channel
+        .send_json(&WorkerMessage::AccessibilityTree { request_id, tree })
+        .map_err(|error| error.to_string())
+}
+
+#[inline(never)]
+fn worker_handle_a11y_action(
+    host: &mut Option<Box<EngineHost>>,
+    channel: &SharedChannel,
+    request_id: u64,
+    action: WireA11yAction,
+) -> Result<(), String> {
+    let Some(engine) = host.as_deref_mut() else {
+        return worker_send_not_initialized(channel, request_id);
+    };
+    let reply = match engine.perform_accessibility_action(action.into()) {
+        Ok(handled) => WorkerMessage::AccessibilityActionAck {
+            request_id,
+            handled,
+            error: None,
+        },
+        Err(error) => WorkerMessage::AccessibilityActionAck {
+            request_id,
+            handled: false,
+            error: Some(error.to_string()),
+        },
+    };
+    channel.send_json(&reply).map_err(|error| error.to_string())
+}
+
+#[inline(never)]
+fn worker_handle_recovery(
+    host: &mut Option<Box<EngineHost>>,
+    channel: &SharedChannel,
+    request_id: u64,
+    status: u16,
+    detail: &str,
+) -> Result<(), String> {
+    if let Some(engine) = host.as_deref_mut() {
+        engine.browser_mut().show_recovery(status, detail);
+        channel
+            .send_json(&WorkerMessage::Recovered {
+                request_id,
+                status,
+                title: engine.title(),
+            })
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+// box EngineHost and outline command handlers so debug builds keep worker_loop's stack frame small
 fn worker_loop(
     reader: BufReader<File>,
     writer: BufWriter<File>,
@@ -874,19 +1097,9 @@ fn worker_loop(
         })
         .map_err(|error| error.to_string())?;
 
-    let mut host: Option<EngineHost> = None;
+    let mut host: Option<Box<EngineHost>> = None;
 
-    loop {
-        let (tag, payload) = match channel.recv_frame() {
-            Ok(frame) => frame,
-            Err(IpcError::Disconnected(_)) => return Ok(()),
-            Err(error) => return Err(error.to_string()),
-        };
-        if tag != FRAME_JSON {
-            return Err(format!("unexpected host frame tag {tag}"));
-        }
-        let message: HostMessage = serde_json::from_slice(&payload)
-            .map_err(|error| format!("invalid host message: {error}"))?;
+    while let Some(message) = recv_host_message(&channel)? {
         match message {
             HostMessage::Init {
                 width,
@@ -899,170 +1112,33 @@ fn worker_loop(
                 runtime_state,
                 runtime_session,
             } => {
-                let provider = Rc::new(IpcResourceProvider {
-                    channel: channel.clone(),
-                });
-                let mut browser =
-                    Browser::with_resource_provider(ResourceBundle::default(), provider);
-                browser.set_see_through(see_through);
-                if let Some(policy) = content_security_policy {
-                    browser = browser.with_content_security_policy(policy);
-                }
-                if let Some(locale) = locale {
-                    browser = browser.with_locale(locale);
-                }
-                if let (Some(name), Some(state), Some(session)) =
-                    (runtime_name, runtime_state, runtime_session)
-                {
-                    browser =
-                        browser.with_host_runtime_info(HostRuntimeInfo::new(name, state, session));
-                }
-                host = Some(EngineHost::with_scale(
-                    browser,
-                    Size { width, height },
+                host = Some(worker_handle_init(
+                    &channel,
+                    width,
+                    height,
                     scale,
+                    see_through,
+                    content_security_policy,
+                    locale,
+                    runtime_name,
+                    runtime_state,
+                    runtime_session,
                 ));
             }
             HostMessage::Navigate { request_id, url } => {
-                let Some(engine) = host.as_mut() else {
-                    channel
-                        .send_json(&WorkerMessage::Error {
-                            request_id,
-                            detail: "renderer worker is not initialized".into(),
-                        })
-                        .map_err(|error| error.to_string())?;
-                    continue;
-                };
-                let reply = match engine.navigate(&url) {
-                    Ok(status) => WorkerMessage::Navigated {
-                        request_id,
-                        ok: true,
-                        status_text: status.to_string(),
-                        title: engine.title(),
-                        url: engine.browser().current_url().map(ToString::to_string),
-                        error: None,
-                        failure: engine.last_navigation_failure().map(|f| WireFailure {
-                            url: f.url.to_string(),
-                            status: f.status,
-                            detail: f.detail.clone(),
-                        }),
-                    },
-                    Err(error) => WorkerMessage::Navigated {
-                        request_id,
-                        ok: false,
-                        status_text: String::new(),
-                        title: engine.title(),
-                        url: engine.browser().current_url().map(ToString::to_string),
-                        error: Some(error.to_string()),
-                        failure: engine.last_navigation_failure().map(|f| WireFailure {
-                            url: f.url.to_string(),
-                            status: f.status,
-                            detail: f.detail.clone(),
-                        }),
-                    },
-                };
-                channel
-                    .send_json(&reply)
-                    .map_err(|error| error.to_string())?;
+                worker_handle_navigate(&mut host, &channel, request_id, &url)?;
             }
             HostMessage::Input { request_id, event } => {
-                let Some(engine) = host.as_mut() else {
-                    channel
-                        .send_json(&WorkerMessage::Error {
-                            request_id,
-                            detail: "renderer worker is not initialized".into(),
-                        })
-                        .map_err(|error| error.to_string())?;
-                    continue;
-                };
-                let reply = match engine.input(event.into()) {
-                    Ok(result) => WorkerMessage::InputAck {
-                        request_id,
-                        handled: result.handled,
-                        tasks_run: result.tasks_run,
-                        frame_requested: result.frame_requested,
-                        error: None,
-                    },
-                    Err(error) => WorkerMessage::InputAck {
-                        request_id,
-                        handled: false,
-                        tasks_run: 0,
-                        frame_requested: false,
-                        error: Some(error.to_string()),
-                    },
-                };
-                channel
-                    .send_json(&reply)
-                    .map_err(|error| error.to_string())?;
+                worker_handle_input(&mut host, &channel, request_id, event)?;
             }
             HostMessage::Render { request_id } => {
-                let Some(engine) = host.as_mut() else {
-                    channel
-                        .send_json(&WorkerMessage::Error {
-                            request_id,
-                            detail: "renderer worker is not initialized".into(),
-                        })
-                        .map_err(|error| error.to_string())?;
-                    continue;
-                };
-                match engine.render() {
-                    Ok(Some(frame)) => {
-                        let rendered = RenderedFrame::from_engine(&frame);
-                        let encoded = encode_rgba_frame(request_id, &rendered)
-                            .map_err(|error| error.to_string())?;
-                        channel
-                            .send_frame(FRAME_RGBA, &encoded)
-                            .map_err(|error| error.to_string())?;
-                    }
-                    Ok(None) => {
-                        channel
-                            .send_json(&WorkerMessage::NoFrame { request_id })
-                            .map_err(|error| error.to_string())?;
-                    }
-                    Err(error) => {
-                        channel
-                            .send_json(&WorkerMessage::Error {
-                                request_id,
-                                detail: error.to_string(),
-                            })
-                            .map_err(|error| error.to_string())?;
-                    }
-                }
+                worker_handle_render(&mut host, &channel, request_id)?;
             }
             HostMessage::AccessibilityTree { request_id } => {
-                let tree = host
-                    .as_ref()
-                    .and_then(|engine| engine.accessibility_tree())
-                    .map(|node| WireA11yNode::from_engine(&node));
-                channel
-                    .send_json(&WorkerMessage::AccessibilityTree { request_id, tree })
-                    .map_err(|error| error.to_string())?;
+                worker_handle_a11y_tree(&host, &channel, request_id)?;
             }
             HostMessage::AccessibilityAction { request_id, action } => {
-                let Some(engine) = host.as_mut() else {
-                    channel
-                        .send_json(&WorkerMessage::Error {
-                            request_id,
-                            detail: "renderer worker is not initialized".into(),
-                        })
-                        .map_err(|error| error.to_string())?;
-                    continue;
-                };
-                let reply = match engine.perform_accessibility_action(action.into()) {
-                    Ok(handled) => WorkerMessage::AccessibilityActionAck {
-                        request_id,
-                        handled,
-                        error: None,
-                    },
-                    Err(error) => WorkerMessage::AccessibilityActionAck {
-                        request_id,
-                        handled: false,
-                        error: Some(error.to_string()),
-                    },
-                };
-                channel
-                    .send_json(&reply)
-                    .map_err(|error| error.to_string())?;
+                worker_handle_a11y_action(&mut host, &channel, request_id, action)?;
             }
             HostMessage::EmitEvent { name, payload } => {
                 if let Some(engine) = host.as_mut() {
@@ -1074,16 +1150,7 @@ fn worker_loop(
                 status,
                 detail,
             } => {
-                if let Some(engine) = host.as_mut() {
-                    engine.browser_mut().show_recovery(status, &detail);
-                    channel
-                        .send_json(&WorkerMessage::Recovered {
-                            request_id,
-                            status,
-                            title: engine.title(),
-                        })
-                        .map_err(|error| error.to_string())?;
-                }
+                worker_handle_recovery(&mut host, &channel, request_id, status, &detail)?;
             }
             HostMessage::Shutdown => {
                 let _ = channel.send_json(&WorkerMessage::ShutdownAck);
@@ -1091,6 +1158,7 @@ fn worker_loop(
             }
         }
     }
+    Ok(())
 }
 
 #[derive(Clone, Debug)]
@@ -1320,13 +1388,14 @@ impl SandboxedRenderer {
                 url: url.to_string(),
             }) {
                 Ok(WorkerMessage::Navigated {
+                    request_id: reply_id,
                     ok,
                     status_text,
                     title,
                     url: final_url,
                     failure,
                     ..
-                }) => {
+                }) if reply_id == request_id => {
                     return Ok(NavigationOutcome {
                         ok,
                         status_text,
@@ -1377,11 +1446,12 @@ impl SandboxedRenderer {
                 event: event.clone(),
             }) {
                 Ok(WorkerMessage::InputAck {
+                    request_id: reply_id,
                     handled,
                     tasks_run,
                     frame_requested,
                     ..
-                }) => {
+                }) if reply_id == request_id => {
                     return Ok(InputOutcome {
                         handled,
                         tasks_run,
@@ -1442,7 +1512,10 @@ impl SandboxedRenderer {
         loop {
             let request_id = self.next_id();
             match self.send_and_recv_json(&HostMessage::AccessibilityTree { request_id }) {
-                Ok(WorkerMessage::AccessibilityTree { tree, .. }) => return Ok(tree),
+                Ok(WorkerMessage::AccessibilityTree {
+                    request_id: reply_id,
+                    tree,
+                }) if reply_id == request_id => return Ok(tree),
                 Ok(other) => {
                     if !self.handle_crash(format!("unexpected a11y reply: {other:?}")) {
                         return Ok(self
@@ -1464,17 +1537,27 @@ impl SandboxedRenderer {
     }
 
     pub fn shutdown(&mut self) {
-        if let Some(writer) = self.writer.as_mut()
-            && write_json(writer, &HostMessage::Shutdown).is_ok()
-            && let Some(reader) = self.reader.as_mut()
-        {
-            let _ = read_frame(reader);
+        let already_exited = self
+            .child
+            .as_mut()
+            .is_some_and(|child| matches!(child.try_wait(), Ok(Some(_))));
+        if !already_exited && let Some(writer) = self.writer.as_mut() {
+            let _ = write_json(writer, &HostMessage::Shutdown);
         }
+        // drop pipes immediately so a hung worker never blocks host shutdown or Drop
         self.writer = None;
         self.reader = None;
-        if let Some(mut child) = self.child.take()
-            && !matches!(child.try_wait(), Ok(Some(_)))
-        {
+        if let Some(mut child) = self.child.take() {
+            if already_exited {
+                return;
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(150);
+            while std::time::Instant::now() < deadline {
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -1515,9 +1598,25 @@ impl SandboxedRenderer {
     }
 
     fn start_worker(&mut self) -> Result<(), String> {
+        // reaps child automatically if any early handshake step returns an error
+        struct ChildGuard(Option<SandboxedChild>);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                if let Some(mut child) = self.0.take()
+                    && !matches!(child.try_wait(), Ok(Some(_)))
+                {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+
         let cmd = self.build_command();
-        let mut child = cmd.spawn().map_err(|error| error.to_string())?;
-        let (read_pipe, write_pipe) = child
+        let mut guard = ChildGuard(Some(cmd.spawn().map_err(|error| error.to_string())?));
+        let (read_pipe, write_pipe) = guard
+            .0
+            .as_mut()
+            .expect("child present")
             .take_ipc()
             .ok_or_else(|| "sandboxed child did not expose ipc pipes".to_string())?;
         let mut reader = BufReader::new(read_pipe);
@@ -1525,15 +1624,11 @@ impl SandboxedRenderer {
 
         let (tag, payload) = read_frame(&mut reader).map_err(|error| error.to_string())?;
         if tag != FRAME_JSON {
-            let _ = child.kill();
-            let _ = child.wait();
             return Err(format!("expected worker Ready frame, got tag {tag}"));
         }
         let ready: WorkerMessage = serde_json::from_slice(&payload)
             .map_err(|error| format!("invalid worker Ready payload: {error}"))?;
         let WorkerMessage::Ready { sandboxed, .. } = ready else {
-            let _ = child.kill();
-            let _ = child.wait();
             return Err(format!("expected worker Ready message, got {ready:?}"));
         };
 
@@ -1553,7 +1648,7 @@ impl SandboxedRenderer {
         )
         .map_err(|error| error.to_string())?;
 
-        self.child = Some(child);
+        self.child = guard.0.take();
         self.reader = Some(reader);
         self.writer = Some(writer);
         self.worker_sandboxed = sandboxed;
@@ -1608,7 +1703,9 @@ impl SandboxedRenderer {
                         WorkerMessage::ResourceRequest { id, url } => {
                             self.answer_resource(id, &url)?;
                         }
-                        WorkerMessage::NoFrame { .. } => return Ok(None),
+                        WorkerMessage::NoFrame {
+                            request_id: reply_id,
+                        } if reply_id == request_id => return Ok(None),
                         WorkerMessage::Error { detail, .. } => {
                             return Err(IpcError::Protocol(detail));
                         }
@@ -1683,14 +1780,31 @@ impl SandboxedRenderer {
             if self.start_worker().is_ok() {
                 if let Some(url) = self.current_url.clone() {
                     let req = self.next_id();
-                    if self
-                        .send_and_recv_json(&HostMessage::Navigate {
-                            request_id: req,
-                            url,
-                        })
-                        .is_err()
-                    {
-                        self.enter_recovery(&detail);
+                    if let Err(nav_err) = self.send_and_recv_json(&HostMessage::Navigate {
+                        request_id: req,
+                        url,
+                    }) {
+                        let nav_reason = nav_err.to_string();
+                        let (restarted_pid, restarted_code) =
+                            if let Some(mut child) = self.child.take() {
+                                let pid = child.id();
+                                let code = match child.try_wait() {
+                                    Ok(Some(code)) => Some(code),
+                                    _ => {
+                                        let _ = child.kill();
+                                        child.wait().ok()
+                                    }
+                                };
+                                (pid, code)
+                            } else {
+                                (0, None)
+                            };
+                        self.crashes.push(CrashReport {
+                            pid: restarted_pid,
+                            exit_code: restarted_code,
+                            reason: nav_reason.clone(),
+                        });
+                        self.enter_recovery(&nav_reason);
                         return false;
                     }
                 }
@@ -1814,6 +1928,8 @@ mod tests {
     use std::io::Cursor;
 
     const TEST_WORKER_ENV: &str = "CERI_TEST_RENDERER_WORKER";
+    const TEST_WORKER_HANG_ENV: &str = "CERI_TEST_RENDERER_HANG";
+    const TEST_WORKER_BAD_HANDSHAKE_ENV: &str = "CERI_TEST_RENDERER_BAD_HANDSHAKE";
 
     fn test_worker_config(viewport: Size) -> RendererConfig {
         let exe = std::env::current_exe().expect("test executable");
@@ -1848,6 +1964,28 @@ mod tests {
         }
         let (reader, writer) =
             crate::sandbox::open_inherited_ipc().expect("child must inherit ipc pipes");
+        if std::env::var_os(TEST_WORKER_BAD_HANDSHAKE_ENV).is_some() {
+            // write garbage json payload after valid tag then sleep so parent must reap on error
+            let mut w = BufWriter::new(writer);
+            let _ = write_frame(&mut w, FRAME_JSON, b"{not-json");
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            return;
+        }
+        if std::env::var_os(TEST_WORKER_HANG_ENV).is_some() {
+            // complete Ready + Init handshake, then ignore Shutdown to simulate a hung page loop
+            let mut r = BufReader::new(reader);
+            let mut w = BufWriter::new(writer);
+            let _ = write_json(
+                &mut w,
+                &WorkerMessage::Ready {
+                    pid: std::process::id(),
+                    sandboxed: true,
+                },
+            );
+            let _ = read_frame(&mut r);
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            return;
+        }
         run_worker_on_pipes(reader, writer, true).expect("worker loop should finish cleanly");
     }
 
@@ -2105,5 +2243,50 @@ mod tests {
             .expect("recovery render")
             .expect("recovery frame");
         assert_eq!((frame.width, frame.height), (240, 160));
+    }
+
+    #[test]
+    fn shutdown_kills_hung_worker_within_bounded_timeout() {
+        let mut config = test_worker_config(Size {
+            width: 120.0,
+            height: 80.0,
+        });
+        config
+            .envs
+            .push((OsString::from(TEST_WORKER_HANG_ENV), OsString::from("1")));
+        let mut renderer = SandboxedRenderer::spawn(config, Arc::new(MapBroker::new()))
+            .expect("hung test worker should finish Ready handshake");
+        let start = std::time::Instant::now();
+        renderer.shutdown();
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "shutdown must bound wait and kill hung worker instead of blocking (elapsed={:?})",
+            start.elapsed()
+        );
+        assert!(renderer.pid().is_none());
+    }
+
+    #[test]
+    fn early_handshake_failure_reaps_child_without_blocking() {
+        let mut config = test_worker_config(Size {
+            width: 120.0,
+            height: 80.0,
+        });
+        config.envs.push((
+            OsString::from(TEST_WORKER_BAD_HANDSHAKE_ENV),
+            OsString::from("1"),
+        ));
+        let start = std::time::Instant::now();
+        let err = SandboxedRenderer::spawn(config, Arc::new(MapBroker::new()))
+            .err()
+            .expect("malformed Ready payload must fail spawn");
+        assert!(
+            err.contains("invalid worker Ready payload"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "handshake failure must kill and reap worker promptly"
+        );
     }
 }

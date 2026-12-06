@@ -668,49 +668,88 @@ pub fn renderer_seccomp_filter() -> Result<SeccompFilter, SandboxError> {
     Ok(filter)
 }
 
-// opens the inherited ipc pipe pair passed by SandboxedCommand::ipc_pipes(true)
+#[cfg(target_os = "windows")]
+fn parse_ipc_pair(read_raw: &str, write_raw: &str) -> Result<(usize, usize), SandboxError> {
+    let parse = |text: &str, name: &str| -> Result<usize, SandboxError> {
+        let val = text
+            .parse::<usize>()
+            .map_err(|_| SandboxError::new("open_ipc", format!("invalid {name} handle")))?;
+        if val == 0 || val == usize::MAX {
+            return Err(SandboxError::new("open_ipc", format!("null {name} handle")));
+        }
+        Ok(val)
+    };
+    let r = parse(read_raw, IPC_READ_ENV)?;
+    let w = parse(write_raw, IPC_WRITE_ENV)?;
+    if r == w {
+        return Err(SandboxError::new(
+            "open_ipc",
+            "ipc read and write handles must be distinct",
+        ));
+    }
+    Ok((r, w))
+}
+
+#[cfg(unix)]
+fn parse_ipc_pair(read_raw: &str, write_raw: &str) -> Result<(i32, i32), SandboxError> {
+    let parse = |text: &str, name: &str| -> Result<i32, SandboxError> {
+        let fd = text
+            .parse::<i32>()
+            .map_err(|_| SandboxError::new("open_ipc", format!("invalid {name} fd")))?;
+        if fd < 0 {
+            return Err(SandboxError::new("open_ipc", format!("negative {name} fd")));
+        }
+        Ok(fd)
+    };
+    let r = parse(read_raw, IPC_READ_ENV)?;
+    let w = parse(write_raw, IPC_WRITE_ENV)?;
+    if r == w {
+        return Err(SandboxError::new(
+            "open_ipc",
+            "ipc read and write fds must be distinct",
+        ));
+    }
+    Ok((r, w))
+}
+
+// opens the inherited ipc pipe pair passed by SandboxedCommand::ipc_pipes(true) at most once
 pub fn open_inherited_ipc() -> Result<(File, File), SandboxError> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static IPC_TAKEN: AtomicBool = AtomicBool::new(false);
+
     let read_raw = std::env::var(IPC_READ_ENV)
         .map_err(|_| SandboxError::new("open_ipc", format!("{IPC_READ_ENV} is not set")))?;
     let write_raw = std::env::var(IPC_WRITE_ENV)
         .map_err(|_| SandboxError::new("open_ipc", format!("{IPC_WRITE_ENV} is not set")))?;
+    let (r, w) = parse_ipc_pair(&read_raw, &write_raw)?;
+    if IPC_TAKEN
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Err(SandboxError::new(
+            "open_ipc",
+            "inherited ipc pipes were already opened",
+        ));
+    }
 
     #[cfg(target_os = "windows")]
     {
         use std::ffi::c_void;
         use std::os::windows::io::FromRawHandle;
-
-        let parse = |text: &str, name: &str| -> Result<*mut c_void, SandboxError> {
-            let val = text
-                .parse::<usize>()
-                .map_err(|_| SandboxError::new("open_ipc", format!("invalid {name} handle")))?;
-            if val == 0 || val == usize::MAX {
-                return Err(SandboxError::new("open_ipc", format!("null {name} handle")));
-            }
-            Ok(val as *mut c_void)
-        };
-        let r = parse(&read_raw, IPC_READ_ENV)?;
-        let w = parse(&write_raw, IPC_WRITE_ENV)?;
-        // safety: parent explicitly inherited these anonymous pipe handles via handle list
-        Ok(unsafe { (File::from_raw_handle(r), File::from_raw_handle(w)) })
+        // safety: parent explicitly inherited these distinct anonymous pipe handles once via handle list
+        Ok(unsafe {
+            (
+                File::from_raw_handle(r as *mut c_void),
+                File::from_raw_handle(w as *mut c_void),
+            )
+        })
     }
 
     #[cfg(unix)]
     {
         use std::os::fd::FromRawFd;
-
-        let parse = |text: &str, name: &str| -> Result<i32, SandboxError> {
-            let fd = text
-                .parse::<i32>()
-                .map_err(|_| SandboxError::new("open_ipc", format!("invalid {name} fd")))?;
-            if fd < 0 {
-                return Err(SandboxError::new("open_ipc", format!("negative {name} fd")));
-            }
-            Ok(fd)
-        };
-        let r = parse(&read_raw, IPC_READ_ENV)?;
-        let w = parse(&write_raw, IPC_WRITE_ENV)?;
-        // safety: parent cleared fd_cloexec on these anonymous pipe fds exclusively for this child
+        // safety: parent cleared fd_cloexec on these distinct anonymous pipe fds once for this child
         Ok(unsafe { (File::from_raw_fd(r), File::from_raw_fd(w)) })
     }
 }
@@ -2963,6 +3002,14 @@ mod tests {
             bad_env_val.spawn().err().expect("must fail").operation(),
             "validate_args"
         );
+
+        // identical read and write descriptors must be rejected before wrapping in File
+        assert_eq!(
+            parse_ipc_pair("42", "42")
+                .expect_err("equal ipc descriptors must fail")
+                .operation(),
+            "open_ipc"
+        );
     }
 
     #[cfg(target_os = "windows")]
@@ -2974,11 +3021,14 @@ mod tests {
             return;
         }
         let (_reader, mut writer) = open_inherited_ipc().expect("child ipc pipes");
+        let second_rejected = open_inherited_ipc()
+            .err()
+            .is_some_and(|err| err.operation() == "open_ipc");
         lower_current_process_integrity_to_low().expect("post-init low integrity drop");
         let leaked =
             std::env::var_os("USERPROFILE").is_some() || std::env::var_os("APPDATA").is_some();
         let kept = std::env::var("CERI_SANDBOX_WIN_CHECK").ok();
-        let reply: &[u8] = if !leaked && kept.as_deref() == Some("1") {
+        let reply: &[u8] = if second_rejected && !leaked && kept.as_deref() == Some("1") {
             b"ok"
         } else {
             b"bad"
@@ -3045,16 +3095,20 @@ mod tests {
             return;
         }
         let (_reader, mut writer) = open_inherited_ipc().expect("child ipc pipes");
+        let second_rejected = open_inherited_ipc()
+            .err()
+            .is_some_and(|err| err.operation() == "open_ipc");
         set_dumpable(false).expect("post-exec set_dumpable(false)");
         let dumpable_off = !is_dumpable().expect("query dumpable");
         let nnp = no_new_privs().expect("query no_new_privs");
         let leaked = std::env::var_os("HOME").is_some() || std::env::var_os("PATH").is_some();
         let kept = std::env::var("CERI_SANDBOX_LINUX_CHECK").ok();
-        let reply: &[u8] = if dumpable_off && nnp && !leaked && kept.as_deref() == Some("1") {
-            b"ok"
-        } else {
-            b"bad"
-        };
+        let reply: &[u8] =
+            if second_rejected && dumpable_off && nnp && !leaked && kept.as_deref() == Some("1") {
+                b"ok"
+            } else {
+                b"bad"
+            };
         writer.write_all(reply).expect("write ipc reply");
         writer.flush().expect("flush ipc reply");
     }
