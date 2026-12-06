@@ -7,10 +7,10 @@ use ceri_engine::{
     APP_ORIGIN, AccessibilityAction, AccessibilityNode, AppUrl, Browser, Capabilities, CommandCall,
     CommandError, CommandReply, CommandResult, CommandRouter, ENGINE_STACK, EngineHost, Grant,
     HostBridge, HostRuntimeInfo, InputEvent, KeyModifiers, NavigationError, PointerButton,
-    Resource, ResourceBundle, ResourceProvider, Size, mime_type_for, png_from_rgba,
+    Resource, ResourceBundle, ResourceProvider, ScriptDialogs, Size, mime_type_for, png_from_rgba,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::File;
@@ -24,6 +24,7 @@ use std::time::Duration;
 
 pub const WORKER_SWITCH: &str = "--ceri-renderer-worker";
 pub const SANDBOXED_RENDERER_SWITCH: &str = "ceri-sandboxed-renderer";
+pub const DEFAULT_MAX_WINDOWS: usize = 16;
 
 const FRAME_JSON: u8 = 1;
 const FRAME_RGBA: u8 = 2;
@@ -36,6 +37,8 @@ const MAX_JSON_FRAME: usize = 4 * 1024 * 1024;
 const MAX_BINARY_FRAME: usize = 64 * 1024 * 1024;
 const MAX_DIMENSION: u32 = 16_384;
 const MAX_DELTA_RECTS: usize = 64;
+const MAX_QUEUED_PAGE_EVENTS: usize = 256;
+const MIN_STAGING_KEEP_BYTES: usize = 256 * 1024;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 
 const RESOURCE_NOT_FOUND: u8 = 0;
@@ -95,7 +98,7 @@ fn write_frame(writer: &mut impl Write, tag: u8, payload: &[u8]) -> Result<(), I
     writer.flush().map_err(IpcError::from_io)
 }
 
-fn read_frame(reader: &mut impl Read) -> Result<(u8, Vec<u8>), IpcError> {
+fn read_frame_into(reader: &mut impl Read, buf: &mut Vec<u8>) -> Result<u8, IpcError> {
     let mut header = [0u8; HEADER_LEN];
     reader.read_exact(&mut header).map_err(IpcError::from_io)?;
     let tag = header[0];
@@ -112,9 +115,22 @@ fn read_frame(reader: &mut impl Read) -> Result<(u8, Vec<u8>), IpcError> {
             "incoming frame length {len} exceeds limit {limit}"
         )));
     }
-    let mut payload = vec![0u8; len];
-    reader.read_exact(&mut payload).map_err(IpcError::from_io)?;
+    buf.resize(len, 0);
+    reader.read_exact(buf).map_err(IpcError::from_io)?;
+    Ok(tag)
+}
+
+fn read_frame(reader: &mut impl Read) -> Result<(u8, Vec<u8>), IpcError> {
+    let mut payload = Vec::new();
+    let tag = read_frame_into(reader, &mut payload)?;
     Ok((tag, payload))
+}
+
+fn shrink_buffer_if_oversized(buf: &mut Vec<u8>, baseline_bytes: usize) {
+    let keep = baseline_bytes.max(MIN_STAGING_KEEP_BYTES);
+    if buf.capacity() > keep.saturating_mul(2) && buf.len() <= keep {
+        buf.shrink_to(keep);
+    }
 }
 
 fn write_json<T: Serialize>(writer: &mut impl Write, value: &T) -> Result<(), IpcError> {
@@ -191,7 +207,18 @@ struct DecodedDeltaFrame {
     patches: Vec<DeltaPatch>,
 }
 
+#[cfg(test)]
 fn encode_rgba_frame(request_id: u64, frame: &RenderedFrame) -> Result<Vec<u8>, IpcError> {
+    let mut out = Vec::new();
+    encode_rgba_frame_into(request_id, frame, &mut out)?;
+    Ok(out)
+}
+
+fn encode_rgba_frame_into(
+    request_id: u64,
+    frame: &RenderedFrame,
+    out: &mut Vec<u8>,
+) -> Result<(), IpcError> {
     let expected = (frame.width as usize)
         .checked_mul(frame.height as usize)
         .and_then(|pixels| pixels.checked_mul(4))
@@ -206,7 +233,8 @@ fn encode_rgba_frame(request_id: u64, frame: &RenderedFrame) -> Result<Vec<u8>, 
     }
     let title_bytes = frame.title.as_deref().unwrap_or("").as_bytes();
     let has_title = u8::from(frame.title.is_some());
-    let mut out = Vec::with_capacity(56 + title_bytes.len() + frame.rgba.len());
+    out.clear();
+    out.reserve(56 + title_bytes.len() + frame.rgba.len());
     out.extend_from_slice(&request_id.to_le_bytes());
     out.extend_from_slice(&frame.sequence.to_le_bytes());
     out.extend_from_slice(&frame.revision.to_le_bytes());
@@ -221,15 +249,16 @@ fn encode_rgba_frame(request_id: u64, frame: &RenderedFrame) -> Result<Vec<u8>, 
     out.extend_from_slice(title_bytes);
     out.extend_from_slice(&(frame.rgba.len() as u32).to_le_bytes());
     out.extend_from_slice(&frame.rgba);
-    Ok(out)
+    Ok(())
 }
 
-fn encode_rgba_delta(
+fn encode_rgba_delta_into(
     request_id: u64,
     frame: &ceri_engine::Frame,
     base_revision: u64,
     rects: &[[u32; 4]],
-) -> Result<Vec<u8>, IpcError> {
+    out: &mut Vec<u8>,
+) -> Result<(), IpcError> {
     let width = frame.canvas.width();
     let height = frame.canvas.height();
     let rgba = frame.canvas.rgba_pixels();
@@ -239,7 +268,8 @@ fn encode_rgba_delta(
     }
     let title_bytes = frame.title.as_deref().unwrap_or("").as_bytes();
     let has_title = u8::from(frame.title.is_some());
-    let mut out = Vec::with_capacity(68 + title_bytes.len());
+    out.clear();
+    out.reserve(68 + title_bytes.len());
     out.extend_from_slice(&request_id.to_le_bytes());
     out.extend_from_slice(&frame.sequence.to_le_bytes());
     out.extend_from_slice(&frame.canvas_revision().to_le_bytes());
@@ -269,7 +299,7 @@ fn encode_rgba_delta(
             out.extend_from_slice(line);
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 fn take_bytes<'a>(buf: &mut &'a [u8], n: usize, label: &'static str) -> Result<&'a [u8], IpcError> {
@@ -725,6 +755,7 @@ pub enum WireInputEvent {
         text: String,
     },
     Blur,
+    ModifiersChanged(WireModifiers),
     AdvanceTime(u64),
 }
 
@@ -773,6 +804,7 @@ impl From<WireInputEvent> for InputEvent {
             },
             WireInputEvent::TextInput { text } => Self::TextInput { text },
             WireInputEvent::Blur => Self::Blur,
+            WireInputEvent::ModifiersChanged(modifiers) => Self::ModifiersChanged(modifiers.into()),
             WireInputEvent::AdvanceTime(ms) => Self::AdvanceTime(ms),
         }
     }
@@ -871,6 +903,23 @@ struct WireCommandError {
     message: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+enum WireDialogKind {
+    Alert {
+        title: String,
+        message: String,
+    },
+    Confirm {
+        title: String,
+        message: String,
+    },
+    Prompt {
+        title: String,
+        message: String,
+        default: String,
+    },
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 enum HostMessage {
     Init {
@@ -885,6 +934,7 @@ enum HostMessage {
         runtime_session: Option<String>,
         window_label: String,
         enable_host_bridge: bool,
+        enable_script_dialogs: bool,
         grants: Vec<WireGrant>,
     },
     Navigate {
@@ -915,6 +965,11 @@ enum HostMessage {
         ok: Option<String>,
         error: Option<WireCommandError>,
     },
+    DialogReply {
+        id: u64,
+        confirmed: bool,
+        text: Option<String>,
+    },
     ShowRecovery {
         request_id: u64,
         status: u16,
@@ -932,6 +987,10 @@ enum WorkerMessage {
     ResourceRequest {
         id: u64,
         url: String,
+    },
+    DialogRequest {
+        id: u64,
+        kind: WireDialogKind,
     },
     PageEvent {
         window: String,
@@ -988,6 +1047,35 @@ pub trait HostCommandBridge: Send + Sync {
     fn permits(&self, window: &str, origin: &str, command: &str) -> bool;
     fn invoke(&self, call: CommandCall) -> Result<String, CommandError>;
     fn event(&self, _window: &str, _name: &str, _payload: &str) {}
+}
+
+// host-side modal script dialog handler bridged across the sandbox ipc boundary
+pub trait HostDialogBridge: Send + Sync {
+    fn alert(&self, window: &str, title: &str, message: &str);
+    fn confirm(&self, window: &str, title: &str, message: &str) -> bool;
+    fn prompt(&self, window: &str, title: &str, message: &str, default: &str) -> Option<String>;
+}
+
+pub struct DesktopDialogBridge;
+
+impl HostDialogBridge for DesktopDialogBridge {
+    fn alert(&self, _window: &str, title: &str, message: &str) {
+        crate::desktop::DesktopDialogs.alert(title, message);
+    }
+
+    fn confirm(&self, _window: &str, title: &str, message: &str) -> bool {
+        crate::desktop::DesktopDialogs.confirm(title, message)
+    }
+
+    fn prompt(&self, _window: &str, title: &str, message: &str, default: &str) -> Option<String> {
+        crate::desktop::DesktopDialogs.prompt(title, message, default)
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct RendererBridges {
+    pub commands: Option<Arc<dyn HostCommandBridge>>,
+    pub dialogs: Option<Arc<dyn HostDialogBridge>>,
 }
 
 type EventHook = Arc<dyn Fn(&str, &str, &str) + Send + Sync>;
@@ -1339,6 +1427,61 @@ impl CommandRouter for IpcCommandRouter {
     }
 }
 
+struct IpcScriptDialogs {
+    channel: Rc<SharedChannel>,
+}
+
+impl IpcScriptDialogs {
+    #[inline(never)]
+    fn request(&self, kind: WireDialogKind) -> Option<(bool, Option<String>)> {
+        let id = self
+            .channel
+            .next_resource_id
+            .fetch_add(1, Ordering::Relaxed);
+        self.channel
+            .send_json(&WorkerMessage::DialogRequest { id, kind })
+            .ok()?;
+        let (tag, payload) = self.channel.recv_frame().ok()?;
+        if tag != FRAME_JSON {
+            return None;
+        }
+        match serde_json::from_slice::<HostMessage>(&payload).ok()? {
+            HostMessage::DialogReply {
+                id: reply_id,
+                confirmed,
+                text,
+            } if reply_id == id => Some((confirmed, text)),
+            _ => None,
+        }
+    }
+}
+
+impl ScriptDialogs for IpcScriptDialogs {
+    fn alert(&self, title: &str, message: &str) {
+        let _ = self.request(WireDialogKind::Alert {
+            title: title.to_string(),
+            message: message.to_string(),
+        });
+    }
+
+    fn confirm(&self, title: &str, message: &str) -> bool {
+        self.request(WireDialogKind::Confirm {
+            title: title.to_string(),
+            message: message.to_string(),
+        })
+        .is_some_and(|(confirmed, _)| confirmed)
+    }
+
+    fn prompt(&self, title: &str, message: &str, default: &str) -> Option<String> {
+        self.request(WireDialogKind::Prompt {
+            title: title.to_string(),
+            message: message.to_string(),
+            default: default.to_string(),
+        })
+        .and_then(|(_, text)| text)
+    }
+}
+
 // worker-side capabilities forward all standard and declared namespaces so the trusted host
 // performs authoritative enforcement even when opaque Capabilities are installed on the host
 fn worker_bridge_capabilities(grants: Vec<WireGrant>) -> Capabilities {
@@ -1400,6 +1543,7 @@ struct WorkerInitArgs {
     runtime_session: Option<String>,
     window_label: String,
     enable_host_bridge: bool,
+    enable_script_dialogs: bool,
     grants: Vec<WireGrant>,
 }
 
@@ -1416,6 +1560,11 @@ fn worker_handle_init(channel: &Rc<SharedChannel>, args: WorkerInitArgs) -> Box<
         });
         let caps = worker_bridge_capabilities(args.grants);
         browser = browser.with_host_bridge(HostBridge::new(router, caps, args.window_label));
+    }
+    if args.enable_script_dialogs {
+        browser = browser.with_script_dialogs(Rc::new(IpcScriptDialogs {
+            channel: channel.clone(),
+        }));
     }
     if let Some(policy) = args.content_security_policy {
         browser = browser.with_content_security_policy(policy);
@@ -1482,6 +1631,7 @@ fn worker_handle_navigate(
 #[inline(never)]
 fn worker_handle_input(
     host: &mut Option<Box<EngineHost>>,
+    last_sent: &mut Option<(u64, u32, u32)>,
     channel: &SharedChannel,
     request_id: u64,
     event: WireInputEvent,
@@ -1489,6 +1639,12 @@ fn worker_handle_input(
     let Some(engine) = host.as_deref_mut() else {
         return worker_send_not_initialized(channel, request_id);
     };
+    if matches!(
+        event,
+        WireInputEvent::Resize { .. } | WireInputEvent::ScaleChanged(_)
+    ) {
+        *last_sent = None;
+    }
     let reply = match engine.input(event.into()) {
         Ok(result) => WorkerMessage::InputAck {
             request_id,
@@ -1512,6 +1668,7 @@ fn worker_handle_input(
 fn worker_handle_render(
     host: &mut Option<Box<EngineHost>>,
     last_sent: &mut Option<(u64, u32, u32)>,
+    encode_buf: &mut Vec<u8>,
     channel: &SharedChannel,
     request_id: u64,
 ) -> Result<(), String> {
@@ -1523,6 +1680,9 @@ fn worker_handle_render(
             let width = frame.canvas.width();
             let height = frame.canvas.height();
             let revision = frame.canvas_revision();
+            let full_bytes = (width as usize)
+                .saturating_mul(height as usize)
+                .saturating_mul(4);
             if let Some((base, raw_rects)) = frame.damage_rects()
                 && *last_sent == Some((base, width, height))
             {
@@ -1545,21 +1705,25 @@ fn worker_handle_render(
                     && rects.len() <= MAX_DELTA_RECTS
                     && dirty_pixels.saturating_mul(2) < total_pixels
                 {
-                    let encoded = encode_rgba_delta(request_id, &frame, base, &rects)
+                    encode_rgba_delta_into(request_id, &frame, base, &rects, encode_buf)
                         .map_err(|error| error.to_string())?;
                     *last_sent = Some((revision, width, height));
-                    return channel
-                        .send_frame(FRAME_RGBA_DELTA, &encoded)
+                    let sent = channel
+                        .send_frame(FRAME_RGBA_DELTA, encode_buf)
                         .map_err(|error| error.to_string());
+                    shrink_buffer_if_oversized(encode_buf, full_bytes);
+                    return sent;
                 }
             }
             let rendered = RenderedFrame::from_engine(&frame);
-            let encoded =
-                encode_rgba_frame(request_id, &rendered).map_err(|error| error.to_string())?;
+            encode_rgba_frame_into(request_id, &rendered, encode_buf)
+                .map_err(|error| error.to_string())?;
             *last_sent = Some((revision, width, height));
-            channel
-                .send_frame(FRAME_RGBA, &encoded)
-                .map_err(|error| error.to_string())
+            let sent = channel
+                .send_frame(FRAME_RGBA, encode_buf)
+                .map_err(|error| error.to_string());
+            shrink_buffer_if_oversized(encode_buf, full_bytes);
+            sent
         }
         Ok(None) => channel
             .send_json(&WorkerMessage::NoFrame { request_id })
@@ -1676,6 +1840,7 @@ fn worker_loop(
 
     let mut host: Option<Box<EngineHost>> = None;
     let mut last_sent: Option<(u64, u32, u32)> = None;
+    let mut encode_buf: Vec<u8> = Vec::new();
 
     while let Some(message) = recv_host_message(&channel)? {
         match message {
@@ -1691,6 +1856,7 @@ fn worker_loop(
                 runtime_session,
                 window_label,
                 enable_host_bridge,
+                enable_script_dialogs,
                 grants,
             } => {
                 last_sent = None;
@@ -1708,6 +1874,7 @@ fn worker_loop(
                         runtime_session,
                         window_label,
                         enable_host_bridge,
+                        enable_script_dialogs,
                         grants,
                     },
                 ));
@@ -1716,10 +1883,16 @@ fn worker_loop(
                 worker_handle_navigate(&mut host, &channel, request_id, &url)?;
             }
             HostMessage::Input { request_id, event } => {
-                worker_handle_input(&mut host, &channel, request_id, event)?;
+                worker_handle_input(&mut host, &mut last_sent, &channel, request_id, event)?;
             }
             HostMessage::Render { request_id } => {
-                worker_handle_render(&mut host, &mut last_sent, &channel, request_id)?;
+                worker_handle_render(
+                    &mut host,
+                    &mut last_sent,
+                    &mut encode_buf,
+                    &channel,
+                    request_id,
+                )?;
             }
             HostMessage::AccessibilityTree { request_id } => {
                 worker_handle_a11y_tree(&host, &channel, request_id)?;
@@ -1736,6 +1909,9 @@ fn worker_loop(
             }
             HostMessage::CommandReply { .. } => {
                 return Err("unexpected unsolicited command reply".into());
+            }
+            HostMessage::DialogReply { .. } => {
+                return Err("unexpected unsolicited dialog reply".into());
             }
             HostMessage::ShowRecovery {
                 request_id,
@@ -1768,6 +1944,7 @@ pub struct RendererConfig {
     pub runtime_state: Option<String>,
     pub runtime_session: Option<String>,
     pub window_label: String,
+    pub focused: bool,
     pub grants: Vec<WireGrant>,
     pub max_restarts: u8,
     pub allow_jit: bool,
@@ -1790,11 +1967,21 @@ impl RendererConfig {
             runtime_state: Some("ready".to_string()),
             runtime_session: Some(format!("worker-{}", std::process::id())),
             window_label: "main".to_string(),
+            focused: true,
             grants: Vec::new(),
             max_restarts: 1,
             allow_jit: true,
         })
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FrameStats {
+    pub full_frames: u64,
+    pub delta_frames: u64,
+    pub total_wire_bytes: u64,
+    pub peak_wire_bytes: usize,
+    pub last_frame_wire_bytes: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1853,14 +2040,17 @@ pub struct SandboxedRenderer {
     config: RendererConfig,
     broker: Arc<dyn HostResourceBroker>,
     command_bridge: Option<Arc<dyn HostCommandBridge>>,
+    dialog_bridge: Option<Arc<dyn HostDialogBridge>>,
     child: Option<SandboxedChild>,
     reader: Option<BufReader<File>>,
     writer: Option<BufWriter<File>>,
     worker_sandboxed: bool,
+    focused: bool,
     current_url: Option<String>,
     last_frame: Option<RenderedFrame>,
-    last_frame_wire_bytes: usize,
-    page_events: Vec<PageEvent>,
+    frame_stats: FrameStats,
+    rx_buf: Vec<u8>,
+    page_events: VecDeque<PageEvent>,
     restarts: u8,
     crashes: Vec<CrashReport>,
     recovery: Option<RecoveryState>,
@@ -1872,7 +2062,7 @@ impl SandboxedRenderer {
         config: RendererConfig,
         broker: Arc<dyn HostResourceBroker>,
     ) -> Result<Self, String> {
-        Self::spawn_inner(config, broker, None)
+        Self::spawn_with_bridges(config, broker, RendererBridges::default())
     }
 
     pub fn spawn_with_bridge(
@@ -1880,26 +2070,37 @@ impl SandboxedRenderer {
         broker: Arc<dyn HostResourceBroker>,
         command_bridge: Arc<dyn HostCommandBridge>,
     ) -> Result<Self, String> {
-        Self::spawn_inner(config, broker, Some(command_bridge))
+        Self::spawn_with_bridges(
+            config,
+            broker,
+            RendererBridges {
+                commands: Some(command_bridge),
+                dialogs: None,
+            },
+        )
     }
 
-    fn spawn_inner(
+    pub fn spawn_with_bridges(
         config: RendererConfig,
         broker: Arc<dyn HostResourceBroker>,
-        command_bridge: Option<Arc<dyn HostCommandBridge>>,
+        bridges: RendererBridges,
     ) -> Result<Self, String> {
+        let focused = config.focused;
         let mut renderer = Self {
             config,
             broker,
-            command_bridge,
+            command_bridge: bridges.commands,
+            dialog_bridge: bridges.dialogs,
             child: None,
             reader: None,
             writer: None,
             worker_sandboxed: false,
+            focused,
             current_url: None,
             last_frame: None,
-            last_frame_wire_bytes: 0,
-            page_events: Vec::new(),
+            frame_stats: FrameStats::default(),
+            rx_buf: Vec::new(),
+            page_events: VecDeque::new(),
             restarts: 0,
             crashes: Vec::new(),
             recovery: None,
@@ -1911,7 +2112,7 @@ impl SandboxedRenderer {
 
     // falls back directly to the engine recovery page if the worker cannot even launch
     pub fn spawn_or_recover(config: RendererConfig, broker: Arc<dyn HostResourceBroker>) -> Self {
-        Self::spawn_or_recover_inner(config, broker, None)
+        Self::spawn_or_recover_with_bridges(config, broker, RendererBridges::default())
     }
 
     pub fn spawn_or_recover_with_bridge(
@@ -1919,26 +2120,37 @@ impl SandboxedRenderer {
         broker: Arc<dyn HostResourceBroker>,
         command_bridge: Arc<dyn HostCommandBridge>,
     ) -> Self {
-        Self::spawn_or_recover_inner(config, broker, Some(command_bridge))
+        Self::spawn_or_recover_with_bridges(
+            config,
+            broker,
+            RendererBridges {
+                commands: Some(command_bridge),
+                dialogs: None,
+            },
+        )
     }
 
-    fn spawn_or_recover_inner(
+    pub fn spawn_or_recover_with_bridges(
         config: RendererConfig,
         broker: Arc<dyn HostResourceBroker>,
-        command_bridge: Option<Arc<dyn HostCommandBridge>>,
+        bridges: RendererBridges,
     ) -> Self {
+        let focused = config.focused;
         let mut renderer = Self {
             config,
             broker,
-            command_bridge,
+            command_bridge: bridges.commands,
+            dialog_bridge: bridges.dialogs,
             child: None,
             reader: None,
             writer: None,
             worker_sandboxed: false,
+            focused,
             current_url: None,
             last_frame: None,
-            last_frame_wire_bytes: 0,
-            page_events: Vec::new(),
+            frame_stats: FrameStats::default(),
+            rx_buf: Vec::new(),
+            page_events: VecDeque::new(),
             restarts: 0,
             crashes: Vec::new(),
             recovery: None,
@@ -1955,12 +2167,43 @@ impl SandboxedRenderer {
         renderer
     }
 
+    pub fn window_label(&self) -> &str {
+        &self.config.window_label
+    }
+
+    pub fn viewport(&self) -> Size {
+        self.config.viewport
+    }
+
+    pub fn scale(&self) -> f32 {
+        self.config.scale
+    }
+
+    pub fn is_focused(&self) -> bool {
+        self.focused
+    }
+
+    pub fn frame_stats(&self) -> FrameStats {
+        self.frame_stats
+    }
+
+    pub fn last_frame(&self) -> Option<&RenderedFrame> {
+        self.recovery
+            .as_ref()
+            .map(|r| &r.frame)
+            .or(self.last_frame.as_ref())
+    }
+
+    pub fn rx_buffer_capacity(&self) -> usize {
+        self.rx_buf.capacity()
+    }
+
     pub fn last_frame_wire_bytes(&self) -> usize {
-        self.last_frame_wire_bytes
+        self.frame_stats.last_frame_wire_bytes
     }
 
     pub fn take_page_events(&mut self) -> Vec<PageEvent> {
-        std::mem::take(&mut self.page_events)
+        self.page_events.drain(..).collect()
     }
 
     pub fn pid(&self) -> Option<u32> {
@@ -2087,11 +2330,22 @@ impl SandboxedRenderer {
     }
 
     pub fn input(&mut self, event: WireInputEvent) -> Result<InputOutcome, String> {
-        if let WireInputEvent::Resize { width, height } = event {
+        if let WireInputEvent::Resize { width, height } = event
+            && (self.config.viewport.width != width || self.config.viewport.height != height)
+        {
             self.config.viewport = Size { width, height };
+            self.last_frame = None;
         }
-        if let WireInputEvent::ScaleChanged(scale) = event {
+        if let WireInputEvent::ScaleChanged(scale) = event
+            && scale.is_finite()
+            && scale > 0.0
+            && (self.config.scale - scale).abs() > f32::EPSILON
+        {
             self.config.scale = scale;
+            self.last_frame = None;
+        }
+        if matches!(event, WireInputEvent::Blur) {
+            self.focused = false;
         }
         if self.recovery.is_some() {
             return Ok(InputOutcome {
@@ -2217,21 +2471,69 @@ impl SandboxedRenderer {
         self.emit_event(name, &json)
     }
 
-    pub fn render(&mut self) -> Result<Option<RenderedFrame>, String> {
-        if let Some(recovery) = &self.recovery {
-            return Ok(Some(recovery.frame.clone()));
+    pub fn resize(&mut self, width: f32, height: f32, scale: f32) -> Result<InputOutcome, String> {
+        if !width.is_finite()
+            || !height.is_finite()
+            || !scale.is_finite()
+            || width <= 0.0
+            || height <= 0.0
+            || scale <= 0.0
+            || width * scale > MAX_DIMENSION as f32
+            || height * scale > MAX_DIMENSION as f32
+        {
+            return Err(format!(
+                "invalid renderer resize {width}x{height} at scale {scale}"
+            ));
+        }
+        let scale_changed = (self.config.scale - scale).abs() > f32::EPSILON;
+        let mut outcome = self.input(WireInputEvent::Resize { width, height })?;
+        if scale_changed && !outcome.in_recovery_page {
+            let scaled = self.input(WireInputEvent::ScaleChanged(scale))?;
+            outcome.handled |= scaled.handled;
+            outcome.tasks_run += scaled.tasks_run;
+            outcome.frame_requested |= scaled.frame_requested;
+            outcome.recovered_from_crash |= scaled.recovered_from_crash;
+            outcome.in_recovery_page |= scaled.in_recovery_page;
+        }
+        Ok(outcome)
+    }
+
+    pub fn set_focused(&mut self, focused: bool) -> Result<InputOutcome, String> {
+        let was_focused = self.focused;
+        self.focused = focused;
+        if !focused && was_focused {
+            return self.input(WireInputEvent::Blur);
+        }
+        Ok(InputOutcome {
+            handled: false,
+            tasks_run: 0,
+            frame_requested: false,
+            recovered_from_crash: false,
+            in_recovery_page: self.recovery.is_some(),
+        })
+    }
+
+    // renders in place into the host cache so delta frames avoid cloning the full rgba buffer
+    pub fn render_cached(&mut self) -> Result<Option<&RenderedFrame>, String> {
+        if self.recovery.is_some() {
+            return Ok(self.recovery.as_ref().map(|r| &r.frame));
         }
         loop {
             let request_id = self.next_id();
             match self.send_and_recv_render(request_id) {
-                Ok(frame) => return Ok(frame),
+                Ok(true) => return Ok(self.last_frame.as_ref()),
+                Ok(false) => return Ok(None),
                 Err(error) => {
                     if !self.handle_crash(error.to_string()) {
-                        return Ok(self.recovery.as_ref().map(|r| r.frame.clone()));
+                        return Ok(self.recovery.as_ref().map(|r| &r.frame));
                     }
                 }
             }
         }
+    }
+
+    pub fn render(&mut self) -> Result<Option<RenderedFrame>, String> {
+        Ok(self.render_cached()?.cloned())
     }
 
     pub fn accessibility_tree(&mut self) -> Result<Option<WireA11yNode>, String> {
@@ -2375,6 +2677,7 @@ impl SandboxedRenderer {
                 runtime_session: self.config.runtime_session.clone(),
                 window_label: self.config.window_label.clone(),
                 enable_host_bridge: self.command_bridge.is_some(),
+                enable_script_dialogs: self.dialog_bridge.is_some(),
                 grants: self.config.grants.clone(),
             },
         )
@@ -2395,18 +2698,25 @@ impl SandboxedRenderer {
             .ok_or_else(|| IpcError::Disconnected("no active renderer pipe".into()))?;
         write_json(writer, msg)?;
         loop {
-            let (tag, payload) = self.read_next_frame()?;
+            let tag = self.read_next_frame_into_buf()?;
             match tag {
                 FRAME_COMMAND => {
-                    self.answer_command(&payload)?;
+                    let payload = std::mem::take(&mut self.rx_buf);
+                    let res = self.answer_command(&payload);
+                    self.rx_buf = payload;
+                    res?;
                     continue;
                 }
                 FRAME_JSON => {
-                    let reply: WorkerMessage = serde_json::from_slice(&payload)
+                    let reply: WorkerMessage = serde_json::from_slice(&self.rx_buf)
                         .map_err(|error| IpcError::Protocol(error.to_string()))?;
                     match reply {
                         WorkerMessage::ResourceRequest { id, url } => {
                             self.answer_resource(id, &url)?;
+                            continue;
+                        }
+                        WorkerMessage::DialogRequest { id, kind } => {
+                            self.answer_dialog(id, kind)?;
                             continue;
                         }
                         WorkerMessage::PageEvent { name, payload, .. } => {
@@ -2425,33 +2735,45 @@ impl SandboxedRenderer {
         }
     }
 
-    fn send_and_recv_render(&mut self, request_id: u64) -> Result<Option<RenderedFrame>, IpcError> {
+    fn send_and_recv_render(&mut self, request_id: u64) -> Result<bool, IpcError> {
         let writer = self
             .writer
             .as_mut()
             .ok_or_else(|| IpcError::Disconnected("no active renderer pipe".into()))?;
         write_json(writer, &HostMessage::Render { request_id })?;
         loop {
-            let (tag, payload) = self.read_next_frame()?;
+            let tag = self.read_next_frame_into_buf()?;
             match tag {
                 FRAME_COMMAND => {
-                    self.answer_command(&payload)?;
+                    let payload = std::mem::take(&mut self.rx_buf);
+                    let res = self.answer_command(&payload);
+                    self.rx_buf = payload;
+                    res?;
                 }
                 FRAME_RGBA => {
-                    let wire_len = payload.len();
-                    let (reply_id, frame) = decode_rgba_frame(&payload)?;
+                    let wire_len = self.rx_buf.len();
+                    let (reply_id, frame) = decode_rgba_frame(&self.rx_buf)?;
                     if reply_id != request_id {
                         return Err(IpcError::Protocol(format!(
                             "render frame id mismatch: expected {request_id}, got {reply_id}"
                         )));
                     }
-                    self.last_frame_wire_bytes = wire_len;
-                    self.last_frame = Some(frame.clone());
-                    return Ok(Some(frame));
+                    let frame_bytes = frame.rgba.len();
+                    self.frame_stats.full_frames = self.frame_stats.full_frames.saturating_add(1);
+                    self.frame_stats.total_wire_bytes = self
+                        .frame_stats
+                        .total_wire_bytes
+                        .saturating_add(wire_len as u64);
+                    self.frame_stats.peak_wire_bytes =
+                        self.frame_stats.peak_wire_bytes.max(wire_len);
+                    self.frame_stats.last_frame_wire_bytes = wire_len;
+                    self.last_frame = Some(frame);
+                    shrink_buffer_if_oversized(&mut self.rx_buf, frame_bytes);
+                    return Ok(true);
                 }
                 FRAME_RGBA_DELTA => {
-                    let wire_len = payload.len();
-                    let delta = decode_rgba_delta(&payload)?;
+                    let wire_len = self.rx_buf.len();
+                    let delta = decode_rgba_delta(&self.rx_buf)?;
                     if delta.request_id != request_id {
                         return Err(IpcError::Protocol(format!(
                             "delta frame id mismatch: expected {request_id}, got {}",
@@ -2462,22 +2784,34 @@ impl SandboxedRenderer {
                         IpcError::Protocol("delta frame arrived without a prior full frame".into())
                     })?;
                     apply_rgba_delta(base, delta)?;
-                    self.last_frame_wire_bytes = wire_len;
-                    return Ok(Some(base.clone()));
+                    let frame_bytes = base.rgba.len();
+                    self.frame_stats.delta_frames = self.frame_stats.delta_frames.saturating_add(1);
+                    self.frame_stats.total_wire_bytes = self
+                        .frame_stats
+                        .total_wire_bytes
+                        .saturating_add(wire_len as u64);
+                    self.frame_stats.peak_wire_bytes =
+                        self.frame_stats.peak_wire_bytes.max(wire_len);
+                    self.frame_stats.last_frame_wire_bytes = wire_len;
+                    shrink_buffer_if_oversized(&mut self.rx_buf, frame_bytes);
+                    return Ok(true);
                 }
                 FRAME_JSON => {
-                    let reply: WorkerMessage = serde_json::from_slice(&payload)
+                    let reply: WorkerMessage = serde_json::from_slice(&self.rx_buf)
                         .map_err(|error| IpcError::Protocol(error.to_string()))?;
                     match reply {
                         WorkerMessage::ResourceRequest { id, url } => {
                             self.answer_resource(id, &url)?;
+                        }
+                        WorkerMessage::DialogRequest { id, kind } => {
+                            self.answer_dialog(id, kind)?;
                         }
                         WorkerMessage::PageEvent { name, payload, .. } => {
                             self.record_page_event(name, payload);
                         }
                         WorkerMessage::NoFrame {
                             request_id: reply_id,
-                        } if reply_id == request_id => return Ok(None),
+                        } if reply_id == request_id => return Ok(false),
                         WorkerMessage::Error { detail, .. } => {
                             return Err(IpcError::Protocol(detail));
                         }
@@ -2497,12 +2831,50 @@ impl SandboxedRenderer {
         }
     }
 
-    fn read_next_frame(&mut self) -> Result<(u8, Vec<u8>), IpcError> {
+    fn read_next_frame_into_buf(&mut self) -> Result<u8, IpcError> {
         let reader = self
             .reader
             .as_mut()
             .ok_or_else(|| IpcError::Disconnected("no active renderer pipe".into()))?;
-        read_frame(reader)
+        read_frame_into(reader, &mut self.rx_buf)
+    }
+
+    fn answer_dialog(&mut self, id: u64, kind: WireDialogKind) -> Result<(), IpcError> {
+        let window = self.config.window_label.clone();
+        let (confirmed, text) = match (&self.dialog_bridge, kind) {
+            (Some(bridge), WireDialogKind::Alert { title, message }) => {
+                bridge.alert(&window, &title, &message);
+                (true, None)
+            }
+            (Some(bridge), WireDialogKind::Confirm { title, message }) => {
+                (bridge.confirm(&window, &title, &message), None)
+            }
+            (
+                Some(bridge),
+                WireDialogKind::Prompt {
+                    title,
+                    message,
+                    default,
+                },
+            ) => {
+                let text = bridge.prompt(&window, &title, &message, &default);
+                (text.is_some(), text)
+            }
+            (None, WireDialogKind::Alert { .. }) => (true, None),
+            (None, WireDialogKind::Confirm { .. } | WireDialogKind::Prompt { .. }) => (false, None),
+        };
+        let writer = self
+            .writer
+            .as_mut()
+            .ok_or_else(|| IpcError::Disconnected("no active renderer pipe".into()))?;
+        write_json(
+            writer,
+            &HostMessage::DialogReply {
+                id,
+                confirmed,
+                text,
+            },
+        )
     }
 
     fn answer_resource(&mut self, id: u64, url: &str) -> Result<(), IpcError> {
@@ -2575,7 +2947,10 @@ impl SandboxedRenderer {
         if let Some(bridge) = &self.command_bridge {
             bridge.event(&window, &name, &payload);
         }
-        self.page_events.push(PageEvent {
+        if self.page_events.len() >= MAX_QUEUED_PAGE_EVENTS {
+            self.page_events.pop_front();
+        }
+        self.page_events.push_back(PageEvent {
             window,
             name,
             payload,
@@ -2770,6 +3145,243 @@ impl Drop for SandboxedRenderer {
     }
 }
 
+// coordinates multiple isolated sandboxed renderer windows with per-window crash recovery,
+// focus tracking, and cross-window event fan-out
+pub struct SandboxedRendererPool {
+    windows: BTreeMap<String, SandboxedRenderer>,
+    focused: Option<String>,
+    max_windows: usize,
+}
+
+impl SandboxedRendererPool {
+    pub fn new() -> Self {
+        Self::with_max_windows(DEFAULT_MAX_WINDOWS)
+    }
+
+    pub fn with_max_windows(max_windows: usize) -> Self {
+        Self {
+            windows: BTreeMap::new(),
+            focused: None,
+            max_windows: max_windows.max(1),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.windows.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.windows.is_empty()
+    }
+
+    pub fn labels(&self) -> Vec<String> {
+        self.windows.keys().cloned().collect()
+    }
+
+    pub fn focused_window(&self) -> Option<&str> {
+        self.focused.as_deref()
+    }
+
+    pub fn window(&self, label: &str) -> Option<&SandboxedRenderer> {
+        self.windows.get(label)
+    }
+
+    pub fn window_mut(&mut self, label: &str) -> Option<&mut SandboxedRenderer> {
+        self.windows.get_mut(label)
+    }
+
+    fn validate_open(&self, label: &str) -> Result<(), String> {
+        if label.trim().is_empty() {
+            return Err("window label must not be empty".to_string());
+        }
+        if self.windows.contains_key(label) {
+            return Err(format!("window '{label}' already exists in renderer pool"));
+        }
+        if self.windows.len() >= self.max_windows {
+            return Err(format!(
+                "renderer pool reached maximum window limit ({})",
+                self.max_windows
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn open_window(
+        &mut self,
+        config: RendererConfig,
+        broker: Arc<dyn HostResourceBroker>,
+        bridges: RendererBridges,
+    ) -> Result<(), String> {
+        let label = config.window_label.clone();
+        let take_focus = config.focused;
+        self.validate_open(&label)?;
+        let renderer = SandboxedRenderer::spawn_with_bridges(config, broker, bridges)?;
+        self.install_window(label, take_focus, renderer)
+    }
+
+    pub fn open_window_or_recover(
+        &mut self,
+        config: RendererConfig,
+        broker: Arc<dyn HostResourceBroker>,
+        bridges: RendererBridges,
+    ) -> Result<(), String> {
+        let label = config.window_label.clone();
+        let take_focus = config.focused;
+        self.validate_open(&label)?;
+        let renderer = SandboxedRenderer::spawn_or_recover_with_bridges(config, broker, bridges);
+        self.install_window(label, take_focus, renderer)
+    }
+
+    fn install_window(
+        &mut self,
+        label: String,
+        take_focus: bool,
+        renderer: SandboxedRenderer,
+    ) -> Result<(), String> {
+        if take_focus
+            && let Some(prev) = self.focused.clone()
+            && let Some(old) = self.windows.get_mut(&prev)
+        {
+            let _ = old.set_focused(false);
+        }
+        self.windows.insert(label.clone(), renderer);
+        if take_focus || self.focused.is_none() {
+            self.focused = Some(label);
+        }
+        Ok(())
+    }
+
+    pub fn close_window(&mut self, label: &str) -> bool {
+        let Some(mut renderer) = self.windows.remove(label) else {
+            return false;
+        };
+        renderer.shutdown();
+        if self.focused.as_deref() == Some(label) {
+            self.focused = self.windows.keys().next().cloned();
+            if let Some(next) = self.focused.as_deref()
+                && let Some(win) = self.windows.get_mut(next)
+            {
+                let _ = win.set_focused(true);
+            }
+        }
+        true
+    }
+
+    pub fn focus_window(&mut self, label: &str) -> Result<bool, String> {
+        if !self.windows.contains_key(label) {
+            return Ok(false);
+        }
+        if self.focused.as_deref() == Some(label) {
+            return Ok(true);
+        }
+        if let Some(prev) = self.focused.clone()
+            && let Some(old) = self.windows.get_mut(&prev)
+        {
+            let _ = old.set_focused(false)?;
+        }
+        if let Some(target) = self.windows.get_mut(label) {
+            let _ = target.set_focused(true)?;
+        }
+        self.focused = Some(label.to_string());
+        Ok(true)
+    }
+
+    pub fn emit_to(
+        &mut self,
+        label: &str,
+        name: &str,
+        payload: &str,
+    ) -> Result<EventOutcome, String> {
+        let window = self
+            .windows
+            .get_mut(label)
+            .ok_or_else(|| format!("unknown window '{label}'"))?;
+        window.emit_event(name, payload)
+    }
+
+    pub fn emit_all(
+        &mut self,
+        name: &str,
+        payload: &str,
+    ) -> BTreeMap<String, Result<EventOutcome, String>> {
+        let mut results = BTreeMap::new();
+        for (label, window) in &mut self.windows {
+            results.insert(label.clone(), window.emit_event(name, payload));
+        }
+        results
+    }
+
+    pub fn broadcast_from(
+        &mut self,
+        source: &str,
+        name: &str,
+        payload: &str,
+    ) -> BTreeMap<String, Result<EventOutcome, String>> {
+        let mut results = BTreeMap::new();
+        for (label, window) in &mut self.windows {
+            if label != source {
+                results.insert(label.clone(), window.emit_event(name, payload));
+            }
+        }
+        results
+    }
+
+    pub fn drain_page_events(&mut self) -> Vec<PageEvent> {
+        let mut events = Vec::new();
+        for window in self.windows.values_mut() {
+            events.extend(window.take_page_events());
+        }
+        events
+    }
+
+    // drains page events across all windows and relays window:broadcast envelopes to sibling windows
+    pub fn relay_broadcasts(&mut self) -> Vec<PageEvent> {
+        let events = self.drain_page_events();
+        for event in &events {
+            if event.name == "window:broadcast"
+                && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&event.payload)
+                && let Some(forwarded_name) = parsed["event"].as_str()
+            {
+                let forwarded_payload = parsed
+                    .get("payload")
+                    .map_or_else(|| "null".to_string(), ToString::to_string);
+                let _ = self.broadcast_from(&event.window, forwarded_name, &forwarded_payload);
+            }
+        }
+        events
+    }
+
+    pub fn check_all_alive(&mut self) -> Vec<(String, CrashReport)> {
+        let mut crashed = Vec::new();
+        for (label, window) in &mut self.windows {
+            if let Some(report) = window.check_alive() {
+                crashed.push((label.clone(), report));
+            }
+        }
+        crashed
+    }
+
+    pub fn shutdown_all(&mut self) {
+        let windows = std::mem::take(&mut self.windows);
+        self.focused = None;
+        for (_, mut window) in windows {
+            window.shutdown();
+        }
+    }
+}
+
+impl Default for SandboxedRendererPool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for SandboxedRendererPool {
+    fn drop(&mut self) {
+        self.shutdown_all();
+    }
+}
+
 fn origin_of_url(url: &str) -> Option<String> {
     let (scheme, rest) = url.split_once("://")?;
     let host_port = rest.split(['/', '?', '#']).next()?;
@@ -2808,6 +3420,7 @@ mod tests {
             runtime_state: Some("ready".into()),
             runtime_session: Some("test-session".into()),
             window_label: "main".into(),
+            focused: true,
             grants: Vec::new(),
             max_restarts: 1,
             allow_jit: true,
@@ -3492,5 +4105,391 @@ mod tests {
             tree.contains_text("v=9.8.7|dialog=denied"),
             "host must allow app:version and deny dialog:open: {tree:?}"
         );
+    }
+
+    #[test]
+    fn sandboxed_renderer_bridges_script_dialogs_resize_focus_and_high_throughput_deltas() {
+        struct RecordingDialogs {
+            log: std::sync::Mutex<Vec<String>>,
+        }
+
+        impl HostDialogBridge for RecordingDialogs {
+            fn alert(&self, window: &str, title: &str, message: &str) {
+                self.log
+                    .lock()
+                    .expect("dialog log")
+                    .push(format!("alert:{window}:{title}:{message}"));
+            }
+
+            fn confirm(&self, window: &str, title: &str, message: &str) -> bool {
+                self.log
+                    .lock()
+                    .expect("dialog log")
+                    .push(format!("confirm:{window}:{title}:{message}"));
+                message == "proceed?"
+            }
+
+            fn prompt(
+                &self,
+                window: &str,
+                title: &str,
+                message: &str,
+                default: &str,
+            ) -> Option<String> {
+                self.log
+                    .lock()
+                    .expect("dialog log")
+                    .push(format!("prompt:{window}:{title}:{message}:{default}"));
+                if message == "name?" {
+                    Some(format!("reply-{default}"))
+                } else {
+                    None
+                }
+            }
+        }
+
+        let html = r##"<!doctype html><title>DialogHost</title>
+            <style>
+                body { margin: 0; background: #141820; }
+                #cell { position: absolute; left: 10px; top: 10px; width: 20px; height: 20px; background: #203040; }
+                #out { position: absolute; left: 40px; top: 10px; color: #ffffff; font-size: 12px; }
+            </style>
+            <body>
+                <div id="cell"></div>
+                <input id="box" type="text" value="hi">
+                <p id="out">boot</p>
+                <script>
+                    const out = document.getElementById("out");
+                    const box = document.getElementById("box");
+                    const cell = document.getElementById("cell");
+                    alert("hello");
+                    const c1 = confirm("proceed?");
+                    const c2 = confirm("cancel?");
+                    const p1 = prompt("name?", "def");
+                    const p2 = prompt("dismiss?", "x");
+                    out.textContent = `${c1}|${c2}|${p1}|${p2}`;
+                    box.focus();
+                    box.addEventListener("blur", () => {
+                        out.textContent += "|blurred";
+                    });
+                    window.ceri.listen("tick", (ev) => {
+                        const v = (ev.payload.i * 10) % 250;
+                        cell.style.background = `rgb(${v}, 80, 140)`;
+                    });
+                </script>
+            </body>"##;
+
+        let broker = Arc::new(MapBroker::new().insert(
+            "/",
+            "text/html; charset=utf-8",
+            html.as_bytes().to_vec(),
+        ));
+        let dialogs = Arc::new(RecordingDialogs {
+            log: std::sync::Mutex::new(Vec::new()),
+        });
+        let noop_router = Arc::new(crate::commands::CommandRoutes {
+            commands: Arc::new(crate::commands::Commands::default()),
+            control: None,
+            version: None,
+            notifier: Arc::new(std::sync::OnceLock::new()),
+            taskbar: Arc::new(std::sync::OnceLock::new()),
+            autostart: crate::autostart::Autostart::new("ceri.test", "Ceri Test"),
+            shortcuts: crate::shortcut::GlobalShortcuts::default(),
+            opened_urls: Arc::new(std::sync::Mutex::new(Vec::new())),
+        });
+        let cmd_bridge = Arc::new(CommandBridge::new(noop_router, Capabilities::default()));
+
+        let mut config = test_worker_config(Size {
+            width: 320.0,
+            height: 200.0,
+        });
+        config.window_label = "modal-win".to_string();
+
+        let mut renderer = SandboxedRenderer::spawn_with_bridges(
+            config,
+            broker,
+            RendererBridges {
+                commands: Some(cmd_bridge),
+                dialogs: Some(dialogs.clone()),
+            },
+        )
+        .expect("spawn with dialog and command bridges");
+
+        let nav = renderer
+            .navigate("https://app.ceri.invalid/")
+            .expect("navigate");
+        assert!(nav.ok);
+
+        let recorded = dialogs.log.lock().expect("dialog log").clone();
+        assert_eq!(
+            recorded,
+            vec![
+                "alert:modal-win:DialogHost:hello",
+                "confirm:modal-win:DialogHost:proceed?",
+                "confirm:modal-win:DialogHost:cancel?",
+                "prompt:modal-win:DialogHost:name?:def",
+                "prompt:modal-win:DialogHost:dismiss?:x",
+            ]
+        );
+        let tree = renderer
+            .accessibility_tree()
+            .expect("a11y tree")
+            .expect("tree present");
+        assert!(tree.contains_text("true|false|reply-def|null"), "{tree:?}");
+
+        // focus -> blur transition must blur active element inside worker
+        assert!(renderer.is_focused());
+        renderer.set_focused(false).expect("blur window");
+        assert!(!renderer.is_focused());
+        let after_blur = renderer
+            .accessibility_tree()
+            .expect("a11y after blur")
+            .expect("tree");
+        assert!(after_blur.contains_text("|blurred"), "{after_blur:?}");
+        renderer.set_focused(true).expect("refocus window");
+        assert!(renderer.is_focused());
+
+        // resize + scale change invalidates delta base and produces clean scaled full frame
+        assert!(renderer.resize(0.0, 100.0, 1.0).is_err());
+        renderer.resize(200.0, 120.0, 2.0).expect("resize");
+        assert_eq!(
+            renderer.viewport(),
+            Size {
+                width: 200.0,
+                height: 120.0
+            }
+        );
+        assert!((renderer.scale() - 2.0).abs() < f32::EPSILON);
+
+        let base_full_wire = {
+            let full = renderer
+                .render_cached()
+                .expect("render full after resize")
+                .expect("full frame");
+            assert!(full.full_frame);
+            assert_eq!((full.width, full.height), (400, 240));
+            renderer.last_frame_wire_bytes()
+        };
+
+        // high-throughput incremental updates use delta frames with bounded staging memory
+        let frame_bytes = 400 * 240 * 4;
+        for i in 1..=24u32 {
+            let ack = renderer
+                .emit_event_json("tick", &serde_json::json!({ "i": i }))
+                .expect("emit tick");
+            assert!(ack.error.is_none());
+            let frame = renderer
+                .render_cached()
+                .expect("render delta")
+                .expect("delta frame");
+            assert!(!frame.full_frame, "frame {i} should be delta");
+            assert_eq!((frame.width, frame.height), (400, 240));
+            assert!(
+                renderer.last_frame_wire_bytes() * 4 < base_full_wire,
+                "delta frame {i} wire bytes ({}) should stay small vs full ({base_full_wire})",
+                renderer.last_frame_wire_bytes()
+            );
+        }
+        let stats = renderer.frame_stats();
+        assert_eq!(stats.full_frames, 1);
+        assert_eq!(stats.delta_frames, 24);
+        assert!(
+            renderer.rx_buffer_capacity() <= frame_bytes.max(MIN_STAGING_KEEP_BYTES) * 2,
+            "rx staging buffer capacity ({}) must remain bounded",
+            renderer.rx_buffer_capacity()
+        );
+    }
+
+    #[test]
+    fn sandboxed_renderer_pool_manages_multiple_windows_focus_broadcast_and_isolated_crashes() {
+        let editor_html = r#"<!doctype html><title>Editor</title>
+            <body>
+                <input id="ed" type="text" value="doc">
+                <p id="status">ed-init</p>
+                <script>
+                    const ed = document.getElementById("ed");
+                    const status = document.getElementById("status");
+                    ed.focus();
+                    ed.addEventListener("blur", () => { status.textContent = "ed-blurred"; });
+                    window.ceri.listen("trigger-bcast", (ev) => {
+                        window.ceri.emit("window:broadcast", {
+                            event: "doc-saved",
+                            payload: { rev: ev.payload.rev },
+                        });
+                    });
+                </script>
+            </body>"#;
+        let inspector_html = r#"<!doctype html><title>Inspector</title>
+            <body>
+                <p id="status">insp-init</p>
+                <script>
+                    const status = document.getElementById("status");
+                    window.ceri.listen("doc-saved", (ev) => {
+                        status.textContent = "saw-rev-" + ev.payload.rev;
+                    });
+                    window.ceri.listen("global-ping", (ev) => {
+                        status.textContent += "|" + ev.payload.tag;
+                    });
+                </script>
+            </body>"#;
+
+        let make_bridge = || {
+            let routes = Arc::new(crate::commands::CommandRoutes {
+                commands: Arc::new(crate::commands::Commands::default()),
+                control: None,
+                version: None,
+                notifier: Arc::new(std::sync::OnceLock::new()),
+                taskbar: Arc::new(std::sync::OnceLock::new()),
+                autostart: crate::autostart::Autostart::new("ceri.test", "Ceri Test"),
+                shortcuts: crate::shortcut::GlobalShortcuts::default(),
+                opened_urls: Arc::new(std::sync::Mutex::new(Vec::new())),
+            });
+            Arc::new(CommandBridge::new(routes, Capabilities::default()))
+        };
+
+        let mut pool = SandboxedRendererPool::with_max_windows(2);
+        let mut cfg_editor = test_worker_config(Size {
+            width: 240.0,
+            height: 160.0,
+        });
+        cfg_editor.window_label = "editor".to_string();
+        cfg_editor.max_restarts = 0;
+
+        let mut cfg_inspector = test_worker_config(Size {
+            width: 240.0,
+            height: 160.0,
+        });
+        cfg_inspector.window_label = "inspector".to_string();
+        cfg_inspector.focused = false;
+
+        let editor_broker = Arc::new(MapBroker::new().insert(
+            "/",
+            "text/html; charset=utf-8",
+            editor_html.as_bytes().to_vec(),
+        ));
+        let inspector_broker = Arc::new(MapBroker::new().insert(
+            "/",
+            "text/html; charset=utf-8",
+            inspector_html.as_bytes().to_vec(),
+        ));
+
+        pool.open_window(
+            cfg_editor.clone(),
+            editor_broker.clone(),
+            RendererBridges {
+                commands: Some(make_bridge()),
+                dialogs: None,
+            },
+        )
+        .expect("open editor");
+        pool.open_window(
+            cfg_inspector.clone(),
+            inspector_broker.clone(),
+            RendererBridges {
+                commands: Some(make_bridge()),
+                dialogs: None,
+            },
+        )
+        .expect("open inspector");
+
+        assert_eq!(pool.len(), 2);
+        assert_eq!(
+            pool.labels(),
+            vec!["editor".to_string(), "inspector".to_string()]
+        );
+        assert_eq!(pool.focused_window(), Some("editor"));
+
+        // duplicate label and pool capacity limit are rejected cleanly
+        assert!(
+            pool.open_window(cfg_editor, editor_broker, RendererBridges::default())
+                .is_err()
+        );
+        let mut cfg_third = cfg_inspector;
+        cfg_third.window_label = "third".to_string();
+        assert!(
+            pool.open_window(cfg_third, inspector_broker, RendererBridges::default())
+                .is_err()
+        );
+
+        pool.window_mut("editor")
+            .unwrap()
+            .navigate("https://app.ceri.invalid/")
+            .expect("nav editor");
+        pool.window_mut("inspector")
+            .unwrap()
+            .navigate("https://app.ceri.invalid/")
+            .expect("nav inspector");
+
+        // switching focus to inspector blurs editor's focused input
+        assert!(pool.focus_window("inspector").expect("focus inspector"));
+        assert_eq!(pool.focused_window(), Some("inspector"));
+        let ed_tree = pool
+            .window_mut("editor")
+            .unwrap()
+            .accessibility_tree()
+            .expect("editor tree")
+            .expect("tree");
+        assert!(ed_tree.contains_text("ed-blurred"), "{ed_tree:?}");
+
+        // cross-window broadcast relay from editor -> inspector
+        pool.emit_to("editor", "trigger-bcast", "{\"rev\":42}")
+            .expect("trigger broadcast");
+        let drained = pool.relay_broadcasts();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].window, "editor");
+        assert_eq!(drained[0].name, "window:broadcast");
+
+        let insp_tree = pool
+            .window_mut("inspector")
+            .unwrap()
+            .accessibility_tree()
+            .expect("inspector tree")
+            .expect("tree");
+        assert!(insp_tree.contains_text("saw-rev-42"), "{insp_tree:?}");
+
+        // kill editor worker: isolated crash enters recovery on editor while inspector stays alive
+        let inspector_pid = pool
+            .window("inspector")
+            .unwrap()
+            .pid()
+            .expect("inspector pid");
+        pool.window_mut("editor")
+            .unwrap()
+            .terminate_child()
+            .expect("kill editor");
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut saw_editor_crash = false;
+        while std::time::Instant::now() < deadline {
+            let crashes = pool.check_all_alive();
+            if crashes.iter().any(|(label, _)| label == "editor") {
+                saw_editor_crash = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(saw_editor_crash, "pool must detect editor crash");
+        assert!(pool.window("editor").unwrap().is_in_recovery());
+        assert!(!pool.window("inspector").unwrap().is_in_recovery());
+        assert_eq!(pool.window("inspector").unwrap().pid(), Some(inspector_pid));
+
+        // emit_all still reaches healthy inspector while crashed editor stays in recovery
+        let fanout = pool.emit_all("global-ping", "{\"tag\":\"still-alive\"}");
+        assert!(fanout["editor"].as_ref().unwrap().in_recovery_page);
+        assert!(!fanout["inspector"].as_ref().unwrap().in_recovery_page);
+        let insp_tree2 = pool
+            .window_mut("inspector")
+            .unwrap()
+            .accessibility_tree()
+            .expect("inspector tree 2")
+            .expect("tree");
+        assert!(
+            insp_tree2.contains_text("saw-rev-42|still-alive"),
+            "{insp_tree2:?}"
+        );
+
+        assert!(pool.close_window("editor"));
+        assert_eq!(pool.len(), 1);
+        pool.shutdown_all();
+        assert!(pool.is_empty());
     }
 }

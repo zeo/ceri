@@ -7,7 +7,7 @@ use crate::script::accept_key;
 use serde_json::{Value as Json, json};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -17,6 +17,7 @@ const MAX_MESSAGE: usize = 64 * 1024 * 1024;
 
 static SERVER: OnceLock<SocketAddr> = OnceLock::new();
 static TARGETS: Mutex<Vec<Target>> = Mutex::new(Vec::new());
+static BROWSERS: Mutex<Vec<Arc<BrowserState>>> = Mutex::new(Vec::new());
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 // every page belongs to the one context a ceri process has
 const CONTEXT_ID: &str = "CERI-DEFAULT-CONTEXT";
@@ -56,6 +57,12 @@ pub(crate) struct Registration {
 impl Drop for Registration {
     fn drop(&mut self) {
         lock(&TARGETS).retain(|target| target.id != self.id);
+        let subscribers: Vec<Arc<BrowserState>> = lock(&BROWSERS).clone();
+        for subscriber in subscribers {
+            if subscriber.discovering.load(Ordering::Acquire) {
+                subscriber.event("Target.targetDestroyed", json!({ "targetId": self.id }));
+            }
+        }
     }
 }
 
@@ -63,11 +70,32 @@ pub(crate) fn register(commands: SyncSender<EngineWorkerCommand>) -> Option<Regi
     SERVER.get()?;
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed).to_string();
     let page = Arc::new(Mutex::new(PageInfo::default()));
+    let created_info = json!({
+        "targetId": id,
+        "type": "page",
+        "title": "",
+        "url": "",
+        "attached": false,
+        "canAccessOpener": false,
+        "browserContextId": CONTEXT_ID,
+    });
     lock(&TARGETS).push(Target {
         id: id.clone(),
         page: page.clone(),
         commands,
     });
+    let subscribers: Vec<Arc<BrowserState>> = lock(&BROWSERS).clone();
+    for subscriber in subscribers {
+        if subscriber.discovering.load(Ordering::Acquire) {
+            subscriber.event(
+                "Target.targetCreated",
+                json!({ "targetInfo": created_info }),
+            );
+        }
+        if subscriber.auto_attach.load(Ordering::Acquire) && !subscriber.attached_to(&id) {
+            let _ = subscriber.attach(&id);
+        }
+    }
     Some(Registration { id, page })
 }
 
@@ -336,15 +364,28 @@ struct Attached {
     target: String,
     session: u64,
     commands: SyncSender<EngineWorkerCommand>,
+    active: bool,
 }
 
-struct BrowserConnection {
+struct BrowserState {
+    id: u64,
     writer: Arc<Mutex<TcpStream>>,
     attached: Arc<Mutex<Vec<Attached>>>,
-    discovering: bool,
+    discovering: AtomicBool,
+    auto_attach: AtomicBool,
 }
 
-impl BrowserConnection {
+struct BrowserSubscription {
+    id: u64,
+}
+
+impl Drop for BrowserSubscription {
+    fn drop(&mut self) {
+        lock(&BROWSERS).retain(|entry| entry.id != self.id);
+    }
+}
+
+impl BrowserState {
     fn write(&self, message: &Json) {
         let _ = write_frame(&mut lock(&self.writer), 0x1, message.to_string().as_bytes());
     }
@@ -356,7 +397,7 @@ impl BrowserConnection {
     fn attached_to(&self, target: &str) -> bool {
         lock(&self.attached)
             .iter()
-            .any(|held| held.target == target)
+            .any(|held| held.active && held.target == target)
     }
 
     fn target_info(&self, target: &Target) -> Json {
@@ -382,7 +423,14 @@ impl BrowserConnection {
     fn named(&self, name: &str) -> Option<(u64, SyncSender<EngineWorkerCommand>)> {
         lock(&self.attached)
             .iter()
-            .find(|held| held.name == name)
+            .find(|held| held.active && held.name == name)
+            .map(|held| (held.session, held.commands.clone()))
+    }
+
+    fn first_for_target(&self, target_id: &str) -> Option<(u64, SyncSender<EngineWorkerCommand>)> {
+        lock(&self.attached)
+            .iter()
+            .find(|held| held.active && held.target == target_id)
             .map(|held| (held.session, held.commands.clone()))
     }
 
@@ -406,6 +454,7 @@ impl BrowserConnection {
             target: id.to_string(),
             session,
             commands: commands.clone(),
+            active: true,
         });
         let (writer, attached) = (self.writer.clone(), self.attached.clone());
         let (forwarded, target) = (name.clone(), id.to_string());
@@ -442,14 +491,47 @@ impl BrowserConnection {
     }
 
     fn detach(&self, name: &str) -> bool {
-        let Some((session, commands)) = self.named(name) else {
-            return false;
+        let target = {
+            let mut attached = lock(&self.attached);
+            let Some(entry) = attached
+                .iter_mut()
+                .find(|held| held.active && held.name == name)
+            else {
+                return false;
+            };
+            entry.active = false;
+            (entry.session, entry.commands.clone())
         };
-        let _ = commands.send(EngineWorkerCommand::Inspector(Inbound::Detach { session }));
+        let _ = target
+            .1
+            .send(EngineWorkerCommand::Inspector(Inbound::Detach {
+                session: target.0,
+            }));
         true
     }
 
-    fn receive(&mut self, text: String) {
+    fn detach_target(&self, target_id: &str) -> bool {
+        let sessions: Vec<(u64, SyncSender<EngineWorkerCommand>)> = {
+            let mut attached = lock(&self.attached);
+            let mut found = Vec::new();
+            for entry in attached.iter_mut() {
+                if entry.active && entry.target == target_id {
+                    entry.active = false;
+                    found.push((entry.session, entry.commands.clone()));
+                }
+            }
+            found
+        };
+        if sessions.is_empty() {
+            return false;
+        }
+        for (session, commands) in sessions {
+            let _ = commands.send(EngineWorkerCommand::Inspector(Inbound::Detach { session }));
+        }
+        true
+    }
+
+    fn receive(&self, text: String) {
         let Ok(message) = serde_json::from_str::<Json>(&text) else {
             self.write(&json!({ "id": 0, "error": { "code": -32700, "message": "Message must be a valid JSON" } }));
             return;
@@ -483,7 +565,7 @@ impl BrowserConnection {
         });
     }
 
-    fn answer(&mut self, method: &str, params: &Json) -> Result<Json, (i64, String)> {
+    fn answer(&self, method: &str, params: &Json) -> Result<Json, (i64, String)> {
         let missing = || (-32602, "No target with given id found".to_string());
         let target_id = params["targetId"].as_str();
         match method {
@@ -496,9 +578,11 @@ impl BrowserConnection {
             })),
             // a page can't download, so there is nothing for the behavior to steer
             "Browser.setDownloadBehavior" => Ok(json!({})),
-            // turning it on attaches to the pages already open, as chromium does
+            // turning it on attaches to open pages now and to new pages as they register
             "Target.setAutoAttach" => {
-                if params["autoAttach"].as_bool() == Some(true) {
+                let enable = params["autoAttach"].as_bool() == Some(true);
+                self.auto_attach.store(enable, Ordering::Release);
+                if enable {
                     let ids: Vec<_> = lock(&TARGETS)
                         .iter()
                         .map(|target| target.id.clone())
@@ -511,12 +595,12 @@ impl BrowserConnection {
             }
             "Target.setDiscoverTargets" => {
                 let discover = params["discover"].as_bool() == Some(true);
-                if discover && !self.discovering {
+                let was = self.discovering.swap(discover, Ordering::AcqRel);
+                if discover && !was {
                     for info in self.infos() {
                         self.event("Target.targetCreated", json!({ "targetInfo": info }));
                     }
                 }
-                self.discovering = discover;
                 Ok(json!({}))
             }
             "Target.getTargets" => Ok(json!({ "targetInfos": self.infos() })),
@@ -536,14 +620,53 @@ impl BrowserConnection {
                     .map(|info| json!({ "targetInfo": info }))
                     .ok_or_else(missing),
             },
+            "Target.activateTarget" => match target_id {
+                Some(id) if lock(&TARGETS).iter().any(|target| target.id == id) => Ok(json!({})),
+                _ => Err(missing()),
+            },
             "Target.attachToTarget" => target_id
                 .and_then(|id| self.attach(id))
                 .map(|name| json!({ "sessionId": name }))
                 .ok_or_else(missing),
-            "Target.detachFromTarget" => match params["sessionId"].as_str() {
-                Some(name) if self.detach(name) => Ok(json!({})),
-                _ => Err((-32602, "No session with given id".to_string())),
-            },
+            "Target.detachFromTarget" => {
+                if let Some(name) = params["sessionId"].as_str() {
+                    if self.detach(name) {
+                        Ok(json!({}))
+                    } else {
+                        Err((-32602, "No session with given id".to_string()))
+                    }
+                } else if let Some(id) = target_id {
+                    if self.detach_target(id) {
+                        Ok(json!({}))
+                    } else {
+                        Err((-32602, "No session with given id".to_string()))
+                    }
+                } else {
+                    Err((-32602, "No session with given id".to_string()))
+                }
+            }
+            "Target.sendMessageToTarget" => {
+                let Some(payload) = params["message"].as_str() else {
+                    return Err((-32602, "Invalid parameters: message".to_string()));
+                };
+                let routed = params["sessionId"]
+                    .as_str()
+                    .and_then(|name| self.named(name))
+                    .or_else(|| target_id.and_then(|id| self.first_for_target(id)));
+                match routed {
+                    Some((session, commands))
+                        if commands
+                            .send(EngineWorkerCommand::Inspector(Inbound::Message {
+                                session,
+                                text: payload.to_string(),
+                            }))
+                            .is_ok() =>
+                    {
+                        Ok(json!({}))
+                    }
+                    _ => Err((-32001, "Session with given id not found.".to_string())),
+                }
+            }
             _ => Err((-32601, format!("'{method}' wasn't found"))),
         }
     }
@@ -556,17 +679,23 @@ fn serve_browser(
 ) -> io::Result<()> {
     accept_upgrade(&mut stream, key)?;
     let writer = Arc::new(Mutex::new(stream));
-    let mut connection = BrowserConnection {
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let connection = Arc::new(BrowserState {
+        id,
         writer: writer.clone(),
         attached: Arc::new(Mutex::new(Vec::new())),
-        discovering: false,
-    };
+        discovering: AtomicBool::new(false),
+        auto_attach: AtomicBool::new(false),
+    });
+    lock(&BROWSERS).push(connection.clone());
+    let _subscription = BrowserSubscription { id };
     let result = read_messages(&mut reader, &writer, |text| {
         connection.receive(text);
         true
     });
     let names: Vec<_> = lock(&connection.attached)
         .iter()
+        .filter(|held| held.active)
         .map(|held| held.name.clone())
         .collect();
     for name in names {
@@ -658,9 +787,27 @@ fn write_frame(stream: &mut TcpStream, opcode: u8, payload: &[u8]) -> io::Result
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::host::{EngineWorker, EngineWorkerEvent};
+    use crate::layout::Size;
+    use crate::navigation::{Browser, ResourceBundle};
+    use std::time::{Duration, Instant};
+
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn server_address() -> SocketAddr {
+        if let Some(&addr) = SERVER.get() {
+            return addr;
+        }
+        match serve_devtools(0) {
+            Ok(addr) => addr,
+            Err(_) => *SERVER.get().expect("devtools server should be initialized"),
+        }
+    }
 
     fn exchange(address: SocketAddr, request: &str) -> (TcpStream, String) {
         let mut stream = TcpStream::connect(address).expect("the server should accept");
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
         stream
             .write_all(request.as_bytes())
             .expect("the request should send");
@@ -697,9 +844,13 @@ mod tests {
         let mut frame = vec![0x81];
         match text.len() {
             length @ 0..126 => frame.push(0x80 | length as u8),
-            length => {
+            length @ 126..=0xffff => {
                 frame.push(0x80 | 126);
                 frame.extend_from_slice(&(length as u16).to_be_bytes());
+            }
+            length => {
+                frame.push(0x80 | 127);
+                frame.extend_from_slice(&(length as u64).to_be_bytes());
             }
         }
         frame.extend_from_slice(&mask);
@@ -714,17 +865,71 @@ mod tests {
     fn next_message(socket: &mut TcpStream) -> Json {
         let mut head = [0; 2];
         socket.read_exact(&mut head).unwrap();
-        let length = match head[1] {
+        let length = match head[1] & 0x7f {
             126 => {
                 let mut bytes = [0; 2];
                 socket.read_exact(&mut bytes).unwrap();
                 u16::from_be_bytes(bytes) as usize
+            }
+            127 => {
+                let mut bytes = [0; 8];
+                socket.read_exact(&mut bytes).unwrap();
+                u64::from_be_bytes(bytes) as usize
             }
             length => length as usize,
         };
         let mut body = vec![0; length];
         socket.read_exact(&mut body).unwrap();
         serde_json::from_slice(&body).expect("the server sends JSON")
+    }
+
+    fn recv_reply(socket: &mut TcpStream, id: u64, session: Option<&str>) -> Json {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let msg = next_message(socket);
+            let session_matches = match session {
+                Some(expected) => msg["sessionId"].as_str() == Some(expected),
+                None => msg.get("sessionId").is_none(),
+            };
+            if msg["id"].as_u64() == Some(id) && session_matches {
+                return msg;
+            }
+        }
+        panic!("timed out waiting for reply id={id} session={session:?}");
+    }
+
+    fn spawn_live_page(html: &str) -> EngineWorker {
+        let body = format!("<style>body {{ margin: 0 }}</style>{html}");
+        let mut worker = EngineWorker::spawn_live(
+            Size {
+                width: 400.0,
+                height: 300.0,
+            },
+            move || {
+                let mut resources = ResourceBundle::default();
+                resources
+                    .insert("/index.html", "text/html; charset=utf-8", body.into_bytes())
+                    .expect("page should be accepted");
+                Ok(Browser::new(resources))
+            },
+            Arc::new(|| {}),
+        )
+        .expect("live worker should start");
+        worker
+            .navigate("https://app.ceri.invalid/")
+            .expect("navigate should queue");
+        loop {
+            if matches!(worker.wait(), Ok(EngineWorkerEvent::Navigated { .. })) {
+                break;
+            }
+        }
+        worker.render().expect("initial render");
+        loop {
+            if matches!(worker.wait(), Ok(EngineWorkerEvent::Frame { .. })) {
+                break;
+            }
+        }
+        worker
     }
 
     fn upgrade(path: &str, origin: &str) -> String {
@@ -735,7 +940,8 @@ mod tests {
 
     #[test]
     fn serves_targets_and_sessions_to_loopback_clients_only() {
-        let address = serve_devtools(0).expect("devtools should serve");
+        let _guard = lock(&TEST_LOCK);
+        let address = server_address();
         assert!(devtools_serving());
         let (commands, inbound) = mpsc::sync_channel(4);
         let registration = register(commands).expect("a target should register");
@@ -871,5 +1077,461 @@ mod tests {
         drop(registration);
         let (_, list) = exchange(address, "GET /json HTTP/1.1\r\nHost: localhost\r\n\r\n");
         assert!(!list.contains(&format!("/devtools/page/{id}\"")), "{list}");
+    }
+
+    #[test]
+    fn accessibility_dom_runtime_await_and_input_fidelity_over_cdp() {
+        let _guard = lock(&TEST_LOCK);
+        let address = server_address();
+        let worker = spawn_live_page(
+            r#"<title>CDP Fidelity</title>
+            <h1 id="title">Dashboard</h1>
+            <button id="go" style="display:block;width:120px;height:36px;padding:4px;border:2px solid #000;margin:6px">Launch</button>
+            <input id="chk" type="checkbox" checked aria-label="Remember">
+            <input id="field" type="text" value="abc" aria-label="Query">
+            <p id="log"></p>
+            <script>
+                const log = document.getElementById("log");
+                const go = document.getElementById("go");
+                go.addEventListener("click", (e) => {
+                    log.textContent += `click:${e.detail}:${e.shiftKey?1:0};`;
+                });
+                go.addEventListener("dblclick", (e) => {
+                    log.textContent += `dbl:${e.detail};`;
+                });
+                go.addEventListener("mousemove", (e) => {
+                    log.textContent += `move:${e.buttons}:${e.altKey?1:0};`;
+                });
+                const field = document.getElementById("field");
+                field.addEventListener("keydown", (e) => {
+                    log.textContent += `key:${e.key}:${e.code}:${e.ctrlKey?1:0};`;
+                });
+            </script>"#,
+        );
+
+        let (_, list) = exchange(
+            address,
+            "GET /json/list HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        );
+        let body: Vec<Json> = serde_json::from_str(list.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let target_id = body
+            .iter()
+            .find(|entry| entry["title"] == "CDP Fidelity")
+            .expect("live page should appear in /json/list")["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let (mut socket, accepted) = exchange(address, &handshake(&target_id, ""));
+        assert!(accepted.starts_with("HTTP/1.1 101"), "{accepted}");
+
+        let call = |socket: &mut TcpStream, id: u64, method: &str, params: Json| -> Json {
+            send(
+                socket,
+                &json!({ "id": id, "method": method, "params": params }).to_string(),
+            );
+            recv_reply(socket, id, None)
+        };
+
+        assert!(call(&mut socket, 1, "Accessibility.enable", json!({}))["result"].is_object());
+        let full = call(&mut socket, 2, "Accessibility.getFullAXTree", json!({}));
+        let nodes = full["result"]["nodes"].as_array().expect("AX nodes array");
+        assert!(!nodes.is_empty());
+        assert_eq!(nodes[0]["role"]["value"], "RootWebArea");
+        assert_eq!(nodes[0]["name"]["value"], "CDP Fidelity");
+        assert!(nodes[0]["frameId"].is_string());
+
+        let shallow = call(
+            &mut socket,
+            3,
+            "Accessibility.getFullAXTree",
+            json!({ "depth": 0 }),
+        );
+        assert_eq!(shallow["result"]["nodes"].as_array().unwrap().len(), 1);
+
+        let root_node = call(&mut socket, 4, "Accessibility.getRootAXNode", json!({}));
+        let root_id = root_node["result"]["node"]["nodeId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(root_node["result"]["node"]["role"]["value"], "RootWebArea");
+
+        let children = call(
+            &mut socket,
+            5,
+            "Accessibility.getChildAXNodes",
+            json!({ "id": root_id }),
+        );
+        assert!(!children["result"]["nodes"].as_array().unwrap().is_empty());
+
+        let button_query = call(
+            &mut socket,
+            6,
+            "Accessibility.queryAXTree",
+            json!({ "role": "button", "accessibleName": "Launch" }),
+        );
+        let buttons = button_query["result"]["nodes"].as_array().unwrap();
+        assert_eq!(buttons.len(), 1, "{button_query}");
+        let button_ax_id = buttons[0]["nodeId"].as_str().unwrap().to_string();
+
+        let partial = call(
+            &mut socket,
+            7,
+            "Accessibility.getPartialAXTree",
+            json!({ "nodeId": button_ax_id, "fetchRelatives": true }),
+        );
+        assert!(
+            partial["result"]["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|n| n["nodeId"] == button_ax_id)
+        );
+
+        let heading_query = call(
+            &mut socket,
+            8,
+            "Accessibility.queryAXTree",
+            json!({ "role": "heading" }),
+        );
+        let headings = heading_query["result"]["nodes"].as_array().unwrap();
+        assert_eq!(headings.len(), 1);
+        assert!(
+            headings[0]["properties"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["name"] == "level" && p["value"]["value"] == 1)
+        );
+
+        let bad_frame = call(
+            &mut socket,
+            9,
+            "Accessibility.getFullAXTree",
+            json!({ "frameId": "missing-frame" }),
+        );
+        assert_eq!(bad_frame["error"]["code"], -32000);
+
+        let doc = call(&mut socket, 10, "DOM.getDocument", json!({ "depth": 1 }));
+        let doc_id = doc["result"]["root"]["nodeId"].as_u64().unwrap();
+        let found = call(
+            &mut socket,
+            11,
+            "DOM.querySelector",
+            json!({ "nodeId": doc_id, "selector": "#go" }),
+        );
+        let go_node_id = found["result"]["nodeId"].as_u64().unwrap();
+        assert!(go_node_id > 0);
+        let box_model = call(
+            &mut socket,
+            12,
+            "DOM.getBoxModel",
+            json!({ "nodeId": go_node_id }),
+        );
+        let model = &box_model["result"]["model"];
+        assert!(model["width"].as_i64().unwrap() >= 120, "{box_model}");
+        assert!(model["height"].as_i64().unwrap() >= 36, "{box_model}");
+        let border = model["border"].as_array().unwrap();
+        let click_x = (border[0].as_f64().unwrap() + border[2].as_f64().unwrap()) * 0.5;
+        let click_y = (border[1].as_f64().unwrap() + border[5].as_f64().unwrap()) * 0.5;
+
+        let immediate = call(
+            &mut socket,
+            13,
+            "Runtime.evaluate",
+            json!({ "expression": "Promise.resolve(21 * 2)", "awaitPromise": true }),
+        );
+        assert_eq!(immediate["result"]["result"]["value"], 42.0);
+
+        let delayed = call(
+            &mut socket,
+            14,
+            "Runtime.evaluate",
+            json!({
+                "expression": "new Promise(r => setTimeout(() => r({ ok: true, n: 9 }), 20))",
+                "awaitPromise": true,
+                "returnByValue": true,
+            }),
+        );
+        assert_eq!(
+            delayed["result"]["result"]["value"],
+            json!({ "ok": true, "n": 9 })
+        );
+
+        let rejected = call(
+            &mut socket,
+            15,
+            "Runtime.evaluate",
+            json!({ "expression": "Promise.reject(new Error('fail-async'))", "awaitPromise": true }),
+        );
+        assert!(rejected["result"]["exceptionDetails"].is_object());
+
+        // click count 0 on release suppresses synthetic click while buttons and modifiers propagate
+        call(
+            &mut socket,
+            16,
+            "Input.dispatchMouseEvent",
+            json!({ "type": "mouseMoved", "x": click_x, "y": click_y, "buttons": 1, "modifiers": 1 }),
+        );
+        call(
+            &mut socket,
+            17,
+            "Input.dispatchMouseEvent",
+            json!({ "type": "mousePressed", "x": click_x, "y": click_y, "button": "left", "clickCount": 2, "modifiers": 8 }),
+        );
+        call(
+            &mut socket,
+            18,
+            "Input.dispatchMouseEvent",
+            json!({ "type": "mouseReleased", "x": click_x, "y": click_y, "button": "left", "clickCount": 2, "modifiers": 8 }),
+        );
+        call(
+            &mut socket,
+            19,
+            "Input.dispatchMouseEvent",
+            json!({ "type": "mousePressed", "x": click_x, "y": click_y, "button": "left", "clickCount": 1 }),
+        );
+        call(
+            &mut socket,
+            20,
+            "Input.dispatchMouseEvent",
+            json!({ "type": "mouseReleased", "x": click_x, "y": click_y, "button": "left", "clickCount": 0 }),
+        );
+
+        // virtual key fallback resolves enter and ctrl+a must not insert stray text
+        call(
+            &mut socket,
+            21,
+            "Runtime.evaluate",
+            json!({ "expression": "document.getElementById('field').focus()" }),
+        );
+        call(
+            &mut socket,
+            22,
+            "Input.dispatchKeyEvent",
+            json!({ "type": "keyDown", "windowsVirtualKeyCode": 13 }),
+        );
+        call(
+            &mut socket,
+            23,
+            "Input.dispatchKeyEvent",
+            json!({ "type": "keyDown", "key": "a", "code": "KeyA", "text": "a", "modifiers": 2 }),
+        );
+
+        let inspect = call(
+            &mut socket,
+            24,
+            "Runtime.evaluate",
+            json!({
+                "expression": "({ log: document.getElementById('log').textContent, val: document.getElementById('field').value })",
+                "returnByValue": true,
+            }),
+        );
+        let value = &inspect["result"]["result"]["value"];
+        let log_text = value["log"].as_str().unwrap();
+        assert!(log_text.contains("move:1:1;"), "{log_text}");
+        assert!(log_text.contains("click:2:1;dbl:2;"), "{log_text}");
+        assert!(
+            !log_text.contains("click:1:"),
+            "clickCount:0 must suppress click: {log_text}"
+        );
+        assert!(log_text.contains("key:Enter:Enter:0;"), "{log_text}");
+        assert!(log_text.contains("key:a:KeyA:1;"), "{log_text}");
+        assert_eq!(value["val"], "abc", "ctrl+a must not insert 'a'");
+
+        let _ = socket.write_all(&[0x88, 0x80, 0, 0, 0, 0]);
+        worker.shutdown();
+    }
+
+    #[test]
+    fn multi_target_session_isolation_discovery_and_auto_attach() {
+        let _guard = lock(&TEST_LOCK);
+        let address = server_address();
+        let (mut browser_sock, accepted) = exchange(address, &upgrade(browser_path(), ""));
+        assert!(accepted.starts_with("HTTP/1.1 101"), "{accepted}");
+
+        // enable live discovery and live auto-attach before spawning targets
+        send(
+            &mut browser_sock,
+            &json!({ "id": 1, "method": "Target.setDiscoverTargets", "params": { "discover": true } })
+                .to_string(),
+        );
+        assert!(recv_reply(&mut browser_sock, 1, None)["result"].is_object());
+        send(
+            &mut browser_sock,
+            &json!({ "id": 2, "method": "Target.setAutoAttach", "params": { "autoAttach": true, "flatten": true } })
+                .to_string(),
+        );
+        assert!(recv_reply(&mut browser_sock, 2, None)["result"].is_object());
+
+        let worker_a = spawn_live_page("<title>Target Alpha</title><button>AlphaBtn</button>");
+        let worker_b = spawn_live_page("<title>Target Beta</title><button>BetaBtn</button>");
+
+        let (_, list) = exchange(
+            address,
+            "GET /json/list HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        let listed: Vec<Json> =
+            serde_json::from_str(list.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let id_a = listed
+            .iter()
+            .find(|t| t["title"] == "Target Alpha")
+            .expect("alpha target listed")["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let id_b = listed
+            .iter()
+            .find(|t| t["title"] == "Target Beta")
+            .expect("beta target listed")["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // collect live creation and auto-attach events for both dynamically spawned targets
+        let mut created_a = false;
+        let mut created_b = false;
+        let mut session_a: Option<String> = None;
+        let mut session_b: Option<String> = None;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline
+            && !(created_a && created_b && session_a.is_some() && session_b.is_some())
+        {
+            let msg = next_message(&mut browser_sock);
+            match msg["method"].as_str() {
+                Some("Target.targetCreated") => {
+                    let tid = msg["params"]["targetInfo"]["targetId"].as_str();
+                    if tid == Some(id_a.as_str()) {
+                        created_a = true;
+                    } else if tid == Some(id_b.as_str()) {
+                        created_b = true;
+                    }
+                }
+                Some("Target.attachedToTarget") => {
+                    let tid = msg["params"]["targetInfo"]["targetId"].as_str();
+                    let sid = msg["params"]["sessionId"].as_str().map(str::to_string);
+                    if tid == Some(id_a.as_str()) {
+                        session_a = sid;
+                    } else if tid == Some(id_b.as_str()) {
+                        session_b = sid;
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            created_a && created_b,
+            "both targets should fire targetCreated"
+        );
+        let session_a = session_a.expect("alpha should auto-attach");
+        let session_b = session_b.expect("beta should auto-attach");
+        assert_ne!(session_a, session_b);
+
+        // open a second isolated session on target_a
+        send(
+            &mut browser_sock,
+            &json!({ "id": 3, "method": "Target.attachToTarget", "params": { "targetId": id_a, "flatten": true } })
+                .to_string(),
+        );
+        let session_a2 = recv_reply(&mut browser_sock, 3, None)["result"]["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_ne!(session_a2, session_a);
+
+        // cross-session evaluation and accessibility queries remain strictly isolated
+        send(
+            &mut browser_sock,
+            &json!({ "id": 10, "sessionId": session_a, "method": "Runtime.evaluate", "params": { "expression": "document.title" } })
+                .to_string(),
+        );
+        send(
+            &mut browser_sock,
+            &json!({ "id": 10, "sessionId": session_b, "method": "Runtime.evaluate", "params": { "expression": "document.title" } })
+                .to_string(),
+        );
+        let mut got_a = None;
+        let mut got_b = None;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && (got_a.is_none() || got_b.is_none()) {
+            let msg = next_message(&mut browser_sock);
+            if msg["id"].as_u64() == Some(10) {
+                if msg["sessionId"] == session_a {
+                    got_a = msg["result"]["result"]["value"]
+                        .as_str()
+                        .map(str::to_string);
+                } else if msg["sessionId"] == session_b {
+                    got_b = msg["result"]["result"]["value"]
+                        .as_str()
+                        .map(str::to_string);
+                }
+            }
+        }
+        assert_eq!(got_a.as_deref(), Some("Target Alpha"));
+        assert_eq!(got_b.as_deref(), Some("Target Beta"));
+
+        // detaching session_a must reject subsequent calls on session_a while leaving session_a2 and session_b alive
+        send(
+            &mut browser_sock,
+            &json!({ "id": 11, "method": "Target.detachFromTarget", "params": { "sessionId": session_a } })
+                .to_string(),
+        );
+        assert!(recv_reply(&mut browser_sock, 11, None)["result"].is_object());
+        send(
+            &mut browser_sock,
+            &json!({ "id": 12, "sessionId": session_a, "method": "Runtime.evaluate", "params": { "expression": "1" } })
+                .to_string(),
+        );
+        assert_eq!(
+            recv_reply(&mut browser_sock, 12, Some(&session_a))["error"]["code"],
+            -32001
+        );
+
+        send(
+            &mut browser_sock,
+            &json!({ "id": 13, "sessionId": session_a2, "method": "Accessibility.queryAXTree", "params": { "role": "button" } })
+                .to_string(),
+        );
+        let ax_a2 = recv_reply(&mut browser_sock, 13, Some(&session_a2));
+        assert_eq!(ax_a2["result"]["nodes"][0]["name"]["value"], "AlphaBtn");
+
+        // shutting down target_a emits target destroyed while target_b stays responsive
+        worker_a.shutdown();
+        let mut destroyed_a = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !destroyed_a {
+            let msg = next_message(&mut browser_sock);
+            if msg["method"] == "Target.targetDestroyed"
+                && msg["params"]["targetId"].as_str() == Some(id_a.as_str())
+            {
+                destroyed_a = true;
+            }
+        }
+        assert!(destroyed_a, "closing target_a must emit targetDestroyed");
+
+        send(
+            &mut browser_sock,
+            &json!({ "id": 14, "sessionId": session_b, "method": "Accessibility.queryAXTree", "params": { "role": "button" } })
+                .to_string(),
+        );
+        let ax_b = recv_reply(&mut browser_sock, 14, Some(&session_b));
+        assert_eq!(ax_b["result"]["nodes"][0]["name"]["value"], "BetaBtn");
+
+        // disable discovery and auto-attach before closing so later tests observe clean state
+        send(
+            &mut browser_sock,
+            &json!({ "id": 15, "method": "Target.setAutoAttach", "params": { "autoAttach": false } })
+                .to_string(),
+        );
+        assert!(recv_reply(&mut browser_sock, 15, None)["result"].is_object());
+        send(
+            &mut browser_sock,
+            &json!({ "id": 16, "method": "Target.setDiscoverTargets", "params": { "discover": false } })
+                .to_string(),
+        );
+        assert!(recv_reply(&mut browser_sock, 16, None)["result"].is_object());
+
+        let _ = browser_sock.write_all(&[0x88, 0x80, 0, 0, 0, 0]);
+        worker_b.shutdown();
     }
 }

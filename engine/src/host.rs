@@ -40,6 +40,15 @@ fn button_index(button: PointerButton) -> i16 {
     }
 }
 
+// w3c mouse event buttons bit for a host button
+fn button_mask(button: PointerButton) -> u8 {
+    match button {
+        PointerButton::Primary => 1,
+        PointerButton::Secondary => 2,
+        PointerButton::Auxiliary => 4,
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum InputEvent {
     Resize(Size),
@@ -190,6 +199,8 @@ pub struct EngineHost {
     planes: bool,
     // in-flight discrete wheel scroll easing toward its target offset
     smooth_scroll: Option<SmoothScroll>,
+    // bitmask matching w3c mouse event buttons (1=primary, 2=secondary, 4=auxiliary)
+    pointer_buttons: u8,
 }
 
 #[derive(Clone, Copy)]
@@ -1015,6 +1026,7 @@ impl EngineHost {
             drag_press: None,
             planes: false,
             smooth_scroll: None,
+            pointer_buttons: 0,
         }
     }
 
@@ -1228,6 +1240,7 @@ impl EngineHost {
             InputEvent::PointerDown { x, y, button } => {
                 self.smooth_scroll = None;
                 self.region_press = false;
+                self.pointer_buttons |= button_mask(button);
                 self.browser.set_pointer_button(button_index(button), true);
                 let dispatched = self
                     .browser
@@ -1269,6 +1282,7 @@ impl EngineHost {
                 }
             }
             InputEvent::PointerUp { x, y, button } => {
+                self.pointer_buttons &= !button_mask(button);
                 self.browser.set_pointer_button(button_index(button), false);
                 if button == PointerButton::Primary {
                     self.drag_press = None;

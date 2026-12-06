@@ -1,0 +1,1914 @@
+// macos nsaccessibility projection, notification diffing, and objective-c runtime bridge
+
+use ceri_engine::{
+    A11yNode, AccessibilityAction, AccessibilitySnapshot, SharedAccessibility, Toggle,
+    WindowAccessibility,
+};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+
+pub const AX_WEB_AREA: &str = "AXWebArea";
+pub const AX_BUTTON: &str = "AXButton";
+pub const AX_LINK: &str = "AXLink";
+pub const AX_HEADING: &str = "AXHeading";
+pub const AX_STATIC_TEXT: &str = "AXStaticText";
+pub const AX_TEXT_FIELD: &str = "AXTextField";
+pub const AX_CHECK_BOX: &str = "AXCheckBox";
+pub const AX_RADIO_BUTTON: &str = "AXRadioButton";
+pub const AX_SLIDER: &str = "AXSlider";
+pub const AX_INCREMENTOR: &str = "AXIncrementor";
+pub const AX_POP_UP_BUTTON: &str = "AXPopUpButton";
+pub const AX_LIST: &str = "AXList";
+pub const AX_MENU_ITEM: &str = "AXMenuItem";
+pub const AX_IMAGE: &str = "AXImage";
+pub const AX_GROUP: &str = "AXGroup";
+pub const AX_TABLE: &str = "AXTable";
+pub const AX_ROW: &str = "AXRow";
+pub const AX_CELL: &str = "AXCell";
+pub const AX_TAB_GROUP: &str = "AXTabGroup";
+pub const AX_PROGRESS_INDICATOR: &str = "AXProgressIndicator";
+pub const AX_TOOLBAR: &str = "AXToolbar";
+pub const AX_MENU: &str = "AXMenu";
+pub const AX_SPLITTER: &str = "AXSplitter";
+pub const AX_OUTLINE: &str = "AXOutline";
+pub const AX_HELP_TAG: &str = "AXHelpTag";
+
+pub const AX_SECURE_TEXT_FIELD: &str = "AXSecureTextField";
+pub const AX_SEARCH_FIELD: &str = "AXSearchField";
+pub const AX_SWITCH: &str = "AXSwitch";
+pub const AX_CONTENT_LIST: &str = "AXContentList";
+pub const AX_TAB_BUTTON: &str = "AXTabButton";
+pub const AX_TAB_PANEL: &str = "AXTabPanel";
+pub const AX_APPLICATION_DIALOG: &str = "AXApplicationDialog";
+pub const AX_APPLICATION_ALERT: &str = "AXApplicationAlert";
+pub const AX_LANDMARK_NAVIGATION: &str = "AXLandmarkNavigation";
+pub const AX_LANDMARK_MAIN: &str = "AXLandmarkMain";
+pub const AX_LANDMARK_BANNER: &str = "AXLandmarkBanner";
+pub const AX_LANDMARK_CONTENT_INFO: &str = "AXLandmarkContentInfo";
+pub const AX_LANDMARK_COMPLEMENTARY: &str = "AXLandmarkComplementary";
+pub const AX_LANDMARK_SEARCH: &str = "AXLandmarkSearch";
+pub const AX_LANDMARK_REGION: &str = "AXLandmarkRegion";
+pub const AX_LANDMARK_FORM: &str = "AXLandmarkForm";
+pub const AX_DOCUMENT_ARTICLE: &str = "AXDocumentArticle";
+
+pub const AX_PRESS_ACTION: &str = "AXPress";
+pub const AX_CONFIRM_ACTION: &str = "AXConfirm";
+pub const AX_SHOW_MENU_ACTION: &str = "AXShowMenu";
+
+pub const AX_FOCUSED_UI_ELEMENT_CHANGED: &str = "AXFocusedUIElementChanged";
+pub const AX_VALUE_CHANGED: &str = "AXValueChanged";
+pub const AX_TITLE_CHANGED: &str = "AXTitleChanged";
+pub const AX_LAYOUT_CHANGED: &str = "AXLayoutChanged";
+pub const AX_UI_ELEMENT_DESTROYED: &str = "AXUIElementDestroyed";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RoleMapping {
+    pub role: &'static str,
+    pub subrole: Option<&'static str>,
+}
+
+pub fn map_role(role: &str, is_root: bool, password: bool) -> RoleMapping {
+    if is_root {
+        return RoleMapping {
+            role: AX_WEB_AREA,
+            subrole: None,
+        };
+    }
+    if password {
+        return RoleMapping {
+            role: AX_TEXT_FIELD,
+            subrole: Some(AX_SECURE_TEXT_FIELD),
+        };
+    }
+    match role {
+        "document" | "webarea" => RoleMapping {
+            role: AX_WEB_AREA,
+            subrole: None,
+        },
+        "button" => RoleMapping {
+            role: AX_BUTTON,
+            subrole: None,
+        },
+        "link" => RoleMapping {
+            role: AX_LINK,
+            subrole: None,
+        },
+        "heading" => RoleMapping {
+            role: AX_HEADING,
+            subrole: None,
+        },
+        "text" | "static" | "label" => RoleMapping {
+            role: AX_STATIC_TEXT,
+            subrole: None,
+        },
+        "textbox" => RoleMapping {
+            role: AX_TEXT_FIELD,
+            subrole: None,
+        },
+        "searchbox" => RoleMapping {
+            role: AX_TEXT_FIELD,
+            subrole: Some(AX_SEARCH_FIELD),
+        },
+        "checkbox" => RoleMapping {
+            role: AX_CHECK_BOX,
+            subrole: None,
+        },
+        "switch" => RoleMapping {
+            role: AX_CHECK_BOX,
+            subrole: Some(AX_SWITCH),
+        },
+        "radio" => RoleMapping {
+            role: AX_RADIO_BUTTON,
+            subrole: None,
+        },
+        "slider" => RoleMapping {
+            role: AX_SLIDER,
+            subrole: None,
+        },
+        "spinbutton" => RoleMapping {
+            role: AX_INCREMENTOR,
+            subrole: None,
+        },
+        "combobox" => RoleMapping {
+            role: AX_POP_UP_BUTTON,
+            subrole: None,
+        },
+        "listbox" => RoleMapping {
+            role: AX_LIST,
+            subrole: None,
+        },
+        "option" | "menuitem" | "menuitemcheckbox" | "menuitemradio" => RoleMapping {
+            role: AX_MENU_ITEM,
+            subrole: None,
+        },
+        "img" | "image" => RoleMapping {
+            role: AX_IMAGE,
+            subrole: None,
+        },
+        "list" => RoleMapping {
+            role: AX_LIST,
+            subrole: Some(AX_CONTENT_LIST),
+        },
+        "table" => RoleMapping {
+            role: AX_TABLE,
+            subrole: None,
+        },
+        "row" => RoleMapping {
+            role: AX_ROW,
+            subrole: None,
+        },
+        "cell" | "gridcell" | "columnheader" | "rowheader" => RoleMapping {
+            role: AX_CELL,
+            subrole: None,
+        },
+        "tab" => RoleMapping {
+            role: AX_RADIO_BUTTON,
+            subrole: Some(AX_TAB_BUTTON),
+        },
+        "tablist" => RoleMapping {
+            role: AX_TAB_GROUP,
+            subrole: None,
+        },
+        "tabpanel" => RoleMapping {
+            role: AX_GROUP,
+            subrole: Some(AX_TAB_PANEL),
+        },
+        "dialog" | "alertdialog" => RoleMapping {
+            role: AX_GROUP,
+            subrole: Some(AX_APPLICATION_DIALOG),
+        },
+        "alert" => RoleMapping {
+            role: AX_GROUP,
+            subrole: Some(AX_APPLICATION_ALERT),
+        },
+        "navigation" => RoleMapping {
+            role: AX_GROUP,
+            subrole: Some(AX_LANDMARK_NAVIGATION),
+        },
+        "main" => RoleMapping {
+            role: AX_GROUP,
+            subrole: Some(AX_LANDMARK_MAIN),
+        },
+        "banner" => RoleMapping {
+            role: AX_GROUP,
+            subrole: Some(AX_LANDMARK_BANNER),
+        },
+        "contentinfo" => RoleMapping {
+            role: AX_GROUP,
+            subrole: Some(AX_LANDMARK_CONTENT_INFO),
+        },
+        "complementary" => RoleMapping {
+            role: AX_GROUP,
+            subrole: Some(AX_LANDMARK_COMPLEMENTARY),
+        },
+        "search" => RoleMapping {
+            role: AX_GROUP,
+            subrole: Some(AX_LANDMARK_SEARCH),
+        },
+        "region" => RoleMapping {
+            role: AX_GROUP,
+            subrole: Some(AX_LANDMARK_REGION),
+        },
+        "form" => RoleMapping {
+            role: AX_GROUP,
+            subrole: Some(AX_LANDMARK_FORM),
+        },
+        "article" => RoleMapping {
+            role: AX_GROUP,
+            subrole: Some(AX_DOCUMENT_ARTICLE),
+        },
+        "progressbar" | "meter" => RoleMapping {
+            role: AX_PROGRESS_INDICATOR,
+            subrole: None,
+        },
+        "toolbar" => RoleMapping {
+            role: AX_TOOLBAR,
+            subrole: None,
+        },
+        "menu" | "menubar" => RoleMapping {
+            role: AX_MENU,
+            subrole: None,
+        },
+        "separator" => RoleMapping {
+            role: AX_SPLITTER,
+            subrole: None,
+        },
+        "tree" => RoleMapping {
+            role: AX_OUTLINE,
+            subrole: None,
+        },
+        "tooltip" => RoleMapping {
+            role: AX_HELP_TAG,
+            subrole: None,
+        },
+        _ => RoleMapping {
+            role: AX_GROUP,
+            subrole: None,
+        },
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AxAction {
+    Press,
+    Confirm,
+    ShowMenu,
+}
+
+impl AxAction {
+    pub fn as_ns_name(self) -> &'static str {
+        match self {
+            Self::Press => AX_PRESS_ACTION,
+            Self::Confirm => AX_CONFIRM_ACTION,
+            Self::ShowMenu => AX_SHOW_MENU_ACTION,
+        }
+    }
+
+    pub fn from_ns_name(name: &str) -> Option<Self> {
+        match name {
+            AX_PRESS_ACTION => Some(Self::Press),
+            AX_CONFIRM_ACTION => Some(Self::Confirm),
+            AX_SHOW_MENU_ACTION => Some(Self::ShowMenu),
+            _ => None,
+        }
+    }
+}
+
+pub fn supported_actions(node: &A11yNode) -> Vec<AxAction> {
+    if node.disabled {
+        return Vec::new();
+    }
+    match node.role.as_str() {
+        "button" | "link" | "checkbox" | "switch" | "radio" | "tab" | "menuitem"
+        | "menuitemcheckbox" | "menuitemradio" | "option" => vec![AxAction::Press],
+        "combobox" => vec![AxAction::Press, AxAction::ShowMenu],
+        "textbox" | "searchbox" | "spinbutton" => vec![AxAction::Confirm],
+        _ if node.toggle.is_some() => vec![AxAction::Press],
+        _ => Vec::new(),
+    }
+}
+
+pub fn action_to_engine(action: AxAction, node: &A11yNode) -> Option<AccessibilityAction> {
+    if node.disabled {
+        return None;
+    }
+    let raw_id = node.node.raw();
+    match action {
+        AxAction::Press => {
+            if node.toggle.is_some()
+                || matches!(node.role.as_str(), "checkbox" | "switch" | "radio")
+            {
+                Some(AccessibilityAction::Toggle(raw_id))
+            } else if supported_actions(node).contains(&AxAction::Press) {
+                Some(AccessibilityAction::Invoke(raw_id))
+            } else {
+                None
+            }
+        }
+        AxAction::Confirm => supported_actions(node)
+            .contains(&AxAction::Confirm)
+            .then_some(AccessibilityAction::Invoke(raw_id)),
+        AxAction::ShowMenu => supported_actions(node)
+            .contains(&AxAction::ShowMenu)
+            .then_some(AccessibilityAction::Invoke(raw_id)),
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AxPoint {
+    pub x: f64,
+    pub y: f64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AxRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl AxRect {
+    pub fn contains(self, point: AxPoint) -> bool {
+        self.width > 0.0
+            && self.height > 0.0
+            && point.x >= self.x
+            && point.x < self.x + self.width
+            && point.y >= self.y
+            && point.y < self.y + self.height
+    }
+}
+
+// physical window origin/size from winit paired with the primary display height in appkit points
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScreenMetrics {
+    pub window_origin_x: f64,
+    pub window_origin_y: f64,
+    pub window_width: f64,
+    pub window_height: f64,
+    pub scale: f64,
+    pub primary_screen_height: f64,
+}
+
+impl Default for ScreenMetrics {
+    fn default() -> Self {
+        Self {
+            window_origin_x: 0.0,
+            window_origin_y: 0.0,
+            window_width: 800.0,
+            window_height: 600.0,
+            scale: 1.0,
+            primary_screen_height: 900.0,
+        }
+    }
+}
+
+impl ScreenMetrics {
+    fn safe_scale(self) -> f64 {
+        if self.scale.is_finite() && self.scale > 0.0 {
+            self.scale
+        } else {
+            1.0
+        }
+    }
+}
+
+// appkit screen coordinates place (0, 0) at the bottom-left of the primary display while engine
+// bounds are css pixels from the viewport top-left
+pub fn viewport_to_appkit_rect(bounds: [f32; 4], metrics: ScreenMetrics) -> AxRect {
+    let scale = metrics.safe_scale();
+    let origin_x = metrics.window_origin_x / scale;
+    let origin_y = metrics.window_origin_y / scale;
+    let x = origin_x + f64::from(bounds[0]);
+    let top_from_screen_top = origin_y + f64::from(bounds[1]);
+    let width = f64::from(bounds[2]).max(0.0);
+    let height = f64::from(bounds[3]).max(0.0);
+    let y = metrics.primary_screen_height - (top_from_screen_top + height);
+    AxRect {
+        x,
+        y,
+        width,
+        height,
+    }
+}
+
+pub fn appkit_point_to_viewport(point: AxPoint, metrics: ScreenMetrics) -> (f32, f32) {
+    let scale = metrics.safe_scale();
+    let origin_x = metrics.window_origin_x / scale;
+    let origin_y = metrics.window_origin_y / scale;
+    let vx = point.x - origin_x;
+    let vy = (metrics.primary_screen_height - point.y) - origin_y;
+    (vx as f32, vy as f32)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AxValue {
+    None,
+    String(String),
+    Int(i64),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AxElement {
+    pub raw_id: u64,
+    pub parent_id: Option<u64>,
+    pub child_ids: Vec<u64>,
+    pub role: &'static str,
+    pub subrole: Option<&'static str>,
+    pub title: String,
+    pub label: String,
+    pub identifier: Option<String>,
+    pub value: AxValue,
+    pub heading_level: Option<u8>,
+    pub enabled: bool,
+    pub focused: bool,
+    pub focusable: bool,
+    pub editable: bool,
+    pub visible: bool,
+    pub frame: AxRect,
+    pub actions: Vec<AxAction>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AxTree {
+    pub root_id: Option<u64>,
+    pub focused_id: Option<u64>,
+    pub title: String,
+    elements: BTreeMap<u64, AxElement>,
+    order: Vec<u64>,
+}
+
+impl AxTree {
+    pub fn from_snapshot(
+        snapshot: &AccessibilitySnapshot,
+        metrics: ScreenMetrics,
+        fallback_title: &str,
+    ) -> Self {
+        let mut elements = BTreeMap::new();
+        let mut order = Vec::with_capacity(snapshot.nodes.len());
+        let title = if snapshot.title.is_empty() {
+            fallback_title.to_string()
+        } else {
+            snapshot.title.clone()
+        };
+        for (index, node) in snapshot.nodes.iter().enumerate() {
+            let is_root = index == 0;
+            let raw_id = node.node.raw();
+            let parent_id = node.parent.map(|parent| snapshot.nodes[parent].node.raw());
+            let child_ids = snapshot
+                .children_of(index)
+                .into_iter()
+                .map(|child| snapshot.nodes[child].node.raw())
+                .collect();
+            let mapping = map_role(&node.role, is_root, node.password);
+            let value = if let Some(toggle) = node.toggle {
+                AxValue::Int(match toggle {
+                    Toggle::Off => 0,
+                    Toggle::On => 1,
+                    Toggle::Indeterminate => 2,
+                })
+            } else if let Some(level) = node.heading_level {
+                AxValue::Int(i64::from(level))
+            } else if let Some(text) = &node.value {
+                AxValue::String(text.clone())
+            } else if mapping.role == AX_STATIC_TEXT && !node.name.is_empty() {
+                AxValue::String(node.name.clone())
+            } else {
+                AxValue::None
+            };
+            let label = if is_root && node.name.is_empty() {
+                title.clone()
+            } else {
+                node.name.clone()
+            };
+            let element_title = match mapping.role {
+                AX_WEB_AREA | AX_BUTTON | AX_LINK | AX_CHECK_BOX | AX_RADIO_BUTTON | AX_HEADING => {
+                    label.clone()
+                }
+                _ => String::new(),
+            };
+            let bounds = node.bounds.unwrap_or([
+                0.0,
+                0.0,
+                snapshot.viewport.width,
+                snapshot.viewport.height,
+            ]);
+            let frame = viewport_to_appkit_rect(bounds, metrics);
+            let editable = !node.disabled
+                && !node.read_only
+                && (node.password
+                    || matches!(node.role.as_str(), "textbox" | "searchbox" | "spinbutton"));
+            let actions = supported_actions(node);
+
+            order.push(raw_id);
+            elements.insert(
+                raw_id,
+                AxElement {
+                    raw_id,
+                    parent_id,
+                    child_ids,
+                    role: mapping.role,
+                    subrole: mapping.subrole,
+                    title: element_title,
+                    label,
+                    identifier: node.automation_id.clone(),
+                    value,
+                    heading_level: node.heading_level,
+                    enabled: !node.disabled,
+                    focused: node.focused,
+                    focusable: node.focusable,
+                    editable,
+                    visible: node.visible,
+                    frame,
+                    actions,
+                },
+            );
+        }
+        let root_id = order.first().copied();
+        let focused_id = snapshot
+            .focused
+            .and_then(|idx| snapshot.nodes.get(idx))
+            .map(|node| node.node.raw());
+        Self {
+            root_id,
+            focused_id,
+            title,
+            elements,
+            order,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.order.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.order.is_empty()
+    }
+
+    pub fn root(&self) -> Option<&AxElement> {
+        self.root_id.and_then(|id| self.elements.get(&id))
+    }
+
+    pub fn element(&self, raw_id: u64) -> Option<&AxElement> {
+        self.elements.get(&raw_id)
+    }
+
+    pub fn children_of(&self, raw_id: u64) -> Vec<&AxElement> {
+        let Some(parent) = self.elements.get(&raw_id) else {
+            return Vec::new();
+        };
+        parent
+            .child_ids
+            .iter()
+            .filter_map(|child| self.elements.get(child))
+            .collect()
+    }
+
+    pub fn focused(&self) -> Option<&AxElement> {
+        self.focused_id.and_then(|id| self.elements.get(&id))
+    }
+
+    pub fn hit_test(&self, point: AxPoint) -> Option<&AxElement> {
+        let root_id = self.root_id?;
+        fn walk(tree: &AxTree, id: u64, point: AxPoint) -> Option<&AxElement> {
+            let elem = tree.elements.get(&id)?;
+            for &child in elem.child_ids.iter().rev() {
+                if let Some(hit) = walk(tree, child, point) {
+                    return Some(hit);
+                }
+            }
+            (elem.visible && elem.frame.contains(point)).then_some(elem)
+        }
+        walk(self, root_id, point).or_else(|| self.elements.get(&root_id))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AxNotification {
+    pub name: &'static str,
+    pub target_id: u64,
+}
+
+pub fn diff_trees(prev: Option<&AxTree>, next: &AxTree) -> Vec<AxNotification> {
+    let mut events = Vec::new();
+    let Some(root_id) = next.root_id else {
+        return events;
+    };
+    let Some(prev) = prev else {
+        events.push(AxNotification {
+            name: AX_LAYOUT_CHANGED,
+            target_id: root_id,
+        });
+        if let Some(focused) = next.focused_id {
+            events.push(AxNotification {
+                name: AX_FOCUSED_UI_ELEMENT_CHANGED,
+                target_id: focused,
+            });
+        }
+        return events;
+    };
+
+    if prev.title != next.title {
+        events.push(AxNotification {
+            name: AX_TITLE_CHANGED,
+            target_id: root_id,
+        });
+    }
+    if prev.focused_id != next.focused_id
+        && let Some(focused) = next.focused_id
+    {
+        events.push(AxNotification {
+            name: AX_FOCUSED_UI_ELEMENT_CHANGED,
+            target_id: focused,
+        });
+    }
+
+    let mut layout_changed = prev.order != next.order;
+    for &id in &next.order {
+        let Some(curr) = next.elements.get(&id) else {
+            continue;
+        };
+        let Some(old) = prev.elements.get(&id) else {
+            layout_changed = true;
+            continue;
+        };
+        if old.value != curr.value {
+            events.push(AxNotification {
+                name: AX_VALUE_CHANGED,
+                target_id: id,
+            });
+        }
+        if old.child_ids != curr.child_ids || old.frame != curr.frame || old.visible != curr.visible
+        {
+            layout_changed = true;
+        }
+    }
+    if layout_changed {
+        events.push(AxNotification {
+            name: AX_LAYOUT_CHANGED,
+            target_id: root_id,
+        });
+    }
+    events
+}
+
+pub trait AxNotifier: Send + Sync {
+    fn notify(&self, notification: &AxNotification);
+}
+
+struct NoopNotifier;
+
+impl AxNotifier for NoopNotifier {
+    fn notify(&self, _notification: &AxNotification) {}
+}
+
+struct BridgeState {
+    shared: Arc<SharedAccessibility>,
+    title: String,
+    metrics: ScreenMetrics,
+    last_tree: Option<AxTree>,
+}
+
+pub struct MacAccessibilityBridge {
+    label: String,
+    state: Mutex<BridgeState>,
+    closed: AtomicBool,
+    notifier: Arc<dyn AxNotifier>,
+}
+
+impl MacAccessibilityBridge {
+    pub fn new(
+        label: impl Into<String>,
+        title: impl Into<String>,
+        shared: Arc<SharedAccessibility>,
+        primary_screen_height: f64,
+    ) -> Self {
+        Self::with_notifier(
+            label,
+            title,
+            shared,
+            primary_screen_height,
+            Arc::new(NoopNotifier),
+        )
+    }
+
+    pub fn with_notifier(
+        label: impl Into<String>,
+        title: impl Into<String>,
+        shared: Arc<SharedAccessibility>,
+        primary_screen_height: f64,
+        notifier: Arc<dyn AxNotifier>,
+    ) -> Self {
+        Self {
+            label: label.into(),
+            state: Mutex::new(BridgeState {
+                shared,
+                title: title.into(),
+                metrics: ScreenMetrics {
+                    primary_screen_height,
+                    ..ScreenMetrics::default()
+                },
+                last_tree: None,
+            }),
+            closed: AtomicBool::new(false),
+            notifier,
+        }
+    }
+
+    pub fn label(&self) -> &str {
+        &self.label
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    pub fn metrics(&self) -> ScreenMetrics {
+        self.lock_state().metrics
+    }
+
+    pub fn snapshot_tree(&self) -> Option<AxTree> {
+        if self.is_closed() {
+            return None;
+        }
+        let (shared, metrics, title) = {
+            let state = self.lock_state();
+            (state.shared.clone(), state.metrics, state.title.clone())
+        };
+        let snapshot = shared.activate_and_fetch()?;
+        Some(AxTree::from_snapshot(&snapshot, metrics, &title))
+    }
+
+    pub fn sync_and_notify(&self) -> Vec<AxNotification> {
+        if self.is_closed() {
+            return Vec::new();
+        }
+        let (shared, metrics, title) = {
+            let state = self.lock_state();
+            (state.shared.clone(), state.metrics, state.title.clone())
+        };
+        let Some(snapshot) = shared.refresh() else {
+            return Vec::new();
+        };
+        let next = AxTree::from_snapshot(&snapshot, metrics, &title);
+        let events = {
+            let mut state = self.lock_state();
+            let diff = diff_trees(state.last_tree.as_ref(), &next);
+            state.last_tree = Some(next);
+            diff
+        };
+        for event in &events {
+            self.notifier.notify(event);
+        }
+        events
+    }
+
+    pub fn perform_action(&self, raw_id: u64, action: AxAction) -> bool {
+        if self.is_closed() {
+            return false;
+        }
+        let shared = self.lock_state().shared.clone();
+        let Some(snapshot) = shared.activate_and_fetch() else {
+            return false;
+        };
+        let Some(index) = snapshot.index_of(raw_id) else {
+            return false;
+        };
+        let Some(engine_action) = action_to_engine(action, &snapshot.nodes[index]) else {
+            return false;
+        };
+        shared.send_action(engine_action)
+    }
+
+    pub fn set_value(&self, raw_id: u64, value: String) -> bool {
+        if self.is_closed() {
+            return false;
+        }
+        let shared = self.lock_state().shared.clone();
+        let Some(snapshot) = shared.activate_and_fetch() else {
+            return false;
+        };
+        let Some(index) = snapshot.index_of(raw_id) else {
+            return false;
+        };
+        let node = &snapshot.nodes[index];
+        if node.disabled || node.read_only {
+            return false;
+        }
+        shared.send_action(AccessibilityAction::SetValue(raw_id, value))
+    }
+
+    pub fn set_focused(&self, raw_id: u64, focused: bool) -> bool {
+        if self.is_closed() || !focused {
+            return false;
+        }
+        let shared = self.lock_state().shared.clone();
+        let Some(snapshot) = shared.activate_and_fetch() else {
+            return false;
+        };
+        let Some(index) = snapshot.index_of(raw_id) else {
+            return false;
+        };
+        let node = &snapshot.nodes[index];
+        if node.disabled || !node.focusable {
+            return false;
+        }
+        shared.send_action(AccessibilityAction::Focus(raw_id))
+    }
+
+    pub fn hit_test(&self, point: AxPoint) -> Option<AxElement> {
+        self.snapshot_tree()?.hit_test(point).cloned()
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, BridgeState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl WindowAccessibility for MacAccessibilityBridge {
+    fn rebind(&self, shared: Arc<SharedAccessibility>) {
+        if self.is_closed() {
+            return;
+        }
+        {
+            let mut state = self.lock_state();
+            state.shared = shared;
+            state.last_tree = None;
+        }
+        let _ = self.sync_and_notify();
+    }
+
+    fn sync_focus(&self) {
+        let _ = self.sync_and_notify();
+    }
+
+    fn update_bounds(&self, position: (i32, i32), size: (u32, u32), scale: f64) {
+        if self.is_closed() {
+            return;
+        }
+        let changed = {
+            let mut state = self.lock_state();
+            let next = ScreenMetrics {
+                window_origin_x: f64::from(position.0),
+                window_origin_y: f64::from(position.1),
+                window_width: f64::from(size.0),
+                window_height: f64::from(size.1),
+                scale: if scale.is_finite() && scale > 0.0 {
+                    scale
+                } else {
+                    1.0
+                },
+                primary_screen_height: state.metrics.primary_screen_height,
+            };
+            let diff = state.metrics != next;
+            state.metrics = next;
+            diff
+        };
+        if changed {
+            let _ = self.sync_and_notify();
+        }
+    }
+
+    fn update_title(&self, title: &str) {
+        if self.is_closed() {
+            return;
+        }
+        let changed = {
+            let mut state = self.lock_state();
+            let diff = state.title != title;
+            state.title = title.to_string();
+            diff
+        };
+        if changed {
+            let _ = self.sync_and_notify();
+        }
+    }
+
+    fn close(&self) {
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let root_id = {
+            let mut state = self.lock_state();
+            state.last_tree.take().and_then(|tree| tree.root_id)
+        };
+        if let Some(root_id) = root_id {
+            self.notifier.notify(&AxNotification {
+                name: AX_UI_ELEMENT_DESTROYED,
+                target_id: root_id,
+            });
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn attach_window(
+    label: &str,
+    title: &str,
+    shared: Arc<SharedAccessibility>,
+) -> Box<dyn WindowAccessibility> {
+    platform::attach_window(label, title, shared)
+}
+
+#[cfg(target_os = "macos")]
+mod platform {
+    use super::{
+        AX_UI_ELEMENT_DESTROYED, AxAction, AxNotification, AxNotifier, AxPoint, AxValue,
+        MacAccessibilityBridge,
+    };
+    use ceri_engine::{SharedAccessibility, WindowAccessibility};
+    use std::collections::HashMap;
+    use std::ffi::{CStr, CString, c_char, c_void};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
+
+    type Id = *mut c_void;
+    type Class = *mut c_void;
+    type Sel = *const c_void;
+    type Ivar = *const c_void;
+    type Imp = *const c_void;
+    type Bool = i8;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, Default)]
+    struct NSPoint {
+        x: f64,
+        y: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, Default)]
+    struct NSSize {
+        width: f64,
+        height: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, Default)]
+    struct NSRect {
+        origin: NSPoint,
+        size: NSSize,
+    }
+
+    #[link(name = "objc")]
+    unsafe extern "C" {
+        fn objc_getClass(name: *const c_char) -> Class;
+        fn sel_registerName(name: *const c_char) -> Sel;
+        fn objc_allocateClassPair(
+            superclass: Class,
+            name: *const c_char,
+            extra_bytes: usize,
+        ) -> Class;
+        fn objc_registerClassPair(cls: Class);
+        fn class_addMethod(cls: Class, name: Sel, imp: Imp, types: *const c_char) -> Bool;
+        fn class_addIvar(
+            cls: Class,
+            name: *const c_char,
+            size: usize,
+            alignment: u8,
+            types: *const c_char,
+        ) -> Bool;
+        fn class_getInstanceVariable(cls: Class, name: *const c_char) -> Ivar;
+        fn ivar_getOffset(ivar: Ivar) -> isize;
+        fn object_getClass(obj: Id) -> Class;
+        fn objc_msgSend();
+        #[cfg(target_arch = "x86_64")]
+        fn objc_msgSend_stret();
+    }
+
+    #[link(name = "AppKit", kind = "framework")]
+    unsafe extern "C" {
+        fn NSAccessibilityPostNotification(element: Id, notification: Id);
+    }
+
+    const TOKEN_IVAR: &CStr = c"_ceriAxToken";
+
+    struct ElementEntry {
+        bridge: Weak<MacAccessibilityBridge>,
+        raw_id: u64,
+    }
+
+    struct Registry {
+        entries: HashMap<u64, ElementEntry>,
+        // keyed by (bridge pointer address, raw_id) to reuse live element tokens for notifications
+        by_node: HashMap<(usize, u64), (u64, usize)>,
+    }
+
+    static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
+    static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
+    static ELEMENT_CLASS: OnceLock<usize> = OnceLock::new();
+
+    fn registry() -> &'static Mutex<Registry> {
+        REGISTRY.get_or_init(|| {
+            Mutex::new(Registry {
+                entries: HashMap::new(),
+                by_node: HashMap::new(),
+            })
+        })
+    }
+
+    fn sel(name: &CStr) -> Sel {
+        // safety: name is a valid nul-terminated c string
+        unsafe { sel_registerName(name.as_ptr()) }
+    }
+
+    fn cls(name: &CStr) -> Class {
+        // safety: name is a valid nul-terminated c string
+        unsafe { objc_getClass(name.as_ptr()) }
+    }
+
+    // safety: caller guarantees receiver and selector accept zero arguments and return an object id
+    unsafe fn msg_id(obj: Id, selector: Sel) -> Id {
+        let f: unsafe extern "C" fn(Id, Sel) -> Id =
+            unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+        unsafe { f(obj, selector) }
+    }
+
+    // safety: caller guarantees receiver and selector accept one c string and return an object id
+    unsafe fn msg_id_cstr(obj: Id, selector: Sel, arg: *const c_char) -> Id {
+        let f: unsafe extern "C" fn(Id, Sel, *const c_char) -> Id =
+            unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+        unsafe { f(obj, selector, arg) }
+    }
+
+    // safety: caller guarantees receiver and selector accept one i64 and return an object id
+    unsafe fn msg_id_i64(obj: Id, selector: Sel, arg: i64) -> Id {
+        let f: unsafe extern "C" fn(Id, Sel, i64) -> Id =
+            unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+        unsafe { f(obj, selector, arg) }
+    }
+
+    // safety: caller guarantees receiver and selector return a 32-byte nsrect
+    unsafe fn msg_rect(obj: Id, selector: Sel) -> NSRect {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let mut out = NSRect::default();
+            let f: unsafe extern "C" fn(*mut NSRect, Id, Sel) =
+                unsafe { std::mem::transmute(objc_msgSend_stret as *const ()) };
+            unsafe { f(&mut out, obj, selector) };
+            out
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let f: unsafe extern "C" fn(Id, Sel) -> NSRect =
+                unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+            unsafe { f(obj, selector) }
+        }
+    }
+
+    // safety: caller guarantees receiver is an nsstring
+    unsafe fn ns_string_to_rust(ns: Id) -> Option<String> {
+        if ns.is_null() {
+            return None;
+        }
+        let f: unsafe extern "C" fn(Id, Sel) -> *const c_char =
+            unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+        let ptr = unsafe { f(ns, sel(c"UTF8String")) };
+        if ptr.is_null() {
+            return None;
+        }
+        Some(
+            unsafe { CStr::from_ptr(ptr) }
+                .to_string_lossy()
+                .into_owned(),
+        )
+    }
+
+    fn ns_string(text: &str) -> Id {
+        let Ok(cstr) = CString::new(text) else {
+            return std::ptr::null_mut();
+        };
+        let ns_cls = cls(c"NSString");
+        if ns_cls.is_null() {
+            return std::ptr::null_mut();
+        }
+        // safety: stringwithutf8string returns an autoreleased nsstring
+        unsafe { msg_id_cstr(ns_cls, sel(c"stringWithUTF8String:"), cstr.as_ptr()) }
+    }
+
+    fn ns_number_i64(value: i64) -> Id {
+        let num_cls = cls(c"NSNumber");
+        if num_cls.is_null() {
+            return std::ptr::null_mut();
+        }
+        // safety: numberwithlonglong returns an autoreleased nsnumber
+        unsafe { msg_id_i64(num_cls, sel(c"numberWithLongLong:"), value) }
+    }
+
+    fn ns_array(items: &[Id]) -> Id {
+        let arr_cls = cls(c"NSMutableArray");
+        if arr_cls.is_null() {
+            return std::ptr::null_mut();
+        }
+        // safety: creates an autoreleased mutable array and appends non-null elements
+        unsafe {
+            let array = msg_id(arr_cls, sel(c"array"));
+            if array.is_null() {
+                return array;
+            }
+            let add_sel = sel(c"addObject:");
+            let add: unsafe extern "C" fn(Id, Sel, Id) =
+                std::mem::transmute(objc_msgSend as *const ());
+            for &item in items {
+                if !item.is_null() {
+                    add(array, add_sel, item);
+                }
+            }
+            array
+        }
+    }
+
+    fn primary_screen_height() -> f64 {
+        let screen_cls = cls(c"NSScreen");
+        if screen_cls.is_null() {
+            return 900.0;
+        }
+        // safety: queries primary screen height via arch-specific objc message send
+        unsafe {
+            let screens = msg_id(screen_cls, sel(c"screens"));
+            if screens.is_null() {
+                return 900.0;
+            }
+            let first = msg_id(screens, sel(c"firstObject"));
+            if first.is_null() {
+                return 900.0;
+            }
+            let frame = msg_rect(first, sel(c"frame"));
+            if frame.size.height.is_finite() && frame.size.height > 0.0 {
+                frame.size.height
+            } else {
+                900.0
+            }
+        }
+    }
+
+    fn read_token(obj: Id) -> u64 {
+        if obj.is_null() {
+            return 0;
+        }
+        // safety: token ivar is registered as u64 on the dynamic accessibility element class
+        unsafe {
+            let ivar = class_getInstanceVariable(object_getClass(obj), TOKEN_IVAR.as_ptr());
+            if ivar.is_null() {
+                return 0;
+            }
+            let offset = ivar_getOffset(ivar);
+            let slot = (obj as *const u8).offset(offset) as *const u64;
+            slot.read()
+        }
+    }
+
+    fn write_token(obj: Id, token: u64) {
+        if obj.is_null() {
+            return;
+        }
+        // safety: token ivar is registered as u64 on the dynamic accessibility element class
+        unsafe {
+            let ivar = class_getInstanceVariable(object_getClass(obj), TOKEN_IVAR.as_ptr());
+            if ivar.is_null() {
+                return;
+            }
+            let offset = ivar_getOffset(ivar);
+            let slot = (obj as *mut u8).offset(offset) as *mut u64;
+            slot.write(token);
+        }
+    }
+
+    fn lookup_entry(obj: Id) -> Option<(Arc<MacAccessibilityBridge>, u64)> {
+        let token = read_token(obj);
+        if token == 0 {
+            return None;
+        }
+        let guard = registry().lock().unwrap_or_else(PoisonError::into_inner);
+        let entry = guard.entries.get(&token)?;
+        let bridge = entry.bridge.upgrade()?;
+        Some((bridge, entry.raw_id))
+    }
+
+    fn element_for(bridge: &Arc<MacAccessibilityBridge>, raw_id: u64) -> Id {
+        let key = (Arc::as_ptr(bridge) as usize, raw_id);
+        {
+            let guard = registry().lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(&(_, ptr)) = guard.by_node.get(&key) {
+                return ptr as Id;
+            }
+        }
+        let Some(element_cls) = element_class() else {
+            return std::ptr::null_mut();
+        };
+        // safety: allocates and initializes a dynamic accessibility element with its registry token
+        let obj = unsafe {
+            let alloc = msg_id(element_cls, sel(c"alloc"));
+            if alloc.is_null() {
+                return std::ptr::null_mut();
+            }
+            msg_id(alloc, sel(c"init"))
+        };
+        if obj.is_null() {
+            return obj;
+        }
+        let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
+        write_token(obj, token);
+        let mut guard = registry().lock().unwrap_or_else(PoisonError::into_inner);
+        guard.entries.insert(
+            token,
+            ElementEntry {
+                bridge: Arc::downgrade(bridge),
+                raw_id,
+            },
+        );
+        guard.by_node.insert(key, (token, obj as usize));
+        obj
+    }
+
+    unsafe extern "C" fn imp_role(this: Id, _cmd: Sel) -> Id {
+        let Some((bridge, raw_id)) = lookup_entry(this) else {
+            return ns_string(super::AX_GROUP);
+        };
+        let role = bridge
+            .snapshot_tree()
+            .and_then(|tree| tree.element(raw_id).map(|e| e.role))
+            .unwrap_or(super::AX_GROUP);
+        ns_string(role)
+    }
+
+    unsafe extern "C" fn imp_subrole(this: Id, _cmd: Sel) -> Id {
+        let Some((bridge, raw_id)) = lookup_entry(this) else {
+            return std::ptr::null_mut();
+        };
+        let subrole = bridge
+            .snapshot_tree()
+            .and_then(|tree| tree.element(raw_id).and_then(|e| e.subrole));
+        subrole.map_or(std::ptr::null_mut(), ns_string)
+    }
+
+    unsafe extern "C" fn imp_label(this: Id, _cmd: Sel) -> Id {
+        let Some((bridge, raw_id)) = lookup_entry(this) else {
+            return ns_string("");
+        };
+        let label = bridge
+            .snapshot_tree()
+            .and_then(|tree| tree.element(raw_id).map(|e| e.label.clone()))
+            .unwrap_or_default();
+        ns_string(&label)
+    }
+
+    unsafe extern "C" fn imp_title(this: Id, _cmd: Sel) -> Id {
+        let Some((bridge, raw_id)) = lookup_entry(this) else {
+            return ns_string("");
+        };
+        let title = bridge
+            .snapshot_tree()
+            .and_then(|tree| tree.element(raw_id).map(|e| e.title.clone()))
+            .unwrap_or_default();
+        ns_string(&title)
+    }
+
+    unsafe extern "C" fn imp_identifier(this: Id, _cmd: Sel) -> Id {
+        let Some((bridge, raw_id)) = lookup_entry(this) else {
+            return std::ptr::null_mut();
+        };
+        let ident = bridge
+            .snapshot_tree()
+            .and_then(|tree| tree.element(raw_id).and_then(|e| e.identifier.clone()));
+        ident.as_deref().map_or(std::ptr::null_mut(), ns_string)
+    }
+
+    unsafe extern "C" fn imp_value(this: Id, _cmd: Sel) -> Id {
+        let Some((bridge, raw_id)) = lookup_entry(this) else {
+            return std::ptr::null_mut();
+        };
+        let value = bridge
+            .snapshot_tree()
+            .and_then(|tree| tree.element(raw_id).map(|e| e.value.clone()))
+            .unwrap_or(AxValue::None);
+        match value {
+            AxValue::None => std::ptr::null_mut(),
+            AxValue::String(text) => ns_string(&text),
+            AxValue::Int(number) => ns_number_i64(number),
+        }
+    }
+
+    unsafe extern "C" fn imp_frame(this: Id, _cmd: Sel) -> NSRect {
+        let Some((bridge, raw_id)) = lookup_entry(this) else {
+            return NSRect::default();
+        };
+        let rect = bridge
+            .snapshot_tree()
+            .and_then(|tree| tree.element(raw_id).map(|e| e.frame))
+            .unwrap_or_default();
+        NSRect {
+            origin: NSPoint {
+                x: rect.x,
+                y: rect.y,
+            },
+            size: NSSize {
+                width: rect.width,
+                height: rect.height,
+            },
+        }
+    }
+
+    unsafe extern "C" fn imp_parent(this: Id, _cmd: Sel) -> Id {
+        let Some((bridge, raw_id)) = lookup_entry(this) else {
+            return std::ptr::null_mut();
+        };
+        let parent = bridge
+            .snapshot_tree()
+            .and_then(|tree| tree.element(raw_id).and_then(|e| e.parent_id));
+        parent.map_or(std::ptr::null_mut(), |pid| element_for(&bridge, pid))
+    }
+
+    unsafe extern "C" fn imp_children(this: Id, _cmd: Sel) -> Id {
+        let Some((bridge, raw_id)) = lookup_entry(this) else {
+            return ns_array(&[]);
+        };
+        let ids = bridge
+            .snapshot_tree()
+            .and_then(|tree| tree.element(raw_id).map(|e| e.child_ids.clone()))
+            .unwrap_or_default();
+        let items: Vec<Id> = ids.into_iter().map(|id| element_for(&bridge, id)).collect();
+        ns_array(&items)
+    }
+
+    unsafe extern "C" fn imp_enabled(this: Id, _cmd: Sel) -> Bool {
+        let Some((bridge, raw_id)) = lookup_entry(this) else {
+            return 0;
+        };
+        let enabled = bridge
+            .snapshot_tree()
+            .and_then(|tree| tree.element(raw_id).map(|e| e.enabled))
+            .unwrap_or(false);
+        Bool::from(enabled)
+    }
+
+    unsafe extern "C" fn imp_focused(this: Id, _cmd: Sel) -> Bool {
+        let Some((bridge, raw_id)) = lookup_entry(this) else {
+            return 0;
+        };
+        let focused = bridge
+            .snapshot_tree()
+            .and_then(|tree| tree.element(raw_id).map(|e| e.focused))
+            .unwrap_or(false);
+        Bool::from(focused)
+    }
+
+    unsafe extern "C" fn imp_set_focused(this: Id, _cmd: Sel, focused: Bool) {
+        if let Some((bridge, raw_id)) = lookup_entry(this) {
+            let _ = bridge.set_focused(raw_id, focused != 0);
+        }
+    }
+
+    unsafe extern "C" fn imp_set_value(this: Id, _cmd: Sel, value: Id) {
+        if let Some((bridge, raw_id)) = lookup_entry(this)
+            && let Some(text) = unsafe { ns_string_to_rust(value) }
+        {
+            let _ = bridge.set_value(raw_id, text);
+        }
+    }
+
+    unsafe extern "C" fn imp_action_names(this: Id, _cmd: Sel) -> Id {
+        let Some((bridge, raw_id)) = lookup_entry(this) else {
+            return ns_array(&[]);
+        };
+        let actions = bridge
+            .snapshot_tree()
+            .and_then(|tree| tree.element(raw_id).map(|e| e.actions.clone()))
+            .unwrap_or_default();
+        let items: Vec<Id> = actions
+            .into_iter()
+            .map(|action| ns_string(action.as_ns_name()))
+            .collect();
+        ns_array(&items)
+    }
+
+    unsafe extern "C" fn imp_perform_press(this: Id, _cmd: Sel) -> Bool {
+        let Some((bridge, raw_id)) = lookup_entry(this) else {
+            return 0;
+        };
+        Bool::from(bridge.perform_action(raw_id, AxAction::Press))
+    }
+
+    unsafe extern "C" fn imp_perform_confirm(this: Id, _cmd: Sel) -> Bool {
+        let Some((bridge, raw_id)) = lookup_entry(this) else {
+            return 0;
+        };
+        Bool::from(bridge.perform_action(raw_id, AxAction::Confirm))
+    }
+
+    unsafe extern "C" fn imp_hit_test(this: Id, _cmd: Sel, point: NSPoint) -> Id {
+        let Some((bridge, _)) = lookup_entry(this) else {
+            return this;
+        };
+        let Some(hit) = bridge.hit_test(AxPoint {
+            x: point.x,
+            y: point.y,
+        }) else {
+            return this;
+        };
+        element_for(&bridge, hit.raw_id)
+    }
+
+    fn element_class() -> Option<Class> {
+        let ptr = *ELEMENT_CLASS.get_or_init(|| {
+            // safety: registers the dynamic accessibility element subclass once
+            unsafe {
+                let super_cls = cls(c"NSAccessibilityElement");
+                if super_cls.is_null() {
+                    return 0;
+                }
+                let created = objc_allocateClassPair(super_cls, c"CeriAXElement".as_ptr(), 0);
+                if created.is_null() {
+                    return cls(c"CeriAXElement") as usize;
+                }
+                let _ = class_addIvar(
+                    created,
+                    TOKEN_IVAR.as_ptr(),
+                    std::mem::size_of::<u64>(),
+                    std::mem::align_of::<u64>().trailing_zeros() as u8,
+                    c"Q".as_ptr(),
+                );
+                let _ = class_addMethod(
+                    created,
+                    sel(c"accessibilityRole"),
+                    imp_role as Imp,
+                    c"@@:".as_ptr(),
+                );
+                let _ = class_addMethod(
+                    created,
+                    sel(c"accessibilitySubrole"),
+                    imp_subrole as Imp,
+                    c"@@:".as_ptr(),
+                );
+                let _ = class_addMethod(
+                    created,
+                    sel(c"accessibilityLabel"),
+                    imp_label as Imp,
+                    c"@@:".as_ptr(),
+                );
+                let _ = class_addMethod(
+                    created,
+                    sel(c"accessibilityTitle"),
+                    imp_title as Imp,
+                    c"@@:".as_ptr(),
+                );
+                let _ = class_addMethod(
+                    created,
+                    sel(c"accessibilityIdentifier"),
+                    imp_identifier as Imp,
+                    c"@@:".as_ptr(),
+                );
+                let _ = class_addMethod(
+                    created,
+                    sel(c"accessibilityValue"),
+                    imp_value as Imp,
+                    c"@@:".as_ptr(),
+                );
+                let _ = class_addMethod(
+                    created,
+                    sel(c"accessibilityFrame"),
+                    imp_frame as Imp,
+                    c"{CGRect={CGPoint=dd}{CGSize=dd}}@:".as_ptr(),
+                );
+                let _ = class_addMethod(
+                    created,
+                    sel(c"accessibilityParent"),
+                    imp_parent as Imp,
+                    c"@@:".as_ptr(),
+                );
+                let _ = class_addMethod(
+                    created,
+                    sel(c"accessibilityChildren"),
+                    imp_children as Imp,
+                    c"@@:".as_ptr(),
+                );
+                let _ = class_addMethod(
+                    created,
+                    sel(c"isAccessibilityEnabled"),
+                    imp_enabled as Imp,
+                    c"B@:".as_ptr(),
+                );
+                let _ = class_addMethod(
+                    created,
+                    sel(c"isAccessibilityFocused"),
+                    imp_focused as Imp,
+                    c"B@:".as_ptr(),
+                );
+                let _ = class_addMethod(
+                    created,
+                    sel(c"setAccessibilityFocused:"),
+                    imp_set_focused as Imp,
+                    c"v@:B".as_ptr(),
+                );
+                let _ = class_addMethod(
+                    created,
+                    sel(c"setAccessibilityValue:"),
+                    imp_set_value as Imp,
+                    c"v@:@".as_ptr(),
+                );
+                let _ = class_addMethod(
+                    created,
+                    sel(c"accessibilityActionNames"),
+                    imp_action_names as Imp,
+                    c"@@:".as_ptr(),
+                );
+                let _ = class_addMethod(
+                    created,
+                    sel(c"accessibilityPerformPress"),
+                    imp_perform_press as Imp,
+                    c"B@:".as_ptr(),
+                );
+                let _ = class_addMethod(
+                    created,
+                    sel(c"accessibilityPerformConfirm"),
+                    imp_perform_confirm as Imp,
+                    c"B@:".as_ptr(),
+                );
+                let _ = class_addMethod(
+                    created,
+                    sel(c"accessibilityHitTest:"),
+                    imp_hit_test as Imp,
+                    c"@@:{CGPoint=dd}".as_ptr(),
+                );
+                objc_registerClassPair(created);
+                created as usize
+            }
+        });
+        (ptr != 0).then_some(ptr as Class)
+    }
+
+    struct MacOsNotifier {
+        bridge: OnceLock<Weak<MacAccessibilityBridge>>,
+    }
+
+    impl AxNotifier for MacOsNotifier {
+        fn notify(&self, notification: &AxNotification) {
+            let Some(bridge) = self.bridge.get().and_then(Weak::upgrade) else {
+                return;
+            };
+            let target = element_for(&bridge, notification.target_id);
+            let name = ns_string(notification.name);
+            if !target.is_null() && !name.is_null() {
+                // safety: target is a live element proxy and name is a valid nsstring
+                unsafe { NSAccessibilityPostNotification(target, name) };
+            }
+            if notification.name == AX_UI_ELEMENT_DESTROYED {
+                let bridge_addr = Arc::as_ptr(&bridge) as usize;
+                let mut guard = registry().lock().unwrap_or_else(PoisonError::into_inner);
+                let doomed: Vec<((usize, u64), (u64, usize))> = guard
+                    .by_node
+                    .iter()
+                    .filter(|(&(addr, _), _)| addr == bridge_addr)
+                    .map(|(&k, &v)| (k, v))
+                    .collect();
+                for (key, (token, obj_ptr)) in doomed {
+                    guard.by_node.remove(&key);
+                    guard.entries.remove(&token);
+                    let obj = obj_ptr as Id;
+                    if !obj.is_null() {
+                        // safety: releases the bridge's owning reference to the element proxy
+                        unsafe {
+                            let _ = msg_id(obj, sel(c"release"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    struct OwnedMacBridge(Arc<MacAccessibilityBridge>);
+
+    impl WindowAccessibility for OwnedMacBridge {
+        fn rebind(&self, shared: Arc<SharedAccessibility>) {
+            self.0.rebind(shared);
+        }
+
+        fn sync_focus(&self) {
+            self.0.sync_focus();
+        }
+
+        fn update_bounds(&self, position: (i32, i32), size: (u32, u32), scale: f64) {
+            self.0.update_bounds(position, size, scale);
+        }
+
+        fn update_title(&self, title: &str) {
+            self.0.update_title(title);
+        }
+
+        fn close(&self) {
+            self.0.close();
+        }
+    }
+
+    pub(super) fn attach_window(
+        label: &str,
+        title: &str,
+        shared: Arc<SharedAccessibility>,
+    ) -> Box<dyn WindowAccessibility> {
+        let notifier = Arc::new(MacOsNotifier {
+            bridge: OnceLock::new(),
+        });
+        let bridge = Arc::new(MacAccessibilityBridge::with_notifier(
+            label,
+            title,
+            shared,
+            primary_screen_height(),
+            notifier.clone(),
+        ));
+        let _ = notifier.bridge.set(Arc::downgrade(&bridge));
+        Box::new(OwnedMacBridge(bridge))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ceri_engine::{APP_ORIGIN, Browser, EngineWorker, EngineWorkerEvent, ResourceBundle, Size};
+
+    struct RecordingNotifier {
+        events: Mutex<Vec<AxNotification>>,
+    }
+
+    impl RecordingNotifier {
+        fn new() -> Self {
+            Self {
+                events: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn take(&self) -> Vec<AxNotification> {
+            std::mem::take(&mut *self.events.lock().unwrap_or_else(PoisonError::into_inner))
+        }
+    }
+
+    impl AxNotifier for RecordingNotifier {
+        fn notify(&self, notification: &AxNotification) {
+            self.events
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(notification.clone());
+        }
+    }
+
+    fn spawn_worker(html: &str) -> EngineWorker {
+        let body = format!("<style>body {{ margin: 0 }}</style>{html}");
+        let mut worker = EngineWorker::spawn(
+            Size {
+                width: 400.0,
+                height: 300.0,
+            },
+            move || {
+                let mut resources = ResourceBundle::default();
+                resources
+                    .insert("/index.html", "text/html; charset=utf-8", body.into_bytes())
+                    .expect("page should load");
+                Ok(Browser::new(resources))
+            },
+        )
+        .expect("worker should start");
+        worker
+            .navigate(format!("{APP_ORIGIN}/"))
+            .expect("navigate should queue");
+        loop {
+            if matches!(worker.wait(), Ok(EngineWorkerEvent::Navigated { .. })) {
+                break;
+            }
+        }
+        worker.render().expect("initial render");
+        loop {
+            if matches!(worker.wait(), Ok(EngineWorkerEvent::Frame { .. })) {
+                break;
+            }
+        }
+        worker
+    }
+
+    #[test]
+    fn maps_roles_subroles_and_actions_to_appkit_constants() {
+        assert_eq!(
+            map_role("document", true, false),
+            RoleMapping {
+                role: AX_WEB_AREA,
+                subrole: None,
+            }
+        );
+        assert_eq!(
+            map_role("textbox", false, true),
+            RoleMapping {
+                role: AX_TEXT_FIELD,
+                subrole: Some(AX_SECURE_TEXT_FIELD),
+            }
+        );
+        assert_eq!(
+            map_role("searchbox", false, false),
+            RoleMapping {
+                role: AX_TEXT_FIELD,
+                subrole: Some(AX_SEARCH_FIELD),
+            }
+        );
+        assert_eq!(
+            map_role("switch", false, false),
+            RoleMapping {
+                role: AX_CHECK_BOX,
+                subrole: Some(AX_SWITCH),
+            }
+        );
+        assert_eq!(
+            map_role("navigation", false, false),
+            RoleMapping {
+                role: AX_GROUP,
+                subrole: Some(AX_LANDMARK_NAVIGATION),
+            }
+        );
+        assert_eq!(
+            map_role("dialog", false, false),
+            RoleMapping {
+                role: AX_GROUP,
+                subrole: Some(AX_APPLICATION_DIALOG),
+            }
+        );
+        assert_eq!(
+            AxAction::from_ns_name(AX_PRESS_ACTION),
+            Some(AxAction::Press)
+        );
+        assert_eq!(AxAction::Press.as_ns_name(), AX_PRESS_ACTION);
+        assert_eq!(AxAction::from_ns_name("AXUnknown"), None);
+    }
+
+    #[test]
+    fn appkit_coordinate_conversion_round_trips_top_left_and_bottom_left() {
+        let metrics = ScreenMetrics {
+            window_origin_x: 200.0,
+            window_origin_y: 100.0,
+            window_width: 800.0,
+            window_height: 600.0,
+            scale: 2.0,
+            primary_screen_height: 1000.0,
+        };
+        // window origin in points is (100, 50); css rect [10, 20, 120, 40] has bottom at y=110
+        // from top, so appkit bottom-left y = 1000 - 110 = 890
+        let rect = viewport_to_appkit_rect([10.0, 20.0, 120.0, 40.0], metrics);
+        assert_eq!(
+            rect,
+            AxRect {
+                x: 110.0,
+                y: 890.0,
+                width: 120.0,
+                height: 40.0,
+            }
+        );
+        let center = AxPoint {
+            x: rect.x + rect.width * 0.5,
+            y: rect.y + rect.height * 0.5,
+        };
+        assert!(rect.contains(center));
+        let (vx, vy) = appkit_point_to_viewport(center, metrics);
+        assert!((vx - 70.0).abs() < 1e-3);
+        assert!((vy - 40.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn bridge_projects_tree_dispatches_actions_and_emits_notification_diffs() {
+        let worker = spawn_worker(
+            r#"<title>Mac Bridge</title>
+            <h1 id="hdr">Settings</h1>
+            <button id="save" style="display:block;width:120px;height:36px">Save</button>
+            <input id="agree" type="checkbox" aria-label="Agree">
+            <input id="name" type="text" value="init" aria-label="Name">
+            <input id="secret" type="password" value="pw" aria-label="Secret">
+            <script>
+                document.getElementById("save").addEventListener("click", () => {
+                    document.title = "Saved";
+                    document.getElementById("hdr").textContent = "Saved!";
+                });
+            </script>"#,
+        );
+        let notifier = Arc::new(RecordingNotifier::new());
+        let bridge = MacAccessibilityBridge::with_notifier(
+            "main",
+            "Fallback",
+            worker.accessibility(),
+            1000.0,
+            notifier.clone(),
+        );
+        bridge.update_bounds((100, 80), (400, 300), 1.0);
+        let initial = notifier.take();
+        assert!(
+            initial.iter().any(|n| n.name == AX_LAYOUT_CHANGED),
+            "initial sync emits AXLayoutChanged: {initial:?}"
+        );
+
+        let tree = bridge.snapshot_tree().expect("snapshot tree should exist");
+        let root = tree.root().expect("root element");
+        assert_eq!(root.role, AX_WEB_AREA);
+        assert_eq!(root.label, "Mac Bridge");
+
+        let find_by_id = |id: &str| {
+            tree.elements
+                .values()
+                .find(|elem| elem.identifier.as_deref() == Some(id))
+                .unwrap_or_else(|| panic!("missing element #{id}"))
+        };
+        let heading = find_by_id("hdr");
+        assert_eq!(heading.role, AX_HEADING);
+        assert_eq!(heading.value, AxValue::Int(1));
+
+        let button = find_by_id("save");
+        assert_eq!(button.role, AX_BUTTON);
+        assert_eq!(button.title, "Save");
+        assert_eq!(button.actions, vec![AxAction::Press]);
+
+        let checkbox = find_by_id("agree");
+        assert_eq!(checkbox.role, AX_CHECK_BOX);
+        assert_eq!(checkbox.value, AxValue::Int(0));
+
+        let field = find_by_id("name");
+        assert_eq!(field.role, AX_TEXT_FIELD);
+        assert_eq!(field.subrole, None);
+        assert_eq!(field.value, AxValue::String("init".to_string()));
+        assert!(field.editable);
+
+        let secret = find_by_id("secret");
+        assert_eq!(secret.role, AX_TEXT_FIELD);
+        assert_eq!(secret.subrole, Some(AX_SECURE_TEXT_FIELD));
+
+        // hit-test button center in appkit bottom-left coordinates
+        let hit = bridge
+            .hit_test(AxPoint {
+                x: button.frame.x + button.frame.width * 0.5,
+                y: button.frame.y + button.frame.height * 0.5,
+            })
+            .expect("button should hit-test");
+        assert_eq!(hit.raw_id, button.raw_id);
+
+        // identical sync produces zero spurious notifications
+        assert!(bridge.sync_and_notify().is_empty());
+
+        // toggle checkbox, edit text field, and focus field via bridge actions
+        assert!(bridge.perform_action(checkbox.raw_id, AxAction::Press));
+        assert!(bridge.set_value(field.raw_id, "updated".to_string()));
+        assert!(bridge.set_focused(field.raw_id, true));
+
+        let field_events = bridge.sync_and_notify();
+        assert!(
+            field_events
+                .iter()
+                .any(|e| e.name == AX_VALUE_CHANGED && e.target_id == checkbox.raw_id),
+            "expected checkbox AXValueChanged: {field_events:?}"
+        );
+        assert!(
+            field_events
+                .iter()
+                .any(|e| e.name == AX_VALUE_CHANGED && e.target_id == field.raw_id),
+            "expected field AXValueChanged: {field_events:?}"
+        );
+        assert!(
+            field_events
+                .iter()
+                .any(|e| e.name == AX_FOCUSED_UI_ELEMENT_CHANGED && e.target_id == field.raw_id),
+            "expected field AXFocusedUIElementChanged: {field_events:?}"
+        );
+
+        // pressing button shifts focus to button and updates document title
+        assert!(bridge.perform_action(button.raw_id, AxAction::Press));
+        let button_events = bridge.sync_and_notify();
+        assert!(
+            button_events
+                .iter()
+                .any(|e| e.name == AX_TITLE_CHANGED && e.target_id == root.raw_id),
+            "expected AXTitleChanged: {button_events:?}"
+        );
+        assert!(
+            button_events
+                .iter()
+                .any(|e| e.name == AX_FOCUSED_UI_ELEMENT_CHANGED && e.target_id == button.raw_id),
+            "expected button AXFocusedUIElementChanged: {button_events:?}"
+        );
+
+        let updated = bridge.snapshot_tree().expect("updated tree");
+        assert_eq!(
+            updated.element(checkbox.raw_id).unwrap().value,
+            AxValue::Int(1)
+        );
+        assert_eq!(
+            updated.element(field.raw_id).unwrap().value,
+            AxValue::String("updated".to_string())
+        );
+
+        let _ = notifier.take();
+        bridge.close();
+        assert!(bridge.is_closed());
+        let closed_events = notifier.take();
+        assert_eq!(
+            closed_events,
+            vec![AxNotification {
+                name: AX_UI_ELEMENT_DESTROYED,
+                target_id: root.raw_id,
+            }]
+        );
+        assert!(bridge.snapshot_tree().is_none());
+        worker.shutdown();
+    }
+}

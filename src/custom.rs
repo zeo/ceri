@@ -769,6 +769,12 @@ fn run_app(
             Some(Box::new(adapter.attach_window(label, title, shared)))
         }));
     }
+    #[cfg(target_os = "macos")]
+    {
+        lifecycle.accessibility = Some(Box::new(move |label, title, shared| {
+            Some(crate::nsaccessibility::attach_window(label, title, shared))
+        }));
+    }
     let tray = handle.tray.clone();
     let result = run_window_with(
         windows,

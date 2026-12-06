@@ -3,6 +3,7 @@ pub mod assets;
 pub mod atspi;
 pub mod autostart;
 pub mod launch;
+pub mod nsaccessibility;
 
 mod audio;
 mod chromium;
