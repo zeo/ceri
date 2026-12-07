@@ -1086,7 +1086,7 @@ pub(crate) fn parse_offset_rotate(value: &str) -> Option<OffsetRotate> {
 }
 
 // parses 1-, 2-, 3-, or 4-value css <position> including edge-offset pairs like "right 10px bottom 5px"
-fn parse_css_position(value: &str) -> Option<(Length, Length)> {
+pub(crate) fn parse_css_position(value: &str) -> Option<(Length, Length)> {
     let words = split_words(value.trim());
     if words.is_empty() || words.len() > 4 {
         return None;

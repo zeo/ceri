@@ -438,12 +438,17 @@ impl Canvas {
         clip: Option<crate::layout::Rect>,
         bounds: (i32, i32, i32, i32),
         gamma: &[u8; 256],
+        subpixel_tables: Option<[&[u8; 256]; 3]>,
         lcd: bool,
         no_planes: bool,
         no_masks: bool,
     ) {
         if glyph.subpixels && lcd && self.opaque && no_planes {
-            self.blend_subpixels(x, y, glyph, color, clip);
+            if let Some(tables) = subpixel_tables {
+                self.blend_subpixels_prepared(x, y, glyph, color, bounds, tables, no_masks);
+            } else {
+                self.blend_subpixels(x, y, glyph, color, clip);
+            }
             return;
         }
         if !no_planes && glyph.subpixels && lcd && self.opaque {
@@ -683,7 +688,24 @@ impl Canvas {
         color: Color,
         clip: Option<crate::layout::Rect>,
     ) {
-        let (min_x, max_x, min_y, max_y) = glyph_bounds(self.width, self.height, clip);
+        let bounds = glyph_bounds(self.width, self.height, clip);
+        let tables = [color.red, color.green, color.blue].map(text_gamma);
+        let no_masks = self.masks.is_empty();
+        self.blend_subpixels_prepared(x, y, glyph, color, bounds, tables, no_masks);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn blend_subpixels_prepared(
+        &mut self,
+        x: i32,
+        y: i32,
+        glyph: &crate::font::GlyphBitmap,
+        color: Color,
+        bounds: (i32, i32, i32, i32),
+        tables: [&[u8; 256]; 3],
+        no_masks: bool,
+    ) {
+        let (min_x, max_x, min_y, max_y) = bounds;
         let row_start = (min_y - y).clamp(0, glyph.height as i32) as usize;
         let row_end = (max_y - y).clamp(0, glyph.height as i32) as usize;
         let col_start = (min_x - x).clamp(0, glyph.width as i32) as usize;
@@ -691,13 +713,13 @@ impl Canvas {
         if row_start >= row_end || col_start >= col_end {
             return;
         }
-        let unmasked = self.masks_cover_rect(
-            (x + col_start as i32) as u32,
-            (y + row_start as i32) as u32,
-            (x + col_end as i32) as u32,
-            (y + row_end as i32) as u32,
-        );
-        let tables = [color.red, color.green, color.blue].map(text_gamma);
+        let unmasked = no_masks
+            || self.masks_cover_rect(
+                (x + col_start as i32) as u32,
+                (y + row_start as i32) as u32,
+                (x + col_end as i32) as u32,
+                (y + row_end as i32) as u32,
+            );
         let source = [color.red, color.green, color.blue].map(i32::from);
         let stride = self.width as usize * 4;
         if unmasked {
@@ -2736,9 +2758,12 @@ impl Canvas {
             let reach_bottom = (reach.y + reach.height).ceil() as i32;
             let mask_w = (reach_right - reach_left).max(0) as u32;
             let mask_h = (reach_bottom - reach_top).max(0) as u32;
+            let mask_area = u64::from(mask_w) * u64::from(mask_h);
+            let clip_area =
+                u64::from(right.saturating_sub(left)) * u64::from(bottom.saturating_sub(top));
             if mask_w > 0
                 && mask_h > 0
-                && u64::from(mask_w) * u64::from(mask_h) <= ShadowMasks::MAX_MASK_PIXELS
+                && mask_area <= ShadowMasks::MAX_MASK_PIXELS
                 && i32::try_from(left).is_ok_and(|l| l >= reach_left)
                 && i32::try_from(top).is_ok_and(|t| t >= reach_top)
                 && i32::try_from(right).is_ok_and(|r| r <= reach_right)
@@ -2763,60 +2788,65 @@ impl Canvas {
                     mask_w,
                     mask_h,
                 );
-                let mask = SHADOW_MASKS
-                    .with(|cache| cache.borrow_mut().find(&key))
-                    .unwrap_or_else(|| {
-                        let rendered = render_shadow_mask(
-                            local_shape,
-                            local_frame,
-                            sigma,
-                            inset,
-                            color.alpha,
-                            mask_w,
-                            mask_h,
-                        );
-                        SHADOW_MASKS.with(|cache| cache.borrow_mut().insert(key, rendered.clone()));
-                        rendered
-                    });
-                let mw = mask_w as usize;
-                let sx = (left as i32 - reach_left) as usize;
-                let count = (right - left) as usize;
-                if unmasked_all {
-                    let src_rgb = u64::from(color.red)
-                        | (u64::from(color.blue) << 16)
-                        | (u64::from(color.green) << 32)
-                        | (255_u64 << 48);
-                    let solid = [color.red, color.green, color.blue, 255];
-                    for pixel_y in top..bottom {
-                        let sy = (pixel_y as i32 - reach_top) as usize;
-                        let src = &mask[sy * mw + sx..sy * mw + sx + count];
-                        let row_start = pixel_y as usize * stride + left as usize * 4;
-                        let dst = &mut self.pixels[row_start..row_start + count * 4];
-                        for (pixel, &alpha) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src) {
-                            if alpha == 255 {
-                                *pixel = solid;
-                            } else if alpha != 0 {
-                                let a = u64::from(alpha);
-                                blend_rgba_premul(pixel, src_rgb * a, 255 - a);
-                            }
-                        }
-                    }
+                let cached = SHADOW_MASKS.with(|cache| cache.borrow_mut().find(&key));
+                let mask = if let Some(hit) = cached {
+                    Some(hit)
+                } else if mask_area <= 4096 || clip_area.saturating_mul(2) >= mask_area {
+                    let rendered = render_shadow_mask(
+                        local_shape,
+                        local_frame,
+                        sigma,
+                        inset,
+                        color.alpha,
+                        mask_w,
+                        mask_h,
+                    );
+                    SHADOW_MASKS.with(|cache| cache.borrow_mut().insert(key, rendered.clone()));
+                    Some(rendered)
                 } else {
-                    for pixel_y in top..bottom {
-                        let sy = (pixel_y as i32 - reach_top) as usize;
-                        let src = &mask[sy * mw + sx..sy * mw + sx + count];
-                        for (offset, &alpha) in src.iter().enumerate() {
-                            if alpha != 0 {
-                                self.blend_pixel(
-                                    left + offset as u32,
-                                    pixel_y,
-                                    Color { alpha, ..color },
-                                );
+                    None
+                };
+                if let Some(mask) = mask {
+                    let mw = mask_w as usize;
+                    let sx = (left as i32 - reach_left) as usize;
+                    let count = (right - left) as usize;
+                    if unmasked_all {
+                        let src_rgb = u64::from(color.red)
+                            | (u64::from(color.blue) << 16)
+                            | (u64::from(color.green) << 32)
+                            | (255_u64 << 48);
+                        let solid = [color.red, color.green, color.blue, 255];
+                        for pixel_y in top..bottom {
+                            let sy = (pixel_y as i32 - reach_top) as usize;
+                            let src = &mask[sy * mw + sx..sy * mw + sx + count];
+                            let row_start = pixel_y as usize * stride + left as usize * 4;
+                            let dst = &mut self.pixels[row_start..row_start + count * 4];
+                            for (pixel, &alpha) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src) {
+                                if alpha == 255 {
+                                    *pixel = solid;
+                                } else if alpha != 0 {
+                                    let a = u64::from(alpha);
+                                    blend_rgba_premul(pixel, src_rgb * a, 255 - a);
+                                }
+                            }
+                        }
+                    } else {
+                        for pixel_y in top..bottom {
+                            let sy = (pixel_y as i32 - reach_top) as usize;
+                            let src = &mask[sy * mw + sx..sy * mw + sx + count];
+                            for (offset, &alpha) in src.iter().enumerate() {
+                                if alpha != 0 {
+                                    self.blend_pixel(
+                                        left + offset as u32,
+                                        pixel_y,
+                                        Color { alpha, ..color },
+                                    );
+                                }
                             }
                         }
                     }
+                    return;
                 }
-                return;
             }
         }
         let (sharp_st, sharp_sb, straight_sharp_whole) = if !shape_square && sigma < 0.5 {
@@ -4179,55 +4209,120 @@ fn fill_radial_premul_half(
         }
     };
     let mut pos = 0usize;
+    let mut cur_eval = eval_step(half_start);
+    let limit_sq = vis_sq_hi.min(last * last);
     while pos < n {
-        let (step_opt, dist) = eval_step(half_start + pos as u32);
+        let (step_opt, dist) = cur_eval;
         let Some(cur_step) = step_opt else {
-            if dist >= 0.0 {
-                let color = ramp.sample(dist);
-                if color.alpha == 255 {
-                    pixels[pos] = [color.red, color.green, color.blue, 255];
-                } else if color.alpha != 0 {
-                    blend_rgba(&mut pixels[pos], color);
+            if dist < 0.0 {
+                if increasing {
+                    break;
                 }
+                if dy2 >= limit_sq {
+                    break;
+                }
+                let enter_x = center_x - (limit_sq - dy2).sqrt() * radius_x;
+                let jump = ((enter_x + corner_x - 2.5).floor() as i32 - half_start as i32)
+                    .clamp(pos as i32 + 1, n as i32) as usize;
+                if jump > pos + 1 && jump < n {
+                    let probe = eval_step(half_start + jump as u32);
+                    if probe.0.is_none() && probe.1 < 0.0 {
+                        pos = jump + 1;
+                        if pos < n {
+                            cur_eval = eval_step(half_start + pos as u32);
+                        }
+                        continue;
+                    }
+                }
+                pos += 1;
+                if pos < n {
+                    cur_eval = eval_step(half_start + pos as u32);
+                }
+                continue;
+            }
+            let color = ramp.sample(dist);
+            if color.alpha == 255 {
+                pixels[pos] = [color.red, color.green, color.blue, 255];
+            } else if color.alpha != 0 {
+                blend_rgba(&mut pixels[pos], color);
             }
             pos += 1;
+            if pos < n {
+                cur_eval = eval_step(half_start + pos as u32);
+            }
             continue;
         };
         let r_lo = usize::from(run_start[cur_step]);
         let r_hi = usize::from(run_end[cur_step]);
-        let target_dist = if increasing {
-            (first + (r_hi + 1) as f32 * inv_steps).min(last)
-        } else {
-            (first + r_lo as f32 * inv_steps).max(0.0)
-        };
-        let target_dx2 = (target_dist * target_dist - dy2).max(0.0);
-        let target_dx = target_dx2.sqrt() * radius_x;
-        let target_x = if increasing {
-            center_x + target_dx
-        } else {
-            center_x - target_dx
-        };
-        let raw = (target_x + corner_x - 0.5) as i32 - half_start as i32 + 1;
-        let mut end = if raw <= pos as i32 + 1 {
-            pos + 1
-        } else if raw >= n as i32 {
-            n
-        } else {
-            raw as usize
-        };
-        while end > pos + 1 {
-            let (s_opt, _) = eval_step(half_start + (end - 1) as u32);
-            if s_opt.is_some_and(|s| s >= r_lo && s <= r_hi) {
-                break;
+        let mut next_after: Option<(Option<usize>, f32)> = None;
+        let mut end = if r_lo == r_hi && pos + 1 < n {
+            let next = eval_step(half_start + (pos + 1) as u32);
+            if !next.0.is_some_and(|s| s >= r_lo && s <= r_hi) {
+                next_after = Some(next);
+                pos + 1
+            } else {
+                let target_dist = if increasing {
+                    (first + (r_hi + 1) as f32 * inv_steps).min(last)
+                } else {
+                    (first + r_lo as f32 * inv_steps).max(0.0)
+                };
+                let target_dx2 = (target_dist * target_dist - dy2).max(0.0);
+                let target_dx = target_dx2.sqrt() * radius_x;
+                let target_x = if increasing {
+                    center_x + target_dx
+                } else {
+                    center_x - target_dx
+                };
+                let raw = (target_x + corner_x - 0.5) as i32 - half_start as i32 + 1;
+                if raw <= pos as i32 + 2 {
+                    pos + 2
+                } else if raw >= n as i32 {
+                    n
+                } else {
+                    raw as usize
+                }
             }
-            end -= 1;
-        }
-        while end < n {
-            let (s_opt, _) = eval_step(half_start + end as u32);
-            if !s_opt.is_some_and(|s| s >= r_lo && s <= r_hi) {
-                break;
+        } else {
+            let target_dist = if increasing {
+                (first + (r_hi + 1) as f32 * inv_steps).min(last)
+            } else {
+                (first + r_lo as f32 * inv_steps).max(0.0)
+            };
+            let target_dx2 = (target_dist * target_dist - dy2).max(0.0);
+            let target_dx = target_dx2.sqrt() * radius_x;
+            let target_x = if increasing {
+                center_x + target_dx
+            } else {
+                center_x - target_dx
+            };
+            let raw = (target_x + corner_x - 0.5) as i32 - half_start as i32 + 1;
+            if raw <= pos as i32 + 1 {
+                pos + 1
+            } else if raw >= n as i32 {
+                n
+            } else {
+                raw as usize
             }
-            end += 1;
+        };
+        if next_after.is_none() {
+            while end > pos + 1 {
+                let probe = eval_step(half_start + (end - 1) as u32);
+                if probe.0.is_some_and(|s| s >= r_lo && s <= r_hi) {
+                    break;
+                }
+                next_after = Some(probe);
+                end -= 1;
+            }
+            if next_after.is_none() {
+                while end < n {
+                    let probe = eval_step(half_start + end as u32);
+                    if !probe.0.is_some_and(|s| s >= r_lo && s <= r_hi) {
+                        next_after = Some(probe);
+                        break;
+                    }
+                    end += 1;
+                }
+            }
         }
         let entry = premul[cur_step];
         if entry.inv == 0 {
@@ -4263,6 +4358,9 @@ fn fill_radial_premul_half(
             }
         }
         pos = end;
+        if pos < n {
+            cur_eval = next_after.unwrap_or_else(|| eval_step(half_start + pos as u32));
+        }
     }
 }
 
@@ -4742,6 +4840,23 @@ impl DownColumns {
                                         blend_step3_row(span, &mut last_in, &mut last_out, lut_fn)
                                     },
                                 );
+                            } else if step >= 8 {
+                                let byte_start = first_x * 4;
+                                let byte_end = (last_x + 1) * 4;
+                                for pixel_y in y_range {
+                                    let row_base = pixel_y as usize * stride;
+                                    let span = canvas.pixels
+                                        [row_base + byte_start..row_base + byte_end]
+                                        .as_chunks_mut::<4>()
+                                        .0;
+                                    blend_strided_row(
+                                        span,
+                                        step,
+                                        &mut last_in,
+                                        &mut last_out,
+                                        lut_fn,
+                                    );
+                                }
                             } else {
                                 paint_rows_with_repeat(
                                     canvas,
@@ -4788,6 +4903,23 @@ impl DownColumns {
                                         blend_step3_row(span, &mut last_in, &mut last_out, lut_fn)
                                     },
                                 );
+                            } else if step >= 8 {
+                                let byte_start = first_x * 4;
+                                let byte_end = (last_x + 1) * 4;
+                                for pixel_y in y_range {
+                                    let row_base = pixel_y as usize * stride;
+                                    let span = canvas.pixels
+                                        [row_base + byte_start..row_base + byte_end]
+                                        .as_chunks_mut::<4>()
+                                        .0;
+                                    blend_strided_row(
+                                        span,
+                                        step,
+                                        &mut last_in,
+                                        &mut last_out,
+                                        lut_fn,
+                                    );
+                                }
                             } else {
                                 paint_rows_with_repeat(
                                     canvas,
@@ -5157,15 +5289,28 @@ fn subtree_bounds(layout_box: &LayoutBox, ancestor_offset: (f32, f32)) -> Rect {
 }
 
 fn subtree_extent(layout_box: &LayoutBox, ancestor_offset: (f32, f32)) -> Extent {
+    if ancestor_offset == (0.0, 0.0)
+        && let Some(extent) = layout_box.cached_extent.get()
+    {
+        return extent;
+    }
     if layout_box.children.is_empty() {
-        return measure_subtree_extent_with(layout_box, ancestor_offset, None);
+        let extent = measure_subtree_extent_with(layout_box, ancestor_offset, None);
+        if ancestor_offset == (0.0, 0.0) {
+            layout_box.cached_extent.set(extent);
+        }
+        return extent;
     }
     EXTENTS.with(|extents| {
         let mut cache = extents.borrow_mut();
         if cache.active {
             subtree_extent_with(layout_box, ancestor_offset, Some(&mut cache.map))
         } else {
-            measure_subtree_extent_with(layout_box, ancestor_offset, None)
+            let extent = measure_subtree_extent_with(layout_box, ancestor_offset, None);
+            if ancestor_offset == (0.0, 0.0) {
+                layout_box.cached_extent.set(extent);
+            }
+            extent
         }
     })
 }
@@ -5175,8 +5320,16 @@ fn subtree_extent_with(
     ancestor_offset: (f32, f32),
     mut extents: Option<&mut Extents>,
 ) -> Extent {
+    let zero_offset = ancestor_offset == (0.0, 0.0);
+    if zero_offset && let Some(extent) = layout_box.cached_extent.get() {
+        return extent;
+    }
     if layout_box.children.is_empty() {
-        return measure_subtree_extent_with(layout_box, ancestor_offset, extents);
+        let extent = measure_subtree_extent_with(layout_box, ancestor_offset, extents);
+        if zero_offset {
+            layout_box.cached_extent.set(extent);
+        }
+        return extent;
     }
     // dual-axis clipping box with no outset decorations bounds its whole subtree without walking or caching
     if !layout_box.preserve_3d
@@ -5197,6 +5350,12 @@ fn subtree_extent_with(
             ),
             true,
         );
+    }
+    if zero_offset {
+        let extent =
+            measure_subtree_extent_with(layout_box, ancestor_offset, extents.as_deref_mut());
+        layout_box.cached_extent.set(extent);
+        return extent;
     }
     let key = (
         std::ptr::from_ref(layout_box) as usize,
@@ -5407,6 +5566,13 @@ fn measure_subtree_extent_with(
 // where its corners land, as paint maps it about the border box corner, and one that turns
 // away from the viewer is out of reach
 fn placed_extent(layout_box: &LayoutBox, ancestor_offset: (f32, f32)) -> Extent {
+    if ancestor_offset == (0.0, 0.0)
+        && !layout_box.preserve_3d
+        && layout_box.transform.is_none()
+        && let Some(extent) = layout_box.cached_extent.get()
+    {
+        return extent;
+    }
     EXTENTS.with(|extents| {
         let mut cache = extents.borrow_mut();
         if cache.active {
@@ -6443,6 +6609,8 @@ struct ShadowFill {
 struct Blurred {
     shape: Shape,
     sigma: f32,
+    scale: f32,
+    half_width: f32,
     left: u32,
     columns: u32,
     // columns where a square shape's horizontal blur coverage is exactly one
@@ -6513,6 +6681,8 @@ impl Blurred {
         Self {
             shape,
             sigma,
+            scale: sigma * std::f32::consts::SQRT_2,
+            half_width: shape.width / 2.0,
             left: columns.start,
             columns: columns.len() as u32,
             square_settled,
@@ -6634,8 +6804,8 @@ impl Blurred {
                 (0.5 - shape.signed_distance((x, *y))).clamp(0.0, 1.0)
             }
             BlurredRow::Rounded(halves, step) => {
-                let scale = sigma * std::f32::consts::SQRT_2;
-                let local = x - shape.x - shape.width / 2.0;
+                let scale = self.scale;
+                let local = x - shape.x - self.half_width;
                 let BlurredHalf {
                     samples,
                     level,
@@ -6645,13 +6815,29 @@ impl Blurred {
                     return settled.1;
                 }
                 let span = |reach: f32| {
-                    0.5 * (erf((local + reach) / scale) - erf((local - reach) / scale))
+                    if reach == 0.0 {
+                        0.0
+                    } else {
+                        0.5 * (erf((local + reach) / scale) - erf((local - reach) / scale))
+                    }
                 };
                 if !level {
-                    return samples
-                        .iter()
-                        .map(|&(reach, weight)| span(reach) * weight * step)
-                        .sum();
+                    let mut sum = 0.0_f32;
+                    let mut prev_bits = u32::MAX;
+                    let mut prev_span = 0.0_f32;
+                    for &(reach, weight) in samples {
+                        let bits = reach.to_bits();
+                        let s = if bits == prev_bits {
+                            prev_span
+                        } else {
+                            let computed = span(reach);
+                            prev_bits = bits;
+                            prev_span = computed;
+                            computed
+                        };
+                        sum += s * weight * step;
+                    }
+                    return sum;
                 }
                 let reach = samples[0].0;
                 let kept = &mut self.across[(pixel_x - self.left) as usize];
@@ -6677,7 +6863,20 @@ struct ShadowMaskKey {
     floats: [u32; 25],
 }
 
+impl ShadowMaskKey {
+    fn fast_hash(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = crate::hashing::Fast::default();
+        self.dims.hash(&mut h);
+        self.inset.hash(&mut h);
+        self.color_alpha.hash(&mut h);
+        self.floats.hash(&mut h);
+        h.finish()
+    }
+}
+
 struct ShadowMaskEntry {
+    hash: u64,
     key: ShadowMaskKey,
     alpha: Rc<[u8]>,
     used: u64,
@@ -6691,19 +6890,24 @@ struct ShadowMasks {
 }
 
 impl ShadowMasks {
-    const MAX_MASK_PIXELS: u64 = 4096;
+    const MAX_MASK_PIXELS: u64 = 65_536;
     const MAX_ENTRIES: usize = 64;
-    const MAX_BYTES: usize = 256 * 1024;
+    const MAX_BYTES: usize = 1024 * 1024;
 
     fn find(&mut self, key: &ShadowMaskKey) -> Option<Rc<[u8]>> {
         self.clock += 1;
         let clock = self.clock;
-        let entry = self.entries.iter_mut().find(|entry| entry.key == *key)?;
+        let hash = key.fast_hash();
+        let entry = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.hash == hash && entry.key == *key)?;
         entry.used = clock;
         Some(entry.alpha.clone())
     }
 
     fn insert(&mut self, key: ShadowMaskKey, alpha: Rc<[u8]>) {
+        let hash = key.fast_hash();
         while self.entries.len() >= Self::MAX_ENTRIES
             || self.bytes.saturating_add(alpha.len()) > Self::MAX_BYTES
         {
@@ -6715,6 +6919,7 @@ impl ShadowMasks {
         self.bytes += alpha.len();
         self.clock += 1;
         self.entries.push(ShadowMaskEntry {
+            hash,
             key,
             alpha,
             used: self.clock,
@@ -10897,18 +11102,31 @@ fn paint_box_surface(
         );
     }
     if let Some(snapshot) = layout_box.view_transition_snapshot.as_deref() {
-        paint_view_transition_snapshot(canvas, snapshot, surface, content_clip, opacity);
+        paint_view_transition_snapshot(
+            canvas,
+            snapshot,
+            surface,
+            content_clip,
+            opacity,
+            layout_box.object_fit,
+            layout_box.object_position.as_deref().copied(),
+            layout_box.font_size,
+        );
     }
     content_clip
 }
 
 #[cfg_attr(debug_assertions, inline(never))]
+#[allow(clippy::too_many_arguments)]
 fn paint_view_transition_snapshot(
     canvas: &mut Canvas,
     snapshot: &crate::dom::ViewTransitionSnapshot,
     surface: Shape,
     clip: Option<Rect>,
     opacity: f32,
+    fit: ObjectFit,
+    position: Option<(crate::css::Length, crate::css::Length)>,
+    font_size: f32,
 ) {
     if snapshot.width == 0
         || snapshot.height == 0
@@ -10926,7 +11144,20 @@ fn paint_view_transition_snapshot(
         width: surface.width,
         height: surface.height,
     };
-    let Some(bounds) = intersect_clip(clip, area) else {
+    let placed = fitted_size_placement(
+        area,
+        (snapshot.width, snapshot.height),
+        fit,
+        position,
+        font_size,
+    );
+    if placed.width <= 0.0 || placed.height <= 0.0 {
+        return;
+    }
+    let Some(area_clip) = intersect_clip(clip, area) else {
+        return;
+    };
+    let Some(bounds) = intersect_clip(Some(area_clip), placed) else {
         return;
     };
     let scale = canvas.scale;
@@ -10952,7 +11183,7 @@ fn paint_view_transition_snapshot(
     let opacity = opacity.clamp(0.0, 1.0);
     for py in top..bottom {
         let ly = (py as f32 + 0.5) / scale + shift.1;
-        let v = ((ly - surface.y) / surface.height).clamp(0.0, 1.0);
+        let v = ((ly - placed.y) / placed.height).clamp(0.0, 1.0);
         let sy = ((v * sh).floor() as u32).min(snapshot.height - 1);
         for px in left..right {
             let cov = if rounded {
@@ -10964,7 +11195,7 @@ fn paint_view_transition_snapshot(
                 continue;
             }
             let lx = (px as f32 + 0.5) / scale + shift.0;
-            let u = ((lx - surface.x) / surface.width).clamp(0.0, 1.0);
+            let u = ((lx - placed.x) / placed.width).clamp(0.0, 1.0);
             let sx = ((u * sw).floor() as u32).min(snapshot.width - 1);
             let idx = (sy as usize)
                 .saturating_mul(snapshot.width as usize)
@@ -11343,7 +11574,16 @@ fn paint_box_surface_multi(
     }
     if let Some(snapshot) = layout_box.view_transition_snapshot.as_deref() {
         for &clip in content_clips.as_slice() {
-            paint_view_transition_snapshot(canvas, snapshot, surface, Some(clip), opacity);
+            paint_view_transition_snapshot(
+                canvas,
+                snapshot,
+                surface,
+                Some(clip),
+                opacity,
+                layout_box.object_fit,
+                layout_box.object_position.as_deref().copied(),
+                layout_box.font_size,
+            );
         }
     }
 }
@@ -12634,9 +12874,25 @@ fn fitted_placement(
     position: Option<(crate::css::Length, crate::css::Length)>,
     font_size: f32,
 ) -> Rect {
+    fitted_size_placement(
+        content,
+        (image.width, image.height),
+        fit,
+        position,
+        font_size,
+    )
+}
+
+fn fitted_size_placement(
+    content: Rect,
+    natural_size: (u32, u32),
+    fit: ObjectFit,
+    position: Option<(crate::css::Length, crate::css::Length)>,
+    font_size: f32,
+) -> Rect {
     let scale = crate::font::device_scale();
     let unit = |value: f32| (value * scale * 64.0) as i64;
-    let natural = (unit(image.width as f32), unit(image.height as f32));
+    let natural = (unit(natural_size.0 as f32), unit(natural_size.1 as f32));
     let size = (unit(content.width), unit(content.height));
     let fitted = |grow: bool| {
         let height = size.0 * natural.1 / natural.0;
@@ -12827,20 +13083,51 @@ fn paint_vertical_text(canvas: &mut Canvas, run: &TextRun, clip: Option<Rect>, o
                 .thickness
                 .unwrap_or((run.font_size / 14.0).max(1.0));
             let color = run.decoration.color.unwrap_or(run.color);
-            let x = if run.writing_mode.is_vertical_rl() {
-                run.x + offset.0 + strip
-            } else {
-                run.x + offset.0
-            };
-            fill_rect_optional(
-                canvas,
-                x,
-                run.y + offset.1,
-                thickness,
-                run.width,
-                color,
-                clip,
-            );
+            let right_edge = run.x + offset.0 + strip;
+            let left_edge = run.x + offset.0;
+            if run.decoration.underline {
+                let x = if run.writing_mode.is_vertical_rl() {
+                    right_edge
+                } else {
+                    left_edge
+                };
+                fill_rect_optional(
+                    canvas,
+                    x,
+                    run.y + offset.1,
+                    thickness,
+                    run.width,
+                    color,
+                    clip,
+                );
+            }
+            if run.decoration.overline {
+                let x = if run.writing_mode.is_vertical_rl() {
+                    left_edge
+                } else {
+                    right_edge
+                };
+                fill_rect_optional(
+                    canvas,
+                    x,
+                    run.y + offset.1,
+                    thickness,
+                    run.width,
+                    color,
+                    clip,
+                );
+            }
+            if run.decoration.line_through {
+                fill_rect_optional(
+                    canvas,
+                    run.x + offset.0 + (strip - thickness) * 0.5,
+                    run.y + offset.1,
+                    thickness,
+                    run.width,
+                    color,
+                    clip,
+                );
+            }
         }
         return;
     }
@@ -13613,6 +13900,10 @@ fn paint_outline_text_colored(
         width: clip.width * scale,
         height: clip.height * scale,
     });
+    let run_bounds = glyph_bounds(canvas.width, canvas.height, device_clip);
+    if run_bounds.0 >= run_bounds.1 || run_bounds.2 >= run_bounds.3 {
+        return;
+    }
     // css turns ligatures off when letters are spaced apart
     let text: std::borrow::Cow<'_, str> = if run.rtl {
         std::borrow::Cow::Owned(run.text.chars().map(crate::bidi::mirrored).collect())
@@ -13639,12 +13930,17 @@ fn paint_outline_text_colored(
     };
     let spacing = run.letter_spacing * scale;
     let total = shaped.width + spacing * shaped.glyphs.len() as f32;
-    let run_bounds = glyph_bounds(canvas.width, canvas.height, device_clip);
     let gamma = text_gamma_table(color);
     let lcd = device_size <= 48.0;
     let no_planes = canvas.planes().is_empty();
     let no_masks = canvas.masks.is_empty();
+    let subpixel_tables = (lcd && canvas.opaque && no_planes)
+        .then(|| [color.red, color.green, color.blue].map(text_gamma));
     let baseline_y = baseline.round() as i32;
+    let has_clip = device_clip.is_some();
+    let glyph_pad = device_size + stroke * scale + 4.0;
+    let clip_left = run_bounds.0 as f32;
+    let clip_right = run_bounds.1 as f32;
     for (index, glyph) in shaped.glyphs.iter().enumerate() {
         let Some(face) = &glyph.face else {
             continue;
@@ -13657,6 +13953,11 @@ fn paint_outline_text_colored(
         } else {
             pen + offset
         } + gx_off;
+        if has_clip
+            && (x + glyph.advance.max(0.0) + glyph_pad < clip_left || x - glyph_pad > clip_right)
+        {
+            continue;
+        }
         // glyphs rasterize at quarter pixels, so the whole pixel comes from the same rounding
         let x = (x * 4.0).round() / 4.0;
         // font y grows upward while screen y grows downward
@@ -13691,6 +13992,7 @@ fn paint_outline_text_colored(
                 device_clip,
                 run_bounds,
                 gamma,
+                subpixel_tables,
                 lcd,
                 no_planes,
                 no_masks,
@@ -14880,6 +15182,7 @@ mod tests {
                 has_auto_visibility: false,
                 has_anchor_data: false,
                 has_motion_path: false,
+                cached_extent: Default::default(),
             },
             images: Vec::new(),
             prose_selections: vec![crate::layout::ProseSpan {
@@ -15589,6 +15892,7 @@ mod tests {
                 has_auto_visibility: false,
                 has_anchor_data: false,
                 has_motion_path: false,
+                cached_extent: Default::default(),
             },
             images: Vec::new(),
             prose_selections: Vec::new(),
@@ -15771,6 +16075,7 @@ mod tests {
                 has_auto_visibility: false,
                 has_anchor_data: false,
                 has_motion_path: false,
+                cached_extent: Default::default(),
             },
             images: Vec::new(),
             prose_selections: Vec::new(),

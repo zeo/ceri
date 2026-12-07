@@ -34,6 +34,11 @@ pub enum Display {
     TableCaption,
     TableColumn,
     TableColumnGroup,
+    Ruby,
+    RubyBase,
+    RubyText,
+    RubyBaseContainer,
+    RubyTextContainer,
     None,
 }
 
@@ -59,6 +64,11 @@ impl Display {
             Self::TableCaption => "table-caption",
             Self::TableColumn => "table-column",
             Self::TableColumnGroup => "table-column-group",
+            Self::Ruby => "ruby",
+            Self::RubyBase => "ruby-base",
+            Self::RubyText => "ruby-text",
+            Self::RubyBaseContainer => "ruby-base-container",
+            Self::RubyTextContainer => "ruby-text-container",
             Self::None => "none",
         }
     }
@@ -72,6 +82,11 @@ impl Display {
                 | Self::InlineFlex
                 | Self::InlineGrid
                 | Self::InlineTable
+                | Self::Ruby
+                | Self::RubyBase
+                | Self::RubyText
+                | Self::RubyBaseContainer
+                | Self::RubyTextContainer
         )
     }
 }
@@ -1904,26 +1919,147 @@ fn default_tag_kind(name: &str) -> u8 {
     }
 }
 
+#[derive(Default)]
+struct TransitionNodesCache {
+    shared_id: u64,
+    bloom: u64,
+    nodes: crate::hashing::HashSet<NodeId>,
+}
+
+thread_local! {
+    static TRANSITION_NODES_CACHE: RefCell<TransitionNodesCache> = RefCell::new(TransitionNodesCache::default());
+}
+
+#[inline]
+fn node_bloom_bit(node: NodeId) -> u64 {
+    let mut x = (node.index() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    x ^= x >> 32;
+    1_u64 << (x & 63)
+}
+
 fn has_node_transition(state: &StyleState, node: NodeId) -> bool {
     if state.transitions.is_empty() || state.reduced_motion {
         return false;
     }
-    let range = (node, AnimatableProperty::FIRST)..=(node, AnimatableProperty::LAST);
-    state.transitions.range(range).next().is_some()
+    let id = state.transitions.id();
+    let bit = node_bloom_bit(node);
+    TRANSITION_NODES_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.shared_id != id {
+            cache.shared_id = id;
+            cache.bloom = 0;
+            cache.nodes.clear();
+            let mut prev = None;
+            for &(n, _) in state.transitions.keys() {
+                if prev != Some(n) {
+                    prev = Some(n);
+                    cache.bloom |= node_bloom_bit(n);
+                    cache.nodes.insert(n);
+                }
+            }
+        }
+        (cache.bloom & bit) != 0 && cache.nodes.contains(&node)
+    })
 }
 
 // a style worked out under some inputs, with when it next changes and whether it moves
 type MemoizedStyle = (StyleInputs, Rc<Style>, Option<u64>, bool);
 type CascadeStyleEntry = (CascadeStyleKey, Rc<Cascade>, Rc<Style>);
 
+enum MemoSlot {
+    One(MemoizedStyle),
+    Many(Vec<MemoizedStyle>),
+}
+
+impl MemoSlot {
+    #[inline]
+    fn as_slice(&self) -> &[MemoizedStyle] {
+        match self {
+            Self::One(one) => std::slice::from_ref(one),
+            Self::Many(many) => many.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, item: MemoizedStyle) {
+        match self {
+            Self::Many(many) => many.push(item),
+            Self::One(_) => {
+                let placeholder = Self::Many(Vec::new());
+                let prev = std::mem::replace(self, placeholder);
+                let Self::One(first) = prev else {
+                    unreachable!();
+                };
+                *self = Self::Many(vec![first, item]);
+            }
+        }
+    }
+}
+
+enum CascadeSlot {
+    One(CascadeStyleEntry),
+    Many(Vec<CascadeStyleEntry>),
+}
+
+impl CascadeSlot {
+    #[inline]
+    fn as_slice(&self) -> &[CascadeStyleEntry] {
+        match self {
+            Self::One(one) => std::slice::from_ref(one),
+            Self::Many(many) => many.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, item: CascadeStyleEntry) {
+        match self {
+            Self::Many(many) => many.push(item),
+            Self::One(_) => {
+                let placeholder = Self::Many(Vec::new());
+                let prev = std::mem::replace(self, placeholder);
+                let Self::One(first) = prev else {
+                    unreachable!();
+                };
+                *self = Self::Many(vec![first, item]);
+            }
+        }
+    }
+}
+
+enum StyleSlot {
+    One(Rc<Style>),
+    Many(Vec<Rc<Style>>),
+}
+
+impl StyleSlot {
+    #[inline]
+    fn as_slice(&self) -> &[Rc<Style>] {
+        match self {
+            Self::One(one) => std::slice::from_ref(one),
+            Self::Many(many) => many.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, item: Rc<Style>) {
+        match self {
+            Self::Many(many) => many.push(item),
+            Self::One(first) => {
+                let first = first.clone();
+                *self = Self::Many(vec![first, item]);
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct StyleMemo {
-    entries: HashMap<(NodeId, u32), Vec<MemoizedStyle>>,
+    entries: HashMap<(NodeId, u32), MemoSlot>,
     // keeps the Rc<Cascade> alive so its pointer stays unique for the duration of the pass
-    by_cascade: HashMap<u64, Vec<CascadeStyleEntry>>,
+    by_cascade: HashMap<u64, CascadeSlot>,
     // the distinct styles of the pass by a hash of a few fields, so the many elements a page
     // styles alike hold one style between them
-    shared: HashMap<u64, Vec<Rc<Style>>>,
+    shared: HashMap<u64, StyleSlot>,
 }
 
 impl StyleMemo {
@@ -1972,13 +2108,26 @@ impl StyleMemo {
             std::mem::discriminant(&side.style).hash(&mut hasher);
             (side.width + 0.0).to_bits().hash(&mut hasher);
         }
-        let alike = self.shared.entry(hasher.finish()).or_default();
-        if let Some(known) = alike.iter().find(|known| ***known == style) {
-            return known.clone();
+        match self.shared.entry(hasher.finish()) {
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                if let Some(known) = entry
+                    .get()
+                    .as_slice()
+                    .iter()
+                    .find(|known| ***known == style)
+                {
+                    return known.clone();
+                }
+                let style = Rc::new(style);
+                entry.get_mut().push(style.clone());
+                style
+            }
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let style = Rc::new(style);
+                entry.insert(StyleSlot::One(style.clone()));
+                style
+            }
         }
-        let style = Rc::new(style);
-        alike.push(style.clone());
-        style
     }
 }
 
@@ -2019,6 +2168,7 @@ pub(crate) fn is_print_media() -> bool {
 struct Matching {
     document: u64,
     selector_version: u64,
+    rules_version: u64,
     hovered_part: Option<(NodeId, PseudoElement)>,
     focused: Option<NodeId>,
     focus_visible: bool,
@@ -2060,6 +2210,10 @@ impl Matching {
             (
                 self.selector_version != other.selector_version,
                 "kept: cascades dropped by selector version",
+            ),
+            (
+                self.rules_version != other.rules_version,
+                "kept: cascades dropped by rules version",
             ),
             (
                 self.hovered_part != other.hovered_part,
@@ -2122,6 +2276,7 @@ impl Matching {
         Self {
             document: document.identity(),
             selector_version: document.selector_version(),
+            rules_version: document.rules_version(),
             hovered_part: state.hovered_part,
             focused: state.focused,
             focus_visible: state.focus_visible,
@@ -2175,7 +2330,14 @@ struct MatchedRuleKey {
     proximity: usize,
 }
 
-type RuleSetCache = HashMap<u64, Vec<(Box<[MatchedRuleKey]>, std::rc::Weak<Cascade>)>>;
+type RuleSetCache = HashMap<
+    u64,
+    Vec<(
+        Box<[MatchedRuleKey]>,
+        Option<Box<str>>,
+        std::rc::Weak<Cascade>,
+    )>,
+>;
 
 // the cascades of one sheet over one document, kept from layout to layout while nothing a
 // selector reads has changed
@@ -2348,6 +2510,19 @@ pub(crate) fn forget_custom_property_passes() {
         cache.slots.clear();
         cache.slots.shrink_to_fit();
         cache.stamp = 1;
+    });
+    INHERITED_CUSTOM_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        cache.slots.clear();
+        cache.slots.shrink_to_fit();
+        cache.stamp = 1;
+    });
+    TRANSITION_NODES_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        cache.shared_id = 0;
+        cache.bloom = 0;
+        cache.nodes.clear();
+        cache.nodes.shrink_to_fit();
     });
 }
 
@@ -2593,6 +2768,66 @@ impl Edges {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum RubyPosition {
+    Over,
+    Under,
+    AlternateOver,
+    AlternateUnder,
+    InterCharacter,
+}
+
+impl RubyPosition {
+    fn parse(value: &str) -> Option<Self> {
+        let words: Vec<String> = value
+            .split_whitespace()
+            .map(|w| w.to_ascii_lowercase())
+            .collect();
+        match words.as_slice() {
+            [a] if a == "over" => Some(Self::Over),
+            [a] if a == "under" => Some(Self::Under),
+            [a] if a == "alternate" => Some(Self::AlternateOver),
+            [a] if a == "inter-character" => Some(Self::InterCharacter),
+            [a, b] if (a == "alternate" && b == "over") || (a == "over" && b == "alternate") => {
+                Some(Self::AlternateOver)
+            }
+            [a, b] if (a == "alternate" && b == "under") || (a == "under" && b == "alternate") => {
+                Some(Self::AlternateUnder)
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_over_for_tier(self, tier: usize) -> bool {
+        match self {
+            Self::Over | Self::InterCharacter => true,
+            Self::Under => false,
+            Self::AlternateOver => tier.is_multiple_of(2),
+            Self::AlternateUnder => !tier.is_multiple_of(2),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum RubyAlign {
+    Start,
+    Center,
+    SpaceBetween,
+    SpaceAround,
+}
+
+impl RubyAlign {
+    fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "start" => Some(Self::Start),
+            "center" => Some(Self::Center),
+            "space-between" => Some(Self::SpaceBetween),
+            "space-around" => Some(Self::SpaceAround),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct InheritedText {
     pub(crate) transform: TextTransform,
@@ -2630,6 +2865,8 @@ pub(crate) struct InheritedText {
     pub(crate) rtl: bool,
     pub(crate) writing_mode: WritingMode,
     pub(crate) text_orientation: TextOrientation,
+    pub(crate) ruby_position: RubyPosition,
+    pub(crate) ruby_align: RubyAlign,
     pub(crate) italic: bool,
     pub(crate) font_variations: crate::font::FontVariations,
     pub(crate) optical_sizing: bool,
@@ -2672,6 +2909,8 @@ impl Default for InheritedText {
             rtl: false,
             writing_mode: WritingMode::HorizontalTb,
             text_orientation: TextOrientation::Mixed,
+            ruby_position: RubyPosition::Over,
+            ruby_align: RubyAlign::SpaceAround,
             italic: false,
             font_variations: crate::font::FontVariations::default(),
             optical_sizing: true,
@@ -2763,6 +3002,8 @@ impl InheritedText {
             rtl,
             writing_mode,
             text_orientation,
+            ruby_position,
+            ruby_align,
             italic,
             font_variations,
             optical_sizing,
@@ -2802,6 +3043,8 @@ impl InheritedText {
             && *rtl == style.rtl
             && *writing_mode == style.writing_mode
             && *text_orientation == style.text_orientation
+            && *ruby_position == style.ruby_position
+            && *ruby_align == style.ruby_align
             && *italic == style.italic
             && *font_variations == style.font_variations
             && *optical_sizing == style.optical_sizing
@@ -2847,7 +3090,9 @@ impl InheritedText {
             | (u64::from(self.decoration.line_through) << 51)
             | ((self.decoration.style as u64) << 52)
             | ((self.text_wrap_style as u64) << 55)
-            | ((self.hyphens as u64) << 57);
+            | ((self.hyphens as u64) << 57)
+            | ((self.ruby_position as u64) << 59)
+            | ((self.ruby_align as u64) << 62);
         packed.hash(&mut h);
         if matches!(
             self.list_style_type,
@@ -3006,6 +3251,8 @@ pub(crate) fn inherited_text(style: &Style) -> InheritedText {
         rtl: style.rtl,
         writing_mode: style.writing_mode,
         text_orientation: style.text_orientation,
+        ruby_position: style.ruby_position,
+        ruby_align: style.ruby_align,
         italic: style.italic,
         font_variations: style.font_variations,
         optical_sizing: style.optical_sizing,
@@ -3171,32 +3418,54 @@ pub(crate) struct TransitionState {
     pub(crate) timing: Timing,
 }
 
+static NEXT_SHARED_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[inline]
+fn next_shared_id() -> u64 {
+    NEXT_SHARED_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 // rc-backed collection shared across copies of style state; empty instances reuse one
 // thread-local allocation and equality short-circuits on pointer identity
-pub(crate) struct Shared<T>(Rc<T>);
+pub(crate) struct Shared<T> {
+    inner: Rc<T>,
+    id: u64,
+}
 
 impl<T> Shared<T> {
     pub(crate) fn new(value: T) -> Self {
-        Self(Rc::new(value))
+        Self {
+            inner: Rc::new(value),
+            id: next_shared_id(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn id(&self) -> u64 {
+        self.id
     }
 
     pub(crate) fn make_mut(&mut self) -> &mut T
     where
         T: Clone,
     {
-        Rc::make_mut(&mut self.0)
+        self.id = next_shared_id();
+        Rc::make_mut(&mut self.inner)
     }
 }
 
 impl<T> Clone for Shared<T> {
     fn clone(&self) -> Self {
-        Self(Rc::clone(&self.0))
+        Self {
+            inner: Rc::clone(&self.inner),
+            id: self.id,
+        }
     }
 }
 
 impl<T: std::fmt::Debug> std::fmt::Debug for Shared<T> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Debug::fmt(&*self.0, formatter)
+        std::fmt::Debug::fmt(&*self.inner, formatter)
     }
 }
 
@@ -3204,13 +3473,13 @@ impl<T> std::ops::Deref for Shared<T> {
     type Target = T;
 
     fn deref(&self) -> &T {
-        &self.0
+        &self.inner
     }
 }
 
 impl<T: PartialEq> PartialEq for Shared<T> {
     fn eq(&self, other: &Self) -> bool {
-        Rc::ptr_eq(&self.0, &other.0) || *self.0 == *other.0
+        self.id == other.id || Rc::ptr_eq(&self.inner, &other.inner) || *self.inner == *other.inner
     }
 }
 
@@ -3218,7 +3487,7 @@ impl<T: Eq> Eq for Shared<T> {}
 
 impl<T: PartialEq> PartialEq<T> for Shared<T> {
     fn eq(&self, other: &T) -> bool {
-        *self.0 == *other
+        *self.inner == *other
     }
 }
 
@@ -3230,7 +3499,7 @@ where
     type IntoIter = <&'a T as IntoIterator>::IntoIter;
 
     fn into_iter(self) -> Self::IntoIter {
-        (&*self.0).into_iter()
+        (&*self.inner).into_iter()
     }
 }
 
@@ -3250,7 +3519,10 @@ impl<T: EmptyShared> Shared<T> {
         if value.is_empty_value() {
             T::empty_shared()
         } else {
-            Self(Rc::new(value))
+            Self {
+                inner: Rc::new(value),
+                id: next_shared_id(),
+            }
         }
     }
 }
@@ -3263,7 +3535,10 @@ macro_rules! impl_empty_shared {
                     thread_local! {
                         static EMPTY: Rc<$ty> = Rc::new(<$ty>::default());
                     }
-                    EMPTY.with(|empty| Shared(Rc::clone(empty)))
+                    EMPTY.with(|empty| Shared {
+                        inner: Rc::clone(empty),
+                        id: 0,
+                    })
                 }
 
                 fn is_empty_value(&self) -> bool {
@@ -5440,6 +5715,66 @@ fn predefined_counter_rule(name: &str) -> Option<CounterStyleRule> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ShapeOutsideData {
+    pub(crate) shape: Option<crate::clip_path::ClipPath>,
+    pub(crate) margin: Length,
+}
+
+impl Default for ShapeOutsideData {
+    fn default() -> Self {
+        Self {
+            shape: None,
+            margin: Length::px(0.0),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ShapeOutsideStyle(std::num::NonZeroU32);
+
+thread_local! {
+    static SHAPE_OUTSIDE_STYLES: RefCell<Vec<ShapeOutsideData>> = const { RefCell::new(Vec::new()) };
+}
+
+impl ShapeOutsideStyle {
+    pub(crate) fn data(self) -> ShapeOutsideData {
+        SHAPE_OUTSIDE_STYLES.with(|table| {
+            table
+                .borrow()
+                .get((self.0.get() - 1) as usize)
+                .copied()
+                .unwrap_or_default()
+        })
+    }
+
+    fn intern(data: ShapeOutsideData) -> Option<Self> {
+        if data.shape.is_none() && data.margin == Length::px(0.0) {
+            return None;
+        }
+        SHAPE_OUTSIDE_STYLES.with(|table| {
+            let mut table = table.borrow_mut();
+            if let Some(pos) = table.iter().position(|entry| *entry == data) {
+                return std::num::NonZeroU32::new(pos as u32 + 1).map(Self);
+            }
+            let id = table.len() as u32;
+            table.push(data);
+            std::num::NonZeroU32::new(id + 1).map(Self)
+        })
+    }
+}
+
+fn parse_shape_margin(value: &str) -> Option<Length> {
+    let length = parse_length(value)?;
+    if length == Length::Auto {
+        return None;
+    }
+    if length.resolve(100.0, 16.0).is_some_and(|px| px < 0.0) {
+        return None;
+    }
+    Some(length)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Style {
     pub display: Display,
     pub position: Position,
@@ -5521,6 +5856,8 @@ pub(crate) struct Style {
     pub unicode_bidi: UnicodeBidi,
     pub writing_mode: WritingMode,
     pub text_orientation: TextOrientation,
+    pub(crate) ruby_position: RubyPosition,
+    pub(crate) ruby_align: RubyAlign,
     // font-style italic or oblique
     pub italic: bool,
     pub font_variations: crate::font::FontVariations,
@@ -5594,6 +5931,7 @@ pub(crate) struct Style {
     pub perspective_origin: (Length, Length),
     pub backface_hidden: bool,
     pub(crate) clip_path: Option<crate::clip_path::ClipPath>,
+    pub(crate) shape_outside: Option<ShapeOutsideStyle>,
     pub(crate) anchor: Option<AnchorStyle>,
     pub(crate) multicol: Option<MultiColStyle>,
     pub(crate) counter_ops: Option<CounterOpsStyle>,
@@ -5802,6 +6140,8 @@ impl Style {
             unicode_bidi: UnicodeBidi::Normal,
             writing_mode: parent_text.writing_mode,
             text_orientation: parent_text.text_orientation,
+            ruby_position: parent_text.ruby_position,
+            ruby_align: parent_text.ruby_align,
             italic: parent_text.italic,
             font_variations: parent_text.font_variations,
             optical_sizing: parent_text.optical_sizing,
@@ -5863,6 +6203,7 @@ impl Style {
             perspective_origin: (Length::percent(50.0), Length::percent(50.0)),
             backface_hidden: false,
             clip_path: None,
+            shape_outside: None,
             anchor: None,
             multicol: None,
             counter_ops: None,
@@ -6865,11 +7206,14 @@ impl RuleIndex {
                     let lower = name.to_ascii_lowercase();
                     target.attr_bloom |= crate::dom::attr_bloom_mask(&lower);
                     target.by_attr.entry(lower).or_default().push(entry);
-                } else if subject
-                    .pseudo_classes
-                    .iter()
-                    .any(|class| matches!(class, PseudoClass::Root))
-                {
+                } else if subject.pseudo_classes.iter().any(|class| {
+                    matches!(
+                        class,
+                        PseudoClass::Root
+                            | PseudoClass::ActiveViewTransition
+                            | PseudoClass::ActiveViewTransitionType(_)
+                    )
+                }) {
                     target.root_only.push(entry);
                 } else {
                     target.universal.push(entry);
@@ -9819,7 +10163,7 @@ impl Stylesheet {
                     .insert(name.to_string(), val);
             }
         }
-        if !state.transitions.is_empty() {
+        if !state.transitions.is_empty() && has_node_transition(state, node) {
             let range =
                 (node, AnimatableProperty::CUSTOM_FIRST)..=(node, AnimatableProperty::CUSTOM_LAST);
             for ((_, property), active) in state.transitions.range(range) {
@@ -10542,8 +10886,8 @@ impl Stylesheet {
         let lookup = STYLE_MEMO.with(|memo| {
             let borrow = memo.borrow();
             let memo = borrow.as_ref()?;
-            Some(memo.entries.get(&key).and_then(|entries| {
-                entries
+            Some(memo.entries.get(&key).and_then(|slot| {
+                slot.as_slice()
                     .iter()
                     .find(|(seen, _, _, _)| {
                         seen.stylesheet == self
@@ -10655,13 +10999,19 @@ impl Stylesheet {
                 let shared = memo
                     .by_cascade
                     .get(&hash)?
+                    .as_slice()
                     .iter()
                     .find(|(seen, _, _)| seen == ckey)
                     .map(|(_, _, style)| style.clone())?;
-                memo.entries
-                    .entry(key)
-                    .or_insert_with(|| Vec::with_capacity(1))
-                    .push((inputs.take().unwrap(), shared.clone(), None, false));
+                let item = (inputs.take().unwrap(), shared.clone(), None, false);
+                match memo.entries.entry(key) {
+                    std::collections::hash_map::Entry::Occupied(mut entry) => {
+                        entry.get_mut().push(item);
+                    }
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        entry.insert(MemoSlot::One(item));
+                    }
+                }
                 Some(shared)
             });
             if let Some(style) = hit {
@@ -10701,19 +11051,29 @@ impl Stylesheet {
             if let Some(memo) = memo.borrow_mut().as_mut() {
                 let shared = memo.share(style);
                 // most elements are styled under one set of inputs a pass
-                memo.entries
-                    .entry(key)
-                    .or_insert_with(|| Vec::with_capacity(1))
-                    .push((inputs, shared.clone(), wake, moving));
+                let item = (inputs, shared.clone(), wake, moving);
+                match memo.entries.entry(key) {
+                    std::collections::hash_map::Entry::Occupied(mut entry) => {
+                        entry.get_mut().push(item);
+                    }
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        entry.insert(MemoSlot::One(item));
+                    }
+                }
                 if shareable
                     && !moving
                     && wake.is_none()
                     && let Some((hash, ckey)) = cascade_key
                 {
-                    memo.by_cascade
-                        .entry(hash)
-                        .or_insert_with(|| Vec::with_capacity(1))
-                        .push((ckey, cascaded, shared.clone()));
+                    let citem = (ckey, cascaded, shared.clone());
+                    match memo.by_cascade.entry(hash) {
+                        std::collections::hash_map::Entry::Occupied(mut entry) => {
+                            entry.get_mut().push(citem);
+                        }
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            entry.insert(CascadeSlot::One(citem));
+                        }
+                    }
                 }
                 return Some(shared);
             }
@@ -10975,8 +11335,7 @@ impl Stylesheet {
             );
         }
         if let Some(node) = own
-            && !state.transitions.is_empty()
-            && !state.reduced_motion
+            && has_node_transition(state, node)
         {
             let range = (node, AnimatableProperty::FIRST)..=(node, AnimatableProperty::LAST);
             for ((_, property), active) in state.transitions.range(range) {
@@ -12537,7 +12896,7 @@ impl Stylesheet {
     // computes style and animation timing for a view-transition pseudo-element on the root
     #[cfg_attr(debug_assertions, inline(never))]
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn view_transition_pseudo_style(
+    pub(crate) fn view_transition_pseudo_style_info(
         &self,
         document: &Document,
         root_node: NodeId,
@@ -12548,7 +12907,7 @@ impl Stylesheet {
         parent: (f32, Color, FontWeight, SharedText),
         state: &StyleState,
         inherited_timing: (u64, u64, Timing),
-    ) -> (Box<Style>, u64, u64, Timing, bool) {
+    ) -> ViewTransitionPseudoStyle {
         let prev_only = VT_ONLY_CHILD.with(|flag| flag.replace(only_child));
         let mut vt_state = state.clone();
         vt_state.clock = elapsed_ms;
@@ -12561,8 +12920,33 @@ impl Stylesheet {
         let mut inherit_duration = false;
         let mut inherit_delay = false;
         let mut inherit_timing = false;
-        for (property, (_, _, value)) in cascaded.iter() {
+        let mut suppress_ua_anim = false;
+        let mut has_explicit_border_radius = false;
+        // apply the animation shorthand before longhands so hash iteration order cannot clobber longhands
+        if let Some((_, _, value)) = cascaded.get("animation") {
             let trimmed = value.trim();
+            if first_top_level_item(trimmed).eq_ignore_ascii_case("none") {
+                suppress_ua_anim = true;
+            }
+            if builder.apply("animation", value) {
+                has_explicit_duration = true;
+                has_explicit_delay = true;
+                has_explicit_timing = true;
+            }
+        }
+        for (property, (_, _, value)) in cascaded.iter() {
+            if property == "border-radius"
+                || (property.starts_with("border-") && property.ends_with("-radius"))
+            {
+                has_explicit_border_radius = true;
+            }
+            if property == "animation" {
+                continue;
+            }
+            let trimmed = value.trim();
+            if property == "animation-name" {
+                suppress_ua_anim = first_top_level_item(trimmed).eq_ignore_ascii_case("none");
+            }
             if property == "animation-duration" && trimmed.eq_ignore_ascii_case("inherit") {
                 inherit_duration = true;
                 continue;
@@ -12577,11 +12961,6 @@ impl Stylesheet {
             }
             if builder.apply(property, value) {
                 match property.as_str() {
-                    "animation" => {
-                        has_explicit_duration = true;
-                        has_explicit_delay = true;
-                        has_explicit_timing = true;
-                    }
                     "animation-duration" => has_explicit_duration = true,
                     "animation-delay" => has_explicit_delay = true,
                     "animation-timing-function" => has_explicit_timing = true,
@@ -12638,7 +13017,148 @@ impl Stylesheet {
             style.pointer_events = parent_pointer_events;
         }
         VT_ONLY_CHILD.with(|flag| flag.set(prev_only));
-        (Box::new(style), duration, delay, timing, has_custom_anim)
+        ViewTransitionPseudoStyle {
+            style: Box::new(style),
+            duration,
+            delay,
+            timing,
+            has_custom_anim,
+            suppress_ua_anim,
+            has_explicit_border_radius,
+        }
+    }
+
+    // tuple wrapper retained for script view-transition timing callers
+    #[cfg_attr(debug_assertions, inline(never))]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn view_transition_pseudo_style(
+        &self,
+        document: &Document,
+        root_node: NodeId,
+        pseudo: PseudoElement,
+        only_child: bool,
+        parent_pointer_events: bool,
+        elapsed_ms: u64,
+        parent: (f32, Color, FontWeight, SharedText),
+        state: &StyleState,
+        inherited_timing: (u64, u64, Timing),
+    ) -> (Box<Style>, u64, u64, Timing, bool) {
+        let info = self.view_transition_pseudo_style_info(
+            document,
+            root_node,
+            pseudo,
+            only_child,
+            parent_pointer_events,
+            elapsed_ms,
+            parent,
+            state,
+            inherited_timing,
+        );
+        let (duration, delay) = if info.suppress_ua_anim && !info.has_custom_anim {
+            (0, 0)
+        } else {
+            (info.duration, info.delay)
+        };
+        (
+            info.style,
+            duration,
+            delay,
+            info.timing,
+            info.has_custom_anim,
+        )
+    }
+
+    // computes the longest delay + duration across active view-transition pseudo-elements
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub fn view_transition_max_duration(&self, document: &Document, clock_ms: u64) -> u64 {
+        let Some(vt) = document.view_transition() else {
+            return 0;
+        };
+        let Some(root_el) = document.document_element() else {
+            return vt.default_duration;
+        };
+        let state = StyleState {
+            clock: clock_ms,
+            ..StyleState::default()
+        };
+        let parent = (
+            16.0,
+            Color::BLACK,
+            FontWeight::NORMAL,
+            SharedText::default(),
+        );
+        let default_timing = (vt.default_duration, 0_u64, Timing::EASE);
+        let mut max_end = 0_u64;
+        for name in &vt.ordered_names {
+            let old_present = vt.old_captures.contains_key(name);
+            let new_present = vt.new_captures.contains_key(name);
+            if !old_present && !new_present {
+                continue;
+            }
+            let target = ViewTransitionTarget::Named(ViewTransitionName::intern(name));
+            let g = self.view_transition_pseudo_style_info(
+                document,
+                root_el,
+                PseudoElement::ViewTransitionGroup(target),
+                false,
+                false,
+                0,
+                parent.clone(),
+                &state,
+                default_timing,
+            );
+            if !g.suppress_ua_anim || g.has_custom_anim {
+                max_end = max_end.max(g.delay.saturating_add(g.duration));
+            }
+            let p = self.view_transition_pseudo_style_info(
+                document,
+                root_el,
+                PseudoElement::ViewTransitionImagePair(target),
+                false,
+                false,
+                0,
+                parent.clone(),
+                &state,
+                (g.duration, g.delay, g.timing),
+            );
+            if p.has_custom_anim {
+                max_end = max_end.max(p.delay.saturating_add(p.duration));
+            }
+            let pair_timing = (p.duration, p.delay, p.timing);
+            if old_present {
+                let o = self.view_transition_pseudo_style_info(
+                    document,
+                    root_el,
+                    PseudoElement::ViewTransitionOld(target),
+                    !new_present,
+                    false,
+                    0,
+                    parent.clone(),
+                    &state,
+                    pair_timing,
+                );
+                if !o.suppress_ua_anim || o.has_custom_anim {
+                    max_end = max_end.max(o.delay.saturating_add(o.duration));
+                }
+            }
+            if new_present {
+                let n = self.view_transition_pseudo_style_info(
+                    document,
+                    root_el,
+                    PseudoElement::ViewTransitionNew(target),
+                    !old_present,
+                    false,
+                    0,
+                    parent.clone(),
+                    &state,
+                    pair_timing,
+                );
+                if !n.suppress_ua_anim || n.has_custom_anim {
+                    max_end = max_end.max(n.delay.saturating_add(n.duration));
+                }
+            }
+        }
+        max_end
     }
 
     pub(crate) fn font_faces(&self) -> &[FontFaceRule] {
@@ -13229,10 +13749,11 @@ impl Stylesheet {
             let mut cascades = self.cascades.borrow_mut();
             return share_borrowed_cascade(&mut cascades.shared, HashMap::default());
         };
-        let has_inline =
-            pseudo.is_none() && !document.style_blocked(node) && element.attr("style").is_some();
+        let inline = (pseudo.is_none() && !document.style_blocked(node))
+            .then(|| element.attr("style"))
+            .flatten();
         let has_svg_hints = element.namespace == Namespace::Svg && pseudo.is_none();
-        if !document.has_shadow_roots() && !has_inline && !has_svg_hints {
+        if !document.has_shadow_roots() && !has_svg_hints {
             return with_user_agent_sheet(|ua| {
                 let target = CascadeTarget {
                     element,
@@ -13254,15 +13775,19 @@ impl Stylesheet {
                 use std::hash::{Hash, Hasher};
                 let mut hasher = crate::hashing::Fast::default();
                 matched.as_slice().hash(&mut hasher);
+                inline.hash(&mut hasher);
                 let hash = hasher.finish();
                 let hit = {
                     let mut cascades = self.cascades.borrow_mut();
                     cascades.rule_sets.get_mut(&hash).and_then(|bucket| {
-                        bucket.retain(|(_, weak)| weak.strong_count() > 0);
+                        bucket.retain(|(_, _, weak)| weak.strong_count() > 0);
                         bucket
                             .iter()
-                            .find(|(keys, _)| keys.as_ref() == matched.as_slice())
-                            .and_then(|(_, weak)| weak.upgrade())
+                            .find(|(keys, saved_inline, _)| {
+                                saved_inline.as_deref() == inline
+                                    && keys.as_ref() == matched.as_slice()
+                            })
+                            .and_then(|(_, _, weak)| weak.upgrade())
                     })
                 };
                 if let Some(found) = hit {
@@ -13278,16 +13803,43 @@ impl Stylesheet {
                     };
                     push_rule_declarations(rule, key.specificity, key.proximity, &mut values);
                 }
+                if let Some(inline_text) = inline {
+                    let mut inline_dropped = Vec::new();
+                    if let Ok(declarations) =
+                        parse_declarations(inline_text, Some(&mut inline_dropped))
+                    {
+                        for (position, declaration) in declarations.into_iter().enumerate() {
+                            let specificity = if declaration.important {
+                                Specificity::INLINE_IMPORTANT
+                            } else {
+                                Specificity::INLINE
+                            };
+                            let replace = values
+                                .get(declaration.property.as_str())
+                                .is_none_or(|current| specificity >= current.0);
+                            if replace {
+                                values.insert(
+                                    Cow::Owned(declaration.property),
+                                    (
+                                        specificity,
+                                        (usize::MAX >> 1) | position,
+                                        Cow::Owned(declaration.value),
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
                 let mut cascades = self.cascades.borrow_mut();
                 let cascade = share_borrowed_cascade(&mut cascades.shared, values);
-                if cascades.rule_sets.len() >= 2048 {
+                if cascades.rule_sets.len() >= 4096 {
                     cascades.rule_sets.clear();
                 }
-                cascades
-                    .rule_sets
-                    .entry(hash)
-                    .or_default()
-                    .push((matched.as_slice().into(), Rc::downgrade(&cascade)));
+                cascades.rule_sets.entry(hash).or_default().push((
+                    matched.as_slice().into(),
+                    inline.map(Box::from),
+                    Rc::downgrade(&cascade),
+                ));
                 MATCHED_SCRATCH.with(|buf| *buf.borrow_mut() = matched);
                 cascade
             });
@@ -14290,10 +14842,22 @@ struct RelativeSelector {
     selector: Selector,
 }
 
+pub(crate) struct ViewTransitionPseudoStyle {
+    pub(crate) style: Box<Style>,
+    pub(crate) duration: u64,
+    pub(crate) delay: u64,
+    pub(crate) timing: Timing,
+    pub(crate) has_custom_anim: bool,
+    pub(crate) suppress_ua_anim: bool,
+    pub(crate) has_explicit_border_radius: bool,
+}
+
 #[derive(Clone, Debug)]
 enum PseudoClass {
     Root,
     Scope,
+    ActiveViewTransition,
+    ActiveViewTransitionType(Vec<String>),
     Hover,
     Focus,
     FocusVisible,
@@ -15062,6 +15626,23 @@ impl PseudoClass {
                 || document.document_element() == Some(node),
                 |root| root == node,
             ),
+            Self::ActiveViewTransition => {
+                document.is_view_transition_in_flight()
+                    && state.root.map_or_else(
+                        || document.document_element() == Some(node),
+                        |root| root == node,
+                    )
+            }
+            Self::ActiveViewTransitionType(types) => {
+                document.is_view_transition_in_flight()
+                    && types
+                        .iter()
+                        .any(|kind| document.has_view_transition_type(kind))
+                    && state.root.map_or_else(
+                        || document.document_element() == Some(node),
+                        |root| root == node,
+                    )
+            }
             Self::Scope => ACTIVE_SCOPE_ROOT.with(std::cell::Cell::get).map_or_else(
                 || {
                     state.root.map_or_else(
@@ -16228,6 +16809,24 @@ fn parse_compound_selector(source: &str, cursor: &mut usize) -> Result<CompoundS
                         "nth-of-type" => PseudoClass::NthOfType(pattern),
                         _ => PseudoClass::NthLastOfType(pattern),
                     }
+                } else if functional && name == "active-view-transition-type" {
+                    let argument = parse_function_argument(source, cursor)?;
+                    let mut types = Vec::new();
+                    for part in argument.split(',') {
+                        let ident = part.trim();
+                        if !is_valid_custom_ident(ident) {
+                            return Err(format!(
+                                "invalid active-view-transition-type argument: {source}"
+                            ));
+                        }
+                        types.push(ident.to_string());
+                    }
+                    if types.is_empty() {
+                        return Err(format!(
+                            "empty active-view-transition-type argument: {source}"
+                        ));
+                    }
+                    PseudoClass::ActiveViewTransitionType(types)
                 } else if name == "host" && source.as_bytes().get(*cursor) == Some(&b'(') {
                     let argument = parse_function_argument(source, cursor)?;
                     PseudoClass::Host(Selector::parse_list(&argument)?)
@@ -16269,6 +16868,7 @@ fn parse_compound_selector(source: &str, cursor: &mut usize) -> Result<CompoundS
                         "user-invalid" => PseudoClass::UserInvalid,
                         "defined" => PseudoClass::Defined,
                         "modal" => PseudoClass::Modal,
+                        "active-view-transition" => PseudoClass::ActiveViewTransition,
                         _ => return Err(format!("unsupported pseudo-class: :{name}")),
                     }
                 };
@@ -20688,6 +21288,8 @@ fn reset_inherited_property(style: &mut Style, from: &Style, property: &str) -> 
         "direction" => style.rtl = from.rtl,
         "writing-mode" => style.writing_mode = from.writing_mode,
         "text-orientation" => style.text_orientation = from.text_orientation,
+        "ruby-position" => style.ruby_position = from.ruby_position,
+        "ruby-align" => style.ruby_align = from.ruby_align,
         "orphans" => style.orphans = from.orphans,
         "widows" => style.widows = from.widows,
         "page" => style.page_name = from.page_name,
@@ -20812,6 +21414,24 @@ fn reset_property(style: &mut Style, from: &Style, property: &str) {
         "clip-path" => {
             style.clip_path = from.clip_path;
             style.svg.set_clip_path_url(from.svg.clip_path_url());
+        }
+        "shape-outside" => {
+            let mut data = style
+                .shape_outside
+                .map(ShapeOutsideStyle::data)
+                .unwrap_or_default();
+            data.shape = from.shape_outside.and_then(|s| s.data().shape);
+            style.shape_outside = ShapeOutsideStyle::intern(data);
+        }
+        "shape-margin" => {
+            let mut data = style
+                .shape_outside
+                .map(ShapeOutsideStyle::data)
+                .unwrap_or_default();
+            data.margin = from
+                .shape_outside
+                .map_or(Length::px(0.0), |s| s.data().margin);
+            style.shape_outside = ShapeOutsideStyle::intern(data);
         }
         "mask" => {
             style.masks = from.masks;
@@ -21286,6 +21906,8 @@ const SUPPORTED_PROPERTIES: &[&str] = &[
     "caption-side",
     "clear",
     "clip-path",
+    "shape-outside",
+    "shape-margin",
     "color",
     "column-count",
     "column-fill",
@@ -21454,6 +22076,8 @@ const SUPPORTED_PROPERTIES: &[&str] = &[
     "contain-intrinsic-block-size",
     "writing-mode",
     "text-orientation",
+    "ruby-position",
+    "ruby-align",
     "inline-size",
     "block-size",
     "min-inline-size",
@@ -21780,6 +22404,19 @@ pub(crate) fn supports_declaration(property: &str, value: &str) -> bool {
                 || crate::svg::parse_url_ref(value).is_some()
                 || crate::clip_path::ClipPath::parse(value).is_some()
         }
+        "shape-outside" => {
+            let lower = value.trim().to_ascii_lowercase();
+            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
+                || lower.contains("var(")
+                || lower == "none"
+                || crate::clip_path::ClipPath::parse_shape_outside(value).is_some()
+        }
+        "shape-margin" => {
+            let lower = value.trim().to_ascii_lowercase();
+            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
+                || lower.contains("var(")
+                || parse_shape_margin(value).is_some()
+        }
         "filter" | "backdrop-filter" => parse_filter_list(value).is_some(),
         "content-visibility" => {
             let lower = value.trim().to_ascii_lowercase();
@@ -21844,6 +22481,18 @@ pub(crate) fn supports_declaration(property: &str, value: &str) -> bool {
             CSS_WIDE_KEYWORDS.contains(&lower.as_str())
                 || lower.contains("var(")
                 || TextOrientation::parse(&lower).is_some()
+        }
+        "ruby-position" => {
+            let lower = value.trim().to_ascii_lowercase();
+            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
+                || lower.contains("var(")
+                || RubyPosition::parse(&lower).is_some()
+        }
+        "ruby-align" => {
+            let lower = value.trim().to_ascii_lowercase();
+            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
+                || lower.contains("var(")
+                || RubyAlign::parse(&lower).is_some()
         }
         "unicode-bidi" => {
             let lower = value.trim().to_ascii_lowercase();
@@ -22364,6 +23013,25 @@ fn parse_declaration(text: &str) -> Result<Declaration, String> {
         {
             return Err(format!("invalid clip-path declaration: {text}"));
         }
+    } else if property == "shape-outside" {
+        let lower = value.to_ascii_lowercase();
+        if !CSS_WIDE_KEYWORDS.contains(&lower.as_str())
+            && lower != "none"
+            && !lower.contains("var(")
+            && !lower.contains("env(")
+            && crate::clip_path::ClipPath::parse_shape_outside(value).is_none()
+        {
+            return Err(format!("invalid shape-outside declaration: {text}"));
+        }
+    } else if property == "shape-margin" {
+        let lower = value.to_ascii_lowercase();
+        if !CSS_WIDE_KEYWORDS.contains(&lower.as_str())
+            && !lower.contains("var(")
+            && !lower.contains("env(")
+            && parse_shape_margin(value).is_none()
+        {
+            return Err(format!("invalid shape-margin declaration: {text}"));
+        }
     } else if !property.starts_with("--") && value.as_bytes().contains(&b'(') {
         let lower = value.to_ascii_lowercase();
         if !lower.contains("var(")
@@ -22435,6 +23103,11 @@ mark { background-color: yellow; color: black }
 a:any-link { color: #0000ee; cursor: pointer; text-decoration: underline }
 u, ins { text-decoration: underline }
 s, strike, del { text-decoration: line-through }
+ruby { display: ruby }
+rb { display: ruby-base }
+rt { display: ruby-text; font-size: 50%; line-height: 1 }
+rtc { display: ruby-text-container; font-size: 50%; line-height: 1 }
+rp { display: none }
 center, th, caption { text-align: center }
 ul, ol, menu { padding-left: 40px }
 ul, menu { list-style-type: disc }
@@ -22562,6 +23235,11 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
                 "table-caption" => Display::TableCaption,
                 "table-column" => Display::TableColumn,
                 "table-column-group" => Display::TableColumnGroup,
+                "ruby" => Display::Ruby,
+                "ruby-base" => Display::RubyBase,
+                "ruby-text" => Display::RubyText,
+                "ruby-base-container" => Display::RubyBaseContainer,
+                "ruby-text-container" => Display::RubyTextContainer,
                 _ => Display::Block,
             };
         }
@@ -22916,6 +23594,16 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
         "text-orientation" => {
             if let Some(orientation) = TextOrientation::parse(value) {
                 style.text_orientation = orientation;
+            }
+        }
+        "ruby-position" => {
+            if let Some(pos) = RubyPosition::parse(value) {
+                style.ruby_position = pos;
+            }
+        }
+        "ruby-align" => {
+            if let Some(align) = RubyAlign::parse(value) {
+                style.ruby_align = align;
             }
         }
         "white-space" => {
@@ -23493,6 +24181,29 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
             } else if let Some(path) = crate::clip_path::ClipPath::parse(value) {
                 style.clip_path = Some(path);
                 style.svg.set_clip_path_url(0);
+            }
+        }
+        "shape-outside" => {
+            let mut data = style
+                .shape_outside
+                .map(ShapeOutsideStyle::data)
+                .unwrap_or_default();
+            if value.trim().eq_ignore_ascii_case("none") {
+                data.shape = None;
+                style.shape_outside = ShapeOutsideStyle::intern(data);
+            } else if let Some(shape) = crate::clip_path::ClipPath::parse_shape_outside(value) {
+                data.shape = Some(shape);
+                style.shape_outside = ShapeOutsideStyle::intern(data);
+            }
+        }
+        "shape-margin" => {
+            if let Some(margin) = parse_shape_margin(value) {
+                let mut data = style
+                    .shape_outside
+                    .map(ShapeOutsideStyle::data)
+                    .unwrap_or_default();
+                data.margin = margin;
+                style.shape_outside = ShapeOutsideStyle::intern(data);
             }
         }
         "transform" => {
@@ -24743,7 +25454,8 @@ fn initial_animatable_value(property: &str) -> Option<&'static str> {
         | "outline-offset"
         | "row-gap"
         | "column-gap"
-        | "offset-distance" => "0px",
+        | "offset-distance"
+        | "shape-margin" => "0px",
         "border-top-width"
         | "border-right-width"
         | "border-bottom-width"
@@ -24754,6 +25466,7 @@ fn initial_animatable_value(property: &str) -> Option<&'static str> {
         "box-shadow"
         | "text-shadow"
         | "clip-path"
+        | "shape-outside"
         | "transform"
         | "translate"
         | "rotate"
@@ -24775,6 +25488,8 @@ fn initial_animatable_value(property: &str) -> Option<&'static str> {
         "box-sizing" => "content-box",
         "white-space" | "mix-blend-mode" | "offset-position" => "normal",
         "object-fit" => "fill",
+        "ruby-position" => "over",
+        "ruby-align" => "space-around",
         _ => return None,
     })
 }
@@ -26293,6 +27008,33 @@ impl AnimationBuilder {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct InheritedCustomSlot {
+    stamp: u64,
+    generation: u32,
+    owner: Option<NodeId>,
+}
+
+struct InheritedCustomCache {
+    props_id: u64,
+    document: u64,
+    selector_version: u64,
+    stamp: u64,
+    slots: Vec<InheritedCustomSlot>,
+}
+
+thread_local! {
+    static INHERITED_CUSTOM_CACHE: RefCell<InheritedCustomCache> = const {
+        RefCell::new(InheritedCustomCache {
+            props_id: 0,
+            document: 0,
+            selector_version: 0,
+            stamp: 1,
+            slots: Vec::new(),
+        })
+    };
+}
+
 pub(crate) fn inherited_custom_properties<'a>(
     state: &'a StyleState,
     document: &Document,
@@ -26311,27 +27053,88 @@ pub(crate) fn inherited_custom_properties<'a>(
         }
         return None;
     }
-    // when only one ancestor (typically :root) declares custom properties, avoid per-hop hashing
-    if state.custom_properties.len() == 1
-        && let Some((&owner, map)) = state.custom_properties.iter().next()
-    {
-        let mut current = Some(node);
-        while let Some(candidate) = current {
-            if candidate == owner {
-                return Some(map);
+    let props_id = state.custom_properties.id();
+    let doc_id = document.identity();
+    let version = document.selector_version();
+    let single_owner = (state.custom_properties.len() == 1)
+        .then(|| state.custom_properties.iter().next())
+        .flatten();
+    let owner = INHERITED_CUSTOM_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.props_id != props_id
+            || cache.document != doc_id
+            || cache.selector_version != version
+        {
+            cache.props_id = props_id;
+            cache.document = doc_id;
+            cache.selector_version = version;
+            cache.stamp = cache.stamp.wrapping_add(1);
+            if cache.stamp == 0 {
+                cache.slots.clear();
+                cache.stamp = 1;
             }
-            current = document.parent(candidate);
         }
-        return None;
-    }
-    let mut current = Some(node);
-    while let Some(candidate) = current {
-        if let Some(map) = state.custom_properties.get(&candidate) {
-            return Some(map);
+        let stamp = cache.stamp;
+        let idx = node.index();
+        let generation = node.generation();
+        if let Some(slot) = cache.slots.get(idx)
+            && slot.stamp == stamp
+            && slot.generation == generation
+        {
+            return slot.owner;
         }
-        current = document.parent(candidate);
+        let mut chain = Vec::new();
+        let mut current = node;
+        let mut resolved = None;
+        let mut max_idx = idx;
+        loop {
+            let cur_idx = current.index();
+            if let Some(slot) = cache.slots.get(cur_idx)
+                && slot.stamp == stamp
+                && slot.generation == current.generation()
+            {
+                resolved = slot.owner;
+                break;
+            }
+            if let Some((&only_owner, _)) = single_owner {
+                if current == only_owner {
+                    resolved = Some(only_owner);
+                    chain.push(current);
+                    max_idx = max_idx.max(cur_idx);
+                    break;
+                }
+            } else if state.custom_properties.contains_key(&current) {
+                resolved = Some(current);
+                chain.push(current);
+                max_idx = max_idx.max(cur_idx);
+                break;
+            }
+            chain.push(current);
+            max_idx = max_idx.max(cur_idx);
+            let Some(parent) = document.parent(current) else {
+                break;
+            };
+            current = parent;
+        }
+        if max_idx >= cache.slots.len() {
+            cache
+                .slots
+                .resize(max_idx + 1, InheritedCustomSlot::default());
+        }
+        for member in chain {
+            cache.slots[member.index()] = InheritedCustomSlot {
+                stamp,
+                generation: member.generation(),
+                owner: resolved,
+            };
+        }
+        resolved
+    });
+    let owner = owner?;
+    if let Some((_, map)) = single_owner {
+        return Some(map);
     }
-    None
+    state.custom_properties.get(&owner)
 }
 
 fn resolve_custom_value<'a>(

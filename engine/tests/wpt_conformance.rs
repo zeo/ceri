@@ -14446,3 +14446,1393 @@ mod css_scope_and_nesting_polish {
         );
     }
 }
+
+mod css_view_transitions_dynamic_api_and_animation {
+    use super::*;
+
+    struct BoxInfo {
+        rect: ceri_engine::Rect,
+        opacity: f32,
+    }
+
+    fn find_box_tag(layout: &LayoutDocument, tag: &str) -> Option<BoxInfo> {
+        let mut stack = vec![&layout.root];
+        while let Some(b) = stack.pop() {
+            if b.tag == tag {
+                return Some(BoxInfo {
+                    rect: b.rect,
+                    opacity: b.opacity,
+                });
+            }
+            for child in b.children.iter().rev() {
+                stack.push(child);
+            }
+        }
+        None
+    }
+
+    fn find_box_id(doc: &Document, layout: &LayoutDocument, id: &str) -> BoxInfo {
+        let node = doc.find_element_by_id(id).expect(id);
+        let mut stack = vec![&layout.root];
+        while let Some(b) = stack.pop() {
+            if b.node == node {
+                return BoxInfo {
+                    rect: b.rect,
+                    opacity: b.opacity,
+                };
+            }
+            for child in b.children.iter().rev() {
+                stack.push(child);
+            }
+        }
+        panic!("missing layout box for #{id}");
+    }
+
+    #[test]
+    fn begin_view_transition_lifecycle_status_progress_and_polling() {
+        let sheet = Stylesheet::parse(
+            ":root { view-transition-name: none; } #box { width: 40px; height: 40px; background: #ff0000; view-transition-name: box; }",
+        )
+        .expect("sheet");
+        let mut doc =
+            Document::parse("<html><body><div id='box'></div></body></html>").expect("doc");
+        let vp = Size {
+            width: 160.0,
+            height: 100.0,
+        };
+        let old = LayoutDocument::layout_at(&doc, &sheet, vp, 100, false)
+            .capture_view_transition_snapshots()
+            .expect("old");
+        let id = doc.begin_view_transition(100, old).expect("begin");
+        assert_eq!(id, 1);
+        assert_eq!(doc.view_transition_id(), Some(1));
+        assert_eq!(doc.view_transition_phase_name(), "updating-dom");
+        assert!(doc.is_view_transition_in_flight());
+        assert_eq!(doc.view_transition_progress(100), 0.0);
+
+        let new = LayoutDocument::layout_at(&doc, &sheet, vp, 120, false)
+            .capture_view_transition_snapshots()
+            .expect("new");
+        doc.activate_view_transition_new_state(new, 120, Some(200))
+            .expect("activate");
+        let status = doc.view_transition_status(220).expect("status");
+        assert_eq!(status.id, 1);
+        assert_eq!(status.phase_name(), "animating");
+        assert_eq!(status.elapsed_ms, 100);
+        assert_eq!(status.duration_ms, 200);
+        assert!((status.progress - 0.5).abs() < 0.01);
+        assert_eq!(status.group_names, vec!["box".to_string()]);
+        assert_eq!(doc.poll_view_transition_phase_name(220), "animating");
+        assert_eq!(doc.poll_view_transition_phase_name(320), "finished");
+        assert!(!doc.is_view_transition_in_flight());
+        assert_eq!(doc.view_transition_progress(400), 1.0);
+        assert!(doc.view_transition_group_names().is_empty());
+    }
+
+    #[test]
+    fn begin_view_transition_supersedes_in_flight_transition() {
+        let sheet = Stylesheet::parse(
+            ":root { view-transition-name: none; } #a { width: 30px; height: 30px; view-transition-name: a; }",
+        )
+        .expect("sheet");
+        let mut doc = Document::parse("<html><body><div id='a'></div></body></html>").expect("doc");
+        let vp = Size {
+            width: 120.0,
+            height: 80.0,
+        };
+        let old1 = LayoutDocument::layout_at(&doc, &sheet, vp, 0, false)
+            .capture_view_transition_snapshots()
+            .expect("old1");
+        let id1 = doc.begin_view_transition(0, old1).expect("first");
+        let new1 = LayoutDocument::layout_at(&doc, &sheet, vp, 10, false)
+            .capture_view_transition_snapshots()
+            .expect("new1");
+        doc.activate_view_transition_new_state(new1, 10, Some(300))
+            .expect("act1");
+
+        let old2 = LayoutDocument::layout_at(&doc, &sheet, vp, 50, false)
+            .capture_view_transition_snapshots()
+            .expect("old2");
+        let id2 = doc.begin_view_transition(50, old2).expect("second");
+        assert_eq!(id1, 1);
+        assert_eq!(id2, 2);
+        assert_eq!(doc.view_transition_id(), Some(2));
+        assert_eq!(doc.view_transition_phase_name(), "updating-dom");
+    }
+
+    #[test]
+    fn view_transition_types_and_active_pseudo_classes() {
+        let css = r#"
+            :root { view-transition-name: none; }
+            #marker { width: 20px; height: 20px; }
+            :root:active-view-transition #marker { width: 60px; }
+            :root:active-view-transition-type(slide, forward) #marker { height: 70px; }
+            :root:active-view-transition-type(back) #marker { height: 99px; }
+        "#;
+        let sheet = Stylesheet::parse(css).expect("sheet");
+        let mut doc =
+            Document::parse("<html><body><div id='marker'></div></body></html>").expect("doc");
+        let vp = Size {
+            width: 200.0,
+            height: 150.0,
+        };
+        let idle = LayoutDocument::layout_at(&doc, &sheet, vp, 0, false);
+        assert_eq!(find_box_id(&doc, &idle, "marker").rect.width, 20.0);
+        assert_eq!(find_box_id(&doc, &idle, "marker").rect.height, 20.0);
+
+        doc.begin_view_transition_with_types(0, vec!["forward".to_string()], Vec::new())
+            .expect("begin typed");
+        assert_eq!(doc.view_transition_types(), &["forward".to_string()]);
+        assert!(doc.has_view_transition_type("forward"));
+        assert!(!doc.has_view_transition_type("back"));
+        let active = LayoutDocument::layout_at(&doc, &sheet, vp, 0, false);
+        assert_eq!(find_box_id(&doc, &active, "marker").rect.width, 60.0);
+        assert_eq!(find_box_id(&doc, &active, "marker").rect.height, 70.0);
+
+        doc.skip_view_transition();
+        let after = LayoutDocument::layout_at(&doc, &sheet, vp, 0, false);
+        assert_eq!(find_box_id(&doc, &after, "marker").rect.width, 20.0);
+        assert_eq!(find_box_id(&doc, &after, "marker").rect.height, 20.0);
+    }
+
+    #[test]
+    fn view_transition_group_border_radius_morph_interpolation() {
+        let css = r#"
+            * { margin: 0; padding: 0; }
+            :root { view-transition-name: none; }
+            body { background: #ffffff; }
+            #card {
+                position: absolute; left: 10px; top: 10px; width: 60px; height: 60px;
+                background: #ff0000; border-radius: 0px; view-transition-name: card;
+            }
+            ::view-transition-group(card) { animation-duration: 200ms; animation-timing-function: linear; }
+        "#;
+        let sheet = Stylesheet::parse(css).expect("sheet");
+        let mut doc =
+            Document::parse("<html><body><div id='card'></div></body></html>").expect("doc");
+        let vp = Size {
+            width: 140.0,
+            height: 100.0,
+        };
+        let old = LayoutDocument::layout_at(&doc, &sheet, vp, 0, false)
+            .capture_view_transition_snapshots()
+            .expect("old");
+        doc.begin_view_transition(0, old).expect("begin");
+
+        let card = doc.find_element_by_id("card").expect("card");
+        doc.set_style_property(card, "border-radius", "30px".to_string());
+        let new = LayoutDocument::layout_at(&doc, &sheet, vp, 0, false)
+            .capture_view_transition_snapshots()
+            .expect("new");
+        doc.activate_view_transition_new_state(new, 0, Some(200))
+            .expect("activate");
+
+        let mid = LayoutDocument::layout_at(&doc, &sheet, vp, 100, false);
+        let group = find_box_tag(&mid, "::view-transition-group(card)").expect("group");
+        assert!((group.rect.width - 60.0).abs() < 0.5);
+        let canvas = mid.paint();
+        // corner pixel at (11, 11) is clipped outside the morphed 15px radius while center is filled
+        let corner = pixel_at(&canvas, 11, 11);
+        let center = pixel_at(&canvas, 40, 40);
+        assert_eq!(
+            &corner[..3],
+            &[255, 255, 255],
+            "corner clipped by morphed radius"
+        );
+        assert!(center[0] > 200 && center[1] < 20, "center painted red");
+    }
+
+    #[test]
+    fn view_transition_animation_name_none_suppresses_ua_morph_and_fade() {
+        let css = r#"
+            * { margin: 0; padding: 0; }
+            :root { view-transition-name: none; }
+            #hero {
+                position: absolute; left: 10px; top: 10px; width: 40px; height: 40px;
+                background: #ff0000; view-transition-name: hero;
+            }
+            ::view-transition-group(hero) { animation-name: none; animation-duration: 200ms; }
+            ::view-transition-old(hero) { animation-name: none; opacity: 0.75; }
+            ::view-transition-new(hero) { animation-name: none; opacity: 0.25; }
+        "#;
+        let sheet = Stylesheet::parse(css).expect("sheet");
+        let mut doc =
+            Document::parse("<html><body><div id='hero'></div></body></html>").expect("doc");
+        let vp = Size {
+            width: 200.0,
+            height: 100.0,
+        };
+        let old = LayoutDocument::layout_at(&doc, &sheet, vp, 0, false)
+            .capture_view_transition_snapshots()
+            .expect("old");
+        doc.begin_view_transition(0, old).expect("begin");
+
+        let hero = doc.find_element_by_id("hero").expect("hero");
+        doc.set_style_property(hero, "left", "120px".to_string());
+        let new = LayoutDocument::layout_at(&doc, &sheet, vp, 0, false)
+            .capture_view_transition_snapshots()
+            .expect("new");
+        doc.activate_view_transition_new_state(new, 0, Some(200))
+            .expect("activate");
+
+        let mid = LayoutDocument::layout_at(&doc, &sheet, vp, 50, false);
+        let group = find_box_tag(&mid, "::view-transition-group(hero)").expect("group");
+        let old_b = find_box_tag(&mid, "::view-transition-old(hero)").expect("old");
+        let new_b = find_box_tag(&mid, "::view-transition-new(hero)").expect("new");
+        assert!(
+            (group.rect.x - 120.0).abs() < 0.5,
+            "animation-name: none snaps group to new rect"
+        );
+        assert!((old_b.opacity - 0.75).abs() < 0.01);
+        assert!((new_b.opacity - 0.25).abs() < 0.01);
+    }
+
+    #[test]
+    fn view_transition_delay_and_custom_duration_inheritance_and_max_duration() {
+        let css = r#"
+            * { margin: 0; padding: 0; }
+            :root { view-transition-name: none; }
+            #a { position: absolute; left: 0px; top: 0px; width: 30px; height: 30px; view-transition-name: a; }
+            #b { position: absolute; left: 0px; top: 40px; width: 30px; height: 30px; view-transition-name: b; }
+            ::view-transition-group(a) { animation-delay: 100ms; animation-duration: 200ms; animation-timing-function: linear; }
+            ::view-transition-group(b) { animation-duration: 450ms; animation-timing-function: linear; }
+            ::view-transition-image-pair(a) { animation-delay: inherit; animation-duration: inherit; animation-timing-function: inherit; }
+            ::view-transition-old(a), ::view-transition-new(a) { animation-delay: inherit; animation-duration: inherit; animation-timing-function: inherit; }
+        "#;
+        let sheet = Stylesheet::parse(css).expect("sheet");
+        let mut doc =
+            Document::parse("<html><body><div id='a'></div><div id='b'></div></body></html>")
+                .expect("doc");
+        let vp = Size {
+            width: 200.0,
+            height: 120.0,
+        };
+        let old = LayoutDocument::layout_at(&doc, &sheet, vp, 0, false)
+            .capture_view_transition_snapshots()
+            .expect("old");
+        doc.begin_view_transition(0, old).expect("begin");
+        let a = doc.find_element_by_id("a").expect("a");
+        doc.set_style_property(a, "left", "100px".to_string());
+        let new_lay = LayoutDocument::layout_at(&doc, &sheet, vp, 0, false);
+        let new = new_lay.capture_view_transition_snapshots().expect("new");
+        doc.activate_view_transition_new_state(new, 0, None)
+            .expect("activate");
+        let max_dur = sheet.view_transition_max_duration(&doc, 0);
+        assert_eq!(max_dur, 450);
+        doc.set_view_transition_duration(max_dur);
+
+        // during 100ms delay, group a remains at x=0 and old opacity stays 1
+        let at_50 = LayoutDocument::layout_at(&doc, &sheet, vp, 50, false);
+        assert!(
+            (find_box_tag(&at_50, "::view-transition-group(a)")
+                .expect("g")
+                .rect
+                .x)
+                .abs()
+                < 0.5
+        );
+        assert!(
+            (find_box_tag(&at_50, "::view-transition-old(a)")
+                .expect("o")
+                .opacity
+                - 1.0)
+                .abs()
+                < 0.01
+        );
+
+        // at 200ms (halfway through 100..300), group a is at x=50 and old opacity is 0.5
+        let at_200 = LayoutDocument::layout_at(&doc, &sheet, vp, 200, false);
+        assert!(
+            (find_box_tag(&at_200, "::view-transition-group(a)")
+                .expect("g")
+                .rect
+                .x
+                - 50.0)
+                .abs()
+                < 1.0
+        );
+        assert!(
+            (find_box_tag(&at_200, "::view-transition-old(a)")
+                .expect("o")
+                .opacity
+                - 0.5)
+                .abs()
+                < 0.02
+        );
+        assert_eq!(doc.poll_view_transition_phase_name(400), "animating");
+        assert_eq!(doc.poll_view_transition_phase_name(450), "finished");
+    }
+
+    #[test]
+    fn view_transition_custom_keyframes_on_old_new_and_group() {
+        let css = r#"
+            * { margin: 0; padding: 0; }
+            :root { view-transition-name: none; }
+            body { background: #ffffff; }
+            #hero {
+                position: absolute; left: 20px; top: 20px; width: 40px; height: 40px;
+                background: #ff0000; view-transition-name: hero;
+            }
+            @keyframes fade-half { from { opacity: 1; } to { opacity: 0.2; } }
+            @keyframes slide-right { from { transform: translateX(0px); } to { transform: translateX(60px); } }
+            ::view-transition-old(hero) { animation: fade-half 200ms linear both; }
+            ::view-transition-new(hero) { animation: slide-right 200ms linear both; }
+        "#;
+        let sheet = Stylesheet::parse(css).expect("sheet");
+        let mut doc =
+            Document::parse("<html><body><div id='hero'></div></body></html>").expect("doc");
+        let vp = Size {
+            width: 180.0,
+            height: 100.0,
+        };
+        let old = LayoutDocument::layout_at(&doc, &sheet, vp, 0, false)
+            .capture_view_transition_snapshots()
+            .expect("old");
+        doc.begin_view_transition(0, old).expect("begin");
+        let hero = doc.find_element_by_id("hero").expect("hero");
+        doc.set_style_property(hero, "background", "#0000ff".to_string());
+        let new = LayoutDocument::layout_at(&doc, &sheet, vp, 0, false)
+            .capture_view_transition_snapshots()
+            .expect("new");
+        doc.activate_view_transition_new_state(new, 0, Some(200))
+            .expect("activate");
+
+        let mid = LayoutDocument::layout_at(&doc, &sheet, vp, 100, false);
+        let old_b = find_box_tag(&mid, "::view-transition-old(hero)").expect("old");
+        assert!(
+            (old_b.opacity - 0.6).abs() < 0.02,
+            "custom keyframe opacity expected ~0.6, got {}",
+            old_b.opacity
+        );
+        let canvas = mid.paint();
+        // new blue box shifted +30px to x=50..90 so x=75 has blue component
+        let shifted = pixel_at(&canvas, 75, 40);
+        assert!(
+            shifted[2] > 200 && shifted[0] < 30,
+            "expected shifted blue at x=75, got {shifted:?}"
+        );
+    }
+
+    #[test]
+    fn view_transition_object_fit_contain_letterboxes_snapshot() {
+        let css = r#"
+            * { margin: 0; padding: 0; }
+            :root { view-transition-name: none; }
+            body { background: #ffffff; }
+            #hero {
+                position: absolute; left: 0px; top: 0px; width: 40px; height: 20px;
+                background: #ff0000; view-transition-name: hero;
+            }
+            ::view-transition-group(hero) { animation-duration: 200ms; animation-timing-function: linear; }
+            ::view-transition-old(hero) { object-fit: contain; animation-name: none; opacity: 1; }
+            ::view-transition-new(hero) { display: none; }
+        "#;
+        let sheet = Stylesheet::parse(css).expect("sheet");
+        let mut doc =
+            Document::parse("<html><body><div id='hero'></div></body></html>").expect("doc");
+        let vp = Size {
+            width: 120.0,
+            height: 120.0,
+        };
+        let old = LayoutDocument::layout_at(&doc, &sheet, vp, 0, false)
+            .capture_view_transition_snapshots()
+            .expect("old");
+        doc.begin_view_transition(0, old).expect("begin");
+        let hero = doc.find_element_by_id("hero").expect("hero");
+        doc.set_style_property(hero, "width", "80px".to_string());
+        doc.set_style_property(hero, "height", "80px".to_string());
+        let new = LayoutDocument::layout_at(&doc, &sheet, vp, 0, false)
+            .capture_view_transition_snapshots()
+            .expect("new");
+        doc.activate_view_transition_new_state(new, 0, Some(200))
+            .expect("activate");
+
+        // at t=200ms group is 80x80; 2:1 snapshot contained inside 80x80 occupies y=20..60
+        let end = LayoutDocument::layout_at(&doc, &sheet, vp, 200, false);
+        let canvas = end.paint();
+        let top_bar = pixel_at(&canvas, 40, 5);
+        let middle = pixel_at(&canvas, 40, 40);
+        let bottom_bar = pixel_at(&canvas, 40, 75);
+        assert_eq!(
+            &top_bar[..3],
+            &[255, 255, 255],
+            "top letterbox must stay white"
+        );
+        assert!(
+            middle[0] > 230 && middle[1] < 20,
+            "middle must be red snapshot"
+        );
+        assert_eq!(
+            &bottom_bar[..3],
+            &[255, 255, 255],
+            "bottom letterbox must stay white"
+        );
+    }
+
+    #[test]
+    fn view_transition_explicit_leaf_dimensions_and_pair_isolation() {
+        let css = r#"
+            * { margin: 0; padding: 0; }
+            :root { view-transition-name: none; }
+            #hero {
+                position: absolute; left: 10px; top: 10px; width: 80px; height: 60px;
+                background: #00aa00; view-transition-name: hero;
+            }
+            ::view-transition-old(hero) { width: 50%; height: 30px; }
+        "#;
+        let sheet = Stylesheet::parse(css).expect("sheet");
+        let mut doc =
+            Document::parse("<html><body><div id='hero'></div></body></html>").expect("doc");
+        let vp = Size {
+            width: 160.0,
+            height: 100.0,
+        };
+        let old = LayoutDocument::layout_at(&doc, &sheet, vp, 0, false)
+            .capture_view_transition_snapshots()
+            .expect("old");
+        doc.begin_view_transition(0, old).expect("begin");
+        let new = LayoutDocument::layout_at(&doc, &sheet, vp, 0, false)
+            .capture_view_transition_snapshots()
+            .expect("new");
+        doc.activate_view_transition_new_state(new, 0, Some(200))
+            .expect("activate");
+
+        let mid = LayoutDocument::layout_at(&doc, &sheet, vp, 100, false);
+        let old_b = find_box_tag(&mid, "::view-transition-old(hero)").expect("old");
+        let new_b = find_box_tag(&mid, "::view-transition-new(hero)").expect("new");
+        assert!((old_b.rect.width - 40.0).abs() < 0.5);
+        assert!((old_b.rect.height - 30.0).abs() < 0.5);
+        assert!((new_b.rect.width - 80.0).abs() < 0.5);
+        assert!((new_b.rect.height - 60.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn view_transition_reduced_motion_snaps_immediately() {
+        let css = r#"
+            * { margin: 0; padding: 0; }
+            :root { view-transition-name: none; }
+            #hero { position: absolute; left: 0px; top: 0px; width: 40px; height: 40px; view-transition-name: hero; }
+            ::view-transition-group(hero) { animation-duration: 500ms; animation-timing-function: linear; }
+        "#;
+        let sheet = Stylesheet::parse(css).expect("sheet");
+        let mut doc =
+            Document::parse("<html><body><div id='hero'></div></body></html>").expect("doc");
+        let vp = Size {
+            width: 200.0,
+            height: 80.0,
+        };
+        let old = LayoutDocument::layout_at(&doc, &sheet, vp, 0, true)
+            .capture_view_transition_snapshots()
+            .expect("old");
+        doc.begin_view_transition(0, old).expect("begin");
+        let hero = doc.find_element_by_id("hero").expect("hero");
+        doc.set_style_property(hero, "left", "100px".to_string());
+        let new = LayoutDocument::layout_at(&doc, &sheet, vp, 0, true)
+            .capture_view_transition_snapshots()
+            .expect("new");
+        doc.activate_view_transition_new_state(new, 0, Some(500))
+            .expect("activate");
+
+        let snap = LayoutDocument::layout_at(&doc, &sheet, vp, 10, true);
+        let group = find_box_tag(&snap, "::view-transition-group(hero)").expect("group");
+        let old_b = find_box_tag(&snap, "::view-transition-old(hero)").expect("old");
+        let new_b = find_box_tag(&snap, "::view-transition-new(hero)").expect("new");
+        assert!((group.rect.x - 100.0).abs() < 0.5);
+        assert!(old_b.opacity <= 0.01);
+        assert!((new_b.opacity - 1.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn view_transition_duplicate_name_in_begin_and_activate_skips_cleanly() {
+        let css = ":root { view-transition-name: none; } #a { width: 20px; height: 20px; view-transition-name: dup; }";
+        let sheet = Stylesheet::parse(css).expect("sheet");
+        let mut doc = Document::parse("<html><body><div id='a'></div></body></html>").expect("doc");
+        let vp = Size {
+            width: 100.0,
+            height: 100.0,
+        };
+        let one = LayoutDocument::layout_at(&doc, &sheet, vp, 0, false)
+            .capture_view_transition_snapshots()
+            .expect("one");
+        let mut dup_list = one.clone();
+        dup_list.extend(one.clone());
+        assert_eq!(
+            doc.begin_view_transition(0, dup_list.clone()).unwrap_err(),
+            "duplicate view-transition-name"
+        );
+        assert_eq!(doc.view_transition_phase_name(), "skipped");
+
+        doc.begin_view_transition(10, one).expect("begin ok");
+        assert_eq!(
+            doc.activate_view_transition_new_state(dup_list, 10, None)
+                .unwrap_err(),
+            "duplicate view-transition-name"
+        );
+        assert_eq!(doc.view_transition_phase_name(), "skipped");
+    }
+
+    #[test]
+    fn view_transition_multiple_named_groups_preserve_order_and_independent_timings() {
+        let css = r#"
+            * { margin: 0; padding: 0; }
+            :root { view-transition-name: none; }
+            #g1 { position: absolute; left: 0px; top: 0px; width: 20px; height: 20px; view-transition-name: first; }
+            #g2 { position: absolute; left: 0px; top: 30px; width: 20px; height: 20px; view-transition-name: second; }
+            #g3 { position: absolute; left: 0px; top: 60px; width: 20px; height: 20px; view-transition-name: third; }
+            ::view-transition-group(first) { animation-duration: 100ms; animation-timing-function: linear; }
+            ::view-transition-group(second) { animation-duration: 200ms; animation-timing-function: linear; }
+            ::view-transition-group(third) { animation-duration: 400ms; animation-timing-function: linear; }
+        "#;
+        let sheet = Stylesheet::parse(css).expect("sheet");
+        let mut doc = Document::parse(
+            "<html><body><div id='g1'></div><div id='g2'></div><div id='g3'></div></body></html>",
+        )
+        .expect("doc");
+        let vp = Size {
+            width: 200.0,
+            height: 120.0,
+        };
+        let old = LayoutDocument::layout_at(&doc, &sheet, vp, 0, false)
+            .capture_view_transition_snapshots()
+            .expect("old");
+        doc.begin_view_transition(0, old).expect("begin");
+        for id in ["g1", "g2", "g3"] {
+            let n = doc.find_element_by_id(id).expect(id);
+            doc.set_style_property(n, "left", "100px".to_string());
+        }
+        let new = LayoutDocument::layout_at(&doc, &sheet, vp, 0, false)
+            .capture_view_transition_snapshots()
+            .expect("new");
+        doc.activate_view_transition_new_state(new, 0, Some(400))
+            .expect("activate");
+        assert_eq!(
+            doc.view_transition_group_names(),
+            vec![
+                "first".to_string(),
+                "second".to_string(),
+                "third".to_string()
+            ]
+        );
+
+        let at_100 = LayoutDocument::layout_at(&doc, &sheet, vp, 100, false);
+        let x1 = find_box_tag(&at_100, "::view-transition-group(first)")
+            .expect("1")
+            .rect
+            .x;
+        let x2 = find_box_tag(&at_100, "::view-transition-group(second)")
+            .expect("2")
+            .rect
+            .x;
+        let x3 = find_box_tag(&at_100, "::view-transition-group(third)")
+            .expect("3")
+            .rect
+            .x;
+        assert!((x1 - 100.0).abs() < 0.5);
+        assert!((x2 - 50.0).abs() < 1.0);
+        assert!((x3 - 25.0).abs() < 1.0);
+    }
+}
+
+mod css_shapes_level_1 {
+    use super::*;
+
+    struct BoxRect {
+        rect: ceri_engine::Rect,
+    }
+
+    fn find_box_id(doc: &Document, layout: &LayoutDocument, id: &str) -> BoxRect {
+        let node = doc.find_element_by_id(id).expect(id);
+        let mut stack = vec![&layout.root];
+        while let Some(b) = stack.pop() {
+            if b.node == node {
+                return BoxRect { rect: b.rect };
+            }
+            for child in b.children.iter().rev() {
+                stack.push(child);
+            }
+        }
+        panic!("missing layout box for #{id}");
+    }
+
+    fn layout_html(html: &str, width: f32, height: f32) -> (Document, LayoutDocument) {
+        let doc = Document::parse(html).expect("doc");
+        let sheet = Stylesheet::parse(&doc.style_text()).expect("sheet");
+        let laid = layout(&doc, &sheet, Size { width, height });
+        (doc, laid)
+    }
+
+    #[test]
+    fn shape_outside_and_shape_margin_supports_and_validation() {
+        assert_script_pass(
+            r#"<div id="out"></div>
+            <script>
+                const checks = [
+                    CSS.supports("shape-outside", "none"),
+                    CSS.supports("shape-outside", "margin-box"),
+                    CSS.supports("shape-outside", "border-box"),
+                    CSS.supports("shape-outside", "padding-box"),
+                    CSS.supports("shape-outside", "content-box"),
+                    CSS.supports("shape-outside", "circle(50%)"),
+                    CSS.supports("shape-outside", "circle(40px at 30% 50%) content-box"),
+                    CSS.supports("shape-outside", "ellipse(50px 30px at left top)"),
+                    CSS.supports("shape-outside", "inset(10px 20px round 8px)"),
+                    CSS.supports("shape-outside", "polygon(0 0, 100% 50%, 0 100%)"),
+                    !CSS.supports("shape-outside", "circle(-10px)"),
+                    !CSS.supports("shape-outside", "fill-box"),
+                    !CSS.supports("shape-outside", "path('M0 0 L10 10 Z')"),
+                    CSS.supports("shape-margin", "0px"),
+                    CSS.supports("shape-margin", "12px"),
+                    CSS.supports("shape-margin", "10%"),
+                    !CSS.supports("shape-margin", "-4px")
+                ];
+                document.getElementById("out").textContent = checks.every(Boolean) ? "PASS" : JSON.stringify(checks);
+            </script>"#,
+        );
+    }
+
+    #[test]
+    fn shape_outside_circle_wraps_lines_along_curved_edge() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            #wrap { width: 300px; font-size: 16px; line-height: 20px; }
+            #f { float: left; width: 100px; height: 100px; shape-outside: circle(50%); }
+            .tok { display: inline-block; width: 20px; height: 16px; }
+        </style>
+        <div id="wrap"><div id="f"></div><span id="l0" class="tok"></span><br><span id="l1" class="tok"></span><br><span id="l2" class="tok"></span><br><span id="l3" class="tok"></span><br><span id="l4" class="tok"></span></div>"#;
+        let (doc, laid) = layout_html(html, 300.0, 200.0);
+        let xs: Vec<f32> = ["l0", "l1", "l2", "l3", "l4"]
+            .iter()
+            .map(|id| find_box_id(&doc, &laid, id).rect.x)
+            .collect();
+        // equator line l2 (y=40..60) touches circle radius x=100; top l0 (y=0..20) and bottom l4 (y=80..100) have x=90
+        assert!(
+            (xs[2] - 100.0).abs() < 1.0,
+            "equator x expected ~100, got {xs:?}"
+        );
+        assert!(
+            (xs[0] - 90.0).abs() < 1.5,
+            "top arc x expected ~90, got {xs:?}"
+        );
+        assert!(
+            (xs[4] - 90.0).abs() < 1.5,
+            "bottom arc x expected ~90, got {xs:?}"
+        );
+        assert!(
+            xs[0] < xs[2] && xs[4] < xs[2],
+            "lines must curve inward at top and bottom: {xs:?}"
+        );
+    }
+
+    #[test]
+    fn shape_outside_circle_right_float_and_at_position() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            #wrap { width: 200px; font-size: 16px; line-height: 20px; text-align: right; }
+            #f { float: right; width: 100px; height: 100px; shape-outside: circle(50px at 100% 50%); }
+            .tok { display: inline-block; width: 20px; height: 16px; }
+        </style>
+        <div id="wrap"><div id="f"></div><span id="l0" class="tok"></span><br><span id="l2" class="tok"></span><br><span id="l4" class="tok"></span></div>"#;
+        let (doc, laid) = layout_html(html, 200.0, 160.0);
+        let r0 = find_box_id(&doc, &laid, "l0").rect.right();
+        let r2 = find_box_id(&doc, &laid, "l2").rect.right();
+        // circle centered at (200, 50) radius 50: y=0..20 rightmost edge is 200 - 40 = 160; y=20..40 is 200 - 49 = 151
+        assert!(
+            r0 > r2,
+            "top right-aligned line should extend farther right than deeper arc: r0={r0} r2={r2}"
+        );
+        assert!((r0 - 160.0).abs() < 2.0, "expected r0 ~160, got {r0}");
+    }
+
+    #[test]
+    fn shape_outside_ellipse_wraps_lines_asymmetrically() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            #wrap { width: 300px; font-size: 16px; line-height: 20px; }
+            #f { float: left; width: 100px; height: 100px; shape-outside: ellipse(80px 30px at 0px 50px); }
+            .tok { display: inline-block; width: 20px; height: 16px; }
+        </style>
+        <div id="wrap"><div id="f"></div><span id="l0" class="tok"></span><br><span id="l1" class="tok"></span><br><span id="l2" class="tok"></span><br><span id="l3" class="tok"></span><br><span id="l4" class="tok"></span></div>"#;
+        let (doc, laid) = layout_html(html, 300.0, 200.0);
+        let xs: Vec<f32> = ["l0", "l1", "l2", "l3", "l4"]
+            .iter()
+            .map(|id| find_box_id(&doc, &laid, id).rect.x)
+            .collect();
+        // ellipse vertical span is y=20..80 so l0 (y=0..20) and l4 (y=80..100) have zero inset
+        assert!(
+            xs[0] < 0.5,
+            "line above ellipse must start at x=0, got {xs:?}"
+        );
+        assert!(
+            xs[4] < 0.5,
+            "line below ellipse must start at x=0, got {xs:?}"
+        );
+        assert!(
+            (xs[2] - 80.0).abs() < 1.0,
+            "equator line must wrap at rx=80, got {xs:?}"
+        );
+    }
+
+    #[test]
+    fn shape_outside_inset_with_border_radius_and_offsets() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            #wrap { width: 300px; font-size: 16px; line-height: 20px; }
+            #f { float: left; width: 100px; height: 100px; shape-outside: inset(20px 30px 20px 0px round 20px); }
+            .tok { display: inline-block; width: 20px; height: 16px; }
+        </style>
+        <div id="wrap"><div id="f"></div><span id="l0" class="tok"></span><br><span id="l1" class="tok"></span><br><span id="l2" class="tok"></span><br><span id="l3" class="tok"></span><br><span id="l4" class="tok"></span></div>"#;
+        let (doc, laid) = layout_html(html, 300.0, 200.0);
+        let xs: Vec<f32> = ["l0", "l1", "l2", "l3", "l4"]
+            .iter()
+            .map(|id| find_box_id(&doc, &laid, id).rect.x)
+            .collect();
+        assert!(
+            xs[0] < 0.5,
+            "above inset top=20px must have 0 inset, got {xs:?}"
+        );
+        assert!(
+            (xs[2] - 70.0).abs() < 1.0,
+            "middle inset right=30px must inset 70px, got {xs:?}"
+        );
+        assert!(
+            xs[4] < 0.5,
+            "below inset bottom=80px must have 0 inset, got {xs:?}"
+        );
+    }
+
+    #[test]
+    fn shape_outside_polygon_triangle_diagonal_line_wrapping() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            #wrap { width: 300px; font-size: 16px; line-height: 20px; }
+            #f { float: left; width: 100px; height: 100px; shape-outside: polygon(0 0, 100px 0, 0 100px); }
+            .tok { display: inline-block; width: 20px; height: 16px; }
+        </style>
+        <div id="wrap"><div id="f"></div><span id="l0" class="tok"></span><br><span id="l1" class="tok"></span><br><span id="l2" class="tok"></span><br><span id="l3" class="tok"></span><br><span id="l4" class="tok"></span></div>"#;
+        let (doc, laid) = layout_html(html, 300.0, 200.0);
+        let xs: Vec<f32> = ["l0", "l1", "l2", "l3", "l4"]
+            .iter()
+            .map(|id| find_box_id(&doc, &laid, id).rect.x)
+            .collect();
+        // hypotenuse x = 100 - y: max x on [0,20]=100, [20,40]=80, [40,60]=60, [60,80]=40, [80,100]=20
+        for (i, expected) in [100.0, 80.0, 60.0, 40.0, 20.0].into_iter().enumerate() {
+            assert!(
+                (xs[i] - expected).abs() < 1.0,
+                "line {i} expected x={expected}, got {xs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn shape_outside_polygon_right_float_trapezoid() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            #wrap { width: 200px; font-size: 16px; line-height: 20px; text-align: right; }
+            #f { float: right; width: 100px; height: 100px; shape-outside: polygon(100% 0, 100% 100%, 0 100%, 50% 0); }
+            .tok { display: inline-block; width: 20px; height: 16px; }
+        </style>
+        <div id="wrap"><div id="f"></div><span id="l0" class="tok"></span><br><span id="l1" class="tok"></span><br><span id="l2" class="tok"></span><br><span id="l3" class="tok"></span><br><span id="l4" class="tok"></span></div>"#;
+        let (doc, laid) = layout_html(html, 200.0, 200.0);
+        let rs: Vec<f32> = ["l0", "l1", "l2", "l3", "l4"]
+            .iter()
+            .map(|id| find_box_id(&doc, &laid, id).rect.right())
+            .collect();
+        // left edge of trapezoid runs from x=150 at y=0 to x=100 at y=100; right edges step down by 10px per band
+        assert!(
+            rs[0] > rs[1] && rs[1] > rs[2] && rs[2] > rs[3] && rs[3] > rs[4],
+            "right edges must decrease: {rs:?}"
+        );
+        assert!(
+            (rs[0] - 140.0).abs() < 1.0 && (rs[4] - 100.0).abs() < 1.0,
+            "got {rs:?}"
+        );
+    }
+
+    #[test]
+    fn shape_outside_reference_boxes_margin_border_padding_content() {
+        let make = |shape: &str| {
+            let html = format!(
+                r#"<style>
+                    * {{ margin: 0; padding: 0; box-sizing: content-box; }}
+                    #wrap {{ width: 300px; font-size: 16px; line-height: 20px; }}
+                    #f {{ float: left; width: 40px; height: 40px; padding: 10px; border: 10px solid #000; margin: 10px; shape-outside: {shape}; }}
+                    .tok {{ display: inline-block; width: 20px; height: 16px; }}
+                </style>
+                <div id="wrap"><div id="f"></div><span id="l0" class="tok"></span><br><span id="l1" class="tok"></span><br><span id="l2" class="tok"></span></div>"#
+            );
+            let (doc, laid) = layout_html(&html, 300.0, 200.0);
+            find_box_id(&doc, &laid, "l2").rect.x
+        };
+        // margin-box right=100, border-box right=90, padding-box right=80, content-box right=70
+        let x_margin = make("margin-box");
+        let x_border = make("border-box");
+        let x_padding = make("padding-box");
+        let x_content = make("content-box");
+        assert!((x_margin - 100.0).abs() < 1.0, "margin-box={x_margin}");
+        assert!((x_border - 90.0).abs() < 1.0, "border-box={x_border}");
+        assert!((x_padding - 80.0).abs() < 1.0, "padding-box={x_padding}");
+        assert!((x_content - 70.0).abs() < 1.0, "content-box={x_content}");
+    }
+
+    #[test]
+    fn shape_margin_expands_shape_and_clamps_to_margin_box() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            #wrap { width: 300px; font-size: 16px; line-height: 20px; }
+            #f {
+                float: left; width: 100px; height: 100px;
+                shape-outside: inset(20px 40px 20px 0px);
+                shape-margin: 15px;
+            }
+            .tok { display: inline-block; width: 20px; height: 16px; }
+        </style>
+        <div id="wrap"><div id="f"></div><span id="l0" class="tok"></span><br><span id="l1" class="tok"></span><br><span id="l2" class="tok"></span></div>"#;
+        let (doc, laid) = layout_html(html, 300.0, 200.0);
+        // inset right edge is 60px, expanded by shape-margin 15px -> 75px at equator l2
+        let x2 = find_box_id(&doc, &laid, "l2").rect.x;
+        assert!((x2 - 75.0).abs() < 1.0, "expected 60 + 15 = 75, got {x2}");
+
+        // giant shape-margin 80px must clamp to float's margin-box width 100px
+        let clamped_html = html.replace("shape-margin: 15px;", "shape-margin: 80px;");
+        let (doc2, laid2) = layout_html(&clamped_html, 300.0, 200.0);
+        let x2_clamped = find_box_id(&doc2, &laid2, "l2").rect.x;
+        assert!(
+            (x2_clamped - 100.0).abs() < 1.0,
+            "shape-margin must clamp to margin-box 100, got {x2_clamped}"
+        );
+    }
+
+    #[test]
+    fn shape_margin_percentage_resolves_against_containing_block_width() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            #wrap { width: 400px; font-size: 16px; line-height: 20px; }
+            #f {
+                float: left; width: 100px; height: 100px;
+                shape-outside: inset(0px 50px 0px 0px);
+                shape-margin: 10%;
+            }
+            .tok { display: inline-block; width: 20px; height: 16px; }
+        </style>
+        <div id="wrap"><div id="f"></div><span id="l0" class="tok"></span></div>"#;
+        let (doc, laid) = layout_html(html, 400.0, 200.0);
+        // 10% of 400px containing block = 40px -> 50 + 40 = 90px
+        let x0 = find_box_id(&doc, &laid, "l0").rect.x;
+        assert!(
+            (x0 - 90.0).abs() < 1.0,
+            "expected 50 + 10%*400 = 90, got {x0}"
+        );
+    }
+
+    #[test]
+    fn shape_outside_empty_shape_creates_no_float_area() {
+        for shape in ["circle(0px)", "inset(50%)", "polygon(0 0, 100px 0, 50px 0)"] {
+            let html = format!(
+                r#"<style>
+                    * {{ margin: 0; padding: 0; }}
+                    #wrap {{ width: 240px; font-size: 16px; line-height: 20px; }}
+                    #f {{ float: left; width: 100px; height: 100px; shape-outside: {shape}; shape-margin: 20px; }}
+                    .tok {{ display: inline-block; width: 20px; height: 16px; }}
+                </style>
+                <div id="wrap"><div id="f"></div><span id="l0" class="tok"></span></div>"#
+            );
+            let (doc, laid) = layout_html(&html, 240.0, 160.0);
+            let x0 = find_box_id(&doc, &laid, "l0").rect.x;
+            assert!(
+                x0 < 0.5,
+                "empty shape {shape} must produce zero float exclusion, got x={x0}"
+            );
+        }
+    }
+
+    #[test]
+    fn shape_outside_does_not_affect_float_to_float_or_clear() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            #wrap { width: 300px; }
+            #f1 { float: left; width: 100px; height: 80px; shape-outside: inset(0px 80px 0px 0px); }
+            #f2 { float: left; width: 40px; height: 40px; }
+            #clr { clear: left; height: 20px; }
+        </style>
+        <div id="wrap"><div id="f1"></div><div id="f2"></div><div id="clr"></div></div>"#;
+        let (doc, laid) = layout_html(html, 300.0, 200.0);
+        let f2 = find_box_id(&doc, &laid, "f2").rect;
+        let clr = find_box_id(&doc, &laid, "clr").rect;
+        assert!(
+            (f2.x - 100.0).abs() < 0.5,
+            "second float must sit beside margin-box at x=100, got {}",
+            f2.x
+        );
+        assert!(
+            (clr.y - 80.0).abs() < 0.5,
+            "clear: left must sit below margin-box at y=80, got {}",
+            clr.y
+        );
+    }
+
+    #[test]
+    fn shape_outside_wide_inline_steps_down_until_shape_narrows() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            #wrap { width: 150px; font-size: 16px; line-height: 20px; }
+            #f { float: left; width: 100px; height: 100px; shape-outside: polygon(0 0, 100px 0, 0 100px); }
+            #wide { display: inline-block; width: 80px; height: 16px; }
+        </style>
+        <div id="wrap"><div id="f"></div><span id="wide"></span></div>"#;
+        let (doc, laid) = layout_html(html, 150.0, 200.0);
+        let wide = find_box_id(&doc, &laid, "wide").rect;
+        // needs 80px in 150px container -> fits once polygon inset <= 70px (around y=40, before float bottom 100)
+        assert!(
+            wide.y >= 20.0 && wide.y < 80.0,
+            "wide inline should step down along triangle, got y={}",
+            wide.y
+        );
+    }
+}
+
+mod css_ruby_and_vertical_writing_polish {
+    use super::*;
+
+    #[derive(Debug)]
+    struct RunSnap {
+        x: f32,
+        y: f32,
+        width: f32,
+        text: String,
+        vertical: bool,
+    }
+
+    struct BoxSnap {
+        rect: ceri_engine::Rect,
+        text: Vec<RunSnap>,
+    }
+
+    fn find_box_id(doc: &Document, layout: &LayoutDocument, id: &str) -> Option<BoxSnap> {
+        let node = doc.find_element_by_id(id)?;
+        let mut stack = vec![&layout.root];
+        while let Some(b) = stack.pop() {
+            if b.node == node {
+                return Some(BoxSnap {
+                    rect: b.rect,
+                    text: b
+                        .text
+                        .iter()
+                        .map(|r| RunSnap {
+                            x: r.x,
+                            y: r.y,
+                            width: r.width,
+                            text: r.text.clone(),
+                            vertical: r.writing_mode.is_vertical(),
+                        })
+                        .collect(),
+                });
+            }
+            for child in b.children.iter().rev() {
+                stack.push(child);
+            }
+        }
+        None
+    }
+
+    fn layout_html(html: &str, width: f32, height: f32) -> (Document, LayoutDocument) {
+        let doc = Document::parse(html).expect("doc");
+        let sheet = Stylesheet::parse(&doc.style_text()).expect("sheet");
+        let laid = layout(&doc, &sheet, Size { width, height });
+        (doc, laid)
+    }
+
+    #[test]
+    fn ruby_display_position_align_supports_and_ua_defaults() {
+        assert_script_pass(
+            r#"<ruby id="r">漢<rp id="p1">(</rp><rt id="t">かん</rt><rp id="p2">)</rp></ruby>
+            <div id="out"></div>
+            <script>
+                const rcs = getComputedStyle(document.getElementById("r"));
+                const tcs = getComputedStyle(document.getElementById("t"));
+                const pcs = getComputedStyle(document.getElementById("p1"));
+                const checks = [
+                    CSS.supports("display", "ruby"),
+                    CSS.supports("display", "ruby-base"),
+                    CSS.supports("display", "ruby-text"),
+                    CSS.supports("display", "ruby-base-container"),
+                    CSS.supports("display", "ruby-text-container"),
+                    CSS.supports("ruby-position", "over"),
+                    CSS.supports("ruby-position", "under"),
+                    CSS.supports("ruby-position", "alternate"),
+                    CSS.supports("ruby-position", "alternate over"),
+                    CSS.supports("ruby-position", "alternate under"),
+                    CSS.supports("ruby-position", "inter-character"),
+                    !CSS.supports("ruby-position", "sideways"),
+                    CSS.supports("ruby-align", "start"),
+                    CSS.supports("ruby-align", "center"),
+                    CSS.supports("ruby-align", "space-between"),
+                    CSS.supports("ruby-align", "space-around"),
+                    !CSS.supports("ruby-align", "justify"),
+                    rcs.display === "ruby",
+                    pcs.display === "none",
+                    parseFloat(tcs.fontSize) < parseFloat(rcs.fontSize)
+                ];
+                document.getElementById("out").textContent = checks.every(Boolean) ? "PASS" : JSON.stringify(checks);
+            </script>"#,
+        );
+    }
+
+    #[test]
+    fn ruby_basic_over_places_rt_above_base_and_hides_rp() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { font-size: 20px; line-height: 24px; background: #ffffff; color: #000000; }
+            rt { font-size: 10px; line-height: 12px; color: #cc0000; }
+        </style>
+        <p><ruby id="r"><rb id="b">Base</rb><rp id="rp1">(</rp><rt id="t">top</rt><rp id="rp2">)</rp></ruby></p>"#;
+        let (doc, laid) = layout_html(html, 200.0, 100.0);
+        let b = find_box_id(&doc, &laid, "b").expect("rb");
+        let t = find_box_id(&doc, &laid, "t").expect("rt");
+        assert!(
+            find_box_id(&doc, &laid, "rp1").is_none(),
+            "rp must be hidden"
+        );
+        assert!(
+            find_box_id(&doc, &laid, "rp2").is_none(),
+            "rp must be hidden"
+        );
+        assert!(
+            t.rect.bottom() <= b.rect.y + 0.5,
+            "over rt must sit above base: rt={:?} base={:?}",
+            t.rect,
+            b.rect
+        );
+        let canvas = laid.paint();
+        let has_red = (0..canvas.height()).any(|y| {
+            (0..canvas.width()).any(|x| {
+                let p = pixel_at(&canvas, x, y);
+                p[0] > 150 && p[1] < 60 && p[2] < 60
+            })
+        });
+        assert!(
+            has_red,
+            "ruby annotation text should paint visible red pixels"
+        );
+    }
+
+    #[test]
+    fn ruby_position_under_places_rt_below_base() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { font-size: 20px; line-height: 24px; }
+            ruby { ruby-position: under; }
+            rt { font-size: 10px; line-height: 12px; }
+        </style>
+        <p><ruby id="r"><rb id="b">Base</rb><rt id="t">below</rt></ruby></p>"#;
+        let (doc, laid) = layout_html(html, 200.0, 100.0);
+        let b = find_box_id(&doc, &laid, "b").expect("rb");
+        let t = find_box_id(&doc, &laid, "t").expect("rt");
+        assert!(
+            t.rect.y >= b.rect.bottom() - 0.5,
+            "under rt must sit below base: rt={:?} base={:?}",
+            t.rect,
+            b.rect
+        );
+    }
+
+    #[test]
+    fn ruby_position_alternate_places_multi_tier_over_and_under() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { font-size: 20px; line-height: 24px; }
+            #r1 { ruby-position: alternate over; }
+            #r2 { ruby-position: alternate under; }
+            rt { font-size: 10px; line-height: 12px; }
+        </style>
+        <p>
+            <ruby id="r1"><rb id="b1">Base</rb><rt id="o1">one</rt><rtc><rt id="u1">two</rt></rtc></ruby>
+            <ruby id="r2"><rb id="b2">Base</rb><rt id="u2">one</rt><rtc><rt id="o2">two</rt></rtc></ruby>
+        </p>"#;
+        let (doc, laid) = layout_html(html, 300.0, 120.0);
+        let b1 = find_box_id(&doc, &laid, "b1").expect("b1");
+        let o1 = find_box_id(&doc, &laid, "o1").expect("o1");
+        let u1 = find_box_id(&doc, &laid, "u1").expect("u1");
+        assert!(o1.rect.bottom() <= b1.rect.y + 0.5 && u1.rect.y >= b1.rect.bottom() - 0.5);
+
+        let b2 = find_box_id(&doc, &laid, "b2").expect("b2");
+        let u2 = find_box_id(&doc, &laid, "u2").expect("u2");
+        let o2 = find_box_id(&doc, &laid, "o2").expect("o2");
+        assert!(u2.rect.y >= b2.rect.bottom() - 0.5 && o2.rect.bottom() <= b2.rect.y + 0.5);
+    }
+
+    #[test]
+    fn ruby_position_inter_character_places_rt_right_of_base() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { font-size: 20px; line-height: 24px; }
+            ruby { ruby-position: inter-character; }
+            rt { font-size: 10px; line-height: 12px; }
+        </style>
+        <p><ruby id="r"><rb id="b">Base</rb><rt id="t">ab</rt></ruby></p>"#;
+        let (doc, laid) = layout_html(html, 200.0, 100.0);
+        let b = find_box_id(&doc, &laid, "b").expect("rb");
+        let t = find_box_id(&doc, &laid, "t").expect("rt");
+        assert!(
+            t.rect.x >= b.rect.right() - 0.5,
+            "inter-character rt must sit right of base: rt={:?} base={:?}",
+            t.rect,
+            b.rect
+        );
+        assert!(t.text.iter().all(|run| run.vertical));
+    }
+
+    #[test]
+    fn ruby_align_start_center_space_between_space_around() {
+        let run_xs = |align: &str| {
+            let html = format!(
+                r#"<style>
+                    * {{ margin: 0; padding: 0; }}
+                    body {{ font-size: 20px; line-height: 24px; }}
+                    ruby {{ ruby-align: {align}; }}
+                    rt {{ font-size: 10px; line-height: 12px; }}
+                </style>
+                <p><ruby id="r"><rb id="b">WWWWWWWW</rb><rt id="t">ab</rt></ruby></p>"#
+            );
+            let (doc, laid) = layout_html(&html, 300.0, 100.0);
+            let t = find_box_id(&doc, &laid, "t").expect("rt");
+            let first_x = t.text.first().expect("first run").x - t.rect.x;
+            let last_r = t
+                .text
+                .last()
+                .map(|r| r.x + r.width - t.rect.x)
+                .unwrap_or(0.0);
+            (first_x, last_r, t.rect.width, t.text.len())
+        };
+        let (sx, _, sw, _) = run_xs("start");
+        let (cx, cr, cw, _) = run_xs("center");
+        let (bx, br, bw, bn) = run_xs("space-between");
+        let (ax, ar, aw, an) = run_xs("space-around");
+        assert!(sx < 0.5, "start must align flush left: {sx}");
+        assert!(
+            (cx - (cw - (cr - cx)) * 0.5).abs() < 1.5 && cx > 5.0,
+            "center must center: cx={cx} cw={cw}"
+        );
+        assert!(
+            bn == 2 && bx < 0.5 && (br - bw).abs() < 2.0,
+            "space-between pins edges: bx={bx} br={br} bw={bw}"
+        );
+        assert!(
+            an == 2 && ax > 2.0 && ax < cx && (aw - ar - ax).abs() < 2.0,
+            "space-around has symmetric half-gaps: ax={ax} ar={ar} aw={aw}"
+        );
+        assert!(sw > 40.0);
+    }
+
+    #[test]
+    fn ruby_align_start_respects_rtl_direction() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { font-size: 20px; line-height: 24px; direction: rtl; }
+            ruby { ruby-align: start; }
+            rt { font-size: 10px; line-height: 12px; }
+        </style>
+        <p><ruby id="r"><rb id="b">WWWWWWWW</rb><rt id="t">a</rt></ruby></p>"#;
+        let (doc, laid) = layout_html(html, 300.0, 100.0);
+        let t = find_box_id(&doc, &laid, "t").expect("rt");
+        let run = t.text.first().expect("run");
+        assert!(
+            ((run.x + run.width) - t.rect.right()).abs() < 1.5,
+            "rtl ruby-align: start must align flush right"
+        );
+    }
+
+    #[test]
+    fn ruby_inline_baseline_aligns_with_surrounding_text() {
+        for pos in ["over", "under"] {
+            let html = format!(
+                r#"<style>
+                    * {{ margin: 0; padding: 0; }}
+                    p {{ font-size: 20px; line-height: 24px; }}
+                    ruby {{ ruby-position: {pos}; }}
+                    rt {{ font-size: 10px; line-height: 12px; }}
+                </style>
+                <p id="p">Before <ruby id="r"><rb id="b">Base</rb><rt id="t">note</rt></ruby> After</p>"#
+            );
+            let (doc, laid) = layout_html(&html, 300.0, 120.0);
+            let p = find_box_id(&doc, &laid, "p").expect("p");
+            let b = find_box_id(&doc, &laid, "b").expect("rb");
+            let before_y = p
+                .text
+                .iter()
+                .find(|r| r.text.contains("Before"))
+                .expect("Before")
+                .y;
+            let base_y = b.text.first().expect("base run").y;
+            assert!(
+                (before_y - base_y).abs() < 3.0,
+                "ruby-position: {pos} base y ({base_y}) must align with surrounding text y ({before_y})"
+            );
+        }
+    }
+
+    #[test]
+    fn ruby_tabular_rb_rt_pairing_and_html_implicit_closing() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { font-size: 20px; line-height: 24px; }
+            rt { font-size: 10px; line-height: 12px; }
+        </style>
+        <p><ruby id="r"><rb id="b1">AA<rb id="b2">BB<rt id="t1">11<rt id="t2">22</ruby></p>"#;
+        let (doc, laid) = layout_html(html, 300.0, 100.0);
+        let b1 = find_box_id(&doc, &laid, "b1").expect("b1");
+        let b2 = find_box_id(&doc, &laid, "b2").expect("b2");
+        let t1 = find_box_id(&doc, &laid, "t1").expect("t1");
+        let t2 = find_box_id(&doc, &laid, "t2").expect("t2");
+        assert!((t1.rect.x - b1.rect.x).abs() < 0.5 && (t2.rect.x - b2.rect.x).abs() < 0.5);
+        assert!(
+            b2.rect.x >= b1.rect.right() - 0.5,
+            "second ruby pair must sit to the right of first"
+        );
+    }
+
+    #[test]
+    fn ruby_in_vertical_rl_and_vertical_lr_over_right_under_left() {
+        for wm in ["vertical-rl", "vertical-lr"] {
+            let html = format!(
+                r#"<style>
+                    * {{ margin: 0; padding: 0; }}
+                    #box {{ writing-mode: {wm}; height: 200px; font-size: 20px; line-height: 24px; }}
+                    #ro {{ ruby-position: over; ruby-align: start; }}
+                    #ru {{ ruby-position: under; ruby-align: start; }}
+                    rt {{ font-size: 10px; line-height: 12px; }}
+                </style>
+                <div id="box">
+                    <ruby id="ro"><rb id="bo">AAA</rb><rt id="to">x</rt></ruby>
+                    <ruby id="ru"><rb id="bu">BBB</rb><rt id="tu">y</rt></ruby>
+                </div>"#
+            );
+            let (doc, laid) = layout_html(&html, 300.0, 220.0);
+            let bo = find_box_id(&doc, &laid, "bo").expect("bo");
+            let to = find_box_id(&doc, &laid, "to").expect("to");
+            let bu = find_box_id(&doc, &laid, "bu").expect("bu");
+            let tu = find_box_id(&doc, &laid, "tu").expect("tu");
+            assert!(
+                to.rect.x >= bo.rect.right() - 0.5,
+                "{wm} over must sit right of base: to={:?} bo={:?}",
+                to.rect,
+                bo.rect
+            );
+            assert!(
+                tu.rect.right() <= bu.rect.x + 0.5,
+                "{wm} under must sit left of base: tu={:?} bu={:?}",
+                tu.rect,
+                bu.rect
+            );
+            assert!(
+                (to.text[0].y - to.rect.y).abs() < 1.0,
+                "{wm} ruby-align: start pins rt to top"
+            );
+        }
+    }
+
+    #[test]
+    fn vertical_writing_auto_height_text_align_stays_inside_box() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            #v {
+                writing-mode: vertical-rl;
+                text-align: center;
+                font-size: 16px;
+                line-height: 20px;
+                white-space: pre-line;
+            }
+        </style>
+        <div id="v">LongerLine
+Hi</div>"#;
+        let (doc, laid) = layout_html(html, 300.0, 500.0);
+        let v = find_box_id(&doc, &laid, "v").expect("v");
+        assert!(
+            v.rect.height < 250.0,
+            "auto-height vertical box should shrink to longest line, got {}",
+            v.rect.height
+        );
+        for run in &v.text {
+            assert!(
+                run.y >= v.rect.y - 0.5 && run.y + run.width <= v.rect.bottom() + 1.0,
+                "centered vertical run must remain inside auto-height box: run={:?} box={:?}",
+                run,
+                v.rect
+            );
+        }
+        let hi = v.text.iter().find(|r| r.text == "Hi").expect("Hi");
+        let long = v
+            .text
+            .iter()
+            .find(|r| r.text == "LongerLine")
+            .expect("LongerLine");
+        assert!(
+            hi.y > long.y + 5.0,
+            "shorter line should be centered inside longest line height"
+        );
+    }
+
+    #[test]
+    fn vertical_writing_vertical_align_top_middle_bottom_cross_axis() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            #rl { writing-mode: vertical-rl; height: 200px; line-height: 40px; }
+            #lr { writing-mode: vertical-lr; height: 200px; line-height: 40px; }
+            .s { display: inline-block; width: 10px; height: 20px; }
+            .top { vertical-align: top; }
+            .mid { vertical-align: middle; }
+            .bot { vertical-align: bottom; }
+        </style>
+        <div id="rl"><span id="rl-top" class="s top"></span><span id="rl-mid" class="s mid"></span><span id="rl-bot" class="s bot"></span></div>
+        <div id="lr"><span id="lr-top" class="s top"></span><span id="lr-mid" class="s mid"></span><span id="lr-bot" class="s bot"></span></div>"#;
+        let (doc, laid) = layout_html(html, 300.0, 500.0);
+        let rl_t = find_box_id(&doc, &laid, "rl-top").expect("rl-top").rect.x;
+        let rl_m = find_box_id(&doc, &laid, "rl-mid").expect("rl-mid").rect.x;
+        let rl_b = find_box_id(&doc, &laid, "rl-bot").expect("rl-bot").rect.x;
+        assert!(
+            rl_t > rl_m && rl_m > rl_b,
+            "vertical-rl top (line-over) > middle > bottom (line-under): {rl_t} {rl_m} {rl_b}"
+        );
+
+        let lr_t = find_box_id(&doc, &laid, "lr-top").expect("lr-top").rect.x;
+        let lr_m = find_box_id(&doc, &laid, "lr-mid").expect("lr-mid").rect.x;
+        let lr_b = find_box_id(&doc, &laid, "lr-bot").expect("lr-bot").rect.x;
+        assert!(
+            lr_t > lr_m && lr_m > lr_b,
+            "vertical-lr top (line-over) > middle > bottom (line-under): {lr_t} {lr_m} {lr_b}"
+        );
+    }
+
+    #[test]
+    fn vertical_writing_inline_padding_and_upright_decorations_paint() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            #v { writing-mode: vertical-rl; text-orientation: upright; height: 200px; font-size: 16px; line-height: 24px; }
+            #pad { padding-top: 20px; }
+            #dec { text-decoration: underline overline line-through; text-decoration-color: #0000ff; }
+        </style>
+        <div id="v"><span id="pad">A</span><span id="dec">BB</span></div>"#;
+        let (doc, laid) = layout_html(html, 120.0, 220.0);
+        let v = find_box_id(&doc, &laid, "v").expect("v");
+        let a = v.text.iter().find(|r| r.text == "A").expect("A");
+        assert!(
+            a.y >= 19.5,
+            "padding-top on inline in vertical mode must shift inline start: y={}",
+            a.y
+        );
+
+        let canvas = laid.paint();
+        let dec = v.text.iter().find(|r| r.text == "BB").expect("BB");
+        let sample_y = (dec.y + 8.0) as u32;
+        let blue_xs: Vec<u32> = (0..canvas.width())
+            .filter(|&x| {
+                let p = pixel_at(&canvas, x, sample_y);
+                p[2] > 200 && p[0] < 30 && p[1] < 30
+            })
+            .collect();
+        assert!(
+            blue_xs.len() >= 3 && blue_xs.last().unwrap() - blue_xs.first().unwrap() >= 10,
+            "underline, line-through, and overline should paint at distinct vertical x coordinates: {blue_xs:?}"
+        );
+    }
+}

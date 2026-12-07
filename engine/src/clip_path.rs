@@ -108,6 +108,16 @@ fn parse_reference_box(word: &str) -> Option<ReferenceBox> {
     }
 }
 
+fn parse_shape_reference_box(word: &str) -> Option<ReferenceBox> {
+    match word.to_ascii_lowercase().as_str() {
+        "margin-box" => Some(ReferenceBox::Margin),
+        "border-box" => Some(ReferenceBox::Border),
+        "padding-box" => Some(ReferenceBox::Padding),
+        "content-box" => Some(ReferenceBox::Content),
+        _ => None,
+    }
+}
+
 fn inset_radii(radii: CornerRadii, inset: [f32; 4]) -> CornerRadii {
     // inset: top, right, bottom, left
     [
@@ -247,6 +257,72 @@ impl ClipPath {
         let spec = Rc::new(spec);
         Some(Self(
             CLIP_PATHS.with(|paths| paths.borrow_mut().insert(source, spec)),
+        ))
+    }
+
+    // parses css shapes level 1 shape-outside values, defaulting the reference box to margin-box
+    pub(crate) fn parse_shape_outside(value: &str) -> Option<Self> {
+        let source = value.trim();
+        if source.is_empty() {
+            return None;
+        }
+        let cache_key = format!("\x01{source}");
+        if let Some(id) = CLIP_PATHS.with(|paths| paths.borrow().find(&cache_key)) {
+            return Some(Self(id));
+        }
+        let mut shape = None;
+        let mut reference_box = None;
+        for word in split_words(source) {
+            if let Some(box_kind) = parse_shape_reference_box(word) {
+                if reference_box.is_some() {
+                    return None;
+                }
+                reference_box = Some(box_kind);
+                continue;
+            }
+            let (name, arguments) = word.split_once('(')?;
+            let arguments = arguments.strip_suffix(')')?;
+            if shape.is_some() {
+                return None;
+            }
+            shape = Some(match name.to_ascii_lowercase().as_str() {
+                "inset" => parse_inset(arguments)?,
+                "xywh" => parse_xywh(arguments)?,
+                "rect" => parse_rect(arguments)?,
+                "circle" => {
+                    let (radii, center) = parse_radii_at(arguments)?;
+                    match radii.as_slice() {
+                        [] => Shape::Circle(Radius::ClosestSide, center),
+                        [radius] => Shape::Circle(*radius, center),
+                        _ => return None,
+                    }
+                }
+                "ellipse" => {
+                    let (radii, center) = parse_radii_at(arguments)?;
+                    match radii.as_slice() {
+                        [] => Shape::Ellipse((Radius::ClosestSide, Radius::ClosestSide), center),
+                        [x, y] => Shape::Ellipse((*x, *y), center),
+                        _ => return None,
+                    }
+                }
+                "polygon" => parse_polygon(arguments)?,
+                _ => return None,
+            });
+        }
+        let spec = match (shape, reference_box) {
+            (Some(shape), rbox) => ClipSpec {
+                reference_box: rbox.unwrap_or(ReferenceBox::Margin),
+                shape,
+            },
+            (None, Some(rbox)) => ClipSpec {
+                reference_box: rbox,
+                shape: Shape::BoxOnly,
+            },
+            (None, None) => return None,
+        };
+        let spec = Rc::new(spec);
+        Some(Self(
+            CLIP_PATHS.with(|paths| paths.borrow_mut().insert(&cache_key, spec)),
         ))
     }
 
@@ -530,7 +606,7 @@ fn parse_radii_at(arguments: &str) -> Option<(Vec<Radius>, (Length, Length))> {
         .collect::<Option<Vec<_>>>()?;
     let center = match position {
         [] => (Length::percent(50.0), Length::percent(50.0)),
-        [_, position @ ..] => crate::css::parse_background_position(&position.join(" "))?,
+        [_, position @ ..] => crate::transform::parse_css_position(&position.join(" "))?,
     };
     Some((radii, center))
 }
@@ -598,6 +674,163 @@ pub(crate) fn polygon_coverage(points: &[(f32, f32)], even_odd: bool, point: (f3
         nearest
     };
     (0.5 - distance).clamp(0.0, 1.0)
+}
+
+// horizontal extent (min_x, max_x) of a float shape expanded by shape_margin and clipped
+// to margin_rect across the vertical line band [band_top, band_bottom]
+pub(crate) fn float_shape_span(
+    region: &ClipRegion,
+    offset: (f32, f32),
+    margin_rect: Rect,
+    shape_margin: f32,
+    band_top: f32,
+    band_bottom: f32,
+) -> Option<(f32, f32)> {
+    if region.is_empty() || margin_rect.width <= 0.0 || margin_rect.height <= 0.0 {
+        return None;
+    }
+    let y0 = band_top.max(margin_rect.y);
+    let y1 = band_bottom.min(margin_rect.bottom());
+    if y0 >= y1 {
+        return None;
+    }
+    let m = shape_margin.max(0.0);
+    let (min_x, max_x) = match region {
+        ClipRegion::Rounded(rect, radii) => {
+            let rx0 = rect.x + offset.0 - m;
+            let ry0 = rect.y + offset.1 - m;
+            let rx1 = rect.x + offset.0 + rect.width + m;
+            let ry1 = rect.y + offset.1 + rect.height + m;
+            if ry1 <= y0 || ry0 >= y1 {
+                return None;
+            }
+            let sy0 = y0.max(ry0);
+            let sy1 = y1.min(ry1);
+            let half_w = (rx1 - rx0) * 0.5;
+            let half_h = (ry1 - ry0) * 0.5;
+            let corner = |c: (f32, f32)| ((c.0 + m).min(half_w), (c.1 + m).min(half_h));
+            let tl = corner(radii[0]);
+            let tr = corner(radii[1]);
+            let br = corner(radii[2]);
+            let bl = corner(radii[3]);
+            let min_x = if sy1 >= ry0 + tl.1 && sy0 <= ry1 - bl.1 {
+                rx0
+            } else if sy1 < ry0 + tl.1 && tl.1 > 0.0 {
+                let dy = (ry0 + tl.1 - sy1) / tl.1;
+                (rx0 + tl.0) - tl.0 * (1.0 - dy * dy).max(0.0).sqrt()
+            } else if sy0 > ry1 - bl.1 && bl.1 > 0.0 {
+                let dy = (sy0 - (ry1 - bl.1)) / bl.1;
+                (rx0 + bl.0) - bl.0 * (1.0 - dy * dy).max(0.0).sqrt()
+            } else {
+                rx0
+            };
+            let max_x = if sy1 >= ry0 + tr.1 && sy0 <= ry1 - br.1 {
+                rx1
+            } else if sy1 < ry0 + tr.1 && tr.1 > 0.0 {
+                let dy = (ry0 + tr.1 - sy1) / tr.1;
+                (rx1 - tr.0) + tr.0 * (1.0 - dy * dy).max(0.0).sqrt()
+            } else if sy0 > ry1 - br.1 && br.1 > 0.0 {
+                let dy = (sy0 - (ry1 - br.1)) / br.1;
+                (rx1 - br.0) + br.0 * (1.0 - dy * dy).max(0.0).sqrt()
+            } else {
+                rx1
+            };
+            (min_x, max_x)
+        }
+        ClipRegion::Polygon { points, .. } => {
+            if points.len() < 3 {
+                return None;
+            }
+            let mut area2 = 0.0_f32;
+            let mut pmin_y = f32::INFINITY;
+            let mut pmax_y = f32::NEG_INFINITY;
+            for ((x0, y0p), (x1, y1p)) in edges(points) {
+                area2 += x0 * y1p - x1 * y0p;
+                pmin_y = pmin_y.min(y0p);
+                pmax_y = pmax_y.max(y0p);
+            }
+            if area2.abs() < 1e-6 {
+                return None;
+            }
+            if pmax_y + offset.1 + m <= y0 || pmin_y + offset.1 - m >= y1 {
+                return None;
+            }
+            let mut min_x = f32::INFINITY;
+            let mut max_x = f32::NEG_INFINITY;
+            let mut include_x = |x: f32| {
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+            };
+            let include_seg =
+                |ax: f32, ay: f32, bx: f32, by: f32, include_x: &mut dyn FnMut(f32)| {
+                    let lo_y = ay.min(by);
+                    let hi_y = ay.max(by);
+                    if hi_y <= y0 || lo_y >= y1 {
+                        return;
+                    }
+                    let dy = by - ay;
+                    if dy.abs() < 1e-6 {
+                        if ay > y0 && ay < y1 {
+                            include_x(ax);
+                            include_x(bx);
+                        }
+                        return;
+                    }
+                    let (t_lo, t_hi) = if dy > 0.0 {
+                        (((y0 - ay) / dy).max(0.0), ((y1 - ay) / dy).min(1.0))
+                    } else {
+                        (((y1 - ay) / dy).max(0.0), ((y0 - ay) / dy).min(1.0))
+                    };
+                    if t_lo < t_hi {
+                        include_x(ax + (bx - ax) * t_lo);
+                        include_x(ax + (bx - ax) * t_hi);
+                    }
+                };
+            for ((ax0, ay0), (bx0, by0)) in edges(points) {
+                let (ax, ay) = (ax0 + offset.0, ay0 + offset.1);
+                let (bx, by) = (bx0 + offset.0, by0 + offset.1);
+                include_seg(ax, ay, bx, by, &mut include_x);
+                if m > 0.0 {
+                    let dx = bx - ax;
+                    let dy = by - ay;
+                    let len = dx.hypot(dy);
+                    if len > 1e-6 {
+                        let nx = -dy / len * m;
+                        let ny = dx / len * m;
+                        include_seg(ax + nx, ay + ny, bx + nx, by + ny, &mut include_x);
+                        include_seg(ax - nx, ay - ny, bx - nx, by - ny, &mut include_x);
+                    }
+                }
+            }
+            if m > 0.0 {
+                for &(px, py) in points.iter() {
+                    let vx = px + offset.0;
+                    let vy = py + offset.1;
+                    if vy + m <= y0 || vy - m >= y1 {
+                        continue;
+                    }
+                    let dy = if vy < y0 {
+                        y0 - vy
+                    } else if vy > y1 {
+                        vy - y1
+                    } else {
+                        0.0
+                    };
+                    let dx = (m * m - dy * dy).max(0.0).sqrt();
+                    include_x(vx - dx);
+                    include_x(vx + dx);
+                }
+            }
+            if !min_x.is_finite() || !max_x.is_finite() {
+                return None;
+            }
+            (min_x, max_x)
+        }
+        ClipRegion::Path { .. } => return None,
+    };
+    let clamped_min = min_x.max(margin_rect.x);
+    let clamped_max = max_x.min(margin_rect.right());
+    (clamped_max > clamped_min).then_some((clamped_min, clamped_max))
 }
 
 #[cfg(test)]
