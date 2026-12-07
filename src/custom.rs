@@ -895,8 +895,14 @@ fn print_pdf_capture(
         .advance_time(1000)
         .map_err(|error| error.to_string())?;
     let document = host.render_print_pages(options)?;
+    let accessibility = host.accessibility_snapshot();
     let pages = document.pages.len();
-    let written = crate::print::write_pdf(&document, &output)?;
+    let written = crate::print::write_tagged_pdf(
+        &document,
+        accessibility.as_ref(),
+        &crate::print::PdfUaOptions::default(),
+        &output,
+    )?;
     println!(
         "{} {status}, printed {pages} page(s) ({written} bytes) to {}",
         config.start_url,
@@ -1559,8 +1565,8 @@ mod tests {
                 }
             </style></head><body>
                 <div class="only-screen"></div>
-                <div class="lead"></div>
-                <div class="next"></div>
+                <div class="lead"><h1 style="font-size:8px;line-height:8px">CLI Heading</h1><p style="font-size:8px;line-height:8px">CLI body</p></div>
+                <div class="next"><h2 style="font-size:8px;line-height:8px">Second Section</h2></div>
             </body></html>"#,
         )
         .expect("write index.html");
@@ -1619,5 +1625,10 @@ mod tests {
         assert!(px(0, 80, 72)[1] >= 140);
         assert_eq!(px(1, 80, 8), [255, 255, 255]);
         assert!(px(1, 80, 40)[2] >= 200);
+        let raw = String::from_utf8_lossy(&bytes);
+        assert!(raw.contains("/MarkInfo << /Marked true >>"));
+        assert!(raw.contains("/StructTreeRoot "));
+        assert!(raw.contains("/Type /Outlines"));
+        assert!(raw.contains("/Title (CLI Heading)"));
     }
 }

@@ -2,7 +2,6 @@
 // bounded restart, and engine-owned recovery page fallback
 
 use crate::assets::{AssetOrigin, AssetRoute, RequestTarget};
-use crate::print::PdfPrintProvider;
 use crate::sandbox::{SandboxedChild, SandboxedCommand};
 use crate::video::DesktopVideo;
 use ceri_engine::{
@@ -12,9 +11,8 @@ use ceri_engine::{
     GpuBindingResource, GpuBufferDescriptor, GpuBufferUsage, GpuComputePipelineDescriptor,
     GpuShaderSource, Grant, HardwareAcceleration, HostBridge, HostGpu, HostImageDecoder,
     HostRuntimeInfo, ImageDecodeOptions, ImageDecoderConfig, InputEvent, KeyModifiers, MediaBytes,
-    NavigationError, PointerButton, PrintOptions, PrintProvider, Resource, ResourceBundle,
-    ResourceProvider, ScriptDialogs, Size, VideoDecoderConfig, VideoDecoderQueue, mime_type_for,
-    png_from_rgba,
+    NavigationError, PointerButton, PrintOptions, Resource, ResourceBundle, ResourceProvider,
+    ScriptDialogs, Size, VideoDecoderConfig, VideoDecoderQueue, mime_type_for, png_from_rgba,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
@@ -2716,8 +2714,13 @@ fn worker_exec_print_pdf(
         max_pages: req.max_pages.min(200),
     };
     let doc = engine.render_print_pages(options)?;
+    let accessibility = engine.accessibility_snapshot();
     let page_count = doc.pages.len();
-    let pdf = PdfPrintProvider.render_pdf(&doc)?;
+    let pdf = crate::print::encode_tagged_pdf(
+        &doc,
+        accessibility.as_ref(),
+        &crate::print::PdfUaOptions::default(),
+    )?;
     if pdf.len() > MAX_PRINT_IPC_PDF_BYTES {
         return Err(format!(
             "rendered pdf {} exceeds ipc limit {MAX_PRINT_IPC_PDF_BYTES}",

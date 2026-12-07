@@ -8,16 +8,15 @@ use std::sync::OnceLock;
 
 pub(super) const MANIFEST_FILENAME: &str = "ceri-manifest.json";
 pub(super) const SIGNATURE_FILENAME: &str = "ceri-manifest.sig";
+pub(super) const SBOM_FILENAME: &str = "ceri-sbom.json";
 pub(super) const DETACHED_SIG_VERSION: u32 = 1;
 pub(super) const DETACHED_SIG_DOMAIN: &str = "ceri-detached-sig-v1";
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(super) const DEB_EMBEDDED_SIG_MEMBER: &str = "_ceri.sig";
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 pub(super) const MACOS_EMBEDDED_SIG_PATH: &str = "Contents/_CodeSignature/ceri-bundle.sig";
 const MAX_KEY_FILE_BYTES: u64 = 4096;
 const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
-const MAX_SIGNATURE_BYTES: u64 = 4096;
-const MAX_ARTIFACT_BYTES: u64 = super::MAX_BUNDLE_TOTAL_BYTES + 64 * 1024 * 1024;
+pub(super) const MAX_SIGNATURE_BYTES: u64 = 4096;
+pub(super) const MAX_ARTIFACT_BYTES: u64 = super::MAX_BUNDLE_TOTAL_BYTES + 64 * 1024 * 1024;
 
 const SHA512_INIT: [u64; 8] = [
     0x6a09e667f3bcc908,
@@ -225,6 +224,90 @@ pub(super) fn sha512(data: &[u8]) -> [u8; 64] {
     let mut h = Sha512::new();
     h.update(data);
     h.finalize()
+}
+
+const SHA256_INIT: [u32; 8] = [
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+];
+
+const SHA256_K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn compress_sha256(state: &mut [u32; 8], block: &[u8; 64]) {
+    let mut w = [0u32; 64];
+    for (i, chunk) in block.as_chunks::<4>().0.iter().enumerate() {
+        w[i] = u32::from_be_bytes(*chunk);
+    }
+    for i in 16..64 {
+        let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+        let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16]
+            .wrapping_add(s0)
+            .wrapping_add(w[i - 7])
+            .wrapping_add(s1);
+    }
+    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+    for i in 0..64 {
+        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let ch = (e & f) ^ ((!e) & g);
+        let t1 = h
+            .wrapping_add(s1)
+            .wrapping_add(ch)
+            .wrapping_add(SHA256_K[i])
+            .wrapping_add(w[i]);
+        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let t2 = s0.wrapping_add(maj);
+        h = g;
+        g = f;
+        f = e;
+        e = d.wrapping_add(t1);
+        d = c;
+        c = b;
+        b = a;
+        a = t1.wrapping_add(t2);
+    }
+    state[0] = state[0].wrapping_add(a);
+    state[1] = state[1].wrapping_add(b);
+    state[2] = state[2].wrapping_add(c);
+    state[3] = state[3].wrapping_add(d);
+    state[4] = state[4].wrapping_add(e);
+    state[5] = state[5].wrapping_add(f);
+    state[6] = state[6].wrapping_add(g);
+    state[7] = state[7].wrapping_add(h);
+}
+
+pub(super) fn sha256(mut input: &[u8]) -> [u8; 32] {
+    let mut state = SHA256_INIT;
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    while input.len() >= 64 {
+        let block: &[u8; 64] = input[..64].try_into().unwrap();
+        compress_sha256(&mut state, block);
+        input = &input[64..];
+    }
+    let mut tail = [0u8; 64];
+    tail[..input.len()].copy_from_slice(input);
+    tail[input.len()] = 0x80;
+    if input.len() >= 56 {
+        compress_sha256(&mut state, &tail);
+        tail.fill(0);
+    }
+    tail[56..64].copy_from_slice(&bit_len.to_be_bytes());
+    compress_sha256(&mut state, &tail);
+    let mut out = [0u8; 32];
+    for (chunk, &word) in out.as_chunks_mut::<4>().0.iter_mut().zip(&state) {
+        *chunk = word.to_be_bytes();
+    }
+    out
 }
 
 // field arithmetic modulo p = 2^255 - 19 using five 51-bit limbs
@@ -814,10 +897,22 @@ pub(super) fn load_signing_seed(path: &Path) -> Result<[u8; 32], String> {
     hex_decode::<32>(text)
 }
 
+pub(super) fn load_public_key(path: &Path) -> Result<[u8; 32], String> {
+    let raw = read_regular_file_bounded(path, MAX_KEY_FILE_BYTES, "public key")?;
+    if raw.len() == 32 {
+        return Ok(raw.try_into().unwrap());
+    }
+    let text = std::str::from_utf8(&raw)
+        .map_err(|_| "public key must be 32 raw bytes or 64 hex characters".to_string())?;
+    hex_decode::<32>(text)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct ManifestFileEntry {
     pub(super) path: String,
     pub(super) size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) sha256: Option<String>,
     pub(super) sha512: String,
 }
 
@@ -831,27 +926,55 @@ pub(super) struct BundleManifest {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct SbomComponent {
+    pub(super) identifier: String,
+    pub(super) version: String,
+    pub(super) executable: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct SbomFileEntry {
+    pub(super) path: String,
+    pub(super) size: u64,
+    pub(super) sha256: String,
+    pub(super) sha512: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct BundleSbom {
+    pub(super) bom_format: String,
+    pub(super) spec_version: String,
+    pub(super) version: u32,
+    pub(super) component: SbomComponent,
+    pub(super) files: Vec<SbomFileEntry>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct ManifestSignatureEnvelope {
     pub(super) algorithm: String,
     pub(super) public_key: String,
     pub(super) manifest_sha512: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) sbom_sha256: Option<String>,
     pub(super) signature: String,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct VerifiedManifest {
     pub(super) manifest: BundleManifest,
     pub(super) public_key: [u8; 32],
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) signature: [u8; 64],
+    pub(super) sbom_verified: bool,
 }
 
 pub(super) fn is_signature_metadata_file(relative: &str) -> bool {
     relative.eq_ignore_ascii_case(MANIFEST_FILENAME)
         || relative.eq_ignore_ascii_case(SIGNATURE_FILENAME)
+        || relative.eq_ignore_ascii_case(SBOM_FILENAME)
 }
 
-// signs all regular payload files in the staged app folder and writes manifest + signature files
+// signs all regular payload files in the staged app folder and writes manifest, sbom, and signature
 #[cfg_attr(debug_assertions, inline(never))]
 pub(super) fn sign_app_manifest(
     app: &Path,
@@ -861,22 +984,34 @@ pub(super) fn sign_app_manifest(
     seed: &[u8; 32],
 ) -> Result<ManifestSignatureEnvelope, String> {
     let mut entries = Vec::new();
+    let mut sbom_files = Vec::new();
     for (relative, full_path) in app_files(app).map_err(|e| e.to_string())? {
         if is_signature_metadata_file(&relative) {
             continue;
         }
         let bytes =
             read_regular_file_bounded(&full_path, super::MAX_BUNDLE_TOTAL_BYTES, "bundle file")?;
+        let digest256 = hex_encode(&sha256(&bytes));
+        let digest512 = hex_encode(&sha512(&bytes));
+        let size = bytes.len() as u64;
         entries.push(ManifestFileEntry {
+            path: relative.clone(),
+            size,
+            sha256: Some(digest256.clone()),
+            sha512: digest512.clone(),
+        });
+        sbom_files.push(SbomFileEntry {
             path: relative,
-            size: bytes.len() as u64,
-            sha512: hex_encode(&sha512(&bytes)),
+            size,
+            sha256: digest256,
+            sha512: digest512,
         });
     }
     if entries.is_empty() {
         return Err("cannot sign an empty bundle manifest".to_string());
     }
     entries.sort_by(|a, b| a.path.cmp(&b.path));
+    sbom_files.sort_by(|a, b| a.path.cmp(&b.path));
     let manifest = BundleManifest {
         version: 1,
         identifier: identifier.to_string(),
@@ -884,27 +1019,52 @@ pub(super) fn sign_app_manifest(
         executable: executable.to_string(),
         files: entries,
     };
+    let sbom = BundleSbom {
+        bom_format: "CycloneDX".to_string(),
+        spec_version: "1.5".to_string(),
+        version: 1,
+        component: SbomComponent {
+            identifier: identifier.to_string(),
+            version: app_version.to_string(),
+            executable: executable.to_string(),
+        },
+        files: sbom_files,
+    };
     let manifest_bytes = serde_json::to_vec_pretty(&manifest)
         .map_err(|e| format!("failed to serialize bundle manifest: {e}"))?;
+    let sbom_bytes = serde_json::to_vec_pretty(&sbom)
+        .map_err(|e| format!("failed to serialize bundle sbom: {e}"))?;
+    let sbom_digest = hex_encode(&sha256(&sbom_bytes));
     let public_key = ed25519_public_key(seed);
     let signature = ed25519_sign(seed, &manifest_bytes);
     let envelope = ManifestSignatureEnvelope {
         algorithm: "ed25519".to_string(),
         public_key: hex_encode(&public_key),
         manifest_sha512: hex_encode(&sha512(&manifest_bytes)),
+        sbom_sha256: Some(sbom_digest),
         signature: hex_encode(&signature),
     };
     let sig_bytes = serde_json::to_vec_pretty(&envelope)
         .map_err(|e| format!("failed to serialize manifest signature: {e}"))?;
     std::fs::write(app.join(MANIFEST_FILENAME), &manifest_bytes)
         .map_err(|e| format!("cannot write {MANIFEST_FILENAME}: {e}"))?;
+    std::fs::write(app.join(SBOM_FILENAME), &sbom_bytes)
+        .map_err(|e| format!("cannot write {SBOM_FILENAME}: {e}"))?;
     std::fs::write(app.join(SIGNATURE_FILENAME), &sig_bytes)
         .map_err(|e| format!("cannot write {SIGNATURE_FILENAME}: {e}"))?;
     Ok(envelope)
 }
 
-// verifies an ed25519 manifest signature against an in-memory map of relative bundle paths to bytes
-#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn extract_manifest_public_key(sig_bytes: &[u8]) -> Result<[u8; 32], String> {
+    if sig_bytes.len() as u64 > MAX_SIGNATURE_BYTES {
+        return Err("manifest signature envelope exceeds size limit".to_string());
+    }
+    let envelope: ManifestSignatureEnvelope = serde_json::from_slice(sig_bytes)
+        .map_err(|e| format!("invalid signature envelope json: {e}"))?;
+    hex_decode::<32>(&envelope.public_key)
+}
+
+// verifies an ed25519 manifest signature and sbom sha-256 digests against an in-memory map
 #[cfg_attr(debug_assertions, inline(never))]
 pub(super) fn verify_manifest_signature_entries(
     entries: &BTreeMap<String, Vec<u8>>,
@@ -959,6 +1119,7 @@ pub(super) fn verify_manifest_signature_entries(
             actual_payload.len()
         ));
     }
+    let mut verified_sha256: BTreeMap<&str, (u64, String)> = BTreeMap::new();
     for file in &manifest.files {
         let Some(bytes) = actual_payload.remove(file.path.as_str()) else {
             return Err(format!("signed bundle missing file {}", file.path));
@@ -975,14 +1136,77 @@ pub(super) fn verify_manifest_signature_entries(
         if actual_hash != file.sha512 {
             return Err(format!("signed file {} sha-512 hash mismatch", file.path));
         }
+        let actual_256 = hex_encode(&sha256(bytes));
+        if let Some(expected_256) = file.sha256.as_deref()
+            && actual_256 != expected_256
+        {
+            return Err(format!("signed file {} sha-256 hash mismatch", file.path));
+        }
+        verified_sha256.insert(file.path.as_str(), (file.size, actual_256));
     }
     if let Some((extra, _)) = actual_payload.into_iter().next() {
         return Err(format!("unexpected unsigned file {extra} in bundle"));
     }
+
+    let mut sbom_verified = false;
+    if let Some(expected_sbom_256) = envelope.sbom_sha256.as_deref() {
+        let sbom_bytes = entries
+            .get(SBOM_FILENAME)
+            .ok_or_else(|| format!("missing signed sbom {SBOM_FILENAME}"))?;
+        let actual_sbom_256 = hex_encode(&sha256(sbom_bytes));
+        if actual_sbom_256 != expected_sbom_256 {
+            return Err("sbom sha-256 digest mismatch".to_string());
+        }
+    }
+    if let Some(sbom_bytes) = entries.get(SBOM_FILENAME) {
+        if sbom_bytes.len() as u64 > MAX_MANIFEST_BYTES {
+            return Err("sbom exceeds size limit".to_string());
+        }
+        let sbom: BundleSbom =
+            serde_json::from_slice(sbom_bytes).map_err(|e| format!("invalid sbom json: {e}"))?;
+        if sbom.version != 1 || sbom.bom_format != "CycloneDX" {
+            return Err(format!(
+                "unsupported sbom format {:?} version {}",
+                sbom.bom_format, sbom.version
+            ));
+        }
+        if sbom.component.identifier != manifest.identifier
+            || sbom.component.version != manifest.app_version
+            || sbom.component.executable != manifest.executable
+        {
+            return Err("sbom component metadata does not match signed manifest".to_string());
+        }
+        if sbom.files.len() != verified_sha256.len() {
+            return Err(format!(
+                "sbom lists {} files but signed manifest lists {}",
+                sbom.files.len(),
+                verified_sha256.len()
+            ));
+        }
+        let mut seen = BTreeMap::new();
+        for entry in &sbom.files {
+            if seen.insert(entry.path.as_str(), ()).is_some() {
+                return Err(format!("duplicate sbom entry {}", entry.path));
+            }
+            let Some((expected_size, expected_256)) = verified_sha256.get(entry.path.as_str())
+            else {
+                return Err(format!("sbom references unknown file {}", entry.path));
+            };
+            if entry.size != *expected_size {
+                return Err(format!("sbom file {} size mismatch", entry.path));
+            }
+            if &entry.sha256 != expected_256 {
+                return Err(format!("sbom file {} sha-256 hash mismatch", entry.path));
+            }
+        }
+        sbom_verified = true;
+    }
+
     Ok(VerifiedManifest {
         manifest,
         public_key: *expected_public_key,
         signature,
+        sbom_verified,
     })
 }
 
@@ -1015,16 +1239,18 @@ pub(super) struct DetachedSignatureEnvelope {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) source_date_epoch: Option<u64>,
     pub(super) size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) sha256: Option<String>,
     pub(super) sha512: String,
     pub(super) public_key: String,
     pub(super) signature: String,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct VerifiedDetachedSignature {
     pub(super) envelope: DetachedSignatureEnvelope,
     pub(super) public_key: [u8; 32],
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) signature: [u8; 64],
 }
 
@@ -1077,6 +1303,7 @@ fn detached_signing_payload(
     target_arch: &str,
     source_date_epoch: Option<u64>,
     size: u64,
+    sha256_hex: Option<&str>,
     sha512_hex: &str,
 ) -> Result<Vec<u8>, String> {
     check_detached_field("artifact", artifact, true)?;
@@ -1085,12 +1312,17 @@ fn detached_signing_payload(
     check_detached_field("target_os", target_os, true)?;
     check_detached_field("target_arch", target_arch, true)?;
     let epoch = source_date_epoch.map_or_else(|| "none".to_string(), |v| v.to_string());
-    Ok(format!(
+    let mut payload = format!(
         "{DETACHED_SIG_DOMAIN}\nartifact={artifact}\nidentifier={identifier}\n\
          app_version={app_version}\ntarget_os={target_os}\ntarget_arch={target_arch}\n\
          source_date_epoch={epoch}\nsize={size}\nsha512={sha512_hex}\n"
-    )
-    .into_bytes())
+    );
+    if let Some(sha256_hex) = sha256_hex {
+        payload.push_str("sha256=");
+        payload.push_str(sha256_hex);
+        payload.push('\n');
+    }
+    Ok(payload.into_bytes())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1105,6 +1337,7 @@ pub(super) fn sign_artifact_bytes_with_meta(
     source_date_epoch: Option<u64>,
     seed: &[u8; 32],
 ) -> Result<(DetachedSignatureEnvelope, Vec<u8>), String> {
+    let sha256_hex = hex_encode(&sha256(artifact_bytes));
     let sha512_hex = hex_encode(&sha512(artifact_bytes));
     let size = artifact_bytes.len() as u64;
     let payload = detached_signing_payload(
@@ -1115,6 +1348,7 @@ pub(super) fn sign_artifact_bytes_with_meta(
         target_arch,
         source_date_epoch,
         size,
+        Some(&sha256_hex),
         &sha512_hex,
     )?;
     let public_key = ed25519_public_key(seed);
@@ -1129,6 +1363,7 @@ pub(super) fn sign_artifact_bytes_with_meta(
         target_arch: target_arch.to_string(),
         source_date_epoch,
         size,
+        sha256: Some(sha256_hex),
         sha512: sha512_hex,
         public_key: hex_encode(&public_key),
         signature: hex_encode(&signature),
@@ -1177,7 +1412,15 @@ pub(super) fn sign_artifact_detached(
     Ok((sig_path, envelope))
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn extract_detached_public_key(sig_bytes: &[u8]) -> Result<[u8; 32], String> {
+    if sig_bytes.len() as u64 > MAX_SIGNATURE_BYTES {
+        return Err("detached signature envelope exceeds size limit".to_string());
+    }
+    let envelope: DetachedSignatureEnvelope = serde_json::from_slice(sig_bytes)
+        .map_err(|e| format!("invalid detached signature json: {e}"))?;
+    hex_decode::<32>(&envelope.public_key)
+}
+
 #[cfg_attr(debug_assertions, inline(never))]
 pub(super) fn verify_detached_envelope(
     expected_artifact_name: Option<&str>,
@@ -1220,6 +1463,12 @@ pub(super) fn verify_detached_envelope(
     if envelope.sha512 != actual_sha512 {
         return Err("detached signature sha-512 digest mismatch".to_string());
     }
+    if let Some(expected_sha256) = envelope.sha256.as_deref() {
+        let actual_sha256 = hex_encode(&sha256(artifact_bytes));
+        if expected_sha256 != actual_sha256 {
+            return Err("detached signature sha-256 digest mismatch".to_string());
+        }
+    }
     let payload = detached_signing_payload(
         &envelope.artifact,
         &envelope.identifier,
@@ -1228,6 +1477,7 @@ pub(super) fn verify_detached_envelope(
         &envelope.target_arch,
         envelope.source_date_epoch,
         envelope.size,
+        envelope.sha256.as_deref(),
         &envelope.sha512,
     )?;
     let signature = hex_decode::<64>(&envelope.signature)?;
@@ -1239,7 +1489,6 @@ pub(super) fn verify_detached_envelope(
     })
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 #[cfg_attr(debug_assertions, inline(never))]
 pub(super) fn verify_artifact_signature_bytes(
     expected_artifact_name: Option<&str>,
@@ -1454,6 +1703,21 @@ mod tests {
 
     #[test]
     fn sha512_and_ed25519_match_official_rfc8032_section_7_1_test_vectors() {
+        // nist fips 180-4 sha-256 test vectors
+        assert_eq!(
+            hex_encode(&sha256(b"")),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            hex_encode(&sha256(b"abc")),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            hex_encode(&sha256(
+                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+            )),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
         // nist fips 180-4 sha-512("abc") vector
         let abc_hash = hex_encode(&sha512(b"abc"));
         assert_eq!(

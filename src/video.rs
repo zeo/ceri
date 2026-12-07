@@ -1118,25 +1118,25 @@ mod platform {
         DXGI_SHARED_RESOURCE_READ, DXGI_SHARED_RESOURCE_WRITE, IDXGIKeyedMutex, IDXGIResource1,
     };
     use windows::Win32::Media::MediaFoundation::{
-        CODECAPI_AVEncVideoForceKeyFrame, ICodecAPI, IMF2DBuffer, IMFActivate, IMFAttributes,
-        IMFByteStream, IMFDXGIBuffer, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaType,
-        IMFSample, IMFSourceReader, IMFTransform, MF_BYTESTREAM_CONTENT_TYPE, MF_E_NOTACCEPTING,
-        MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
-        MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, MF_MT_AAC_PAYLOAD_TYPE,
-        MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT,
-        MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE,
-        MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
-        MF_MT_MAJOR_TYPE, MF_MT_MAX_LUMINANCE_LEVEL, MF_MT_MAX_MASTERING_LUMINANCE,
-        MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO,
-        MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_USER_DATA, MF_MT_VIDEO_NOMINAL_RANGE,
-        MF_MT_YUV_MATRIX, MF_PD_DURATION, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
-        MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_D3D_MANAGER,
-        MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_AUDIO_STREAM,
-        MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READER_MEDIASOURCE,
-        MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM,
-        MF_SOURCE_READERF_ERROR, MF_VERSION, MFAudioFormat_AAC, MFAudioFormat_Float,
-        MFAudioFormat_Opus, MFAudioFormat_PCM, MFMediaType_Audio, MFMediaType_Video,
-        MFNominalRange_0_255, MFSTARTUP_LITE, MFSampleExtension_CleanPoint,
+        CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncVideoForceKeyFrame, ICodecAPI, IMF2DBuffer,
+        IMFActivate, IMFAttributes, IMFByteStream, IMFDXGIBuffer, IMFDXGIDeviceManager,
+        IMFMediaBuffer, IMFMediaType, IMFSample, IMFSourceReader, IMFTransform,
+        MF_BYTESTREAM_CONTENT_TYPE, MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT,
+        MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION,
+        MF_MT_AAC_PAYLOAD_TYPE, MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE,
+        MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
+        MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
+        MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MAX_LUMINANCE_LEVEL,
+        MF_MT_MAX_MASTERING_LUMINANCE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_MPEG2_PROFILE,
+        MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_USER_DATA,
+        MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX, MF_PD_DURATION,
+        MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SOURCE_READER_ALL_STREAMS,
+        MF_SOURCE_READER_D3D_MANAGER, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
+        MF_SOURCE_READER_FIRST_AUDIO_STREAM, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+        MF_SOURCE_READER_MEDIASOURCE, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
+        MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR, MF_VERSION, MFAudioFormat_AAC,
+        MFAudioFormat_Float, MFAudioFormat_Opus, MFAudioFormat_PCM, MFMediaType_Audio,
+        MFMediaType_Video, MFNominalRange_0_255, MFSTARTUP_LITE, MFSampleExtension_CleanPoint,
         MFT_CATEGORY_AUDIO_DECODER, MFT_CATEGORY_AUDIO_ENCODER, MFT_CATEGORY_VIDEO_DECODER,
         MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE,
         MFT_ENUM_FLAG_LOCALMFT, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
@@ -2796,6 +2796,30 @@ mod platform {
             }
             Ok(())
         }
+
+        fn reconfigure_bitrate(&mut self, bitrate: u64) -> Result<bool, String> {
+            let clamped = bitrate.clamp(1, u32::MAX as u64) as u32;
+            // safety: attempts dynamic bitrate update through ICodecAPI; falls back to worker reopen if unsupported
+            unsafe {
+                let Ok(codec_api) = self.transform.cast::<ICodecAPI>() else {
+                    return Ok(false);
+                };
+                let value = VARIANT {
+                    Anonymous: VARIANT_0 {
+                        Anonymous: ManuallyDrop::new(VARIANT_0_0 {
+                            vt: VT_UI4,
+                            wReserved1: 0,
+                            wReserved2: 0,
+                            wReserved3: 0,
+                            Anonymous: VARIANT_0_0_0 { ulVal: clamped },
+                        }),
+                    },
+                };
+                Ok(codec_api
+                    .SetValue(&CODECAPI_AVEncCommonMeanBitRate, &value)
+                    .is_ok())
+            }
+        }
     }
 
     pub(super) struct MfAudioPacketEncoder {
@@ -3153,6 +3177,30 @@ mod platform {
                     .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
             }
             Ok(())
+        }
+
+        fn reconfigure_bitrate(&mut self, bitrate: u64) -> Result<bool, String> {
+            let clamped = bitrate.clamp(1, u32::MAX as u64) as u32;
+            // safety: attempts dynamic audio bitrate update via ICodecAPI; falls back to worker drain+reopen
+            unsafe {
+                let Ok(codec_api) = self.transform.cast::<ICodecAPI>() else {
+                    return Ok(false);
+                };
+                let value = VARIANT {
+                    Anonymous: VARIANT_0 {
+                        Anonymous: ManuallyDrop::new(VARIANT_0_0 {
+                            vt: VT_UI4,
+                            wReserved1: 0,
+                            wReserved2: 0,
+                            wReserved3: 0,
+                            Anonymous: VARIANT_0_0_0 { ulVal: clamped },
+                        }),
+                    },
+                };
+                Ok(codec_api
+                    .SetValue(&CODECAPI_AVEncCommonMeanBitRate, &value)
+                    .is_ok())
+            }
         }
     }
 
@@ -11093,6 +11141,13 @@ mod tests {
             (230, 30, 20),
         ];
         for (idx, &(b, g, r)) in colors.iter().enumerate() {
+            if idx == 3 {
+                encoder
+                    .reconfigure_bitrate(1_200_000)
+                    .expect("mid-stream video bitrate reconfigure");
+                assert_eq!(encoder.configured_bitrate(), Some(1_200_000));
+                assert_eq!(encoder.bitrate_reconfigurations(), 1);
+            }
             encoder
                 .encode(
                     solid_bgra(b, g, r),
@@ -11204,6 +11259,13 @@ mod tests {
             // synthesize 0.5 seconds of 440 hz stereo sine wave across 10 chunks
             let chunk_frames = 2_400usize;
             for block in 0..10usize {
+                if block == 5 {
+                    encoder
+                        .reconfigure_bitrate(192_000)
+                        .expect("mid-stream audio bitrate reconfigure");
+                    assert_eq!(encoder.configured_bitrate(), Some(192_000));
+                    assert_eq!(encoder.bitrate_reconfigurations(), 1);
+                }
                 let mut pcm = Vec::with_capacity(chunk_frames * channels as usize);
                 let base = block * chunk_frames;
                 for i in 0..chunk_frames {

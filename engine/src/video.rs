@@ -1771,12 +1771,20 @@ pub trait VideoPacketEncoder: Send {
     ) -> Result<Vec<EncodedVideoPacket>, String>;
     fn flush(&mut self) -> Result<Vec<EncodedVideoPacket>, String>;
     fn reset(&mut self) -> Result<(), String>;
+    // updates target bitrate in-place; returning Ok(false) triggers worker drain and reopen
+    fn reconfigure_bitrate(&mut self, _bitrate: u64) -> Result<bool, String> {
+        Ok(false)
+    }
 }
 
 pub trait AudioPacketEncoder: Send {
     fn encode(&mut self, audio: &DecodedAudioData) -> Result<Vec<EncodedAudioPacket>, String>;
     fn flush(&mut self) -> Result<Vec<EncodedAudioPacket>, String>;
     fn reset(&mut self) -> Result<(), String>;
+    // updates target bitrate in-place; returning Ok(false) triggers worker drain and reopen
+    fn reconfigure_bitrate(&mut self, _bitrate: u64) -> Result<bool, String> {
+        Ok(false)
+    }
 }
 
 pub trait MediaEncoder: Send + Sync {
@@ -1908,6 +1916,11 @@ enum VideoEncoderCommand {
         epoch: u64,
         config: VideoEncoderConfig,
     },
+    ReconfigureBitrate {
+        epoch: u64,
+        bitrate: u64,
+        config: VideoEncoderConfig,
+    },
     Encode {
         epoch: u64,
         frame: VideoFrame,
@@ -1926,6 +1939,8 @@ struct VideoEncoderQueueInner {
     state: EncoderQueueState,
     epoch: u64,
     configured_size: Option<(u32, u32)>,
+    configured_config: Option<VideoEncoderConfig>,
+    bitrate_reconfigurations: u64,
     hardware_accelerated: bool,
     commands: VecDeque<VideoEncoderCommand>,
     pending_encodes: usize,
@@ -1944,6 +1959,8 @@ impl Default for VideoEncoderQueueInner {
             state: EncoderQueueState::Unconfigured,
             epoch: 0,
             configured_size: None,
+            configured_config: None,
+            bitrate_reconfigurations: 0,
             hardware_accelerated: false,
             commands: VecDeque::new(),
             pending_encodes: 0,
@@ -2041,12 +2058,71 @@ impl VideoEncoderHost {
         }
         inner.state = EncoderQueueState::Configured;
         inner.configured_size = Some((support.config.width, support.config.height));
+        inner.configured_config = Some(support.config.clone());
         inner.hardware_accelerated = support.hardware_accelerated;
         let epoch = inner.epoch;
         inner.commands.push_back(VideoEncoderCommand::Configure {
             epoch,
             config: support.config,
         });
+        self.shared.changed.notify_all();
+        Ok(())
+    }
+
+    pub fn configured_bitrate(&self) -> Option<u64> {
+        self.shared
+            .lock()
+            .configured_config
+            .as_ref()
+            .and_then(|cfg| cfg.bitrate)
+    }
+
+    pub fn bitrate_reconfigurations(&self) -> u64 {
+        self.shared.lock().bitrate_reconfigurations
+    }
+
+    // updates target bitrate mid-stream without resetting epoch or dropping queued frames
+    pub fn reconfigure_bitrate(&self, bitrate: u64) -> Result<(), String> {
+        if !(1..=MAX_WEBCODECS_BITRATE).contains(&bitrate) {
+            return Err(format!(
+                "video encoder bitrate {bitrate} outside 1..={MAX_WEBCODECS_BITRATE}"
+            ));
+        }
+        let (expected_epoch, mut updated) = {
+            let inner = self.shared.lock();
+            if inner.state != EncoderQueueState::Configured {
+                return Err(
+                    "video encoder must be configured before reconfigure_bitrate".to_string(),
+                );
+            }
+            let Some(cfg) = inner.configured_config.clone() else {
+                return Err(
+                    "video encoder must be configured before reconfigure_bitrate".to_string(),
+                );
+            };
+            (inner.epoch, cfg)
+        };
+        updated.bitrate = Some(bitrate);
+        let support = self.encoder.is_video_encoder_config_supported(&updated);
+        if !support.supported {
+            return Err(format!(
+                "unsupported video encoder bitrate {bitrate} for {}",
+                updated.codec
+            ));
+        }
+        let mut inner = self.shared.lock();
+        if inner.state != EncoderQueueState::Configured || inner.epoch != expected_epoch {
+            return Err("video encoder state changed during reconfigure_bitrate".to_string());
+        }
+        inner.configured_config = Some(support.config.clone());
+        inner.bitrate_reconfigurations = inner.bitrate_reconfigurations.saturating_add(1);
+        inner
+            .commands
+            .push_back(VideoEncoderCommand::ReconfigureBitrate {
+                epoch: expected_epoch,
+                bitrate,
+                config: support.config,
+            });
         self.shared.changed.notify_all();
         Ok(())
     }
@@ -2156,6 +2232,7 @@ impl VideoEncoderHost {
         inner.epoch = inner.epoch.wrapping_add(1);
         inner.state = EncoderQueueState::Unconfigured;
         inner.configured_size = None;
+        inner.configured_config = None;
         inner.dropped_on_reset = inner
             .dropped_on_reset
             .saturating_add((inner.pending_encodes + inner.outputs.len()) as u64);
@@ -2173,6 +2250,7 @@ impl VideoEncoderHost {
         inner.state = EncoderQueueState::Closed;
         inner.closed = true;
         inner.configured_size = None;
+        inner.configured_config = None;
         inner.pending_encodes = 0;
         inner.outputs.clear();
         inner.commands.clear();
@@ -2250,6 +2328,64 @@ fn run_video_encoder_worker(
                 }
                 match opened {
                     Ok(packet_encoder) => active = Some(packet_encoder),
+                    Err(error) => {
+                        fail_video_encoder_queue(&mut inner, error);
+                        drop(inner);
+                        wake();
+                        shared.changed.notify_all();
+                        return;
+                    }
+                }
+            }
+            VideoEncoderCommand::ReconfigureBitrate {
+                epoch,
+                bitrate,
+                config,
+            } => {
+                if shared.lock().epoch != epoch {
+                    continue;
+                }
+                type VideoReconfigResult =
+                    Result<(Option<Box<dyn VideoPacketEncoder>>, Vec<EncodedVideoPacket>), String>;
+                let result: VideoReconfigResult = (|| match active.as_mut() {
+                    Some(packet_encoder) => {
+                        if packet_encoder.reconfigure_bitrate(bitrate)? {
+                            Ok((None, Vec::new()))
+                        } else {
+                            let drained = packet_encoder.flush()?;
+                            let fresh = encoder.open_video_encoder(&config)?;
+                            Ok((Some(fresh), drained))
+                        }
+                    }
+                    None => Err("video encoder is not configured".to_string()),
+                })();
+                let mut inner = shared.lock();
+                if inner.closed {
+                    return;
+                }
+                if inner.epoch != epoch {
+                    if let Ok((_, drained)) = result {
+                        inner.dropped_on_reset =
+                            inner.dropped_on_reset.saturating_add(drained.len() as u64);
+                    }
+                    continue;
+                }
+                match result {
+                    Ok((replacement, drained)) => {
+                        if let Some(fresh) = replacement {
+                            active = Some(fresh);
+                        }
+                        let produced = drained.len() as u64;
+                        if produced > 0 {
+                            inner.encoded_chunks = inner.encoded_chunks.saturating_add(produced);
+                            inner.outputs.extend(drained);
+                        }
+                        drop(inner);
+                        if produced > 0 {
+                            wake();
+                        }
+                        shared.changed.notify_all();
+                    }
                     Err(error) => {
                         fail_video_encoder_queue(&mut inner, error);
                         drop(inner);
@@ -2366,6 +2502,7 @@ fn fail_video_encoder_queue(inner: &mut VideoEncoderQueueInner, error: String) {
     inner.state = EncoderQueueState::Closed;
     inner.closed = true;
     inner.configured_size = None;
+    inner.configured_config = None;
     inner.pending_encodes = 0;
     inner.commands.clear();
 }
@@ -2373,6 +2510,11 @@ fn fail_video_encoder_queue(inner: &mut VideoEncoderQueueInner, error: String) {
 enum AudioEncoderCommand {
     Configure {
         epoch: u64,
+        config: AudioEncoderConfig,
+    },
+    ReconfigureBitrate {
+        epoch: u64,
+        bitrate: u64,
         config: AudioEncoderConfig,
     },
     Encode {
@@ -2390,6 +2532,8 @@ struct AudioEncoderQueueInner {
     state: EncoderQueueState,
     epoch: u64,
     configured_format: Option<(u32, u32)>,
+    configured_config: Option<AudioEncoderConfig>,
+    bitrate_reconfigurations: u64,
     commands: VecDeque<AudioEncoderCommand>,
     pending_encodes: usize,
     outputs: VecDeque<EncodedAudioPacket>,
@@ -2407,6 +2551,8 @@ impl Default for AudioEncoderQueueInner {
             state: EncoderQueueState::Unconfigured,
             epoch: 0,
             configured_format: None,
+            configured_config: None,
+            bitrate_reconfigurations: 0,
             commands: VecDeque::new(),
             pending_encodes: 0,
             outputs: VecDeque::new(),
@@ -2506,11 +2652,70 @@ impl AudioEncoderHost {
             support.config.sample_rate,
             support.config.number_of_channels,
         ));
+        inner.configured_config = Some(support.config.clone());
         let epoch = inner.epoch;
         inner.commands.push_back(AudioEncoderCommand::Configure {
             epoch,
             config: support.config,
         });
+        self.shared.changed.notify_all();
+        Ok(())
+    }
+
+    pub fn configured_bitrate(&self) -> Option<u64> {
+        self.shared
+            .lock()
+            .configured_config
+            .as_ref()
+            .and_then(|cfg| cfg.bitrate)
+    }
+
+    pub fn bitrate_reconfigurations(&self) -> u64 {
+        self.shared.lock().bitrate_reconfigurations
+    }
+
+    // updates target audio bitrate mid-stream without resetting epoch or dropping queued frames
+    pub fn reconfigure_bitrate(&self, bitrate: u64) -> Result<(), String> {
+        if !(1..=MAX_WEBCODECS_AUDIO_BITRATE).contains(&bitrate) {
+            return Err(format!(
+                "audio encoder bitrate {bitrate} outside 1..={MAX_WEBCODECS_AUDIO_BITRATE}"
+            ));
+        }
+        let (expected_epoch, mut updated) = {
+            let inner = self.shared.lock();
+            if inner.state != EncoderQueueState::Configured {
+                return Err(
+                    "audio encoder must be configured before reconfigure_bitrate".to_string(),
+                );
+            }
+            let Some(cfg) = inner.configured_config.clone() else {
+                return Err(
+                    "audio encoder must be configured before reconfigure_bitrate".to_string(),
+                );
+            };
+            (inner.epoch, cfg)
+        };
+        updated.bitrate = Some(bitrate);
+        let support = self.encoder.is_audio_encoder_config_supported(&updated);
+        if !support.supported {
+            return Err(format!(
+                "unsupported audio encoder bitrate {bitrate} for {}",
+                updated.codec
+            ));
+        }
+        let mut inner = self.shared.lock();
+        if inner.state != EncoderQueueState::Configured || inner.epoch != expected_epoch {
+            return Err("audio encoder state changed during reconfigure_bitrate".to_string());
+        }
+        inner.configured_config = Some(support.config.clone());
+        inner.bitrate_reconfigurations = inner.bitrate_reconfigurations.saturating_add(1);
+        inner
+            .commands
+            .push_back(AudioEncoderCommand::ReconfigureBitrate {
+                epoch: expected_epoch,
+                bitrate,
+                config: support.config,
+            });
         self.shared.changed.notify_all();
         Ok(())
     }
@@ -2614,6 +2819,7 @@ impl AudioEncoderHost {
         inner.epoch = inner.epoch.wrapping_add(1);
         inner.state = EncoderQueueState::Unconfigured;
         inner.configured_format = None;
+        inner.configured_config = None;
         inner.dropped_on_reset = inner
             .dropped_on_reset
             .saturating_add((inner.pending_encodes + inner.outputs.len()) as u64);
@@ -2631,6 +2837,7 @@ impl AudioEncoderHost {
         inner.state = EncoderQueueState::Closed;
         inner.closed = true;
         inner.configured_format = None;
+        inner.configured_config = None;
         inner.pending_encodes = 0;
         inner.outputs.clear();
         inner.commands.clear();
@@ -2708,6 +2915,64 @@ fn run_audio_encoder_worker(
                 }
                 match opened {
                     Ok(packet_encoder) => active = Some(packet_encoder),
+                    Err(error) => {
+                        fail_audio_encoder_queue(&mut inner, error);
+                        drop(inner);
+                        wake();
+                        shared.changed.notify_all();
+                        return;
+                    }
+                }
+            }
+            AudioEncoderCommand::ReconfigureBitrate {
+                epoch,
+                bitrate,
+                config,
+            } => {
+                if shared.lock().epoch != epoch {
+                    continue;
+                }
+                type AudioReconfigResult =
+                    Result<(Option<Box<dyn AudioPacketEncoder>>, Vec<EncodedAudioPacket>), String>;
+                let result: AudioReconfigResult = (|| match active.as_mut() {
+                    Some(packet_encoder) => {
+                        if packet_encoder.reconfigure_bitrate(bitrate)? {
+                            Ok((None, Vec::new()))
+                        } else {
+                            let drained = packet_encoder.flush()?;
+                            let fresh = encoder.open_audio_encoder(&config)?;
+                            Ok((Some(fresh), drained))
+                        }
+                    }
+                    None => Err("audio encoder is not configured".to_string()),
+                })();
+                let mut inner = shared.lock();
+                if inner.closed {
+                    return;
+                }
+                if inner.epoch != epoch {
+                    if let Ok((_, drained)) = result {
+                        inner.dropped_on_reset =
+                            inner.dropped_on_reset.saturating_add(drained.len() as u64);
+                    }
+                    continue;
+                }
+                match result {
+                    Ok((replacement, drained)) => {
+                        if let Some(fresh) = replacement {
+                            active = Some(fresh);
+                        }
+                        let produced = drained.len() as u64;
+                        if produced > 0 {
+                            inner.encoded_chunks = inner.encoded_chunks.saturating_add(produced);
+                            inner.outputs.extend(drained);
+                        }
+                        drop(inner);
+                        if produced > 0 {
+                            wake();
+                        }
+                        shared.changed.notify_all();
+                    }
                     Err(error) => {
                         fail_audio_encoder_queue(&mut inner, error);
                         drop(inner);
@@ -2816,6 +3081,7 @@ fn fail_audio_encoder_queue(inner: &mut AudioEncoderQueueInner, error: String) {
     inner.state = EncoderQueueState::Closed;
     inner.closed = true;
     inner.configured_format = None;
+    inner.configured_config = None;
     inner.pending_encodes = 0;
     inner.commands.clear();
 }
@@ -7810,6 +8076,304 @@ mod tests {
         );
         assert_eq!(failing.state(), EncoderQueueState::Closed);
         assert!(failing.take_error().is_some_and(|e| e.contains("failure")));
+    }
+
+    #[test]
+    fn video_and_audio_encoder_hosts_reconfigure_bitrate_mid_stream_in_place_and_via_reopen() {
+        struct BitrateMockEncoder {
+            matrix: CodecCapabilityMatrix,
+            in_place: bool,
+            observed_video: Arc<Mutex<Vec<u64>>>,
+            observed_audio: Arc<Mutex<Vec<u64>>>,
+        }
+
+        struct BitrateVideoPkt {
+            codec: String,
+            width: u32,
+            height: u32,
+            bitrate: u64,
+            in_place: bool,
+            observed: Arc<Mutex<Vec<u64>>>,
+            emitted_config: bool,
+        }
+
+        impl VideoPacketEncoder for BitrateVideoPkt {
+            fn encode(
+                &mut self,
+                _frame: &VideoFrame,
+                timestamp_us: i64,
+                duration_us: Option<u64>,
+                options: VideoEncodeOptions,
+            ) -> Result<Vec<EncodedVideoPacket>, String> {
+                self.observed.lock().unwrap().push(self.bitrate);
+                let kind = if !self.emitted_config || options.key_frame {
+                    EncodedChunkKind::Key
+                } else {
+                    EncodedChunkKind::Delta
+                };
+                let decoder_config = if !self.emitted_config {
+                    self.emitted_config = true;
+                    Some(VideoDecoderConfig {
+                        codec: self.codec.clone(),
+                        coded_width: Some(self.width),
+                        coded_height: Some(self.height),
+                        description: None,
+                        hardware_acceleration: HardwareAcceleration::NoPreference,
+                        optimize_for_latency: true,
+                    })
+                } else {
+                    None
+                };
+                Ok(vec![EncodedVideoPacket {
+                    chunk: EncodedVideoChunk {
+                        kind,
+                        timestamp_us,
+                        duration_us,
+                        data: MediaBytes::from(self.bitrate.to_le_bytes().to_vec()),
+                    },
+                    decoder_config,
+                }])
+            }
+
+            fn flush(&mut self) -> Result<Vec<EncodedVideoPacket>, String> {
+                Ok(Vec::new())
+            }
+
+            fn reset(&mut self) -> Result<(), String> {
+                self.emitted_config = false;
+                Ok(())
+            }
+
+            fn reconfigure_bitrate(&mut self, bitrate: u64) -> Result<bool, String> {
+                if self.in_place {
+                    self.bitrate = bitrate;
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            }
+        }
+
+        struct BitrateAudioPkt {
+            config: AudioEncoderConfig,
+            bitrate: u64,
+            in_place: bool,
+            observed: Arc<Mutex<Vec<u64>>>,
+            emitted_config: bool,
+        }
+
+        impl AudioPacketEncoder for BitrateAudioPkt {
+            fn encode(
+                &mut self,
+                audio: &DecodedAudioData,
+            ) -> Result<Vec<EncodedAudioPacket>, String> {
+                self.observed.lock().unwrap().push(self.bitrate);
+                let decoder_config = if !self.emitted_config {
+                    self.emitted_config = true;
+                    Some(AudioDecoderConfig::new(
+                        self.config.codec.clone(),
+                        self.config.sample_rate,
+                        self.config.number_of_channels,
+                    ))
+                } else {
+                    None
+                };
+                Ok(vec![EncodedAudioPacket {
+                    chunk: EncodedAudioChunk {
+                        kind: EncodedChunkKind::Key,
+                        timestamp_us: audio.timestamp_us,
+                        duration_us: Some(audio.duration_us),
+                        data: MediaBytes::from(self.bitrate.to_le_bytes().to_vec()),
+                    },
+                    decoder_config,
+                }])
+            }
+
+            fn flush(&mut self) -> Result<Vec<EncodedAudioPacket>, String> {
+                Ok(Vec::new())
+            }
+
+            fn reset(&mut self) -> Result<(), String> {
+                self.emitted_config = false;
+                Ok(())
+            }
+
+            fn reconfigure_bitrate(&mut self, bitrate: u64) -> Result<bool, String> {
+                if self.in_place {
+                    self.bitrate = bitrate;
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            }
+        }
+
+        impl MediaEncoder for BitrateMockEncoder {
+            fn encoder_capability_matrix(&self) -> CodecCapabilityMatrix {
+                self.matrix
+            }
+
+            fn open_video_encoder(
+                &self,
+                config: &VideoEncoderConfig,
+            ) -> Result<Box<dyn VideoPacketEncoder>, String> {
+                Ok(Box::new(BitrateVideoPkt {
+                    codec: config.codec.clone(),
+                    width: config.width,
+                    height: config.height,
+                    bitrate: config.bitrate.unwrap_or(500_000),
+                    in_place: self.in_place,
+                    observed: self.observed_video.clone(),
+                    emitted_config: false,
+                }))
+            }
+
+            fn open_audio_encoder(
+                &self,
+                config: &AudioEncoderConfig,
+            ) -> Result<Box<dyn AudioPacketEncoder>, String> {
+                Ok(Box::new(BitrateAudioPkt {
+                    config: config.clone(),
+                    bitrate: config.bitrate.unwrap_or(64_000),
+                    in_place: self.in_place,
+                    observed: self.observed_audio.clone(),
+                    emitted_config: false,
+                }))
+            }
+        }
+
+        let matrix = CodecCapabilityMatrix {
+            h264: CodecCapabilityDetail {
+                software: true,
+                hardware: true,
+            },
+            aac: CodecCapabilityDetail {
+                software: true,
+                hardware: false,
+            },
+            ..CodecCapabilityMatrix::default()
+        };
+
+        for in_place in [true, false] {
+            let obs_v = Arc::new(Mutex::new(Vec::new()));
+            let obs_a = Arc::new(Mutex::new(Vec::new()));
+            let enc = Arc::new(BitrateMockEncoder {
+                matrix,
+                in_place,
+                observed_video: obs_v.clone(),
+                observed_audio: obs_a.clone(),
+            });
+
+            // video host: rejects unconfigured, zero, and over-limit bitrates
+            let video = VideoEncoderHost::new(enc.clone(), None);
+            assert!(video.reconfigure_bitrate(1_000_000).is_err());
+            let mut vcfg = VideoEncoderConfig::new("avc1.42e01e", 16, 16);
+            vcfg.bitrate = Some(500_000);
+            video.configure(vcfg).expect("configure video");
+            assert_eq!(video.configured_bitrate(), Some(500_000));
+            assert!(video.reconfigure_bitrate(0).is_err());
+            assert!(
+                video
+                    .reconfigure_bitrate(MAX_WEBCODECS_BITRATE + 1)
+                    .is_err()
+            );
+
+            let mk_frame = |fill: u8| VideoFrame {
+                time: 0.0,
+                width: 16,
+                height: 16,
+                bgra: vec![fill; 16 * 16 * 4],
+                surface: None,
+            };
+            video
+                .encode(
+                    mk_frame(10),
+                    0,
+                    Some(33_333),
+                    VideoEncodeOptions { key_frame: true },
+                )
+                .expect("frame 0");
+            video
+                .reconfigure_bitrate(1_500_000)
+                .expect("reconfigure video 1.5M");
+            assert_eq!(video.configured_bitrate(), Some(1_500_000));
+            assert_eq!(video.bitrate_reconfigurations(), 1);
+            video
+                .encode(
+                    mk_frame(20),
+                    33_333,
+                    Some(33_333),
+                    VideoEncodeOptions::default(),
+                )
+                .expect("frame 1");
+            video
+                .reconfigure_bitrate(300_000)
+                .expect("reconfigure video 300k");
+            assert_eq!(video.configured_bitrate(), Some(300_000));
+            assert_eq!(video.bitrate_reconfigurations(), 2);
+            video
+                .encode(
+                    mk_frame(30),
+                    66_666,
+                    Some(33_333),
+                    VideoEncodeOptions::default(),
+                )
+                .expect("frame 2");
+            let vtok = video.flush().expect("flush video");
+            video
+                .wait_flush(vtok, std::time::Duration::from_secs(2))
+                .expect("wait video flush");
+            let vpkts = video.drain_packets();
+            assert_eq!(vpkts.len(), 3);
+            assert_eq!(*obs_v.lock().unwrap(), vec![500_000, 1_500_000, 300_000]);
+            video.reset().expect("reset video");
+            assert_eq!(video.configured_bitrate(), None);
+            assert!(video.reconfigure_bitrate(800_000).is_err());
+            video.close();
+            assert!(video.reconfigure_bitrate(800_000).is_err());
+
+            // audio host: rejects unconfigured, zero, and over-limit bitrates
+            let audio = AudioEncoderHost::new(enc, None);
+            assert!(audio.reconfigure_bitrate(128_000).is_err());
+            let mut acfg = AudioEncoderConfig::new("mp4a.40.2", 48_000, 2);
+            acfg.bitrate = Some(64_000);
+            audio.configure(acfg).expect("configure audio");
+            assert_eq!(audio.configured_bitrate(), Some(64_000));
+            assert!(audio.reconfigure_bitrate(0).is_err());
+            assert!(
+                audio
+                    .reconfigure_bitrate(MAX_WEBCODECS_AUDIO_BITRATE + 1)
+                    .is_err()
+            );
+
+            let mk_audio =
+                |ts: i64| DecodedAudioData::from_interleaved(ts, 48_000, 2, vec![0.25; 256]);
+            audio.encode(mk_audio(0)).expect("audio 0");
+            audio
+                .reconfigure_bitrate(192_000)
+                .expect("reconfigure audio 192k");
+            assert_eq!(audio.configured_bitrate(), Some(192_000));
+            assert_eq!(audio.bitrate_reconfigurations(), 1);
+            audio.encode(mk_audio(20_000)).expect("audio 1");
+            audio
+                .reconfigure_bitrate(96_000)
+                .expect("reconfigure audio 96k");
+            assert_eq!(audio.configured_bitrate(), Some(96_000));
+            assert_eq!(audio.bitrate_reconfigurations(), 2);
+            audio.encode(mk_audio(40_000)).expect("audio 2");
+            let atok = audio.flush().expect("flush audio");
+            audio
+                .wait_flush(atok, std::time::Duration::from_secs(2))
+                .expect("wait audio flush");
+            let apkts = audio.drain_packets();
+            assert_eq!(apkts.len(), 3);
+            assert_eq!(*obs_a.lock().unwrap(), vec![64_000, 192_000, 96_000]);
+            audio.reset().expect("reset audio");
+            assert_eq!(audio.configured_bitrate(), None);
+            assert!(audio.reconfigure_bitrate(128_000).is_err());
+            audio.close();
+            assert!(audio.reconfigure_bitrate(128_000).is_err());
+        }
     }
 
     #[cfg_attr(debug_assertions, inline(never))]

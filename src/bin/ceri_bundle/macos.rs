@@ -47,7 +47,7 @@ fn write_with_mtime(
 
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 #[cfg_attr(debug_assertions, inline(never))]
-fn write_with_mtime_and_seed(
+pub(super) fn write_with_mtime_and_seed(
     project: &Project,
     app: &Path,
     output: &Path,
@@ -560,7 +560,6 @@ fn write_octal(slot: &mut [u8], value: u64) {
 }
 
 // verifies the embedded bundle signature against the canonical bundle tar
-#[cfg_attr(not(test), allow(dead_code))]
 #[cfg_attr(debug_assertions, inline(never))]
 pub(super) fn verify_embedded_tar_signature(
     tar_bytes: &[u8],

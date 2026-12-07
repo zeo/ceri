@@ -4,6 +4,7 @@ mod macos;
 #[cfg(target_os = "windows")]
 mod setup;
 mod sign;
+mod verify;
 
 use serde::Deserialize;
 use std::{
@@ -20,17 +21,21 @@ const MAX_BUNDLE_FILES: usize = 4096;
 const MAX_BUNDLE_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
 
 const HELP: &str = "Usage: ceri_bundle [--debug] [--project PATH] [--output PATH] [--sign-key PATH]\n\
+       ceri_bundle --verify ARTIFACT [--public-key PATH] [--sig PATH]\n\
 \n\
 Build a ceri app and package it: an app folder, and beside it a per-user setup\n\
 executable on Windows or a Debian package on Linux. The project folder holds the\n\
 app's Cargo.toml and its ceri.json.\n\
 \n\
 Options:\n\
-  -p, --project PATH   App project, defaults to the current directory\n\
-  -o, --output PATH    Bundle destination, defaults to ./dist\n\
-      --sign-key PATH  Ed25519 32-byte raw or 64-hex seed for manifest, embedded, and detached .sig\n\
-      --debug          Build the debug profile instead of release\n\
-  -h, --help           Show this help\n";
+  -p, --project PATH     App project, defaults to the current directory\n\
+  -o, --output PATH      Bundle destination, defaults to ./dist\n\
+      --sign-key PATH    Ed25519 32-byte raw or 64-hex seed for manifest, sbom, embedded, and detached .sig\n\
+      --debug            Build the debug profile instead of release\n\
+      --verify ARTIFACT  Verify SBOM/SHA-256 and embedded/detached Ed25519 signatures on .deb, .app, .app.tar.gz, or setup.exe\n\
+      --public-key PATH  Trusted Ed25519 32-byte raw or 64-hex public key for --verify\n\
+      --sig PATH         Explicit detached .sig path for --verify (defaults to <ARTIFACT>.sig if present)\n\
+  -h, --help             Show this help\n";
 
 #[derive(Debug, Eq, PartialEq)]
 struct Options {
@@ -40,9 +45,17 @@ struct Options {
     sign_key: Option<PathBuf>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Eq, PartialEq)]
+struct VerifyOptions {
+    artifact: PathBuf,
+    public_key: Option<PathBuf>,
+    sig: Option<PathBuf>,
+}
+
+#[derive(Debug, Eq, PartialEq)]
 enum Action {
     Bundle(Options),
+    Verify(VerifyOptions),
     Help,
 }
 
@@ -136,11 +149,43 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<(), Box<dyn Error>> {
-    let Action::Bundle(options) = parse_args(env::args_os().skip(1))? else {
-        print!("{HELP}");
-        return Ok(());
-    };
+    match parse_args(env::args_os().skip(1))? {
+        Action::Help => {
+            print!("{HELP}");
+            Ok(())
+        }
+        Action::Verify(verify_opts) => {
+            let line = run_verify(&verify_opts)?;
+            println!("{line}");
+            Ok(())
+        }
+        Action::Bundle(options) => run_bundle(options),
+    }
+}
 
+fn run_verify(options: &VerifyOptions) -> Result<String, Box<dyn Error>> {
+    let report = verify::verify_artifact_path(
+        &options.artifact,
+        options.public_key.as_deref(),
+        options.sig.as_deref(),
+    )?;
+    Ok(format!(
+        "verified {} {} {} sha256={} public_key={} detached={} embedded={} manifest={} sbom={} files={}",
+        report.kind.as_str(),
+        report.identifier,
+        report.app_version,
+        report.artifact_sha256,
+        sign::hex_encode(&report.public_key),
+        report.detached_verified,
+        report.embedded_verified,
+        report.manifest_verified,
+        report.sbom_verified,
+        report.file_count,
+    ))
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn run_bundle(options: Options) -> Result<(), Box<dyn Error>> {
     let project = Project::load(&options.project)?;
     let output = prepare_output(&options.output)?;
     let built = build(&project, options.release)?;
@@ -231,7 +276,11 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> io::Result<Action> {
     let mut output = None;
     let mut project = None;
     let mut sign_key = None;
+    let mut verify_artifact = None;
+    let mut public_key = None;
+    let mut sig_path = None;
     let mut release = true;
+    let mut saw_debug = false;
     let mut args = args.into_iter();
 
     while let Some(argument) = args.next() {
@@ -239,11 +288,15 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> io::Result<Action> {
             Some("-h" | "--help") => return Ok(Action::Help),
             Some("--debug") => {
                 release = false;
+                saw_debug = true;
                 continue;
             }
             Some("-o" | "--output") => &mut output,
             Some("-p" | "--project") => &mut project,
             Some("--sign-key") => &mut sign_key,
+            Some("--verify") => &mut verify_artifact,
+            Some("--public-key") => &mut public_key,
+            Some("--sig") => &mut sig_path,
             _ => {
                 return Err(invalid_input(format!(
                     "unknown argument {}",
@@ -259,6 +312,24 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> io::Result<Action> {
             .next()
             .ok_or_else(|| invalid_input(format!("{flag} requires a path")))?;
         *slot = Some(PathBuf::from(value));
+    }
+
+    if let Some(artifact) = verify_artifact {
+        if output.is_some() || project.is_some() || sign_key.is_some() || saw_debug {
+            return Err(invalid_input(
+                "--verify cannot be combined with --project, --output, --sign-key, or --debug",
+            ));
+        }
+        return Ok(Action::Verify(VerifyOptions {
+            artifact,
+            public_key,
+            sig: sig_path,
+        }));
+    }
+    if public_key.is_some() || sig_path.is_some() {
+        return Err(invalid_input(
+            "--public-key and --sig require --verify <artifact>",
+        ));
     }
 
     Ok(Action::Bundle(Options {
@@ -1046,6 +1117,20 @@ mod tests {
         assert!(sign::verify_manifest_signature(&app, &pub_key).is_err());
         std::fs::write(&manifest_path, orig).unwrap();
 
+        // tampered sbom json fails verification and missing sbom fails when bound in envelope
+        let sbom_path = app.join(sign::SBOM_FILENAME);
+        let orig_sbom = std::fs::read(&sbom_path).expect("sbom written");
+        let bad_sbom = String::from_utf8(orig_sbom.clone())
+            .unwrap()
+            .replace("1.0.0", "2.0.0");
+        std::fs::write(&sbom_path, bad_sbom).unwrap();
+        assert!(sign::verify_manifest_signature(&app, &pub_key).is_err());
+        std::fs::remove_file(&sbom_path).unwrap();
+        assert!(sign::verify_manifest_signature(&app, &pub_key).is_err());
+        std::fs::write(&sbom_path, orig_sbom).unwrap();
+        let verified_sbom = sign::verify_manifest_signature(&app, &pub_key).expect("restored sbom");
+        assert!(verified_sbom.sbom_verified);
+
         // resource colliding with signature metadata is rejected
         let mut collide = BTreeMap::new();
         collide.insert(
@@ -1053,7 +1138,45 @@ mod tests {
             PathBuf::from(sign::MANIFEST_FILENAME),
         );
         assert!(validate_resource_entries(Path::new("proj"), "demo", &collide).is_err());
+        let mut collide_sbom = BTreeMap::new();
+        collide_sbom.insert(PathBuf::from("s.json"), PathBuf::from(sign::SBOM_FILENAME));
+        assert!(validate_resource_entries(Path::new("proj"), "demo", &collide_sbom).is_err());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cli_parses_verify_flags_and_rejects_conflicting_combinations() {
+        assert_eq!(
+            parse_args(["--verify", "dist/demo.deb"].map(OsString::from)).unwrap(),
+            Action::Verify(VerifyOptions {
+                artifact: PathBuf::from("dist/demo.deb"),
+                public_key: None,
+                sig: None,
+            })
+        );
+        assert_eq!(
+            parse_args(
+                [
+                    "--verify",
+                    "dist/demo-setup.exe",
+                    "--public-key",
+                    "keys/release.pub",
+                    "--sig",
+                    "dist/custom.sig",
+                ]
+                .map(OsString::from)
+            )
+            .unwrap(),
+            Action::Verify(VerifyOptions {
+                artifact: PathBuf::from("dist/demo-setup.exe"),
+                public_key: Some(PathBuf::from("keys/release.pub")),
+                sig: Some(PathBuf::from("dist/custom.sig")),
+            })
+        );
+        assert!(parse_args(["--verify", "a.deb", "--debug"].map(OsString::from)).is_err());
+        assert!(parse_args(["--verify", "a.deb", "-o", "out"].map(OsString::from)).is_err());
+        assert!(parse_args(["--public-key", "k.pub"].map(OsString::from)).is_err());
+        assert!(parse_args(["--sig", "a.sig"].map(OsString::from)).is_err());
     }
 }

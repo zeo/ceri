@@ -2,15 +2,19 @@
 // /devtools/page/<id> carries one session's messages to that window's engine thread, and one at
 // /devtools/browser/<id> carries the Target domain with each page's sessions inside it
 
-use crate::host::EngineWorkerCommand;
+use crate::deflate::zlib_compress;
+use crate::host::{A11yNode, AccessibilitySnapshot, EngineWorkerCommand};
+use crate::inflate::zlib_decompress;
 use crate::script::accept_key;
 use serde_json::{Value as Json, json};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
+use std::time::{Duration, Instant};
 
 const MAX_HEAD: usize = 16 * 1024;
 const MAX_MESSAGE: usize = 64 * 1024 * 1024;
@@ -270,22 +274,22 @@ fn serve_connection(stream: TcpStream) -> io::Result<()> {
             _ => false,
         };
         // the browser target is always there, and has no engine thread of its own
-        let commands = match page {
+        let target_endpoint = match page {
             Some(id) => lock(&TARGETS)
                 .iter()
                 .find(|target| target.id == id)
-                .map(|target| Some(target.commands.clone())),
+                .map(|target| Some((target.commands.clone(), target.page.clone()))),
             None => Some(None),
         };
-        return match (upgrade, key, origin_allowed, commands) {
+        return match (upgrade, key, origin_allowed, target_endpoint) {
             (_, _, false, _) => respond(
                 &mut stream,
                 "403 Forbidden",
                 "text/plain",
                 "Rejected an incoming WebSocket connection from a disallowed origin",
             ),
-            (true, Some(key), true, Some(Some(commands))) => {
-                serve_session(stream, reader, &key, commands)
+            (true, Some(key), true, Some(Some((commands, page_info)))) => {
+                serve_session(stream, reader, &key, commands, page_info)
             }
             (true, Some(key), true, Some(None)) => serve_browser(stream, reader, &key),
             (_, _, true, None) => respond(
@@ -363,10 +367,16 @@ fn serve_session(
     mut reader: BufReader<TcpStream>,
     key: &str,
     commands: SyncSender<EngineWorkerCommand>,
+    page_info: Arc<Mutex<PageInfo>>,
 ) -> io::Result<()> {
     accept_upgrade(&mut stream, key)?;
     let session = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let (outgoing, messages) = mpsc::channel::<String>();
+    let obs = Arc::new(SessionObservability::new(
+        commands.clone(),
+        page_info,
+        outgoing.clone(),
+    ));
     let writer = Arc::new(Mutex::new(stream));
     let deliver = |inbound| {
         commands
@@ -377,17 +387,25 @@ fn serve_session(
         return Ok(());
     }
     let sender = writer.clone();
+    let obs_writer = obs.clone();
     thread::Builder::new()
         .name("ceri-devtools-writer".to_string())
         .spawn(move || {
             for message in messages {
-                if write_frame(&mut lock(&sender), 0x1, message.as_bytes()).is_err() {
+                let polished = obs_writer.transform_outbound(message);
+                if write_frame(&mut lock(&sender), 0x1, polished.as_bytes()).is_err() {
                     break;
                 }
             }
         })?;
     let result = read_messages(&mut reader, &writer, |text| {
-        deliver(Inbound::Message { session, text })
+        match obs.handle_inbound(text) {
+            Some(forwarded) => deliver(Inbound::Message {
+                session,
+                text: forwarded,
+            }),
+            None => true,
+        }
     });
     deliver(Inbound::Detach { session });
     let _ = lock(&writer).shutdown(std::net::Shutdown::Both);
@@ -419,6 +437,7 @@ struct Attached {
     target: String,
     session: u64,
     commands: SyncSender<EngineWorkerCommand>,
+    obs: Arc<SessionObservability>,
     active: bool,
 }
 
@@ -475,31 +494,54 @@ impl BrowserState {
             .collect()
     }
 
-    fn named(&self, name: &str) -> Option<(u64, SyncSender<EngineWorkerCommand>)> {
+    fn named(
+        &self,
+        name: &str,
+    ) -> Option<(
+        u64,
+        SyncSender<EngineWorkerCommand>,
+        Arc<SessionObservability>,
+    )> {
         lock(&self.attached)
             .iter()
             .find(|held| held.active && held.name == name)
-            .map(|held| (held.session, held.commands.clone()))
+            .map(|held| (held.session, held.commands.clone(), held.obs.clone()))
     }
 
-    fn first_for_target(&self, target_id: &str) -> Option<(u64, SyncSender<EngineWorkerCommand>)> {
+    fn first_for_target(
+        &self,
+        target_id: &str,
+    ) -> Option<(
+        u64,
+        SyncSender<EngineWorkerCommand>,
+        Arc<SessionObservability>,
+    )> {
         lock(&self.attached)
             .iter()
             .find(|held| held.active && held.target == target_id)
-            .map(|held| (held.session, held.commands.clone()))
+            .map(|held| (held.session, held.commands.clone(), held.obs.clone()))
     }
 
     // opens a session on the target's engine thread whose messages come back named
     fn attach(&self, id: &str) -> Option<String> {
-        let (mut info, commands) = {
+        let (mut info, commands, page_info) = {
             let targets = lock(&TARGETS);
             let target = targets.iter().find(|target| target.id == id)?;
-            (self.target_info(target), target.commands.clone())
+            (
+                self.target_info(target),
+                target.commands.clone(),
+                target.page.clone(),
+            )
         };
         info["attached"] = json!(true);
         let session = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let name = format!("{session:032X}");
         let (outgoing, messages) = mpsc::channel::<String>();
+        let obs = Arc::new(SessionObservability::new(
+            commands.clone(),
+            page_info,
+            outgoing.clone(),
+        ));
         self.event(
             "Target.attachedToTarget",
             json!({ "sessionId": name, "targetInfo": info, "waitingForDebugger": false }),
@@ -509,6 +551,7 @@ impl BrowserState {
             target: id.to_string(),
             session,
             commands: commands.clone(),
+            obs: obs.clone(),
             active: true,
         });
         let (writer, attached) = (self.writer.clone(), self.attached.clone());
@@ -518,7 +561,8 @@ impl BrowserState {
             .spawn(move || {
                 // every message an engine sends is an object, so the name opens it
                 for message in messages {
-                    let body = message.strip_prefix('{').unwrap_or(&message);
+                    let polished = obs.transform_outbound(message);
+                    let body = polished.strip_prefix('{').unwrap_or(&polished);
                     let joint = if body.trim_start().starts_with('}') {
                         ""
                     } else {
@@ -593,13 +637,16 @@ impl BrowserState {
         };
         let id = message["id"].as_u64().unwrap_or_default();
         if let Some(name) = message["sessionId"].as_str() {
-            let delivered = self.named(name).is_some_and(|(session, commands)| {
-                commands
-                    .send(EngineWorkerCommand::Inspector(Inbound::Message {
-                        session,
-                        text,
-                    }))
-                    .is_ok()
+            let delivered = self.named(name).is_some_and(|(session, commands, obs)| {
+                match obs.handle_inbound(text) {
+                    Some(forwarded) => commands
+                        .send(EngineWorkerCommand::Inspector(Inbound::Message {
+                            session,
+                            text: forwarded,
+                        }))
+                        .is_ok(),
+                    None => true,
+                }
             });
             if !delivered {
                 self.write(&json!({
@@ -709,17 +756,24 @@ impl BrowserState {
                     .and_then(|name| self.named(name))
                     .or_else(|| target_id.and_then(|id| self.first_for_target(id)));
                 match routed {
-                    Some((session, commands))
-                        if commands
-                            .send(EngineWorkerCommand::Inspector(Inbound::Message {
-                                session,
-                                text: payload.to_string(),
-                            }))
-                            .is_ok() =>
+                    Some((session, commands, obs)) => match obs.handle_inbound(payload.to_string())
                     {
-                        Ok(json!({}))
-                    }
-                    _ => Err((-32001, "Session with given id not found.".to_string())),
+                        Some(forwarded) => {
+                            if commands
+                                .send(EngineWorkerCommand::Inspector(Inbound::Message {
+                                    session,
+                                    text: forwarded,
+                                }))
+                                .is_ok()
+                            {
+                                Ok(json!({}))
+                            } else {
+                                Err((-32001, "Session with given id not found.".to_string()))
+                            }
+                        }
+                        None => Ok(json!({})),
+                    },
+                    None => Err((-32001, "Session with given id not found.".to_string())),
                 }
             }
             _ => Err((-32601, format!("'{method}' wasn't found"))),
@@ -859,13 +913,1229 @@ fn write_frame(stream: &mut TcpStream, opcode: u8, payload: &[u8]) -> io::Result
     stream.flush()
 }
 
+struct PendingPdfTag {
+    tagged: bool,
+    outline: bool,
+    scale: f32,
+    margins_pt: [f32; 4],
+}
+
+#[derive(Default)]
+struct SessionObsState {
+    pending_pdf: HashMap<u64, PendingPdfTag>,
+    pending_perf_metrics: HashSet<u64>,
+    request_times: HashMap<String, f64>,
+    extra_headers: BTreeMap<String, String>,
+    blocked_urls: Vec<String>,
+    cache_disabled: bool,
+    offline: bool,
+    latency_ms: f64,
+    download_throughput: f64,
+    upload_throughput: f64,
+    user_agent_override: Option<String>,
+    time_domain: &'static str,
+}
+
+struct SessionObservability {
+    commands: SyncSender<EngineWorkerCommand>,
+    page_info: Arc<Mutex<PageInfo>>,
+    outgoing: mpsc::Sender<String>,
+    origin: Instant,
+    state: Mutex<SessionObsState>,
+}
+
+impl SessionObservability {
+    fn new(
+        commands: SyncSender<EngineWorkerCommand>,
+        page_info: Arc<Mutex<PageInfo>>,
+        outgoing: mpsc::Sender<String>,
+    ) -> Self {
+        Self {
+            commands,
+            page_info,
+            outgoing,
+            origin: Instant::now(),
+            state: Mutex::new(SessionObsState {
+                time_domain: "timeTicks",
+                ..SessionObsState::default()
+            }),
+        }
+    }
+
+    fn reply_ok(&self, id: u64, result: Json) {
+        let _ = self
+            .outgoing
+            .send(json!({ "id": id, "result": result }).to_string());
+    }
+
+    fn reply_err(&self, id: u64, code: i64, message: &str) {
+        let _ = self
+            .outgoing
+            .send(json!({ "id": id, "error": { "code": code, "message": message } }).to_string());
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn fetch_accessibility(&self, timeout: Duration) -> Option<Arc<AccessibilitySnapshot>> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        self.commands
+            .try_send(EngineWorkerCommand::AccessibilitySnapshot { reply: tx })
+            .ok()?;
+        rx.recv_timeout(timeout).ok().flatten()
+    }
+
+    // validates and intercepts cdp observability methods before forwarding to engine
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn handle_inbound(&self, text: String) -> Option<String> {
+        let Ok(message) = serde_json::from_str::<Json>(&text) else {
+            return Some(text);
+        };
+        let Some(method) = message["method"].as_str() else {
+            return Some(text);
+        };
+        let id = message["id"].as_u64().unwrap_or_default();
+        let params = &message["params"];
+        match method {
+            "Page.printToPDF" => {
+                let tagged = match params.get("generateTaggedPDF") {
+                    None | Some(Json::Null) => true,
+                    Some(Json::Bool(v)) => *v,
+                    Some(_) => {
+                        self.reply_err(
+                            id,
+                            -32602,
+                            "Invalid parameters: generateTaggedPDF must be boolean",
+                        );
+                        return None;
+                    }
+                };
+                let outline = match params.get("generateDocumentOutline") {
+                    None | Some(Json::Null) => true,
+                    Some(Json::Bool(v)) => *v,
+                    Some(_) => {
+                        self.reply_err(
+                            id,
+                            -32602,
+                            "Invalid parameters: generateDocumentOutline must be boolean",
+                        );
+                        return None;
+                    }
+                };
+                let scale = params["scale"].as_f64().unwrap_or(1.0).clamp(0.1, 2.0) as f32;
+                let margin_pt = |key: &str| {
+                    params[key]
+                        .as_f64()
+                        .map_or(28.8f32, |v| (v * 72.0).clamp(0.0, 1440.0) as f32)
+                };
+                let margins_pt = [
+                    margin_pt("marginTop"),
+                    margin_pt("marginRight"),
+                    margin_pt("marginBottom"),
+                    margin_pt("marginLeft"),
+                ];
+                lock(&self.state).pending_pdf.insert(
+                    id,
+                    PendingPdfTag {
+                        tagged,
+                        outline,
+                        scale,
+                        margins_pt,
+                    },
+                );
+                Some(text)
+            }
+            "Performance.enable" => {
+                if let Some(domain) = params.get("timeDomain")
+                    && !domain.is_null()
+                {
+                    match domain.as_str() {
+                        Some("timeTicks") => lock(&self.state).time_domain = "timeTicks",
+                        Some("threadTicks") => lock(&self.state).time_domain = "threadTicks",
+                        _ => {
+                            self.reply_err(
+                                id,
+                                -32602,
+                                "Invalid parameters: timeDomain must be 'timeTicks' or 'threadTicks'",
+                            );
+                            return None;
+                        }
+                    }
+                }
+                Some(text)
+            }
+            "Performance.setTimeDomain" => {
+                match params["timeDomain"].as_str() {
+                    Some("timeTicks") => {
+                        lock(&self.state).time_domain = "timeTicks";
+                        self.reply_ok(id, json!({}));
+                    }
+                    Some("threadTicks") => {
+                        lock(&self.state).time_domain = "threadTicks";
+                        self.reply_ok(id, json!({}));
+                    }
+                    _ => self.reply_err(
+                        id,
+                        -32602,
+                        "Invalid parameters: timeDomain must be 'timeTicks' or 'threadTicks'",
+                    ),
+                }
+                None
+            }
+            "Performance.getMetrics" => {
+                lock(&self.state).pending_perf_metrics.insert(id);
+                Some(text)
+            }
+            "Network.setCacheDisabled" => {
+                let Some(disabled) = params["cacheDisabled"].as_bool() else {
+                    self.reply_err(
+                        id,
+                        -32602,
+                        "Invalid parameters: cacheDisabled must be boolean",
+                    );
+                    return None;
+                };
+                lock(&self.state).cache_disabled = disabled;
+                self.reply_ok(id, json!({}));
+                None
+            }
+            "Network.clearBrowserCache" => {
+                lock(&self.state).request_times.clear();
+                self.reply_ok(id, json!({}));
+                None
+            }
+            "Network.setExtraHTTPHeaders" => {
+                let Some(map) = params["headers"].as_object() else {
+                    self.reply_err(id, -32602, "Invalid parameters: headers must be object");
+                    return None;
+                };
+                let mut parsed = BTreeMap::new();
+                for (k, v) in map {
+                    let Some(val) = v.as_str() else {
+                        self.reply_err(
+                            id,
+                            -32602,
+                            "Invalid parameters: header values must be strings",
+                        );
+                        return None;
+                    };
+                    parsed.insert(k.clone(), val.to_string());
+                }
+                lock(&self.state).extra_headers = parsed;
+                self.reply_ok(id, json!({}));
+                None
+            }
+            "Network.emulateNetworkConditions" => {
+                let (Some(offline), Some(latency), Some(down), Some(up)) = (
+                    params["offline"].as_bool(),
+                    params["latency"].as_f64(),
+                    params["downloadThroughput"].as_f64(),
+                    params["uploadThroughput"].as_f64(),
+                ) else {
+                    self.reply_err(
+                        id,
+                        -32602,
+                        "Invalid parameters: offline, latency, downloadThroughput, uploadThroughput required",
+                    );
+                    return None;
+                };
+                if !latency.is_finite()
+                    || latency < 0.0
+                    || !down.is_finite()
+                    || down < -1.0
+                    || !up.is_finite()
+                    || up < -1.0
+                {
+                    self.reply_err(
+                        id,
+                        -32602,
+                        "Invalid parameters: network emulation metrics out of range",
+                    );
+                    return None;
+                }
+                let mut st = lock(&self.state);
+                st.offline = offline;
+                st.latency_ms = latency;
+                st.download_throughput = down;
+                st.upload_throughput = up;
+                drop(st);
+                self.reply_ok(id, json!({}));
+                None
+            }
+            "Network.setBlockedURLs" => {
+                let Some(arr) = params["urls"].as_array() else {
+                    self.reply_err(id, -32602, "Invalid parameters: urls must be array");
+                    return None;
+                };
+                let mut urls = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let Some(s) = item.as_str() else {
+                        self.reply_err(
+                            id,
+                            -32602,
+                            "Invalid parameters: blocked url entries must be strings",
+                        );
+                        return None;
+                    };
+                    urls.push(s.to_string());
+                }
+                lock(&self.state).blocked_urls = urls;
+                self.reply_ok(id, json!({}));
+                None
+            }
+            "Network.setUserAgentOverride" => {
+                let Some(ua) = params["userAgent"].as_str().filter(|s| !s.is_empty()) else {
+                    self.reply_err(
+                        id,
+                        -32602,
+                        "Invalid parameters: userAgent must be a non-empty string",
+                    );
+                    return None;
+                };
+                lock(&self.state).user_agent_override = Some(ua.to_string());
+                self.reply_ok(id, json!({}));
+                None
+            }
+            _ => Some(text),
+        }
+    }
+
+    // enriches outbound cdp replies and events with pdf/ua tags, performance metrics, network timing, and console stack traces
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn transform_outbound(&self, message: String) -> String {
+        let has_pending = {
+            let st = lock(&self.state);
+            !st.pending_pdf.is_empty() || !st.pending_perf_metrics.is_empty()
+        };
+        let is_watched_event = message.contains("\"Runtime.consoleAPICalled\"")
+            || message.contains("\"Network.requestWillBeSent\"")
+            || message.contains("\"Network.responseReceived\"")
+            || message.contains("\"Network.loadingFinished\"")
+            || message.contains("\"Network.loadingFailed\"");
+        if !has_pending && !is_watched_event {
+            return message;
+        }
+        let Ok(mut val) = serde_json::from_str::<Json>(&message) else {
+            return message;
+        };
+        if let Some(id) = val["id"].as_u64() {
+            let pdf_req = lock(&self.state).pending_pdf.remove(&id);
+            if let Some(req) = pdf_req {
+                if let Some(b64) = val["result"]["data"].as_str()
+                    && (req.tagged || req.outline)
+                    && let Some(raw_pdf) = crate::image::decode_base64(b64)
+                {
+                    let snap = self.fetch_accessibility(Duration::from_secs(2));
+                    if let Ok(tagged) = pdf_ua::tag_pdf_bytes(
+                        &raw_pdf,
+                        snap.as_deref(),
+                        req.tagged,
+                        req.outline,
+                        req.scale,
+                        req.margins_pt,
+                    ) {
+                        val["result"]["data"] = Json::String(encode_base64(&tagged));
+                    }
+                }
+                return val.to_string();
+            }
+            let is_perf = lock(&self.state).pending_perf_metrics.remove(&id);
+            if is_perf {
+                self.enrich_performance_metrics(&mut val);
+                return val.to_string();
+            }
+        }
+        if let Some(method) = val["method"].as_str() {
+            match method {
+                "Network.requestWillBeSent" => {
+                    self.polish_network_request(&mut val);
+                    return val.to_string();
+                }
+                "Network.responseReceived" => {
+                    self.polish_network_response(&mut val);
+                    return val.to_string();
+                }
+                "Network.loadingFinished" | "Network.loadingFailed" => {
+                    if let Some(rid) = val["params"]["requestId"].as_str() {
+                        lock(&self.state).request_times.remove(rid);
+                    }
+                    return message;
+                }
+                "Runtime.consoleAPICalled" => {
+                    self.polish_console_event(&mut val);
+                    return val.to_string();
+                }
+                _ => {}
+            }
+        }
+        message
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn enrich_performance_metrics(&self, val: &mut Json) {
+        let Some(metrics) = val["result"]["metrics"].as_array_mut() else {
+            return;
+        };
+        let mut names = HashSet::with_capacity(metrics.len() + 8);
+        let mut task_dur = 0.0f64;
+        for item in metrics.iter() {
+            if let Some(name) = item["name"].as_str() {
+                names.insert(name.to_string());
+                if matches!(
+                    name,
+                    "LayoutDuration" | "RecalcStyleDuration" | "ScriptDuration"
+                ) {
+                    task_dur += item["value"].as_f64().unwrap_or(0.0);
+                }
+            }
+        }
+        let node_count = self
+            .fetch_accessibility(Duration::from_millis(500))
+            .map_or(1usize, |s| s.nodes.len().max(1));
+        let timestamp = self.origin.elapsed().as_secs_f64();
+        let defaults = [
+            ("Timestamp", timestamp),
+            ("Documents", 1.0),
+            ("Frames", 1.0),
+            ("Nodes", node_count as f64),
+            ("TaskDuration", task_dur),
+        ];
+        for (name, value) in defaults {
+            if !names.contains(name) {
+                metrics.push(json!({ "name": name, "value": value }));
+            }
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn polish_network_request(&self, val: &mut Json) {
+        let mut st = lock(&self.state);
+        if let (Some(rid), Some(ts)) = (
+            val["params"]["requestId"].as_str(),
+            val["params"]["timestamp"].as_f64(),
+        ) {
+            if st.request_times.len() >= 512 {
+                st.request_times.clear();
+            }
+            st.request_times.insert(rid.to_string(), ts);
+        }
+        if !st.extra_headers.is_empty()
+            && let Some(hdrs) = val["params"]["request"]["headers"].as_object_mut()
+        {
+            for (k, v) in &st.extra_headers {
+                hdrs.entry(k.clone())
+                    .or_insert_with(|| Json::String(v.clone()));
+            }
+        }
+        if let Some(ua) = &st.user_agent_override
+            && let Some(hdrs) = val["params"]["request"]["headers"].as_object_mut()
+        {
+            hdrs.insert("User-Agent".to_string(), Json::String(ua.clone()));
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn polish_network_response(&self, val: &mut Json) {
+        let req_id = val["params"]["requestId"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        let resp_ts = val["params"]["timestamp"].as_f64().unwrap_or(0.0);
+        let (req_ts, latency_ms) = {
+            let st = lock(&self.state);
+            let rts = st.request_times.get(&req_id).copied().unwrap_or(resp_ts);
+            (rts, st.latency_ms)
+        };
+        let elapsed_ms = ((resp_ts - req_ts).max(0.0) * 1000.0).max(latency_ms);
+        if let Some(resp) = val["params"]["response"].as_object_mut() {
+            resp.entry("protocol")
+                .or_insert_with(|| Json::String("http/1.1".to_string()));
+            resp.entry("fromDiskCache")
+                .or_insert_with(|| Json::Bool(false));
+            resp.entry("fromServiceWorker")
+                .or_insert_with(|| Json::Bool(false));
+            resp.entry("timing").or_insert_with(|| {
+                json!({
+                    "requestTime": req_ts,
+                    "proxyStart": -1,
+                    "proxyEnd": -1,
+                    "dnsStart": -1,
+                    "dnsEnd": -1,
+                    "connectStart": -1,
+                    "connectEnd": -1,
+                    "sslStart": -1,
+                    "sslEnd": -1,
+                    "workerStart": -1,
+                    "workerReady": -1,
+                    "sendStart": 0.0,
+                    "sendEnd": 0.0,
+                    "pushStart": 0,
+                    "pushEnd": 0,
+                    "receiveHeadersEnd": elapsed_ms,
+                })
+            });
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn polish_console_event(&self, val: &mut Json) {
+        let page_url = lock(&self.page_info).url.clone();
+        let Some(params) = val["params"].as_object_mut() else {
+            return;
+        };
+        if let Some(kind) = params.get("type").and_then(Json::as_str)
+            && kind == "warn"
+        {
+            params.insert("type".to_string(), Json::String("warning".to_string()));
+        }
+        if !params.contains_key("args") || !params["args"].is_array() {
+            params.insert("args".to_string(), Json::Array(Vec::new()));
+        }
+        if params
+            .get("executionContextId")
+            .and_then(Json::as_u64)
+            .unwrap_or(0)
+            == 0
+        {
+            params.insert("executionContextId".to_string(), json!(1));
+        }
+        if !params.contains_key("stackTrace") || params["stackTrace"].is_null() {
+            let frames = if page_url.is_empty() {
+                Vec::new()
+            } else {
+                vec![json!({
+                    "functionName": "",
+                    "scriptId": "0",
+                    "url": page_url,
+                    "lineNumber": 0,
+                    "columnNumber": 0,
+                })]
+            };
+            params.insert("stackTrace".to_string(), json!({ "callFrames": frames }));
+        }
+    }
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
+        let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+mod pdf_ua {
+    use super::*;
+
+    struct ParsedPdf {
+        objects: Vec<Vec<u8>>,
+        page_count: usize,
+        page_boxes: Vec<[f32; 4]>,
+    }
+
+    struct TagElement {
+        tag: &'static str,
+        title: Option<String>,
+        alt: Option<String>,
+        actual_text: Option<String>,
+        page_idx: usize,
+        y_pt: f32,
+        heading_level: Option<u8>,
+        mcid: Option<usize>,
+        children: Vec<TagElement>,
+    }
+
+    struct OutlineEntry {
+        title: String,
+        page_obj: usize,
+        y_pt: f32,
+        children: Vec<OutlineEntry>,
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn parse_base_pdf(bytes: &[u8]) -> Result<ParsedPdf, String> {
+        if !bytes.starts_with(b"%PDF-1.4\n") {
+            return Err("missing %PDF-1.4 header".to_string());
+        }
+        let startxref_tag = b"startxref\n";
+        let startxref_pos = bytes
+            .windows(startxref_tag.len())
+            .rposition(|w| w == startxref_tag)
+            .ok_or_else(|| "missing startxref".to_string())?;
+        let after = &bytes[startxref_pos + startxref_tag.len()..];
+        let nl = after
+            .iter()
+            .position(|&b| b == b'\n')
+            .ok_or_else(|| "malformed startxref".to_string())?;
+        let xref_offset: usize = std::str::from_utf8(&after[..nl])
+            .map_err(|_| "non-utf8 startxref".to_string())?
+            .trim()
+            .parse()
+            .map_err(|_| "invalid startxref".to_string())?;
+        let xref_slice = bytes
+            .get(xref_offset..)
+            .ok_or_else(|| "startxref out of bounds".to_string())?;
+        let trailer_pos = xref_slice
+            .windows(b"trailer\n".len())
+            .position(|w| w == b"trailer\n")
+            .ok_or_else(|| "missing trailer".to_string())?;
+        let xref_text = std::str::from_utf8(&xref_slice[..trailer_pos])
+            .map_err(|_| "non-utf8 xref".to_string())?;
+        let mut lines = xref_text.lines();
+        if lines.next() != Some("xref") {
+            return Err("missing xref header".to_string());
+        }
+        let range = lines.next().ok_or("missing xref range")?;
+        let mut parts = range.split_whitespace();
+        let first: usize = parts
+            .next()
+            .ok_or("missing xref start")?
+            .parse()
+            .map_err(|_| "invalid xref start")?;
+        let count: usize = parts
+            .next()
+            .ok_or("missing xref count")?
+            .parse()
+            .map_err(|_| "invalid xref count")?;
+        if first != 0 || count < 4 {
+            return Err("unexpected xref range".to_string());
+        }
+        let mut offsets = Vec::with_capacity(count);
+        for line in lines.take(count) {
+            if line.len() < 18 {
+                return Err("truncated xref entry".to_string());
+            }
+            offsets.push(
+                line[..10]
+                    .parse::<usize>()
+                    .map_err(|_| "bad xref offset".to_string())?,
+            );
+        }
+        if offsets.len() != count {
+            return Err("xref count mismatch".to_string());
+        }
+        let mut objects = Vec::with_capacity(count);
+        objects.push(Vec::new());
+        for (id, &start) in offsets.iter().enumerate().skip(1) {
+            let prefix = format!("{id} 0 obj\n");
+            let tail = bytes
+                .get(start..)
+                .filter(|t| t.starts_with(prefix.as_bytes()))
+                .ok_or_else(|| format!("object {id} header mismatch"))?;
+            let after_hdr = &tail[prefix.len()..];
+            let end = after_hdr
+                .windows(b"\nendobj\n".len())
+                .position(|w| w == b"\nendobj\n")
+                .ok_or_else(|| format!("object {id} missing endobj"))?;
+            objects.push(after_hdr[..end].to_vec());
+        }
+        let pages_text = std::str::from_utf8(&objects[2]).map_err(|_| "non-utf8 pages")?;
+        let count_at = pages_text.find("/Count ").ok_or("missing /Count")?;
+        let page_count: usize = pages_text[count_at + "/Count ".len()..]
+            .split_whitespace()
+            .next()
+            .ok_or("empty /Count")?
+            .parse()
+            .map_err(|_| "invalid /Count")?;
+        if 3 + page_count * 3 > objects.len() - 1 {
+            return Err("missing page objects".to_string());
+        }
+        let mut page_boxes = Vec::with_capacity(page_count);
+        for i in 0..page_count {
+            let page_str = std::str::from_utf8(&objects[6 + i * 3]).map_err(|_| "non-utf8 page")?;
+            let mb_at =
+                page_str.find("/MediaBox [").ok_or("missing /MediaBox")? + "/MediaBox [".len();
+            let mb_end = page_str[mb_at..].find(']').ok_or("unclosed /MediaBox")?;
+            let nums: Vec<f32> = page_str[mb_at..mb_at + mb_end]
+                .split_whitespace()
+                .map(|s| s.parse::<f32>().map_err(|_| "bad MediaBox".to_string()))
+                .collect::<Result<_, _>>()?;
+            if nums.len() != 4 {
+                return Err("bad MediaBox length".to_string());
+            }
+            page_boxes.push([nums[0], nums[1], nums[2], nums[3]]);
+        }
+        Ok(ParsedPdf {
+            objects,
+            page_count,
+            page_boxes,
+        })
+    }
+
+    fn write_pdf_string(out: &mut Vec<u8>, text: &str) {
+        if text.is_ascii() {
+            out.push(b'(');
+            for byte in text.bytes() {
+                match byte {
+                    b'\\' | b'(' | b')' => {
+                        out.push(b'\\');
+                        out.push(byte);
+                    }
+                    b'\r' => out.extend_from_slice(b"\\r"),
+                    b'\n' => out.extend_from_slice(b"\\n"),
+                    b'\t' => out.extend_from_slice(b"\\t"),
+                    0x20..=0x7e => out.push(byte),
+                    _ => out.push(b' '),
+                }
+            }
+            out.push(b')');
+        } else {
+            out.extend_from_slice(b"<FEFF");
+            for unit in text.encode_utf16() {
+                let _ = write!(out, "{unit:04X}");
+            }
+            out.push(b'>');
+        }
+    }
+
+    fn map_position(
+        bounds: Option<[f32; 4]>,
+        page_boxes: &[[f32; 4]],
+        scale: f32,
+        margins: [f32; 4],
+    ) -> (usize, f32) {
+        let page_count = page_boxes.len().max(1);
+        let Some([_, y_css, _, _]) = bounds else {
+            return (0, page_boxes.first().map_or(792.0, |b| b[3]));
+        };
+        let mut rem_css = if y_css.is_finite() && y_css > 0.0 {
+            y_css
+        } else {
+            0.0
+        };
+        for (idx, box_pt) in page_boxes.iter().enumerate() {
+            let paper_h = box_pt[3].max(1.0);
+            let printable_h = (paper_h - margins[0] - margins[2]).max(1.0);
+            let page_css_h = (printable_h * (96.0 / 72.0) / scale).max(1.0);
+            if rem_css < page_css_h || idx + 1 == page_count {
+                let y_pt = (rem_css * scale * (72.0 / 96.0)).clamp(0.0, printable_h);
+                return (idx, (paper_h - margins[0] - y_pt).clamp(0.0, paper_h));
+            }
+            rem_css -= page_css_h;
+        }
+        (page_count - 1, page_boxes[page_count - 1][3])
+    }
+
+    fn children_of(nodes: &[A11yNode], idx: usize) -> Vec<usize> {
+        let mut out = Vec::new();
+        let mut cur = nodes.get(idx).and_then(|n| n.first_child);
+        let mut guard = 0usize;
+        while let Some(ci) = cur {
+            if ci >= nodes.len() || guard > nodes.len() {
+                break;
+            }
+            out.push(ci);
+            cur = nodes[ci].next_sibling;
+            guard += 1;
+        }
+        out
+    }
+
+    fn pdf_tag(role: &str, heading_level: Option<u8>) -> Option<&'static str> {
+        match role {
+            "heading" => Some(match heading_level.unwrap_or(1).clamp(1, 6) {
+                1 => "H1",
+                2 => "H2",
+                3 => "H3",
+                4 => "H4",
+                5 => "H5",
+                _ => "H6",
+            }),
+            "img" | "image" | "figure" | "graphics-document" | "svg" => Some("Figure"),
+            "list" => Some("L"),
+            "listitem" => Some("LI"),
+            "link" => Some("Link"),
+            "table" => Some("Table"),
+            "row" => Some("TR"),
+            "columnheader" | "rowheader" => Some("TH"),
+            "cell" | "gridcell" => Some("TD"),
+            "main" | "navigation" | "banner" | "contentinfo" | "complementary" | "region" => {
+                Some("Sect")
+            }
+            "article" => Some("Art"),
+            "blockquote" => Some("BlockQuote"),
+            "code" => Some("Code"),
+            "caption" => Some("Caption"),
+            "paragraph" | "text" | "statictext" | "label" => Some("P"),
+            "form" | "button" | "checkbox" | "textbox" | "combobox" | "radio" | "slider"
+            | "switch" => Some("Form"),
+            _ => None,
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn build_tags(
+        nodes: &[A11yNode],
+        idx: usize,
+        page_boxes: &[[f32; 4]],
+        scale: f32,
+        margins: [f32; 4],
+        page_mcids: &mut [usize],
+        depth: usize,
+    ) -> Vec<TagElement> {
+        if idx >= nodes.len() || depth > 64 {
+            return Vec::new();
+        }
+        let node = &nodes[idx];
+        let mut children = Vec::new();
+        for ci in children_of(nodes, idx) {
+            children.extend(build_tags(
+                nodes,
+                ci,
+                page_boxes,
+                scale,
+                margins,
+                page_mcids,
+                depth + 1,
+            ));
+        }
+        if node.role == "document" {
+            return children;
+        }
+        let name = node.name.trim();
+        let val = node
+            .value
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
+        let (page_idx, y_pt) = map_position(node.bounds, page_boxes, scale, margins);
+        if let Some(tag) = pdf_tag(&node.role, node.heading_level) {
+            let is_heading = node.role == "heading";
+            let is_figure = tag == "Figure";
+            let text = if !name.is_empty() {
+                Some(name.to_string())
+            } else {
+                val.map(str::to_string)
+            };
+            if !is_figure && !is_heading && text.is_none() && children.is_empty() {
+                return Vec::new();
+            }
+            let mcid = if children.is_empty() {
+                let id = page_mcids[page_idx];
+                page_mcids[page_idx] += 1;
+                Some(id)
+            } else {
+                None
+            };
+            return vec![TagElement {
+                tag,
+                title: is_heading.then(|| text.clone()).flatten(),
+                alt: is_figure.then(|| name.to_string()),
+                actual_text: (!is_figure).then_some(text).flatten(),
+                page_idx,
+                y_pt,
+                heading_level: is_heading.then(|| node.heading_level.unwrap_or(1).clamp(1, 6)),
+                mcid,
+                children,
+            }];
+        }
+        if !children.is_empty() {
+            return children;
+        }
+        if !name.is_empty() {
+            let mcid = page_mcids[page_idx];
+            page_mcids[page_idx] += 1;
+            return vec![TagElement {
+                tag: "P",
+                title: None,
+                alt: None,
+                actual_text: Some(name.to_string()),
+                page_idx,
+                y_pt,
+                heading_level: None,
+                mcid: Some(mcid),
+                children: Vec::new(),
+            }];
+        }
+        Vec::new()
+    }
+
+    fn collect_headings(elements: &[TagElement], out: &mut Vec<(u8, String, usize, f32)>) {
+        for elem in elements {
+            if let Some(level) = elem.heading_level {
+                let label = elem
+                    .title
+                    .as_deref()
+                    .or(elem.actual_text.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(title) = label {
+                    out.push((level, title.to_string(), 6 + elem.page_idx * 3, elem.y_pt));
+                }
+            }
+            collect_headings(&elem.children, out);
+        }
+    }
+
+    fn build_outline(headings: &[(u8, String, usize, f32)]) -> Vec<OutlineEntry> {
+        let mut roots: Vec<OutlineEntry> = Vec::new();
+        let mut stack: Vec<(u8, usize)> = Vec::new();
+        for (level, title, page_obj, y_pt) in headings {
+            let entry = OutlineEntry {
+                title: title.clone(),
+                page_obj: *page_obj,
+                y_pt: *y_pt,
+                children: Vec::new(),
+            };
+            while let Some(&(top, _)) = stack.last() {
+                if top < *level {
+                    break;
+                }
+                stack.pop();
+            }
+            if stack.is_empty() {
+                let idx = roots.len();
+                roots.push(entry);
+                stack.push((*level, idx));
+            } else {
+                let mut cur = &mut roots[stack[0].1];
+                for &(_, idx) in &stack[1..] {
+                    cur = &mut cur.children[idx];
+                }
+                let idx = cur.children.len();
+                cur.children.push(entry);
+                stack.push((*level, idx));
+            }
+        }
+        roots
+    }
+
+    fn count_outlines(entries: &[OutlineEntry]) -> usize {
+        entries
+            .iter()
+            .map(|e| 1 + count_outlines(&e.children))
+            .sum()
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn emit_struct_elem(
+        elem: &TagElement,
+        parent_obj: usize,
+        objects: &mut Vec<Vec<u8>>,
+        parent_tree: &mut [Vec<usize>],
+        page_marked: &mut [Vec<(&'static str, usize)>],
+    ) -> usize {
+        let my_id = objects.len();
+        objects.push(Vec::new());
+        let mut child_ids = Vec::with_capacity(elem.children.len());
+        for child in &elem.children {
+            child_ids.push(emit_struct_elem(
+                child,
+                my_id,
+                objects,
+                parent_tree,
+                page_marked,
+            ));
+        }
+        let page_obj = 6 + elem.page_idx * 3;
+        let mut body = Vec::with_capacity(128);
+        let _ = write!(
+            body,
+            "<< /Type /StructElem /S /{} /P {parent_obj} 0 R",
+            elem.tag
+        );
+        if let Some(t) = elem.title.as_deref() {
+            body.extend_from_slice(b" /T ");
+            write_pdf_string(&mut body, t);
+        }
+        if let Some(a) = elem.alt.as_deref() {
+            body.extend_from_slice(b" /Alt ");
+            write_pdf_string(&mut body, a);
+        }
+        if let Some(actual) = elem.actual_text.as_deref() {
+            body.extend_from_slice(b" /ActualText ");
+            write_pdf_string(&mut body, actual);
+        }
+        if let Some(mcid) = elem.mcid {
+            let _ = write!(body, " /Pg {page_obj} 0 R /K {mcid}");
+            if elem.page_idx < parent_tree.len() {
+                parent_tree[elem.page_idx].push(my_id);
+                page_marked[elem.page_idx].push((elem.tag, mcid));
+            }
+        } else if !child_ids.is_empty() {
+            body.extend_from_slice(b" /K [");
+            for cid in child_ids {
+                let _ = write!(body, " {cid} 0 R");
+            }
+            body.extend_from_slice(b" ]");
+        }
+        body.extend_from_slice(b" >>");
+        objects[my_id] = body;
+        my_id
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn emit_outline_level(
+        entries: &[OutlineEntry],
+        parent_id: usize,
+        objects: &mut Vec<Vec<u8>>,
+    ) -> Option<(usize, usize)> {
+        if entries.is_empty() {
+            return None;
+        }
+        let mut ids = Vec::with_capacity(entries.len());
+        for _ in entries {
+            ids.push(objects.len());
+            objects.push(Vec::new());
+        }
+        for (idx, entry) in entries.iter().enumerate() {
+            let my_id = ids[idx];
+            let span = emit_outline_level(&entry.children, my_id, objects);
+            let child_count = count_outlines(&entry.children);
+            let mut body = Vec::with_capacity(128);
+            body.extend_from_slice(b"<< /Title ");
+            write_pdf_string(&mut body, &entry.title);
+            let _ = write!(body, " /Parent {parent_id} 0 R");
+            if idx > 0 {
+                let _ = write!(body, " /Prev {} 0 R", ids[idx - 1]);
+            }
+            if idx + 1 < ids.len() {
+                let _ = write!(body, " /Next {} 0 R", ids[idx + 1]);
+            }
+            if let Some((first_c, last_c)) = span {
+                let _ = write!(
+                    body,
+                    " /First {first_c} 0 R /Last {last_c} 0 R /Count {child_count}"
+                );
+            }
+            let _ = write!(
+                body,
+                " /Dest [ {} 0 R /XYZ 0 {:.2} null ] >>",
+                entry.page_obj, entry.y_pt
+            );
+            objects[my_id] = body;
+        }
+        Some((ids[0], *ids.last().unwrap()))
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn rewrite_pages(
+        parsed: &mut ParsedPdf,
+        page_marked: &[Vec<(&'static str, usize)>],
+    ) -> Result<(), String> {
+        for (page_idx, marked) in page_marked.iter().enumerate() {
+            let content_id = 5 + page_idx * 3;
+            let page_id = 6 + page_idx * 3;
+            let raw = &parsed.objects[content_id];
+            let stream_at = raw
+                .windows(b"stream\n".len())
+                .position(|w| w == b"stream\n")
+                .ok_or("missing content stream")?;
+            let dict = std::str::from_utf8(&raw[..stream_at]).map_err(|_| "non-utf8 dict")?;
+            let len_at = dict.find("/Length ").ok_or("missing /Length")?;
+            let len: usize = dict[len_at + "/Length ".len()..]
+                .split_whitespace()
+                .next()
+                .ok_or("empty /Length")?
+                .parse()
+                .map_err(|_| "bad /Length")?;
+            let start = stream_at + b"stream\n".len();
+            let comp = raw.get(start..start + len).ok_or("truncated stream")?;
+            let orig = zlib_decompress(comp, 256 * 1024).map_err(|e| e.to_string())?;
+            let orig_str = String::from_utf8(orig).map_err(|_| "non-utf8 content")?;
+            let mut updated = String::with_capacity(orig_str.len() + marked.len() * 32 + 48);
+            updated.push_str("/Artifact << /Type /Pagination >> BDC\n");
+            updated.push_str(&orig_str);
+            if !orig_str.ends_with('\n') {
+                updated.push('\n');
+            }
+            updated.push_str("EMC\n");
+            for &(tag, mcid) in marked {
+                let _ = std::fmt::Write::write_fmt(
+                    &mut updated,
+                    format_args!("/{tag} << /MCID {mcid} >> BDC\nEMC\n"),
+                );
+            }
+            let recomp = zlib_compress(updated.as_bytes());
+            let mut new_obj = Vec::with_capacity(recomp.len() + 64);
+            let _ = write!(
+                new_obj,
+                "<< /Filter /FlateDecode /Length {} >>\nstream\n",
+                recomp.len()
+            );
+            new_obj.extend_from_slice(&recomp);
+            new_obj.extend_from_slice(b"\nendstream");
+            parsed.objects[content_id] = new_obj;
+
+            let page_str =
+                std::str::from_utf8(&parsed.objects[page_id]).map_err(|_| "non-utf8 page")?;
+            let prefix = page_str
+                .trim_end()
+                .strip_suffix(">>")
+                .ok_or("malformed page dict")?;
+            parsed.objects[page_id] =
+                format!("{prefix} /StructParents {page_idx} /Tabs /S >>").into_bytes();
+        }
+        Ok(())
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub(super) fn tag_pdf_bytes(
+        pdf: &[u8],
+        accessibility: Option<&AccessibilitySnapshot>,
+        tagged: bool,
+        outline: bool,
+        scale: f32,
+        margins: [f32; 4],
+    ) -> Result<Vec<u8>, String> {
+        if !tagged && !outline {
+            return Ok(pdf.to_vec());
+        }
+        let mut parsed = parse_base_pdf(pdf)?;
+        let page_count = parsed.page_count;
+        let mut page_mcids = vec![0usize; page_count];
+        let elements = match accessibility {
+            Some(snap) if !snap.nodes.is_empty() => build_tags(
+                &snap.nodes,
+                0,
+                &parsed.page_boxes,
+                scale,
+                margins,
+                &mut page_mcids,
+                0,
+            ),
+            _ => Vec::new(),
+        };
+        let doc_title = accessibility
+            .map(|s| s.title.trim())
+            .filter(|t| !t.is_empty())
+            .unwrap_or("Document");
+
+        let mut struct_root_id = None;
+        if tagged {
+            let root_id = parsed.objects.len();
+            parsed.objects.push(Vec::new());
+            let pt_id = parsed.objects.len();
+            parsed.objects.push(Vec::new());
+            let doc_id = parsed.objects.len();
+            parsed.objects.push(Vec::new());
+
+            let mut parent_tree: Vec<Vec<usize>> = vec![Vec::new(); page_count];
+            let mut page_marked: Vec<Vec<(&'static str, usize)>> = vec![Vec::new(); page_count];
+            let mut child_ids = Vec::with_capacity(elements.len());
+            for elem in &elements {
+                child_ids.push(emit_struct_elem(
+                    elem,
+                    doc_id,
+                    &mut parsed.objects,
+                    &mut parent_tree,
+                    &mut page_marked,
+                ));
+            }
+            let mut doc_body = Vec::with_capacity(128);
+            let _ = write!(
+                doc_body,
+                "<< /Type /StructElem /S /Document /P {root_id} 0 R /T "
+            );
+            write_pdf_string(&mut doc_body, doc_title);
+            doc_body.extend_from_slice(b" /Lang (en-US) /K [");
+            for cid in &child_ids {
+                let _ = write!(doc_body, " {cid} 0 R");
+            }
+            doc_body.extend_from_slice(b" ] >>");
+            parsed.objects[doc_id] = doc_body;
+
+            let mut pt_body = Vec::with_capacity(64);
+            pt_body.extend_from_slice(b"<< /Nums [");
+            for (pi, refs) in parent_tree.iter().enumerate() {
+                let _ = write!(pt_body, " {pi} [");
+                for &oid in refs {
+                    let _ = write!(pt_body, " {oid} 0 R");
+                }
+                pt_body.extend_from_slice(b" ]");
+            }
+            pt_body.extend_from_slice(b" ] >>");
+            parsed.objects[pt_id] = pt_body;
+
+            parsed.objects[root_id] = format!(
+                "<< /Type /StructTreeRoot /K [ {doc_id} 0 R ] /ParentTree {pt_id} 0 R /ParentTreeNextKey {page_count} /RoleMap << /H1 /H1 /H2 /H2 /H3 /H3 /H4 /H4 /H5 /H5 /H6 /H6 /P /P /Figure /Figure /L /L /LI /LI /Link /Link /Table /Table /TR /TR /TH /TH /TD /TD /Sect /Sect /Art /Art /BlockQuote /BlockQuote /Code /Code /Caption /Caption /Form /Form >> >>"
+            )
+            .into_bytes();
+            rewrite_pages(&mut parsed, &page_marked)?;
+            struct_root_id = Some(root_id);
+        }
+
+        let mut outlines_id = None;
+        if outline {
+            let mut headings = Vec::new();
+            collect_headings(&elements, &mut headings);
+            if !headings.is_empty() {
+                let tree = build_outline(&headings);
+                let total = count_outlines(&tree);
+                let root_id = parsed.objects.len();
+                parsed.objects.push(Vec::new());
+                if let Some((first_id, last_id)) =
+                    emit_outline_level(&tree, root_id, &mut parsed.objects)
+                {
+                    parsed.objects[root_id] = format!(
+                        "<< /Type /Outlines /First {first_id} 0 R /Last {last_id} 0 R /Count {total} >>"
+                    )
+                    .into_bytes();
+                    outlines_id = Some(root_id);
+                }
+            }
+        }
+
+        let mut catalog = Vec::with_capacity(160);
+        catalog.extend_from_slice(
+            b"<< /Type /Catalog /Pages 2 0 R /Lang (en-US) /ViewerPreferences << /DisplayDocTitle true >>",
+        );
+        if let Some(rid) = struct_root_id {
+            let _ = write!(
+                catalog,
+                " /MarkInfo << /Marked true >> /StructTreeRoot {rid} 0 R"
+            );
+        }
+        if let Some(oid) = outlines_id {
+            let _ = write!(catalog, " /Outlines {oid} 0 R /PageMode /UseOutlines");
+        }
+        catalog.extend_from_slice(b" >>");
+        parsed.objects[1] = catalog;
+
+        let total_objects = parsed.objects.len() - 1;
+        let mut out = Vec::with_capacity(4096 + total_objects * 128);
+        let mut offsets = vec![0usize; parsed.objects.len()];
+        out.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
+        for (id, body) in parsed.objects.iter().enumerate().skip(1) {
+            offsets[id] = out.len();
+            let _ = writeln!(out, "{id} 0 obj");
+            out.extend_from_slice(body);
+            out.extend_from_slice(b"\nendobj\n");
+        }
+        let xref_offset = out.len();
+        let _ = write!(out, "xref\n0 {}\n0000000000 65535 f \n", total_objects + 1);
+        for &off in &offsets[1..] {
+            let _ = writeln!(out, "{off:010} 00000 n ");
+        }
+        let _ = write!(
+            out,
+            "trailer\n<< /Size {} /Root 1 0 R /Info 3 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+            total_objects + 1
+        );
+        Ok(out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::host::{EngineWorker, EngineWorkerEvent};
     use crate::layout::Size;
     use crate::navigation::{Browser, ResourceBundle};
-    use std::time::{Duration, Instant};
 
     static TEST_LOCK: Mutex<()> = Mutex::new(());
 
@@ -2148,6 +3418,435 @@ mod tests {
         assert_cdp_print_to_pdf(&mut socket, &call);
         assert_cdp_device_metrics_override(&mut socket, &call);
         assert_cdp_touch_dispatch(&mut socket, &call);
+
+        drop(socket);
+        worker.shutdown();
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn spawn_live_page_with_resources(resources: ResourceBundle) -> EngineWorker {
+        let mut worker = EngineWorker::spawn_live(
+            Size {
+                width: 400.0,
+                height: 300.0,
+            },
+            move || Ok(Browser::new(resources)),
+            Arc::new(|| {}),
+        )
+        .expect("live resource worker should start");
+        worker
+            .navigate("https://app.ceri.invalid/")
+            .expect("navigate should queue");
+        loop {
+            if matches!(worker.wait(), Ok(EngineWorkerEvent::Navigated { .. })) {
+                break;
+            }
+        }
+        worker.render().expect("initial render");
+        loop {
+            if matches!(worker.wait(), Ok(EngineWorkerEvent::Frame { .. })) {
+                break;
+            }
+        }
+        worker
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_cdp_pdf_ua_and_outlines(
+        socket: &mut TcpStream,
+        call: &dyn Fn(&mut TcpStream, u64, &str, Json) -> Json,
+    ) {
+        let tagged_res = call(
+            socket,
+            101,
+            "Page.printToPDF",
+            json!({ "printBackground": true }),
+        );
+        let tagged_pdf =
+            crate::image::decode_base64(tagged_res["result"]["data"].as_str().expect("tagged pdf"))
+                .expect("decode tagged pdf");
+        let text = String::from_utf8_lossy(&tagged_pdf);
+        assert!(text.contains("/MarkInfo << /Marked true >>"), "{text}");
+        assert!(text.contains("/StructTreeRoot "));
+        assert!(text.contains("/Type /StructTreeRoot"));
+        assert!(text.contains("/S /Document"));
+        assert!(text.contains("/S /H1"));
+        assert!(text.contains("/S /H2"));
+        assert!(text.contains("/S /P"));
+        assert!(text.contains("/S /Figure"));
+        assert!(text.contains("/Alt (Architecture diagram)"));
+        assert!(text.contains("/ActualText (Intro paragraph for PDF/UA.)"));
+        assert!(text.contains("/Type /Outlines"));
+        assert!(text.contains("/PageMode /UseOutlines"));
+        assert!(text.contains("/Title (Main Heading)"));
+        assert!(text.contains("/Title (Sub Heading)"));
+        assert!(text.contains("/StructParents 0 /Tabs /S"));
+        assert!(text.contains("/StructParents 1 /Tabs /S"));
+
+        // generateDocumentOutline: false omits /Outlines while keeping /StructTreeRoot
+        let no_out_res = call(
+            socket,
+            102,
+            "Page.printToPDF",
+            json!({ "generateTaggedPDF": true, "generateDocumentOutline": false }),
+        );
+        let no_out_pdf =
+            crate::image::decode_base64(no_out_res["result"]["data"].as_str().expect("no outline"))
+                .expect("decode no outline");
+        let no_out_text = String::from_utf8_lossy(&no_out_pdf);
+        assert!(no_out_text.contains("/StructTreeRoot "));
+        assert!(!no_out_text.contains("/Type /Outlines"));
+
+        // disabling both returns raw untagged pdf
+        let raw_res = call(
+            socket,
+            103,
+            "Page.printToPDF",
+            json!({ "generateTaggedPDF": false, "generateDocumentOutline": false }),
+        );
+        let raw_pdf =
+            crate::image::decode_base64(raw_res["result"]["data"].as_str().expect("raw pdf"))
+                .expect("decode raw pdf");
+        let raw_text = String::from_utf8_lossy(&raw_pdf);
+        assert!(!raw_text.contains("/StructTreeRoot "));
+        assert!(!raw_text.contains("/Type /Outlines"));
+
+        // non-boolean flags return -32602
+        let bad_tag = call(
+            socket,
+            104,
+            "Page.printToPDF",
+            json!({ "generateTaggedPDF": "yes" }),
+        );
+        assert_eq!(bad_tag["error"]["code"], -32602);
+        let bad_out = call(
+            socket,
+            105,
+            "Page.printToPDF",
+            json!({ "generateDocumentOutline": 1 }),
+        );
+        assert_eq!(bad_out["error"]["code"], -32602);
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_cdp_network_performance_and_console_polish(
+        socket: &mut TcpStream,
+        call: &dyn Fn(&mut TcpStream, u64, &str, Json) -> Json,
+    ) {
+        // performance time domain, enable, and standard metrics polish
+        assert!(
+            call(
+                socket,
+                201,
+                "Performance.setTimeDomain",
+                json!({ "timeDomain": "timeTicks" }),
+            )["result"]
+                .is_object()
+        );
+        assert_eq!(
+            call(
+                socket,
+                202,
+                "Performance.setTimeDomain",
+                json!({ "timeDomain": "bogus" }),
+            )["error"]["code"],
+            -32602
+        );
+        assert!(call(socket, 203, "Performance.enable", json!({}))["result"].is_object());
+        let perf1 = call(socket, 204, "Performance.getMetrics", json!({}));
+        let m1 = perf1["result"]["metrics"]
+            .as_array()
+            .expect("metrics array");
+        let metric_val = |arr: &[Json], name: &str| -> f64 {
+            arr.iter()
+                .find(|m| m["name"] == name)
+                .unwrap_or_else(|| panic!("missing metric {name} in {arr:?}"))["value"]
+                .as_f64()
+                .unwrap()
+        };
+        let ts1 = metric_val(m1, "Timestamp");
+        assert!(ts1 >= 0.0);
+        assert_eq!(metric_val(m1, "Documents"), 1.0);
+        assert_eq!(metric_val(m1, "Frames"), 1.0);
+        assert!(metric_val(m1, "Nodes") >= 4.0);
+        assert!(metric_val(m1, "TaskDuration") >= 0.0);
+        let _ = metric_val(m1, "LayoutCount");
+        let _ = metric_val(m1, "RecalcStyleCount");
+        let _ = metric_val(m1, "ScriptDuration");
+        let perf2 = call(socket, 205, "Performance.getMetrics", json!({}));
+        let ts2 = metric_val(perf2["result"]["metrics"].as_array().unwrap(), "Timestamp");
+        assert!(ts2 >= ts1);
+
+        // network session configuration and response timing, protocol, and headers polish
+        assert!(call(socket, 210, "Network.enable", json!({}))["result"].is_object());
+        assert!(
+            call(
+                socket,
+                211,
+                "Network.setCacheDisabled",
+                json!({ "cacheDisabled": true }),
+            )["result"]
+                .is_object()
+        );
+        assert!(call(socket, 212, "Network.clearBrowserCache", json!({}))["result"].is_object());
+        assert!(
+            call(
+                socket,
+                213,
+                "Network.setExtraHTTPHeaders",
+                json!({ "headers": { "X-Trace-Id": "w25-trace" } }),
+            )["result"]
+                .is_object()
+        );
+        assert!(
+            call(
+                socket,
+                214,
+                "Network.emulateNetworkConditions",
+                json!({
+                    "offline": false,
+                    "latency": 5,
+                    "downloadThroughput": 500000,
+                    "uploadThroughput": 250000,
+                }),
+            )["result"]
+                .is_object()
+        );
+        assert!(
+            call(
+                socket,
+                215,
+                "Network.setBlockedURLs",
+                json!({ "urls": ["*.tracker.invalid"] }),
+            )["result"]
+                .is_object()
+        );
+        assert!(
+            call(
+                socket,
+                216,
+                "Network.setUserAgentOverride",
+                json!({ "userAgent": "CeriAudit/1.0" }),
+            )["result"]
+                .is_object()
+        );
+        assert_eq!(
+            call(
+                socket,
+                217,
+                "Network.setCacheDisabled",
+                json!({ "cacheDisabled": "nope" }),
+            )["error"]["code"],
+            -32602
+        );
+        assert_eq!(
+            call(
+                socket,
+                218,
+                "Network.emulateNetworkConditions",
+                json!({ "offline": false, "latency": -5, "downloadThroughput": 1, "uploadThroughput": 1 }),
+            )["error"]["code"],
+            -32602
+        );
+
+        // trigger a real fetch and runtime console calls, then collect events
+        assert!(call(socket, 220, "Runtime.enable", json!({}))["result"].is_object());
+        send(
+            socket,
+            &json!({
+                "id": 221,
+                "method": "Runtime.evaluate",
+                "params": {
+                    "expression": "fetch('/api/status').then(r => r.text()); console.log('alpha', 7); console.warn('caution'); console.error('err');",
+                }
+            })
+            .to_string(),
+        );
+        let mut saw_req = None;
+        let mut saw_resp = None;
+        let mut saw_finished = false;
+        let mut console_events = Vec::new();
+        let mut eval_replied = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        socket
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        while Instant::now() < deadline
+            && !(eval_replied
+                && saw_req.is_some()
+                && saw_resp.is_some()
+                && saw_finished
+                && console_events.len() >= 3)
+        {
+            if let Some(frame) = recv_json_timeout(socket) {
+                if frame["id"] == 221 {
+                    eval_replied = true;
+                }
+                match frame["method"].as_str() {
+                    Some("Network.requestWillBeSent") => {
+                        if frame["params"]["request"]["url"]
+                            .as_str()
+                            .is_some_and(|u| u.ends_with("/api/status"))
+                        {
+                            saw_req = Some(frame);
+                        }
+                    }
+                    Some("Network.responseReceived") => {
+                        if frame["params"]["response"]["url"]
+                            .as_str()
+                            .is_some_and(|u| u.ends_with("/api/status"))
+                        {
+                            saw_resp = Some(frame);
+                        }
+                    }
+                    Some("Network.loadingFinished") => {
+                        saw_finished = true;
+                    }
+                    Some("Runtime.consoleAPICalled") => {
+                        console_events.push(frame);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+
+        let req = saw_req.expect("Network.requestWillBeSent for /api/status");
+        assert_eq!(
+            req["params"]["request"]["headers"]["X-Trace-Id"],
+            "w25-trace"
+        );
+        assert_eq!(
+            req["params"]["request"]["headers"]["User-Agent"],
+            "CeriAudit/1.0"
+        );
+        let resp = saw_resp.expect("Network.responseReceived for /api/status");
+        assert_eq!(resp["params"]["response"]["status"], 200);
+        assert_eq!(resp["params"]["response"]["protocol"], "http/1.1");
+        assert_eq!(resp["params"]["response"]["fromDiskCache"], false);
+        assert_eq!(resp["params"]["response"]["fromServiceWorker"], false);
+        assert!(
+            resp["params"]["response"]["timing"]["receiveHeadersEnd"]
+                .as_f64()
+                .is_some_and(|ms| ms >= 5.0),
+            "{resp}"
+        );
+        assert!(saw_finished, "Network.loadingFinished");
+
+        let req_id = resp["params"]["requestId"].as_str().unwrap().to_string();
+        let body = call(
+            socket,
+            222,
+            "Network.getResponseBody",
+            json!({ "requestId": req_id }),
+        );
+        assert_eq!(body["result"]["body"], "{\"ok\":true}");
+
+        assert!(
+            console_events.len() >= 3,
+            "expected >= 3 console events, got {}",
+            console_events.len()
+        );
+        let types: Vec<&str> = console_events
+            .iter()
+            .filter_map(|e| e["params"]["type"].as_str())
+            .collect();
+        assert!(types.contains(&"log"), "{types:?}");
+        assert!(types.contains(&"warning"), "{types:?}");
+        assert!(types.contains(&"error"), "{types:?}");
+        for ev in &console_events {
+            assert!(ev["params"]["args"].is_array(), "{ev}");
+            assert!(
+                ev["params"]["executionContextId"].as_u64().unwrap_or(0) >= 1,
+                "{ev}"
+            );
+            assert!(
+                ev["params"]["stackTrace"]["callFrames"]
+                    .as_array()
+                    .is_some_and(|f| !f.is_empty()),
+                "console event missing stackTrace.callFrames: {ev}"
+            );
+        }
+    }
+
+    fn recv_json_timeout(socket: &mut TcpStream) -> Option<Json> {
+        let mut head = [0u8; 2];
+        socket.read_exact(&mut head).ok()?;
+        let len = match head[1] & 0x7f {
+            126 => {
+                let mut b = [0u8; 2];
+                socket.read_exact(&mut b).ok()?;
+                u16::from_be_bytes(b) as usize
+            }
+            127 => {
+                let mut b = [0u8; 8];
+                socket.read_exact(&mut b).ok()?;
+                u64::from_be_bytes(b) as usize
+            }
+            n => n as usize,
+        };
+        let mut body = vec![0u8; len];
+        socket.read_exact(&mut body).ok()?;
+        serde_json::from_slice(&body).ok()
+    }
+
+    #[test]
+    fn cdp_pdf_ua_tagging_network_performance_and_console_polish() {
+        let _guard = lock(&TEST_LOCK);
+        let address = server_address();
+        let mut resources = ResourceBundle::default();
+        resources
+            .insert(
+                "/index.html",
+                "text/html; charset=utf-8",
+                br#"<!doctype html><html><head><title>CDP Wave 25 Obs</title>
+                <style>
+                    @page { size: 4in 5in; margin: 0.25in; }
+                    .p2 { break-before: page; }
+                </style></head><body>
+                <main>
+                    <h1>Main Heading</h1>
+                    <p>Intro paragraph for PDF/UA.</p>
+                    <img src="/diagram.png" alt="Architecture diagram">
+                    <div class="p2"><h2>Sub Heading</h2><p>Page two details.</p></div>
+                </main>
+                </body></html>"#
+                    .to_vec(),
+            )
+            .expect("insert index");
+        resources
+            .insert("/api/status", "application/json", b"{\"ok\":true}".to_vec())
+            .expect("insert api");
+        let worker = spawn_live_page_with_resources(resources);
+
+        let (_, list) = exchange(
+            address,
+            "GET /json/list HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        );
+        let body: Vec<Json> = serde_json::from_str(list.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let target_id = body
+            .iter()
+            .find(|entry| entry["title"] == "CDP Wave 25 Obs")
+            .expect("wave 25 page listed")["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let (mut socket, accepted) = exchange(address, &handshake(&target_id, ""));
+        assert!(accepted.starts_with("HTTP/1.1 101"), "{accepted}");
+
+        let call = |socket: &mut TcpStream, id: u64, method: &str, params: Json| -> Json {
+            send(
+                socket,
+                &json!({ "id": id, "method": method, "params": params }).to_string(),
+            );
+            recv_reply(socket, id, None)
+        };
+
+        assert_cdp_pdf_ua_and_outlines(&mut socket, &call);
+        assert_cdp_network_performance_and_console_polish(&mut socket, &call);
 
         drop(socket);
         worker.shutdown();
