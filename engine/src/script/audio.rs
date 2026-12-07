@@ -1192,6 +1192,7 @@ impl WorkletHost {
 pub(super) struct AudioState {
     device: Option<Rc<dyn AudioDevice>>,
     waker: Option<Waker>,
+    muted: bool,
     objects: HashMap<u32, AudioObject>,
     decodes: Vec<Decoding>,
     next_decode: u64,
@@ -1772,6 +1773,26 @@ impl AudioState {
             .and_then(|device| device.open(rate, render.clone()).ok())
             .unwrap_or_else(|| Box::new(Clock::start(rate.unwrap_or(48_000), render.clone())))
     }
+
+    pub(super) fn set_host_muted(&mut self, muted: bool) {
+        self.muted = muted;
+        for object in self.objects.values() {
+            if let AudioObject::Context(ctx) = object {
+                ctx.render.set_muted(muted);
+            }
+        }
+    }
+
+    pub(super) fn is_playing_audio(&self) -> bool {
+        self.objects.values().any(|object| {
+            matches!(
+                object,
+                AudioObject::Context(ctx)
+                    if ctx.state == "running"
+                        && (!ctx.playing.is_empty() || ctx.worklet_host.is_some())
+            )
+        })
+    }
 }
 
 fn parse_biquad_type(name: &str) -> Option<BiquadFilterType> {
@@ -2307,6 +2328,7 @@ impl ScriptRuntime {
         let worklet = self.new_audio_object(AudioClass::Worklet, AudioObject::Worklet(id));
         let render = AudioRender::default();
         render.set_waker(self.audio.waker.clone());
+        render.set_muted(self.audio.muted);
         let output = self.audio.open(rate.map(|rate| rate as u32), &render);
         let actual_rate = output.sample_rate();
         render.set_sample_rate(actual_rate);

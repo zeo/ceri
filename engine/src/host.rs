@@ -646,6 +646,18 @@ pub enum EngineWorkerEvent {
         can_forward: bool,
         scroll: (f32, f32),
     },
+    Console {
+        level: String,
+        message: String,
+    },
+    Metrics {
+        id: u64,
+        json: String,
+    },
+    DomTree {
+        id: u64,
+        json: String,
+    },
     // a live worker's page changed on its own and has a new frame to render
     Invalidated,
     // a live worker's own clock failed
@@ -676,6 +688,19 @@ pub(crate) enum EngineWorkerCommand {
     SetScroll {
         x: f32,
         y: f32,
+    },
+    SetZoom {
+        zoom: f32,
+    },
+    SetMuted {
+        muted: bool,
+    },
+    QueryMetrics {
+        request_id: u64,
+    },
+    QueryDom {
+        request_id: u64,
+        max_depth: usize,
     },
     Input {
         request_id: u64,
@@ -913,6 +938,33 @@ impl EngineWorker {
         Ok(request_id)
     }
 
+    pub fn set_zoom(&mut self, zoom: f32) -> Result<u64, String> {
+        let request_id = self.next_request();
+        self.queue(EngineWorkerCommand::SetZoom { zoom })?;
+        Ok(request_id)
+    }
+
+    pub fn set_muted(&mut self, muted: bool) -> Result<u64, String> {
+        let request_id = self.next_request();
+        self.queue(EngineWorkerCommand::SetMuted { muted })?;
+        Ok(request_id)
+    }
+
+    pub fn query_metrics(&mut self) -> Result<u64, String> {
+        let request_id = self.next_request();
+        self.queue(EngineWorkerCommand::QueryMetrics { request_id })?;
+        Ok(request_id)
+    }
+
+    pub fn query_dom(&mut self, max_depth: usize) -> Result<u64, String> {
+        let request_id = self.next_request();
+        self.queue(EngineWorkerCommand::QueryDom {
+            request_id,
+            max_depth,
+        })?;
+        Ok(request_id)
+    }
+
     pub fn input(&mut self, event: InputEvent) -> Result<u64, String> {
         let request_id = self.next_request();
         self.queue(EngineWorkerCommand::Input { request_id, event })?;
@@ -1057,6 +1109,16 @@ fn run_engine_worker(
             && events.send(nav_event).is_err()
         {
             break;
+        }
+        if host.browser.is_web_mode() {
+            for (level, message) in host.browser.take_console_logs() {
+                if events
+                    .send(EngineWorkerEvent::Console { level, message })
+                    .is_err()
+                {
+                    return;
+                }
+            }
         }
     }
 }
@@ -1251,6 +1313,16 @@ fn run_live_engine_worker(
         if let Some(nav_event) = nav.changed(&host, is_nav_cmd)
             && !send(nav_event)
         {
+            break;
+        }
+        let mut console_broken = false;
+        for (level, message) in host.browser.take_console_logs() {
+            if !send(EngineWorkerEvent::Console { level, message }) {
+                console_broken = true;
+                break;
+            }
+        }
+        if console_broken {
             break;
         }
         if host.is_dirty() && !announced && last_frame.is_none_or(|at| at.elapsed() >= frame) {
@@ -1475,6 +1547,25 @@ fn answer(
             host.set_scroll(x, y);
             return None;
         }
+        EngineWorkerCommand::SetZoom { zoom } => {
+            host.set_zoom(zoom);
+            return None;
+        }
+        EngineWorkerCommand::SetMuted { muted } => {
+            host.set_muted(muted);
+            return None;
+        }
+        EngineWorkerCommand::QueryMetrics { request_id } => EngineWorkerEvent::Metrics {
+            id: request_id,
+            json: host.frame_metrics_json(),
+        },
+        EngineWorkerCommand::QueryDom {
+            request_id,
+            max_depth,
+        } => EngineWorkerEvent::DomTree {
+            id: request_id,
+            json: host.dom_tree_json(max_depth),
+        },
         EngineWorkerCommand::Input { request_id, event } => EngineWorkerEvent::Input {
             request_id,
             result: host.input(event),
@@ -1706,6 +1797,23 @@ impl EngineHost {
         self.smooth_scroll = None;
         self.browser.set_document_scroll_offset(x, y);
         self.dirty = true;
+    }
+
+    pub fn set_zoom(&mut self, zoom: f32) {
+        self.browser.set_zoom(zoom);
+        self.dirty = true;
+    }
+
+    pub fn set_muted(&mut self, muted: bool) {
+        self.browser.set_muted(muted);
+    }
+
+    pub fn frame_metrics_json(&self) -> String {
+        self.browser.frame_metrics_json()
+    }
+
+    pub fn dom_tree_json(&self, max_depth: usize) -> String {
+        self.browser.dom_tree_json(max_depth)
     }
 
     fn count_press(&mut self, x: f32, y: f32) -> u32 {
@@ -6098,6 +6206,72 @@ mod tests {
                 let px = &frame.canvas.rgba_pixels()[(5 * stride + 5) * 4..][..4];
                 assert_eq!(px, &[17, 34, 51, 255]);
                 break;
+            }
+        }
+        worker.shutdown();
+    }
+
+    #[test]
+    fn worker_wave1_zoom_muted_console_metrics_and_dom_tree() {
+        struct Wave1Site;
+        impl ResourceProvider for Wave1Site {
+            fn provide(&self, _url: &AppUrl) -> Result<Option<Resource>, NavigationError> {
+                let html = r#"<!doctype html><html><head><title>W1</title></head>
+                    <body style="margin:0;background:#224466;"><section id="app"><p>ok</p></section>
+                    <script>console.warn('worker-warn');</script></body></html>"#;
+                Ok(Some(Resource::new("text/html", html.as_bytes().to_vec())))
+            }
+        }
+
+        let mut worker = EngineWorker::spawn(
+            Size {
+                width: 120.0,
+                height: 80.0,
+            },
+            || {
+                Ok(Browser::with_resource_provider(ResourceBundle::default(), Rc::new(Wave1Site))
+                    .with_web_mode(true))
+            },
+        )
+        .expect("spawn wave1 worker");
+
+        worker.navigate("https://w1.test/").expect("nav");
+        worker.set_muted(true).expect("mute");
+        worker.set_zoom(1.5).expect("zoom");
+        let render_id = worker.render().expect("render");
+        let metrics_id = worker.query_metrics().expect("metrics");
+        let dom_id = worker.query_dom(4).expect("dom");
+
+        let mut saw_console = false;
+        let mut saw_metrics = false;
+        let mut saw_dom = false;
+        let mut saw_frame = false;
+        while !(saw_console && saw_metrics && saw_dom && saw_frame) {
+            match worker.wait().expect("event") {
+                EngineWorkerEvent::Console { level, message } => {
+                    if level == "warn" && message.contains("worker-warn") {
+                        saw_console = true;
+                    }
+                }
+                EngineWorkerEvent::Frame {
+                    request_id,
+                    result: Ok(Some(frame)),
+                } if request_id == render_id => {
+                    assert_eq!(frame.canvas.width(), 120);
+                    assert_eq!(frame.canvas.height(), 80);
+                    saw_frame = true;
+                }
+                EngineWorkerEvent::Metrics { id, json } if id == metrics_id => {
+                    let parsed: serde_json::Value = serde_json::from_str(&json).expect("metrics");
+                    assert_eq!(parsed["zoom"].as_f64(), Some(1.5));
+                    assert!(parsed["frameCount"].as_u64().unwrap_or(0) >= 1);
+                    saw_metrics = true;
+                }
+                EngineWorkerEvent::DomTree { id, json } if id == dom_id => {
+                    assert!(json.contains("\"section\""));
+                    saw_dom = true;
+                }
+                _ => {}
             }
         }
         worker.shutdown();

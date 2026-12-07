@@ -198,6 +198,7 @@ impl Browser {
         x: f32,
         y: f32,
     ) -> Result<Option<NodeId>, NavigationError> {
+        let (x, y) = self.unzoom_point(x, y);
         let node = self.layout(viewport)?.hit_test(x, y);
         let Some(page) = &self.page else {
             return Ok(None);

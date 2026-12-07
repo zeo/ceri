@@ -1282,6 +1282,8 @@ pub struct ScriptRuntime {
     // the OffscreenCanvas objects standing in front of canvas elements no document holds
     offscreen_canvases: HashMap<NodeId, object::ObjectWeak>,
     logs: Vec<String>,
+    console_entries: VecDeque<(String, String)>,
+    host_muted: bool,
     clock: u64,
     next_task_id: u64,
     tasks: Vec<ScheduledTask>,
@@ -2587,6 +2589,8 @@ impl ScriptRuntime {
             webgpu_contexts: HashMap::default(),
             offscreen_canvases: HashMap::default(),
             logs: Vec::new(),
+            console_entries: VecDeque::new(),
+            host_muted: false,
             clock: 0,
             next_task_id: 1,
             tasks: Vec::new(),
@@ -4519,8 +4523,37 @@ impl ScriptRuntime {
         &self.logs
     }
 
+    pub(crate) fn push_console_entry(&mut self, level: &str, message: String) {
+        const MAX_CONSOLE_ENTRIES: usize = 512;
+        if self.console_entries.len() >= MAX_CONSOLE_ENTRIES {
+            self.console_entries.pop_front();
+        }
+        self.console_entries.push_back((level.to_string(), message));
+    }
+
+    pub(crate) fn take_console_entries(&mut self) -> Vec<(String, String)> {
+        self.console_entries.drain(..).collect()
+    }
+
+    pub(crate) fn set_host_muted(&mut self, muted: bool) {
+        self.host_muted = muted;
+        self.audio.set_host_muted(muted);
+        self.sync_media_mute();
+    }
+
+    pub(crate) fn is_playing_audio(&self) -> bool {
+        self.media_has_active_audio() || self.audio.is_playing_audio()
+    }
+
     pub(crate) fn report(&mut self, message: impl Into<String>) {
-        self.push_log(message.into());
+        let text = message.into();
+        let level = if text.starts_with("dropped CSS rule:") {
+            "warn"
+        } else {
+            "error"
+        };
+        self.push_console_entry(level, text.clone());
+        self.push_log(text);
     }
 
     pub(crate) fn content_security_policy(&self) -> Rc<Policies> {
@@ -19255,6 +19288,8 @@ impl ScriptRuntime {
             webgpu_contexts: _,
             offscreen_canvases: _,
             logs: _,
+            console_entries: _,
+            host_muted: _,
             clock: _,
             next_task_id: _,
             tasks: _,

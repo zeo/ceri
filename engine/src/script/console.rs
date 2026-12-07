@@ -387,18 +387,29 @@ impl ScriptRuntime {
         match method {
             M::Log | M::Info | M::Debug | M::Warn | M::Error | M::Dir | M::Dirxml => {
                 let text = self.console_text(&arguments);
+                let level = match method {
+                    M::Warn => "warn",
+                    M::Error => "error",
+                    M::Info => "info",
+                    M::Debug => "debug",
+                    _ => "log",
+                };
+                self.push_console_entry(level, text.clone());
                 self.console_write(text);
             }
             M::Trace => {
                 let text = self.console_text(&arguments);
-                self.console_write(if text.is_empty() {
+                let line = if text.is_empty() {
                     "Trace".to_string()
                 } else {
                     format!("Trace: {text}")
-                });
+                };
+                self.push_console_entry("log", line.clone());
+                self.console_write(line);
             }
             M::Table => {
                 let text = self.console_text(&arguments);
+                self.push_console_entry("log", text.clone());
                 self.console_write(text);
             }
             M::Group | M::GroupCollapsed => {
@@ -462,11 +473,13 @@ impl ScriptRuntime {
                     };
                     self.console_record("assert", rest);
                     let text = self.console_text(&arguments[arguments.len().min(1)..]);
-                    self.console_write(if text.is_empty() {
+                    let line = if text.is_empty() {
                         "Assertion failed".to_string()
                     } else {
                         format!("Assertion failed: {text}")
-                    });
+                    };
+                    self.push_console_entry("error", line.clone());
+                    self.console_write(line);
                 }
             }
             M::Clear => self.console_depth = 0,
@@ -488,6 +501,8 @@ impl ScriptRuntime {
             let _ = sender.try_send(WorkerEvent::Error(message));
         }
         self.exception_record(value, frames);
-        self.push_log(format!("Uncaught {text}"));
+        let line = format!("Uncaught {text}");
+        self.push_console_entry("error", line.clone());
+        self.push_log(line);
     }
 }

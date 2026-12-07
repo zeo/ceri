@@ -87,6 +87,8 @@ pub(super) struct Parser<'a> {
     labels: Vec<Name>,
     // the context of the first call of a name eval in the function being parsed
     eval_context: Option<EvalContext>,
+    // incremented whenever tokens/lexer are truncated and rescanned in place
+    rescan_count: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -279,6 +281,7 @@ impl<'a> Parser<'a> {
             context: Context::default(),
             labels: Vec::new(),
             eval_context: None,
+            rescan_count: 0,
         }
     }
 
@@ -291,6 +294,7 @@ impl<'a> Parser<'a> {
             context: Context::default(),
             labels: Vec::new(),
             eval_context: None,
+            rescan_count: 0,
         }
     }
 
@@ -1941,8 +1945,12 @@ impl<'a> Parser<'a> {
                 _ => return Ok(None),
             }
         }
+        self.fill(0)?;
         let saved_position = self.position;
+        let saved_head = self.tokens[saved_position].clone();
+        let saved_previous_end = self.previous_end;
         let saved_context = self.context;
+        let saved_rescans = self.rescan_count;
         // an eval called in the parameters belongs to the arrow they turn out to open
         let outer_eval = self.eval_context.take();
         if is_async {
@@ -1958,7 +1966,13 @@ impl<'a> Parser<'a> {
         };
         self.context = saved_context;
         if !arrow_follows {
+            if self.rescan_count != saved_rescans {
+                self.tokens.truncate(saved_position);
+                self.tokens.push(saved_head.clone());
+                self.lexer.set_position(saved_head.end);
+            }
             self.position = saved_position;
+            self.previous_end = saved_previous_end;
             self.eval_context = outer_eval;
             return Ok(None);
         }
@@ -2585,6 +2599,7 @@ impl<'a> Parser<'a> {
             }
             // the brace continues the template, so it is rescanned as template text
             let start = self.peek()?.start;
+            self.rescan_count += 1;
             self.tokens.truncate(self.position);
             token = self.lexer.rescan_template_continuation(start)?;
             self.previous_end = token.end;
@@ -2693,6 +2708,7 @@ impl<'a> Parser<'a> {
                 })
             }
             PrimaryHead::RegexRescan => {
+                self.rescan_count += 1;
                 self.tokens.truncate(self.position);
                 let regex = self.lexer.rescan_regex(token_start)?;
                 self.tokens.push(Token {
@@ -4630,5 +4646,9 @@ mod tests {
         fails("let\nlet;");
         fails("const\nlet = 1;");
         assert!(parse_script("a: function f() {}").is_ok());
+        // parenthesized assignment with template literals must rewind rescans when not an arrow
+        assert!(parse_script("({ a } = (r = new ec({ name: `${t.name}#start`, k: 1 })));").is_ok());
+        assert!(parse_script("(b = pma(`/goto?url=${b}`, a, 'x'));").is_ok());
+        assert!(parse_script("async(a = `x${b}y`);").is_ok());
     }
 }

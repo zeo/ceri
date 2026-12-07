@@ -1143,7 +1143,14 @@ pub struct Browser {
     // the window shows the desktop wherever the page paints nothing
     see_through: bool,
     web_mode: bool,
+    zoom: f32,
+    muted: bool,
     user_stylesheet: Option<String>,
+    console_logs: std::collections::VecDeque<(String, String)>,
+    last_script_ms: Cell<f64>,
+    last_layout_ms: Cell<f64>,
+    last_paint_ms: Cell<f64>,
+    frame_count: Cell<u64>,
     last_navigation_failure: Option<NavigationFailure>,
     page: Option<Page>,
     current_url: Option<AppUrl>,
@@ -1503,6 +1510,7 @@ impl Browser {
         runtime.set_clipboard_provider(self.clipboard_provider.clone());
         runtime.set_script_dialogs(self.script_dialogs.clone());
         runtime.set_audio(self.audio_device.clone(), self.waker.clone());
+        runtime.set_host_muted(self.muted);
         runtime.set_media_decoder(self.media_decoder.clone(), self.waker.clone());
         runtime.set_socket_waker(self.waker.clone());
         if attach_bridge && !self.web_mode && let Some(bridge) = &self.host_bridge {
@@ -1514,7 +1522,7 @@ impl Browser {
         if let Some(locale) = &self.locale {
             runtime.set_locale(locale.clone());
         }
-        runtime.set_viewport_metrics(self.viewport);
+        runtime.set_viewport_metrics(self.effective_viewport_metrics());
         runtime.set_frame_interval(self.frame_interval);
         if start_hidden {
             runtime.start_hidden(!self.visible);
@@ -1537,9 +1545,22 @@ impl Browser {
         ))
     }
 
+    fn flush_console_logs(&mut self) {
+        const MAX_CONSOLE_ENTRIES: usize = 512;
+        if let Some(page) = self.page.as_mut() {
+            for entry in page.runtime.take_console_entries() {
+                if self.console_logs.len() >= MAX_CONSOLE_ENTRIES {
+                    self.console_logs.pop_front();
+                }
+                self.console_logs.push_back(entry);
+            }
+        }
+    }
+
     // lets the page go and the cycles its script made with it
     #[cfg_attr(debug_assertions, inline(never))]
     fn drop_page(&mut self) {
+        self.flush_console_logs();
         self.motion_read = None;
         self.motion_since = 0;
         self.motion_nodes.clear();
@@ -1571,7 +1592,14 @@ impl Browser {
             display: None,
             see_through: false,
             web_mode: false,
+            zoom: 1.0,
+            muted: false,
             user_stylesheet: None,
+            console_logs: std::collections::VecDeque::new(),
+            last_script_ms: Cell::new(0.0),
+            last_layout_ms: Cell::new(0.0),
+            last_paint_ms: Cell::new(0.0),
+            frame_count: Cell::new(0),
             last_navigation_failure: None,
             page: None,
             current_url: None,
@@ -1778,10 +1806,119 @@ impl Browser {
                 1.0
             },
         };
+        let metrics = self.effective_viewport_metrics();
         if let Some(page) = self.page.as_mut() {
-            page.runtime.set_viewport_metrics(self.viewport);
+            page.runtime.set_viewport_metrics(metrics);
         }
         self.evaluate_media_queries();
+    }
+
+    pub fn zoom(&self) -> f32 {
+        self.zoom
+    }
+
+    pub fn set_zoom(&mut self, zoom: f32) {
+        if !zoom.is_finite() {
+            return;
+        }
+        let zoom = zoom.clamp(0.25, 5.0);
+        if (self.zoom - zoom).abs() < 1e-4 {
+            return;
+        }
+        self.zoom = zoom;
+        self.layout_cache.borrow_mut().take();
+        self.painted.borrow_mut().take();
+        self.motion_read = None;
+        let metrics = self.effective_viewport_metrics();
+        if let Some(page) = self.page.as_mut() {
+            page.runtime.set_viewport_metrics(metrics);
+        }
+        self.evaluate_media_queries();
+    }
+
+    fn effective_viewport(&self, viewport: Size) -> Size {
+        if (self.zoom - 1.0).abs() < 1e-4 {
+            viewport
+        } else {
+            Size {
+                width: (viewport.width / self.zoom).max(1.0),
+                height: (viewport.height / self.zoom).max(1.0),
+            }
+        }
+    }
+
+    fn effective_dpr(&self, device_pixel_ratio: f32) -> f32 {
+        device_pixel_ratio * self.zoom
+    }
+
+    fn effective_viewport_metrics(&self) -> ViewportMetrics {
+        if (self.zoom - 1.0).abs() < 1e-4 {
+            self.viewport
+        } else {
+            ViewportMetrics {
+                width: (self.viewport.width / self.zoom).max(1.0),
+                height: (self.viewport.height / self.zoom).max(1.0),
+                device_pixel_ratio: self.viewport.device_pixel_ratio * self.zoom,
+            }
+        }
+    }
+
+    fn unzoom_point(&self, x: f32, y: f32) -> (f32, f32) {
+        if (self.zoom - 1.0).abs() < 1e-4 {
+            (x, y)
+        } else {
+            (x / self.zoom, y / self.zoom)
+        }
+    }
+
+    pub fn set_muted(&mut self, muted: bool) {
+        self.muted = muted;
+        if let Some(page) = self.page.as_mut() {
+            page.runtime.set_host_muted(muted);
+        }
+    }
+
+    pub fn is_playing_audio(&self) -> bool {
+        self.page
+            .as_ref()
+            .is_some_and(|page| page.runtime.is_playing_audio())
+    }
+
+    pub fn take_console_logs(&mut self) -> Vec<(String, String)> {
+        self.flush_console_logs();
+        self.console_logs.drain(..).collect()
+    }
+
+    pub fn frame_metrics_json(&self) -> String {
+        let element_count = self.page.as_ref().map_or(0usize, |page| {
+            let document = page.document.borrow();
+            document
+                .descendants(document.root())
+                .filter(|&id| document.is_element(id))
+                .count()
+        });
+        serde_json::json!({
+            "scriptMs": self.last_script_ms.get(),
+            "layoutMs": self.last_layout_ms.get(),
+            "paintMs": self.last_paint_ms.get(),
+            "elementCount": element_count,
+            "frameCount": self.frame_count.get(),
+            "zoom": self.zoom,
+        })
+        .to_string()
+    }
+
+    pub fn dom_tree_json(&self, max_depth: usize) -> String {
+        let Some(page) = self.page.as_ref() else {
+            return "null".to_string();
+        };
+        let document = page.document.borrow();
+        let root = document.document_element().unwrap_or_else(|| document.root());
+        let mut budget = 1500usize;
+        match dom_node_json(&document, root, 0, max_depth, &mut budget) {
+            Some(tree) => tree.to_string(),
+            None => "null".to_string(),
+        }
     }
 
     // paces animation frames and the frames of anything in motion by the display's refresh
@@ -2176,6 +2313,7 @@ impl Browser {
         if inspecting {
             self.announce_document(&url, &mut runtime);
         }
+        let script_started = std::time::Instant::now();
         self.execute_scripts(&url, html, &script_sources, &policies, &mut runtime);
         if let Err(error) = runtime.apply_autofocus() {
             let error = NavigationError::Script(error.to_string());
@@ -2184,6 +2322,8 @@ impl Browser {
             self.commit_new_document(url, commit);
             return Ok(NavigationStatus::ErrorPage { status });
         }
+        self.last_script_ms
+            .set(script_started.elapsed().as_secs_f64() * 1000.0);
         self.persist_storage()?;
 
         let applied_user_stylesheet = RefCell::new(self.user_stylesheet.as_ref().map(|css| {
@@ -2254,6 +2394,7 @@ impl Browser {
     }
 
     pub fn evaluate_script(&mut self, source: &str) -> Result<String, String> {
+        let started = std::time::Instant::now();
         let output = {
             let page = self
                 .page
@@ -2263,6 +2404,8 @@ impl Browser {
                 .evaluate_script(source)
                 .map_err(|error| error.to_string())?
         };
+        self.last_script_ms
+            .set(started.elapsed().as_secs_f64() * 1000.0);
         self.process_pending_navigation()
             .map_err(|error| error.to_string())?;
         Ok(output)
@@ -2347,6 +2490,7 @@ impl Browser {
     // records which animatable values changed, so layout can blend from the old ones
     pub fn sample_transitions(&mut self, viewport: Size) -> Result<bool, NavigationError> {
         let _profile = crate::profile::scope("frame: motion");
+        let viewport = self.effective_viewport(viewport);
         let Some(page) = self.page.as_ref() else {
             return Ok(false);
         };
@@ -2851,6 +2995,7 @@ impl Browser {
         y: f32,
         count: u32,
     ) -> Result<bool, NavigationError> {
+        let (x, y) = self.unzoom_point(x, y);
         let hit = self.layout(viewport)?.hit_test(x, y);
         let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
         let Some(node) = page.runtime.click_target(hit) else {
@@ -2884,6 +3029,7 @@ impl Browser {
         delta_x: f32,
         delta_y: f32,
     ) -> Result<(bool, bool), NavigationError> {
+        let (x, y) = self.unzoom_point(x, y);
         let delta_x = if delta_x.is_finite() { delta_x } else { 0.0 };
         let delta_y = if delta_y.is_finite() { delta_y } else { 0.0 };
         let hit = self.layout(viewport)?.hit_test(x, y);
@@ -2910,6 +3056,7 @@ impl Browser {
         delta_x: f32,
         delta_y: f32,
     ) -> Result<bool, NavigationError> {
+        let (x, y) = self.unzoom_point(x, y);
         let Some(target) = self.layout(viewport)?.scroll_target_at(x, y) else {
             return Ok(false);
         };
@@ -2947,7 +3094,11 @@ impl Browser {
 
     // returns the scrollbar thumb drag state under a pointer press
     pub fn thumb_at(&self, viewport: Size, x: f32, y: f32) -> Option<ThumbDrag> {
-        let _fonts = crate::font::use_fonts(self.fonts.clone(), self.viewport.device_pixel_ratio);
+        let (x, y) = self.unzoom_point(x, y);
+        let _fonts = crate::font::use_fonts(
+            self.fonts.clone(),
+            self.effective_dpr(self.viewport.device_pixel_ratio),
+        );
         self.layout(viewport).ok()?.thumb_drag_at(x, y)
     }
 
@@ -2957,7 +3108,12 @@ impl Browser {
         let Some(page) = self.page.as_ref() else {
             return false;
         };
-        let _fonts = crate::font::use_fonts(self.fonts.clone(), self.viewport.device_pixel_ratio);
+        let (x, y) = self.unzoom_point(x, y);
+        let eff_viewport = self.effective_viewport(viewport);
+        let _fonts = crate::font::use_fonts(
+            self.fonts.clone(),
+            self.effective_dpr(self.viewport.device_pixel_ratio),
+        );
         let Some(node) = self
             .layout(viewport)
             .ok()
@@ -2973,8 +3129,8 @@ impl Browser {
             return false;
         };
         let mut state = page.runtime.style_state(self.hovered_node);
-        state.viewport_width = viewport.width;
-        state.viewport_height = viewport.height;
+        state.viewport_width = eff_viewport.width;
+        state.viewport_height = eff_viewport.height;
         state.color_scheme = self.preferences.color_scheme;
         state.reduced_motion = self.preferences.reduced_motion;
         state.forced_colors = self.preferences.forced_colors;
@@ -2988,7 +3144,11 @@ impl Browser {
     // default an image or a link is
     pub fn drag_source_at(&self, viewport: Size, x: f32, y: f32) -> Option<NodeId> {
         let page = self.page.as_ref()?;
-        let _fonts = crate::font::use_fonts(self.fonts.clone(), self.viewport.device_pixel_ratio);
+        let (x, y) = self.unzoom_point(x, y);
+        let _fonts = crate::font::use_fonts(
+            self.fonts.clone(),
+            self.effective_dpr(self.viewport.device_pixel_ratio),
+        );
         let node = self.layout(viewport).ok()?.hit_test(x, y)?;
         let document = page.document.borrow();
         std::iter::once(node)
@@ -3011,6 +3171,7 @@ impl Browser {
 
     // dragstart reports where the press began, as Blink fires it with the press event
     pub fn start_drag(&mut self, source: NodeId, x: f32, y: f32) -> Result<bool, NavigationError> {
+        let (x, y) = self.unzoom_point(x, y);
         let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
         page.runtime.set_pointer_position(x, y);
         let handled = page
@@ -3027,6 +3188,7 @@ impl Browser {
         x: f32,
         y: f32,
     ) -> Result<bool, NavigationError> {
+        let (x, y) = self.unzoom_point(x, y);
         // the thumb keeps the pointer's offset inside it from the press, so it
         // does not jump to center under the pointer
         let travel = (if drag.vertical {
@@ -3103,10 +3265,13 @@ impl Browser {
         x: f32,
         y: f32,
     ) -> Result<Option<RangeDrag>, NavigationError> {
+        let (ux, uy) = self.unzoom_point(x, y);
         let drag = {
-            let _fonts =
-                crate::font::use_fonts(self.fonts.clone(), self.viewport.device_pixel_ratio);
-            self.layout(viewport)?.range_drag_at(x, y)
+            let _fonts = crate::font::use_fonts(
+                self.fonts.clone(),
+                self.effective_dpr(self.viewport.device_pixel_ratio),
+            );
+            self.layout(viewport)?.range_drag_at(ux, uy)
         };
         let Some(mut drag) = drag else {
             return Ok(None);
@@ -3118,6 +3283,7 @@ impl Browser {
     }
 
     pub(crate) fn drag_range(&mut self, drag: &RangeDrag, x: f32) -> Result<bool, NavigationError> {
+        let (x, _) = self.unzoom_point(x, 0.0);
         let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
         let changed = page
             .runtime
@@ -3145,9 +3311,12 @@ impl Browser {
         y: f32,
         extend: bool,
     ) -> Result<bool, NavigationError> {
+        let (x, y) = self.unzoom_point(x, y);
         let layout = {
-            let _fonts =
-                crate::font::use_fonts(self.fonts.clone(), self.viewport.device_pixel_ratio);
+            let _fonts = crate::font::use_fonts(
+                self.fonts.clone(),
+                self.effective_dpr(self.viewport.device_pixel_ratio),
+            );
             self.layout(viewport)?
         };
         if !extend {
@@ -3207,9 +3376,12 @@ impl Browser {
         y: f32,
         clicks: u32,
     ) -> Result<bool, NavigationError> {
+        let (x, y) = self.unzoom_point(x, y);
         let layout = {
-            let _fonts =
-                crate::font::use_fonts(self.fonts.clone(), self.viewport.device_pixel_ratio);
+            let _fonts = crate::font::use_fonts(
+                self.fonts.clone(),
+                self.effective_dpr(self.viewport.device_pixel_ratio),
+            );
             self.layout(viewport)?
         };
         let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
@@ -3263,8 +3435,10 @@ impl Browser {
             return Ok(String::new());
         };
         let layout = {
-            let _fonts =
-                crate::font::use_fonts(self.fonts.clone(), self.viewport.device_pixel_ratio);
+            let _fonts = crate::font::use_fonts(
+                self.fonts.clone(),
+                self.effective_dpr(self.viewport.device_pixel_ratio),
+            );
             self.layout(viewport)?
         };
         let document = page.document.borrow();
@@ -3379,6 +3553,7 @@ impl Browser {
         x: f32,
         y: f32,
     ) -> Result<Option<NodeId>, NavigationError> {
+        let (x, y) = self.unzoom_point(x, y);
         let hit = self.layout(viewport)?.hit_test(x, y);
         let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
         let target = page.runtime.pointer_target(hit).map_err(script_error)?;
@@ -3523,6 +3698,8 @@ impl Browser {
         y: f32,
         event: &str,
     ) -> Result<bool, NavigationError> {
+        let started = std::time::Instant::now();
+        let (x, y) = self.unzoom_point(x, y);
         let layout = self.layout(viewport)?;
         let node = layout.hit_test(x, y);
         let moved_cursor = (event == "pointermove").then(|| layout.cursor_at(x, y));
@@ -3591,6 +3768,8 @@ impl Browser {
                 .map_err(|error| NavigationError::Script(error.to_string()))?;
             focused || dispatched
         };
+        self.last_script_ms
+            .set(started.elapsed().as_secs_f64() * 1000.0);
         if self.process_pending_navigation()?.is_some() {
             Ok(true)
         } else {
@@ -3767,10 +3946,10 @@ impl Browser {
         }
         let max_w = viewport.width.max(1.0);
         let max_h = viewport.height.max(1.0);
-        let x = rect.x.clamp(0.0, (max_w - 1.0).max(0.0));
-        let y = rect.y.clamp(0.0, (max_h - 1.0).max(0.0));
-        let w = rect.width.clamp(1.0, (max_w - x).max(1.0));
-        let h = rect.height.clamp(1.0, (max_h - y).max(1.0));
+        let x = (rect.x * self.zoom).clamp(0.0, (max_w - 1.0).max(0.0));
+        let y = (rect.y * self.zoom).clamp(0.0, (max_h - 1.0).max(0.0));
+        let w = (rect.width * self.zoom).clamp(1.0, (max_w - x).max(1.0));
+        let h = (rect.height * self.zoom).clamp(1.0, (max_h - y).max(1.0));
         Some([x, y, w, h])
     }
 
@@ -3817,6 +3996,7 @@ impl Browser {
     }
 
     pub fn advance_time(&mut self, milliseconds: u64) -> Result<usize, NavigationError> {
+        let started = std::time::Instant::now();
         let executed = {
             let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
             let executed = page
@@ -3826,11 +4006,14 @@ impl Browser {
             page.runtime.report_refusals();
             executed
         };
+        self.last_script_ms
+            .set(started.elapsed().as_secs_f64() * 1000.0);
         self.process_pending_navigation()?;
         Ok(executed)
     }
 
     pub fn pump(&mut self) -> Result<usize, NavigationError> {
+        let started = std::time::Instant::now();
         let processed = {
             let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
             let processed = page
@@ -3840,6 +4023,8 @@ impl Browser {
             page.runtime.report_refusals();
             processed
         };
+        self.last_script_ms
+            .set(started.elapsed().as_secs_f64() * 1000.0);
         self.process_pending_navigation()?;
         Ok(processed)
     }
@@ -3882,7 +4067,19 @@ impl Browser {
 
     pub fn layout(&self, viewport: Size) -> Result<Rc<LayoutDocument>, NavigationError> {
         let _profile = crate::profile::scope("frame: layout");
+        let started = std::time::Instant::now();
+        let viewport = self.effective_viewport(viewport);
+        let (layout, cached) = self.layout_inner(viewport)?;
+        if !cached {
+            self.last_layout_ms
+                .set(started.elapsed().as_secs_f64() * 1000.0);
+        }
+        Ok(layout)
+    }
+
+    fn layout_inner(&self, viewport: Size) -> Result<(Rc<LayoutDocument>, bool), NavigationError> {
         let page = self.page.as_ref().ok_or(NavigationError::NoPage)?;
+        let eff_dpr = self.effective_dpr(self.viewport.device_pixel_ratio);
         let stylesheet = &self.stylesheet(page);
         let document = page.document.clone();
         let document = document.borrow();
@@ -3898,7 +4095,8 @@ impl Browser {
         style_state.clock = page.runtime.now();
         style_state.transitions = self.transitions.clone();
         style_state.animation_starts = self.animation_starts.clone();
-        let _fonts = crate::font::use_fonts(self.fonts.clone(), self.viewport.device_pixel_ratio);
+        let _fonts = crate::font::use_fonts(self.fonts.clone(), eff_dpr);
+        // found once per change to the document's elements, not walked for on every frame
         // found once per change to the document's elements, not walked for on every frame
         let lists = page.runtime.element_lists();
         if !lists[2].is_empty() || !lists[3].is_empty() || !lists[4].is_empty() {
@@ -3936,7 +4134,7 @@ impl Browser {
             ),
             stylesheet: SheetIdentity::of(stylesheet),
             viewport,
-            scale: self.viewport.device_pixel_ratio,
+            scale: eff_dpr,
             state: keyed_state,
             selections: page.runtime.prose_selections(),
         };
@@ -3944,7 +4142,7 @@ impl Browser {
             && cached.key == key
         {
             self.maybe_rest_layout_caches(style_state.clock);
-            return Ok(cached.layout.clone());
+            return Ok((cached.layout.clone(), true));
         }
         if let Some(cached) = self.layout_cache.borrow().as_ref() {
             cached.key.count_differences(&key);
@@ -3968,7 +4166,7 @@ impl Browser {
                 motion,
                 generation,
             });
-            return Ok(layout);
+            return Ok((layout, false));
         }
         // an animation that steps, or one waiting out its delay, shows the same values until the
         // time it said it next changes, so the last layout stands until then
@@ -3988,7 +4186,7 @@ impl Browser {
         });
         if let Some(layout) = unchanged_until_wake {
             self.maybe_rest_layout_caches(style_state.clock);
-            return Ok(layout);
+            return Ok((layout, true));
         }
         page.populate_custom_properties(&document, &mut style_state);
         let repainted = self.layout_cache.borrow().as_ref().and_then(|cached| {
@@ -4027,7 +4225,7 @@ impl Browser {
                 generation: next_generation(),
             });
             self.maybe_rest_layout_caches(style_state.clock);
-            return Ok(layout);
+            return Ok((layout, false));
         }
         // a script that read a box since the document last changed has made this layout already
         let sheet_id = SheetIdentity::of(stylesheet);
@@ -4112,7 +4310,7 @@ impl Browser {
             motion,
             generation: next_generation(),
         });
-        Ok(layout)
+        Ok((layout, false))
     }
 
     pub fn paint(&self, viewport: Size) -> Result<Arc<Canvas>, NavigationError> {
@@ -4186,6 +4384,8 @@ impl Browser {
     ) -> Result<(Arc<Canvas>, Vec<crate::paint::PlaneFrame>), NavigationError> {
         let _profile = crate::profile::scope("frame: paint");
         let layout = self.layout(viewport)?;
+        let started = std::time::Instant::now();
+        let device_pixel_ratio = self.effective_dpr(device_pixel_ratio);
         let mut canvases = self
             .page
             .as_ref()
@@ -4337,6 +4537,9 @@ impl Browser {
             Some(fills) => Arc::new(canvas.overlaid(fills)),
             None => canvas,
         };
+        self.last_paint_ms
+            .set(started.elapsed().as_secs_f64() * 1000.0);
+        self.frame_count.set(self.frame_count.get().saturating_add(1));
         Ok((canvas, shown))
     }
 
@@ -4464,6 +4667,7 @@ impl Browser {
     }
 
     fn activate_node(&mut self, node: NodeId) -> Result<bool, NavigationError> {
+        let started = std::time::Instant::now();
         let handled = {
             let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
             // a click the host makes for its user activates the page as a press would
@@ -4472,6 +4676,8 @@ impl Browser {
                 .click_node(node)
                 .map_err(|error| NavigationError::Script(error.to_string()))?
         };
+        self.last_script_ms
+            .set(started.elapsed().as_secs_f64() * 1000.0);
         if self.process_pending_navigation()?.is_some() {
             Ok(true)
         } else {
@@ -5787,6 +5993,73 @@ pub(crate) fn normalize_headers(
         normalized.insert(name, value);
     }
     Ok(normalized)
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn dom_node_json(
+    document: &Document,
+    node: NodeId,
+    depth: usize,
+    max_depth: usize,
+    budget: &mut usize,
+) -> Option<serde_json::Value> {
+    if *budget == 0 {
+        return None;
+    }
+    *budget -= 1;
+    if let Some(element) = document.element(node) {
+        let mut attrs = serde_json::Map::new();
+        for (name, value) in &element.attrs {
+            if attrs.len() >= 16 {
+                break;
+            }
+            attrs.insert(name.clone(), serde_json::Value::String(value.clone()));
+        }
+        let child_ids = document.children(node);
+        let mut obj = serde_json::Map::new();
+        obj.insert("id".to_string(), serde_json::json!(node.raw()));
+        obj.insert("tag".to_string(), serde_json::json!(element.name));
+        if !attrs.is_empty() {
+            obj.insert("attrs".to_string(), serde_json::Value::Object(attrs));
+        }
+        if depth < max_depth {
+            let mut children = Vec::new();
+            for &child in child_ids {
+                if *budget == 0 {
+                    break;
+                }
+                if let Some(child_json) =
+                    dom_node_json(document, child, depth + 1, max_depth, budget)
+                {
+                    children.push(child_json);
+                }
+            }
+            if !children.is_empty() {
+                obj.insert("children".to_string(), serde_json::Value::Array(children));
+            }
+        } else if !child_ids.is_empty() {
+            obj.insert("childCount".to_string(), serde_json::json!(child_ids.len()));
+        }
+        return Some(serde_json::Value::Object(obj));
+    }
+    if document.is_text(node)
+        && let Some(text) = document.text(node)
+    {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            let snippet = if trimmed.chars().count() > 120 {
+                let end = trimmed
+                    .char_indices()
+                    .nth(120)
+                    .map_or(trimmed.len(), |(idx, _)| idx);
+                format!("{}...", &trimmed[..end])
+            } else {
+                trimmed.to_string()
+            };
+            return Some(serde_json::json!({ "text": snippet }));
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -14307,5 +14580,256 @@ A</div>
         assert_eq!(browser.document_scroll_offset(), (0.0, 120.0));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn web_mode_zoom_scales_layout_and_keeps_canvas_dimensions() {
+        struct ZoomPage;
+        impl ResourceProvider for ZoomPage {
+            fn provide(&self, _url: &AppUrl) -> Result<Option<Resource>, NavigationError> {
+                let html = r#"<!doctype html><html><head><style>
+                    html, body { margin: 0; padding: 0; }
+                    #btn { display: block; width: 40px; height: 40px; background: #123456; }
+                </style></head><body>
+                    <button id="btn" onclick="window.__clicked = true;">go</button>
+                </body></html>"#;
+                Ok(Some(Resource::new("text/html", html.as_bytes().to_vec())))
+            }
+        }
+
+        let mut browser =
+            Browser::with_resource_provider(ResourceBundle::default(), Rc::new(ZoomPage))
+                .with_web_mode(true);
+        let viewport = Size {
+            width: 100.0,
+            height: 100.0,
+        };
+        browser.set_viewport(viewport, 1.0);
+        browser.navigate("https://zoom.test/").expect("load");
+        assert_eq!(browser.zoom(), 1.0);
+
+        browser.set_zoom(f32::NAN);
+        assert_eq!(browser.zoom(), 1.0);
+        browser.set_zoom(0.05);
+        assert_eq!(browser.zoom(), 0.25);
+        browser.set_zoom(9.0);
+        assert_eq!(browser.zoom(), 5.0);
+
+        browser.set_zoom(2.0);
+        assert_eq!(browser.zoom(), 2.0);
+        assert_eq!(browser.evaluate_script("window.innerWidth").as_deref(), Ok("50"));
+        assert_eq!(browser.evaluate_script("window.devicePixelRatio").as_deref(), Ok("2"));
+
+        let canvas = browser.paint(viewport).expect("paint at 2x zoom");
+        assert_eq!(canvas.width(), 100);
+        assert_eq!(canvas.height(), 100);
+
+        // 40px button at 2x zoom spans 80x80 physical CSS pixels; (60, 60) would miss at 1x
+        assert!(browser.click_at(viewport, 60.0, 60.0).expect("zoomed click"));
+        assert_eq!(
+            browser.evaluate_script("Boolean(window.__clicked)").as_deref(),
+            Ok("true")
+        );
+    }
+
+    #[test]
+    fn web_mode_console_logs_metrics_dom_tree_and_audio_mute() {
+        struct ConsolePage;
+        impl ResourceProvider for ConsolePage {
+            fn provide(&self, _url: &AppUrl) -> Result<Option<Resource>, NavigationError> {
+                let html = r#"<!doctype html><html><head><title>Log</title></head><body>
+                    <main id="root"><p class="lead">Hello world</p><details id="d" open><summary>S</summary></details></main>
+                    <script>
+                        console.log('boot', 1);
+                        console.warn('heads up');
+                        console.error('oops');
+                        if (!(document.getElementById('d') instanceof HTMLDetailsElement)) {
+                            console.error('missing HTMLDetailsElement');
+                        }
+                    </script>
+                </body></html>"#;
+                Ok(Some(Resource::new("text/html", html.as_bytes().to_vec())))
+            }
+        }
+
+        let mut browser =
+            Browser::with_resource_provider(ResourceBundle::default(), Rc::new(ConsolePage))
+                .with_web_mode(true);
+        let viewport = Size {
+            width: 320.0,
+            height: 240.0,
+        };
+        browser.set_viewport(viewport, 1.0);
+        browser.navigate("https://console.test/").expect("load");
+        let _ = browser.paint(viewport).expect("paint");
+
+        let logs = browser.take_console_logs();
+        assert!(logs.iter().any(|(lvl, msg)| lvl == "log" && msg.contains("boot 1")));
+        assert!(logs.iter().any(|(lvl, msg)| lvl == "warn" && msg.contains("heads up")));
+        assert!(logs.iter().any(|(lvl, msg)| lvl == "error" && msg.contains("oops")));
+        assert!(browser.take_console_logs().is_empty());
+
+        let metrics: serde_json::Value =
+            serde_json::from_str(&browser.frame_metrics_json()).expect("valid metrics json");
+        let first_layout_ms = metrics["layoutMs"].as_f64().unwrap_or(0.0);
+        assert!(first_layout_ms > 0.0);
+        assert!(metrics["elementCount"].as_u64().unwrap_or(0) >= 4);
+        assert!(metrics["frameCount"].as_u64().unwrap_or(0) >= 1);
+        assert_eq!(metrics["zoom"].as_f64(), Some(1.0));
+        // second cached paint keeps real layoutMs instead of overwriting with cache lookup time
+        let _ = browser.paint(viewport).expect("cached paint");
+        let metrics2: serde_json::Value =
+            serde_json::from_str(&browser.frame_metrics_json()).expect("valid metrics json 2");
+        assert_eq!(metrics2["layoutMs"].as_f64(), Some(first_layout_ms));
+        assert!(!logs.iter().any(|(_, msg)| msg.contains("missing HTMLDetailsElement")));
+
+        let dom: serde_json::Value =
+            serde_json::from_str(&browser.dom_tree_json(6)).expect("valid dom json");
+        assert_eq!(dom["tag"].as_str(), Some("html"));
+        let dom_str = dom.to_string();
+        assert!(dom_str.contains("main"));
+        assert!(dom_str.contains("Hello world"));
+
+        assert!(!browser.is_playing_audio());
+        browser.set_muted(true);
+        browser.set_muted(false);
+    }
+
+    #[cfg(feature = "native-http")]
+    #[test]
+    #[ignore]
+    fn live_web_smoke_targets() {
+        use std::sync::Arc;
+        use ureq::Agent;
+        use ureq::http::Request;
+        use ureq::tls::{RootCerts, TlsConfig};
+
+        struct LiveProvider {
+            agent: Agent,
+            cache: RefCell<HashMap<String, ResourceResponse>>,
+        }
+        impl ResourceProvider for LiveProvider {
+            fn provide(&self, _url: &AppUrl) -> Result<Option<Resource>, NavigationError> {
+                Ok(None)
+            }
+            fn provide_response(
+                &self,
+                request: &ResourceRequest,
+            ) -> Result<Option<ResourceResponse>, NavigationError> {
+                let target = request.url().to_string();
+                if request.method() == "GET"
+                    && let Some(cached) = self.cache.borrow().get(&target)
+                {
+                    return Ok(Some(cached.clone()));
+                }
+                let started = std::time::Instant::now();
+                let mut builder = Request::builder().method(request.method()).uri(&target);
+                builder = builder.header("user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
+                for (name, value) in request.headers() {
+                    if !name.eq_ignore_ascii_case("user-agent") {
+                        builder = builder.header(name, value);
+                    }
+                }
+                let req = builder
+                    .body(request.body().to_vec())
+                    .map_err(|e| NavigationError::ResourceProvider(e.to_string()))?;
+                let mut resp = self
+                    .agent
+                    .run(req)
+                    .map_err(|e| NavigationError::ResourceProvider(e.to_string()))?;
+                let status = resp.status().as_u16();
+                let mut headers = BTreeMap::new();
+                for (name, value) in resp.headers() {
+                    if let Ok(val) = value.to_str() {
+                        headers.insert(name.as_str().to_ascii_lowercase(), val.to_string());
+                    }
+                }
+                let mime = headers
+                    .get("content-type")
+                    .and_then(|v| v.split(';').next())
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or("application/octet-stream")
+                    .to_string();
+                let body = resp
+                    .body_mut()
+                    .with_config()
+                    .limit(16 * 1024 * 1024)
+                    .read_to_vec()
+                    .map_err(|e| NavigationError::ResourceProvider(e.to_string()))?;
+                let ms = started.elapsed().as_millis();
+                if ms > 800 || status >= 400 {
+                    eprintln!("  HTTP {status} {ms}ms {}B {target}", body.len());
+                }
+                let response = ResourceResponse {
+                    status,
+                    mime_type: mime,
+                    headers,
+                    body,
+                };
+                if request.method() == "GET" && status == 200 {
+                    self.cache.borrow_mut().insert(target, response.clone());
+                }
+                Ok(Some(response))
+            }
+        }
+
+        let agent: Agent = Arc::new(
+            Agent::config_builder()
+                .https_only(false)
+                .http_status_as_error(false)
+                .max_redirects(0)
+                .timeout_global(Some(std::time::Duration::from_secs(6)))
+                .tls_config(
+                    TlsConfig::builder()
+                        .root_certs(RootCerts::PlatformVerifier)
+                        .build(),
+                )
+                .build()
+                .new_agent(),
+        )
+        .as_ref()
+        .clone();
+
+        let provider = Rc::new(LiveProvider {
+            agent,
+            cache: RefCell::new(HashMap::default()),
+        });
+        let viewport = Size {
+            width: 1280.0,
+            height: 720.0,
+        };
+        for target in [
+            "https://www.google.com/",
+            "https://github.com/",
+            "https://en.wikipedia.org/wiki/Rust_(programming_language)",
+            "https://developer.mozilla.org/en-US/docs/Web/HTML",
+        ] {
+            eprintln!("=== START {target} ===");
+            let t0 = std::time::Instant::now();
+            let mut browser =
+                Browser::with_resource_provider(ResourceBundle::default(), provider.clone())
+                    .with_web_mode(true);
+            browser.set_viewport(viewport, 1.0);
+            let nav = browser.navigate(target);
+            eprintln!("  navigate finished in {:?}: {:?}", t0.elapsed(), nav);
+            assert!(nav.is_ok(), "{target} navigate failed: {nav:?}");
+            let t1 = std::time::Instant::now();
+            let adv = browser.advance_time(50);
+            eprintln!("  advance_time(50) finished in {:?}: {:?}", t1.elapsed(), adv);
+            let t2 = std::time::Instant::now();
+            let lay = browser.layout(viewport);
+            eprintln!("  layout finished in {:?}: ok={}", t2.elapsed(), lay.is_ok());
+            let t3 = std::time::Instant::now();
+            let painted = browser.paint(viewport);
+            eprintln!("  paint finished in {:?}: ok={}", t3.elapsed(), painted.is_ok());
+            assert!(painted.is_ok(), "{target} paint failed: {painted:?}");
+            let logs = browser.take_console_logs();
+            let metrics = browser.frame_metrics_json();
+            eprintln!("LIVE {target}: final={:?} metrics={metrics} logs={}", browser.current_url_string(), logs.len());
+            for (lvl, msg) in logs.iter().take(12) {
+                eprintln!("  [{lvl}] {msg}");
+            }
+        }
     }
 }

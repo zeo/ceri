@@ -2689,7 +2689,10 @@ impl AppWindow {
                 EngineWorkerEvent::Accessibility { .. }
                 | EngineWorkerEvent::NavigationFailure { .. }
                 | EngineWorkerEvent::Evaluated { .. }
-                | EngineWorkerEvent::NavigationChanged { .. } => {}
+                | EngineWorkerEvent::NavigationChanged { .. }
+                | EngineWorkerEvent::Console { .. }
+                | EngineWorkerEvent::Metrics { .. }
+                | EngineWorkerEvent::DomTree { .. } => {}
             }
         }
         if request_redraw {

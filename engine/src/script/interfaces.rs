@@ -700,6 +700,11 @@ static INTERFACES: &[Interface] = &[
         ],
     },
     Interface {
+        name: "HTMLDetailsElement",
+        parent: "HTMLElement",
+        members: &[("open", Flag("open"))],
+    },
+    Interface {
         name: "HTMLDialogElement",
         parent: "HTMLElement",
         members: &[
@@ -1099,6 +1104,7 @@ pub(super) fn interface_of(document: &Document, node: NodeId) -> &'static str {
                 "button" => "HTMLButtonElement",
                 "form" => "HTMLFormElement",
                 "canvas" => "HTMLCanvasElement",
+                "details" => "HTMLDetailsElement",
                 "dialog" => "HTMLDialogElement",
                 "template" => "HTMLTemplateElement",
                 "a" => "HTMLAnchorElement",

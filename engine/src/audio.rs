@@ -30,6 +30,7 @@ struct Mix {
     frames: u64,
     sample_rate: u32,
     running: bool,
+    muted: bool,
     voices: Vec<Voice>,
     ended: Vec<u32>,
     waker: Option<Waker>,
@@ -45,6 +46,7 @@ impl Default for Mix {
             frames: 0,
             sample_rate: 48_000,
             running: false,
+            muted: false,
             voices: Vec::new(),
             ended: Vec::new(),
             waker: None,
@@ -87,6 +89,7 @@ impl AudioRender {
         if !mix.running {
             return;
         }
+        let muted = mix.muted;
         if let Some(feed) = mix.feed.clone() {
             let graph = mix.graph.clone();
             let sample_rate = mix.sample_rate;
@@ -97,6 +100,9 @@ impl AudioRender {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .process(out, channels, sample_rate);
+            }
+            if muted {
+                out.fill(0.0);
             }
             return;
         }
@@ -121,6 +127,9 @@ impl AudioRender {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .process(out, channels, sample_rate);
+        }
+        if muted {
+            out.fill(0.0);
         }
         if let Some(waker) = waker {
             waker();
@@ -149,6 +158,10 @@ impl AudioRender {
 
     pub(crate) fn set_running(&self, running: bool) {
         self.mix().running = running;
+    }
+
+    pub(crate) fn set_muted(&self, muted: bool) {
+        self.mix().muted = muted;
     }
 
     pub(crate) fn set_feed(&self, feed: Feed) {

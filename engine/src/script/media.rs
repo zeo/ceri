@@ -494,6 +494,32 @@ impl ScriptRuntime {
             .any(|element| element.anchor.is_some())
     }
 
+    pub(super) fn media_has_active_audio(&self) -> bool {
+        let document = self.document.borrow();
+        self.media.elements.iter().any(|(node, element)| {
+            element.anchor.is_some()
+                && !element.paused
+                && !element
+                    .muted
+                    .unwrap_or_else(|| document.attribute(*node, "muted").is_some())
+        })
+    }
+
+    pub(super) fn sync_media_mute(&mut self) {
+        let now = self.clock;
+        let nodes: Vec<NodeId> = self.media.elements.keys().copied().collect();
+        for node in nodes {
+            let muted_attr = self.document.borrow().attribute(node, "muted").is_some();
+            let audio = &self.audio;
+            if let Some(element) = self.media.elements.get_mut(&node) {
+                let effective_muted = self.host_muted || element.muted.unwrap_or(muted_attr);
+                element.follow_sound(now, effective_muted, |rate, render| {
+                    audio.open(Some(rate), render)
+                });
+            }
+        }
+    }
+
     // the frames on screen, for paint
     pub(crate) fn video_layers(&self) -> Vec<ImageLayer> {
         let document = self.document.borrow();
@@ -904,7 +930,10 @@ impl ScriptRuntime {
             }
             let element = self.media.elements.get_mut(&node).expect("listed above");
             let audio = &self.audio;
-            element.follow_sound(now, muted, |rate, render| audio.open(Some(rate), render));
+            let effective_muted = self.host_muted || muted;
+            element.follow_sound(now, effective_muted, |rate, render| {
+                audio.open(Some(rate), render)
+            });
             frames += step.frames;
             if step.frames > 0 && !element.frame_callbacks.is_empty() {
                 self.run_video_frame_callbacks(node);

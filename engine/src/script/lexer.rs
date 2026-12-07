@@ -45,6 +45,12 @@ pub(super) struct Lexer<'a> {
     allow_html_comments: bool,
 }
 
+impl<'a> Lexer<'a> {
+    pub(super) fn set_position(&mut self, position: usize) {
+        self.position = position;
+    }
+}
+
 #[inline(always)]
 fn is_ascii_id_start(b: u8) -> bool {
     b.is_ascii_alphabetic() || b == b'$' || b == b'_'
