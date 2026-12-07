@@ -1235,10 +1235,17 @@ pub(crate) enum Length {
     Vw(f32),
     Vh(f32),
     Ch(f32),
+    Cqw(f32),
+    Cqh(f32),
+    Cqi(f32),
+    Cqb(f32),
+    Cqmin(f32),
+    Cqmax(f32),
     Calc(TermsList),
     Clamp(TermsList),
     Smallest(TermsList),
     Largest(TermsList),
+    Math(math::MathId),
 }
 
 impl PartialEq for Length {
@@ -1252,11 +1259,18 @@ impl PartialEq for Length {
             | (Self::Rem(a), Self::Rem(b))
             | (Self::Vw(a), Self::Vw(b))
             | (Self::Vh(a), Self::Vh(b))
-            | (Self::Ch(a), Self::Ch(b)) => a == b,
+            | (Self::Ch(a), Self::Ch(b))
+            | (Self::Cqw(a), Self::Cqw(b))
+            | (Self::Cqh(a), Self::Cqh(b))
+            | (Self::Cqi(a), Self::Cqi(b))
+            | (Self::Cqb(a), Self::Cqb(b))
+            | (Self::Cqmin(a), Self::Cqmin(b))
+            | (Self::Cqmax(a), Self::Cqmax(b)) => a == b,
             (Self::Calc(a), Self::Calc(b))
             | (Self::Clamp(a), Self::Clamp(b))
             | (Self::Smallest(a), Self::Smallest(b))
             | (Self::Largest(a), Self::Largest(b)) => a.0 == b.0,
+            (Self::Math(a), Self::Math(b)) => a == b,
             _ => false,
         }
     }
@@ -1455,11 +1469,21 @@ impl Length {
                 ..LengthTerms::default()
             },
             Self::Calc(list) => *list.terms().first()?,
-            Self::Auto | Self::Clamp(_) | Self::Smallest(_) | Self::Largest(_) => return None,
+            Self::Auto
+            | Self::Cqw(_)
+            | Self::Cqh(_)
+            | Self::Cqi(_)
+            | Self::Cqb(_)
+            | Self::Cqmin(_)
+            | Self::Cqmax(_)
+            | Self::Clamp(_)
+            | Self::Smallest(_)
+            | Self::Largest(_)
+            | Self::Math(_) => return None,
         })
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn hash_key(self) -> u64 {
         let f = |v: f32| if v == 0.0 { 0_u32 } else { v.to_bits() };
         match self {
@@ -1467,6 +1491,16 @@ impl Length {
             Self::Px(v) => (1_u64 << 32) | u64::from(f(v)),
             Self::Percent(v) => (2_u64 << 32) | u64::from(f(v)),
             Self::Em(v) => (3_u64 << 32) | u64::from(f(v)),
+            other => other.hash_key_rare(),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn hash_key_rare(self) -> u64 {
+        let f = |v: f32| if v == 0.0 { 0_u32 } else { v.to_bits() };
+        match self {
+            Self::Auto | Self::Px(_) | Self::Percent(_) | Self::Em(_) => unreachable!(),
             Self::Rem(v) => (4_u64 << 32) | u64::from(f(v)),
             Self::Vw(v) => (5_u64 << 32) | u64::from(f(v)),
             Self::Vh(v) => (6_u64 << 32) | u64::from(f(v)),
@@ -1475,11 +1509,18 @@ impl Length {
             Self::Clamp(l) => (9_u64 << 32) | u64::from(l.0),
             Self::Smallest(l) => (10_u64 << 32) | u64::from(l.0),
             Self::Largest(l) => (11_u64 << 32) | u64::from(l.0),
+            Self::Cqw(v) => (12_u64 << 32) | u64::from(f(v)),
+            Self::Cqh(v) => (13_u64 << 32) | u64::from(f(v)),
+            Self::Cqi(v) => (14_u64 << 32) | u64::from(f(v)),
+            Self::Cqb(v) => (15_u64 << 32) | u64::from(f(v)),
+            Self::Cqmin(v) => (16_u64 << 32) | u64::from(f(v)),
+            Self::Cqmax(v) => (17_u64 << 32) | u64::from(f(v)),
+            Self::Math(m) => (18_u64 << 32) | u64::from(m.0),
         }
     }
 
     // a percentage needs a definite basis, which an auto-height parent does not give
-    #[inline]
+    #[inline(always)]
     pub(crate) fn has_percent(self) -> bool {
         match self {
             Self::Percent(v) => v != 0.0,
@@ -1489,10 +1530,26 @@ impl Length {
             | Self::Rem(_)
             | Self::Vw(_)
             | Self::Vh(_)
-            | Self::Ch(_) => false,
+            | Self::Ch(_)
+            | Self::Cqw(_)
+            | Self::Cqh(_)
+            | Self::Cqi(_)
+            | Self::Cqb(_)
+            | Self::Cqmin(_)
+            | Self::Cqmax(_) => false,
+            Self::Math(id) => id.has_percent(),
+            other => other.has_percent_list(),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn has_percent_list(self) -> bool {
+        match self {
             Self::Calc(list) | Self::Clamp(list) | Self::Smallest(list) | Self::Largest(list) => {
                 list.terms().iter().any(|terms| terms.percent != 0.0)
             }
+            _ => false,
         }
     }
 
@@ -1536,6 +1593,30 @@ impl Length {
             Self::Vw(vw) => Some(vw * layout_environment().viewport.width / 100.0),
             Self::Vh(vh) => Some(vh * layout_environment().viewport.height / 100.0),
             Self::Ch(ch) => Some(ch * zero_advance(font_size)),
+            Self::Cqw(v) => {
+                let (w, _, _, _) = active_container_axes(layout_environment());
+                Some(v * w / 100.0)
+            }
+            Self::Cqh(v) => {
+                let (_, h, _, _) = active_container_axes(layout_environment());
+                Some(v * h / 100.0)
+            }
+            Self::Cqi(v) => {
+                let (_, _, i, _) = active_container_axes(layout_environment());
+                Some(v * i / 100.0)
+            }
+            Self::Cqb(v) => {
+                let (_, _, _, b) = active_container_axes(layout_environment());
+                Some(v * b / 100.0)
+            }
+            Self::Cqmin(v) => {
+                let (_, _, i, b) = active_container_axes(layout_environment());
+                Some(v * i.min(b) / 100.0)
+            }
+            Self::Cqmax(v) => {
+                let (_, _, i, b) = active_container_axes(layout_environment());
+                Some(v * i.max(b) / 100.0)
+            }
             Self::Calc(list) => list
                 .terms()
                 .first()
@@ -1544,11 +1625,7 @@ impl Length {
                 [minimum, preferred, maximum] => {
                     let minimum = minimum.resolve(containing, font_size);
                     let maximum = maximum.resolve(containing, font_size);
-                    Some(
-                        preferred
-                            .resolve(containing, font_size)
-                            .clamp(minimum.min(maximum), maximum.max(minimum)),
-                    )
+                    Some(minimum.max(preferred.resolve(containing, font_size).min(maximum)))
                 }
                 _ => None,
             },
@@ -1568,6 +1645,7 @@ impl Length {
                 ),
                 _ => None,
             },
+            Self::Math(id) => id.resolve(containing, font_size),
         }
     }
 
@@ -1576,6 +1654,167 @@ impl Length {
         use std::hash::Hash;
         self.hash_key().hash(hasher);
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct ContainerQueryEnv {
+    pub(crate) width: Option<f32>,
+    pub(crate) height: Option<f32>,
+    pub(crate) inline: Option<f32>,
+    pub(crate) block: Option<f32>,
+}
+
+#[derive(Default)]
+struct ContainerEnvTable {
+    entries: Vec<ContainerQueryEnv>,
+    index: HashMap<[u32; 8], u32>,
+}
+
+thread_local! {
+    static CONTAINER_ENVS: RefCell<ContainerEnvTable> = RefCell::new(ContainerEnvTable::default());
+}
+
+fn container_env_key(env: ContainerQueryEnv) -> [u32; 8] {
+    let pack = |v: Option<f32>| match v {
+        Some(n) => (1_u32, if n == 0.0 { 0 } else { n.to_bits() }),
+        None => (0_u32, 0_u32),
+    };
+    let (w0, w1) = pack(env.width);
+    let (h0, h1) = pack(env.height);
+    let (i0, i1) = pack(env.inline);
+    let (b0, b1) = pack(env.block);
+    [w0, w1, h0, h1, i0, i1, b0, b1]
+}
+
+fn intern_container_env(env: ContainerQueryEnv) -> u32 {
+    if env.width.is_none() && env.height.is_none() && env.inline.is_none() && env.block.is_none() {
+        return 0;
+    }
+    let key = container_env_key(env);
+    CONTAINER_ENVS.with(|table| {
+        let mut table = table.borrow_mut();
+        if let Some(&id) = table.index.get(&key) {
+            return id;
+        }
+        let id = (table.entries.len() + 1) as u32;
+        table.entries.push(env);
+        table.index.insert(key, id);
+        id
+    })
+}
+
+fn get_container_env(id: u32) -> ContainerQueryEnv {
+    if id == 0 {
+        return ContainerQueryEnv::default();
+    }
+    CONTAINER_ENVS.with(|table| {
+        table
+            .borrow()
+            .entries
+            .get(id as usize - 1)
+            .copied()
+            .unwrap_or_default()
+    })
+}
+
+thread_local! {
+    static CONTAINER_ENV: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) struct ActiveContainerEnvironment {
+    previous: u32,
+}
+
+impl Drop for ActiveContainerEnvironment {
+    fn drop(&mut self) {
+        CONTAINER_ENV.with(|current| current.set(self.previous));
+    }
+}
+
+#[inline(always)]
+pub(crate) fn container_environment_id() -> u32 {
+    CONTAINER_ENV.with(std::cell::Cell::get)
+}
+
+fn active_container_axes(environment: LayoutEnvironment) -> (f32, f32, f32, f32) {
+    let vw = environment.viewport.width;
+    let vh = environment.viewport.height;
+    let env_id = container_environment_id();
+    if env_id == 0 {
+        return (vw, vh, vw, vh);
+    }
+    let cenv = get_container_env(env_id);
+    (
+        cenv.width.unwrap_or(vw),
+        cenv.height.unwrap_or(vh),
+        cenv.inline.unwrap_or(vw),
+        cenv.block.unwrap_or(vh),
+    )
+}
+
+pub(crate) fn push_container_environment(
+    both_axes: bool,
+    vertical: bool,
+    width: f32,
+    height: Option<f32>,
+) -> ActiveContainerEnvironment {
+    let previous = container_environment_id();
+    let mut cenv = get_container_env(previous);
+    if !vertical {
+        cenv.width = Some(width.max(0.0));
+        cenv.inline = Some(width.max(0.0));
+        if both_axes {
+            let h = height.unwrap_or(0.0).max(0.0);
+            cenv.height = Some(h);
+            cenv.block = Some(h);
+        }
+    } else {
+        let h = height.unwrap_or(0.0).max(0.0);
+        cenv.height = Some(h);
+        cenv.inline = Some(h);
+        if both_axes {
+            cenv.width = Some(width.max(0.0));
+            cenv.block = Some(width.max(0.0));
+        }
+    }
+    let next = intern_container_env(cenv);
+    CONTAINER_ENV.with(|current| current.set(next));
+    ActiveContainerEnvironment { previous }
+}
+
+pub(crate) fn push_container_env_from_map(
+    document: &Document,
+    node: NodeId,
+    containers: &BTreeMap<NodeId, crate::media::ContainerSize>,
+) -> Option<ActiveContainerEnvironment> {
+    if containers.is_empty() {
+        return None;
+    }
+    let mut cenv = ContainerQueryEnv::default();
+    let mut found = false;
+    for anc in document.ancestors(node) {
+        if let Some(size) = containers.get(&anc) {
+            if cenv.width.is_none() {
+                cenv.width = Some(size.width.max(0.0));
+                cenv.inline = Some(size.width.max(0.0));
+                found = true;
+            }
+            if size.both_axes && cenv.height.is_none() {
+                cenv.height = Some(size.height.max(0.0));
+                cenv.block = Some(size.height.max(0.0));
+                found = true;
+            }
+            if cenv.width.is_some() && cenv.height.is_some() {
+                break;
+            }
+        }
+    }
+    if !found {
+        return None;
+    }
+    let next = intern_container_env(cenv);
+    let previous = CONTAINER_ENV.with(|current| current.replace(next));
+    Some(ActiveContainerEnvironment { previous })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1797,6 +2036,7 @@ struct Matching {
     reduced_motion: bool,
     root: Option<NodeId>,
     container_sizes: Shared<BTreeMap<NodeId, crate::media::ContainerSize>>,
+    style_container_props: Shared<HashMap<NodeId, BTreeMap<String, String>>>,
     top_layer: Shared<Vec<NodeId>>,
     forced: Shared<BTreeMap<NodeId, BTreeSet<&'static str>>>,
     user_interacted: Shared<BTreeSet<NodeId>>,
@@ -1904,6 +2144,11 @@ impl Matching {
             reduced_motion: state.reduced_motion,
             root: state.root,
             container_sizes: state.container_sizes.clone(),
+            style_container_props: if sheet.has_style_container_queries {
+                state.custom_properties.clone()
+            } else {
+                Shared::default()
+            },
             top_layer: state.top_layer.clone(),
             forced: state.forced.clone(),
             user_interacted: state.user_interacted.clone(),
@@ -2614,7 +2859,7 @@ impl InheritedText {
         if let Some(c) = self.accent_color {
             (c.red, c.green, c.blue, c.alpha).hash(&mut h);
         }
-        if self.svg != crate::svg::Presentation::default() {
+        if !self.svg.is_default() && self.svg != crate::svg::Presentation::default() {
             self.svg.fast_hash(&mut h);
         }
         h.finish()
@@ -3524,6 +3769,8 @@ pub(crate) struct AnchorStyleData {
     pub(crate) inset_exprs: [Option<String>; 4],
     // raw sizing expressions containing anchor-size() for width, height, min-w, max-w, min-h, max-h
     pub(crate) size_exprs: [Option<String>; 6],
+    // raw margin expressions containing anchor-size() for top, right, bottom, left
+    pub(crate) margin_exprs: [Option<String>; 4],
     pub(crate) try_fallbacks: Vec<PositionTryFallback>,
     pub(crate) try_order: PositionTryOrder,
     pub(crate) visibility: PositionVisibility,
@@ -3540,6 +3787,7 @@ impl AnchorStyleData {
             && self.resolved_area_override.is_none()
             && self.inset_exprs.iter().all(Option::is_none)
             && self.size_exprs.iter().all(Option::is_none)
+            && self.margin_exprs.iter().all(Option::is_none)
             && self.try_fallbacks.is_empty()
             && self.try_order == PositionTryOrder::Normal
             && self.visibility.is_always()
@@ -3552,6 +3800,7 @@ impl AnchorStyleData {
             || self.resolved_area_override.is_some()
             || self.inset_exprs.iter().any(Option::is_some)
             || self.size_exprs.iter().any(Option::is_some)
+            || self.margin_exprs.iter().any(Option::is_some)
             || self.align_self_anchor_center
             || self.justify_self_anchor_center
             || !self.visibility.is_always()
@@ -5525,6 +5774,8 @@ pub struct Stylesheet {
     has_transitions: bool,
     has_animations: bool,
     has_container_queries: bool,
+    has_style_container_queries: bool,
+    container_name_index: Option<RuleIndex>,
     has_auto_content_visibility: bool,
     has_logical_properties: bool,
     has_bidi_properties: bool,
@@ -6761,31 +7012,11 @@ fn eval_calc_expr(expr: &str) -> Option<f32> {
 }
 
 pub(crate) fn parse_registered_number(value: &str) -> Option<f32> {
-    let trimmed = value.trim();
-    if let Ok(v) = trimmed.parse::<f32>()
-        && v.is_finite()
-    {
-        return Some(v);
-    }
-    eval_simple_calc(trimmed)
+    math::eval_number(value).or_else(|| eval_simple_calc(value.trim()))
 }
 
 pub(crate) fn parse_registered_percentage(value: &str) -> Option<f32> {
-    let trimmed = value.trim();
-    if let Some(num) = trimmed.strip_suffix('%') {
-        let v = num.trim().parse::<f32>().ok()?;
-        return v.is_finite().then_some(v);
-    }
-    if let Some(inner) = trimmed
-        .strip_prefix("calc(")
-        .and_then(|s| s.strip_suffix(')'))
-    {
-        let stripped = inner.replace('%', "");
-        if inner.contains('%') {
-            return eval_calc_expr(&stripped);
-        }
-    }
-    None
+    math::eval_percentage(value)
 }
 
 pub(crate) fn parse_registered_angle_deg(value: &str) -> Option<f32> {
@@ -6810,15 +7041,7 @@ pub(crate) fn parse_registered_angle_deg(value: &str) -> Option<f32> {
     if lower == "0" || lower == "+0" || lower == "-0" {
         return Some(0.0);
     }
-    if let Some(inner) = lower
-        .strip_prefix("calc(")
-        .and_then(|s| s.strip_suffix(')'))
-        && inner.contains("deg")
-    {
-        let stripped = inner.replace("deg", "");
-        return eval_calc_expr(&stripped);
-    }
-    None
+    math::eval_angle_deg(trimmed)
 }
 
 pub(crate) fn parse_registered_time_ms(value: &str) -> Option<f32> {
@@ -6953,6 +7176,11 @@ fn validate_syntax_component(
                         format_clean_number(pct)
                     )
                 });
+            }
+            if !len.has_percent()
+                && let Some(px) = len.resolve(0.0, font_size)
+            {
+                return Some(format!("{}px", format_clean_number(px)));
             }
             Some(trimmed.to_string())
         }
@@ -8056,6 +8284,30 @@ impl Stylesheet {
                 .iter()
                 .any(|condition| matches!(condition, RuleCondition::Container(_)))
         });
+        let has_style_container_queries = rules.iter().any(|rule| {
+            rule.conditions.iter().any(
+                |condition| matches!(condition, RuleCondition::Container(query) if query.has_style),
+            )
+        });
+        let container_name_index = if has_style_container_queries {
+            let name_rules: Vec<usize> = rules
+                .iter()
+                .enumerate()
+                .filter(|(_, rule)| {
+                    !rule.starting_style
+                        && rule.declarations.iter().any(|declaration| {
+                            matches!(
+                                declaration.property.as_str(),
+                                "container-name" | "container"
+                            )
+                        })
+                })
+                .map(|(index, _)| index)
+                .collect();
+            (!name_rules.is_empty()).then(|| RuleIndex::build_subset(&rules, &name_rules))
+        } else {
+            None
+        };
         let has_auto_content_visibility = rules.iter().any(|rule| {
             rule.declarations
                 .iter()
@@ -8115,6 +8367,8 @@ impl Stylesheet {
             has_transitions,
             has_animations,
             has_container_queries,
+            has_style_container_queries,
+            container_name_index,
             has_auto_content_visibility,
             has_logical_properties,
             has_bidi_properties,
@@ -8740,7 +8994,12 @@ impl Stylesheet {
         }
     }
 
-    pub(crate) fn apply_position_try(&self, style: &mut Style, name: &str) -> bool {
+    pub(crate) fn apply_position_try(
+        &self,
+        style: &mut Style,
+        name: &str,
+        custom_properties: Option<&BTreeMap<String, String>>,
+    ) -> bool {
         let Some(rule) = self
             .position_tries
             .iter()
@@ -8749,23 +9008,29 @@ impl Stylesheet {
         else {
             return false;
         };
+        let empty = BTreeMap::new();
+        let props = custom_properties.unwrap_or(&empty);
         let rtl = style.rtl;
         for declaration in &rule.declarations {
+            let Some(resolved) = resolve_custom_value(&declaration.value, props) else {
+                continue;
+            };
+            let value = resolved.as_ref();
             if let Some(physical) =
                 map_logical_single(&declaration.property, style.writing_mode, rtl)
             {
-                apply_declaration(style, physical, &declaration.value);
+                apply_declaration(style, physical, value);
             } else if let Some([first, second]) =
                 map_logical_pair(&declaration.property, style.writing_mode, rtl)
             {
-                let words = split_words(&declaration.value);
+                let words = split_words(value);
                 if let Some(&one) = words.first() {
                     let two = words.get(1).copied().unwrap_or(one);
                     apply_declaration(style, first, one);
                     apply_declaration(style, second, two);
                 }
             } else {
-                apply_declaration(style, &declaration.property, &declaration.value);
+                apply_declaration(style, &declaration.property, value);
             }
         }
         true
@@ -8943,6 +9208,7 @@ impl Stylesheet {
         let versioned = self.custom_props_follow_versions()
             && !document.has_shadow_roots()
             && !self.has_registered_properties
+            && !self.has_style_container_queries
             && !document.has_registered_properties();
         let document_key = if !versioned {
             (document.version(), 0)
@@ -9165,7 +9431,7 @@ impl Stylesheet {
                 }
                 let rule = &self.rules[entry.rule as usize];
                 let selector = &rule.selectors[entry.selector_index()];
-                if !rule.applies(document, node, state) {
+                if !rule.applies(self, document, node, state) {
                     return false;
                 }
                 if rule.scopes == 0 {
@@ -9613,7 +9879,7 @@ impl Stylesheet {
         state.root = root_element_from(document, &top);
         let mut custom = HashMap::default();
         // only cascades are asked for here, and they read none of what this pass writes
-        let _styles = memoize_styles();
+        let _styles = (!self.has_style_container_queries).then(memoize_styles);
         let shadows = document.has_shadow_roots();
         if self.has_registered_properties || document.has_registered_properties() {
             let regs = self.effective_registrations(document);
@@ -9819,6 +10085,9 @@ impl Stylesheet {
             }
         }
         let properties = own.as_ref().unwrap_or(inherited);
+        let _populating = self
+            .has_style_container_queries
+            .then(|| PopulatingAncestorGuard::push(node, properties.clone()));
         for child in document.element_children(node) {
             self.populate_element_custom_properties_registered(
                 document, child, properties, regs, font_size, false, state, shadows, custom,
@@ -9831,6 +10100,7 @@ impl Stylesheet {
                 );
             }
         }
+        drop(_populating);
         if let Some(own) = own {
             custom.insert(node, own);
         }
@@ -9871,6 +10141,9 @@ impl Stylesheet {
             }
         }
         let properties = own.as_ref().unwrap_or(inherited);
+        let _populating = self
+            .has_style_container_queries
+            .then(|| PopulatingAncestorGuard::push(node, properties.clone()));
         for child in document.element_children(node) {
             self.populate_element_custom_properties(
                 document, child, properties, state, shadows, custom,
@@ -9883,6 +10156,7 @@ impl Stylesheet {
                 );
             }
         }
+        drop(_populating);
         if let Some(own) = own {
             custom.insert(node, own);
         }
@@ -9998,7 +10272,7 @@ impl Stylesheet {
                         return false;
                     }
                     let rule = &self.rules[entry.rule as usize];
-                    if !rule.applies(context.document, context.node, context.state) {
+                    if !rule.applies(self, context.document, context.node, context.state) {
                         return false;
                     }
                     let selector = &rule.selectors[entry.selector_index()];
@@ -11084,7 +11358,7 @@ impl Stylesheet {
                     return;
                 }
                 let rule = &self.rules[entry.rule as usize];
-                if !rule.applies(document, node, state) {
+                if !rule.applies(self, document, node, state) {
                     return;
                 }
                 let selector = &rule.selectors[entry.selector_index()];
@@ -11418,7 +11692,7 @@ impl Stylesheet {
                 }
             }
         }
-        let use_cache = state.container_sizes.is_empty();
+        let use_cache = state.container_sizes.is_empty() && !self.has_style_container_queries;
         let stamp = (
             document.identity(),
             document.change_stamp(),
@@ -11498,7 +11772,7 @@ impl Stylesheet {
                             return;
                         }
                         if let Some(rule) = self.rules.get(entry.rule as usize)
-                            && rule.applies(document, ancestor, state)
+                            && rule.applies(self, document, ancestor, state)
                         {
                             let selector = &rule.selectors[entry.selector_index()];
                             let hit = if rule.scopes == 0 {
@@ -11588,7 +11862,7 @@ impl Stylesheet {
                     let Some(rule) = sheet.rules.get(position) else {
                         continue;
                     };
-                    if !rule.applies(document, node, state) {
+                    if !rule.applies(sheet, document, node, state) {
                         continue;
                     }
                     let mut matching = Vec::new();
@@ -11701,7 +11975,7 @@ impl Stylesheet {
                 if host_only && !selector.names_host() {
                     return;
                 }
-                if !rule.applies(document, node, state) {
+                if !rule.applies(self, document, node, state) {
                     return;
                 }
                 let proximity = if rule.scopes == 0 {
@@ -11790,7 +12064,7 @@ impl Stylesheet {
             if host_only && !selector.names_host() {
                 return;
             }
-            if !rule.applies(document, node, state) {
+            if !rule.applies(self, document, node, state) {
                 return;
             }
             let proximity = if rule.scopes == 0 {
@@ -11859,7 +12133,7 @@ impl Stylesheet {
                 if host_only && !selector.names_host() {
                     return;
                 }
-                if !rule.applies(document, node, state) {
+                if !rule.applies(self, document, node, state) {
                     return;
                 }
                 let proximity = if rule.scopes == 0 {
@@ -11942,7 +12216,7 @@ impl Stylesheet {
             if host_only && !selector.names_host() {
                 return;
             }
-            if !rule.applies(document, node, state) {
+            if !rule.applies(self, document, node, state) {
                 return;
             }
             let proximity = if rule.scopes == 0 {
@@ -12032,7 +12306,7 @@ impl Stylesheet {
                 }
                 let rule = &self.rules[entry.rule as usize];
                 let selector = &rule.selectors[entry.selector_index()];
-                if !rule.applies(document, node, state) {
+                if !rule.applies(self, document, node, state) {
                     return false;
                 }
                 if rule.scopes == 0 {
@@ -12537,6 +12811,73 @@ impl Stylesheet {
         self.has_container_queries
     }
 
+    pub(crate) fn has_style_container_queries(&self) -> bool {
+        self.has_style_container_queries
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn element_has_container_name(
+        &self,
+        document: &Document,
+        node: NodeId,
+        target: u32,
+        state: &StyleState,
+    ) -> bool {
+        if let Some(size) = state.container_sizes.get(&node)
+            && container_name_matches(size.name, target)
+        {
+            return true;
+        }
+        let Some(element) = document.element(node) else {
+            return false;
+        };
+        let has_inline = !document.style_blocked(node)
+            && element
+                .attr("style")
+                .is_some_and(|inline| inline.to_ascii_lowercase().contains("container"));
+        let has_rule = self.container_name_index.as_ref().is_some_and(|idx| {
+            idx.has_candidates(element, None, is_root_element(document, node, state))
+        });
+        if !has_inline && !has_rule {
+            return false;
+        }
+        let depth = STYLE_QUERY_DEPTH.with(|d| d.get());
+        if depth >= 8 {
+            return false;
+        }
+        STYLE_QUERY_DEPTH.with(|d| d.set(depth + 1));
+        let cascaded = self.cascaded_values(document, node, None, state);
+        STYLE_QUERY_DEPTH.with(|d| d.set(depth));
+        let empty = BTreeMap::new();
+        let props = inherited_custom_properties(state, document, node).unwrap_or(&empty);
+        let name_decl = cascaded.get("container-name");
+        let short_decl = cascaded.get("container");
+        let winning = match (name_decl, short_decl) {
+            (Some(a), Some(b)) => {
+                if (a.0, a.1) >= (b.0, b.1) {
+                    Some((false, a.2.as_str()))
+                } else {
+                    Some((true, b.2.as_str()))
+                }
+            }
+            (Some(a), None) => Some((false, a.2.as_str())),
+            (None, Some(b)) => Some((true, b.2.as_str())),
+            (None, None) => None,
+        };
+        let Some((is_shorthand, raw)) = winning else {
+            return false;
+        };
+        let resolved = resolve_custom_value(raw, props).unwrap_or(Cow::Borrowed(raw));
+        let names_part = if is_shorthand {
+            resolved
+                .split_once('/')
+                .map_or(resolved.as_ref(), |(n, _)| n)
+        } else {
+            resolved.as_ref()
+        };
+        container_name_matches(parse_container_name(names_part), target)
+    }
+
     pub(crate) fn has_keyframes(&self, name: &str) -> bool {
         self.keyframes.iter().any(|frames| frames.name == name)
     }
@@ -12593,7 +12934,7 @@ impl Stylesheet {
             .filter(|_| pseudo.is_none() && !document.style_blocked(node));
         let pseudo_key = pseudo_cache_key(pseudo);
         let key = (node, pseudo_key);
-        {
+        let cached = {
             let mut cascades = self.cascades.borrow_mut();
             let pass = STYLE_PASS.with(std::cell::Cell::get);
             if cascades.pass != pass {
@@ -12645,14 +12986,17 @@ impl Stylesheet {
                 cascades.pass = pass;
                 cascades.since = document.change_stamp();
             }
-            if let Some((kept, values)) = cascades.entries.get(&key)
-                && kept.as_deref() == inline
-            {
-                if cfg!(feature = "recheck") {
-                    assert_eq!(*values, cascade(), "a kept cascade went stale");
-                }
-                return values.clone();
+            cascades
+                .entries
+                .get(&key)
+                .filter(|(kept, _)| kept.as_deref() == inline)
+                .map(|(_, values)| values.clone())
+        };
+        if let Some(values) = cached {
+            if cfg!(feature = "recheck") {
+                assert_eq!(values, cascade(), "a kept cascade went stale");
             }
+            return values;
         }
         let values = self.cascade_shared(document, node, pseudo, state);
         let mut cascades = self.cascades.borrow_mut();
@@ -12788,7 +13132,7 @@ impl Stylesheet {
                 continue;
             };
             let selector = &rule.selectors[sel_idx as usize];
-            if !rule.applies(document, slot, state) {
+            if !rule.applies(self, document, slot, state) {
                 continue;
             }
             let proximity = if rule.scopes == 0 {
@@ -12839,7 +13183,7 @@ impl Stylesheet {
                 continue;
             };
             let selector = &rule.selectors[sel_idx as usize];
-            if !rule.applies(document, host, state) {
+            if !rule.applies(self, document, host, state) {
                 continue;
             }
             let proximity = if rule.scopes == 0 {
@@ -16166,6 +16510,12 @@ fn parse_translate(value: &str) -> Option<(Length, Length)> {
 }
 
 fn add_lengths(left: Length, right: Length) -> Option<Length> {
+    if left == Length::Px(0.0) {
+        return Some(right);
+    }
+    if right == Length::Px(0.0) {
+        return Some(left);
+    }
     match (left.as_terms(), right.as_terms()) {
         (Some(left), Some(right)) => Some(Length::from_terms(left.plus(right))),
         _ => None,
@@ -16614,6 +16964,555 @@ fn strip_ci_fn<'a>(token: &'a str, name: &str) -> Option<&'a str> {
     Some(&token[name.len() + 1..token.len() - 1])
 }
 
+thread_local! {
+    static STYLE_QUERY_DEPTH: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    static POPULATING_ANCESTORS: RefCell<Vec<(NodeId, BTreeMap<String, String>)>> =
+        const { RefCell::new(Vec::new()) };
+    static CONTAINER_NAME_LISTS: RefCell<Vec<Vec<u32>>> = const { RefCell::new(Vec::new()) };
+}
+
+struct PopulatingAncestorGuard;
+
+impl PopulatingAncestorGuard {
+    fn push(node: NodeId, map: BTreeMap<String, String>) -> Self {
+        POPULATING_ANCESTORS.with(|stack| stack.borrow_mut().push((node, map)));
+        Self
+    }
+}
+
+impl Drop for PopulatingAncestorGuard {
+    fn drop(&mut self) {
+        POPULATING_ANCESTORS.with(|stack| {
+            stack.borrow_mut().pop();
+        });
+    }
+}
+
+const MULTI_CONTAINER_NAME_BIT: u32 = 0x8000_0000;
+
+fn container_name_matches(stored: Option<u32>, query: u32) -> bool {
+    let Some(id) = stored else {
+        return false;
+    };
+    if id & MULTI_CONTAINER_NAME_BIT == 0 {
+        return id == query;
+    }
+    let idx = (id & !MULTI_CONTAINER_NAME_BIT) as usize;
+    CONTAINER_NAME_LISTS.with(|lists| lists.borrow().get(idx).is_some_and(|v| v.contains(&query)))
+}
+
+#[derive(Clone, Debug)]
+enum StyleQueryExpr {
+    CustomProp { name: String, value: Option<String> },
+    Not(Box<StyleQueryExpr>),
+    And(Vec<StyleQueryExpr>),
+    Or(Vec<StyleQueryExpr>),
+    False,
+}
+
+#[derive(Clone, Debug)]
+enum ContainerExpr {
+    Size(ContainerQuery),
+    Style(StyleQueryExpr),
+    Not(Box<ContainerExpr>),
+    And(Vec<ContainerExpr>),
+    Or(Vec<ContainerExpr>),
+}
+
+#[derive(Clone, Debug)]
+struct ContainerCondition {
+    name: Option<u32>,
+    has_style: bool,
+    expr: ContainerExpr,
+}
+
+fn strip_outer_parens(mut s: &str) -> &str {
+    loop {
+        let trimmed = s.trim();
+        if !(trimmed.starts_with('(') && trimmed.ends_with(')')) {
+            return trimmed;
+        }
+        let mut depth = 0_usize;
+        let mut wraps_all = true;
+        for (idx, ch) in trimmed.char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 && idx + 1 < trimmed.len() {
+                        wraps_all = false;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if wraps_all {
+            s = &trimmed[1..trimmed.len() - 1];
+        } else {
+            return trimmed;
+        }
+    }
+}
+
+// splits a query condition on a top-level keyword (`and` or `or`) outside parentheses
+fn split_top_level_keyword<'a>(text: &'a str, keyword: &str) -> Vec<&'a str> {
+    let bytes = text.as_bytes();
+    let klen = keyword.len();
+    let mut parts = Vec::new();
+    let mut depth = 0_usize;
+    let mut start = 0_usize;
+    let mut i = 0_usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            _ if depth == 0 && i + klen <= bytes.len() => {
+                let slice = &text[i..i + klen];
+                if slice.eq_ignore_ascii_case(keyword) {
+                    let prev_ok =
+                        i == 0 || bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b')';
+                    let next_ok = i + klen == bytes.len()
+                        || bytes[i + klen].is_ascii_whitespace()
+                        || bytes[i + klen] == b'(';
+                    if prev_ok && next_ok {
+                        parts.push(text[start..i].trim());
+                        i += klen;
+                        start = i;
+                        continue;
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    parts.push(text[start..].trim());
+    parts
+}
+
+fn strip_leading_not(text: &str) -> Option<&str> {
+    let trimmed = text.trim();
+    if trimmed.len() >= 4
+        && trimmed[..3].eq_ignore_ascii_case("not")
+        && (trimmed.as_bytes()[3].is_ascii_whitespace() || trimmed.as_bytes()[3] == b'(')
+    {
+        Some(trimmed[3..].trim_start())
+    } else {
+        None
+    }
+}
+
+fn parse_style_query_expr(text: &str, depth: usize) -> StyleQueryExpr {
+    if depth >= 32 {
+        return StyleQueryExpr::False;
+    }
+    let trimmed = strip_outer_parens(text);
+    if trimmed.is_empty() {
+        return StyleQueryExpr::False;
+    }
+    let or_parts = split_top_level_keyword(trimmed, "or");
+    if or_parts.len() > 1 {
+        return StyleQueryExpr::Or(
+            or_parts
+                .into_iter()
+                .map(|p| parse_style_query_expr(p, depth + 1))
+                .collect(),
+        );
+    }
+    let and_parts = split_top_level_keyword(trimmed, "and");
+    if and_parts.len() > 1 {
+        return StyleQueryExpr::And(
+            and_parts
+                .into_iter()
+                .map(|p| parse_style_query_expr(p, depth + 1))
+                .collect(),
+        );
+    }
+    if let Some(rest) = strip_leading_not(trimmed) {
+        return StyleQueryExpr::Not(Box::new(parse_style_query_expr(rest, depth + 1)));
+    }
+    let mut colon = None;
+    let mut pdepth = 0_usize;
+    for (idx, b) in trimmed.bytes().enumerate() {
+        match b {
+            b'(' => pdepth += 1,
+            b')' => pdepth = pdepth.saturating_sub(1),
+            b':' if pdepth == 0 => {
+                colon = Some(idx);
+                break;
+            }
+            _ => {}
+        }
+    }
+    if let Some(pos) = colon {
+        let prop = trimmed[..pos].trim();
+        let val = trimmed[pos + 1..].trim();
+        if prop.starts_with("--") && !val.is_empty() {
+            return StyleQueryExpr::CustomProp {
+                name: prop.to_string(),
+                value: Some(val.to_string()),
+            };
+        }
+        return StyleQueryExpr::False;
+    }
+    if trimmed.starts_with("--") && !trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
+        return StyleQueryExpr::CustomProp {
+            name: trimmed.to_string(),
+            value: None,
+        };
+    }
+    StyleQueryExpr::False
+}
+
+fn parse_container_expr(text: &str, depth: usize) -> (ContainerExpr, bool) {
+    let trimmed = text.trim();
+    if depth >= 32 || trimmed.is_empty() {
+        return (ContainerExpr::Size(ContainerQuery::parse(trimmed)), false);
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.contains("style(") {
+        return (ContainerExpr::Size(ContainerQuery::parse(trimmed)), false);
+    }
+    let inner = strip_outer_parens(trimmed);
+    if inner.len() < trimmed.len() {
+        return parse_container_expr(inner, depth + 1);
+    }
+    let or_parts = split_top_level_keyword(trimmed, "or");
+    if or_parts.len() > 1 {
+        let mut has_style = false;
+        let items = or_parts
+            .into_iter()
+            .map(|p| {
+                let (e, s) = parse_container_expr(p, depth + 1);
+                has_style |= s;
+                e
+            })
+            .collect();
+        return (ContainerExpr::Or(items), has_style);
+    }
+    let and_parts = split_top_level_keyword(trimmed, "and");
+    if and_parts.len() > 1 {
+        let mut has_style = false;
+        let items = and_parts
+            .into_iter()
+            .map(|p| {
+                let (e, s) = parse_container_expr(p, depth + 1);
+                has_style |= s;
+                e
+            })
+            .collect();
+        return (ContainerExpr::And(items), has_style);
+    }
+    if let Some(rest) = strip_leading_not(trimmed) {
+        let (e, s) = parse_container_expr(rest, depth + 1);
+        return (ContainerExpr::Not(Box::new(e)), s);
+    }
+    if trimmed.len() >= 7 && trimmed[..6].eq_ignore_ascii_case("style(") && trimmed.ends_with(')') {
+        let body = &trimmed[6..trimmed.len() - 1];
+        return (ContainerExpr::Style(parse_style_query_expr(body, 0)), true);
+    }
+    (ContainerExpr::Size(ContainerQuery::parse(trimmed)), false)
+}
+
+fn normalize_style_query_value(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut quote: Option<char> = None;
+    let mut pending_space = false;
+    for ch in value.trim().chars() {
+        if let Some(q) = quote {
+            out.push(ch);
+            if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            if pending_space && !out.is_empty() {
+                out.push(' ');
+            }
+            pending_space = false;
+            quote = Some(ch);
+            out.push(ch);
+        } else if ch.is_ascii_whitespace() {
+            pending_space = true;
+        } else {
+            if pending_space && !out.is_empty() {
+                out.push(' ');
+            }
+            pending_space = false;
+            out.push(ch);
+        }
+    }
+    out
+}
+
+impl ContainerCondition {
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn parse(prelude: &str) -> Self {
+        let text = prelude.trim();
+        let (name, condition) = match text.split_once(char::is_whitespace) {
+            Some((first, rest))
+                if !first.starts_with('(')
+                    && !first.eq_ignore_ascii_case("not")
+                    && !first.eq_ignore_ascii_case("and")
+                    && !first.eq_ignore_ascii_case("or")
+                    && !(first.len() >= 6 && first[..6].eq_ignore_ascii_case("style(")) =>
+            {
+                (Some(crate::grid::intern_name(first)), rest.trim())
+            }
+            _ => (None, text),
+        };
+        let (expr, has_style) = parse_container_expr(condition, 0);
+        Self {
+            name,
+            has_style,
+            expr,
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn matches(
+        &self,
+        sheet: &Stylesheet,
+        document: &Document,
+        node: NodeId,
+        state: &StyleState,
+    ) -> bool {
+        if !self.has_style
+            && let ContainerExpr::Size(query) = &self.expr
+        {
+            return matches_size_container_query(query, self.name, document, node, state)
+                == Some(true);
+        }
+        let style_container = find_style_container(sheet, document, node, self.name, state);
+        eval_container_expr(
+            &self.expr,
+            self.name,
+            style_container,
+            sheet,
+            document,
+            node,
+            state,
+        ) == Some(true)
+    }
+}
+
+fn find_style_container(
+    sheet: &Stylesheet,
+    document: &Document,
+    node: NodeId,
+    name: Option<u32>,
+    state: &StyleState,
+) -> Option<NodeId> {
+    let shadows = document.has_shadow_roots();
+    let mut current = if shadows {
+        document.composed_parent(node)
+    } else {
+        document.parent(node)
+    };
+    while let Some(anc) = current {
+        if document.element(anc).is_some() {
+            match name {
+                None => return Some(anc),
+                Some(target) => {
+                    if sheet.element_has_container_name(document, anc, target, state) {
+                        return Some(anc);
+                    }
+                }
+            }
+        }
+        current = if shadows {
+            document.composed_parent(anc)
+        } else {
+            document.parent(anc)
+        };
+    }
+    None
+}
+
+fn matches_size_container_query(
+    query: &ContainerQuery,
+    name: Option<u32>,
+    document: &Document,
+    node: NodeId,
+    state: &StyleState,
+) -> Option<bool> {
+    let matched = document.ancestors(node).find_map(|ancestor| {
+        state
+            .container_sizes
+            .get(&ancestor)
+            .filter(|size| name.is_none_or(|n| container_name_matches(size.name, n)))
+            .map(|size| (ancestor, *size))
+    })?;
+    if name.is_none() {
+        return Some(query.matches(document, node, state));
+    }
+    // evaluate against the exact named ancestor container (supporting multi-name and nested containers)
+    let mut one = BTreeMap::new();
+    let mut projected = matched.1;
+    projected.name = None;
+    one.insert(matched.0, projected);
+    let probe = StyleState {
+        container_sizes: Shared::from_value(one),
+        ..StyleState::default()
+    };
+    Some(query.matches(document, node, &probe))
+}
+
+fn eval_container_expr(
+    expr: &ContainerExpr,
+    name: Option<u32>,
+    style_container: Option<NodeId>,
+    sheet: &Stylesheet,
+    document: &Document,
+    node: NodeId,
+    state: &StyleState,
+) -> Option<bool> {
+    match expr {
+        ContainerExpr::Size(query) => {
+            matches_size_container_query(query, name, document, node, state)
+        }
+        ContainerExpr::Style(style_expr) => {
+            let container = style_container?;
+            Some(eval_style_query_expr(
+                style_expr, sheet, document, container, state,
+            ))
+        }
+        ContainerExpr::Not(inner) => {
+            eval_container_expr(inner, name, style_container, sheet, document, node, state)
+                .map(|v| !v)
+        }
+        ContainerExpr::And(items) => {
+            let mut any_unknown = false;
+            for item in items {
+                match eval_container_expr(item, name, style_container, sheet, document, node, state)
+                {
+                    Some(false) => return Some(false),
+                    None => any_unknown = true,
+                    Some(true) => {}
+                }
+            }
+            if any_unknown { None } else { Some(true) }
+        }
+        ContainerExpr::Or(items) => {
+            let mut any_unknown = false;
+            for item in items {
+                match eval_container_expr(item, name, style_container, sheet, document, node, state)
+                {
+                    Some(true) => return Some(true),
+                    None => any_unknown = true,
+                    Some(false) => {}
+                }
+            }
+            if any_unknown { None } else { Some(false) }
+        }
+    }
+}
+
+fn container_custom_props_for(
+    sheet: &Stylesheet,
+    document: &Document,
+    container: NodeId,
+    state: &StyleState,
+) -> Option<BTreeMap<String, String>> {
+    let from_populating = POPULATING_ANCESTORS.with(|stack| {
+        let stack = stack.borrow();
+        stack
+            .iter()
+            .rev()
+            .find(|(id, _)| *id == container)
+            .map(|(_, map)| map.clone())
+    });
+    if from_populating.is_some() {
+        return from_populating;
+    }
+    if let Some(map) = inherited_custom_properties(state, document, container) {
+        return Some(map.clone());
+    }
+    let depth = STYLE_QUERY_DEPTH.with(|d| d.get());
+    if depth >= 8 || !state.custom_properties.is_empty() {
+        return None;
+    }
+    // fallback for direct style_for calls when populate_custom_properties was not run
+    STYLE_QUERY_DEPTH.with(|d| d.set(depth + 1));
+    let mut probe = state.clone();
+    sheet.populate_custom_properties(document, &mut probe);
+    STYLE_QUERY_DEPTH.with(|d| d.set(depth));
+    inherited_custom_properties(&probe, document, container).cloned()
+}
+
+fn eval_style_query_expr(
+    expr: &StyleQueryExpr,
+    sheet: &Stylesheet,
+    document: &Document,
+    container: NodeId,
+    state: &StyleState,
+) -> bool {
+    match expr {
+        StyleQueryExpr::False => false,
+        StyleQueryExpr::Not(inner) => {
+            !eval_style_query_expr(inner, sheet, document, container, state)
+        }
+        StyleQueryExpr::And(items) => items
+            .iter()
+            .all(|item| eval_style_query_expr(item, sheet, document, container, state)),
+        StyleQueryExpr::Or(items) => items
+            .iter()
+            .any(|item| eval_style_query_expr(item, sheet, document, container, state)),
+        StyleQueryExpr::CustomProp { name, value } => {
+            let empty = BTreeMap::new();
+            let props =
+                container_custom_props_for(sheet, document, container, state).unwrap_or(empty);
+            let reg = sheet.registered_property(document, name);
+            let reg_initial = reg.and_then(|r| r.initial_value.as_deref());
+            let actual = sheet
+                .animated_custom_property_value(document, container, name, state)
+                .or_else(|| {
+                    props
+                        .get(name)
+                        .and_then(|raw| resolve_custom_value(raw, &props).map(Cow::into_owned))
+                })
+                .or_else(|| reg_initial.map(str::to_string));
+            match value {
+                None => match (&actual, reg_initial) {
+                    (None, _) => false,
+                    (Some(act), Some(init)) => {
+                        normalize_style_query_value(act) != normalize_style_query_value(init)
+                    }
+                    (Some(act), None) => !act.trim().is_empty(),
+                },
+                Some(expected_raw) => {
+                    if expected_raw.eq_ignore_ascii_case("initial") {
+                        return match (&actual, reg_initial) {
+                            (None, _) => true,
+                            (Some(act), Some(init)) => {
+                                normalize_style_query_value(act)
+                                    == normalize_style_query_value(init)
+                            }
+                            (Some(_), None) => false,
+                        };
+                    }
+                    let Some(actual_val) = actual else {
+                        return false;
+                    };
+                    let Some(expected_resolved) = resolve_custom_value(expected_raw, &props) else {
+                        return false;
+                    };
+                    let expected_final = if let Some(r) = reg {
+                        validate_registered_value(&r.syntax, &expected_resolved, false, 16.0)
+                            .unwrap_or_else(|| expected_resolved.into_owned())
+                    } else {
+                        expected_resolved.into_owned()
+                    };
+                    normalize_style_query_value(&actual_val)
+                        == normalize_style_query_value(&expected_final)
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 enum RuleCondition {
     Media(Rc<MediaQueryList>),
@@ -16621,20 +17520,32 @@ enum RuleCondition {
         screen: Rc<MediaQueryList>,
         print: Rc<MediaQueryList>,
     },
-    Container(Rc<ContainerQuery>),
+    Container(Rc<ContainerCondition>),
 }
 
 impl Rule {
     #[inline]
-    fn applies(&self, document: &Document, node: NodeId, state: &StyleState) -> bool {
+    fn applies(
+        &self,
+        sheet: &Stylesheet,
+        document: &Document,
+        node: NodeId,
+        state: &StyleState,
+    ) -> bool {
         if self.conditions.is_empty() {
             return true;
         }
-        self.applies_conditions(document, node, state)
+        self.applies_conditions(sheet, document, node, state)
     }
 
     #[cold]
-    fn applies_conditions(&self, document: &Document, node: NodeId, state: &StyleState) -> bool {
+    fn applies_conditions(
+        &self,
+        sheet: &Stylesheet,
+        document: &Document,
+        node: NodeId,
+        state: &StyleState,
+    ) -> bool {
         self.conditions.iter().all(|condition| match condition {
             RuleCondition::Media(media) => media.matches(state),
             RuleCondition::TypedMedia { screen, print } => {
@@ -16644,7 +17555,7 @@ impl Rule {
                     screen.matches(state)
                 }
             }
-            RuleCondition::Container(query) => query.matches(document, node, state),
+            RuleCondition::Container(query) => query.matches(sheet, document, node, state),
         })
     }
 }
@@ -17087,13 +17998,9 @@ fn parse_at_rule(
                 inner.conditions.push(RuleCondition::Media(screen));
             }
         }
-        "container" => {
-            inner
-                .conditions
-                .push(RuleCondition::Container(Rc::new(ContainerQuery::parse(
-                    prelude,
-                ))))
-        }
+        "container" => inner.conditions.push(RuleCondition::Container(Rc::new(
+            ContainerCondition::parse(prelude),
+        ))),
         "scope" => {
             let resolved_prelude = match inner.parent.as_deref() {
                 Some(parent) => {
@@ -17692,7 +18599,7 @@ fn parse_column_count(value: &str) -> Option<Option<u32>> {
     if trimmed.eq_ignore_ascii_case("auto") {
         return Some(None);
     }
-    let count = trimmed.parse::<i32>().ok()?;
+    let count = math::eval_integer(trimmed)?;
     (count >= 1).then_some(Some(count as u32))
 }
 
@@ -18623,6 +19530,58 @@ fn clear_anchor_size(style: &mut Style, slot: usize) {
     }
 }
 
+fn set_anchor_margin(style: &mut Style, side: usize, value: &str) {
+    mutate_anchor_style(style, |data| {
+        data.margin_exprs[side] = Some(value.trim().to_string());
+    });
+}
+
+fn clear_anchor_margin(style: &mut Style, side: usize) {
+    if style
+        .anchor
+        .is_some_and(|handle| handle.data().margin_exprs[side].is_some())
+    {
+        mutate_anchor_style(style, |data| {
+            data.margin_exprs[side] = None;
+        });
+    }
+}
+
+fn apply_margin_shorthand_with_anchor(style: &mut Style, value: &str) {
+    let words = split_words(value);
+    if words.is_empty() || words.len() > 4 {
+        return;
+    }
+    let mut parsed: Vec<(Length, Option<&str>)> = Vec::with_capacity(words.len());
+    for word in words {
+        if let Some(len) = parse_length(word) {
+            parsed.push((len, None));
+        } else if is_valid_anchor_expr(word, false) {
+            parsed.push((Length::px(0.0), Some(word)));
+        } else {
+            return;
+        }
+    }
+    let expanded = match parsed.as_slice() {
+        [a] => [*a, *a, *a, *a],
+        [a, b] => [*a, *b, *a, *b],
+        [a, b, c] => [*a, *b, *c, *b],
+        [a, b, c, d] => [*a, *b, *c, *d],
+        _ => return,
+    };
+    style.margin = Edges {
+        top: expanded[0].0,
+        right: expanded[1].0,
+        bottom: expanded[2].0,
+        left: expanded[3].0,
+    };
+    mutate_anchor_style(style, |data| {
+        for (slot, (_, expr)) in expanded.iter().enumerate() {
+            data.margin_exprs[slot] = expr.map(|text| text.trim().to_string());
+        }
+    });
+}
+
 fn apply_inset_shorthand_with_anchor(style: &mut Style, value: &str) {
     let words = split_words(value);
     if words.is_empty() || words.len() > 4 {
@@ -18787,6 +19746,7 @@ pub(crate) fn apply_try_tactic(
             std::mem::swap(&mut style.inset.left, &mut style.inset.right);
             std::mem::swap(&mut style.margin.left, &mut style.margin.right);
             data.inset_exprs.swap(1, 3);
+            data.margin_exprs.swap(1, 3);
             let map_side = |side: AnchorSide| match side {
                 AnchorSide::Left => AnchorSide::Right,
                 AnchorSide::Right => AnchorSide::Left,
@@ -18810,6 +19770,7 @@ pub(crate) fn apply_try_tactic(
             std::mem::swap(&mut style.inset.top, &mut style.inset.bottom);
             std::mem::swap(&mut style.margin.top, &mut style.margin.bottom);
             data.inset_exprs.swap(0, 2);
+            data.margin_exprs.swap(0, 2);
             let map_side = |side: AnchorSide| match side {
                 AnchorSide::Top => AnchorSide::Bottom,
                 AnchorSide::Bottom => AnchorSide::Top,
@@ -18888,6 +19849,8 @@ pub(crate) fn apply_try_tactic(
             };
             data.inset_exprs.swap(bs, is_);
             data.inset_exprs.swap(be, ie);
+            data.margin_exprs.swap(bs, is_);
+            data.margin_exprs.swap(be, ie);
             let map_side = |side: AnchorSide| {
                 if side == bs_a {
                     is_a
@@ -18914,6 +19877,10 @@ pub(crate) fn apply_try_tactic(
             for slot in 0..4 {
                 if let Some(expr) = data.inset_exprs[slot].take() {
                     data.inset_exprs[slot] = Some(rewrite_anchor_expr(&expr, &map_side, &map_size));
+                }
+                if let Some(expr) = data.margin_exprs[slot].take() {
+                    data.margin_exprs[slot] =
+                        Some(rewrite_anchor_expr(&expr, &map_side, &map_size));
                 }
             }
             std::mem::swap(&mut style.width, &mut style.height);
@@ -19294,11 +20261,28 @@ fn parse_container_type(value: &str) -> Option<bool> {
 }
 
 fn parse_container_name(value: &str) -> Option<u32> {
-    value
+    let names: Vec<u32> = value
         .split_ascii_whitespace()
-        .next()
         .filter(|name| !name.eq_ignore_ascii_case("none"))
         .map(crate::grid::intern_name)
+        .collect();
+    match names.as_slice() {
+        [] => None,
+        [single] => Some(*single),
+        _ => {
+            let idx = CONTAINER_NAME_LISTS.with(|lists| {
+                let mut lists = lists.borrow_mut();
+                if let Some(pos) = lists.iter().position(|existing| existing == &names) {
+                    pos
+                } else {
+                    let pos = lists.len();
+                    lists.push(names);
+                    pos
+                }
+            });
+            Some(MULTI_CONTAINER_NAME_BIT | (idx as u32))
+        }
+    }
 }
 
 // font: style and weight words, then a size with an optional line height, then the families
@@ -20193,6 +21177,9 @@ fn length_token(token: &str, percent: bool) -> bool {
 }
 
 fn number_token(token: &str) -> Option<f64> {
+    if token.as_bytes().contains(&b'(') {
+        return math::eval_number(token).map(f64::from);
+    }
     let token = token.strip_prefix('+').unwrap_or(token);
     (!token.is_empty() && !token.contains(|c: char| c.is_ascii_alphabetic() && c != 'e'))
         .then(|| token.parse().ok())
@@ -20286,12 +21273,12 @@ fn numeric_grammar_accepts(property: &str, value: &str) -> Option<bool> {
         | "margin-inline-start"
         | "margin-inline-end"
         | "margin-block-start"
-        | "margin-block-end" => sides(1, &["auto"], true),
+        | "margin-block-end" => anchor_sides(1, &["auto"], true, false),
         "top" | "right" | "bottom" | "left" | "inset-block-start" | "inset-block-end"
         | "inset-inline-start" | "inset-inline-end" => anchor_sides(1, &["auto"], true, true),
-        "margin-inline" | "margin-block" => sides(2, &["auto"], true),
+        "margin-inline" | "margin-block" => anchor_sides(2, &["auto"], true, false),
         "inset-inline" | "inset-block" => anchor_sides(2, &["auto"], true, true),
-        "margin" => sides(4, &["auto"], true),
+        "margin" => anchor_sides(4, &["auto"], true, false),
         "inset" => anchor_sides(4, &["auto"], true, true),
         "padding-top"
         | "padding-right"
@@ -20349,12 +21336,24 @@ fn numeric_grammar_accepts(property: &str, value: &str) -> Option<bool> {
         "opacity" | "fill-opacity" | "stroke-opacity" => match &tokens[..] {
             [token] => {
                 number_token(token).is_some()
+                    || math::eval_percentage(token).is_some()
                     || token.strip_suffix('%').and_then(number_token).is_some()
             }
             _ => false,
         },
-        "z-index" => lower == "auto" || single_number().is_some_and(|number| number.fract() == 0.0),
-        "order" => single_number().is_some_and(|number| number.fract() == 0.0),
+        "z-index" => {
+            lower == "auto"
+                || single_number().is_some_and(|number| number.fract() == 0.0)
+                || (tokens.len() == 1
+                    && tokens[0].as_bytes().contains(&b'(')
+                    && math::eval_integer(tokens[0]).is_some())
+        }
+        "order" => {
+            single_number().is_some_and(|number| number.fract() == 0.0)
+                || (tokens.len() == 1
+                    && tokens[0].as_bytes().contains(&b'(')
+                    && math::eval_integer(tokens[0]).is_some())
+        }
         "flex-grow" | "flex-shrink" => single_number().is_some_and(|number| number >= 0.0),
         "line-height" => {
             lower == "normal"
@@ -20777,6 +21776,27 @@ pub(crate) fn supports_declaration(property: &str, value: &str) -> bool {
                 || crate::colors::names_system_color(&lower)
                 || parse_color(value).is_some()
         }
+        "transform" => {
+            let lower = value.trim().to_ascii_lowercase();
+            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
+                || lower.contains("var(")
+                || lower == "none"
+                || parse_translate(value).is_some()
+                || crate::transform::parse_transform_list(value).is_some()
+        }
+        "translate" | "rotate" | "scale" => {
+            let lower = value.trim().to_ascii_lowercase();
+            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
+                || lower.contains("var(")
+                || lower == "none"
+                || parse_individual_transform(&property, value).is_some()
+        }
+        "aspect-ratio" => {
+            let lower = value.trim().to_ascii_lowercase();
+            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
+                || lower.contains("var(")
+                || parse_aspect_ratio(value).is_some()
+        }
         "background-image" => {
             let lower = value.trim().to_ascii_lowercase();
             if CSS_WIDE_KEYWORDS.contains(&lower.as_str()) || lower.contains("var(") {
@@ -20946,6 +21966,16 @@ fn parse_declaration(text: &str) -> Result<Declaration, String> {
             && crate::clip_path::ClipPath::parse(value).is_none()
         {
             return Err(format!("invalid clip-path declaration: {text}"));
+        }
+    } else if !property.starts_with("--") && value.as_bytes().contains(&b'(') {
+        let lower = value.to_ascii_lowercase();
+        if !lower.contains("var(")
+            && !lower.contains("env(")
+            && !lower.contains("attr(")
+            && !lower.contains("fit-content(")
+            && numeric_grammar_accepts(&property, value) == Some(false)
+        {
+            return Err(format!("invalid {property} declaration: {text}"));
         }
     }
     Ok(Declaration {
@@ -21812,13 +22842,13 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
                     style.height = Length::Auto;
                 }
                 set_anchor_size(style, axis, value);
-            } else {
-                style.content_size[axis] = match ascii_lower(value).as_ref() {
-                    "fit-content" => ContentSize::Fit,
-                    "max-content" => ContentSize::Max,
-                    "min-content" => ContentSize::Min,
-                    _ => ContentSize::None,
-                };
+            } else if let Some(content) = match ascii_lower(value).as_ref() {
+                "fit-content" => Some(ContentSize::Fit),
+                "max-content" => Some(ContentSize::Max),
+                "min-content" => Some(ContentSize::Min),
+                _ => None,
+            } {
+                style.content_size[axis] = content;
                 if axis == 0 {
                     style.width = Length::Auto;
                 } else {
@@ -21839,7 +22869,10 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
             } else if is_valid_anchor_expr(value, false) {
                 style.min_width = Length::Auto;
                 set_anchor_size(style, 2, value);
-            } else {
+            } else if matches!(
+                ascii_lower(value).as_ref(),
+                "none" | "min-content" | "max-content" | "fit-content"
+            ) {
                 style.min_width = Length::Auto;
                 if style.anchor.is_some() {
                     clear_anchor_size(style, 2);
@@ -21855,7 +22888,10 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
             } else if is_valid_anchor_expr(value, false) {
                 style.max_width = Length::Auto;
                 set_anchor_size(style, 3, value);
-            } else {
+            } else if matches!(
+                ascii_lower(value).as_ref(),
+                "none" | "min-content" | "max-content" | "fit-content"
+            ) {
                 style.max_width = Length::Auto;
                 if style.anchor.is_some() {
                     clear_anchor_size(style, 3);
@@ -21871,7 +22907,10 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
             } else if is_valid_anchor_expr(value, false) {
                 style.min_height = Length::Auto;
                 set_anchor_size(style, 4, value);
-            } else {
+            } else if matches!(
+                ascii_lower(value).as_ref(),
+                "none" | "min-content" | "max-content" | "fit-content"
+            ) {
                 style.min_height = Length::Auto;
                 if style.anchor.is_some() {
                     clear_anchor_size(style, 4);
@@ -21887,7 +22926,10 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
             } else if is_valid_anchor_expr(value, false) {
                 style.max_height = Length::Auto;
                 set_anchor_size(style, 5, value);
-            } else {
+            } else if matches!(
+                ascii_lower(value).as_ref(),
+                "none" | "min-content" | "max-content" | "fit-content"
+            ) {
                 style.max_height = Length::Auto;
                 if style.anchor.is_some() {
                     clear_anchor_size(style, 5);
@@ -21901,11 +22943,45 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
                 BoxSizing::ContentBox
             };
         }
-        "margin" => style.margin = parse_edges(value),
-        "margin-top" => style.margin.top = parse_length(value).unwrap_or(style.margin.top),
-        "margin-right" => style.margin.right = parse_length(value).unwrap_or(style.margin.right),
-        "margin-bottom" => style.margin.bottom = parse_length(value).unwrap_or(style.margin.bottom),
-        "margin-left" => style.margin.left = parse_length(value).unwrap_or(style.margin.left),
+        "margin" => {
+            if contains_anchor_fn(value) {
+                apply_margin_shorthand_with_anchor(style, value);
+            } else {
+                style.margin = parse_edges(value);
+                if style.anchor.is_some() {
+                    for side in 0..4 {
+                        clear_anchor_margin(style, side);
+                    }
+                }
+            }
+        }
+        "margin-top" | "margin-right" | "margin-bottom" | "margin-left" => {
+            let side = match property {
+                "margin-top" => 0,
+                "margin-right" => 1,
+                "margin-bottom" => 2,
+                _ => 3,
+            };
+            if let Some(len) = parse_length(value) {
+                match side {
+                    0 => style.margin.top = len,
+                    1 => style.margin.right = len,
+                    2 => style.margin.bottom = len,
+                    _ => style.margin.left = len,
+                }
+                if style.anchor.is_some() {
+                    clear_anchor_margin(style, side);
+                }
+            } else if is_valid_anchor_expr(value, false) {
+                match side {
+                    0 => style.margin.top = Length::px(0.0),
+                    1 => style.margin.right = Length::px(0.0),
+                    2 => style.margin.bottom = Length::px(0.0),
+                    _ => style.margin.left = Length::px(0.0),
+                }
+                set_anchor_margin(style, side, value);
+            }
+        }
         "padding" => style.padding = parse_edges(value),
         "padding-top" => style.padding.top = parse_length(value).unwrap_or(style.padding.top),
         "padding-right" => style.padding.right = parse_length(value).unwrap_or(style.padding.right),
@@ -22081,7 +23157,9 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
         | "transition-timing-function"
         | "transition-delay" => {}
         "opacity" => {
-            if let Some(opacity) = parse_number(value) {
+            if let Some(opacity) =
+                parse_number(value).or_else(|| math::eval_percentage(value).map(|p| p / 100.0))
+            {
                 style.opacity = opacity.clamp(0.0, 1.0);
             }
         }
@@ -22249,7 +23327,7 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
             };
         }
         "order" => {
-            if let Ok(order) = value.trim().parse::<i32>() {
+            if let Some(order) = math::eval_integer(value) {
                 style.order = order;
             }
         }
@@ -22480,34 +23558,106 @@ pub(crate) fn parse_length(value: &str) -> Option<Length> {
     if value == "auto" {
         return Some(Length::Auto);
     }
+    if value.as_bytes().last() == Some(&b')') {
+        return parse_function_length(value);
+    }
+    let (number, unit) = split_length_unit(value)?;
+    if !number.is_finite() {
+        return None;
+    }
+    Some(match unit {
+        "px" | "" => Length::Px(number),
+        "%" => Length::percent(number),
+        "em" => Length::em(number),
+        "rem" => {
+            if number == 0.0 {
+                Length::Px(0.0)
+            } else {
+                Length::Rem(number)
+            }
+        }
+        "vw" => {
+            if number == 0.0 {
+                Length::Px(0.0)
+            } else {
+                Length::Vw(number)
+            }
+        }
+        "vh" => {
+            if number == 0.0 {
+                Length::Px(0.0)
+            } else {
+                Length::Vh(number)
+            }
+        }
+        "ch" => {
+            if number == 0.0 {
+                Length::Px(0.0)
+            } else {
+                Length::Ch(number)
+            }
+        }
+        "in" => Length::Px(number * 96.0),
+        "cm" => Length::Px(number * (96.0 / 2.54)),
+        "mm" => Length::Px(number * (96.0 / 25.4)),
+        "q" => Length::Px(number * (96.0 / 101.6)),
+        "pt" => Length::Px(number * (96.0 / 72.0)),
+        "pc" => Length::Px(number * 16.0),
+        "vmin" | "vmax" => {
+            if number == 0.0 {
+                Length::Px(0.0)
+            } else {
+                let environment = layout_environment();
+                let smaller_is_width = environment.viewport.width <= environment.viewport.height;
+                if (unit == "vmin") == smaller_is_width {
+                    Length::Vw(number)
+                } else {
+                    Length::Vh(number)
+                }
+            }
+        }
+        "cqw" => Length::Cqw(number),
+        "cqh" => Length::Cqh(number),
+        "cqi" => Length::Cqi(number),
+        "cqb" => Length::Cqb(number),
+        "cqmin" => Length::Cqmin(number),
+        "cqmax" => Length::Cqmax(number),
+        _ => return None,
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn parse_function_length(value: &str) -> Option<Length> {
     if let Some(expression) = value
         .strip_prefix("calc(")
         .and_then(|rest| rest.strip_suffix(')'))
+        && let Some(terms) = parse_length_sum(expression)
     {
-        return parse_length_sum(expression).map(Length::from_terms);
+        return Some(Length::from_terms(terms));
     }
     if let Some(arguments) = value
         .strip_prefix("clamp(")
         .and_then(|rest| rest.strip_suffix(')'))
+        && let Some(terms) = parse_length_arguments(arguments, 3)
     {
-        let terms = parse_length_arguments(arguments, 3)?;
         return Some(Length::Clamp(TermsList::new(terms)));
     }
     if let Some(arguments) = value
         .strip_prefix("min(")
         .and_then(|rest| rest.strip_suffix(')'))
+        && let Some(terms) = parse_length_arguments(arguments, 2)
     {
-        let terms = parse_length_arguments(arguments, 2)?;
         return Some(Length::Smallest(TermsList::new(terms)));
     }
     if let Some(arguments) = value
         .strip_prefix("max(")
         .and_then(|rest| rest.strip_suffix(')'))
+        && let Some(terms) = parse_length_arguments(arguments, 2)
     {
-        let terms = parse_length_arguments(arguments, 2)?;
         return Some(Length::Largest(TermsList::new(terms)));
     }
-    parse_length_unit(value).map(Length::from_terms)
+    math::eval_length(value)
 }
 
 fn parse_length_arguments(arguments: &str, expected: usize) -> Option<Vec<LengthTerms>> {
@@ -22564,14 +23714,15 @@ fn split_length_unit(value: &str) -> Option<(f32, &str)> {
     if value == "0" {
         return Some((0.0, "px"));
     }
-    let split = value
-        .find(|character: char| !matches!(character, '0'..='9' | '.' | '-' | '+'))
-        .unwrap_or(value.len());
-    let (number, unit) = value.split_at(split);
-    let number = number.trim();
-    if number.is_empty() {
+    let bytes = value.as_bytes();
+    let mut split = 0;
+    while split < bytes.len() && matches!(bytes[split], b'0'..=b'9' | b'.' | b'-' | b'+') {
+        split += 1;
+    }
+    if split == 0 {
         return None;
     }
+    let (number, unit) = value.split_at(split);
     number.parse::<f32>().ok().map(|number| (number, unit))
 }
 
@@ -22692,6 +23843,7 @@ fn calc_tokens(expression: &str) -> Option<Vec<CalcToken>> {
     let bytes = expression.as_bytes();
     let mut tokens = Vec::new();
     let mut index = 0;
+    let mut depth = 0usize;
     while index < bytes.len() {
         let byte = bytes[index];
         if byte.is_ascii_whitespace() {
@@ -22726,13 +23878,36 @@ fn calc_tokens(expression: &str) -> Option<Vec<CalcToken>> {
             continue;
         }
         match byte {
-            b'+' | b'-' | b'*' | b'/' => tokens.push(CalcToken::Operator(byte)),
-            b'(' => tokens.push(CalcToken::Open),
-            b')' => tokens.push(CalcToken::Close),
+            b'+' | b'-' => {
+                // css values 4 requires whitespace on both sides of binary + and -
+                if index == 0
+                    || !bytes[index - 1].is_ascii_whitespace()
+                    || !bytes.get(index + 1).is_some_and(u8::is_ascii_whitespace)
+                {
+                    return None;
+                }
+                tokens.push(CalcToken::Operator(byte));
+            }
+            b'*' | b'/' => tokens.push(CalcToken::Operator(byte)),
+            b'(' => {
+                depth += 1;
+                if depth > 64 {
+                    return None;
+                }
+                tokens.push(CalcToken::Open);
+            }
+            b')' => {
+                depth = depth.checked_sub(1)?;
+                tokens.push(CalcToken::Close);
+            }
             _ => {
                 // a nested calc() reads as plain parentheses; other functions are not linear
                 let rest = &expression[index..];
                 if rest.len() >= 5 && rest[..5].eq_ignore_ascii_case("calc(") {
+                    depth += 1;
+                    if depth > 64 {
+                        return None;
+                    }
                     tokens.push(CalcToken::Open);
                     index += 5;
                     continue;
@@ -22742,7 +23917,7 @@ fn calc_tokens(expression: &str) -> Option<Vec<CalcToken>> {
         }
         index += 1;
     }
-    Some(tokens)
+    (depth == 0).then_some(tokens)
 }
 
 fn calc_sum(tokens: &[CalcToken], cursor: &mut usize) -> Option<CalcValue> {
@@ -23104,14 +24279,14 @@ fn parse_line_height(value: &str) -> Option<(Length, bool)> {
     if value.eq_ignore_ascii_case("normal") {
         return Some((Length::Auto, false));
     }
-    if let Ok(multiplier) = value.parse::<f32>() {
-        return Some((Length::em(multiplier), false));
+    if let Some(multiplier) = math::eval_number(value) {
+        return (multiplier >= 0.0).then_some((Length::em(multiplier), false));
     }
     parse_length(value).map(|length| (length, true))
 }
 
 fn parse_number(value: &str) -> Option<f32> {
-    value.trim().parse().ok()
+    math::eval_number(value)
 }
 
 fn initial_animatable_value(property: &str) -> Option<&'static str> {
@@ -24845,7 +26020,7 @@ fn parse_z_index(value: &str) -> Option<i32> {
     if value.eq_ignore_ascii_case("auto") {
         return None;
     }
-    value.parse().ok()
+    math::eval_integer(value)
 }
 
 fn parse_gap_length(value: &str) -> Option<Length> {
@@ -24946,13 +26121,11 @@ fn parse_individual_transform(
     value: &str,
 ) -> Option<crate::transform::TransformOp> {
     use crate::transform::{TransformOp, parse_angle};
-    let words = value.split_whitespace().collect::<Vec<_>>();
+    let words = split_words(value);
     let number = |word: &str| -> Option<f32> {
-        match word.strip_suffix('%') {
-            Some(percent) => percent.parse::<f32>().ok().map(|value| value / 100.0),
-            None => word.parse::<f32>().ok(),
-        }
-        .filter(|value| value.is_finite())
+        math::eval_number(word)
+            .or_else(|| math::eval_percentage(word).map(|p| p / 100.0))
+            .filter(|value| value.is_finite())
     };
     match (property, words.as_slice()) {
         ("translate", [x]) => Some(TransformOp::Translate(
@@ -25219,12 +26392,25 @@ fn parse_aspect_ratio(value: &str) -> Option<Option<f32>> {
     if ratio.is_empty() {
         return (value == "auto").then_some(None);
     }
-    let (width, height) = match ratio.split_once('/') {
-        Some((width, height)) => (
-            width.trim().parse::<f32>().ok()?,
-            height.trim().parse::<f32>().ok()?,
+    let mut depth = 0_usize;
+    let mut slash = None;
+    for (idx, b) in ratio.bytes().enumerate() {
+        match b {
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            b'/' if depth == 0 => {
+                slash = Some(idx);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let (width, height) = match slash {
+        Some(pos) => (
+            math::eval_number(ratio[..pos].trim())?,
+            math::eval_number(ratio[pos + 1..].trim())?,
         ),
-        None => (ratio.parse::<f32>().ok()?, 1.0),
+        None => (math::eval_number(ratio)?, 1.0),
     };
     (width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0)
         .then_some(Some(width / height))
@@ -25387,6 +26573,1152 @@ fn unshift_rules(rules: &mut [Rule], shifts: &[(usize, usize)]) {
     for rule in rules {
         rule.header = shifted(rule.header.start, true)..shifted(rule.header.end, false);
         rule.block = shifted(rule.block.start, false)..shifted(rule.block.end, true);
+    }
+}
+
+pub(crate) mod math {
+    use super::{Length, active_container_axes, layout_environment, zero_advance};
+    use crate::hashing::HashMap;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    const MAX_MATH_DEPTH: usize = 64;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub(crate) struct MathId(pub(crate) u32);
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum RoundMode {
+        Nearest,
+        Up,
+        Down,
+        ToZero,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum ValueKind {
+        Number,
+        Length,
+        Percent,
+        Angle,
+        Flex,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum BinOp {
+        Add,
+        Sub,
+        Mul,
+        Div,
+        Mod,
+        Rem,
+        Pow,
+        Atan2,
+        Log,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum UnaryOp {
+        Neg,
+        Abs,
+        Sign,
+        Sin,
+        Cos,
+        Tan,
+        Asin,
+        Acos,
+        Atan,
+        Sqrt,
+        Exp,
+        Ln,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum UnitVal {
+        Const(f64),
+        Em(f64),
+        Rem(f64),
+        Percent(f64),
+        Vw(f64),
+        Vh(f64),
+        Vmin(f64),
+        Vmax(f64),
+        Ch(f64),
+        Cqw(f64),
+        Cqh(f64),
+        Cqi(f64),
+        Cqb(f64),
+        Cqmin(f64),
+        Cqmax(f64),
+    }
+
+    #[derive(Clone, Debug)]
+    enum MathNode {
+        Leaf(UnitVal),
+        Unary(UnaryOp, Box<MathNode>),
+        Binary(BinOp, Box<MathNode>, Box<MathNode>),
+        Round(RoundMode, Box<MathNode>, Box<MathNode>),
+        Min(Vec<MathNode>),
+        Max(Vec<MathNode>),
+        Clamp(Box<MathNode>, Box<MathNode>, Box<MathNode>),
+        Hypot(Vec<MathNode>),
+    }
+
+    #[derive(Default)]
+    struct MathTable {
+        entries: Vec<Rc<MathNode>>,
+        index: HashMap<String, u32>,
+    }
+
+    thread_local! {
+        static MATH_EXPRS: RefCell<MathTable> = RefCell::new(MathTable::default());
+    }
+
+    const MATH_HAS_PERCENT_BIT: u32 = 0x8000_0000;
+
+    impl MathId {
+        fn intern(node: MathNode) -> Self {
+            let key = format!("{node:?}");
+            let has_percent = node.has_percent();
+            let flag = if has_percent { MATH_HAS_PERCENT_BIT } else { 0 };
+            MATH_EXPRS.with(|table| {
+                let mut table = table.borrow_mut();
+                if let Some(&id) = table.index.get(&key) {
+                    return Self(id | flag);
+                }
+                let id = table.entries.len() as u32;
+                table.entries.push(Rc::new(node));
+                table.index.insert(key, id);
+                Self(id | flag)
+            })
+        }
+
+        #[inline(always)]
+        pub(crate) fn has_percent(self) -> bool {
+            (self.0 & MATH_HAS_PERCENT_BIT) != 0
+        }
+
+        pub(crate) fn resolve(self, containing: f32, font_size: f32) -> Option<f32> {
+            let idx = (self.0 & !MATH_HAS_PERCENT_BIT) as usize;
+            let stored = MATH_EXPRS.with(|table| table.borrow().entries.get(idx).cloned())?;
+            let value = stored.eval(f64::from(containing), f64::from(font_size));
+            (value.is_finite()).then_some(value as f32)
+        }
+    }
+
+    impl MathNode {
+        fn as_const(&self) -> Option<f64> {
+            match self {
+                Self::Leaf(UnitVal::Const(v)) => Some(*v),
+                _ => None,
+            }
+        }
+
+        fn has_percent(&self) -> bool {
+            match self {
+                Self::Leaf(UnitVal::Percent(v)) => *v != 0.0,
+                Self::Leaf(_) => false,
+                Self::Unary(_, a) => a.has_percent(),
+                Self::Binary(_, a, b) | Self::Round(_, a, b) => a.has_percent() || b.has_percent(),
+                Self::Min(items) | Self::Max(items) | Self::Hypot(items) => {
+                    items.iter().any(Self::has_percent)
+                }
+                Self::Clamp(lo, v, hi) => lo.has_percent() || v.has_percent() || hi.has_percent(),
+            }
+        }
+
+        fn eval(&self, containing: f64, font_size: f64) -> f64 {
+            match self {
+                Self::Leaf(unit) => eval_unit(*unit, containing, font_size),
+                Self::Unary(op, inner) => eval_unary(*op, inner.eval(containing, font_size)),
+                Self::Binary(op, left, right) => eval_binary(
+                    *op,
+                    left.eval(containing, font_size),
+                    right.eval(containing, font_size),
+                ),
+                Self::Round(mode, a, b) => eval_round(
+                    *mode,
+                    a.eval(containing, font_size),
+                    b.eval(containing, font_size),
+                ),
+                Self::Min(items) => {
+                    let mut out = f64::INFINITY;
+                    for item in items {
+                        let v = item.eval(containing, font_size);
+                        if v.is_nan() {
+                            return f64::NAN;
+                        }
+                        if v < out {
+                            out = v;
+                        }
+                    }
+                    out
+                }
+                Self::Max(items) => {
+                    let mut out = f64::NEG_INFINITY;
+                    for item in items {
+                        let v = item.eval(containing, font_size);
+                        if v.is_nan() {
+                            return f64::NAN;
+                        }
+                        if v > out {
+                            out = v;
+                        }
+                    }
+                    out
+                }
+                Self::Clamp(lo, v, hi) => {
+                    let lo = lo.eval(containing, font_size);
+                    let v = v.eval(containing, font_size);
+                    let hi = hi.eval(containing, font_size);
+                    if lo.is_nan() || v.is_nan() || hi.is_nan() {
+                        return f64::NAN;
+                    }
+                    lo.max(v.min(hi))
+                }
+                Self::Hypot(items) => {
+                    let mut sum = 0.0;
+                    for item in items {
+                        let v = item.eval(containing, font_size);
+                        if v.is_nan() {
+                            return f64::NAN;
+                        }
+                        sum += v * v;
+                    }
+                    sum.sqrt()
+                }
+            }
+        }
+    }
+
+    fn eval_unit(unit: UnitVal, containing: f64, font_size: f64) -> f64 {
+        match unit {
+            UnitVal::Const(v) => v,
+            UnitVal::Em(v) => v * font_size,
+            UnitVal::Percent(v) => v * containing / 100.0,
+            UnitVal::Rem(v) => v * f64::from(layout_environment().root_font_size),
+            UnitVal::Vw(v) => v * f64::from(layout_environment().viewport.width) / 100.0,
+            UnitVal::Vh(v) => v * f64::from(layout_environment().viewport.height) / 100.0,
+            UnitVal::Vmin(v) => {
+                let vp = layout_environment().viewport;
+                v * f64::from(vp.width.min(vp.height)) / 100.0
+            }
+            UnitVal::Vmax(v) => {
+                let vp = layout_environment().viewport;
+                v * f64::from(vp.width.max(vp.height)) / 100.0
+            }
+            UnitVal::Ch(v) => v * f64::from(zero_advance(font_size as f32)),
+            UnitVal::Cqw(v) => {
+                let (w, _, _, _) = active_container_axes(layout_environment());
+                v * f64::from(w) / 100.0
+            }
+            UnitVal::Cqh(v) => {
+                let (_, h, _, _) = active_container_axes(layout_environment());
+                v * f64::from(h) / 100.0
+            }
+            UnitVal::Cqi(v) => {
+                let (_, _, i, _) = active_container_axes(layout_environment());
+                v * f64::from(i) / 100.0
+            }
+            UnitVal::Cqb(v) => {
+                let (_, _, _, b) = active_container_axes(layout_environment());
+                v * f64::from(b) / 100.0
+            }
+            UnitVal::Cqmin(v) => {
+                let (_, _, i, b) = active_container_axes(layout_environment());
+                v * f64::from(i.min(b)) / 100.0
+            }
+            UnitVal::Cqmax(v) => {
+                let (_, _, i, b) = active_container_axes(layout_environment());
+                v * f64::from(i.max(b)) / 100.0
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn clean_trig(v: f64) -> f64 {
+        if v.abs() < 1e-14 {
+            0.0
+        } else if (v - 1.0).abs() < 1e-14 {
+            1.0
+        } else if (v + 1.0).abs() < 1e-14 {
+            -1.0
+        } else {
+            v
+        }
+    }
+
+    // css values 4 stepped rounding with nearest ties broken toward positive infinity
+    pub(crate) fn eval_round(mode: RoundMode, a: f64, b: f64) -> f64 {
+        if a.is_nan() || b.is_nan() || b == 0.0 || (a.is_infinite() && b.is_infinite()) {
+            return f64::NAN;
+        }
+        if a.is_infinite() {
+            return a;
+        }
+        if b.is_infinite() {
+            return match mode {
+                RoundMode::Nearest | RoundMode::ToZero => {
+                    if a.is_sign_negative() {
+                        -0.0
+                    } else {
+                        0.0
+                    }
+                }
+                RoundMode::Up => {
+                    if a > 0.0 {
+                        f64::INFINITY
+                    } else if a == 0.0 {
+                        a
+                    } else {
+                        -0.0
+                    }
+                }
+                RoundMode::Down => {
+                    if a < 0.0 {
+                        f64::NEG_INFINITY
+                    } else if a == 0.0 {
+                        a
+                    } else {
+                        0.0
+                    }
+                }
+            };
+        }
+        let step = b.abs();
+        let q = a / step;
+        let out = match mode {
+            RoundMode::Nearest => (q + 0.5).floor() * step,
+            RoundMode::Up => q.ceil() * step,
+            RoundMode::Down => q.floor() * step,
+            RoundMode::ToZero => q.trunc() * step,
+        };
+        if out == 0.0 { 0.0 } else { out }
+    }
+
+    // css values 4 floored modulus keeping the sign of the divisor
+    pub(crate) fn eval_mod(a: f64, b: f64) -> f64 {
+        if a.is_nan() || b.is_nan() || b == 0.0 || a.is_infinite() {
+            return f64::NAN;
+        }
+        if b.is_infinite() {
+            return if a.is_sign_negative() == b.is_sign_negative() {
+                a
+            } else {
+                f64::NAN
+            };
+        }
+        let r = a - b * (a / b).floor();
+        if r == 0.0 { 0.0 } else { r }
+    }
+
+    // css values 4 truncated remainder keeping the sign of the dividend
+    pub(crate) fn eval_rem(a: f64, b: f64) -> f64 {
+        if a.is_nan() || b.is_nan() || b == 0.0 || a.is_infinite() {
+            return f64::NAN;
+        }
+        if b.is_infinite() {
+            return a;
+        }
+        let r = a % b;
+        if r == 0.0 { 0.0 } else { r }
+    }
+
+    fn eval_unary(op: UnaryOp, v: f64) -> f64 {
+        match op {
+            UnaryOp::Neg => -v,
+            UnaryOp::Abs => v.abs(),
+            UnaryOp::Sign => {
+                if v.is_nan() {
+                    f64::NAN
+                } else if v > 0.0 {
+                    1.0
+                } else if v < 0.0 {
+                    -1.0
+                } else {
+                    0.0
+                }
+            }
+            UnaryOp::Sin => clean_trig(v.sin()),
+            UnaryOp::Cos => clean_trig(v.cos()),
+            UnaryOp::Tan => {
+                let c = v.cos();
+                if c.abs() < 1e-15 {
+                    if v.sin().is_sign_negative() {
+                        f64::NEG_INFINITY
+                    } else {
+                        f64::INFINITY
+                    }
+                } else {
+                    clean_trig(v.tan())
+                }
+            }
+            UnaryOp::Asin => v.asin(),
+            UnaryOp::Acos => v.acos(),
+            UnaryOp::Atan => v.atan(),
+            UnaryOp::Sqrt => v.sqrt(),
+            UnaryOp::Exp => v.exp(),
+            UnaryOp::Ln => v.ln(),
+        }
+    }
+
+    fn eval_binary(op: BinOp, a: f64, b: f64) -> f64 {
+        match op {
+            BinOp::Add => a + b,
+            BinOp::Sub => a - b,
+            BinOp::Mul => a * b,
+            BinOp::Div => a / b,
+            BinOp::Mod => eval_mod(a, b),
+            BinOp::Rem => eval_rem(a, b),
+            BinOp::Pow => a.powf(b),
+            BinOp::Atan2 => a.atan2(b),
+            BinOp::Log => a.ln() / b.ln(),
+        }
+    }
+
+    fn combine_additive(a: ValueKind, b: ValueKind) -> Option<ValueKind> {
+        match (a, b) {
+            (ValueKind::Number, ValueKind::Number) => Some(ValueKind::Number),
+            (ValueKind::Angle, ValueKind::Angle) => Some(ValueKind::Angle),
+            (ValueKind::Percent, ValueKind::Percent) => Some(ValueKind::Percent),
+            (ValueKind::Flex, ValueKind::Flex) => Some(ValueKind::Flex),
+            (ValueKind::Length, ValueKind::Length)
+            | (ValueKind::Length, ValueKind::Percent)
+            | (ValueKind::Percent, ValueKind::Length) => Some(ValueKind::Length),
+            _ => None,
+        }
+    }
+
+    fn combine_mul(a: ValueKind, b: ValueKind) -> Option<ValueKind> {
+        match (a, b) {
+            (ValueKind::Number, other) | (other, ValueKind::Number) => Some(other),
+            _ => None,
+        }
+    }
+
+    fn combine_div(a: ValueKind, b: ValueKind) -> Option<ValueKind> {
+        match (a, b) {
+            (other, ValueKind::Number) => Some(other),
+            (ValueKind::Length, ValueKind::Length)
+            | (ValueKind::Percent, ValueKind::Percent)
+            | (ValueKind::Angle, ValueKind::Angle)
+            | (ValueKind::Flex, ValueKind::Flex)
+            | (ValueKind::Length, ValueKind::Percent)
+            | (ValueKind::Percent, ValueKind::Length) => Some(ValueKind::Number),
+            _ => None,
+        }
+    }
+
+    fn fold_unary(op: UnaryOp, node: MathNode) -> MathNode {
+        if let Some(v) = node.as_const() {
+            MathNode::Leaf(UnitVal::Const(eval_unary(op, v)))
+        } else {
+            MathNode::Unary(op, Box::new(node))
+        }
+    }
+
+    fn fold_binary(op: BinOp, left: MathNode, right: MathNode) -> MathNode {
+        if let (Some(a), Some(b)) = (left.as_const(), right.as_const()) {
+            MathNode::Leaf(UnitVal::Const(eval_binary(op, a, b)))
+        } else {
+            MathNode::Binary(op, Box::new(left), Box::new(right))
+        }
+    }
+
+    fn fold_round(mode: RoundMode, a: MathNode, b: MathNode) -> MathNode {
+        if let (Some(av), Some(bv)) = (a.as_const(), b.as_const()) {
+            MathNode::Leaf(UnitVal::Const(eval_round(mode, av, bv)))
+        } else {
+            MathNode::Round(mode, Box::new(a), Box::new(b))
+        }
+    }
+
+    struct TypedNode {
+        kind: ValueKind,
+        node: MathNode,
+    }
+
+    struct Parser<'a> {
+        src: &'a str,
+        pos: usize,
+        depth: usize,
+        allow_flex: bool,
+    }
+
+    impl<'a> Parser<'a> {
+        fn skip_ws(&mut self) -> bool {
+            let start = self.pos;
+            let b = self.src.as_bytes();
+            while self.pos < b.len() && b[self.pos].is_ascii_whitespace() {
+                self.pos += 1;
+            }
+            self.pos > start
+        }
+
+        fn peek(&mut self) -> Option<u8> {
+            self.skip_ws();
+            self.src.as_bytes().get(self.pos).copied()
+        }
+
+        fn parse_expr(&mut self) -> Option<TypedNode> {
+            if self.depth >= MAX_MATH_DEPTH {
+                return None;
+            }
+            self.depth += 1;
+            let res = self.parse_expr_inner();
+            self.depth -= 1;
+            res
+        }
+
+        fn parse_expr_inner(&mut self) -> Option<TypedNode> {
+            let mut left = self.parse_term()?;
+            loop {
+                let ws_before = self.skip_ws();
+                let b = self.src.as_bytes();
+                let Some(&op) = b.get(self.pos) else {
+                    break;
+                };
+                if !matches!(op, b'+' | b'-') {
+                    break;
+                }
+                let ws_after = b.get(self.pos + 1).is_some_and(u8::is_ascii_whitespace);
+                // css values 4 requires whitespace around binary + and -
+                if !ws_before || !ws_after {
+                    return None;
+                }
+                self.pos += 1;
+                let right = self.parse_term()?;
+                let kind = combine_additive(left.kind, right.kind)?;
+                let bin = if op == b'+' { BinOp::Add } else { BinOp::Sub };
+                left = TypedNode {
+                    kind,
+                    node: fold_binary(bin, left.node, right.node),
+                };
+            }
+            Some(left)
+        }
+
+        fn parse_term(&mut self) -> Option<TypedNode> {
+            let mut left = self.parse_unary()?;
+            loop {
+                // restore pos on miss so parse_expr_inner still sees whitespace before + and -
+                let saved = self.pos;
+                match self.peek() {
+                    Some(b'*') => {
+                        self.pos += 1;
+                        let right = self.parse_unary()?;
+                        let kind = combine_mul(left.kind, right.kind)?;
+                        left = TypedNode {
+                            kind,
+                            node: fold_binary(BinOp::Mul, left.node, right.node),
+                        };
+                    }
+                    Some(b'/') => {
+                        self.pos += 1;
+                        let right = self.parse_unary()?;
+                        let kind = combine_div(left.kind, right.kind)?;
+                        left = TypedNode {
+                            kind,
+                            node: fold_binary(BinOp::Div, left.node, right.node),
+                        };
+                    }
+                    _ => {
+                        self.pos = saved;
+                        break;
+                    }
+                }
+            }
+            Some(left)
+        }
+
+        fn parse_unary(&mut self) -> Option<TypedNode> {
+            let mut neg = false;
+            while let Some(b) = self.peek() {
+                match b {
+                    b'+' => self.pos += 1,
+                    b'-' => {
+                        self.pos += 1;
+                        neg = !neg;
+                    }
+                    _ => break,
+                }
+            }
+            let mut val = self.parse_primary()?;
+            if neg {
+                val.node = fold_unary(UnaryOp::Neg, val.node);
+            }
+            Some(val)
+        }
+
+        fn parse_primary(&mut self) -> Option<TypedNode> {
+            let ch = self.peek()?;
+            if ch == b'(' {
+                self.pos += 1;
+                let inner = self.parse_expr()?;
+                if self.peek() != Some(b')') {
+                    return None;
+                }
+                self.pos += 1;
+                return Some(inner);
+            }
+            let b = self.src.as_bytes();
+            if ch.is_ascii_digit() || ch == b'.' {
+                return self.parse_number_or_dim();
+            }
+            if ch.is_ascii_alphabetic() {
+                let start = self.pos;
+                while self.pos < b.len()
+                    && (b[self.pos].is_ascii_alphanumeric() || b[self.pos] == b'-')
+                {
+                    self.pos += 1;
+                }
+                let ident = self.src[start..self.pos].to_ascii_lowercase();
+                if self.src.as_bytes().get(self.pos) == Some(&b'(') {
+                    return self.parse_fn(&ident);
+                }
+                return match ident.as_str() {
+                    "pi" => Some(TypedNode {
+                        kind: ValueKind::Number,
+                        node: MathNode::Leaf(UnitVal::Const(std::f64::consts::PI)),
+                    }),
+                    "e" => Some(TypedNode {
+                        kind: ValueKind::Number,
+                        node: MathNode::Leaf(UnitVal::Const(std::f64::consts::E)),
+                    }),
+                    "infinity" => Some(TypedNode {
+                        kind: ValueKind::Number,
+                        node: MathNode::Leaf(UnitVal::Const(f64::INFINITY)),
+                    }),
+                    "nan" => Some(TypedNode {
+                        kind: ValueKind::Number,
+                        node: MathNode::Leaf(UnitVal::Const(f64::NAN)),
+                    }),
+                    _ => None,
+                };
+            }
+            None
+        }
+
+        fn parse_number_or_dim(&mut self) -> Option<TypedNode> {
+            let b = self.src.as_bytes();
+            let start = self.pos;
+            while self.pos < b.len() && (b[self.pos].is_ascii_digit() || b[self.pos] == b'.') {
+                self.pos += 1;
+            }
+            if self.pos + 1 < b.len()
+                && matches!(b[self.pos], b'e' | b'E')
+                && (b[self.pos + 1].is_ascii_digit()
+                    || (matches!(b[self.pos + 1], b'+' | b'-')
+                        && b.get(self.pos + 2).is_some_and(u8::is_ascii_digit)))
+            {
+                self.pos += 2;
+                while self.pos < b.len() && b[self.pos].is_ascii_digit() {
+                    self.pos += 1;
+                }
+            }
+            let num = self.src[start..self.pos].parse::<f64>().ok()?;
+            let ustart = self.pos;
+            while self.pos < b.len() && (b[self.pos].is_ascii_alphabetic() || b[self.pos] == b'%') {
+                self.pos += 1;
+            }
+            let unit = self.src[ustart..self.pos].to_ascii_lowercase();
+            let (kind, leaf) = match unit.as_str() {
+                "" => (ValueKind::Number, UnitVal::Const(num)),
+                "%" => (ValueKind::Percent, UnitVal::Percent(num)),
+                "px" => (ValueKind::Length, UnitVal::Const(num)),
+                "in" => (ValueKind::Length, UnitVal::Const(num * 96.0)),
+                "cm" => (ValueKind::Length, UnitVal::Const(num * (96.0 / 2.54))),
+                "mm" => (ValueKind::Length, UnitVal::Const(num * (96.0 / 25.4))),
+                "q" => (ValueKind::Length, UnitVal::Const(num * (96.0 / 101.6))),
+                "pt" => (ValueKind::Length, UnitVal::Const(num * (96.0 / 72.0))),
+                "pc" => (ValueKind::Length, UnitVal::Const(num * 16.0)),
+                "em" => (ValueKind::Length, UnitVal::Em(num)),
+                "rem" => (ValueKind::Length, UnitVal::Rem(num)),
+                "vw" => (ValueKind::Length, UnitVal::Vw(num)),
+                "vh" => (ValueKind::Length, UnitVal::Vh(num)),
+                "vmin" => (ValueKind::Length, UnitVal::Vmin(num)),
+                "vmax" => (ValueKind::Length, UnitVal::Vmax(num)),
+                "ch" => (ValueKind::Length, UnitVal::Ch(num)),
+                "cqw" => (ValueKind::Length, UnitVal::Cqw(num)),
+                "cqh" => (ValueKind::Length, UnitVal::Cqh(num)),
+                "cqi" => (ValueKind::Length, UnitVal::Cqi(num)),
+                "cqb" => (ValueKind::Length, UnitVal::Cqb(num)),
+                "cqmin" => (ValueKind::Length, UnitVal::Cqmin(num)),
+                "cqmax" => (ValueKind::Length, UnitVal::Cqmax(num)),
+                "deg" => (ValueKind::Angle, UnitVal::Const(num.to_radians())),
+                "grad" => (
+                    ValueKind::Angle,
+                    UnitVal::Const(num * std::f64::consts::PI / 200.0),
+                ),
+                "rad" => (ValueKind::Angle, UnitVal::Const(num)),
+                "turn" => (
+                    ValueKind::Angle,
+                    UnitVal::Const(num * std::f64::consts::TAU),
+                ),
+                "fr" if self.allow_flex => (ValueKind::Flex, UnitVal::Const(num)),
+                _ => return None,
+            };
+            Some(TypedNode {
+                kind,
+                node: MathNode::Leaf(leaf),
+            })
+        }
+
+        fn parse_arg_list(&mut self) -> Option<Vec<TypedNode>> {
+            if self.peek() != Some(b'(') {
+                return None;
+            }
+            self.pos += 1;
+            let mut args = Vec::new();
+            args.push(self.parse_expr()?);
+            while self.peek() == Some(b',') {
+                self.pos += 1;
+                args.push(self.parse_expr()?);
+            }
+            if self.peek() != Some(b')') {
+                return None;
+            }
+            self.pos += 1;
+            Some(args)
+        }
+
+        #[cfg_attr(debug_assertions, inline(never))]
+        fn parse_round_fn(&mut self) -> Option<TypedNode> {
+            if self.peek() != Some(b'(') {
+                return None;
+            }
+            self.pos += 1;
+            self.skip_ws();
+            let saved = self.pos;
+            let b = self.src.as_bytes();
+            let mut mode = RoundMode::Nearest;
+            if b.get(self.pos).is_some_and(u8::is_ascii_alphabetic) {
+                let start = self.pos;
+                while self.pos < b.len()
+                    && (b[self.pos].is_ascii_alphanumeric() || b[self.pos] == b'-')
+                {
+                    self.pos += 1;
+                }
+                let word = self.src[start..self.pos].to_ascii_lowercase();
+                let parsed = match word.as_str() {
+                    "nearest" => Some(RoundMode::Nearest),
+                    "up" => Some(RoundMode::Up),
+                    "down" => Some(RoundMode::Down),
+                    "to-zero" => Some(RoundMode::ToZero),
+                    _ => None,
+                };
+                if let Some(m) = parsed
+                    && self.peek() == Some(b',')
+                {
+                    self.pos += 1;
+                    mode = m;
+                } else {
+                    self.pos = saved;
+                }
+            }
+            let a = self.parse_expr()?;
+            let b_val = if self.peek() == Some(b',') {
+                self.pos += 1;
+                Some(self.parse_expr()?)
+            } else {
+                None
+            };
+            if self.peek() != Some(b')') {
+                return None;
+            }
+            self.pos += 1;
+            match b_val {
+                Some(step) => {
+                    let kind = combine_additive(a.kind, step.kind)?;
+                    Some(TypedNode {
+                        kind,
+                        node: fold_round(mode, a.node, step.node),
+                    })
+                }
+                None => {
+                    if a.kind != ValueKind::Number {
+                        return None;
+                    }
+                    Some(TypedNode {
+                        kind: ValueKind::Number,
+                        node: fold_round(mode, a.node, MathNode::Leaf(UnitVal::Const(1.0))),
+                    })
+                }
+            }
+        }
+
+        #[cfg_attr(debug_assertions, inline(never))]
+        fn parse_fn(&mut self, name: &str) -> Option<TypedNode> {
+            if name == "round" {
+                return self.parse_round_fn();
+            }
+            let mut args = self.parse_arg_list()?;
+            match name {
+                "calc" if args.len() == 1 => args.pop(),
+                "min" | "max" if !args.is_empty() => {
+                    let mut kind = args[0].kind;
+                    for arg in &args[1..] {
+                        kind = combine_additive(kind, arg.kind)?;
+                    }
+                    let all_const = args.iter().all(|a| a.node.as_const().is_some());
+                    if all_const {
+                        let mut acc = args[0].node.as_const()?;
+                        for arg in &args[1..] {
+                            let v = arg.node.as_const()?;
+                            if acc.is_nan() || v.is_nan() {
+                                acc = f64::NAN;
+                                break;
+                            }
+                            acc = if name == "min" {
+                                acc.min(v)
+                            } else {
+                                acc.max(v)
+                            };
+                        }
+                        return Some(TypedNode {
+                            kind,
+                            node: MathNode::Leaf(UnitVal::Const(acc)),
+                        });
+                    }
+                    let nodes: Vec<MathNode> = args.into_iter().map(|a| a.node).collect();
+                    Some(TypedNode {
+                        kind,
+                        node: if name == "min" {
+                            MathNode::Min(nodes)
+                        } else {
+                            MathNode::Max(nodes)
+                        },
+                    })
+                }
+                "clamp" if args.len() == 3 => {
+                    let hi = args.pop()?;
+                    let mid = args.pop()?;
+                    let lo = args.pop()?;
+                    let k1 = combine_additive(lo.kind, mid.kind)?;
+                    let kind = combine_additive(k1, hi.kind)?;
+                    if let (Some(l), Some(m), Some(h)) =
+                        (lo.node.as_const(), mid.node.as_const(), hi.node.as_const())
+                    {
+                        let out = if l.is_nan() || m.is_nan() || h.is_nan() {
+                            f64::NAN
+                        } else {
+                            l.max(m.min(h))
+                        };
+                        return Some(TypedNode {
+                            kind,
+                            node: MathNode::Leaf(UnitVal::Const(out)),
+                        });
+                    }
+                    Some(TypedNode {
+                        kind,
+                        node: MathNode::Clamp(
+                            Box::new(lo.node),
+                            Box::new(mid.node),
+                            Box::new(hi.node),
+                        ),
+                    })
+                }
+                "mod" | "rem" if args.len() == 2 => {
+                    let b = args.pop()?;
+                    let a = args.pop()?;
+                    let kind = combine_additive(a.kind, b.kind)?;
+                    let op = if name == "mod" {
+                        BinOp::Mod
+                    } else {
+                        BinOp::Rem
+                    };
+                    Some(TypedNode {
+                        kind,
+                        node: fold_binary(op, a.node, b.node),
+                    })
+                }
+                "abs" if args.len() == 1 => {
+                    let a = args.pop()?;
+                    Some(TypedNode {
+                        kind: a.kind,
+                        node: fold_unary(UnaryOp::Abs, a.node),
+                    })
+                }
+                "sign" if args.len() == 1 => {
+                    let a = args.pop()?;
+                    Some(TypedNode {
+                        kind: ValueKind::Number,
+                        node: fold_unary(UnaryOp::Sign, a.node),
+                    })
+                }
+                "sin" | "cos" | "tan" if args.len() == 1 => {
+                    let a = args.pop()?;
+                    if !matches!(a.kind, ValueKind::Angle | ValueKind::Number) {
+                        return None;
+                    }
+                    let op = match name {
+                        "sin" => UnaryOp::Sin,
+                        "cos" => UnaryOp::Cos,
+                        _ => UnaryOp::Tan,
+                    };
+                    Some(TypedNode {
+                        kind: ValueKind::Number,
+                        node: fold_unary(op, a.node),
+                    })
+                }
+                "asin" | "acos" | "atan" if args.len() == 1 => {
+                    let a = args.pop()?;
+                    if a.kind != ValueKind::Number {
+                        return None;
+                    }
+                    let op = match name {
+                        "asin" => UnaryOp::Asin,
+                        "acos" => UnaryOp::Acos,
+                        _ => UnaryOp::Atan,
+                    };
+                    Some(TypedNode {
+                        kind: ValueKind::Angle,
+                        node: fold_unary(op, a.node),
+                    })
+                }
+                "atan2" if args.len() == 2 => {
+                    let x = args.pop()?;
+                    let y = args.pop()?;
+                    combine_additive(y.kind, x.kind)?;
+                    let node = match (&y.node, &x.node) {
+                        (
+                            MathNode::Leaf(UnitVal::Percent(a)),
+                            MathNode::Leaf(UnitVal::Percent(b)),
+                        ) => MathNode::Leaf(UnitVal::Const(a.atan2(*b))),
+                        _ => fold_binary(BinOp::Atan2, y.node, x.node),
+                    };
+                    Some(TypedNode {
+                        kind: ValueKind::Angle,
+                        node,
+                    })
+                }
+                "pow" if args.len() == 2 => {
+                    let b = args.pop()?;
+                    let a = args.pop()?;
+                    if a.kind != ValueKind::Number || b.kind != ValueKind::Number {
+                        return None;
+                    }
+                    Some(TypedNode {
+                        kind: ValueKind::Number,
+                        node: fold_binary(BinOp::Pow, a.node, b.node),
+                    })
+                }
+                "sqrt" | "exp" if args.len() == 1 => {
+                    let a = args.pop()?;
+                    if a.kind != ValueKind::Number {
+                        return None;
+                    }
+                    let op = if name == "sqrt" {
+                        UnaryOp::Sqrt
+                    } else {
+                        UnaryOp::Exp
+                    };
+                    Some(TypedNode {
+                        kind: ValueKind::Number,
+                        node: fold_unary(op, a.node),
+                    })
+                }
+                "log" if args.len() == 1 || args.len() == 2 => {
+                    if args.len() == 1 {
+                        let a = args.pop()?;
+                        if a.kind != ValueKind::Number {
+                            return None;
+                        }
+                        Some(TypedNode {
+                            kind: ValueKind::Number,
+                            node: fold_unary(UnaryOp::Ln, a.node),
+                        })
+                    } else {
+                        let base = args.pop()?;
+                        let a = args.pop()?;
+                        if a.kind != ValueKind::Number || base.kind != ValueKind::Number {
+                            return None;
+                        }
+                        Some(TypedNode {
+                            kind: ValueKind::Number,
+                            node: fold_binary(BinOp::Log, a.node, base.node),
+                        })
+                    }
+                }
+                "hypot" if !args.is_empty() => {
+                    let mut kind = args[0].kind;
+                    for arg in &args[1..] {
+                        kind = combine_additive(kind, arg.kind)?;
+                    }
+                    if args.iter().all(|a| a.node.as_const().is_some()) {
+                        let mut sum = 0.0;
+                        for arg in &args {
+                            let v = arg.node.as_const()?;
+                            sum += v * v;
+                        }
+                        return Some(TypedNode {
+                            kind,
+                            node: MathNode::Leaf(UnitVal::Const(sum.sqrt())),
+                        });
+                    }
+                    let nodes: Vec<MathNode> = args.into_iter().map(|a| a.node).collect();
+                    Some(TypedNode {
+                        kind,
+                        node: MathNode::Hypot(nodes),
+                    })
+                }
+                _ => None,
+            }
+        }
+    }
+
+    pub(crate) fn starts_with_math_fn(s: &str) -> bool {
+        let s = s.trim_start();
+        let Some(open) = s.as_bytes().iter().position(|&b| b == b'(') else {
+            return false;
+        };
+        let name = &s[..open];
+        matches!(
+            name.to_ascii_lowercase().as_str(),
+            "calc"
+                | "min"
+                | "max"
+                | "clamp"
+                | "round"
+                | "mod"
+                | "rem"
+                | "sin"
+                | "cos"
+                | "tan"
+                | "asin"
+                | "acos"
+                | "atan"
+                | "atan2"
+                | "pow"
+                | "sqrt"
+                | "hypot"
+                | "log"
+                | "exp"
+                | "abs"
+                | "sign"
+        )
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn parse_top_math_fn(value: &str, allow_flex: bool) -> Option<TypedNode> {
+        let trimmed = value.trim();
+        if !starts_with_math_fn(trimmed) {
+            return None;
+        }
+        let mut parser = Parser {
+            src: trimmed,
+            pos: 0,
+            depth: 0,
+            allow_flex,
+        };
+        let node = parser.parse_primary()?;
+        parser.skip_ws();
+        (parser.pos == parser.src.len()).then_some(node)
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub(crate) fn eval_length(value: &str) -> Option<Length> {
+        let typed = parse_top_math_fn(value, false)?;
+        if !matches!(typed.kind, ValueKind::Length | ValueKind::Percent) {
+            return None;
+        }
+        match typed.node {
+            MathNode::Leaf(UnitVal::Const(px)) => px.is_finite().then_some(Length::Px(px as f32)),
+            MathNode::Leaf(UnitVal::Percent(p)) => {
+                p.is_finite().then_some(Length::percent(p as f32))
+            }
+            MathNode::Leaf(UnitVal::Em(e)) => e.is_finite().then_some(Length::em(e as f32)),
+            MathNode::Leaf(UnitVal::Rem(r)) => r.is_finite().then_some(Length::Rem(r as f32)),
+            MathNode::Leaf(UnitVal::Vw(v)) => v.is_finite().then_some(Length::Vw(v as f32)),
+            MathNode::Leaf(UnitVal::Vh(v)) => v.is_finite().then_some(Length::Vh(v as f32)),
+            MathNode::Leaf(UnitVal::Ch(v)) => v.is_finite().then_some(Length::Ch(v as f32)),
+            MathNode::Leaf(UnitVal::Cqw(v)) => v.is_finite().then_some(Length::Cqw(v as f32)),
+            MathNode::Leaf(UnitVal::Cqh(v)) => v.is_finite().then_some(Length::Cqh(v as f32)),
+            MathNode::Leaf(UnitVal::Cqi(v)) => v.is_finite().then_some(Length::Cqi(v as f32)),
+            MathNode::Leaf(UnitVal::Cqb(v)) => v.is_finite().then_some(Length::Cqb(v as f32)),
+            MathNode::Leaf(UnitVal::Cqmin(v)) => v.is_finite().then_some(Length::Cqmin(v as f32)),
+            MathNode::Leaf(UnitVal::Cqmax(v)) => v.is_finite().then_some(Length::Cqmax(v as f32)),
+            other => Some(Length::Math(MathId::intern(other))),
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub(crate) fn eval_number(value: &str) -> Option<f32> {
+        let trimmed = value.trim();
+        if let Ok(v) = trimmed.parse::<f32>() {
+            return v.is_finite().then_some(v);
+        }
+        let typed = parse_top_math_fn(trimmed, false)?;
+        if typed.kind != ValueKind::Number {
+            return None;
+        }
+        let v = typed.node.as_const()?;
+        v.is_finite().then_some(v as f32)
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub(crate) fn eval_integer(value: &str) -> Option<i32> {
+        let trimmed = value.trim();
+        if let Ok(v) = trimmed.parse::<i32>() {
+            return Some(v);
+        }
+        let typed = parse_top_math_fn(trimmed, false)?;
+        if typed.kind != ValueKind::Number {
+            return None;
+        }
+        let v = typed.node.as_const()?;
+        if !v.is_finite() {
+            return None;
+        }
+        let rounded = eval_round(RoundMode::Nearest, v, 1.0);
+        Some(rounded.clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32)
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub(crate) fn eval_percentage(value: &str) -> Option<f32> {
+        let trimmed = value.trim();
+        if let Some(raw) = trimmed.strip_suffix('%') {
+            let v = raw.trim().parse::<f32>().ok()?;
+            return v.is_finite().then_some(v);
+        }
+        let typed = parse_top_math_fn(trimmed, false)?;
+        if typed.kind != ValueKind::Percent {
+            return None;
+        }
+        match typed.node {
+            MathNode::Leaf(UnitVal::Percent(p)) | MathNode::Leaf(UnitVal::Const(p)) => {
+                p.is_finite().then_some(p as f32)
+            }
+            other => {
+                let p = other.eval(100.0, 16.0);
+                p.is_finite().then_some(p as f32)
+            }
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub(crate) fn eval_angle_rad(value: &str) -> Option<f32> {
+        let typed = parse_top_math_fn(value, false)?;
+        if typed.kind != ValueKind::Angle {
+            return None;
+        }
+        let v = typed.node.as_const()?;
+        v.is_finite().then_some(v as f32)
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub(crate) fn eval_angle_deg(value: &str) -> Option<f32> {
+        eval_angle_rad(value).map(f32::to_degrees)
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub(crate) fn eval_flex(value: &str) -> Option<f32> {
+        let typed = parse_top_math_fn(value, true)?;
+        if typed.kind != ValueKind::Flex {
+            return None;
+        }
+        let v = typed.node.as_const()?;
+        (v.is_finite() && v >= 0.0).then_some(v as f32)
     }
 }
 
@@ -26298,6 +28630,7 @@ mod color5 {
         vars: &'a [(&'static str, f64)],
         percent_basis: Option<f64>,
         allow_angles: bool,
+        in_trig_rad: bool,
     }
 
     impl<'a> MathParser<'a> {
@@ -26435,6 +28768,16 @@ mod color5 {
                 return match unit {
                     "" => Some(num),
                     "%" => self.percent_basis.map(|basis| num / 100.0 * basis),
+                    _ if self.in_trig_rad && unit.eq_ignore_ascii_case("deg") => {
+                        Some(num.to_radians())
+                    }
+                    _ if self.in_trig_rad && unit.eq_ignore_ascii_case("grad") => {
+                        Some(num * std::f64::consts::PI / 200.0)
+                    }
+                    _ if self.in_trig_rad && unit.eq_ignore_ascii_case("rad") => Some(num),
+                    _ if self.in_trig_rad && unit.eq_ignore_ascii_case("turn") => {
+                        Some(num * std::f64::consts::TAU)
+                    }
                     _ if self.allow_angles && unit.eq_ignore_ascii_case("deg") => Some(num),
                     _ if self.allow_angles && unit.eq_ignore_ascii_case("grad") => Some(num * 0.9),
                     _ if self.allow_angles && unit.eq_ignore_ascii_case("rad") => {
@@ -26455,42 +28798,113 @@ mod color5 {
                 }
                 let ident = self.src[start..self.pos].to_ascii_lowercase();
                 if self.peek() == Some(b'(') {
-                    let args = self.parse_fn_args()?;
-                    return match (ident.as_str(), args.as_slice()) {
-                        ("calc", [v]) => Some(*v),
-                        ("min", list) if !list.is_empty() => list.iter().copied().reduce(f64::min),
-                        ("max", list) if !list.is_empty() => list.iter().copied().reduce(f64::max),
-                        // css values 4 defines clamp(min, val, max) as max(min, min(val, max))
-                        ("clamp", [lo, v, hi]) => Some(lo.max(v.min(*hi))),
-                        ("abs", [v]) => Some(v.abs()),
-                        ("sign", [v]) => Some(if *v > 0.0 {
-                            1.0
-                        } else if *v < 0.0 {
-                            -1.0
-                        } else {
-                            0.0
-                        }),
-                        ("round", [v]) => Some(v.round()),
-                        ("sqrt", [v]) if *v >= 0.0 => Some(v.sqrt()),
-                        ("pow", [a, b]) => Some(a.powf(*b)).filter(|v| v.is_finite()),
-                        ("mod", [a, b]) if *b != 0.0 => Some(a.rem_euclid(*b)),
-                        ("rem", [a, b]) if *b != 0.0 => Some(a % b),
-                        ("sin", [v]) => Some(v.sin()),
-                        ("cos", [v]) => Some(v.cos()),
-                        ("tan", [v]) => Some(v.tan()),
-                        _ => None,
-                    };
+                    if ident == "round" {
+                        return self.parse_round_args();
+                    }
+                    let prev_trig = self.in_trig_rad;
+                    if matches!(ident.as_str(), "sin" | "cos" | "tan") {
+                        self.in_trig_rad = true;
+                    }
+                    let args = self.parse_fn_args();
+                    self.in_trig_rad = prev_trig;
+                    let args = args?;
+                    return eval_color_math_fn(&ident, &args, self.allow_angles);
                 }
-                if ident == "pi" {
-                    return Some(std::f64::consts::PI);
-                }
-                if ident == "e" {
-                    return Some(std::f64::consts::E);
-                }
-                return self.vars.iter().find(|(k, _)| *k == ident).map(|(_, v)| *v);
+                return match ident.as_str() {
+                    "pi" => Some(std::f64::consts::PI),
+                    "e" => Some(std::f64::consts::E),
+                    "infinity" => Some(f64::INFINITY),
+                    "nan" => Some(f64::NAN),
+                    _ => self.vars.iter().find(|(k, _)| *k == ident).map(|(_, v)| *v),
+                };
             }
             None
         }
+
+        fn parse_round_args(&mut self) -> Option<f64> {
+            if self.peek() != Some(b'(') {
+                return None;
+            }
+            self.pos += 1;
+            self.skip_ws();
+            let saved = self.pos;
+            let b = self.src.as_bytes();
+            let mut mode = super::math::RoundMode::Nearest;
+            if b.get(self.pos).is_some_and(u8::is_ascii_alphabetic) {
+                let start = self.pos;
+                while self.pos < b.len()
+                    && (b[self.pos].is_ascii_alphanumeric() || b[self.pos] == b'-')
+                {
+                    self.pos += 1;
+                }
+                let word = self.src[start..self.pos].to_ascii_lowercase();
+                let parsed = match word.as_str() {
+                    "nearest" => Some(super::math::RoundMode::Nearest),
+                    "up" => Some(super::math::RoundMode::Up),
+                    "down" => Some(super::math::RoundMode::Down),
+                    "to-zero" => Some(super::math::RoundMode::ToZero),
+                    _ => None,
+                };
+                if let Some(m) = parsed
+                    && self.peek() == Some(b',')
+                {
+                    self.pos += 1;
+                    mode = m;
+                } else {
+                    self.pos = saved;
+                }
+            }
+            let a = self.parse_expr()?;
+            let step = if self.peek() == Some(b',') {
+                self.pos += 1;
+                self.parse_expr()?
+            } else {
+                1.0
+            };
+            if self.peek() != Some(b')') {
+                return None;
+            }
+            self.pos += 1;
+            let out = super::math::eval_round(mode, a, step);
+            out.is_finite().then_some(out)
+        }
+    }
+
+    fn eval_color_math_fn(ident: &str, args: &[f64], allow_angles: bool) -> Option<f64> {
+        let out = match (ident, args) {
+            ("calc", [v]) => *v,
+            ("min", list) if !list.is_empty() => list.iter().copied().reduce(f64::min)?,
+            ("max", list) if !list.is_empty() => list.iter().copied().reduce(f64::max)?,
+            // css values 4 defines clamp(min, val, max) as max(min, min(val, max))
+            ("clamp", [lo, v, hi]) => lo.max(v.min(*hi)),
+            ("abs", [v]) => v.abs(),
+            ("sign", [v]) => {
+                if *v > 0.0 {
+                    1.0
+                } else if *v < 0.0 {
+                    -1.0
+                } else {
+                    0.0
+                }
+            }
+            ("sqrt", [v]) if *v >= 0.0 => v.sqrt(),
+            ("pow", [a, b]) => a.powf(*b),
+            ("hypot", list) if !list.is_empty() => list.iter().map(|v| v * v).sum::<f64>().sqrt(),
+            ("log", [v]) if *v > 0.0 => v.ln(),
+            ("log", [v, base]) if *v > 0.0 && *base > 0.0 && *base != 1.0 => v.ln() / base.ln(),
+            ("exp", [v]) => v.exp(),
+            ("mod", [a, b]) if *b != 0.0 => super::math::eval_mod(*a, *b),
+            ("rem", [a, b]) if *b != 0.0 => super::math::eval_rem(*a, *b),
+            ("sin", [v]) => super::math::clean_trig(v.sin()),
+            ("cos", [v]) => super::math::clean_trig(v.cos()),
+            ("tan", [v]) => super::math::clean_trig(v.tan()),
+            ("asin", [v]) if allow_angles => v.asin().to_degrees(),
+            ("acos", [v]) if allow_angles => v.acos().to_degrees(),
+            ("atan", [v]) if allow_angles => v.atan().to_degrees(),
+            ("atan2", [y, x]) if allow_angles => y.atan2(*x).to_degrees(),
+            _ => return None,
+        };
+        out.is_finite().then_some(out)
     }
 
     fn eval_math(
@@ -26506,6 +28920,7 @@ mod color5 {
             vars,
             percent_basis,
             allow_angles,
+            in_trig_rad: false,
         };
         let value = parser.parse_expr()?;
         parser.skip_ws();
@@ -26542,12 +28957,7 @@ mod color5 {
             let v = raw.trim().parse::<f64>().ok()?;
             return v.is_finite().then_some(v / 100.0);
         }
-        let lower = trimmed.to_ascii_lowercase();
-        if lower.starts_with("calc(")
-            || lower.starts_with("min(")
-            || lower.starts_with("max(")
-            || lower.starts_with("clamp(")
-        {
+        if super::math::starts_with_math_fn(trimmed) {
             return eval_math(trimmed, &[], Some(1.0), false);
         }
         None
@@ -26814,8 +29224,19 @@ mod color5 {
     }
 
     fn parse_direct_legacy_with_calc(name: &str, inner: &str) -> Option<HighColor> {
-        let tokens = tokenize_space_args(inner)?;
-        let (ch, alpha_tok) = split_channels_and_alpha(&tokens)?;
+        let commas = top_level_commas(inner)?;
+        let space_tokens;
+        let (ch, alpha_tok): ([&str; 3], Option<&str>) = if commas.len() == 1 {
+            space_tokens = tokenize_space_args(inner)?;
+            let (c, a) = split_channels_and_alpha(&space_tokens)?;
+            ([c[0], c[1], c[2]], a)
+        } else if commas.len() == 3 {
+            ([commas[0], commas[1], commas[2]], None)
+        } else if commas.len() == 4 {
+            ([commas[0], commas[1], commas[2]], Some(commas[3]))
+        } else {
+            return None;
+        };
         let alpha = match alpha_tok {
             Some(tok) => parse_channel(tok, &[], &[], Some(1.0), false)?.map(|v| v.clamp(0.0, 1.0)),
             None => Some(1.0),
@@ -26989,7 +29410,7 @@ mod color5 {
             "rgb" | "rgba" => {
                 if inner_starts_with_from(inner) {
                     parse_relative_rgb(inner, current, depth)
-                } else if !inner.contains(',') {
+                } else if !inner.contains(',') || inner.contains('(') {
                     parse_direct_legacy_with_calc(&name, inner)
                 } else {
                     crate::colors::parse(trimmed, current).map(HighColor::of_srgb)
@@ -26998,7 +29419,7 @@ mod color5 {
             "hsl" | "hsla" => {
                 if inner_starts_with_from(inner) {
                     parse_relative_hsl(inner, current, depth)
-                } else if !inner.contains(',') {
+                } else if !inner.contains(',') || inner.contains('(') {
                     parse_direct_legacy_with_calc(&name, inner)
                 } else {
                     crate::colors::parse(trimmed, current).map(HighColor::of_srgb)
@@ -27007,7 +29428,7 @@ mod color5 {
             "hwb" => {
                 if inner_starts_with_from(inner) {
                     parse_relative_hwb(inner, current, depth)
-                } else if !inner.contains(',') {
+                } else if !inner.contains(',') || inner.contains('(') {
                     parse_direct_legacy_with_calc(&name, inner)
                 } else {
                     crate::colors::parse(trimmed, current).map(HighColor::of_srgb)

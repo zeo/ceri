@@ -2135,7 +2135,8 @@ fn collect_anchors_and_targets(
             ctx.scopes.insert(layout.node, data.anchor_scope.clone());
         }
         if !data.anchor_names.is_empty() {
-            let visible_in_scroll = scroll_clip.is_none_or(|clip| rects_intersect(vis_rect, clip));
+            let visible_in_scroll =
+                layout.visible && scroll_clip.is_none_or(|clip| rects_intersect(vis_rect, clip));
             if let Some(existing) = ctx
                 .anchors
                 .iter_mut()
@@ -2191,8 +2192,18 @@ fn collect_anchors_and_targets(
         }
     }
 
-    let child_clip = if layout.overflow.clips() || layout.is_document() {
-        let clip_rect = translate_rect(overflow_clip_rect(layout), vis_offset);
+    let clip_x = layout.overflow.clips() || layout.overflow_axes[0].clips() || layout.is_document();
+    let clip_y = layout.overflow.clips() || layout.overflow_axes[1].clips() || layout.is_document();
+    let child_clip = if clip_x || clip_y {
+        let mut clip_rect = translate_rect(overflow_clip_rect(layout), vis_offset);
+        if !clip_x {
+            clip_rect.x = -1.0e12;
+            clip_rect.width = 2.0e12;
+        }
+        if !clip_y {
+            clip_rect.y = -1.0e12;
+            clip_rect.height = 2.0e12;
+        }
         match scroll_clip {
             Some(existing) => anchor_intersect_rect(existing, clip_rect),
             None => Some(clip_rect),
@@ -2763,6 +2774,41 @@ fn layout_anchor_candidate(
             .unwrap_or(Length::Auto);
         }
     }
+    for (slot, default_is_width, dest) in [
+        (0usize, false, &mut cand_style.margin.top),
+        (1, true, &mut cand_style.margin.right),
+        (2, false, &mut cand_style.margin.bottom),
+        (3, true, &mut cand_style.margin.left),
+    ] {
+        if let Some(expr) = &cand_data.margin_exprs[slot] {
+            *dest = resolve_expr_to_length(
+                ctx,
+                target,
+                default_anchor,
+                self_wm,
+                expr,
+                None,
+                default_is_width,
+                target.cb_rect,
+            )
+            .unwrap_or(Length::px(0.0));
+        }
+    }
+    if area_align.is_some() {
+        // css anchor positioning resolves auto margins to zero when position-area is active
+        if cand_style.margin.top == Length::Auto {
+            cand_style.margin.top = Length::px(0.0);
+        }
+        if cand_style.margin.right == Length::Auto {
+            cand_style.margin.right = Length::px(0.0);
+        }
+        if cand_style.margin.bottom == Length::Auto {
+            cand_style.margin.bottom = Length::px(0.0);
+        }
+        if cand_style.margin.left == Length::Auto {
+            cand_style.margin.left = Length::px(0.0);
+        }
+    }
 
     let layout_cb = if area_align.is_some() {
         cand_style.inset = Edges::auto();
@@ -3005,6 +3051,7 @@ fn collect_anchor_candidates(
     target: &AnchoredTarget,
     base_style: &Style,
     base_data: &crate::css::AnchorStyleData,
+    custom_properties: Option<&std::collections::BTreeMap<String, String>>,
 ) -> Vec<(Box<Style>, crate::css::AnchorStyleData)> {
     let mut candidates: Vec<(Box<Style>, crate::css::AnchorStyleData)> =
         Vec::with_capacity(1 + base_data.try_fallbacks.len());
@@ -3022,7 +3069,11 @@ fn collect_anchor_candidates(
             crate::css::PositionTryFallback::Option { name, tactics } => {
                 let applied = match name {
                     Some(rule_name) => {
-                        if stylesheet.apply_position_try(&mut cand_style, rule_name) {
+                        if stylesheet.apply_position_try(
+                            &mut cand_style,
+                            rule_name,
+                            custom_properties,
+                        ) {
                             cand_data = cand_style
                                 .anchor
                                 .map(|h| (*h.data()).clone())
@@ -3126,8 +3177,28 @@ fn resolve_single_anchor_target(
     let Some(base_handle) = base_style.anchor else {
         return;
     };
+    let _container_env = if !ctx.style_state.container_sizes.is_empty() {
+        crate::css::push_container_env_from_map(
+            ctx.document,
+            target.node,
+            &ctx.style_state.container_sizes,
+        )
+    } else {
+        CONTAINERS.with(|c| {
+            let map = c.borrow();
+            crate::css::push_container_env_from_map(ctx.document, target.node, &map)
+        })
+    };
+    let custom_props =
+        crate::css::inherited_custom_properties(ctx.style_state, ctx.document, target.node);
     let base_data = (*base_handle.data()).clone();
-    let candidates = collect_anchor_candidates(ctx.stylesheet, &target, &base_style, &base_data);
+    let candidates = collect_anchor_candidates(
+        ctx.stylesheet,
+        &target,
+        &base_style,
+        &base_data,
+        custom_props,
+    );
     let ordered_indices = order_anchor_candidates(
         ctx,
         &target,
@@ -3174,7 +3245,7 @@ fn resolve_single_anchor_target(
         hide_layout_subtree(&mut final_box);
     }
 
-    // update chained anchor record with final visual rect before parent offset removal
+    // update chained anchor record with final visual rect and visibility before parent offset removal
     let final_vis_rect = final_box.rect;
     if let Some(existing) = ctx
         .anchors
@@ -3182,6 +3253,9 @@ fn resolve_single_anchor_target(
         .find(|record| record.node == target.node && target.generated.is_none())
     {
         existing.rect = final_vis_rect;
+        if hide {
+            existing.visible_in_scroll = false;
+        }
     }
 
     if target.position != Position::Fixed
@@ -7095,6 +7169,7 @@ struct BoxInputs {
     mode: LayoutMode,
     zero_font: (crate::font::FontStack, crate::font::FontStyle),
     environment: crate::css::LayoutEnvironment,
+    container_env: u32,
     // laid out inside a block formatting context's float area, which it found empty
     among_floats: bool,
 }
@@ -7114,6 +7189,7 @@ impl BoxInputs {
             && self.mode == query.mode
             && self.zero_font == query.zero_font
             && self.environment == query.environment
+            && self.container_env == query.container_env
             && self.among_floats == query.among_floats
     }
 }
@@ -7176,6 +7252,7 @@ struct TableRowInputs {
     text: SharedText,
     zero_font: (crate::font::FontStack, crate::font::FontStyle),
     environment: crate::css::LayoutEnvironment,
+    container_env: u32,
 }
 
 impl TableRowInputs {
@@ -7185,6 +7262,7 @@ impl TableRowInputs {
         parent: &ParentStyle,
         zero_font: (crate::font::FontStack, crate::font::FontStyle),
         environment: crate::css::LayoutEnvironment,
+        container_env: u32,
     ) -> bool {
         self.numbers[5] == font_size_bits
             && self.color == parent.color
@@ -7192,6 +7270,7 @@ impl TableRowInputs {
             && self.text == parent.text
             && self.zero_font == zero_font
             && self.environment == environment
+            && self.container_env == container_env
     }
 }
 
@@ -7221,6 +7300,7 @@ struct TableAutoRowInputs {
     text: SharedText,
     zero_font: (crate::font::FontStack, crate::font::FontStyle),
     environment: crate::css::LayoutEnvironment,
+    container_env: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -7596,6 +7676,7 @@ fn layout_element_rc(mut input: ElementLayoutInput<'_, '_>) -> Option<Rc<LayoutB
         mode: input.context.mode,
         zero_font: crate::css::zero_font(),
         environment: crate::css::layout_environment(),
+        container_env: crate::css::container_environment_id(),
         among_floats: floats.is_some(),
     };
     let key = (
@@ -8289,6 +8370,14 @@ fn layout_element_with_gutter(
         CONTAINERS.with(|containers| containers.borrow_mut().insert(node.node, size));
         crate::css::report_moment();
     }
+    let _container_environment = style.container_type.map(|both_axes| {
+        crate::css::push_container_environment(
+            both_axes,
+            style.writing_mode.is_vertical(),
+            content_width,
+            explicit_height,
+        )
+    });
     let finish_rendered = |mut layout: LayoutBox| {
         if style.content_visibility != ContentVisibility::Visible {
             let (overflow, overflow_axes) = effective_overflow(style);
@@ -18311,6 +18400,7 @@ fn collect_table_cells<'a>(
     let auto_meta_eligible = !non_cell_border
         && !(style.table_fixed && style.width != Length::Auto)
         && kept_pass.is_some();
+    let container_env = crate::css::container_environment_id();
     let auto_inputs = auto_meta_eligible.then(|| TableAutoRowInputs {
         containing_width: content_width.to_bits(),
         font_size: font_size_bits,
@@ -18319,6 +18409,7 @@ fn collect_table_cells<'a>(
         text: child_parent.text.clone(),
         zero_font,
         environment,
+        container_env,
     });
     let auto_anywhere = auto_inputs.as_ref().map(|inputs| TableAutoRowInputs {
         containing_width: u32::MAX,
@@ -18368,6 +18459,7 @@ fn collect_table_cells<'a>(
                                 child_parent,
                                 zero_font,
                                 environment,
+                                container_env,
                             )
                             && (entry.pass == pass
                                 || row_node
@@ -19326,6 +19418,7 @@ fn layout_cached_table_row<'a>(
             text: ctx.child_parent.text.clone(),
             zero_font: ctx.zero_font,
             environment: ctx.environment,
+            container_env: crate::css::container_environment_id(),
         };
         let known = if row_momentary {
             None
@@ -20332,6 +20425,7 @@ struct IntrinsicInputs {
     text: SharedText,
     zero_font: (crate::font::FontStack, crate::font::FontStyle),
     environment: crate::css::LayoutEnvironment,
+    container_env: u32,
 }
 
 type IntrinsicKey = (NodeId, Option<PseudoElement>, bool, bool);
@@ -20354,6 +20448,7 @@ fn intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
         text: input.parent.text.clone(),
         zero_font: crate::css::zero_font(),
         environment: crate::css::layout_environment(),
+        container_env: crate::css::container_environment_id(),
     };
     let Some((pass, stamp, works)) = KEPT.with(|kept| {
         let kept = kept.borrow();
@@ -25644,6 +25739,8 @@ pub(crate) fn repaint_motion(
     (nodes, last): (&std::collections::BTreeSet<NodeId>, &LayoutDocument),
 ) -> Option<LayoutDocument> {
     if stylesheet.has_starting_style()
+        || (stylesheet.has_style_container_queries()
+            && last_state.custom_properties != next_state.custom_properties)
         || !crate::css::Stylesheet::active_overlay_transitions(last_state).is_empty()
         || !crate::css::Stylesheet::active_overlay_transitions(next_state).is_empty()
     {

@@ -423,6 +423,8 @@ pub(crate) struct Presentation {
     pub(crate) stroke_opacity: f32,
     // vector-effect: non-scaling-stroke, which is not inherited
     pub(crate) non_scaling_stroke: bool,
+    // false when no svg property has diverged from default, short-circuiting html style equality
+    custom: bool,
     // interned handle for rare svg properties (0 means all defaults)
     extras: u32,
 }
@@ -430,6 +432,9 @@ pub(crate) struct Presentation {
 impl PartialEq for Presentation {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
+        if !self.custom && !other.custom {
+            return true;
+        }
         self.fill == other.fill
             && self.stroke == other.stroke
             && self.stroke_width == other.stroke_width
@@ -485,6 +490,7 @@ impl Default for Presentation {
             fill_opacity: 1.0,
             stroke_opacity: 1.0,
             non_scaling_stroke: false,
+            custom: false,
             extras: 0,
         }
     }
@@ -515,11 +521,17 @@ impl Presentation {
         }
     }
 
+    #[inline(always)]
+    pub(crate) fn is_default(&self) -> bool {
+        !self.custom
+    }
+
     #[inline(never)]
     fn update_extras(&mut self, edit: impl FnOnce(&mut SvgExtras)) {
         let mut extras = self.extras();
         edit(&mut extras);
         self.extras = intern_extras(extras);
+        self.custom = true;
     }
 
     #[inline]
@@ -576,6 +588,9 @@ impl Presentation {
     // copies inherited svg properties while resetting non-inherited ones
     #[inline]
     pub(crate) fn inherited(self) -> Self {
+        if !self.custom {
+            return self;
+        }
         let extras = if self.extras == 0 {
             0
         } else {
@@ -744,11 +759,15 @@ pub(crate) fn apply_property(
                 presentation.update_extras(|extras| extras.dominant_baseline = baseline);
             }
         }
-        _ => {}
+        _ => return,
     }
+    presentation.custom = true;
 }
 
 pub(crate) fn reset_property(presentation: &mut Presentation, from: &Presentation, property: &str) {
+    if !presentation.custom && !from.custom {
+        return;
+    }
     match property {
         "fill" => presentation.fill = from.fill,
         "stroke" => presentation.stroke = from.stroke,
@@ -804,8 +823,9 @@ pub(crate) fn reset_property(presentation: &mut Presentation, from: &Presentatio
                 _ => {}
             });
         }
-        _ => {}
+        _ => return,
     }
+    presentation.custom |= from.custom;
 }
 
 fn parse_dasharray(value: &str) -> Option<u32> {

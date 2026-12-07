@@ -11573,3 +11573,1342 @@ mod top_layer_backdrop_polish {
         );
     }
 }
+
+mod container_queries_l3_style_and_cq_units {
+    use super::*;
+
+    #[test]
+    fn style_query_basic_custom_property_and_dynamic_toggle() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #host { --theme: dark; width: 200px; }
+            #box { width: 40px; height: 40px; background: #ff0000; }
+            @container style(--theme: dark) {
+                #box { width: 120px; background: #0000ff; }
+            }
+            @container style(--theme: light) {
+                #box { width: 80px; background: #00aa00; }
+            }
+        </style></head><body>
+            <div id="host"><div id="box"></div></div>
+            <button id="snap">s</button>
+            <div id="out"></div>
+            <script>
+                const host = document.getElementById("host");
+                const box = document.getElementById("box");
+                const out = document.getElementById("out");
+                const measure = () => {
+                    out.textContent = String(Math.round(box.getBoundingClientRect().width));
+                };
+                let step = 0;
+                document.getElementById("snap").addEventListener("click", () => {
+                    step += 1;
+                    if (step === 1) host.style.setProperty("--theme", "light");
+                    else if (step === 2) host.style.removeProperty("--theme");
+                    measure();
+                });
+                measure();
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let c0 = render_frame(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "120");
+        assert_eq!(&pixel_at(&c0, 20, 20)[..3], &[0, 0, 255]);
+
+        snap(&mut host);
+        let c1 = render_frame(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "80");
+        assert_eq!(&pixel_at(&c1, 20, 20)[..3], &[0, 170, 0]);
+
+        snap(&mut host);
+        let c2 = render_frame(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "120");
+        assert_eq!(&pixel_at(&c2, 20, 20)[..3], &[0, 0, 255]);
+    }
+
+    #[test]
+    fn style_query_boolean_presence_initial_and_inheritance() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #a { --flag: 1; }
+            #b { --flag: initial; }
+            .t { width: 30px; height: 20px; }
+            @container style(--flag) {
+                .t { width: 90px; }
+            }
+            @container style(--flag: initial) {
+                .t { height: 50px; }
+            }
+        </style></head><body>
+            <div id="a"><div id="mid"><div id="ta" class="t"></div></div></div>
+            <div id="b"><div id="tb" class="t"></div></div>
+            <div id="c"><div id="tc" class="t"></div></div>
+            <div id="out"></div>
+            <script>
+                const r = id => {
+                    const b = document.getElementById(id).getBoundingClientRect();
+                    return `${Math.round(b.width)}x${Math.round(b.height)}`;
+                };
+                document.getElementById("out").textContent = [r("ta"), r("tb"), r("tc")].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // #ta inherits --flag: 1 from #a through #mid, while #tb and #tc match initial
+        assert_eq!(text_of(&mut host, "out"), "90x20,30x50,30x50");
+    }
+
+    #[test]
+    fn style_query_boolean_combinators_and_kleene_not_semantics() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #p { --a: 1; --b: 2; }
+            .box { width: 20px; height: 20px; }
+            @container style((--a: 1) and (--b: 2)) { #and_ok { width: 60px; } }
+            @container style((--a: 1) and (--b: 9)) { #and_no { width: 60px; } }
+            @container style((--a: 9) or (--b: 2)) { #or_ok { width: 70px; } }
+            @container not style(--a: 9) { #not_outer { width: 80px; } }
+            @container style(not (--a: 9)) { #not_inner { width: 90px; } }
+            @container nonexistent not style(--a: 1) { #kleene { width: 100px; } }
+        </style></head><body>
+            <div id="p">
+                <div id="and_ok" class="box"></div>
+                <div id="and_no" class="box"></div>
+                <div id="or_ok" class="box"></div>
+                <div id="not_outer" class="box"></div>
+                <div id="not_inner" class="box"></div>
+                <div id="kleene" class="box"></div>
+            </div>
+            <div id="out"></div>
+            <script>
+                const w = id => Math.round(document.getElementById(id).getBoundingClientRect().width);
+                document.getElementById("out").textContent = [
+                    w("and_ok"), w("and_no"), w("or_ok"), w("not_outer"), w("not_inner"), w("kleene")
+                ].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // missing named container yields unknown under kleene logic so not remains false
+        assert_eq!(text_of(&mut host, "out"), "60,20,70,80,90,20");
+    }
+
+    #[test]
+    fn style_query_named_normal_container_and_multi_name_list() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #outer { container-name: card sidebar; --variant: hero; }
+            #inner { --variant: plain; }
+            #t { width: 20px; height: 20px; }
+            @container card style(--variant: hero) { #t { width: 110px; } }
+            @container sidebar style(--variant: hero) { #t { height: 45px; } }
+            @container card style(--variant: plain) { #t { width: 5px; } }
+        </style></head><body>
+            <div id="outer"><div id="inner"><div id="t"></div></div></div>
+            <div id="out"></div>
+            <script>
+                const b = document.getElementById("t").getBoundingClientRect();
+                document.getElementById("out").textContent = `${Math.round(b.width)}x${Math.round(b.height)}`;
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // skips closer unnamed #inner and matches both names on container-type: normal #outer
+        assert_eq!(text_of(&mut host, "out"), "110x45");
+    }
+
+    #[test]
+    fn style_query_combined_with_size_query_and_cascading_custom_prop() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #wide { container-type: inline-size; width: 260px; --elevated: yes; }
+            #narrow { container-type: inline-size; width: 140px; --elevated: yes; }
+            .card { --pad: 10px; width: 50px; height: 20px; }
+            .leaf { width: var(--pad); height: 20px; background: #00aa00; }
+            @container (min-width: 200px) and style(--elevated: yes) {
+                .card { --pad: 75px; width: 100px; }
+            }
+        </style></head><body>
+            <div id="wide"><div id="c1" class="card"><div id="l1" class="leaf"></div></div></div>
+            <div id="narrow"><div id="c2" class="card"><div id="l2" class="leaf"></div></div></div>
+            <div id="out"></div>
+            <script>
+                const w = id => Math.round(document.getElementById(id).getBoundingClientRect().width);
+                document.getElementById("out").textContent = [w("c1"), w("l1"), w("c2"), w("l2")].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "100,75,50,10");
+    }
+
+    #[test]
+    fn style_query_registered_property_and_var_in_query_value() {
+        let html = r#"<!doctype html><html><head><style>
+            @property --scale { syntax: "<number>"; inherits: true; initial-value: 1; }
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #wrap { --scale: calc(1 + 1); --target: 2; --token: accent; --want: accent; }
+            #box { width: 20px; height: 20px; }
+            @container style(--scale: 2) { #box { width: 85px; } }
+            @container style(--token: var(--want)) { #box { height: 55px; } }
+        </style></head><body>
+            <div id="wrap"><div id="box"></div></div>
+            <div id="out"></div>
+            <script>
+                const b = document.getElementById("box").getBoundingClientRect();
+                document.getElementById("out").textContent = `${Math.round(b.width)}x${Math.round(b.height)}`;
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "85x55");
+    }
+
+    #[test]
+    fn cq_units_size_vs_inline_size_nested_fallback_and_viewport_fallback() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #outer { container-type: size; width: 300px; height: 200px; }
+            #inner { container-type: inline-size; width: 120px; height: 80px; }
+            #a { width: 10cqw; height: 10cqh; }
+            #b { width: 10cqi; height: 10cqb; }
+            #c { width: 10cqmin; height: 10cqmax; }
+            #nested { width: 10cqw; height: 10cqh; }
+            #nested_mm { width: 10cqmin; height: 10cqmax; }
+            #vp { width: 10cqw; height: 10cqh; }
+        </style></head><body>
+            <div id="outer">
+                <div id="a"></div>
+                <div id="b"></div>
+                <div id="c"></div>
+                <div id="inner">
+                    <div id="nested"></div>
+                    <div id="nested_mm"></div>
+                </div>
+            </div>
+            <div id="vp"></div>
+            <div id="out"></div>
+            <script>
+                const r = id => {
+                    const b = document.getElementById(id).getBoundingClientRect();
+                    return `${Math.round(b.width)}x${Math.round(b.height)}`;
+                };
+                document.getElementById("out").textContent = [
+                    r("a"), r("b"), r("c"), r("nested"), r("nested_mm"), r("vp")
+                ].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // outer 300x200, nested inline-size 120 inherits cqh=200 from outer, vp falls back to 400x300
+        assert_eq!(
+            text_of(&mut host, "out"),
+            "30x20,30x20,20x30,12x20,12x20,40x30"
+        );
+    }
+
+    #[test]
+    fn cq_units_vertical_writing_mode_swaps_cqi_and_cqb() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #vert {
+                writing-mode: vertical-rl;
+                container-type: size;
+                width: 160px;
+                height: 240px;
+            }
+            #phys { width: 10cqw; height: 10cqh; }
+            #logi { width: 10cqi; height: 10cqb; }
+        </style></head><body>
+            <div id="vert">
+                <div id="phys"></div>
+                <div id="logi"></div>
+            </div>
+            <div id="out"></div>
+            <script>
+                const r = id => {
+                    const b = document.getElementById(id).getBoundingClientRect();
+                    return `${Math.round(b.width)}x${Math.round(b.height)}`;
+                };
+                document.getElementById("out").textContent = [r("phys"), r("logi")].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // physical cqw/cqh stay 16/24 while logical cqi/cqb swap to 24/16 in vertical-rl
+        assert_eq!(text_of(&mut host, "out"), "16x24,24x16");
+    }
+
+    #[test]
+    fn cq_units_in_math_functions_font_size_padding_and_grid_tracks() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #c { container-type: size; width: 200px; height: 100px; }
+            #box {
+                width: calc(20cqw + 10px);
+                height: round(up, 15cqh, 10px);
+                padding-left: min(10cqw, 15px);
+                font-size: 10cqw;
+            }
+            #grid { display: grid; grid-template-columns: 25cqw 50cqw; }
+            .cell { height: 20px; }
+        </style></head><body>
+            <div id="c">
+                <div id="box"></div>
+                <div id="grid"><div id="g1" class="cell"></div><div id="g2" class="cell"></div></div>
+            </div>
+            <div id="out"></div>
+            <script>
+                const box = document.getElementById("box");
+                const b = box.getBoundingClientRect();
+                const g1 = document.getElementById("g1").getBoundingClientRect();
+                const g2 = document.getElementById("g2").getBoundingClientRect();
+                document.getElementById("out").textContent = [
+                    Math.round(b.width), Math.round(b.height),
+                    Math.round(g1.width), Math.round(g2.width), Math.round(g2.left)
+                ].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // 20cqw+10px=50, round(up,15cqh,10px)=20, grid tracks 50 and 100
+        assert_eq!(text_of(&mut host, "out"), "50,20,50,100,50");
+    }
+
+    #[test]
+    fn cq_units_in_anchored_target_inside_query_container() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #c {
+                position: relative;
+                container-type: size;
+                width: 200px;
+                height: 100px;
+            }
+            #a {
+                anchor-name: --a;
+                position: absolute;
+                left: 20px;
+                top: 10px;
+                width: 40px;
+                height: 30px;
+            }
+            #t {
+                position: absolute;
+                position-anchor: --a;
+                left: calc(anchor(right) + 10cqw);
+                top: anchor(top);
+                margin-top: 10cqh;
+                width: 25cqw;
+                height: 20px;
+            }
+        </style></head><body>
+            <div id="c"><div id="a"></div><div id="t"></div></div>
+            <div id="out"></div>
+            <script>
+                const b = document.getElementById("t").getBoundingClientRect();
+                document.getElementById("out").textContent =
+                    `${Math.round(b.left)},${Math.round(b.top)},${Math.round(b.width)}`;
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // left = 60 + 20 = 80, top = 10 + 10 = 20, width = 50
+        assert_eq!(text_of(&mut host, "out"), "80,20,50");
+    }
+}
+
+mod anchor_positioning_completion {
+    use super::*;
+
+    #[test]
+    fn anchor_size_in_margin_shorthand_longhands_and_logical_margins() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #cb { position: relative; width: 360px; height: 240px; }
+            #a {
+                anchor-name: --a;
+                position: absolute;
+                left: 20px;
+                top: 10px;
+                width: 60px;
+                height: 40px;
+            }
+            #t1 {
+                position: absolute;
+                position-anchor: --a;
+                left: anchor(left);
+                top: anchor(top);
+                margin-left: anchor-size(width);
+                margin-top: calc(anchor-size(height) / 2);
+                width: 30px;
+                height: 20px;
+            }
+            #t2 {
+                position: absolute;
+                position-anchor: --a;
+                left: anchor(left);
+                top: anchor(top);
+                margin: anchor-size(height) 0 0 calc(anchor-size(width) + 10px);
+                width: 30px;
+                height: 20px;
+            }
+            #t3 {
+                position: absolute;
+                position-anchor: --a;
+                left: anchor(left);
+                top: anchor(bottom);
+                margin-inline-start: anchor-size(inline);
+                width: 30px;
+                height: 20px;
+            }
+        </style></head><body>
+            <div id="cb">
+                <div id="a"></div>
+                <div id="t1"></div>
+                <div id="t2"></div>
+                <div id="t3"></div>
+            </div>
+            <div id="out"></div>
+            <script>
+                const pos = id => {
+                    const b = document.getElementById(id).getBoundingClientRect();
+                    return `${Math.round(b.left)}:${Math.round(b.top)}`;
+                };
+                document.getElementById("out").textContent = [
+                    pos("t1"),
+                    pos("t2"),
+                    pos("t3"),
+                    CSS.supports("margin-left", "anchor-size(width)"),
+                    CSS.supports("margin-left", "anchor(left)")
+                ].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "80:30,90:50,80:50,true,false");
+    }
+
+    #[test]
+    fn anchor_size_self_inline_and_self_block_in_vertical_writing_mode() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #cb { position: relative; width: 320px; height: 240px; }
+            #a {
+                anchor-name: --a;
+                position: absolute;
+                left: 10px;
+                top: 10px;
+                width: 100px;
+                height: 40px;
+            }
+            #t {
+                position: absolute;
+                position-anchor: --a;
+                writing-mode: vertical-rl;
+                left: 120px;
+                top: 10px;
+                width: anchor-size(self-inline);
+                height: anchor-size(self-block);
+                margin-left: anchor-size(inline);
+            }
+        </style></head><body>
+            <div id="cb"><div id="a"></div><div id="t"></div></div>
+            <div id="out"></div>
+            <script>
+                const b = document.getElementById("t").getBoundingClientRect();
+                document.getElementById("out").textContent =
+                    `${Math.round(b.left)},${Math.round(b.width)},${Math.round(b.height)}`;
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // self-inline=40 (vertical), self-block=100 (horizontal), cb inline=100 -> left=220
+        assert_eq!(text_of(&mut host, "out"), "220,40,100");
+    }
+
+    #[test]
+    fn position_try_rule_resolves_var_and_anchor_size_margin() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #cb { position: relative; width: 300px; height: 200px; --gap: 12px; }
+            #a {
+                anchor-name: --a;
+                position: absolute;
+                left: 40px;
+                top: 10px;
+                width: 50px;
+                height: 30px;
+            }
+            @position-try --below {
+                bottom: auto;
+                top: calc(anchor(bottom) + var(--gap, 4px));
+                margin-left: anchor-size(width);
+            }
+            #t {
+                position: absolute;
+                position-anchor: --a;
+                left: anchor(left);
+                bottom: anchor(top);
+                width: 40px;
+                height: 40px;
+                position-try-fallbacks: --below;
+            }
+        </style></head><body>
+            <div id="cb"><div id="a"></div><div id="t"></div></div>
+            <div id="out"></div>
+            <script>
+                const b = document.getElementById("t").getBoundingClientRect();
+                document.getElementById("out").textContent =
+                    `${Math.round(b.left)},${Math.round(b.top)}`;
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // primary overflows top (y=-30), falls back to --below: left=40+50=90, top=40+12=52
+        assert_eq!(text_of(&mut host, "out"), "90,52");
+    }
+
+    #[test]
+    fn position_try_flip_tactics_flip_margin_anchor_size_expressions() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #cb { position: relative; width: 300px; height: 200px; }
+            #a {
+                anchor-name: --a;
+                position: absolute;
+                left: 40px;
+                top: 150px;
+                width: 50px;
+                height: 20px;
+            }
+            #t {
+                position: absolute;
+                position-anchor: --a;
+                left: anchor(left);
+                top: anchor(bottom);
+                margin-top: anchor-size(height);
+                width: 40px;
+                height: 40px;
+                position-try-fallbacks: flip-block;
+            }
+        </style></head><body>
+            <div id="cb"><div id="a"></div><div id="t"></div></div>
+            <div id="out"></div>
+            <script>
+                const b = document.getElementById("t").getBoundingClientRect();
+                document.getElementById("out").textContent =
+                    `${Math.round(b.left)},${Math.round(b.top)},${Math.round(b.bottom)}`;
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // primary overflows bottom (170+20+40=230 > 200), flip-block flips margin-top to margin-bottom: bottom=150-20=130, top=90
+        assert_eq!(text_of(&mut host, "out"), "40,90,130");
+    }
+
+    #[test]
+    fn popover_and_dialog_top_layer_position_area_zeroes_ua_auto_margins() {
+        let html = r#"<!doctype html><html><head><style>
+            * { box-sizing: border-box; }
+            body { margin: 0; padding: 0; }
+            #btn {
+                anchor-name: --btn;
+                position: absolute;
+                left: 50px;
+                top: 40px;
+                width: 80px;
+                height: 30px;
+            }
+            #pop {
+                position-anchor: --btn;
+                position-area: bottom center;
+                width: 40px;
+                height: 20px;
+                padding: 0;
+                border: 0;
+            }
+            #dlg {
+                position-anchor: --btn;
+                position-area: right center;
+                width: 30px;
+                height: 20px;
+                max-width: none;
+                max-height: none;
+                padding: 0;
+                border: 0;
+            }
+        </style></head><body>
+            <div id="btn"></div>
+            <div id="pop" popover></div>
+            <dialog id="dlg"></dialog>
+            <div id="out"></div>
+            <script>
+                document.getElementById("pop").showPopover();
+                document.getElementById("dlg").showModal();
+                const r = id => {
+                    const b = document.getElementById(id).getBoundingClientRect();
+                    return `${Math.round(b.left)}:${Math.round(b.top)}`;
+                };
+                document.getElementById("out").textContent = [r("pop"), r("dlg")].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // ua margin: auto resolves to 0 under position-area: pop below center (70,70), dlg right center (130,45)
+        assert_eq!(text_of(&mut host, "out"), "70:70,130:45");
+    }
+
+    #[test]
+    fn position_visibility_anchors_visible_hides_when_anchor_visibility_hidden() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            body { background: #ffffff; }
+            #a {
+                anchor-name: --a;
+                position: absolute;
+                left: 20px;
+                top: 20px;
+                width: 40px;
+                height: 30px;
+                visibility: hidden;
+            }
+            #t {
+                position: absolute;
+                position-anchor: --a;
+                left: anchor(right);
+                top: anchor(top);
+                width: 50px;
+                height: 50px;
+                background: #ff0000;
+                position-visibility: anchors-visible;
+            }
+        </style></head><body>
+            <div id="a"></div>
+            <div id="t"></div>
+            <button id="snap">s</button>
+            <script>
+                document.getElementById("snap").addEventListener("click", () => {
+                    document.getElementById("a").style.visibility = "visible";
+                });
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let c0 = render_frame(&mut host);
+        // target at (60..110, 20..70) is hidden while anchor has visibility: hidden
+        assert_eq!(&pixel_at(&c0, 80, 40)[..3], &[255, 255, 255]);
+
+        snap(&mut host);
+        let c1 = render_frame(&mut host);
+        assert_eq!(&pixel_at(&c1, 80, 40)[..3], &[255, 0, 0]);
+    }
+
+    #[test]
+    fn position_visibility_anchors_visible_single_axis_overflow_clip_and_scroll() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            body { background: #ffffff; }
+            #clipx {
+                position: relative;
+                left: 20px;
+                top: 50px;
+                width: 80px;
+                height: 60px;
+                overflow-x: clip;
+                overflow-y: visible;
+            }
+            #ax_out {
+                anchor-name: --xout;
+                position: absolute;
+                left: 120px;
+                top: 10px;
+                width: 20px;
+                height: 20px;
+            }
+            #ay_out {
+                anchor-name: --yout;
+                position: absolute;
+                left: 10px;
+                top: 90px;
+                width: 20px;
+                height: 20px;
+            }
+            #tx {
+                position: absolute;
+                position-anchor: --xout;
+                left: 200px;
+                top: 20px;
+                width: 40px;
+                height: 40px;
+                background: #ff0000;
+                position-visibility: anchors-visible;
+            }
+            #ty {
+                position: absolute;
+                position-anchor: --yout;
+                left: 260px;
+                top: 20px;
+                width: 40px;
+                height: 40px;
+                background: #0000ff;
+                position-visibility: anchors-visible;
+            }
+        </style></head><body>
+            <div id="clipx">
+                <div id="ax_out"></div>
+                <div id="ay_out"></div>
+            </div>
+            <div id="tx"></div>
+            <div id="ty"></div>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+        // --xout is clipped by overflow-x: clip so #tx hides; --yout overflows only visible y so #ty paints
+        assert_eq!(&pixel_at(&canvas, 220, 40)[..3], &[255, 255, 255]);
+        assert_eq!(&pixel_at(&canvas, 280, 40)[..3], &[0, 0, 255]);
+    }
+
+    #[test]
+    fn position_visibility_anchors_visible_chained_hidden_anchor_propagation() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            body { background: #ffffff; }
+            #a {
+                anchor-name: --a;
+                position: absolute;
+                left: 20px;
+                top: 20px;
+                width: 30px;
+                height: 30px;
+                visibility: hidden;
+            }
+            #b {
+                anchor-name: --b;
+                position: absolute;
+                position-anchor: --a;
+                left: 80px;
+                top: 20px;
+                width: 40px;
+                height: 40px;
+                background: #00aa00;
+                position-visibility: anchors-visible;
+            }
+            #c {
+                position: absolute;
+                position-anchor: --b;
+                left: 150px;
+                top: 20px;
+                width: 40px;
+                height: 40px;
+                background: #0000ff;
+                position-visibility: anchors-visible;
+            }
+        </style></head><body>
+            <div id="a"></div>
+            <div id="b"></div>
+            <div id="c"></div>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+        // hidden #a hides #b which in turn hides chained #c
+        assert_eq!(&pixel_at(&canvas, 100, 40)[..3], &[255, 255, 255]);
+        assert_eq!(&pixel_at(&canvas, 170, 40)[..3], &[255, 255, 255]);
+    }
+
+    #[test]
+    fn position_visibility_no_overflow_with_position_try_fallbacks() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            body { background: #ffffff; }
+            #cb1 { position: relative; width: 160px; height: 120px; }
+            #a1 { anchor-name: --a1; position: absolute; left: 20px; top: 90px; width: 40px; height: 20px; }
+            #t1 {
+                position: absolute;
+                position-anchor: --a1;
+                left: anchor(left);
+                top: anchor(bottom);
+                width: 40px;
+                height: 40px;
+                background: #00aa00;
+                position-try-fallbacks: flip-block;
+                position-visibility: no-overflow;
+            }
+            #cb2 { position: relative; width: 160px; height: 70px; margin-top: 20px; }
+            #a2 { anchor-name: --a2; position: absolute; left: 20px; top: 25px; width: 40px; height: 20px; }
+            #t2 {
+                position: absolute;
+                position-anchor: --a2;
+                left: anchor(left);
+                top: anchor(bottom);
+                width: 40px;
+                height: 40px;
+                background: #ff0000;
+                position-try-fallbacks: flip-block;
+                position-visibility: no-overflow;
+            }
+        </style></head><body>
+            <div id="cb1"><div id="a1"></div><div id="t1"></div></div>
+            <div id="cb2"><div id="a2"></div><div id="t2"></div></div>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+        // #t1 fits after flip-block at y=50..90 -> paints green; #t2 overflows both below and above -> hidden
+        assert_eq!(&pixel_at(&canvas, 40, 70)[..3], &[0, 170, 0]);
+        for y in 120..220 {
+            assert_ne!(
+                &pixel_at(&canvas, 40, y)[..3],
+                &[255, 0, 0],
+                "overflowing #t2 must stay hidden at y={y}"
+            );
+        }
+    }
+}
+
+mod css_values_4_math_and_subgrid_polish {
+    use super::*;
+
+    #[test]
+    fn math_round_all_four_strategies_negative_ties_and_dynamic() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #wrap { width: 200px; }
+            .b { height: 10px; }
+            #r1 { width: round(nearest, 15px, 10px); }
+            #r2 { width: calc(round(nearest, -15px, 10px) * -1); }
+            #r3 { width: round(up, 11px, 10px); }
+            #r4 { width: round(down, 19px, 10px); }
+            #r5 { width: calc(round(to-zero, -19px, 10px) * -1); }
+            #r6 { width: round(15px, 10px); }
+            #r7 { width: calc(round(2.5) * 10px); }
+            #r8 { width: round(up, 25%, 30px); }
+        </style></head><body>
+            <div id="wrap">
+                <div id="r1" class="b"></div>
+                <div id="r2" class="b"></div>
+                <div id="r3" class="b"></div>
+                <div id="r4" class="b"></div>
+                <div id="r5" class="b"></div>
+                <div id="r6" class="b"></div>
+                <div id="r7" class="b"></div>
+                <div id="r8" class="b"></div>
+            </div>
+            <div id="out"></div>
+            <script>
+                const w = id => Math.round(document.getElementById(id).getBoundingClientRect().width);
+                document.getElementById("out").textContent = [
+                    w("r1"), w("r2"), w("r3"), w("r4"), w("r5"), w("r6"), w("r7"), w("r8")
+                ].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // nearest breaks ties toward +infinity: round(nearest, -15px, 10px) == -10px
+        assert_eq!(text_of(&mut host, "out"), "20,10,20,10,10,20,30,60");
+    }
+
+    #[test]
+    fn math_mod_and_rem_sign_rules_dynamic_and_zero_rejection() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #wrap { width: 200px; }
+            .b { width: 77px; height: 10px; }
+            #m1 { width: calc(mod(18px, 5px) * 10); }
+            #m2 { width: calc(mod(-18px, 5px) * 10); }
+            #m3 { width: calc(rem(18px, 5px) * 10); }
+            #m4 { width: calc(rem(-18px, 5px) * -10); }
+            #m5 { width: mod(50%, 30px); }
+            #bad1 { width: mod(10px, 0px); }
+            #bad2 { width: rem(10px, 0px); }
+        </style></head><body>
+            <div id="wrap">
+                <div id="m1" class="b"></div>
+                <div id="m2" class="b"></div>
+                <div id="m3" class="b"></div>
+                <div id="m4" class="b"></div>
+                <div id="m5" class="b"></div>
+                <div id="bad1" class="b"></div>
+                <div id="bad2" class="b"></div>
+            </div>
+            <div id="out"></div>
+            <script>
+                const w = id => Math.round(document.getElementById(id).getBoundingClientRect().width);
+                document.getElementById("out").textContent = [
+                    w("m1"), w("m2"), w("m3"), w("m4"), w("m5"), w("bad1"), w("bad2")
+                ].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // mod(-18,5)=2, rem(-18,5)=-3, 50% of 200 is 100 mod 30 = 10, div-by-zero keeps fallback 77
+        assert_eq!(text_of(&mut host, "out"), "30,20,30,30,10,77,77");
+    }
+
+    #[test]
+    fn math_trigonometric_functions_and_constants_lengths_and_gradients() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            .b { height: 10px; }
+            #t1 { width: calc(sin(30deg) * 100px); }
+            #t2 { width: calc(cos(60deg) * 100px); }
+            #t3 { width: calc(tan(45deg) * 40px); }
+            #t4 { width: calc(sin(pi / 2) * 80px); }
+            #t5 { width: calc(asin(0.5) / 1deg * 1px); }
+            #t6 { width: calc(acos(0.5) / 1deg * 1px); }
+            #t7 { width: calc(atan(1) / 1deg * 1px); }
+            #t8 { width: calc(atan2(1, 1) / 1deg * 1px); }
+            #t9 { width: calc(atan(infinity) / 1deg * 1px); }
+            #grad {
+                width: 100px;
+                height: 30px;
+                background: linear-gradient(atan2(1, 0), #ff0000 0%, #0000ff 100%);
+            }
+        </style></head><body>
+            <div id="t1" class="b"></div>
+            <div id="t2" class="b"></div>
+            <div id="t3" class="b"></div>
+            <div id="t4" class="b"></div>
+            <div id="t5" class="b"></div>
+            <div id="t6" class="b"></div>
+            <div id="t7" class="b"></div>
+            <div id="t8" class="b"></div>
+            <div id="t9" class="b"></div>
+            <div id="grad"></div>
+            <div id="out"></div>
+            <script>
+                const w = id => Math.round(document.getElementById(id).getBoundingClientRect().width);
+                document.getElementById("out").textContent = [
+                    w("t1"), w("t2"), w("t3"), w("t4"), w("t5"), w("t6"), w("t7"), w("t8"), w("t9")
+                ].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "50,50,40,80,30,60,45,45,90");
+        // atan2(1, 0) == 90deg -> left edge red, right edge blue at y=105
+        let left_px = pixel_at(&canvas, 4, 105);
+        let right_px = pixel_at(&canvas, 95, 105);
+        assert!(
+            left_px[0] > 220 && left_px[2] < 35,
+            "left grad: {left_px:?}"
+        );
+        assert!(
+            right_px[2] > 220 && right_px[0] < 35,
+            "right grad: {right_px:?}"
+        );
+    }
+
+    #[test]
+    fn math_exponential_pow_sqrt_hypot_log_exp_static_and_dynamic() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #wrap { width: 200px; }
+            .b { height: 10px; }
+            #e1 { width: calc(pow(2, 5) * 1px); }
+            #e2 { width: calc(sqrt(81) * 10px); }
+            #e3 { width: hypot(30px, 40px); }
+            #e4 { width: hypot(30px, 40px, 120px); }
+            #e5 { width: hypot(30%, 40%); }
+            #e6 { width: calc(log(e) * 50px); }
+            #e7 { width: calc(log(8, 2) * 20px); }
+            #e8 { width: calc(exp(0) * 45px); }
+        </style></head><body>
+            <div id="wrap">
+                <div id="e1" class="b"></div>
+                <div id="e2" class="b"></div>
+                <div id="e3" class="b"></div>
+                <div id="e4" class="b"></div>
+                <div id="e5" class="b"></div>
+                <div id="e6" class="b"></div>
+                <div id="e7" class="b"></div>
+                <div id="e8" class="b"></div>
+            </div>
+            <div id="out"></div>
+            <script>
+                const w = id => Math.round(document.getElementById(id).getBoundingClientRect().width);
+                document.getElementById("out").textContent = [
+                    w("e1"), w("e2"), w("e3"), w("e4"), w("e5"), w("e6"), w("e7"), w("e8")
+                ].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "32,90,50,130,100,50,60,45");
+    }
+
+    #[test]
+    fn math_abs_sign_multi_arg_min_max_nested_calc_and_inverted_clamp() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #wrap { width: 200px; }
+            .b { height: 10px; }
+            #a1 { width: abs(-42px); }
+            #a2 { width: abs(25% - 80px); }
+            #a3 { width: calc(sign(-5px) * -25px); }
+            #a4 { width: calc((sign(25% - 80px) + 2) * 20px); }
+            #a5 { width: min(90px, 30%, 50px); }
+            #a6 { width: max(10px, 15%, 45px); }
+            #a7 { width: calc(10px + min(25%, 40px)); }
+            #a8 { width: clamp(80px, 50px, 40px); }
+        </style></head><body>
+            <div id="wrap">
+                <div id="a1" class="b"></div>
+                <div id="a2" class="b"></div>
+                <div id="a3" class="b"></div>
+                <div id="a4" class="b"></div>
+                <div id="a5" class="b"></div>
+                <div id="a6" class="b"></div>
+                <div id="a7" class="b"></div>
+                <div id="a8" class="b"></div>
+            </div>
+            <div id="out"></div>
+            <script>
+                const w = id => Math.round(document.getElementById(id).getBoundingClientRect().width);
+                document.getElementById("out").textContent = [
+                    w("a1"), w("a2"), w("a3"), w("a4"), w("a5"), w("a6"), w("a7"), w("a8")
+                ].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // inverted clamp(80px, 50px, 40px) resolves max(80, min(50, 40)) = 80 per css values 4
+        assert_eq!(text_of(&mut host, "out"), "42,30,25,20,50,45,50,80");
+    }
+
+    #[test]
+    fn math_in_numbers_integers_opacity_line_height_aspect_ratio_and_columns() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            body { background: #ffffff; }
+            #op { width: 40px; height: 40px; background: #ff0000; opacity: calc(50% + 0%); }
+            #stack { position: relative; width: 40px; height: 40px; }
+            #z1 { position: absolute; inset: 0; z-index: calc(2 + 3); background: #00aa00; }
+            #z2 { position: absolute; inset: 0; z-index: 4; background: #0000ff; }
+            #flex { display: flex; width: 150px; }
+            #f1 { order: 0; flex-grow: 1; height: 20px; }
+            #f2 { order: round(nearest, -1.5); flex-grow: pow(2, 1); height: 20px; }
+            #ar { width: 120px; aspect-ratio: calc(8 * 2) / calc(2 * 4); }
+            #lh { font-size: 20px; line-height: round(up, 1.2, 0.5); }
+            #cols { width: 200px; column-count: round(up, 1.2); column-gap: 0; }
+            #cols div { height: 20px; break-inside: avoid; }
+        </style></head><body>
+            <div id="op"></div>
+            <div id="stack"><div id="z1"></div><div id="z2"></div></div>
+            <div id="flex"><div id="f1"></div><div id="f2"></div></div>
+            <div id="ar"></div>
+            <div id="lh">A</div>
+            <div id="cols"><div></div><div></div></div>
+            <div id="out"></div>
+            <script>
+                const r = id => document.getElementById(id).getBoundingClientRect();
+                document.getElementById("out").textContent = [
+                    Math.round(r("f2").left),
+                    Math.round(r("f2").width),
+                    Math.round(r("f1").width),
+                    Math.round(r("ar").height),
+                    Math.round(r("lh").height),
+                    Math.round(r("cols").height)
+                ].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+        let op_px = pixel_at(&canvas, 20, 20);
+        assert!(
+            op_px[0] > 240 && op_px[1] > 110 && op_px[1] < 145,
+            "50% opacity red over white: {op_px:?}"
+        );
+        // z-index calc(2+3)=5 paints green over z-index 4 blue
+        assert_eq!(&pixel_at(&canvas, 20, 60)[..3], &[0, 170, 0]);
+        // f2 order=-1 left=0 grow=2 width=100, f1 width=50, ar 2:1 height=60, lh 1.5*20=30, 2 cols height=20
+        assert_eq!(text_of(&mut host, "out"), "0,100,50,60,30,20");
+    }
+
+    #[test]
+    fn math_in_colors_legacy_modern_and_relative_color_syntax() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; }
+            .s { width: 40px; height: 30px; }
+            #c1 { background: rgb(round(nearest, 127.6, 1) calc(sin(30deg) * 200) hypot(30, 40)); }
+            #c2 { background: rgb(calc(mod(-18, 5) * 50), calc(rem(18, 5) * 40), calc(exp(0) * 10)); }
+            #c3 { background: hsl(atan2(1, 0) 100% 50%); }
+            #c4 { background: rgb(from rgb(100 100 100) round(up, calc(r + 1), 50) calc(log(8, 2) * 50) hypot(30, 40)); }
+        </style></head><body>
+            <div id="c1" class="s"></div>
+            <div id="c2" class="s"></div>
+            <div id="c3" class="s"></div>
+            <div id="c4" class="s"></div>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+        assert_eq!(&pixel_at(&canvas, 20, 15)[..3], &[128, 100, 50]);
+        assert_eq!(&pixel_at(&canvas, 20, 45)[..3], &[100, 120, 10]);
+        // hsl(90deg 100% 50%) == rgb(128, 255, 0)
+        let p3 = pixel_at(&canvas, 20, 75);
+        assert!(
+            (126..=129).contains(&p3[0]) && p3[1] == 255 && p3[2] == 0,
+            "hsl atan2(1,0): {p3:?}"
+        );
+        assert_eq!(&pixel_at(&canvas, 20, 105)[..3], &[150, 150, 50]);
+    }
+
+    #[test]
+    fn math_in_transforms_filters_and_individual_transform_properties() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            body { background: #ffffff; }
+            #t1 {
+                width: 20px;
+                height: 20px;
+                transform-origin: 0 0;
+                transform: translateX(round(up, 15px, 10px)) scale(sqrt(4));
+            }
+            #t2 {
+                position: absolute;
+                left: 100px;
+                top: 20px;
+                width: 40px;
+                height: 10px;
+                transform-origin: 0 0;
+                transform: rotate(atan2(1, 0));
+            }
+            #t3 {
+                position: absolute;
+                left: 10px;
+                top: 80px;
+                width: 20px;
+                height: 20px;
+                transform-origin: 0 0;
+                translate: calc(10px + 20px) round(down, 29px, 10px);
+                scale: pow(2, 1) calc(3 / 2);
+            }
+            #flt {
+                position: absolute;
+                left: 200px;
+                top: 20px;
+                width: 40px;
+                height: 40px;
+                background: #ff0000;
+                filter: brightness(calc(0.5 + 0.5)) hue-rotate(calc(120deg * 1));
+            }
+        </style></head><body>
+            <div id="t1"></div>
+            <div id="t2"></div>
+            <div id="t3"></div>
+            <div id="flt"></div>
+            <div id="out"></div>
+            <script>
+                const r = id => {
+                    const b = document.getElementById(id).getBoundingClientRect();
+                    return `${Math.round(b.left)}:${Math.round(b.top)}:${Math.round(b.width)}:${Math.round(b.height)}`;
+                };
+                document.getElementById("out").textContent = [r("t1"), r("t2"), r("t3")].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+        // t1 shifted +20 and scaled 2x -> 20:0:40:40; t2 rotated 90deg -> 90:20:10:40; t3 translate(30,20) scale(2,1.5) -> 40:100:40:30
+        assert_eq!(
+            text_of(&mut host, "out"),
+            "20:0:40:40,90:20:10:40,40:100:40:30"
+        );
+        // red hue-rotated +120deg becomes predominantly green
+        let fp = pixel_at(&canvas, 220, 40);
+        assert!(fp[1] > fp[0] && fp[1] > 100, "hue-rotate +120deg: {fp:?}");
+    }
+
+    #[test]
+    fn math_in_grid_tracks_repeat_flex_placements_and_subgrid_gap() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #g {
+                display: grid;
+                width: 256px;
+                grid-template-columns: repeat(round(nearest, 2.6), minmax(round(up, 35px, 10px), calc(0.5fr + 0.5fr)));
+                column-gap: round(up, 5px, 4px);
+            }
+            #span_item { grid-column: calc(4 / 2) / span calc(1 + 1); height: 20px; }
+            #sub {
+                grid-column: 1 / span 3;
+                display: grid;
+                grid-template-columns: subgrid;
+                column-gap: round(down, 19px, 10px);
+            }
+            .c { height: 20px; }
+        </style></head><body>
+            <div id="g">
+                <div id="span_item"></div>
+                <div id="sub">
+                    <div id="s1" class="c"></div>
+                    <div id="s2" class="c"></div>
+                    <div id="s3" class="c"></div>
+                </div>
+            </div>
+            <div id="out"></div>
+            <script>
+                const r = id => {
+                    const b = document.getElementById(id).getBoundingClientRect();
+                    return `${Math.round(b.left)}:${Math.round(b.width)}`;
+                };
+                const subGap = Math.round(
+                    document.getElementById("s2").getBoundingClientRect().left
+                    - document.getElementById("s1").getBoundingClientRect().right
+                );
+                document.getElementById("out").textContent = [r("span_item"), r("s1"), r("s3"), subGap].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // 3 equal 80px tracks inside 256px with 8px gap -> span 2..4 is 88:168, subgrid gap=10 shrinks outer tracks to 79
+        assert_eq!(text_of(&mut host, "out"), "88:168,0:79,177:79,10");
+    }
+
+    #[test]
+    fn subgrid_with_cq_units_and_style_container_query_override() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #wrap {
+                container-type: inline-size;
+                width: 200px;
+                --dense: yes;
+            }
+            #grid {
+                display: grid;
+                grid-template-columns: 20cqw 30cqw 50cqw;
+                column-gap: 12px;
+            }
+            #sub {
+                grid-column: 1 / span 3;
+                display: grid;
+                grid-template-columns: subgrid;
+                column-gap: 12px;
+            }
+            @container style(--dense: yes) {
+                #sub { column-gap: 4px; }
+            }
+            .c { height: 20px; }
+        </style></head><body>
+            <div id="wrap">
+                <div id="grid">
+                    <div id="sub">
+                        <div id="a" class="c"></div>
+                        <div id="b" class="c"></div>
+                        <div id="c" class="c"></div>
+                    </div>
+                </div>
+            </div>
+            <div id="out"></div>
+            <script>
+                const gap = Math.round(
+                    document.getElementById("b").getBoundingClientRect().left
+                    - document.getElementById("a").getBoundingClientRect().right
+                );
+                const w = id => Math.round(document.getElementById(id).getBoundingClientRect().width);
+                document.getElementById("out").textContent = [w("a"), w("b"), w("c"), gap].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // parent tracks 40, 60, 100 with 12px gap; subgrid shrinks gap to 4px (+4px on each adjacent edge)
+        assert_eq!(text_of(&mut host, "out"), "44,68,104,4");
+    }
+
+    #[test]
+    fn css_supports_values_4_math_cq_units_and_invalid_syntax_rejection() {
+        let html = r#"<!doctype html><html><body>
+            <div id="out"></div>
+            <script>
+                const checks = [
+                    CSS.supports("width", "round(up, 15px, 10px)"),
+                    CSS.supports("width", "mod(100px, 30px)"),
+                    CSS.supports("width", "hypot(30px, 40px)"),
+                    CSS.supports("width", "10cqw"),
+                    CSS.supports("width", "10cqmin"),
+                    CSS.supports("transform", "rotate(atan2(1, 1))"),
+                    CSS.supports("aspect-ratio", "calc(16 / 1) / calc(9 / 1)"),
+                    CSS.supports("width", "calc(10px+20px)"),
+                    CSS.supports("width", "mod(10px, 0px)"),
+                    CSS.supports("width", "sin(30deg)"),
+                    CSS.supports("transform", "rotate(10px)")
+                ];
+                document.getElementById("out").textContent = checks.join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        assert_eq!(
+            text_of(&mut host, "out"),
+            "true,true,true,true,true,true,true,false,false,false,false"
+        );
+    }
+
+    #[test]
+    fn math_adversarial_deep_nesting_nan_and_infinity_safety() {
+        let mut deep = String::from("10px");
+        for _ in 0..90 {
+            deep = format!("calc({deep})");
+        }
+        let html = format!(
+            r#"<!doctype html><html><head><style>
+                * {{ margin: 0; padding: 0; box-sizing: border-box; }}
+                .b {{ width: 64px; height: 10px; }}
+                #deep {{ width: {deep}; }}
+                #inf {{ width: calc(1px / 0); }}
+                #nan1 {{ width: calc(infinity * 0px); }}
+                #nan2 {{ width: calc(nan * 10px); }}
+                #dom1 {{ width: calc(log(-1) * 10px); }}
+                #dom2 {{ width: calc(sqrt(-4) * 10px); }}
+                #dom3 {{ width: calc(asin(2) / 1deg * 1px); }}
+            </style></head><body>
+                <div id="deep" class="b"></div>
+                <div id="inf" class="b"></div>
+                <div id="nan1" class="b"></div>
+                <div id="nan2" class="b"></div>
+                <div id="dom1" class="b"></div>
+                <div id="dom2" class="b"></div>
+                <div id="dom3" class="b"></div>
+                <div id="out"></div>
+                <script>
+                    const w = id => Math.round(document.getElementById(id).getBoundingClientRect().width);
+                    document.getElementById("out").textContent = [
+                        w("deep"), w("inf"), w("nan1"), w("nan2"), w("dom1"), w("dom2"), w("dom3")
+                    ].join(",");
+                </script>
+            </body></html>"#
+        );
+
+        let mut host = open_host(&html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // depth > 64 and non-finite/domain-error math reject cleanly leaving fallback width 64
+        assert_eq!(text_of(&mut host, "out"), "64,64,64,64,64,64,64");
+    }
+}

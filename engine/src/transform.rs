@@ -284,7 +284,11 @@ impl TransformList {
 }
 
 pub(crate) fn parse_angle(value: &str) -> Option<f32> {
-    let value = value.trim().to_ascii_lowercase();
+    let trimmed = value.trim();
+    if trimmed.as_bytes().contains(&b'(') {
+        return crate::css::math::eval_angle_rad(trimmed);
+    }
+    let value = trimmed.to_ascii_lowercase();
     let (number, factor) = if let Some(number) = value.strip_suffix("deg") {
         (number, std::f32::consts::PI / 180.0)
     } else if let Some(number) = value.strip_suffix("grad") {
@@ -304,6 +308,10 @@ pub(crate) fn parse_angle(value: &str) -> Option<f32> {
 
 fn parse_number(value: &str) -> Option<f32> {
     let value = value.trim();
+    if value.as_bytes().contains(&b'(') {
+        return crate::css::math::eval_number(value)
+            .or_else(|| crate::css::math::eval_percentage(value).map(|p| p / 100.0));
+    }
     let number = match value.strip_suffix('%') {
         Some(percent) => percent.trim().parse::<f32>().ok()? / 100.0,
         None => value.parse::<f32>().ok()?,
