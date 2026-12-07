@@ -123,7 +123,16 @@ pub struct ResolvedShadow {
     pub inset: bool,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[inline(always)]
+fn clone_vec_fast<T: Clone>(vec: &[T]) -> Vec<T> {
+    if vec.is_empty() {
+        Vec::new()
+    } else {
+        vec.to_vec()
+    }
+}
+
+#[derive(Debug, PartialEq)]
 pub struct LayoutBox {
     // the element that produced the box; generated boxes report their owner
     pub node: NodeId,
@@ -206,6 +215,77 @@ pub struct LayoutBox {
     pub(crate) has_blend_subtree: bool,
     pub(crate) has_auto_visibility: bool,
     pub(crate) has_anchor_data: bool,
+    pub(crate) has_motion_path: bool,
+}
+
+impl Clone for LayoutBox {
+    fn clone(&self) -> Self {
+        Self {
+            node: self.node,
+            tag: self.tag.clone(),
+            rect: self.rect,
+            background: self.background,
+            backgrounds: clone_vec_fast(&self.backgrounds),
+            masks: clone_vec_fast(&self.masks),
+            background_clip_text: self.background_clip_text,
+            object_fit: self.object_fit,
+            object_position: self.object_position.clone(),
+            top_layer: self.top_layer,
+            transform: self.transform.clone(),
+            backface_hidden: self.backface_hidden,
+            preserve_3d: self.preserve_3d,
+            clip_path: self.clip_path.clone(),
+            radii: self.radii,
+            opacity: self.opacity,
+            mix_blend_mode: self.mix_blend_mode,
+            view_transition_name: self.view_transition_name,
+            view_transition_snapshot: self.view_transition_snapshot.clone(),
+            shadows: clone_vec_fast(&self.shadows),
+            filters: self.filters.clone(),
+            border: self.border,
+            outline: self.outline.clone(),
+            text: clone_vec_fast(&self.text),
+            control_value: self.control_value.clone(),
+            control_selection: self.control_selection.clone(),
+            control_focused: self.control_focused,
+            control_text_origin: self.control_text_origin,
+            children: clone_vec_fast(&self.children),
+            position: self.position,
+            visual_offset: self.visual_offset,
+            z_index: self.z_index,
+            creates_stacking_context: self.creates_stacking_context,
+            sticky_inset: self.sticky_inset.clone(),
+            font_size: self.font_size,
+            overflow: self.overflow,
+            overflow_axes: self.overflow_axes,
+            visible: self.visible,
+            pointer_events: self.pointer_events,
+            selectable: self.selectable,
+            cursor: self.cursor,
+            floated: self.floated,
+            inline: self.inline,
+            control: self.control,
+            selection: self.selection,
+            selection_color: self.selection_color,
+            scroll_content: self.scroll_content,
+            scroll_offset: self.scroll_offset,
+            svg: self.svg.clone(),
+            scrollbar: self.scrollbar.clone(),
+            stable_gutter: self.stable_gutter,
+            flow_meta: self.flow_meta,
+            margin: self.margin,
+            child_shift: self.child_shift,
+            has_child_shift: self.has_child_shift,
+            has_sticky: self.has_sticky,
+            has_stacking_descendant: self.has_stacking_descendant,
+            has_backdrop_filter: self.has_backdrop_filter,
+            has_blend_descendant: self.has_blend_descendant,
+            has_blend_subtree: self.has_blend_subtree,
+            has_auto_visibility: self.has_auto_visibility,
+            has_anchor_data: self.has_anchor_data,
+            has_motion_path: self.has_motion_path,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -912,10 +992,15 @@ fn estimate_visual_offset(
     height: f32,
     font_size: f32,
 ) -> (f32, f32) {
-    let translate = (
-        style.translate.0.resolve(width, font_size).unwrap_or(0.0),
-        style.translate.1.resolve(height, font_size).unwrap_or(0.0),
-    );
+    // when individual transforms or motion path are present, transform translate folds into the ctm
+    let translate = if style.has_transform() {
+        (0.0, 0.0)
+    } else {
+        (
+            style.translate.0.resolve(width, font_size).unwrap_or(0.0),
+            style.translate.1.resolve(height, font_size).unwrap_or(0.0),
+        )
+    };
     if style.position != Position::Relative {
         return translate;
     }
@@ -1748,6 +1833,7 @@ pub fn layout_with_state(
         has_blend_subtree: false,
         has_auto_visibility: false,
         has_anchor_data: false,
+        has_motion_path: false,
     };
     // the root element's scrollbar styles draw the viewport's bars
     if let Some(html) = document.document_element() {
@@ -1790,6 +1876,7 @@ pub fn layout_with_state(
     root.has_blend_subtree = flags.has_blend_subtree;
     root.has_auto_visibility = flags.has_auto_visibility;
     root.has_anchor_data = flags.has_anchor_data;
+    root.has_motion_path = flags.has_motion_path;
     flush_child_shifts(&mut root, (0.0, 0.0));
     finalize_scroll(&mut root, ResolvedEdges::default(), style_state);
     // a classic vertical scrollbar takes its width from the initial and fixed containing
@@ -1817,6 +1904,7 @@ pub fn layout_with_state(
         root.has_blend_subtree = flags.has_blend_subtree;
         root.has_auto_visibility = flags.has_auto_visibility;
         root.has_anchor_data = flags.has_anchor_data;
+        root.has_motion_path = flags.has_motion_path;
         flush_child_shifts(&mut root, (0.0, 0.0));
         finalize_scroll(&mut root, ResolvedEdges::default(), style_state);
     } else if root.has_auto_visibility && root.scroll_offset != requested_root_scroll {
@@ -1836,6 +1924,7 @@ pub fn layout_with_state(
         root.has_blend_subtree = flags.has_blend_subtree;
         root.has_auto_visibility = flags.has_auto_visibility;
         root.has_anchor_data = flags.has_anchor_data;
+        root.has_motion_path = flags.has_motion_path;
         flush_child_shifts(&mut root, (0.0, 0.0));
         finalize_scroll(&mut root, ResolvedEdges::default(), style_state);
     }
@@ -1851,8 +1940,19 @@ pub fn layout_with_state(
     }
     let has_scroll_timeline =
         stylesheet.has_scroll_timelines() || document.has_inline_scroll_timeline();
+    let mut motion_resolved = false;
     if has_scroll_timeline && !style_state.reduced_motion {
-        resolve_scroll_driven_animations(
+        motion_resolved = resolve_scroll_driven_animations(
+            &mut root,
+            document,
+            stylesheet,
+            effective_viewport,
+            style_state,
+            root_font,
+        );
+    }
+    if root.has_motion_path && !motion_resolved {
+        resolve_document_motion_paths(
             &mut root,
             document,
             stylesheet,
@@ -2992,6 +3092,7 @@ fn replace_at_path(root: &mut LayoutBox, path: &[usize], replacement: Box<Layout
             root.mix_blend_mode != crate::css::BlendMode::Normal || flags.has_blend_subtree;
         root.has_auto_visibility = flags.has_auto_visibility;
         root.has_anchor_data |= flags.has_anchor_data;
+        root.has_motion_path |= flags.has_motion_path;
     }
 }
 
@@ -3691,18 +3792,44 @@ fn patch_scroll_target_box(
     let width = layout.rect.width;
     let height = layout.rect.height;
     let widths = layout.border.widths;
-    let old_dx = base_style
-        .translate
-        .0
-        .resolve(width, font_size)
-        .unwrap_or(0.0);
-    let old_dy = base_style
-        .translate
-        .1
-        .resolve(height, font_size)
-        .unwrap_or(0.0);
-    layout.visual_offset.0 -= old_dx;
-    layout.visual_offset.1 -= old_dy;
+    let old_dx = if base_style.has_transform() {
+        0.0
+    } else {
+        base_style
+            .translate
+            .0
+            .resolve(width, font_size)
+            .unwrap_or(0.0)
+    };
+    let old_dy = if base_style.has_transform() {
+        0.0
+    } else {
+        base_style
+            .translate
+            .1
+            .resolve(height, font_size)
+            .unwrap_or(0.0)
+    };
+    let next_dx = if next_style.has_transform() {
+        0.0
+    } else {
+        next_style
+            .translate
+            .0
+            .resolve(width, font_size)
+            .unwrap_or(0.0)
+    };
+    let next_dy = if next_style.has_transform() {
+        0.0
+    } else {
+        next_style
+            .translate
+            .1
+            .resolve(height, font_size)
+            .unwrap_or(0.0)
+    };
+    layout.visual_offset.0 += next_dx - old_dx;
+    layout.visual_offset.1 += next_dy - old_dy;
     layout.opacity = next_style.opacity * parent_opacity;
     layout.background = next_style.background;
     layout.backgrounds = next_style.layers();
@@ -3714,6 +3841,9 @@ fn patch_scroll_target_box(
     layout.shadows = resolve_shadows(next_style.shadows, width, font_size);
     layout.creates_stacking_context = creates_stacking_context(next_style) || layout.opacity < 1.0;
     layout.preserve_3d = preserves_3d(next_style, layout.opacity);
+    if next_style.has_motion_path() {
+        layout.has_motion_path = true;
+    }
     layout.transform = None;
     apply_transform(layout, next_style, font_size);
 }
@@ -3727,7 +3857,7 @@ fn resolve_scroll_driven_animations(
     effective_viewport: Size,
     style_state: &StyleState,
     root_font: f32,
-) {
+) -> bool {
     // borrow reusable thread-local scratch so repeated scroll frames allocate no heap garbage
     let mut needs_full_relayout = false;
     let mut _guard: Option<crate::css::ScrollTimelineGuard> = None;
@@ -3847,6 +3977,18 @@ fn resolve_scroll_driven_animations(
                     Subject::new(document, node).style_context(parent_style, style_state),
                 );
                 let path = &path_arena[path_start..path_start + path_len];
+                if next_style.has_motion_path() {
+                    let mut cur = &mut *root;
+                    cur.has_motion_path = true;
+                    for &idx in path {
+                        if let Some(slot) = cur.children.get_mut(idx) {
+                            cur = Rc::make_mut(slot);
+                            cur.has_motion_path = true;
+                        } else {
+                            break;
+                        }
+                    }
+                }
                 if let Some(target_box) = box_mut_at_path(root, path) {
                     patch_scroll_target_box(
                         target_box,
@@ -3862,7 +4004,18 @@ fn resolve_scroll_driven_animations(
     });
 
     if !needs_full_relayout {
-        return;
+        if root.has_motion_path && _guard.is_some() {
+            resolve_document_motion_paths(
+                root,
+                document,
+                stylesheet,
+                effective_viewport,
+                style_state,
+                root_font,
+            );
+            return true;
+        }
+        return false;
     }
 
     // layout-affecting or custom-property scroll animation: re-run children with progress active
@@ -3883,6 +4036,7 @@ fn resolve_scroll_driven_animations(
     root.has_blend_subtree = flags.has_blend_subtree;
     root.has_auto_visibility = flags.has_auto_visibility;
     root.has_anchor_data = flags.has_anchor_data;
+    root.has_motion_path = flags.has_motion_path;
     flush_child_shifts(root, (0.0, 0.0));
     finalize_scroll(root, ResolvedEdges::default(), style_state);
     if root.has_anchor_data {
@@ -3895,6 +4049,18 @@ fn resolve_scroll_driven_animations(
             root_font,
         );
     }
+    if root.has_motion_path {
+        resolve_document_motion_paths(
+            root,
+            document,
+            stylesheet,
+            effective_viewport,
+            style_state,
+            root_font,
+        );
+        return true;
+    }
+    false
 }
 
 fn layout_document_children(
@@ -4183,32 +4349,13 @@ fn make_vt_box(
         })
         .map(Box::new);
     let transform = if style.has_transform() {
-        let matrix = [
-            style.translate_property,
-            style.rotate_property,
-            style.scale_property,
-            style.transform,
-        ]
-        .into_iter()
-        .flatten()
-        .fold(crate::transform::Matrix::IDENTITY, |m, list| {
-            m.multiply(&list.matrix(rect.width, rect.height, font_size))
-        });
-        if matrix.is_identity() {
-            None
-        } else {
-            let ox = style
-                .transform_origin
-                .0
-                .resolve(rect.width, font_size)
-                .unwrap_or(rect.width * 0.5);
-            let oy = style
-                .transform_origin
-                .1
-                .resolve(rect.height, font_size)
-                .unwrap_or(rect.height * 0.5);
-            Some(Box::new(matrix.about(ox, oy)))
-        }
+        crate::transform::compose_element_transform(
+            style,
+            rect,
+            crate::transform::MotionContainerBox::from_rect(rect),
+            font_size,
+        )
+        .map(Box::new)
     } else {
         None
     };
@@ -6010,6 +6157,9 @@ fn append_positioned_to(
         if child.has_anchor_data {
             layout.has_anchor_data = true;
         }
+        if child.has_motion_path {
+            layout.has_motion_path = true;
+        }
     }
 }
 
@@ -6874,6 +7024,7 @@ struct ChildFlags {
     has_blend_subtree: bool,
     has_auto_visibility: bool,
     has_anchor_data: bool,
+    has_motion_path: bool,
 }
 
 #[inline]
@@ -6891,6 +7042,7 @@ fn child_flags(children: &[Rc<LayoutBox>]) -> ChildFlags {
         flags.has_blend_subtree |= child.has_blend_subtree;
         flags.has_auto_visibility |= child.has_auto_visibility;
         flags.has_anchor_data |= child.has_anchor_data;
+        flags.has_motion_path |= child.has_motion_path;
     }
     flags
 }
@@ -8332,11 +8484,7 @@ fn layout_element_with_gutter(
             .map(|height| height.max(0.0) + vertical_inner)
             .unwrap_or(0.0),
     };
-    let descendant_block = if style.position == Position::Static
-        && style.content_visibility == ContentVisibility::Visible
-        && !style.transform_style_3d
-        && style.perspective.is_none()
-    {
+    let descendant_block = if passes_containing_block(style) {
         containing_block
     } else {
         local_containing_block
@@ -8604,6 +8752,7 @@ fn layout_element_with_gutter(
         };
         if let Some(marker) = marker_pseudo {
             let mut m = Box::new(*style);
+            m.clear_cached_text();
             m.color = marker.color;
             m.text_fill = marker.text_fill;
             m.font_size = marker.font_size;
@@ -9325,6 +9474,7 @@ fn layout_skipped_element_box(
         has_blend_subtree: style.mix_blend_mode != crate::css::BlendMode::Normal,
         has_auto_visibility,
         has_anchor_data: style.anchor.is_some(),
+        has_motion_path: style.has_motion_path(),
     };
     if mode != LayoutMode::Flow {
         position_layout_box(&mut layout, style, mode, position_block, font_size);
@@ -9668,6 +9818,7 @@ fn finish_block_layout_box(input: BlockBoxFinish<'_>) -> LayoutBox {
         has_blend_subtree,
         has_auto_visibility: child_has_auto_visibility,
         has_anchor_data: style.anchor.is_some() || flags.has_anchor_data,
+        has_motion_path: style.has_motion_path() || flags.has_motion_path,
     };
     // a checked box fills with the accent color, and a checked radio rings with it, unless
     // the page painted the box itself
@@ -9697,11 +9848,7 @@ fn finish_block_layout_box(input: BlockBoxFinish<'_>) -> LayoutBox {
         &mut layout,
         positioned,
         PositionedLayoutContext {
-            containing_block: if style.position == Position::Static
-                && style.content_visibility == ContentVisibility::Visible
-                && !style.transform_style_3d
-                && style.perspective.is_none()
-            {
+            containing_block: if passes_containing_block(style) {
                 containing_block
             } else {
                 positioned_block
@@ -9880,6 +10027,7 @@ fn anonymous_box(
         has_blend_subtree: false,
         has_auto_visibility: false,
         has_anchor_data: false,
+        has_motion_path: false,
     }
 }
 
@@ -10520,11 +10668,12 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         opacity: 1.0,
     };
     let box_opacity = style.opacity * parent_opacity;
-    let item_block = if style.position == Position::Static {
-        inherited_containing_block
-    } else {
-        containing_block
-    };
+    let item_block =
+        if style.position == Position::Static && !style.creates_motion_or_individual_cb() {
+            inherited_containing_block
+        } else {
+            containing_block
+        };
     let available_width = if vertical {
         explicit_width
     } else {
@@ -11289,6 +11438,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
     let has_auto_visibility =
         style.content_visibility == ContentVisibility::Auto || flags.has_auto_visibility;
     let has_anchor_data = style.anchor.is_some() || flags.has_anchor_data;
+    let has_motion_path = style.has_motion_path() || flags.has_motion_path;
     let mut layout = LayoutBox {
         node: node.node,
         tag: node.name().to_string(),
@@ -11358,6 +11508,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         has_blend_subtree,
         has_auto_visibility,
         has_anchor_data,
+        has_motion_path,
     };
     if !vertical {
         layout.flow_meta = if let Some(baseline_y) = first_line_baseline {
@@ -11395,11 +11546,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         &mut layout,
         positioned,
         PositionedLayoutContext {
-            containing_block: if style.position == Position::Static
-                && style.content_visibility == ContentVisibility::Visible
-                && !style.transform_style_3d
-                && style.perspective.is_none()
-            {
+            containing_block: if passes_containing_block(style) {
                 inherited_containing_block
             } else {
                 positioned_block
@@ -11456,11 +11603,12 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         opacity: 1.0,
     };
     let box_opacity = style.opacity * parent_opacity;
-    let item_block = if style.position == Position::Static {
-        inherited_containing_block
-    } else {
-        containing_block
-    };
+    let item_block =
+        if style.position == Position::Static && !style.creates_motion_or_individual_cb() {
+            inherited_containing_block
+        } else {
+            containing_block
+        };
     let column_gap = style
         .gap
         .resolve(content_width, font_size)
@@ -12361,6 +12509,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
     let has_auto_visibility =
         style.content_visibility == ContentVisibility::Auto || flags.has_auto_visibility;
     let has_anchor_data = style.anchor.is_some() || flags.has_anchor_data;
+    let has_motion_path = style.has_motion_path() || flags.has_motion_path;
     let mut layout = LayoutBox {
         node: node.node,
         tag: node.name().to_string(),
@@ -12430,6 +12579,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         has_blend_subtree,
         has_auto_visibility,
         has_anchor_data,
+        has_motion_path,
     };
     if mode != LayoutMode::Flow {
         position_layout_box(
@@ -12451,11 +12601,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         &mut layout,
         positioned,
         PositionedLayoutContext {
-            containing_block: if style.position == Position::Static
-                && style.content_visibility == ContentVisibility::Visible
-                && !style.transform_style_3d
-                && style.perspective.is_none()
-            {
+            containing_block: if passes_containing_block(style) {
                 inherited_containing_block
             } else {
                 positioned_block
@@ -12714,11 +12860,7 @@ fn layout_vertical_block_element(
         opacity: 1.0,
     };
     let box_opacity = style.opacity * parent_opacity;
-    let descendant_block = if style.position == Position::Static
-        && style.content_visibility == ContentVisibility::Visible
-        && !style.transform_style_3d
-        && style.perspective.is_none()
-    {
+    let descendant_block = if passes_containing_block(style) {
         inherited_containing_block
     } else {
         containing_block
@@ -13390,6 +13532,7 @@ fn layout_vertical_block_element(
     let has_auto_visibility =
         style.content_visibility == ContentVisibility::Auto || flags.has_auto_visibility;
     let has_anchor_data = style.anchor.is_some() || flags.has_anchor_data;
+    let has_motion_path = style.has_motion_path() || flags.has_motion_path;
     let mut layout = LayoutBox {
         node: node.node,
         tag: node.name().to_string(),
@@ -13459,6 +13602,7 @@ fn layout_vertical_block_element(
         has_blend_subtree,
         has_auto_visibility,
         has_anchor_data,
+        has_motion_path,
     };
     if mode != LayoutMode::Flow {
         position_layout_box(
@@ -13480,11 +13624,7 @@ fn layout_vertical_block_element(
         &mut layout,
         positioned,
         PositionedLayoutContext {
-            containing_block: if style.position == Position::Static
-                && style.content_visibility == ContentVisibility::Visible
-                && !style.transform_style_3d
-                && style.perspective.is_none()
-            {
+            containing_block: if passes_containing_block(style) {
                 inherited_containing_block
             } else {
                 positioned_block
@@ -13696,23 +13836,112 @@ fn collect_line_bands(
         }
     }
     bands.sort_by(|a, b| a.top.total_cmp(&b.top));
-    for i in 0..bands.len() {
-        let next_top = if i + 1 < bands.len() {
-            bands[i + 1].top
+    if bands.len() >= 2 {
+        let stride = (bands[1].top - bands[0].top).max(1.0);
+        let top_gap = (bands[0].top - content_top).max(0.0);
+        let last_rem = (content_bottom - bands[bands.len() - 1].top).max(0.0);
+        let font_est = bands[0]
+            .runs
+            .iter()
+            .map(|r| r.font_size)
+            .fold(0.0_f32, f32::max);
+        let est_lead = if font_est > 0.0 {
+            (stride - font_est) * 0.5
         } else {
-            content_bottom.max(bands[i].top + bands[i].height)
+            0.0
         };
-        let span = (next_top - bands[i].top).max(bands[i].height);
-        bands[i].height = span;
-    }
-    if let Some(first) = bands.first_mut() {
-        let lead = (first.top - content_top).max(0.0);
-        if lead > 0.0 && lead < fallback_line_h * 2.0 {
-            first.top = content_top;
-            first.height += lead;
+        let lead_up = (stride - last_rem).max(est_lead).clamp(0.0, top_gap);
+        if lead_up > 0.0 {
+            for band in &mut bands {
+                band.top -= lead_up;
+            }
         }
+        let last_idx = bands.len() - 1;
+        for i in 0..last_idx {
+            bands[i].height = (bands[i + 1].top - bands[i].top).max(1.0);
+        }
+        let last_stride = (bands[last_idx].top - bands[last_idx - 1].top).max(1.0);
+        let avail_last = (content_bottom - bands[last_idx].top).max(0.0);
+        bands[last_idx].height = if avail_last > 0.5 {
+            last_stride.min(avail_last)
+        } else {
+            last_stride
+        };
+    } else if let Some(only) = bands.first_mut() {
+        let lead = (only.top - content_top).max(0.0);
+        if lead > 0.0 && lead < fallback_line_h * 2.0 {
+            only.top = content_top;
+            only.height += lead;
+        }
+        only.height = (content_bottom - only.top).max(only.height);
     }
     bands
+}
+
+struct NodeBreakMeta {
+    break_before: BreakEdge,
+    break_after: BreakEdge,
+    break_inside: BreakInside,
+    page_name: Option<String>,
+    orphans: u16,
+    widows: u16,
+    is_flex_or_grid: bool,
+}
+
+#[cold]
+#[inline(never)]
+fn collect_break_meta(
+    document: &Document,
+    stylesheet: &Stylesheet,
+    state: &StyleState,
+    node: NodeId,
+    parent: &ParentStyle,
+    out: &mut HashMap<NodeId, NodeBreakMeta>,
+) {
+    let style = stylesheet.style_for_rc(Subject::new(document, node).style_context(parent, state));
+    if style.display == Display::None {
+        return;
+    }
+    let is_flex_or_grid = matches!(
+        style.display,
+        Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid
+    );
+    if style.break_before != BreakEdge::Auto
+        || style.break_after != BreakEdge::Auto
+        || style.break_inside != BreakInside::Auto
+        || style.page_name != 0
+        || style.orphans != 2
+        || style.widows != 2
+        || is_flex_or_grid
+    {
+        out.insert(
+            node,
+            NodeBreakMeta {
+                break_before: style.break_before,
+                break_after: style.break_after,
+                break_inside: style.break_inside,
+                page_name: crate::css::css_string(style.page_name),
+                orphans: style.orphans,
+                widows: style.widows,
+                is_flex_or_grid,
+            },
+        );
+    }
+    let font_size = style
+        .font_size
+        .resolve(parent.font_size, parent.font_size)
+        .unwrap_or(parent.font_size)
+        .max(0.0);
+    let child_parent = ParentStyle {
+        font_size,
+        color: style.color,
+        weight: style.font_weight,
+        text: parent.text.child(&style),
+        opacity: 1.0,
+    };
+    for child in document.element_children(node) {
+        collect_break_meta(document, stylesheet, state, child, &child_parent, out);
+    }
 }
 
 enum FragmentAtomKind {
@@ -13722,6 +13951,17 @@ enum FragmentAtomKind {
         group_id: usize,
         template: Rc<LayoutBox>,
         band: LineBand,
+        is_first: bool,
+        is_last: bool,
+        pad_top: f32,
+        pad_bottom: f32,
+    },
+    ContainerRowSlice {
+        group_id: usize,
+        template: Rc<LayoutBox>,
+        children: Vec<Rc<LayoutBox>>,
+        band_top: f32,
+        band_bottom: f32,
         is_first: bool,
         is_last: bool,
         pad_top: f32,
@@ -13737,6 +13977,48 @@ struct FragmentAtom {
     break_before: BreakEdge,
     break_after: BreakEdge,
     page_name: Option<String>,
+    line_group: usize,
+    line_index: usize,
+    line_count: usize,
+    orphans: usize,
+    widows: usize,
+}
+
+fn atom_forces_break_before(atom: &FragmentAtom, for_page: bool) -> bool {
+    if for_page {
+        atom.break_before.forces_page_break()
+    } else {
+        atom.break_before.forces_column_break()
+    }
+}
+
+fn atom_forces_break_after(atom: &FragmentAtom, for_page: bool) -> bool {
+    if for_page {
+        atom.break_after.forces_page_break()
+    } else {
+        atom.break_after.forces_column_break()
+    }
+}
+
+fn atom_avoids_break_between(a: &FragmentAtom, b: &FragmentAtom, for_page: bool) -> bool {
+    if for_page {
+        a.break_after.avoids_page_break() || b.break_before.avoids_page_break()
+    } else {
+        a.break_after.avoids_column_break() || b.break_before.avoids_column_break()
+    }
+}
+
+fn is_internal_slice(atom: &FragmentAtom) -> bool {
+    matches!(
+        atom.kind,
+        FragmentAtomKind::BlockLineSlice {
+            is_first: false,
+            ..
+        } | FragmentAtomKind::ContainerRowSlice {
+            is_first: false,
+            ..
+        }
+    )
 }
 
 fn can_split_block_lines(layout_box: &LayoutBox) -> bool {
@@ -13750,10 +14032,91 @@ fn can_split_block_lines(layout_box: &LayoutBox) -> bool {
         && !layout_box.overflow.clips()
 }
 
+fn can_split_container_rows(layout_box: &LayoutBox) -> bool {
+    layout_box.text.is_empty()
+        && layout_box.children.len() > 1
+        && layout_box.position != Position::Sticky
+        && !layout_box.has_sticky
+        && layout_box.transform.is_none()
+        && layout_box.svg.is_none()
+        && layout_box.control.is_none()
+        && !layout_box.overflow.clips()
+        && layout_box.children.iter().all(|c| {
+            !c.inline
+                && !c.position.is_out_of_flow()
+                && c.position != Position::Sticky
+                && !c.has_sticky
+        })
+}
+
+// groups container children into non-overlapping horizontal row bands so multi-column
+// rows and row-spanning grid items stay atomic while distinct rows can fragment cleanly
+#[cold]
+#[inline(never)]
+fn partition_container_bands(children: &[Rc<LayoutBox>]) -> Vec<(f32, f32, Vec<usize>)> {
+    let mut order: Vec<usize> = (0..children.len()).collect();
+    order.sort_by(|&a, &b| {
+        children[a]
+            .rect
+            .y
+            .total_cmp(&children[b].rect.y)
+            .then_with(|| a.cmp(&b))
+    });
+    let mut bands: Vec<(f32, f32, Vec<usize>)> = Vec::new();
+    for idx in order {
+        let rect = children[idx].rect;
+        let top = rect.y;
+        let bottom = rect.bottom().max(top);
+        if let Some(last) = bands.last_mut()
+            && (top < last.1 - 0.5 || (top - last.0).abs() <= 0.5)
+        {
+            last.0 = last.0.min(top);
+            last.1 = last.1.max(bottom);
+            last.2.push(idx);
+        } else {
+            bands.push((top, bottom, vec![idx]));
+        }
+    }
+    for (_, _, indices) in &mut bands {
+        indices.sort_unstable();
+    }
+    bands
+}
+
+fn children_overlap_vertically(children: &[Rc<LayoutBox>]) -> bool {
+    if children.len() <= 1 {
+        return false;
+    }
+    partition_container_bands(children).len() < children.len()
+}
+
+fn apply_fragment_child_flags(frag: &mut LayoutBox) {
+    let flags = child_flags(&frag.children);
+    frag.has_child_shift = flags.has_child_shift;
+    frag.has_sticky = frag.position == Position::Sticky || flags.has_sticky;
+    frag.has_stacking_descendant = flags.has_stacking_descendant;
+    frag.has_backdrop_filter = !frag.filters.backdrop().is_empty() || flags.has_backdrop_filter;
+    frag.has_blend_descendant = flags.has_blend_descendant;
+    frag.has_blend_subtree =
+        frag.mix_blend_mode != crate::css::BlendMode::Normal || flags.has_blend_subtree;
+    frag.has_auto_visibility = flags.has_auto_visibility;
+    frag.has_anchor_data = flags.has_anchor_data;
+    frag.has_motion_path = flags.has_motion_path;
+}
+
+#[cold]
+#[inline(never)]
 fn push_block_atoms(
     layout_box: Rc<LayoutBox>,
-    (break_before, break_after, break_inside): (BreakEdge, BreakEdge, BreakInside),
+    (break_before, break_after, break_inside, orphans, widows): (
+        BreakEdge,
+        BreakEdge,
+        BreakInside,
+        u16,
+        u16,
+    ),
     page_name: Option<String>,
+    meta_map: &HashMap<NodeId, NodeBreakMeta>,
     for_page: bool,
     next_group: &mut usize,
     atoms: &mut Vec<FragmentAtom>,
@@ -13764,30 +14127,27 @@ fn push_block_atoms(
         break_inside.avoids_column_break()
     };
     if !avoids_inside && can_split_block_lines(&layout_box) {
-        let pad_top = (layout_box
-            .text
-            .iter()
-            .map(|r| r.y)
-            .fold(f32::INFINITY, f32::min)
-            - layout_box.rect.y)
-            .max(layout_box.border.widths.top);
-        let pad_top = if pad_top.is_finite() { pad_top } else { 0.0 };
-        let content_top = layout_box.rect.y + pad_top;
-        let content_bottom = layout_box.rect.bottom() - layout_box.border.widths.bottom;
+        let inner_top = layout_box.rect.y + layout_box.border.widths.top;
+        let inner_bottom = layout_box.rect.bottom() - layout_box.border.widths.bottom;
         let bands = collect_line_bands(
             &layout_box.text,
             &layout_box.children,
-            content_top,
-            content_bottom,
+            inner_top,
+            inner_bottom,
             layout_box.font_size * 1.2,
         );
         if bands.len() > 1 {
-            let group_id = *next_group;
-            *next_group += 1;
             let last_idx = bands.len() - 1;
-            let bands_bottom = bands.last().map_or(content_bottom, |b| b.top + b.height);
+            let pad_top = (bands[0].top - layout_box.rect.y).max(layout_box.border.widths.top);
+            let pad_top = if pad_top.is_finite() { pad_top } else { 0.0 };
+            let bands_bottom = bands[last_idx].top + bands[last_idx].height;
             let pad_bottom =
                 (layout_box.rect.bottom() - bands_bottom).max(layout_box.border.widths.bottom);
+            let group_id = *next_group;
+            *next_group += 1;
+            let line_count = bands.len();
+            let orphans = orphans.max(1) as usize;
+            let widows = widows.max(1) as usize;
             for (idx, band) in bands.into_iter().enumerate() {
                 let is_first = idx == 0;
                 let is_last = idx == last_idx;
@@ -13822,6 +14182,94 @@ fn push_block_atoms(
                         BreakEdge::Auto
                     },
                     page_name: page_name.clone(),
+                    line_group: group_id,
+                    line_index: idx,
+                    line_count,
+                    orphans,
+                    widows,
+                });
+            }
+            return;
+        }
+    }
+    if !avoids_inside && can_split_container_rows(&layout_box) {
+        let bands = partition_container_bands(&layout_box.children);
+        if bands.len() > 1 {
+            let group_id = *next_group;
+            *next_group += 1;
+            let last_idx = bands.len() - 1;
+            let pad_top = (bands[0].0 - layout_box.rect.y).max(layout_box.border.widths.top);
+            let pad_bottom =
+                (layout_box.rect.bottom() - bands[last_idx].1).max(layout_box.border.widths.bottom);
+            let mut prev_bottom = bands[0].0;
+            for (idx, (band_top, band_bottom, child_indices)) in bands.into_iter().enumerate() {
+                let is_first = idx == 0;
+                let is_last = idx == last_idx;
+                let gap_before = if is_first {
+                    0.0
+                } else {
+                    (band_top - prev_bottom).max(0.0)
+                };
+                prev_bottom = band_bottom;
+                let mut band_bb = BreakEdge::Auto;
+                let mut band_ba = BreakEdge::Auto;
+                let mut band_page: Option<String> = None;
+                let mut band_children = Vec::with_capacity(child_indices.len());
+                for ci in child_indices {
+                    let child = &layout_box.children[ci];
+                    if let Some(meta) = meta_map.get(&child.node) {
+                        band_bb = BreakEdge::combine(band_bb, meta.break_before, for_page);
+                        band_ba = BreakEdge::combine(band_ba, meta.break_after, for_page);
+                        if band_page.is_none() && meta.page_name.is_some() {
+                            band_page = meta.page_name.clone();
+                        }
+                    }
+                    band_children.push(child.clone());
+                }
+                let eff_bb = if is_first {
+                    BreakEdge::combine(break_before, band_bb, for_page)
+                } else {
+                    band_bb
+                };
+                let eff_ba = if is_last {
+                    BreakEdge::combine(break_after, band_ba, for_page)
+                } else {
+                    band_ba
+                };
+                let band_h = (band_bottom - band_top).max(0.0)
+                    + if is_first { pad_top } else { 0.0 }
+                    + if is_last { pad_bottom } else { 0.0 };
+                atoms.push(FragmentAtom {
+                    kind: FragmentAtomKind::ContainerRowSlice {
+                        group_id,
+                        template: layout_box.clone(),
+                        children: band_children,
+                        band_top,
+                        band_bottom,
+                        is_first,
+                        is_last,
+                        pad_top: if is_first { pad_top } else { 0.0 },
+                        pad_bottom: if is_last { pad_bottom } else { 0.0 },
+                    },
+                    height: band_h.max(1.0),
+                    margin_top: if is_first {
+                        layout_box.margin.top
+                    } else {
+                        gap_before
+                    },
+                    margin_bottom: if is_last {
+                        layout_box.margin.bottom
+                    } else {
+                        0.0
+                    },
+                    break_before: eff_bb,
+                    break_after: eff_ba,
+                    page_name: band_page.or_else(|| page_name.clone()),
+                    line_group: 0,
+                    line_index: 0,
+                    line_count: 0,
+                    orphans: 0,
+                    widows: 0,
                 });
             }
             return;
@@ -13838,16 +14286,208 @@ fn push_block_atoms(
         break_before,
         break_after,
         page_name,
+        line_group: 0,
+        line_index: 0,
+        line_count: 0,
+        orphans: 0,
+        widows: 0,
     });
 }
 
-fn assign_atoms_to_columns(atoms: &[FragmentAtom], col_limit: f32) -> Vec<Vec<usize>> {
+#[cold]
+#[inline(never)]
+fn flatten_box_for_fragmentation(
+    layout_box: &Rc<LayoutBox>,
+    meta_map: &HashMap<NodeId, NodeBreakMeta>,
+    inherited_page: Option<&str>,
+    for_page: bool,
+    next_group: &mut usize,
+    atoms: &mut Vec<FragmentAtom>,
+) {
+    let meta = meta_map.get(&layout_box.node);
+    let bb = meta.map_or(BreakEdge::Auto, |m| m.break_before);
+    let ba = meta.map_or(BreakEdge::Auto, |m| m.break_after);
+    let bi = meta.map_or(BreakInside::Auto, |m| m.break_inside);
+    let orphans = meta.map_or(2, |m| m.orphans);
+    let widows = meta.map_or(2, |m| m.widows);
+    let is_flex_or_grid = meta.is_some_and(|m| m.is_flex_or_grid);
+    let page_name = meta
+        .and_then(|m| m.page_name.clone())
+        .or_else(|| inherited_page.map(str::to_string));
+
+    let avoids_inside = if for_page {
+        bi.avoids_page_break()
+    } else {
+        bi.avoids_column_break()
+    };
+    let is_doc_wrapper =
+        for_page && matches!(layout_box.tag.as_str(), "#document" | "html" | "body");
+    let is_transparent_block = !is_doc_wrapper
+        && !is_flex_or_grid
+        && !avoids_inside
+        && layout_box.text.is_empty()
+        && !layout_box.children.is_empty()
+        && layout_box.children.iter().all(|c| !c.inline)
+        && layout_box.background.alpha == 0
+        && layout_box.backgrounds.is_empty()
+        && layout_box.border.is_none()
+        && layout_box.shadows.is_empty()
+        && layout_box.transform.is_none()
+        && layout_box.svg.is_none()
+        && !layout_box.overflow.clips()
+        && !children_overlap_vertically(&layout_box.children);
+
+    if is_doc_wrapper || is_transparent_block {
+        let start = atoms.len();
+        for child in &layout_box.children {
+            flatten_box_for_fragmentation(
+                child,
+                meta_map,
+                page_name.as_deref(),
+                for_page,
+                next_group,
+                atoms,
+            );
+        }
+        if atoms.len() > start {
+            if bb != BreakEdge::Auto {
+                atoms[start].break_before =
+                    BreakEdge::combine(bb, atoms[start].break_before, for_page);
+            }
+            if ba != BreakEdge::Auto {
+                let last = atoms.last_mut().expect("non-empty");
+                last.break_after = BreakEdge::combine(ba, last.break_after, for_page);
+            }
+        }
+        return;
+    }
+
+    push_block_atoms(
+        layout_box.clone(),
+        (bb, ba, bi, orphans, widows),
+        page_name,
+        meta_map,
+        for_page,
+        next_group,
+        atoms,
+    );
+}
+
+// measures extra height locked to atoms[start] by chained avoid breaks and initial orphans
+fn avoid_and_orphan_lookahead(atoms: &[FragmentAtom], start: usize, for_page: bool) -> f32 {
+    let mut end = start;
+    let max_end = (start + 32).min(atoms.len() - 1);
+    loop {
+        let cur = &atoms[end];
+        if cur.line_group != 0 && cur.line_index == 0 && cur.line_count > 1 {
+            let min_lines = if cur.orphans + cur.widows > cur.line_count {
+                cur.line_count
+            } else {
+                cur.orphans.clamp(1, cur.line_count)
+            };
+            let target = (end + min_lines - 1).min(max_end);
+            while end < target && atoms[end + 1].line_group == cur.line_group {
+                end += 1;
+            }
+        }
+        if end >= max_end {
+            break;
+        }
+        let a = &atoms[end];
+        let b = &atoms[end + 1];
+        if atom_forces_break_after(a, for_page)
+            || atom_forces_break_before(b, for_page)
+            || (for_page && a.page_name != b.page_name)
+        {
+            break;
+        }
+        if atom_avoids_break_between(a, b, for_page) {
+            end += 1;
+            continue;
+        }
+        break;
+    }
+    if end == start {
+        return 0.0;
+    }
+    let mut extra = 0.0_f32;
+    for k in start..end {
+        extra +=
+            collapse_margins(atoms[k].margin_bottom, atoms[k + 1].margin_top) + atoms[k + 1].height;
+    }
+    extra
+}
+
+// adjusts a natural overflow break before atoms[*i] to honor widows and orphans without
+// ever emptying cur; returns true if the constraint could not be satisfied
+fn enforce_widows_on_break(
+    atoms: &[FragmentAtom],
+    cur: &mut Vec<usize>,
+    i: &mut usize,
+    for_page: bool,
+) -> bool {
+    let atom = &atoms[*i];
+    if atom.line_group == 0 || cur.is_empty() {
+        return false;
+    }
+    let group = atom.line_group;
+    let in_cur = cur
+        .iter()
+        .rev()
+        .take_while(|&&idx| atoms[idx].line_group == group)
+        .count();
+    if in_cur == 0 {
+        return false;
+    }
+    let rem = atom.line_count.saturating_sub(atom.line_index);
+    let req_widows = atom.widows.clamp(1, atom.line_count);
+    let req_orphans = atom.orphans.clamp(1, atom.line_count);
+    let mut violated = false;
+    if rem < req_widows {
+        let pull = req_widows - rem;
+        if in_cur > pull && in_cur - pull >= req_orphans {
+            cur.truncate(cur.len() - pull);
+            *i -= pull;
+        } else if cur.len() > in_cur {
+            cur.truncate(cur.len() - in_cur);
+            *i -= in_cur;
+            while cur.len() > 1 {
+                let prev = &atoms[*cur.last().expect("non-empty")];
+                let next = &atoms[*i];
+                if atom_forces_break_after(prev, for_page)
+                    || atom_forces_break_before(next, for_page)
+                    || (for_page && prev.page_name != next.page_name)
+                    || !atom_avoids_break_between(prev, next, for_page)
+                {
+                    break;
+                }
+                cur.pop();
+                *i -= 1;
+            }
+        } else {
+            violated = true;
+        }
+    } else if in_cur < req_orphans {
+        if cur.len() > in_cur {
+            cur.truncate(cur.len() - in_cur);
+            *i -= in_cur;
+        } else {
+            violated = true;
+        }
+    }
+    violated
+}
+
+#[cold]
+#[inline(never)]
+fn assign_atoms_to_columns(atoms: &[FragmentAtom], col_limit: f32) -> (Vec<Vec<usize>>, bool) {
     if atoms.is_empty() {
-        return Vec::new();
+        return (Vec::new(), false);
     }
     let mut columns: Vec<Vec<usize>> = vec![Vec::new()];
     let mut col_y = 0.0_f32;
     let mut pending_margin: Option<f32> = None;
+    let mut violated = false;
     let mut i = 0;
     while i < atoms.len() {
         let atom = &atoms[i];
@@ -13859,7 +14499,7 @@ fn assign_atoms_to_columns(atoms: &[FragmentAtom], col_limit: f32) -> Vec<Vec<us
         }
         let cur_empty = columns.last().is_some_and(Vec::is_empty);
         let top_margin = if cur_empty {
-            if atom.break_before.forces_column_break() {
+            if atom.break_before.forces_column_break() && !is_internal_slice(atom) {
                 atom.margin_top.max(0.0)
             } else {
                 0.0
@@ -13867,33 +14507,22 @@ fn assign_atoms_to_columns(atoms: &[FragmentAtom], col_limit: f32) -> Vec<Vec<us
         } else {
             collapse_margins(pending_margin.unwrap_or(0.0), atom.margin_top)
         };
-        // keep a heading/block attached to the next atom when avoid-break links them
-        let mut group_extra = 0.0_f32;
-        if !cur_empty
-            && i + 1 < atoms.len()
-            && (atom.break_after.avoids_column_break()
-                || atoms[i + 1].break_before.avoids_column_break())
-        {
-            group_extra =
-                collapse_margins(atom.margin_bottom, atoms[i + 1].margin_top) + atoms[i + 1].height;
-        }
+        let group_extra = if cur_empty {
+            0.0
+        } else {
+            avoid_and_orphan_lookahead(atoms, i, false)
+        };
         if !cur_empty && col_y + top_margin + atom.height + group_extra > col_limit + 0.05 {
+            if enforce_widows_on_break(atoms, columns.last_mut().expect("column"), &mut i, false) {
+                violated = true;
+            }
             columns.push(Vec::new());
             col_y = 0.0;
             pending_margin = None;
+            continue;
         }
-        let cur_empty_now = columns.last().is_some_and(Vec::is_empty);
-        let eff_top = if cur_empty_now {
-            if atom.break_before.forces_column_break() {
-                atom.margin_top.max(0.0)
-            } else {
-                0.0
-            }
-        } else {
-            collapse_margins(pending_margin.unwrap_or(0.0), atom.margin_top)
-        };
         columns.last_mut().expect("column").push(i);
-        col_y += eff_top + atom.height;
+        col_y += top_margin + atom.height;
         pending_margin = Some(atom.margin_bottom);
         if atom.break_after.forces_column_break() && i + 1 < atoms.len() {
             columns.push(Vec::new());
@@ -13905,9 +14534,11 @@ fn assign_atoms_to_columns(atoms: &[FragmentAtom], col_limit: f32) -> Vec<Vec<us
     while columns.last().is_some_and(Vec::is_empty) && columns.len() > 1 {
         columns.pop();
     }
-    columns
+    (columns, violated)
 }
 
+#[cold]
+#[inline(never)]
 fn materialize_fragment_slice(
     atoms: &[FragmentAtom],
     indices: &[usize],
@@ -13923,11 +14554,7 @@ fn materialize_fragment_slice(
     while k < indices.len() {
         let idx = indices[k];
         let atom = &atoms[idx];
-        let forced = if for_page {
-            atom.break_before.forces_page_break()
-        } else {
-            atom.break_before.forces_column_break()
-        };
+        let forced = atom_forces_break_before(atom, for_page) && !is_internal_slice(atom);
         let eff_top = if k == 0 {
             if forced {
                 atom.margin_top.max(0.0)
@@ -14044,6 +14671,81 @@ fn materialize_fragment_slice(
                 }
                 frag.text = merged_runs;
                 frag.children = merged_inline;
+                apply_fragment_child_flags(&mut frag);
+                cur_y += total_h;
+                pending_margin = Some(last_slice.margin_bottom);
+                out_children.push(Rc::new(frag));
+                k = end_k;
+            }
+            FragmentAtomKind::ContainerRowSlice {
+                group_id,
+                template,
+                band_top: first_band_top,
+                is_first,
+                pad_top,
+                ..
+            } => {
+                // recombine consecutive row bands of the same split flex/grid/block container
+                let start_k = k;
+                let mut end_k = k + 1;
+                while end_k < indices.len() {
+                    if let FragmentAtomKind::ContainerRowSlice {
+                        group_id: next_group,
+                        ..
+                    } = &atoms[indices[end_k]].kind
+                        && *next_group == *group_id
+                    {
+                        end_k += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let last_slice = &atoms[indices[end_k - 1]];
+                let (is_last, last_band_bottom, pad_bottom) = match &last_slice.kind {
+                    FragmentAtomKind::ContainerRowSlice {
+                        is_last,
+                        band_bottom,
+                        pad_bottom,
+                        ..
+                    } => (*is_last, *band_bottom, *pad_bottom),
+                    _ => (true, *first_band_top, 0.0),
+                };
+                let total_h =
+                    (*pad_top + (last_band_bottom - *first_band_top).max(0.0) + pad_bottom)
+                        .max(*pad_top + pad_bottom);
+                let dest_x = origin_x + template.margin.left;
+                let dx = dest_x - template.rect.x;
+                let dy = (origin_y + cur_y + *pad_top) - *first_band_top;
+                let mut merged_children = Vec::new();
+                for &slice_idx in &indices[start_k..end_k] {
+                    if let FragmentAtomKind::ContainerRowSlice { children, .. } =
+                        &atoms[slice_idx].kind
+                    {
+                        for child in children {
+                            let mut c = (**child).clone();
+                            translate_layout_box(&mut c, dx, dy);
+                            merged_children.push(Rc::new(c));
+                        }
+                    }
+                }
+                let mut frag = (**template).clone();
+                frag.rect.x = dest_x;
+                frag.rect.y = origin_y + cur_y;
+                frag.rect.height = total_h;
+                if !*is_first {
+                    frag.border.widths.top = 0.0;
+                    frag.border.styles[0] = BorderStyle::None;
+                    frag.radii[0] = (0.0, 0.0);
+                    frag.radii[1] = (0.0, 0.0);
+                }
+                if !is_last {
+                    frag.border.widths.bottom = 0.0;
+                    frag.border.styles[2] = BorderStyle::None;
+                    frag.radii[2] = (0.0, 0.0);
+                    frag.radii[3] = (0.0, 0.0);
+                }
+                frag.children = merged_children;
+                apply_fragment_child_flags(&mut frag);
                 cur_y += total_h;
                 pending_margin = Some(last_slice.margin_bottom);
                 out_children.push(Rc::new(frag));
@@ -14113,11 +14815,7 @@ fn layout_multicol_element(
         opacity: 1.0,
     };
     let box_opacity = style.opacity * parent_opacity;
-    let descendant_block = if style.position == Position::Static
-        && style.content_visibility == ContentVisibility::Visible
-        && !style.transform_style_3d
-        && style.perspective.is_none()
-    {
+    let descendant_block = if passes_containing_block(style) {
         inherited_containing_block
     } else {
         containing_block
@@ -14139,7 +14837,18 @@ fn layout_multicol_element(
     let mut text: Vec<TextRun> = Vec::new();
     let mut positioned = Vec::new();
     let mut cur_y = content_y;
-    let mut next_group = 0usize;
+    let mut next_group = 1usize;
+    let mut meta_map = HashMap::default();
+    for child in node.document.element_children(node.node) {
+        collect_break_meta(
+            node.document,
+            stylesheet,
+            style_state,
+            child,
+            &child_parent,
+            &mut meta_map,
+        );
+    }
     let mut seg_atoms: Vec<FragmentAtom> = Vec::new();
     let mut inline_text: Vec<TextRun> = Vec::new();
     let mut inline_line = InlineLine {
@@ -14163,13 +14872,26 @@ fn layout_multicol_element(
         placed: Vec::new(),
     };
 
+    let direct_orphans = style.orphans.max(1) as usize;
+    let direct_widows = style.widows.max(1) as usize;
     let flush_inline_into_atoms =
-        |line: &mut InlineLine, runs: &mut Vec<TextRun>, atoms: &mut Vec<FragmentAtom>| {
+        |line: &mut InlineLine,
+         runs: &mut Vec<TextRun>,
+         next_group: &mut usize,
+         atoms: &mut Vec<FragmentAtom>| {
             flush_line(line, runs, 0.0, col_width, style.text_align);
             let placed: Vec<Rc<LayoutBox>> = line.placed.drain(..).map(Rc::new).collect();
             if !runs.is_empty() || !placed.is_empty() {
                 let bands = collect_line_bands(runs, &placed, 0.0, line.y, line_height);
-                for band in bands {
+                let line_count = bands.len();
+                let group_id = if line_count > 1 {
+                    let g = *next_group;
+                    *next_group += 1;
+                    g
+                } else {
+                    0
+                };
+                for (idx, band) in bands.into_iter().enumerate() {
                     let h = band.height;
                     atoms.push(FragmentAtom {
                         kind: FragmentAtomKind::DirectLine(band),
@@ -14179,6 +14901,11 @@ fn layout_multicol_element(
                         break_before: BreakEdge::Auto,
                         break_after: BreakEdge::Auto,
                         page_name: None,
+                        line_group: group_id,
+                        line_index: idx,
+                        line_count,
+                        orphans: direct_orphans,
+                        widows: direct_widows,
                     });
                 }
                 runs.clear();
@@ -14221,7 +14948,8 @@ fn layout_multicol_element(
             let mut hi = total_h.max(lo);
             for _ in 0..18 {
                 let mid = (lo + hi) * 0.5;
-                if assign_atoms_to_columns(atoms, mid).len() <= n_cols as usize {
+                let (cols, violated) = assign_atoms_to_columns(atoms, mid);
+                if cols.len() <= n_cols as usize && !violated {
                     hi = mid;
                 } else {
                     lo = mid;
@@ -14234,7 +14962,7 @@ fn layout_multicol_element(
                 balanced
             }
         };
-        let columns = assign_atoms_to_columns(atoms, col_limit);
+        let (columns, _) = assign_atoms_to_columns(atoms, col_limit);
         let seg_top = *cur_y;
         let mut seg_height = 0.0_f32;
         let col_x_for = |c: usize| -> f32 {
@@ -14295,6 +15023,7 @@ fn layout_multicol_element(
                 col_box.has_blend_subtree = col_flags.has_blend_subtree;
                 col_box.has_auto_visibility = col_flags.has_auto_visibility;
                 col_box.has_anchor_data = col_flags.has_anchor_data;
+                col_box.has_motion_path = col_flags.has_motion_path;
                 col_children.push(Rc::new(col_box));
             } else {
                 col_children.extend(slice_children);
@@ -14413,7 +15142,12 @@ fn layout_multicol_element(
                     continue;
                 }
                 if !child_style.display.is_inline_level() && child_style.is_column_span_all() {
-                    flush_inline_into_atoms(&mut inline_line, &mut inline_text, &mut seg_atoms);
+                    flush_inline_into_atoms(
+                        &mut inline_line,
+                        &mut inline_text,
+                        &mut next_group,
+                        &mut seg_atoms,
+                    );
                     inline_line.bidi = None;
                     inline_line.rtl = style.rtl;
                     flush_segment(&mut seg_atoms, true, &mut cur_y, &mut text, &mut children);
@@ -14441,12 +15175,14 @@ fn layout_multicol_element(
                         children.push(spanner);
                     }
                 } else if !child_style.display.is_inline_level() {
-                    flush_inline_into_atoms(&mut inline_line, &mut inline_text, &mut seg_atoms);
+                    flush_inline_into_atoms(
+                        &mut inline_line,
+                        &mut inline_text,
+                        &mut next_group,
+                        &mut seg_atoms,
+                    );
                     inline_line.bidi = None;
                     inline_line.rtl = style.rtl;
-                    let bb = child_style.break_before;
-                    let ba = child_style.break_after;
-                    let bi = child_style.break_inside;
                     if let Some(child_box) = layout_element_rc(ElementLayoutInput {
                         node: child,
                         containing_x: 0.0,
@@ -14467,9 +15203,9 @@ fn layout_multicol_element(
                         },
                         pre_style: Some((child_style, child_momentary)),
                     }) {
-                        push_block_atoms(
-                            child_box,
-                            (bb, ba, bi),
+                        flatten_box_for_fragmentation(
+                            &child_box,
+                            &meta_map,
                             None,
                             false,
                             &mut next_group,
@@ -14506,7 +15242,12 @@ fn layout_multicol_element(
             }
         }
     }
-    flush_inline_into_atoms(&mut inline_line, &mut inline_text, &mut seg_atoms);
+    flush_inline_into_atoms(
+        &mut inline_line,
+        &mut inline_text,
+        &mut next_group,
+        &mut seg_atoms,
+    );
     flush_segment(&mut seg_atoms, false, &mut cur_y, &mut text, &mut children);
 
     let vertical_inner = padding.top + padding.bottom + border.top + border.bottom;
@@ -14534,6 +15275,7 @@ fn layout_multicol_element(
     let has_auto_visibility =
         style.content_visibility == ContentVisibility::Auto || flags.has_auto_visibility;
     let has_anchor_data = style.anchor.is_some() || flags.has_anchor_data;
+    let has_motion_path = style.has_motion_path() || flags.has_motion_path;
     let mut layout = LayoutBox {
         node: node.node,
         tag: node.name().to_string(),
@@ -14603,6 +15345,7 @@ fn layout_multicol_element(
         has_blend_subtree,
         has_auto_visibility,
         has_anchor_data,
+        has_motion_path,
     };
     if mode != LayoutMode::Flow {
         position_layout_box(
@@ -14624,11 +15367,7 @@ fn layout_multicol_element(
         &mut layout,
         positioned,
         PositionedLayoutContext {
-            containing_block: if style.position == Position::Static
-                && style.content_visibility == ContentVisibility::Visible
-                && !style.transform_style_3d
-                && style.perspective.is_none()
-            {
+            containing_block: if passes_containing_block(style) {
                 inherited_containing_block
             } else {
                 positioned_block
@@ -14644,112 +15383,6 @@ fn layout_multicol_element(
     apply_perspective(&mut layout, style, font_size);
     finalize_scroll(&mut layout, padding, style_state);
     layout
-}
-
-struct NodeBreakMeta {
-    break_before: BreakEdge,
-    break_after: BreakEdge,
-    break_inside: BreakInside,
-    page_name: Option<String>,
-}
-
-fn collect_break_meta(
-    document: &Document,
-    stylesheet: &Stylesheet,
-    state: &StyleState,
-    node: NodeId,
-    parent: &ParentStyle,
-    out: &mut HashMap<NodeId, NodeBreakMeta>,
-) {
-    let style = stylesheet.style_for_rc(Subject::new(document, node).style_context(parent, state));
-    if style.display == Display::None {
-        return;
-    }
-    if style.break_before != BreakEdge::Auto
-        || style.break_after != BreakEdge::Auto
-        || style.break_inside != BreakInside::Auto
-        || style.page_name != 0
-    {
-        out.insert(
-            node,
-            NodeBreakMeta {
-                break_before: style.break_before,
-                break_after: style.break_after,
-                break_inside: style.break_inside,
-                page_name: crate::css::css_string(style.page_name),
-            },
-        );
-    }
-    let font_size = style
-        .font_size
-        .resolve(parent.font_size, parent.font_size)
-        .unwrap_or(parent.font_size)
-        .max(0.0);
-    let child_parent = ParentStyle {
-        font_size,
-        color: style.color,
-        weight: style.font_weight,
-        text: parent.text.child(&style),
-        opacity: 1.0,
-    };
-    for child in document.element_children(node) {
-        collect_break_meta(document, stylesheet, state, child, &child_parent, out);
-    }
-}
-
-fn flatten_box_for_pagination(
-    layout_box: &Rc<LayoutBox>,
-    meta_map: &HashMap<NodeId, NodeBreakMeta>,
-    inherited_page: Option<&str>,
-    next_group: &mut usize,
-    atoms: &mut Vec<FragmentAtom>,
-) {
-    let meta = meta_map.get(&layout_box.node);
-    let bb = meta.map_or(BreakEdge::Auto, |m| m.break_before);
-    let ba = meta.map_or(BreakEdge::Auto, |m| m.break_after);
-    let bi = meta.map_or(BreakInside::Auto, |m| m.break_inside);
-    let page_name = meta
-        .and_then(|m| m.page_name.clone())
-        .or_else(|| inherited_page.map(str::to_string));
-
-    let is_doc_wrapper = matches!(layout_box.tag.as_str(), "#document" | "html" | "body");
-    let is_transparent_block = !is_doc_wrapper
-        && !bi.avoids_page_break()
-        && layout_box.text.is_empty()
-        && !layout_box.children.is_empty()
-        && layout_box.children.iter().all(|c| !c.inline)
-        && layout_box.background.alpha == 0
-        && layout_box.backgrounds.is_empty()
-        && layout_box.border.is_none()
-        && layout_box.shadows.is_empty()
-        && layout_box.transform.is_none()
-        && layout_box.svg.is_none()
-        && !layout_box.overflow.clips();
-
-    if is_doc_wrapper || is_transparent_block {
-        let start = atoms.len();
-        for child in &layout_box.children {
-            flatten_box_for_pagination(child, meta_map, page_name.as_deref(), next_group, atoms);
-        }
-        if atoms.len() > start {
-            if bb != BreakEdge::Auto {
-                atoms[start].break_before = bb;
-            }
-            if ba != BreakEdge::Auto {
-                atoms.last_mut().expect("non-empty").break_after = ba;
-            }
-        }
-        return;
-    }
-
-    push_block_atoms(
-        layout_box.clone(),
-        (bb, ba, bi),
-        page_name,
-        true,
-        next_group,
-        atoms,
-    );
 }
 
 #[cold]
@@ -14800,11 +15433,12 @@ fn paginate_document(
     }
 
     let mut atoms = Vec::new();
-    let mut next_group = 0usize;
-    flatten_box_for_pagination(
+    let mut next_group = 1usize;
+    flatten_box_for_fragmentation(
         &Rc::new(full.root.clone()),
         &meta_map,
         None,
+        true,
         &mut next_group,
         &mut atoms,
     );
@@ -14849,14 +15483,7 @@ fn paginate_document(
         area_box.overflow = Overflow::Hidden;
         area_box.overflow_axes = [Overflow::Hidden; 2];
         area_box.children = page_children;
-        let area_flags = child_flags(&area_box.children);
-        area_box.has_sticky = area_flags.has_sticky;
-        area_box.has_stacking_descendant = area_flags.has_stacking_descendant;
-        area_box.has_backdrop_filter = area_flags.has_backdrop_filter;
-        area_box.has_blend_descendant = area_flags.has_blend_descendant;
-        area_box.has_blend_subtree = area_flags.has_blend_subtree;
-        area_box.has_auto_visibility = area_flags.has_auto_visibility;
-        area_box.has_anchor_data = area_flags.has_anchor_data;
+        apply_fragment_child_flags(&mut area_box);
 
         let mut root = full.root.clone();
         root.rect = Rect {
@@ -14869,14 +15496,7 @@ fn paginate_document(
         root.scroll_content = page_box.size;
         root.scroll_offset = (0.0, 0.0);
         root.children = vec![Rc::new(area_box)];
-        let root_flags = child_flags(&root.children);
-        root.has_sticky = root_flags.has_sticky;
-        root.has_stacking_descendant = root_flags.has_stacking_descendant;
-        root.has_backdrop_filter = root_flags.has_backdrop_filter;
-        root.has_blend_descendant = root_flags.has_blend_descendant;
-        root.has_blend_subtree = root_flags.has_blend_subtree;
-        root.has_auto_visibility = root_flags.has_auto_visibility;
-        root.has_anchor_data = root_flags.has_anchor_data;
+        apply_fragment_child_flags(&mut root);
         LayoutDocument {
             viewport: page_box.size,
             root,
@@ -14936,7 +15556,7 @@ fn paginate_document(
         }
         let avail_h = page_avail_h(page_idx, cur_page_name.as_deref());
         let top_margin = if cur_indices.is_empty() {
-            if atom.break_before.forces_page_break() {
+            if atom.break_before.forces_page_break() && !is_internal_slice(atom) {
                 atom.margin_top.max(0.0)
             } else {
                 0.0
@@ -14944,18 +15564,15 @@ fn paginate_document(
         } else {
             collapse_margins(pending_margin.unwrap_or(0.0), atom.margin_top)
         };
-        let mut group_extra = 0.0_f32;
-        if !cur_indices.is_empty()
-            && i + 1 < atoms.len()
-            && (atom.break_after.avoids_page_break()
-                || atoms[i + 1].break_before.avoids_page_break())
-        {
-            group_extra =
-                collapse_margins(atom.margin_bottom, atoms[i + 1].margin_top) + atoms[i + 1].height;
-        }
+        let group_extra = if cur_indices.is_empty() {
+            0.0
+        } else {
+            avoid_and_orphan_lookahead(&atoms, i, true)
+        };
         if !cur_indices.is_empty()
             && cur_y + top_margin + atom.height + group_extra > avail_h + 0.05
         {
+            enforce_widows_on_break(&atoms, &mut cur_indices, &mut i, true);
             pages.push(make_page(
                 page_idx,
                 cur_page_name.as_deref(),
@@ -14966,19 +15583,11 @@ fn paginate_document(
             page_idx += 1;
             cur_y = 0.0;
             pending_margin = None;
-            cur_page_name = atom.page_name.clone();
+            cur_page_name = atoms[i].page_name.clone();
+            continue;
         }
-        let eff_top = if cur_indices.is_empty() {
-            if atom.break_before.forces_page_break() {
-                atom.margin_top.max(0.0)
-            } else {
-                0.0
-            }
-        } else {
-            collapse_margins(pending_margin.unwrap_or(0.0), atom.margin_top)
-        };
         cur_indices.push(i);
-        cur_y += eff_top + atom.height;
+        cur_y += top_margin + atom.height;
         pending_margin = Some(atom.margin_bottom);
         if atom.break_after.forces_page_break() && i + 1 < atoms.len() {
             let after_left = matches!(atom.break_after, BreakEdge::Left | BreakEdge::Verso);
@@ -15053,11 +15662,12 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         opacity: 1.0,
     };
     let box_opacity = style.opacity * parent_opacity;
-    let item_block = if style.position == Position::Static {
-        inherited_containing_block
-    } else {
-        containing_block
-    };
+    let item_block =
+        if style.position == Position::Static && !style.creates_motion_or_individual_cb() {
+            inherited_containing_block
+        } else {
+            containing_block
+        };
     let column_gap = style
         .gap
         .resolve(content_height.unwrap_or(0.0), font_size)
@@ -15552,6 +16162,7 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
     let has_auto_visibility =
         style.content_visibility == ContentVisibility::Auto || flags.has_auto_visibility;
     let has_anchor_data = style.anchor.is_some() || flags.has_anchor_data;
+    let has_motion_path = style.has_motion_path() || flags.has_motion_path;
     let mut layout = LayoutBox {
         node: node.node,
         tag: node.name().to_string(),
@@ -15621,6 +16232,7 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         has_blend_subtree,
         has_auto_visibility,
         has_anchor_data,
+        has_motion_path,
     };
     if mode != LayoutMode::Flow {
         position_layout_box(
@@ -15642,11 +16254,7 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         &mut layout,
         positioned,
         PositionedLayoutContext {
-            containing_block: if style.position == Position::Static
-                && style.content_visibility == ContentVisibility::Visible
-                && !style.transform_style_3d
-                && style.perspective.is_none()
-            {
+            containing_block: if passes_containing_block(style) {
                 inherited_containing_block
             } else {
                 positioned_block
@@ -17363,6 +17971,7 @@ fn finalize_subgrid(
     let has_auto_visibility =
         sub.style.content_visibility == ContentVisibility::Auto || flags.has_auto_visibility;
     let has_anchor_data = sub.style.anchor.is_some() || flags.has_anchor_data;
+    let has_motion_path = sub.style.has_motion_path() || flags.has_motion_path;
     let (overflow, overflow_axes) = effective_overflow(&sub.style);
     let mut layout = LayoutBox {
         node: sub.node.node,
@@ -17438,6 +18047,7 @@ fn finalize_subgrid(
         has_blend_subtree,
         has_auto_visibility,
         has_anchor_data,
+        has_motion_path,
     };
     apply_relative_offset(&mut layout, &sub.style, env.containing_block, sub.font_size);
     apply_transform(&mut layout, &sub.style, sub.font_size);
@@ -17455,11 +18065,7 @@ fn finalize_subgrid(
         &mut layout,
         positioned,
         PositionedLayoutContext {
-            containing_block: if sub.style.position == Position::Static
-                && sub.style.content_visibility == ContentVisibility::Visible
-                && !sub.style.transform_style_3d
-                && sub.style.perspective.is_none()
-            {
+            containing_block: if passes_containing_block(&sub.style) {
                 env.containing_block
             } else {
                 positioned_block
@@ -19161,6 +19767,7 @@ impl TableRowLayoutCtx<'_> {
         section.creates_stacking_context =
             creates_stacking_context(section_style) || section.opacity < 1.0;
         section.has_anchor_data = section_style.anchor.is_some();
+        section.has_motion_path = section_style.has_motion_path();
         section
     }
 
@@ -19392,6 +19999,7 @@ fn layout_cached_table_row<'a>(
             row_box.mix_blend_mode != crate::css::BlendMode::Normal || flags.has_blend_subtree;
         row_box.has_auto_visibility = flags.has_auto_visibility;
         row_box.has_anchor_data |= flags.has_anchor_data;
+        row_box.has_motion_path |= flags.has_motion_path;
         Rc::new(row_box)
     };
     if let Some((pass, stamp, works)) = ctx.kept_pass {
@@ -19722,6 +20330,8 @@ fn layout_table_rows_and_sections<'a>(
                     || flags.has_blend_subtree;
                 row_box.has_auto_visibility = flags.has_auto_visibility;
                 row_box.has_anchor_data |= flags.has_anchor_data;
+                row_box.has_motion_path |= flags.has_motion_path;
+                row_box.has_motion_path |= flags.has_motion_path;
                 grouped_rows[row.group].push(Rc::new(row_box));
             }
             None => {
@@ -19757,6 +20367,7 @@ fn layout_table_rows_and_sections<'a>(
                     || flags.has_blend_subtree;
                 group_box.has_auto_visibility = flags.has_auto_visibility;
                 group_box.has_anchor_data |= flags.has_anchor_data;
+                group_box.has_motion_path |= flags.has_motion_path;
                 children.push(Rc::new(group_box));
             }
             None => children.extend(contents),
@@ -19820,11 +20431,12 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
         opacity: 1.0,
     };
     let box_opacity = style.opacity * parent_opacity;
-    let item_block = if style.position == Position::Static {
-        inherited_containing_block
-    } else {
-        containing_block
-    };
+    let item_block =
+        if style.position == Position::Static && !style.creates_motion_or_individual_cb() {
+            inherited_containing_block
+        } else {
+            containing_block
+        };
     let mut structure =
         collect_table_structure(node, stylesheet, style_state, &child_parent, font_size);
     let kept_pass = content_height
@@ -20023,6 +20635,7 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
     let has_auto_visibility =
         style.content_visibility == ContentVisibility::Auto || flags.has_auto_visibility;
     let has_anchor_data = style.anchor.is_some() || flags.has_anchor_data;
+    let has_motion_path = style.has_motion_path() || flags.has_motion_path;
     let mut layout = LayoutBox {
         node: node.node,
         tag: node.name().to_string(),
@@ -20096,6 +20709,7 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
         has_blend_subtree,
         has_auto_visibility,
         has_anchor_data,
+        has_motion_path,
     };
     if mode != LayoutMode::Flow {
         position_layout_box(
@@ -20117,11 +20731,7 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
         &mut layout,
         positioned,
         PositionedLayoutContext {
-            containing_block: if style.position == Position::Static
-                && style.content_visibility == ContentVisibility::Visible
-                && !style.transform_style_3d
-                && style.perspective.is_none()
-            {
+            containing_block: if passes_containing_block(style) {
                 inherited_containing_block
             } else {
                 positioned_block
@@ -22036,6 +22646,15 @@ fn creates_stacking_context(style: &Style) -> bool {
         || (style.position != Position::Static && style.z_index.is_some())
 }
 
+#[inline(always)]
+fn passes_containing_block(style: &Style) -> bool {
+    style.position == Position::Static
+        && style.content_visibility == ContentVisibility::Visible
+        && !style.transform_style_3d
+        && style.perspective.is_none()
+        && !style.creates_motion_or_individual_cb()
+}
+
 // grouping properties force used transform-style back to flat
 fn preserves_3d(style: &Style, box_opacity: f32) -> bool {
     style.transform_style_3d
@@ -22055,7 +22674,6 @@ fn preserves_3d(style: &Style, box_opacity: f32) -> bool {
 
 // resolves the transform properties and clip-path against the box geometry
 fn apply_transform(layout: &mut LayoutBox, style: &Style, font_size: f32) {
-    use crate::transform::Matrix;
     let (width, height) = (layout.rect.width, layout.rect.height);
     layout.clip_path = style
         .clip_path
@@ -22077,30 +22695,194 @@ fn apply_transform(layout: &mut LayoutBox, style: &Style, font_size: f32) {
         })
         .map(Box::new);
     if style.has_transform() {
-        let matrix = [
-            style.translate_property,
-            style.rotate_property,
-            style.scale_property,
-            style.transform,
-        ]
-        .into_iter()
-        .flatten()
-        .fold(Matrix::IDENTITY, |matrix, list| {
-            matrix.multiply(&list.matrix(width, height, font_size))
-        });
-        if !matrix.is_identity() {
-            let origin_x = style
-                .transform_origin
-                .0
-                .resolve(width, font_size)
-                .unwrap_or(width / 2.0);
-            let origin_y = style
-                .transform_origin
-                .1
-                .resolve(height, font_size)
-                .unwrap_or(height / 2.0);
-            layout.transform = Some(Box::new(matrix.about(origin_x, origin_y)));
+        let box_rect = Rect {
+            x: layout.rect.x + layout.visual_offset.0,
+            y: layout.rect.y + layout.visual_offset.1,
+            width,
+            height,
+        };
+        layout.transform = crate::transform::compose_element_transform(
+            style,
+            box_rect,
+            crate::transform::MotionContainerBox::from_rect(box_rect),
+            font_size,
+        )
+        .map(Box::new);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn resolve_document_motion_paths(
+    root: &mut LayoutBox,
+    document: &Document,
+    stylesheet: &Stylesheet,
+    viewport: Size,
+    style_state: &StyleState,
+    root_font: f32,
+) {
+    let _styles = crate::css::memoize_styles();
+    let vp_box = crate::transform::MotionContainerBox::from_rect(Rect {
+        x: 0.0,
+        y: 0.0,
+        width: viewport.width,
+        height: viewport.height,
+    });
+    let root_parent = ParentStyle {
+        font_size: root_font,
+        color: Color::BLACK,
+        weight: FontWeight::NORMAL,
+        text: SharedText::default(),
+        opacity: 1.0,
+    };
+    resolve_motion_subtree(
+        root,
+        document,
+        stylesheet,
+        style_state,
+        &root_parent,
+        [vp_box; 3],
+        None,
+    );
+}
+
+fn motion_box_of(
+    layout: &LayoutBox,
+    style: &Style,
+    font_size: f32,
+) -> crate::transform::MotionContainerBox {
+    let pad = resolve_edges(style.padding, layout.rect.width, font_size);
+    let b = layout.border.widths;
+    let m = layout.margin;
+    crate::transform::MotionContainerBox {
+        x: layout.rect.x,
+        y: layout.rect.y,
+        width: layout.rect.width,
+        height: layout.rect.height,
+        border: [b.top, b.right, b.bottom, b.left],
+        padding: [pad.top, pad.right, pad.bottom, pad.left],
+        margin: [m.top, m.right, m.bottom, m.left],
+        radii: layout.radii,
+    }
+}
+
+// boxes: [flow_parent, abs_containing_block, fixed_containing_block]
+fn resolve_motion_subtree(
+    parent: &mut LayoutBox,
+    document: &Document,
+    stylesheet: &Stylesheet,
+    style_state: &StyleState,
+    parent_style: &ParentStyle,
+    boxes: [crate::transform::MotionContainerBox; 3],
+    parent_perspective: Option<(f32, f32, f32)>,
+) {
+    use crate::transform::Matrix;
+    let [flow_cb, abs_cb, fixed_cb] = boxes;
+    let shift = parent.child_shift;
+    for child_rc in &mut parent.children {
+        if !child_rc.has_motion_path {
+            continue;
         }
+        let child = Rc::make_mut(child_rc);
+        let is_real_element = !child.tag.starts_with("::")
+            && document
+                .element(child.node)
+                .is_some_and(|el| el.name == child.tag);
+        if !is_real_element {
+            resolve_motion_subtree(
+                child,
+                document,
+                stylesheet,
+                style_state,
+                parent_style,
+                boxes,
+                None,
+            );
+            continue;
+        }
+        let style = stylesheet.style_for_rc(
+            Subject::new(document, child.node).style_context(parent_style, style_state),
+        );
+        let font_size = child.font_size;
+        if style.has_motion_path() {
+            let cb = match style.position {
+                Position::Fixed => fixed_cb,
+                Position::Absolute => abs_cb,
+                _ => flow_cb,
+            };
+            let box_rect = Rect {
+                x: child.rect.x + child.visual_offset.0,
+                y: child.rect.y + child.visual_offset.1,
+                width: child.rect.width,
+                height: child.rect.height,
+            };
+            let mut composed =
+                crate::transform::compose_element_transform(&style, box_rect, cb, font_size);
+            if let Some((distance, persp_x, persp_y)) = parent_perspective {
+                let base = composed.or_else(|| child.preserve_3d.then_some(Matrix::IDENTITY));
+                if let Some(matrix) = base {
+                    let rel_x = persp_x - (child.rect.x + shift.0 + child.visual_offset.0);
+                    let rel_y = persp_y - (child.rect.y + shift.1 + child.visual_offset.1);
+                    composed = Some(
+                        Matrix::perspective(distance)
+                            .about(rel_x, rel_y)
+                            .multiply(&matrix),
+                    );
+                }
+            }
+            child.transform = composed.map(Box::new);
+        }
+        let child_box = motion_box_of(child, &style, font_size);
+        let child_is_abs_cb = style.position != Position::Static
+            || style.has_transform()
+            || style.transform_style_3d
+            || style.perspective.is_some()
+            || style.filter.is_some()
+            || style.backdrop_filter.is_some()
+            || style.content_visibility != ContentVisibility::Visible;
+        let child_is_fixed_cb = style.has_transform()
+            || style.transform_style_3d
+            || style.perspective.is_some()
+            || style.filter.is_some()
+            || style.backdrop_filter.is_some();
+        let next_boxes = [
+            child_box,
+            if child_is_abs_cb { child_box } else { abs_cb },
+            if child_is_fixed_cb {
+                child_box
+            } else {
+                fixed_cb
+            },
+        ];
+        let child_persp = style.perspective.map(|distance| {
+            let ox = style
+                .perspective_origin
+                .0
+                .resolve(child.rect.width, font_size)
+                .unwrap_or(child.rect.width * 0.5);
+            let oy = style
+                .perspective_origin
+                .1
+                .resolve(child.rect.height, font_size)
+                .unwrap_or(child.rect.height * 0.5);
+            (distance, child.rect.x + ox, child.rect.y + oy)
+        });
+        let next_parent = ParentStyle {
+            font_size,
+            color: style.color,
+            weight: style.font_weight,
+            text: parent_style.text.child(&style),
+            opacity: 1.0,
+        };
+        resolve_motion_subtree(
+            child,
+            document,
+            stylesheet,
+            style_state,
+            &next_parent,
+            next_boxes,
+            child_persp,
+        );
     }
 }
 
@@ -22145,19 +22927,23 @@ fn apply_relative_offset(
     containing: ContainingBlock,
     font_size: f32,
 ) {
-    // a translation moves the visual subtree the same way a relative inset does
-    let translate = (
-        style
-            .translate
-            .0
-            .resolve(layout.rect.width, font_size)
-            .unwrap_or(0.0),
-        style
-            .translate
-            .1
-            .resolve(layout.rect.height, font_size)
-            .unwrap_or(0.0),
-    );
+    // a pure transform translate moves the visual subtree; combined transforms fold it into the ctm
+    let translate = if style.has_transform() {
+        (0.0, 0.0)
+    } else {
+        (
+            style
+                .translate
+                .0
+                .resolve(layout.rect.width, font_size)
+                .unwrap_or(0.0),
+            style
+                .translate
+                .1
+                .resolve(layout.rect.height, font_size)
+                .unwrap_or(0.0),
+        )
+    };
     if style.position != Position::Relative {
         layout.visual_offset = translate;
         return;
@@ -25844,6 +26630,12 @@ fn patch_motion(
             && last.mix_blend_mode == next.mix_blend_mode
             && last.isolate == next.isolate
             && last.anchor == next.anchor
+            && last.transform == next.transform
+            && last.translate == next.translate
+            && last.translate_property == next.translate_property
+            && last.rotate_property == next.rotate_property
+            && last.scale_property == next.scale_property
+            && last.motion_path == next.motion_path
             && shadows_moved
             && opacity_moved
             && swap(&mut layout.background, styles.map(|style| style.background))
@@ -26261,6 +27053,7 @@ impl LayoutBox {
             has_blend_subtree: _,
             has_auto_visibility: _,
             has_anchor_data: _,
+            has_motion_path: _,
         } = self;
         let style_same = *node == other.node
             && *tag == other.tag
@@ -26406,6 +27199,7 @@ fn layout_foreign_object_subtree(
     let _guard = ForeignObjectDepthGuard;
 
     let mut container_style = *fo_style;
+    container_style.clear_cached_text();
     container_style.display = match fo_style.display {
         Display::Block
         | Display::Flex
@@ -26430,6 +27224,7 @@ fn layout_foreign_object_subtree(
     container_style.translate_property = None;
     container_style.rotate_property = None;
     container_style.scale_property = None;
+    container_style.motion_path = None;
     container_style.clip_path = None;
 
     let parent = ParentStyle {

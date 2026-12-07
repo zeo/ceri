@@ -1050,21 +1050,23 @@ fn rotation(degrees: f32) -> Affine {
 // a CSS transform on an svg child turns about its user space origin, as transform-box
 // view-box and the svg transform-origin of 0 0 do
 fn local_transform(element: &Element, style: &Style, font_size: f32) -> Affine {
-    if let Some(list) = style.transform {
-        let origin = (
-            style
-                .transform_origin
-                .0
-                .resolve(0.0, font_size)
-                .unwrap_or(0.0),
-            style
-                .transform_origin
-                .1
-                .resolve(0.0, font_size)
-                .unwrap_or(0.0),
-        );
-        let m = list.matrix(0.0, 0.0, font_size).about(origin.0, origin.1).0;
-        return [m[0], m[1], m[4], m[5], m[12], m[13]];
+    if style.has_transform() {
+        let zero = crate::layout::Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 0.0,
+            height: 0.0,
+        };
+        if let Some(matrix) = crate::transform::compose_element_transform(
+            style,
+            zero,
+            crate::transform::MotionContainerBox::from_rect(zero),
+            font_size,
+        ) {
+            let m = matrix.0;
+            return [m[0], m[1], m[4], m[5], m[12], m[13]];
+        }
+        return IDENTITY;
     }
     element
         .attr("transform")

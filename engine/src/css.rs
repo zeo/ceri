@@ -2608,6 +2608,8 @@ pub(crate) struct InheritedText {
     pub(crate) list_style_type: ListStyleType,
     pub(crate) list_inside: bool,
     pub(crate) page_name: u32,
+    pub(crate) orphans: u16,
+    pub(crate) widows: u16,
     pub(crate) border_collapse: bool,
     pub(crate) border_spacing: (f32, f32),
     pub(crate) caption_bottom: bool,
@@ -2651,6 +2653,8 @@ impl Default for InheritedText {
             list_style_type: ListStyleType::Disc,
             list_inside: false,
             page_name: 0,
+            orphans: 2,
+            widows: 2,
             border_collapse: false,
             border_spacing: (0.0, 0.0),
             caption_bottom: false,
@@ -2678,8 +2682,19 @@ impl Default for InheritedText {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct CachedTextId(Option<std::num::NonZeroU32>);
+
+impl PartialEq for CachedTextId {
+    #[inline(always)]
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
 #[derive(Debug)]
 struct InternedText {
+    id: Option<std::num::NonZeroU32>,
     hash: u64,
     text: InheritedText,
 }
@@ -2708,15 +2723,9 @@ impl std::ops::Deref for SharedText {
 impl Default for SharedText {
     fn default() -> Self {
         thread_local! {
-            static DEFAULT_TEXT: Rc<InternedText> = {
-                let text = InheritedText::default();
-                Rc::new(InternedText {
-                    hash: text.fast_hash(),
-                    text,
-                })
-            };
+            static DEFAULT_TEXT: SharedText = SharedText::of(&InheritedText::default());
         }
-        Self(DEFAULT_TEXT.with(Rc::clone))
+        DEFAULT_TEXT.with(Clone::clone)
     }
 }
 
@@ -2735,6 +2744,8 @@ impl InheritedText {
             list_style_type,
             list_inside,
             page_name,
+            orphans,
+            widows,
             border_collapse,
             border_spacing,
             caption_bottom,
@@ -2774,6 +2785,8 @@ impl InheritedText {
             && *list_style_type == style.list_style_type
             && *list_inside == style.list_inside
             && *page_name == style.page_name
+            && *orphans == style.orphans
+            && *widows == style.widows
             && *border_collapse == style.border_collapse
             && *border_spacing == style.border_spacing
             && *caption_bottom == style.caption_bottom
@@ -2845,6 +2858,9 @@ impl InheritedText {
         if self.page_name != 0 {
             self.page_name.hash(&mut h);
         }
+        if self.orphans != 2 || self.widows != 2 {
+            (self.orphans, self.widows).hash(&mut h);
+        }
         self.line_height.hash_key().hash(&mut h);
         self.letter_spacing.hash_key().hash(&mut h);
         if let Some(c) = self.text_fill {
@@ -2866,9 +2882,23 @@ impl InheritedText {
     }
 }
 
+thread_local! {
+    // immutable per-thread pool so copyable Styles cache their child SharedText in 4 bytes
+    static INTERNED_TEXT_POOL: RefCell<Vec<Rc<InternedText>>> = const { RefCell::new(Vec::new()) };
+}
+
+fn lookup_interned_text(id: std::num::NonZeroU32) -> Option<SharedText> {
+    INTERNED_TEXT_POOL.with(|pool| {
+        pool.borrow()
+            .get(id.get() as usize - 1)
+            .map(|rc| SharedText(Rc::clone(rc)))
+    })
+}
+
 impl SharedText {
     pub(crate) fn of(text: &InheritedText) -> Self {
         const BUCKETS: usize = 1024;
+        const POOL_CAP: usize = 4096;
         type Slot = (u64, Option<Rc<InternedText>>);
         thread_local! {
             // 2-way set-associative interning table avoids linear scans over InheritedText::eq
@@ -2896,14 +2926,45 @@ impl SharedText {
                 texts.swap(base, base + 1);
                 return Self(Rc::clone(texts[base].1.as_ref().expect("just matched")));
             }
-            let shared = Rc::new(InternedText { hash, text: *text });
+            let shared = INTERNED_TEXT_POOL.with(|pool| {
+                let mut pool = pool.borrow_mut();
+                if pool.len() < POOL_CAP {
+                    let id = std::num::NonZeroU32::new((pool.len() + 1) as u32);
+                    let entry = Rc::new(InternedText {
+                        id,
+                        hash,
+                        text: *text,
+                    });
+                    pool.push(Rc::clone(&entry));
+                    entry
+                } else {
+                    Rc::new(InternedText {
+                        id: None,
+                        hash,
+                        text: *text,
+                    })
+                }
+            });
             texts[base + 1] = texts[base].clone();
             texts[base] = (hash, Some(Rc::clone(&shared)));
             Self(shared)
         })
     }
 
+    #[inline]
     pub(crate) fn child(&self, style: &Style) -> Self {
+        if let Some(id) = style.cached_text.0 {
+            if self.0.id == Some(id) {
+                return self.clone();
+            }
+            if let Some(found) = lookup_interned_text(id) {
+                return found;
+            }
+        }
+        self.child_uncached(style)
+    }
+
+    fn child_uncached(&self, style: &Style) -> Self {
         if self.0.text.matches_style(style) {
             self.clone()
         } else {
@@ -2926,6 +2987,8 @@ pub(crate) fn inherited_text(style: &Style) -> InheritedText {
         list_style_type: style.list_style_type,
         list_inside: style.list_inside,
         page_name: style.page_name,
+        orphans: style.orphans,
+        widows: style.widows,
         border_collapse: style.border_collapse,
         border_spacing: style.border_spacing,
         caption_bottom: style.caption_bottom,
@@ -4060,6 +4123,57 @@ impl BreakEdge {
 
     pub(crate) fn avoids_page_break(self) -> bool {
         matches!(self, Self::Avoid | Self::AvoidPage)
+    }
+
+    // combines nested break values per css fragmentation 3: forced beats avoid beats auto
+    pub(crate) fn combine(outer: Self, inner: Self, for_page: bool) -> Self {
+        let forces = |edge: Self| {
+            if for_page {
+                edge.forces_page_break()
+            } else {
+                edge.forces_column_break()
+            }
+        };
+        let avoids = |edge: Self| {
+            if for_page {
+                edge.avoids_page_break()
+            } else {
+                edge.avoids_column_break()
+            }
+        };
+        let parity =
+            |edge: Self| matches!(edge, Self::Left | Self::Right | Self::Recto | Self::Verso);
+        match (forces(outer), forces(inner)) {
+            (true, true) => {
+                if parity(inner) {
+                    inner
+                } else if parity(outer) {
+                    outer
+                } else {
+                    inner
+                }
+            }
+            (true, false) => outer,
+            (false, true) => inner,
+            (false, false) => match (avoids(outer), avoids(inner)) {
+                (true, true) => {
+                    if outer == Self::Avoid || inner == Self::Avoid {
+                        Self::Avoid
+                    } else {
+                        inner
+                    }
+                }
+                (true, false) => outer,
+                (false, true) => inner,
+                (false, false) => {
+                    if inner != Self::Auto {
+                        inner
+                    } else {
+                        outer
+                    }
+                }
+            },
+        }
     }
 }
 
@@ -5353,6 +5467,8 @@ pub(crate) struct Style {
     pub list_style_type: ListStyleType,
     pub list_inside: bool,
     pub(crate) page_name: u32,
+    pub(crate) orphans: u16,
+    pub(crate) widows: u16,
     pub(crate) break_before: BreakEdge,
     pub(crate) break_after: BreakEdge,
     pub(crate) break_inside: BreakInside,
@@ -5471,6 +5587,7 @@ pub(crate) struct Style {
     pub translate_property: Option<crate::transform::TransformList>,
     pub rotate_property: Option<crate::transform::TransformList>,
     pub scale_property: Option<crate::transform::TransformList>,
+    pub(crate) motion_path: Option<crate::transform::MotionPathStyle>,
     pub transform_origin: (Length, Length),
     pub transform_style_3d: bool,
     pub perspective: Option<f32>,
@@ -5481,9 +5598,15 @@ pub(crate) struct Style {
     pub(crate) multicol: Option<MultiColStyle>,
     pub(crate) counter_ops: Option<CounterOpsStyle>,
     pub(crate) scroll_timeline: Option<ScrollTimelineStyle>,
+    pub(crate) cached_text: CachedTextId,
 }
 
 impl Style {
+    #[inline]
+    pub(crate) fn clear_cached_text(&mut self) {
+        self.cached_text = CachedTextId(None);
+    }
+
     pub(crate) fn multicol_data(&self) -> Option<MultiColData> {
         self.multicol.map(MultiColStyle::data)
     }
@@ -5526,11 +5649,24 @@ impl Style {
             .unwrap_or_default()
     }
 
+    pub(crate) fn has_motion_path(&self) -> bool {
+        self.motion_path
+            .is_some_and(crate::transform::MotionPathStyle::is_active)
+    }
+
+    pub(crate) fn creates_motion_or_individual_cb(&self) -> bool {
+        self.translate_property.is_some()
+            || self.rotate_property.is_some()
+            || self.scale_property.is_some()
+            || self.has_motion_path()
+    }
+
     pub(crate) fn has_transform(&self) -> bool {
         self.transform.is_some()
             || self.translate_property.is_some()
             || self.rotate_property.is_some()
             || self.scale_property.is_some()
+            || self.has_motion_path()
     }
 }
 
@@ -5616,6 +5752,8 @@ impl Style {
             list_style_type: parent_text.list_style_type,
             list_inside: parent_text.list_inside,
             page_name: parent_text.page_name,
+            orphans: parent_text.orphans,
+            widows: parent_text.widows,
             break_before: BreakEdge::Auto,
             break_after: BreakEdge::Auto,
             break_inside: BreakInside::Auto,
@@ -5718,6 +5856,7 @@ impl Style {
             translate_property: None,
             rotate_property: None,
             scale_property: None,
+            motion_path: None,
             transform_origin: (Length::percent(50.0), Length::percent(50.0)),
             transform_style_3d: false,
             perspective: None,
@@ -5728,6 +5867,7 @@ impl Style {
             multicol: None,
             counter_ops: None,
             scroll_timeline: None,
+            cached_text: CachedTextId(None),
         };
         match name {
             // the canvas behind a page is white unless the page says otherwise
@@ -5755,9 +5895,7 @@ impl Edges {
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct Stylesheet {
-    rules: Vec<Rule>,
-    keyframes: Vec<Keyframes>,
+struct StylesheetIndexes {
     index: RuleIndex,
     // indexed rules that declare a transition or an animation, checked before a full cascade
     motion_index: RuleIndex,
@@ -5767,6 +5905,16 @@ pub struct Stylesheet {
     generated_content_index: RuleIndex,
     // indexed rules that declare writing-mode or direction, so ancestors skip full cascades
     writing_mode_index: RuleIndex,
+    container_name_index: Option<RuleIndex>,
+    starting_index: Option<RuleIndex>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Stylesheet {
+    rules: Vec<Rule>,
+    keyframes: Vec<Keyframes>,
+    // shared immutable rule indexes so stylesheet stays small on the stack and cheap to clone
+    indexes: Rc<StylesheetIndexes>,
     // (rule_index, selector_index) pairs for ::slotted() and ::part() selectors
     slotted_selectors: Vec<(u32, u16)>,
     part_selectors: Vec<(u32, u16)>,
@@ -5775,7 +5923,6 @@ pub struct Stylesheet {
     has_animations: bool,
     has_container_queries: bool,
     has_style_container_queries: bool,
-    container_name_index: Option<RuleIndex>,
     has_auto_content_visibility: bool,
     has_logical_properties: bool,
     has_bidi_properties: bool,
@@ -5785,7 +5932,6 @@ pub struct Stylesheet {
     has_registered_properties: bool,
     has_scroll_timelines: bool,
     has_starting_style: bool,
-    starting_index: Option<RuleIndex>,
     starting_transitions: RefCell<StartingTransitionStore>,
     registered_properties: BTreeMap<String, PropertyRegistration>,
     // a number no differently parsed sheet has
@@ -7571,6 +7717,12 @@ impl AnimatableProperty {
     pub(crate) const MixBlendMode: Self = Self(92);
     pub(crate) const Isolation: Self = Self(93);
     pub(crate) const ObjectFit: Self = Self(94);
+    pub(crate) const Offset: Self = Self(95);
+    pub(crate) const OffsetPath: Self = Self(96);
+    pub(crate) const OffsetDistance: Self = Self(97);
+    pub(crate) const OffsetRotate: Self = Self(98);
+    pub(crate) const OffsetAnchor: Self = Self(99);
+    pub(crate) const OffsetPosition: Self = Self(100);
 
     const DISCRETE_FIRST: u16 = 75;
     const DISCRETE_LAST: u16 = 94;
@@ -7591,7 +7743,7 @@ impl AnimatableProperty {
     }
 }
 
-const ANIMATABLE_NAMES: [&str; 95] = [
+const ANIMATABLE_NAMES: [&str; 101] = [
     "all",
     "background",
     "border",
@@ -7687,9 +7839,15 @@ const ANIMATABLE_NAMES: [&str; 95] = [
     "mix-blend-mode",
     "isolation",
     "object-fit",
+    "offset",
+    "offset-path",
+    "offset-distance",
+    "offset-rotate",
+    "offset-anchor",
+    "offset-position",
 ];
 
-const ANIMATABLE_SHORTHANDS: [(AnimatableProperty, &str); 16] = [
+const ANIMATABLE_SHORTHANDS: [(AnimatableProperty, &str); 17] = [
     (AnimatableProperty::Background, "background"),
     (AnimatableProperty::Border, "border"),
     (AnimatableProperty::BorderTop, "border-top"),
@@ -7706,9 +7864,10 @@ const ANIMATABLE_SHORTHANDS: [(AnimatableProperty, &str); 16] = [
     (AnimatableProperty::Gap, "grid-gap"),
     (AnimatableProperty::Flex, "flex"),
     (AnimatableProperty::Outline, "outline"),
+    (AnimatableProperty::Offset, "offset"),
 ];
 
-const ANIMATABLE_LONGHANDS: [(AnimatableProperty, &str); 58] = [
+const ANIMATABLE_LONGHANDS: [(AnimatableProperty, &str); 63] = [
     (AnimatableProperty::Color, "color"),
     (AnimatableProperty::BackgroundColor, "background-color"),
     (AnimatableProperty::BackgroundImage, "background-image"),
@@ -7782,6 +7941,11 @@ const ANIMATABLE_LONGHANDS: [(AnimatableProperty, &str); 58] = [
     (AnimatableProperty::Perspective, "perspective"),
     (AnimatableProperty::ClipPath, "clip-path"),
     (AnimatableProperty::Visibility, "visibility"),
+    (AnimatableProperty::OffsetPath, "offset-path"),
+    (AnimatableProperty::OffsetDistance, "offset-distance"),
+    (AnimatableProperty::OffsetRotate, "offset-rotate"),
+    (AnimatableProperty::OffsetAnchor, "offset-anchor"),
+    (AnimatableProperty::OffsetPosition, "offset-position"),
 ];
 
 const DISCRETE_LONGHANDS: [(AnimatableProperty, &str); 20] = [
@@ -7807,26 +7971,26 @@ const DISCRETE_LONGHANDS: [(AnimatableProperty, &str); 20] = [
     (AnimatableProperty::ObjectFit, "object-fit"),
 ];
 
-const CONCRETE_ANIMATABLE: [AnimatableProperty; 58] = {
-    let mut out = [AnimatableProperty::Color; 58];
+const CONCRETE_ANIMATABLE: [AnimatableProperty; 63] = {
+    let mut out = [AnimatableProperty::Color; 63];
     let mut i = 0;
-    while i < 58 {
+    while i < 63 {
         out[i] = ANIMATABLE_LONGHANDS[i].0;
         i += 1;
     }
     out
 };
 
-const CONCRETE_ALL_DISCRETE: [AnimatableProperty; 78] = {
-    let mut out = [AnimatableProperty::Color; 78];
+const CONCRETE_ALL_DISCRETE: [AnimatableProperty; 83] = {
+    let mut out = [AnimatableProperty::Color; 83];
     let mut i = 0;
-    while i < 58 {
+    while i < 63 {
         out[i] = ANIMATABLE_LONGHANDS[i].0;
         i += 1;
     }
     let mut j = 0;
     while j < 20 {
-        out[58 + j] = DISCRETE_LONGHANDS[j].0;
+        out[63 + j] = DISCRETE_LONGHANDS[j].0;
         j += 1;
     }
     out
@@ -7959,6 +8123,13 @@ impl AnimatableProperty {
             Self::Gap => &[Self::RowGap, Self::ColumnGap],
             Self::Flex => &[Self::FlexGrow, Self::FlexShrink, Self::FlexBasis],
             Self::Outline => &[Self::OutlineWidth, Self::OutlineColor],
+            Self::Offset => &[
+                Self::OffsetPosition,
+                Self::OffsetPath,
+                Self::OffsetDistance,
+                Self::OffsetRotate,
+                Self::OffsetAnchor,
+            ],
             _ => &[],
         };
         let single = slice.is_empty().then_some(self);
@@ -8233,6 +8404,28 @@ fn collect_shadow_selectors(rules: &[Rule]) -> (ShadowSelectors, ShadowSelectors
 
 impl Stylesheet {
     #[cfg_attr(debug_assertions, inline(never))]
+    fn build_indexes(
+        rules: &[Rule],
+        motion_rules: &[usize],
+        custom_rules: &[usize],
+        content_rules: &[usize],
+        writing_rules: &[usize],
+        container_name_rules: Option<&[usize]>,
+    ) -> Rc<StylesheetIndexes> {
+        Rc::new(StylesheetIndexes {
+            index: RuleIndex::build(rules),
+            motion_index: RuleIndex::build_subset(rules, motion_rules),
+            custom_prop_index: RuleIndex::build_subset(rules, custom_rules),
+            generated_content_index: RuleIndex::build_subset(rules, content_rules),
+            writing_mode_index: RuleIndex::build_subset(rules, writing_rules),
+            container_name_index: container_name_rules
+                .filter(|r| !r.is_empty())
+                .map(|r| RuleIndex::build_subset(rules, r)),
+            starting_index: RuleIndex::build_starting(rules),
+        })
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
     fn from_parsed(parsed: ParsedSheet) -> Self {
         let ParsedSheet {
             rules,
@@ -8244,12 +8437,8 @@ impl Stylesheet {
             counter_styles,
             registered_properties,
         } = parsed;
-        let index = RuleIndex::build(&rules);
-        let starting_index = RuleIndex::build_starting(&rules);
-        let has_starting_style = starting_index.is_some();
         let (slotted_selectors, part_selectors) = collect_shadow_selectors(&rules);
         let motion_rules = motion_rules(&rules);
-        let motion_index = RuleIndex::build_subset(&rules, &motion_rules);
         let custom_rules = custom_property_rules(&rules);
         let has_custom_properties = !custom_rules.is_empty();
         let custom_props_read_unversioned = custom_rules.iter().any(|&index| {
@@ -8264,10 +8453,8 @@ impl Stylesheet {
                         .any(Selector::reads_unversioned)
                 })
         });
-        let custom_prop_index = RuleIndex::build_subset(&rules, &custom_rules);
         let content_rules = generated_content_rules(&rules);
         let has_generated_content = !content_rules.is_empty();
-        let generated_content_index = RuleIndex::build_subset(&rules, &content_rules);
         let has_transitions = rules
             .iter()
             .any(|rule| !rule.starting_style && rule_declares_transition(rule));
@@ -8289,7 +8476,7 @@ impl Stylesheet {
                 |condition| matches!(condition, RuleCondition::Container(query) if query.has_style),
             )
         });
-        let container_name_index = if has_style_container_queries {
+        let container_name_rules = if has_style_container_queries {
             let name_rules: Vec<usize> = rules
                 .iter()
                 .enumerate()
@@ -8304,7 +8491,7 @@ impl Stylesheet {
                 })
                 .map(|(index, _)| index)
                 .collect();
-            (!name_rules.is_empty()).then(|| RuleIndex::build_subset(&rules, &name_rules))
+            Some(name_rules)
         } else {
             None
         };
@@ -8325,7 +8512,15 @@ impl Stylesheet {
             })
             .map(|(index, _)| index)
             .collect();
-        let writing_mode_index = RuleIndex::build_subset(&rules, &writing_rules);
+        let indexes = Self::build_indexes(
+            &rules,
+            &motion_rules,
+            &custom_rules,
+            &content_rules,
+            &writing_rules,
+            container_name_rules.as_deref(),
+        );
+        let has_starting_style = indexes.starting_index.is_some();
         let has_logical_properties = rules.iter().any(|rule| {
             rule.declarations.iter().any(|declaration| {
                 let p = declaration.property.as_str();
@@ -8356,11 +8551,7 @@ impl Stylesheet {
             cascades: RefCell::default(),
             rules,
             keyframes,
-            index,
-            motion_index,
-            custom_prop_index,
-            generated_content_index,
-            writing_mode_index,
+            indexes,
             slotted_selectors,
             part_selectors,
             has_custom_properties,
@@ -8368,7 +8559,6 @@ impl Stylesheet {
             has_animations,
             has_container_queries,
             has_style_container_queries,
-            container_name_index,
             has_auto_content_visibility,
             has_logical_properties,
             has_bidi_properties,
@@ -8378,7 +8568,6 @@ impl Stylesheet {
             has_registered_properties,
             has_scroll_timelines,
             has_starting_style,
-            starting_index,
             starting_transitions: RefCell::default(),
             registered_properties,
             shadow_sheets: RefCell::default(),
@@ -8485,6 +8674,12 @@ impl Stylesheet {
                         | "translate"
                         | "rotate"
                         | "scale"
+                        | "offset"
+                        | "offset-path"
+                        | "offset-distance"
+                        | "offset-rotate"
+                        | "offset-anchor"
+                        | "offset-position"
                 )
             })
         })
@@ -9416,6 +9611,7 @@ impl Stylesheet {
         }
         let is_root = is_root_element(document, node, state);
         if !self
+            .indexes
             .custom_prop_index
             .has_candidates(element, None, is_root)
         {
@@ -9424,7 +9620,8 @@ impl Stylesheet {
         let elem_bloom = element.class_bloom();
         let ancestors = ancestor_bloom(document, node);
         let active_flags = active_state_flags(state);
-        self.custom_prop_index
+        self.indexes
+            .custom_prop_index
             .any_candidate(element, None, is_root, |entry| {
                 if !entry.passes_prefilter(elem_bloom, ancestors, active_flags) {
                     return false;
@@ -10178,12 +10375,12 @@ impl Stylesheet {
                 return [None, None];
             };
             let is_root = is_root_element(document, node, state);
-            let before_has = self.generated_content_index.has_candidates(
+            let before_has = self.indexes.generated_content_index.has_candidates(
                 element,
                 Some(PseudoElement::Before),
                 is_root,
             );
-            let after_has = self.generated_content_index.has_candidates(
+            let after_has = self.indexes.generated_content_index.has_candidates(
                 element,
                 Some(PseudoElement::After),
                 is_root,
@@ -10197,14 +10394,14 @@ impl Stylesheet {
             let active_flags = active_state_flags(state);
             check = [
                 before_has
-                    && self.generated_content_index.any_candidate(
+                    && self.indexes.generated_content_index.any_candidate(
                         element,
                         Some(PseudoElement::Before),
                         is_root,
                         |entry| entry.passes_prefilter(elem_bloom, ancestors, active_flags),
                     ),
                 after_has
-                    && self.generated_content_index.any_candidate(
+                    && self.indexes.generated_content_index.any_candidate(
                         element,
                         Some(PseudoElement::After),
                         is_root,
@@ -10263,7 +10460,7 @@ impl Stylesheet {
             let elem_bloom = element.class_bloom();
             let ancestors = ancestor_bloom(context.document, context.node);
             let active_flags = active_state_flags(context.state);
-            let may_generate = self.generated_content_index.any_candidate(
+            let may_generate = self.indexes.generated_content_index.any_candidate(
                 element,
                 context.pseudo,
                 is_root,
@@ -11060,6 +11257,7 @@ impl Stylesheet {
                 style.backgrounds = None;
             }
         }
+        style.cached_text = CachedTextId(parent_text.child_uncached(&style).0.id);
         style
     }
 
@@ -11342,7 +11540,7 @@ impl Stylesheet {
         node: NodeId,
         state: &StyleState,
     ) -> Option<Rc<Cascade>> {
-        let starting_index = self.starting_index.as_ref()?;
+        let starting_index = self.indexes.starting_index.as_ref()?;
         let element = document.element(node)?;
         let is_root = is_root_element(document, node, state);
         if !starting_index.has_candidates(element, None, is_root) {
@@ -11459,7 +11657,7 @@ impl Stylesheet {
         store
             .rendered
             .retain(|&node, _| document.is_connected(node));
-        let Some(starting_index) = self.starting_index.as_ref() else {
+        let Some(starting_index) = self.indexes.starting_index.as_ref() else {
             return;
         };
         let default_text = SharedText::default();
@@ -11724,7 +11922,7 @@ impl Stylesheet {
             (mode, rtl)
         } else {
             let mut current = document.parent_element(node);
-            let writing_buckets = self.writing_mode_index.buckets(None);
+            let writing_buckets = self.indexes.writing_mode_index.buckets(None);
             let active_flags = if writing_buckets.is_some() {
                 stamp.3
             } else {
@@ -11858,7 +12056,11 @@ impl Stylesheet {
         let is_root = is_root_element(document, node, state);
         with_user_agent_sheet(|ua| {
             for (user_agent, sheet) in [(true, ua), (false, self)] {
-                for position in sheet.index.rule_candidates(element, pseudo, is_root) {
+                for position in sheet
+                    .indexes
+                    .index
+                    .rule_candidates(element, pseudo, is_root)
+                {
                     let Some(rule) = sheet.rules.get(position) else {
                         continue;
                     };
@@ -11963,7 +12165,7 @@ impl Stylesheet {
         let is_root = is_root_element(document, node, state);
         let elem_bloom = element.class_bloom();
         let active_flags = active_state_flags(state);
-        if let Some(buckets) = self.index.buckets(pseudo) {
+        if let Some(buckets) = self.indexes.index.buckets(pseudo) {
             buckets.for_each_candidate(element, is_root, |entry| {
                 if !entry.passes_prefilter(elem_bloom, ancestors, active_flags) {
                     return;
@@ -12015,8 +12217,8 @@ impl Stylesheet {
                 });
             });
         }
-        if self.index.has_vt_pseudos
-            && let Some(buckets) = self.index.wildcard_buckets(pseudo)
+        if self.indexes.index.has_vt_pseudos
+            && let Some(buckets) = self.indexes.index.wildcard_buckets(pseudo)
         {
             self.collect_matched_rules_in_buckets(
                 buckets,
@@ -12121,7 +12323,7 @@ impl Stylesheet {
         let is_root = is_root_element(document, node, state);
         let elem_bloom = element.class_bloom();
         let active_flags = active_state_flags(state);
-        if let Some(buckets) = self.index.buckets(pseudo) {
+        if let Some(buckets) = self.indexes.index.buckets(pseudo) {
             buckets.for_each_candidate(element, is_root, |entry| {
                 if !entry.passes_prefilter(elem_bloom, ancestors, active_flags) {
                     return;
@@ -12169,8 +12371,8 @@ impl Stylesheet {
                 push_rule_declarations(rule, specificity, proximity, values);
             });
         }
-        if self.index.has_vt_pseudos
-            && let Some(buckets) = self.index.wildcard_buckets(pseudo)
+        if self.indexes.index.has_vt_pseudos
+            && let Some(buckets) = self.indexes.index.wildcard_buckets(pseudo)
         {
             self.collect_declarations_in_buckets(
                 buckets,
@@ -12299,7 +12501,8 @@ impl Stylesheet {
         let elem_bloom = element.class_bloom();
         let ancestors = ancestor_bloom(document, node);
         let active_flags = active_state_flags(state);
-        self.motion_index
+        self.indexes
+            .motion_index
             .any_candidate(element, None, is_root, |entry| {
                 if !entry.passes_prefilter(elem_bloom, ancestors, active_flags) {
                     return false;
@@ -12835,9 +13038,13 @@ impl Stylesheet {
             && element
                 .attr("style")
                 .is_some_and(|inline| inline.to_ascii_lowercase().contains("container"));
-        let has_rule = self.container_name_index.as_ref().is_some_and(|idx| {
-            idx.has_candidates(element, None, is_root_element(document, node, state))
-        });
+        let has_rule = self
+            .indexes
+            .container_name_index
+            .as_ref()
+            .is_some_and(|idx| {
+                idx.has_candidates(element, None, is_root_element(document, node, state))
+            });
         if !has_inline && !has_rule {
             return false;
         }
@@ -14296,13 +14503,40 @@ impl Selector {
         })
     }
 
-    // a forgiving list, as :is() and :where() take it: parts that do not parse drop out
+    // a forgiving list, as :is() and :where() take it: parts that do not parse or name pseudo-elements drop out
     fn parse_forgiving_list(source: &str) -> Vec<Self> {
         split_selector_list(source)
             .unwrap_or_default()
             .into_iter()
-            .filter_map(|part| Self::parse(part).ok())
+            .filter_map(|part| {
+                let sel = Self::parse(part).ok()?;
+                if sel.parts.iter().any(|p| {
+                    p.compound.pseudo_element.is_some() || p.compound.shadow_pseudo.is_some()
+                }) {
+                    return None;
+                }
+                Some(sel)
+            })
             .collect()
+    }
+
+    fn contains_scope(&self) -> bool {
+        fn pseudo_has_scope(pseudo: &PseudoClass) -> bool {
+            match pseudo {
+                PseudoClass::Scope => true,
+                PseudoClass::Not(list) | PseudoClass::Is(list) | PseudoClass::Where(list) => {
+                    list.iter().any(Selector::contains_scope)
+                }
+                PseudoClass::Has(list) => list.iter().any(|rel| rel.selector.contains_scope()),
+                PseudoClass::NthChild(_, of) | PseudoClass::NthLastChild(_, of) => {
+                    of.iter().any(Selector::contains_scope)
+                }
+                _ => false,
+            }
+        }
+        self.parts
+            .iter()
+            .any(|part| part.compound.pseudo_classes.iter().any(pseudo_has_scope))
     }
 
     pub(crate) fn parse_list(source: &str) -> Result<Vec<Self>, String> {
@@ -16129,7 +16363,9 @@ fn parse_compound_selector(source: &str, cursor: &mut usize) -> Result<CompoundS
             }
             byte if byte.is_ascii_whitespace() || matches!(byte, b'>' | b'+' | b'~') => break,
             _ => {
-                if selector.tag.is_some()
+                // a type selector may only begin a compound selector per selectors 4
+                if *cursor != start
+                    || selector.tag.is_some()
                     || selector.shadow_pseudo.is_some()
                     || selector.pseudo_element.is_some()
                 {
@@ -17630,11 +17866,16 @@ fn match_nested_scopes_with(
         }
         let _guard = ScopeRootGuard::enter(Some(candidate));
         if let Some(limits) = &scope.end {
-            // scoping limits exclude strict descendants matching the limit and their subtrees
-            let excluded = chain[..hops].iter().any(|&desc| {
-                limits
+            // scoping limits with explicit :scope can exclude the root itself; otherwise only strict descendants
+            let excluded = limits.iter().any(|limit| {
+                let end = if limit.contains_scope() {
+                    hops + 1
+                } else {
+                    hops
+                };
+                chain[..end]
                     .iter()
-                    .any(|limit| limit.matches(document, desc, None, state))
+                    .any(|&desc| limit.matches(document, desc, None, state))
             });
             if excluded {
                 continue;
@@ -17666,6 +17907,7 @@ impl RuleSink<'_> {
 
 struct RuleSink<'a> {
     rules: Vec<Rule>,
+    next_order: usize,
     keyframes: Vec<Keyframes>,
     layer_names: Vec<String>,
     // layer ids from lowest to highest precedence
@@ -17809,6 +18051,12 @@ pub(crate) fn absolutize_urls(source: &str, resolve: &dyn Fn(&str) -> Option<Str
 }
 
 impl RuleSink<'_> {
+    fn take_order(&mut self) -> usize {
+        let order = self.next_order;
+        self.next_order += 1;
+        order
+    }
+
     fn drop_or_fail(&mut self, error: String) -> Result<(), String> {
         drop_or_fail(self.dropped.as_deref_mut(), error)
     }
@@ -17898,6 +18146,7 @@ fn parse_stylesheet(
 ) -> Result<ParsedSheet, String> {
     let mut sink = RuleSink {
         rules: Vec::new(),
+        next_order: 0,
         keyframes: Vec::new(),
         layer_names: Vec::new(),
         layer_order: Vec::new(),
@@ -18002,20 +18251,12 @@ fn parse_at_rule(
             ContainerCondition::parse(prelude),
         ))),
         "scope" => {
-            let resolved_prelude = match inner.parent.as_deref() {
-                Some(parent) => {
-                    replace_ampersand_outside_strings(prelude, &format!(":is({parent})")).0
-                }
-                None => prelude.to_string(),
-            };
-            let Some(mut block) = parse_scope_prelude(&resolved_prelude) else {
+            let parent = inner.parent.take();
+            let Some(block) =
+                parse_scope_prelude_in_context(prelude, parent.as_deref(), inner.scopes != 0)
+            else {
                 return sink.drop_or_fail(format!("unsupported @scope prelude: {header}"));
             };
-            if let Some(parent) = inner.parent.take()
-                && block.start.is_none()
-            {
-                block.start = Selector::parse_list(&parent).ok();
-            }
             inner.scopes = sink.push_scope(inner.scopes, Rc::new(block));
             return parse_scope_body(sink.span(header), body, &inner, sink);
         }
@@ -18085,9 +18326,10 @@ fn parse_at_rule(
         }
         _ => return sink.drop_or_fail(format!("unsupported at-rule: {header}")),
     }
-    // inside a style rule, a conditional rule holds declarations for the same selector
+    // inside a style rule or @scope, conditional rules preserve declarations and relative selectors
     match inner.parent.clone() {
         Some(parent) => parse_rule_body(&parent, inner.parent_header.clone(), body, &inner, sink),
+        None if inner.scopes != 0 => parse_scope_body(sink.span(header), body, &inner, sink),
         None => parse_rules(body, &inner, sink),
     }
 }
@@ -18592,6 +18834,11 @@ fn parse_counter_style_rule(prelude: &str, body: &str) -> Option<CounterStyleRul
         pad,
         fallback,
     })
+}
+
+fn parse_positive_u16(value: &str) -> Option<u16> {
+    let n = math::eval_integer(value)?;
+    (n >= 1).then_some(n.min(i32::from(u16::MAX)) as u16)
 }
 
 fn parse_column_count(value: &str) -> Option<Option<u32>> {
@@ -19931,17 +20178,21 @@ pub(crate) fn apply_try_tactic(
     }
 }
 
-// parses `[(<scope-start>)]? [to (<scope-end>)]?` per css cascade 6
-fn parse_scope_prelude(prelude: &str) -> Option<ScopeBlock> {
+// parses `[(<scope-start>)]? [to (<scope-end>)]?` with parent style/scope context per css cascade 6
+fn parse_scope_prelude_in_context(
+    prelude: &str,
+    parent: Option<&str>,
+    in_outer_scope: bool,
+) -> Option<ScopeBlock> {
     let mut rest = prelude.trim();
-    let start = if rest.starts_with('(') {
+    let start_raw = if rest.starts_with('(') {
         let (inside, after) = take_paren_group(rest)?;
         rest = after.trim_start();
-        Some(parse_scope_selector_list(inside))
+        Some(inside)
     } else {
         None
     };
-    let end = if rest.len() >= 2
+    let end_raw = if rest.len() >= 2
         && rest[..2].eq_ignore_ascii_case("to")
         && rest
             .as_bytes()
@@ -19951,11 +20202,35 @@ fn parse_scope_prelude(prelude: &str) -> Option<ScopeBlock> {
         rest = rest[2..].trim_start();
         let (inside, after) = take_paren_group(rest)?;
         rest = after.trim_start();
-        Some(parse_scope_selector_list(inside))
+        Some(inside)
     } else {
         None
     };
-    rest.is_empty().then_some(ScopeBlock { start, end })
+    if !rest.is_empty() {
+        return None;
+    }
+    let start = match (start_raw, parent) {
+        (Some(raw), Some(p)) => {
+            let nested = nest_selector(raw, Some(p));
+            Some(parse_scope_selector_list(&nested))
+        }
+        (Some(raw), None) if in_outer_scope => {
+            let resolved = replace_ampersand_outside_strings(raw, ":where(:scope)").0;
+            Some(parse_scope_selector_list(&resolved))
+        }
+        (Some(raw), None) => Some(parse_scope_selector_list(raw)),
+        (None, Some(p)) => Some(parse_scope_selector_list(p)),
+        (None, None) => None,
+    };
+    let end = end_raw.map(|raw| {
+        let resolved = match parent {
+            Some(p) => replace_ampersand_outside_strings(raw, &format!(":is({p})")).0,
+            None if in_outer_scope => replace_ampersand_outside_strings(raw, ":where(:scope)").0,
+            None => raw.to_string(),
+        };
+        parse_scope_selector_list(&resolved)
+    });
+    Some(ScopeBlock { start, end })
 }
 
 fn take_paren_group(input: &str) -> Option<(&str, &str)> {
@@ -20091,15 +20366,35 @@ fn normalize_scoped_selector(header: &str) -> String {
         .join(", ")
 }
 
-// body of a top-level @scope block: may hold both direct declarations (for :where(:scope)) and rules
+// body of a @scope block: preserves source order between interleaved direct declarations and nested rules
 fn parse_scope_body(
     header_span: Range<usize>,
     body: &str,
     scope: &RuleScope,
     sink: &mut RuleSink<'_>,
 ) -> Result<(), String> {
+    let layer = match &scope.layer {
+        Some(name) => sink.layer(name) as u32,
+        None => UNLAYERED,
+    };
+    let flush_direct = |decls: &mut Vec<Declaration>, sink: &mut RuleSink<'_>| {
+        if decls.is_empty() {
+            return;
+        }
+        let order = sink.take_order();
+        sink.rules.push(Rule {
+            selectors: Selector::parse_list(":where(:scope)").unwrap_or_default(),
+            declarations: std::mem::take(decls),
+            header: header_span.clone(),
+            block: sink.span(body),
+            order,
+            conditions: scope.conditions.clone(),
+            scopes: scope.scopes,
+            layer,
+            starting_style: scope.starting_style,
+        });
+    };
     let mut direct_declarations = Vec::new();
-    let mut nested = Vec::new();
     let mut cursor = 0;
     while let Some(item) = next_css_item(body, &mut cursor) {
         match item {
@@ -20109,6 +20404,7 @@ fn parse_scope_body(
             }
             Ok(CssItem::Statement(text)) => {
                 if text.starts_with('@') {
+                    flush_direct(&mut direct_declarations, sink);
                     parse_statement(text, scope, sink)?;
                 } else {
                     match parse_declaration(text) {
@@ -20117,57 +20413,58 @@ fn parse_scope_body(
                     }
                 }
             }
-            Ok(CssItem::Block { header, body }) => nested.push((header, body)),
+            Ok(CssItem::Block {
+                header,
+                body: nested_body,
+            }) => {
+                flush_direct(&mut direct_declarations, sink);
+                if header.is_empty() {
+                    sink.drop_or_fail("stylesheet rule has no selector".to_string())?;
+                } else if header.starts_with('@') {
+                    parse_at_rule(header, nested_body, scope, sink)?;
+                } else {
+                    let selector = normalize_scoped_selector(header);
+                    parse_rule_body(&selector, sink.span(header), nested_body, scope, sink)?;
+                }
+            }
         }
     }
-    if !direct_declarations.is_empty() {
-        let layer = match &scope.layer {
-            Some(name) => sink.layer(name) as u32,
-            None => UNLAYERED,
-        };
-        let order = sink.rules.len();
-        sink.rules.push(Rule {
-            selectors: Selector::parse_list(":where(:scope)").unwrap_or_default(),
-            declarations: direct_declarations,
-            header: header_span,
-            block: sink.span(body),
-            order,
-            conditions: scope.conditions.clone(),
-            scopes: scope.scopes,
-            layer,
-            starting_style: scope.starting_style,
-        });
-    }
-    for (header, nested_body) in nested {
-        if header.is_empty() {
-            sink.drop_or_fail("stylesheet rule has no selector".to_string())?;
-        } else if header.starts_with('@') {
-            parse_at_rule(header, nested_body, scope, sink)?;
-        } else {
-            let selector = normalize_scoped_selector(header);
-            parse_rule_body(&selector, sink.span(header), nested_body, scope, sink)?;
-        }
-    }
+    flush_direct(&mut direct_declarations, sink);
     Ok(())
 }
 
-// a nested selector refers to its parent through &, or is a descendant of it
+// a nested selector refers to its parent through &, or is a descendant of it; top-level & means :where(:scope)
 fn nest_selector(header: &str, parent: Option<&str>) -> String {
-    let Some(parent) = parent else {
-        return header.to_string();
-    };
     let Ok(parts) = split_selector_list(header) else {
         return header.to_string();
+    };
+    let Some(parent) = parent else {
+        let mut any = false;
+        let resolved: Vec<String> = parts
+            .into_iter()
+            .map(|part| {
+                let (replaced, had_amp) =
+                    replace_ampersand_outside_strings(part.trim(), ":where(:scope)");
+                any |= had_amp;
+                replaced
+            })
+            .collect();
+        return if any {
+            resolved.join(", ")
+        } else {
+            header.to_string()
+        };
     };
     let wrapped = format!(":is({parent})");
     parts
         .into_iter()
         .map(|part| {
-            let (replaced, had_amp) = replace_ampersand_outside_strings(part, &wrapped);
+            let trimmed = part.trim();
+            let (replaced, had_amp) = replace_ampersand_outside_strings(trimmed, &wrapped);
             if had_amp {
                 replaced
             } else {
-                format!("{wrapped} {part}")
+                format!("{wrapped} {trimmed}")
             }
         })
         .collect::<Vec<_>>()
@@ -20185,8 +20482,37 @@ fn parse_rule_body(
         Ok(selectors) => selectors,
         Err(error) => return sink.drop_or_fail(format!("{selector}: {error}")),
     };
+    let layer = match &scope.layer {
+        Some(name) => sink.layer(name) as u32,
+        None => UNLAYERED,
+    };
+    let first_slot = sink.rules.len();
+    let mut used_first_slot = false;
+    let mut flush_decls = |decls: &mut Vec<Declaration>, sink: &mut RuleSink<'_>| {
+        if decls.is_empty() {
+            return;
+        }
+        let order = sink.take_order();
+        let rule = Rule {
+            selectors: selectors.clone(),
+            declarations: std::mem::take(decls),
+            header: header.clone(),
+            block: sink.span(body),
+            order,
+            conditions: scope.conditions.clone(),
+            scopes: scope.scopes,
+            layer,
+            starting_style: scope.starting_style,
+        };
+        if !used_first_slot {
+            used_first_slot = true;
+            sink.rules.insert(first_slot, rule);
+        } else {
+            sink.rules.push(rule);
+        }
+    };
     let mut declarations = Vec::new();
-    let mut nested = Vec::new();
+    let mut child_scope: Option<RuleScope> = None;
     let mut cursor = 0;
     while let Some(item) = next_css_item(body, &mut cursor) {
         match item {
@@ -20198,47 +20524,31 @@ fn parse_rule_body(
                 Ok(declaration) => declarations.push(declaration),
                 Err(error) => sink.drop_or_fail(error)?,
             },
-            Ok(CssItem::Block { header, body }) => nested.push((header, body)),
-        }
-    }
-    if !declarations.is_empty() {
-        let layer = match &scope.layer {
-            Some(name) => sink.layer(name) as u32,
-            None => UNLAYERED,
-        };
-        let order = sink.rules.len();
-        sink.rules.push(Rule {
-            selectors,
-            declarations,
-            header: header.clone(),
-            block: sink.span(body),
-            order,
-            conditions: scope.conditions.clone(),
-            scopes: scope.scopes,
-            layer,
-            starting_style: scope.starting_style,
-        });
-    }
-    if !nested.is_empty() {
-        let child_scope = RuleScope {
-            parent: Some(selector.to_string()),
-            parent_header: header,
-            ..scope.clone()
-        };
-        for (header, nested_body) in nested {
-            if header.starts_with('@') {
-                parse_at_rule(header, nested_body, &child_scope, sink)?;
-            } else {
-                parse_rule_body(
-                    &nest_selector(header, Some(selector)),
-                    sink.span(header),
-                    nested_body,
-                    &child_scope,
-                    sink,
-                )?;
+            Ok(CssItem::Block {
+                header: nested_header,
+                body: nested_body,
+            }) => {
+                flush_decls(&mut declarations, sink);
+                let nested_scope = child_scope.get_or_insert_with(|| RuleScope {
+                    parent: Some(selector.to_string()),
+                    parent_header: header.clone(),
+                    ..scope.clone()
+                });
+                if nested_header.starts_with('@') {
+                    parse_at_rule(nested_header, nested_body, nested_scope, sink)?;
+                } else {
+                    parse_rule_body(
+                        &nest_selector(nested_header, Some(selector)),
+                        sink.span(nested_header),
+                        nested_body,
+                        nested_scope,
+                        sink,
+                    )?;
+                }
             }
         }
     }
+    flush_decls(&mut declarations, sink);
     Ok(())
 }
 
@@ -20378,6 +20688,9 @@ fn reset_inherited_property(style: &mut Style, from: &Style, property: &str) -> 
         "direction" => style.rtl = from.rtl,
         "writing-mode" => style.writing_mode = from.writing_mode,
         "text-orientation" => style.text_orientation = from.text_orientation,
+        "orphans" => style.orphans = from.orphans,
+        "widows" => style.widows = from.widows,
+        "page" => style.page_name = from.page_name,
         _ if crate::svg::PROPERTIES.contains(&property) => {
             crate::svg::reset_property(&mut style.svg, &from.svg, property)
         }
@@ -20690,7 +21003,41 @@ fn reset_property(style: &mut Style, from: &Style, property: &str) {
         "flex-wrap" => style.flex_wrap = from.flex_wrap,
         "justify-content" => style.justify_content = from.justify_content,
         "align-items" => style.align_items = from.align_items,
-        "transform" => style.transform = from.transform,
+        "transform" => {
+            style.transform = from.transform;
+            style.translate = from.translate;
+        }
+        "translate" => style.translate_property = from.translate_property,
+        "rotate" => style.rotate_property = from.rotate_property,
+        "scale" => style.scale_property = from.scale_property,
+        "offset" => style.motion_path = from.motion_path,
+        "offset-path" => mutate_motion_path(style, |data| {
+            data.path = from
+                .motion_path
+                .map_or(crate::transform::OffsetPath::None, |h| h.data().path);
+        }),
+        "offset-distance" => mutate_motion_path(style, |data| {
+            data.distance = from
+                .motion_path
+                .map_or(Length::px(0.0), |h| h.data().distance);
+        }),
+        "offset-rotate" => mutate_motion_path(style, |data| {
+            data.rotate = from
+                .motion_path
+                .map_or_else(Default::default, |h| h.data().rotate);
+        }),
+        "offset-anchor" => mutate_motion_path(style, |data| {
+            data.anchor = from
+                .motion_path
+                .map_or(crate::transform::OffsetAnchor::Auto, |h| h.data().anchor);
+        }),
+        "offset-position" => mutate_motion_path(style, |data| {
+            data.position = from
+                .motion_path
+                .map_or(crate::transform::OffsetPosition::Normal, |h| {
+                    h.data().position
+                });
+        }),
         "transform-origin" => style.transform_origin = from.transform_origin,
         "transform-style" => style.transform_style_3d = from.transform_style_3d,
         "perspective" => style.perspective = from.perspective,
@@ -21018,8 +21365,15 @@ const SUPPORTED_PROPERTIES: &[&str] = &[
     "min-width",
     "object-fit",
     "object-position",
+    "offset",
+    "offset-anchor",
+    "offset-distance",
+    "offset-path",
+    "offset-position",
+    "offset-rotate",
     "opacity",
     "order",
+    "orphans",
     "outline",
     "outline-color",
     "outline-offset",
@@ -21091,6 +21445,7 @@ const SUPPORTED_PROPERTIES: &[&str] = &[
     "vector-effect",
     "vertical-align",
     "visibility",
+    "widows",
     "content-visibility",
     "contain-intrinsic-size",
     "contain-intrinsic-width",
@@ -21669,6 +22024,12 @@ pub(crate) fn supports_declaration(property: &str, value: &str) -> bool {
                 || lower.contains("var(")
                 || BreakEdge::parse(&lower).is_some()
         }
+        "orphans" | "widows" => {
+            let lower = value.trim().to_ascii_lowercase();
+            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
+                || lower.contains("var(")
+                || parse_positive_u16(value).is_some()
+        }
         "break-inside" => {
             let lower = value.trim().to_ascii_lowercase();
             CSS_WIDE_KEYWORDS.contains(&lower.as_str())
@@ -21790,6 +22151,42 @@ pub(crate) fn supports_declaration(property: &str, value: &str) -> bool {
                 || lower.contains("var(")
                 || lower == "none"
                 || parse_individual_transform(&property, value).is_some()
+        }
+        "offset" => {
+            let lower = value.trim().to_ascii_lowercase();
+            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
+                || lower.contains("var(")
+                || crate::transform::parse_offset_shorthand(value).is_some()
+        }
+        "offset-path" => {
+            let lower = value.trim().to_ascii_lowercase();
+            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
+                || lower.contains("var(")
+                || crate::transform::parse_offset_path(value).is_some()
+        }
+        "offset-distance" => {
+            let lower = value.trim().to_ascii_lowercase();
+            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
+                || lower.contains("var(")
+                || crate::transform::parse_offset_distance(value).is_some()
+        }
+        "offset-rotate" => {
+            let lower = value.trim().to_ascii_lowercase();
+            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
+                || lower.contains("var(")
+                || crate::transform::parse_offset_rotate(value).is_some()
+        }
+        "offset-anchor" => {
+            let lower = value.trim().to_ascii_lowercase();
+            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
+                || lower.contains("var(")
+                || crate::transform::parse_offset_anchor(value).is_some()
+        }
+        "offset-position" => {
+            let lower = value.trim().to_ascii_lowercase();
+            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
+                || lower.contains("var(")
+                || crate::transform::parse_offset_position(value).is_some()
         }
         "aspect-ratio" => {
             let lower = value.trim().to_ascii_lowercase();
@@ -22784,6 +23181,16 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
                 style.break_inside = inside;
             }
         }
+        "orphans" => {
+            if let Some(lines) = parse_positive_u16(value) {
+                style.orphans = lines;
+            }
+        }
+        "widows" => {
+            if let Some(lines) = parse_positive_u16(value) {
+                style.widows = lines;
+            }
+        }
         "page-break-before" => {
             if let Some(edge) = BreakEdge::parse_legacy_page_break(value) {
                 style.break_before = edge;
@@ -23121,6 +23528,36 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
                     "rotate" => style.rotate_property = list,
                     _ => style.scale_property = list,
                 }
+            }
+        }
+        "offset" => {
+            if let Some(data) = crate::transform::parse_offset_shorthand(value) {
+                style.motion_path = crate::transform::MotionPathStyle::intern(data);
+            }
+        }
+        "offset-path" => {
+            if let Some(path) = crate::transform::parse_offset_path(value) {
+                mutate_motion_path(style, |data| data.path = path);
+            }
+        }
+        "offset-distance" => {
+            if let Some(distance) = crate::transform::parse_offset_distance(value) {
+                mutate_motion_path(style, |data| data.distance = distance);
+            }
+        }
+        "offset-rotate" => {
+            if let Some(rotate) = crate::transform::parse_offset_rotate(value) {
+                mutate_motion_path(style, |data| data.rotate = rotate);
+            }
+        }
+        "offset-anchor" => {
+            if let Some(anchor) = crate::transform::parse_offset_anchor(value) {
+                mutate_motion_path(style, |data| data.anchor = anchor);
+            }
+        }
+        "offset-position" => {
+            if let Some(position) = crate::transform::parse_offset_position(value) {
+                mutate_motion_path(style, |data| data.position = position);
             }
         }
         "transform-origin" => {
@@ -24305,7 +24742,8 @@ fn initial_animatable_value(property: &str) -> Option<&'static str> {
         | "border-bottom-left-radius"
         | "outline-offset"
         | "row-gap"
-        | "column-gap" => "0px",
+        | "column-gap"
+        | "offset-distance" => "0px",
         "border-top-width"
         | "border-right-width"
         | "border-bottom-width"
@@ -24320,6 +24758,7 @@ fn initial_animatable_value(property: &str) -> Option<&'static str> {
         | "translate"
         | "rotate"
         | "scale"
+        | "offset-path"
         | "overlay"
         | "view-transition-name"
         | "float"
@@ -24330,10 +24769,11 @@ fn initial_animatable_value(property: &str) -> Option<&'static str> {
         "flex-direction" => "row",
         "justify-content" => "flex-start",
         "align-items" => "stretch",
-        "align-self" | "pointer-events" | "user-select" | "cursor" | "isolation" => "auto",
+        "align-self" | "pointer-events" | "user-select" | "cursor" | "isolation"
+        | "offset-rotate" | "offset-anchor" => "auto",
         "text-align" => "start",
         "box-sizing" => "content-box",
-        "white-space" | "mix-blend-mode" => "normal",
+        "white-space" | "mix-blend-mode" | "offset-position" => "normal",
         "object-fit" => "fill",
         _ => return None,
     })
@@ -24363,6 +24803,8 @@ fn covering_shorthands(property: &str) -> &'static [&'static str] {
         "background-color" | "background-image" | "background-position" | "background-size" => {
             &["background"]
         }
+        "offset-position" | "offset-path" | "offset-distance" | "offset-rotate"
+        | "offset-anchor" => &["offset"],
         _ => &[],
     }
 }
@@ -24714,6 +25156,16 @@ fn expand_shorthand_entries(property: &str, value: &str) -> Option<Vec<(&'static
                 ("background-size", size),
             ])
         }
+        "offset" => {
+            let parts = crate::transform::parse_offset_shorthand_parts(value)?;
+            Some(vec![
+                ("offset-position", parts.position),
+                ("offset-path", parts.path),
+                ("offset-distance", parts.distance),
+                ("offset-rotate", parts.rotate),
+                ("offset-anchor", parts.anchor),
+            ])
+        }
         _ => None,
     }
 }
@@ -24798,6 +25250,17 @@ fn extract_longhand_from_shorthand(shorthand: &str, value: &str, longhand: &str)
                 "background-image" => Some(image),
                 "background-position" => Some(position),
                 "background-size" => Some(size),
+                _ => None,
+            }
+        }
+        "offset" => {
+            let parts = crate::transform::parse_offset_shorthand_parts(value)?;
+            match longhand {
+                "offset-position" => Some(parts.position),
+                "offset-path" => Some(parts.path),
+                "offset-distance" => Some(parts.distance),
+                "offset-rotate" => Some(parts.rotate),
+                "offset-anchor" => Some(parts.anchor),
                 _ => None,
             }
         }
@@ -26115,56 +26578,81 @@ fn apply_grid_template(style: &mut Style, value: &str) {
     }
 }
 
-// the translate, rotate and scale properties, which apply before transform in that order
+fn mutate_motion_path(
+    style: &mut Style,
+    update: impl FnOnce(&mut crate::transform::MotionPathData),
+) {
+    let mut data = style
+        .motion_path
+        .map(crate::transform::MotionPathStyle::data)
+        .unwrap_or_default();
+    update(&mut data);
+    style.motion_path = crate::transform::MotionPathStyle::intern(data);
+}
+
+// the translate, rotate and scale properties, which apply before offset and transform in that order
 fn parse_individual_transform(
     property: &str,
     value: &str,
 ) -> Option<crate::transform::TransformOp> {
-    use crate::transform::{TransformOp, parse_angle};
+    use crate::transform::{TransformOp, parse_angle, parse_z_length};
     let words = split_words(value);
-    let number = |word: &str| -> Option<f32> {
+    let len = |word: &str| parse_length(word).filter(|l| *l != Length::Auto);
+    let pure_number =
+        |word: &str| -> Option<f32> { math::eval_number(word).filter(|value| value.is_finite()) };
+    let scale_factor = |word: &str| -> Option<f32> {
         math::eval_number(word)
             .or_else(|| math::eval_percentage(word).map(|p| p / 100.0))
             .filter(|value| value.is_finite())
     };
+    let axis_word = |word: &str| match word.to_ascii_lowercase().as_str() {
+        "x" => Some((1.0, 0.0, 0.0)),
+        "y" => Some((0.0, 1.0, 0.0)),
+        "z" => Some((0.0, 0.0, 1.0)),
+        _ => None,
+    };
+    let zero = Length::px(0.0);
     match (property, words.as_slice()) {
-        ("translate", [x]) => Some(TransformOp::Translate(
-            parse_length(x)?,
-            Length::px(0.0),
-            0.0,
-        )),
-        ("translate", [x, y]) => Some(TransformOp::Translate(
-            parse_length(x)?,
-            parse_length(y)?,
-            0.0,
-        )),
-        ("translate", [x, y, z]) => match parse_length(z)?.as_terms() {
-            Some(terms) => Some(TransformOp::Translate(
-                parse_length(x)?,
-                parse_length(y)?,
-                terms.px,
-            )),
-            _ => None,
-        },
+        ("translate", [x]) => Some(TransformOp::Translate(len(x)?, zero, zero)),
+        ("translate", [x, y]) => Some(TransformOp::Translate(len(x)?, len(y)?, zero)),
+        ("translate", [x, y, z]) => {
+            Some(TransformOp::Translate(len(x)?, len(y)?, parse_z_length(z)?))
+        }
         ("rotate", [angle]) => Some(TransformOp::Rotate(0.0, 0.0, 1.0, parse_angle(angle)?)),
-        ("rotate", [axis, angle]) => {
-            let angle = parse_angle(angle)?;
-            match axis.to_ascii_lowercase().as_str() {
-                "x" => Some(TransformOp::Rotate(1.0, 0.0, 0.0, angle)),
-                "y" => Some(TransformOp::Rotate(0.0, 1.0, 0.0, angle)),
-                "z" => Some(TransformOp::Rotate(0.0, 0.0, 1.0, angle)),
-                _ => None,
+        ("rotate", [a, b]) => {
+            if let Some((x, y, z)) = axis_word(a) {
+                Some(TransformOp::Rotate(x, y, z, parse_angle(b)?))
+            } else if let Some((x, y, z)) = axis_word(b) {
+                Some(TransformOp::Rotate(x, y, z, parse_angle(a)?))
+            } else {
+                None
             }
         }
-        ("rotate", [x, y, z, angle]) => Some(TransformOp::Rotate(
-            number(x)?,
-            number(y)?,
-            number(z)?,
-            parse_angle(angle)?,
+        ("rotate", [a, b, c, d]) => {
+            if let Some(angle) = parse_angle(d)
+                && let (Some(x), Some(y), Some(z)) =
+                    (pure_number(a), pure_number(b), pure_number(c))
+            {
+                Some(TransformOp::Rotate(x, y, z, angle))
+            } else if let Some(angle) = parse_angle(a)
+                && let (Some(x), Some(y), Some(z)) =
+                    (pure_number(b), pure_number(c), pure_number(d))
+            {
+                Some(TransformOp::Rotate(x, y, z, angle))
+            } else {
+                None
+            }
+        }
+        ("scale", [both]) => {
+            let s = scale_factor(both)?;
+            Some(TransformOp::Scale(s, s, 1.0))
+        }
+        ("scale", [x, y]) => Some(TransformOp::Scale(scale_factor(x)?, scale_factor(y)?, 1.0)),
+        ("scale", [x, y, z]) => Some(TransformOp::Scale(
+            scale_factor(x)?,
+            scale_factor(y)?,
+            scale_factor(z)?,
         )),
-        ("scale", [both]) => Some(TransformOp::Scale(number(both)?, number(both)?, 1.0)),
-        ("scale", [x, y]) => Some(TransformOp::Scale(number(x)?, number(y)?, 1.0)),
-        ("scale", [x, y, z]) => Some(TransformOp::Scale(number(x)?, number(y)?, number(z)?)),
         _ => None,
     }
 }

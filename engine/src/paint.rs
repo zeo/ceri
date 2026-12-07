@@ -1206,7 +1206,9 @@ impl Canvas {
                                     continue;
                                 }
                                 let table = *ramp_table.get_or_insert_with(|| {
-                                    ramp.table.get_or_init(|| RampTable::new(ramp)).as_ref()
+                                    ramp.table
+                                        .get_or_init(|| RampTable::new(ramp).map(Box::new))
+                                        .as_deref()
                                 });
                                 let active_pixels = &mut row_pixels.as_chunks_mut::<4>().0
                                     [active.start as usize..active.end as usize];
@@ -1237,37 +1239,75 @@ impl Canvas {
                                         if dy2 >= vis_sq_hi {
                                             continue;
                                         }
+                                        let vis_dx = (vis_sq_hi - dy2).sqrt() * radii.0;
+                                        let vstart = active.start.max(
+                                            ((center.0 - vis_dx) + corner_x - 1.5).floor().max(0.0)
+                                                as u32,
+                                        );
+                                        let vend = active.end.min(
+                                            ((center.0 + vis_dx) + corner_x + 1.5).ceil().max(0.0)
+                                                as u32,
+                                        );
+                                        if vstart >= vend {
+                                            continue;
+                                        }
+                                        let vslice = &mut active_pixels
+                                            [(vstart - base_x) as usize..(vend - base_x) as usize];
                                         let premul = &table.premul;
-                                        for (i, pixel) in active_pixels.iter_mut().enumerate() {
-                                            let px = base_x + i as u32;
-                                            let x = px as f32 + 0.5 - corner_x;
-                                            let dx = (x - center.0) / radii.0;
-                                            let d2 = dx * dx + dy2;
-                                            if d2 >= vis_sq_hi {
-                                                continue;
-                                            }
-                                            let dist = d2.sqrt();
-                                            if dist >= last {
-                                                continue;
-                                            }
-                                            let step = ((dist - first) * steps_per) as u32 as usize;
-                                            if let Some(entry) = premul.get(step) {
-                                                if entry.inv == 0 {
-                                                    *pixel = entry.rgba;
-                                                } else if entry.inv < 255 {
-                                                    blend_rgba_premul_biased(
-                                                        pixel,
-                                                        entry.premul_biased,
-                                                        u64::from(entry.inv),
-                                                    );
+                                        if vslice.len() >= 16
+                                            && table.distinct_runs.saturating_mul(4) <= premul.len()
+                                        {
+                                            let mid_x =
+                                                ((center.0 + corner_x - 0.5).ceil().max(0.0)
+                                                    as u32)
+                                                    .clamp(vstart, vend);
+                                            let split = (mid_x - vstart) as usize;
+                                            let (left_px, right_px) = vslice.split_at_mut(split);
+                                            fill_radial_premul_half(
+                                                left_px, vstart, false, ramp, table, corner_x,
+                                                center.0, radii.0, dy2, vis_sq_hi, first, last,
+                                            );
+                                            fill_radial_premul_half(
+                                                right_px, mid_x, true, ramp, table, corner_x,
+                                                center.0, radii.0, dy2, vis_sq_hi, first, last,
+                                            );
+                                        } else {
+                                            for (i, pixel) in vslice.iter_mut().enumerate() {
+                                                let px = vstart + i as u32;
+                                                let x = px as f32 + 0.5 - corner_x;
+                                                let dx = (x - center.0) / radii.0;
+                                                let d2 = dx * dx + dy2;
+                                                if d2 >= vis_sq_hi {
+                                                    continue;
                                                 }
-                                            } else {
-                                                let color = ramp.sample(dist);
-                                                if color.alpha == 255 {
-                                                    *pixel =
-                                                        [color.red, color.green, color.blue, 255];
-                                                } else if color.alpha != 0 {
-                                                    blend_rgba(pixel, color);
+                                                let dist = d2.sqrt();
+                                                if dist >= last {
+                                                    continue;
+                                                }
+                                                let step =
+                                                    ((dist - first) * steps_per) as u32 as usize;
+                                                if let Some(entry) = premul.get(step) {
+                                                    if entry.inv == 0 {
+                                                        *pixel = entry.rgba;
+                                                    } else if entry.inv < 255 {
+                                                        blend_rgba_premul_biased(
+                                                            pixel,
+                                                            entry.premul_biased,
+                                                            u64::from(entry.inv),
+                                                        );
+                                                    }
+                                                } else {
+                                                    let color = ramp.sample(dist);
+                                                    if color.alpha == 255 {
+                                                        *pixel = [
+                                                            color.red,
+                                                            color.green,
+                                                            color.blue,
+                                                            255,
+                                                        ];
+                                                    } else if color.alpha != 0 {
+                                                        blend_rgba(pixel, color);
+                                                    }
                                                 }
                                             }
                                         }
@@ -1370,7 +1410,9 @@ impl Canvas {
                                     continue;
                                 }
                                 let table = *ramp_table.get_or_insert_with(|| {
-                                    ramp.table.get_or_init(|| RampTable::new(ramp)).as_ref()
+                                    ramp.table
+                                        .get_or_init(|| RampTable::new(ramp).map(Box::new))
+                                        .as_deref()
                                 });
                                 let inside_range =
                                     (first..last).contains(&o0) && (first..last).contains(&o1);
@@ -1410,76 +1452,34 @@ impl Canvas {
                                         if table.all_opaque {
                                             if row_all_valid {
                                                 let n = unmasked_pixels.len();
-                                                if axis_x != 0.0
+                                                if usize::from(table.run_end[lo_step]) >= hi_step {
+                                                    let c = rgba[lo_step];
+                                                    fill_solid_span(
+                                                        unmasked_pixels.as_flattened_mut(),
+                                                        Color {
+                                                            red: c[0],
+                                                            green: c[1],
+                                                            blue: c[2],
+                                                            alpha: 255,
+                                                        },
+                                                    );
+                                                } else if axis_x != 0.0
                                                     && n >= 16
-                                                    && (hi_step - lo_step).saturating_mul(16) < n
+                                                    && (table.distinct_runs.saturating_mul(4)
+                                                        <= len
+                                                        || (hi_step - lo_step).saturating_mul(16)
+                                                            < n)
                                                 {
-                                                    let inv_axis_x = 1.0 / axis_x;
-                                                    let inv_steps = 1.0 / steps_per;
-                                                    let mut pos = 0usize;
-                                                    while pos < n {
-                                                        let cur_step = linear_step_at(
-                                                            base_x + pos as u32,
-                                                            corner_x,
-                                                            start_x,
-                                                            axis_x,
-                                                            y_term,
-                                                            first,
-                                                            steps_per,
-                                                            last_idx,
-                                                        );
-                                                        let boundary = if axis_x > 0.0 {
-                                                            first
-                                                                + (cur_step + 1) as f32 * inv_steps
-                                                        } else {
-                                                            first + cur_step as f32 * inv_steps
-                                                        };
-                                                        let edge_px = (boundary - y_term)
-                                                            * inv_axis_x
-                                                            + start_x
-                                                            + corner_x
-                                                            - 0.5;
-                                                        let raw =
-                                                            edge_px as i32 - base_x as i32 + 1;
-                                                        let mut end = if raw <= pos as i32 + 1 {
-                                                            pos + 1
-                                                        } else if raw >= n as i32 {
-                                                            n
-                                                        } else {
-                                                            raw as usize
-                                                        };
-                                                        while end > pos + 1
-                                                            && linear_step_at(
-                                                                base_x + (end - 1) as u32,
-                                                                corner_x,
-                                                                start_x,
-                                                                axis_x,
-                                                                y_term,
-                                                                first,
-                                                                steps_per,
-                                                                last_idx,
-                                                            ) != cur_step
-                                                        {
-                                                            end -= 1;
-                                                        }
-                                                        while end < n
-                                                            && linear_step_at(
-                                                                base_x + end as u32,
-                                                                corner_x,
-                                                                start_x,
-                                                                axis_x,
-                                                                y_term,
-                                                                first,
-                                                                steps_per,
-                                                                last_idx,
-                                                            ) == cur_step
-                                                        {
-                                                            end += 1;
-                                                        }
-                                                        unmasked_pixels[pos..end]
-                                                            .fill(rgba[cur_step]);
-                                                        pos = end;
-                                                    }
+                                                    fill_linear_opaque_runs(
+                                                        unmasked_pixels,
+                                                        table,
+                                                        base_x,
+                                                        corner_x,
+                                                        start_x,
+                                                        axis_x,
+                                                        y_term,
+                                                        first,
+                                                    );
                                                 } else {
                                                     for (i, pixel) in
                                                         unmasked_pixels.iter_mut().enumerate()
@@ -1526,86 +1526,44 @@ impl Canvas {
                                         if row_all_valid && !table.premul.is_empty() {
                                             let premul = &table.premul;
                                             let n = unmasked_pixels.len();
-                                            if axis_x != 0.0
-                                                && n >= 16
-                                                && (hi_step - lo_step).saturating_mul(16) < n
-                                            {
-                                                let inv_axis_x = 1.0 / axis_x;
-                                                let inv_steps = 1.0 / steps_per;
-                                                let mut pos = 0usize;
-                                                while pos < n {
-                                                    let cur_step = linear_step_at(
-                                                        base_x + pos as u32,
-                                                        corner_x,
-                                                        start_x,
-                                                        axis_x,
-                                                        y_term,
-                                                        first,
-                                                        steps_per,
-                                                        last_idx,
+                                            if usize::from(table.run_end[lo_step]) >= hi_step {
+                                                let entry = premul[lo_step];
+                                                if entry.inv == 0 {
+                                                    fill_solid_span(
+                                                        unmasked_pixels.as_flattened_mut(),
+                                                        Color {
+                                                            red: entry.rgba[0],
+                                                            green: entry.rgba[1],
+                                                            blue: entry.rgba[2],
+                                                            alpha: 255,
+                                                        },
                                                     );
-                                                    let boundary = if axis_x > 0.0 {
-                                                        first + (cur_step + 1) as f32 * inv_steps
-                                                    } else {
-                                                        first + cur_step as f32 * inv_steps
-                                                    };
-                                                    let edge_px = (boundary - y_term) * inv_axis_x
-                                                        + start_x
-                                                        + corner_x
-                                                        - 0.5;
-                                                    let raw = edge_px as i32 - base_x as i32 + 1;
-                                                    let mut end = if raw <= pos as i32 + 1 {
-                                                        pos + 1
-                                                    } else if raw >= n as i32 {
-                                                        n
-                                                    } else {
-                                                        raw as usize
-                                                    };
-                                                    while end > pos + 1
-                                                        && linear_step_at(
-                                                            base_x + (end - 1) as u32,
-                                                            corner_x,
-                                                            start_x,
-                                                            axis_x,
-                                                            y_term,
-                                                            first,
-                                                            steps_per,
-                                                            last_idx,
-                                                        ) != cur_step
-                                                    {
-                                                        end -= 1;
-                                                    }
-                                                    while end < n
-                                                        && linear_step_at(
-                                                            base_x + end as u32,
-                                                            corner_x,
-                                                            start_x,
-                                                            axis_x,
-                                                            y_term,
-                                                            first,
-                                                            steps_per,
-                                                            last_idx,
-                                                        ) == cur_step
-                                                    {
-                                                        end += 1;
-                                                    }
-                                                    let entry = premul[cur_step];
-                                                    if entry.inv == 0 {
-                                                        unmasked_pixels[pos..end].fill(entry.rgba);
-                                                    } else if entry.inv < 255 {
-                                                        let c = Color {
+                                                } else if entry.inv < 255 {
+                                                    fill_solid_span(
+                                                        unmasked_pixels.as_flattened_mut(),
+                                                        Color {
                                                             red: entry.rgba[0],
                                                             green: entry.rgba[1],
                                                             blue: entry.rgba[2],
                                                             alpha: entry.rgba[3],
-                                                        };
-                                                        let bytes: &mut [u8] = unmasked_pixels
-                                                            [pos..end]
-                                                            .as_flattened_mut();
-                                                        fill_solid_span(bytes, c);
-                                                    }
-                                                    pos = end;
+                                                        },
+                                                    );
                                                 }
+                                            } else if axis_x != 0.0
+                                                && n >= 16
+                                                && (table.distinct_runs.saturating_mul(4) <= len
+                                                    || (hi_step - lo_step).saturating_mul(16) < n)
+                                            {
+                                                fill_linear_premul_runs(
+                                                    unmasked_pixels,
+                                                    table,
+                                                    base_x,
+                                                    corner_x,
+                                                    start_x,
+                                                    axis_x,
+                                                    y_term,
+                                                    first,
+                                                );
                                             } else {
                                                 for (i, pixel) in
                                                     unmasked_pixels.iter_mut().enumerate()
@@ -3976,6 +3934,338 @@ fn linear_step_at(
     (((offset - first) * steps_per) as u32 as usize).min(last_idx)
 }
 
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn fill_linear_opaque_runs(
+    pixels: &mut [[u8; 4]],
+    table: &RampTable,
+    base_x: u32,
+    corner_x: f32,
+    start_x: f32,
+    axis_x: f32,
+    y_term: f32,
+    first: f32,
+) {
+    let n = pixels.len();
+    let rgba = &table.rgba;
+    let run_start = &table.run_start;
+    let run_end = &table.run_end;
+    let steps_per = table.steps_per_offset;
+    let last_idx = rgba.len() - 1;
+    let inv_axis_x = 1.0 / axis_x;
+    let inv_steps = 1.0 / steps_per;
+    let mut pos = 0usize;
+    while pos < n {
+        let cur_step = linear_step_at(
+            base_x + pos as u32,
+            corner_x,
+            start_x,
+            axis_x,
+            y_term,
+            first,
+            steps_per,
+            last_idx,
+        );
+        let r_lo = usize::from(run_start[cur_step]);
+        let r_hi = usize::from(run_end[cur_step]);
+        let boundary = if axis_x > 0.0 {
+            first + (r_hi + 1) as f32 * inv_steps
+        } else {
+            first + r_lo as f32 * inv_steps
+        };
+        let edge_px = (boundary - y_term) * inv_axis_x + start_x + corner_x - 0.5;
+        let raw = edge_px as i32 - base_x as i32 + 1;
+        let mut end = if raw <= pos as i32 + 1 {
+            pos + 1
+        } else if raw >= n as i32 {
+            n
+        } else {
+            raw as usize
+        };
+        while end > pos + 1 {
+            let s = linear_step_at(
+                base_x + (end - 1) as u32,
+                corner_x,
+                start_x,
+                axis_x,
+                y_term,
+                first,
+                steps_per,
+                last_idx,
+            );
+            if s >= r_lo && s <= r_hi {
+                break;
+            }
+            end -= 1;
+        }
+        while end < n {
+            let s = linear_step_at(
+                base_x + end as u32,
+                corner_x,
+                start_x,
+                axis_x,
+                y_term,
+                first,
+                steps_per,
+                last_idx,
+            );
+            if s < r_lo || s > r_hi {
+                break;
+            }
+            end += 1;
+        }
+        let c = rgba[cur_step];
+        if end - pos >= 4 {
+            fill_solid_span(
+                pixels[pos..end].as_flattened_mut(),
+                Color {
+                    red: c[0],
+                    green: c[1],
+                    blue: c[2],
+                    alpha: 255,
+                },
+            );
+        } else {
+            pixels[pos..end].fill(c);
+        }
+        pos = end;
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn fill_linear_premul_runs(
+    pixels: &mut [[u8; 4]],
+    table: &RampTable,
+    base_x: u32,
+    corner_x: f32,
+    start_x: f32,
+    axis_x: f32,
+    y_term: f32,
+    first: f32,
+) {
+    let n = pixels.len();
+    let premul = &table.premul;
+    let run_start = &table.run_start;
+    let run_end = &table.run_end;
+    let steps_per = table.steps_per_offset;
+    let last_idx = premul.len() - 1;
+    let inv_axis_x = 1.0 / axis_x;
+    let inv_steps = 1.0 / steps_per;
+    let mut pos = 0usize;
+    while pos < n {
+        let cur_step = linear_step_at(
+            base_x + pos as u32,
+            corner_x,
+            start_x,
+            axis_x,
+            y_term,
+            first,
+            steps_per,
+            last_idx,
+        );
+        let r_lo = usize::from(run_start[cur_step]);
+        let r_hi = usize::from(run_end[cur_step]);
+        let boundary = if axis_x > 0.0 {
+            first + (r_hi + 1) as f32 * inv_steps
+        } else {
+            first + r_lo as f32 * inv_steps
+        };
+        let edge_px = (boundary - y_term) * inv_axis_x + start_x + corner_x - 0.5;
+        let raw = edge_px as i32 - base_x as i32 + 1;
+        let mut end = if raw <= pos as i32 + 1 {
+            pos + 1
+        } else if raw >= n as i32 {
+            n
+        } else {
+            raw as usize
+        };
+        while end > pos + 1 {
+            let s = linear_step_at(
+                base_x + (end - 1) as u32,
+                corner_x,
+                start_x,
+                axis_x,
+                y_term,
+                first,
+                steps_per,
+                last_idx,
+            );
+            if s >= r_lo && s <= r_hi {
+                break;
+            }
+            end -= 1;
+        }
+        while end < n {
+            let s = linear_step_at(
+                base_x + end as u32,
+                corner_x,
+                start_x,
+                axis_x,
+                y_term,
+                first,
+                steps_per,
+                last_idx,
+            );
+            if s < r_lo || s > r_hi {
+                break;
+            }
+            end += 1;
+        }
+        let entry = premul[cur_step];
+        if entry.inv == 0 {
+            pixels[pos..end].fill(entry.rgba);
+        } else if entry.inv < 255 {
+            if end - pos >= 8 {
+                let c = Color {
+                    red: entry.rgba[0],
+                    green: entry.rgba[1],
+                    blue: entry.rgba[2],
+                    alpha: entry.rgba[3],
+                };
+                fill_solid_span(pixels[pos..end].as_flattened_mut(), c);
+            } else {
+                let inv = u64::from(entry.inv);
+                for pixel in &mut pixels[pos..end] {
+                    blend_rgba_premul_biased(pixel, entry.premul_biased, inv);
+                }
+            }
+        }
+        pos = end;
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn fill_radial_premul_half(
+    pixels: &mut [[u8; 4]],
+    half_start: u32,
+    increasing: bool,
+    ramp: &Ramp,
+    table: &RampTable,
+    corner_x: f32,
+    center_x: f32,
+    radius_x: f32,
+    dy2: f32,
+    vis_sq_hi: f32,
+    first: f32,
+    last: f32,
+) {
+    let n = pixels.len();
+    if n == 0 {
+        return;
+    }
+    let premul = &table.premul;
+    let run_start = &table.run_start;
+    let run_end = &table.run_end;
+    let steps_per = table.steps_per_offset;
+    let inv_steps = 1.0 / steps_per;
+    let eval_step = |px: u32| -> (Option<usize>, f32) {
+        let x = px as f32 + 0.5 - corner_x;
+        let dx = (x - center_x) / radius_x;
+        let d2 = dx * dx + dy2;
+        if d2 >= vis_sq_hi {
+            return (None, -1.0);
+        }
+        let dist = d2.sqrt();
+        if dist >= last {
+            return (None, -1.0);
+        }
+        let step = ((dist - first) * steps_per) as u32 as usize;
+        if step < premul.len() {
+            (Some(step), dist)
+        } else {
+            (None, dist)
+        }
+    };
+    let mut pos = 0usize;
+    while pos < n {
+        let (step_opt, dist) = eval_step(half_start + pos as u32);
+        let Some(cur_step) = step_opt else {
+            if dist >= 0.0 {
+                let color = ramp.sample(dist);
+                if color.alpha == 255 {
+                    pixels[pos] = [color.red, color.green, color.blue, 255];
+                } else if color.alpha != 0 {
+                    blend_rgba(&mut pixels[pos], color);
+                }
+            }
+            pos += 1;
+            continue;
+        };
+        let r_lo = usize::from(run_start[cur_step]);
+        let r_hi = usize::from(run_end[cur_step]);
+        let target_dist = if increasing {
+            (first + (r_hi + 1) as f32 * inv_steps).min(last)
+        } else {
+            (first + r_lo as f32 * inv_steps).max(0.0)
+        };
+        let target_dx2 = (target_dist * target_dist - dy2).max(0.0);
+        let target_dx = target_dx2.sqrt() * radius_x;
+        let target_x = if increasing {
+            center_x + target_dx
+        } else {
+            center_x - target_dx
+        };
+        let raw = (target_x + corner_x - 0.5) as i32 - half_start as i32 + 1;
+        let mut end = if raw <= pos as i32 + 1 {
+            pos + 1
+        } else if raw >= n as i32 {
+            n
+        } else {
+            raw as usize
+        };
+        while end > pos + 1 {
+            let (s_opt, _) = eval_step(half_start + (end - 1) as u32);
+            if s_opt.is_some_and(|s| s >= r_lo && s <= r_hi) {
+                break;
+            }
+            end -= 1;
+        }
+        while end < n {
+            let (s_opt, _) = eval_step(half_start + end as u32);
+            if !s_opt.is_some_and(|s| s >= r_lo && s <= r_hi) {
+                break;
+            }
+            end += 1;
+        }
+        let entry = premul[cur_step];
+        if entry.inv == 0 {
+            if end - pos >= 4 {
+                fill_solid_span(
+                    pixels[pos..end].as_flattened_mut(),
+                    Color {
+                        red: entry.rgba[0],
+                        green: entry.rgba[1],
+                        blue: entry.rgba[2],
+                        alpha: 255,
+                    },
+                );
+            } else {
+                pixels[pos..end].fill(entry.rgba);
+            }
+        } else if entry.inv < 255 {
+            if end - pos >= 8 {
+                fill_solid_span(
+                    pixels[pos..end].as_flattened_mut(),
+                    Color {
+                        red: entry.rgba[0],
+                        green: entry.rgba[1],
+                        blue: entry.rgba[2],
+                        alpha: entry.rgba[3],
+                    },
+                );
+            } else {
+                let inv = u64::from(entry.inv);
+                for pixel in &mut pixels[pos..end] {
+                    blend_rgba_premul_biased(pixel, entry.premul_biased, inv);
+                }
+            }
+        }
+        pos = end;
+    }
+}
+
 #[inline(always)]
 fn pack_swar_premul(red: u8, green: u8, blue: u8, alpha: u8) -> u64 {
     let a = u64::from(alpha);
@@ -4888,6 +5178,26 @@ fn subtree_extent_with(
     if layout_box.children.is_empty() {
         return measure_subtree_extent_with(layout_box, ancestor_offset, extents);
     }
+    // dual-axis clipping box with no outset decorations bounds its whole subtree without walking or caching
+    if !layout_box.preserve_3d
+        && (layout_box.is_document()
+            || (layout_box.overflow_axes[0].clips() && layout_box.overflow_axes[1].clips()))
+        && layout_box.outline.is_none()
+        && layout_box.control.is_none()
+        && layout_box.control_value.is_none()
+        && layout_box.shadows.is_empty()
+        && layout_box.filters.own().is_empty()
+        && layout_box.border.widths.left + layout_box.border.widths.right <= layout_box.rect.width
+        && layout_box.border.widths.top + layout_box.border.widths.bottom <= layout_box.rect.height
+    {
+        return (
+            translate_rect(
+                layout_box.rect,
+                visual_offset_for(layout_box, ancestor_offset),
+            ),
+            true,
+        );
+    }
     let key = (
         std::ptr::from_ref(layout_box) as usize,
         u64::from(ancestor_offset.0.to_bits()) | (u64::from(ancestor_offset.1.to_bits()) << 32),
@@ -5459,8 +5769,37 @@ impl Shape {
         } else {
             (curve(0), curve(1))
         };
-        let middle = self.x + self.width * 0.5;
         let right_bound = self.x + self.width;
+        if near.is_none() && far.is_none() {
+            let lo = (self.x)
+                .floor()
+                .clamp(pixels.start as f32, pixels.end as f32) as u32;
+            let hi = (right_bound - 1.0)
+                .ceil()
+                .clamp(pixels.start as f32, pixels.end as f32) as u32;
+            let mut start = lo.saturating_sub(1).max(pixels.start).min(pixels.end);
+            let mut end = hi.saturating_add(2).min(pixels.end);
+            while start < end {
+                let x = start as f32 + 0.5;
+                if self.x - x <= -0.5 && x - self.x - self.width <= -0.5 {
+                    break;
+                }
+                start += 1;
+            }
+            while end > start {
+                let x = (end - 1) as f32 + 0.5;
+                if self.x - x <= -0.5 && x - self.x - self.width <= -0.5 {
+                    break;
+                }
+                end -= 1;
+            }
+            return if start >= end {
+                pixels.start..pixels.start
+            } else {
+                start..end
+            };
+        }
+        let middle = self.x + self.width * 0.5;
         let near_edge = near.map(|radius| self.x + radius);
         let far_edge = far.map(|radius| right_bound - radius);
         let holds = |pixel: u32| {
@@ -5612,7 +5951,7 @@ struct Ramp {
     reach: f32,
     // the colors a few times a device pixel apart along it, made when a fill first asks for
     // one at every pixel
-    table: std::cell::OnceCell<Option<RampTable>>,
+    table: std::cell::OnceCell<Option<Box<RampTable>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -5630,6 +5969,10 @@ struct RampTable {
     valid: Box<[u8]>,
     invalid_steps: Box<[u32]>,
     premul: Box<[RampPremul]>,
+    // maximal contiguous valid step bounds sharing identical rgba for each step
+    run_start: Box<[u16]>,
+    run_end: Box<[u16]>,
+    distinct_runs: usize,
     last_vis_step: Option<usize>,
     all_opaque: bool,
 }
@@ -5676,6 +6019,32 @@ impl RampTable {
                 rgba.push([c.red, c.green, c.blue, c.alpha]);
             }
         }
+        let mut run_start = vec![0_u16; n];
+        let mut run_end = vec![0_u16; n];
+        let mut distinct_runs = 0_usize;
+        let mut idx = 0_usize;
+        while idx < n {
+            if !valid_flags.is_empty() && valid_flags[idx] == 0 {
+                run_start[idx] = idx as u16;
+                run_end[idx] = idx as u16;
+                distinct_runs += 1;
+                idx += 1;
+                continue;
+            }
+            let c = rgba[idx];
+            let mut end = idx + 1;
+            while end < n && (valid_flags.is_empty() || valid_flags[end] != 0) && rgba[end] == c {
+                end += 1;
+            }
+            let lo = idx as u16;
+            let hi = (end - 1) as u16;
+            for k in idx..end {
+                run_start[k] = lo;
+                run_end[k] = hi;
+            }
+            distinct_runs += 1;
+            idx = end;
+        }
         let premul = if all_opaque {
             Vec::new()
         } else {
@@ -5693,6 +6062,9 @@ impl RampTable {
             valid: valid_flags.into_boxed_slice(),
             invalid_steps: invalid_steps.into_boxed_slice(),
             premul: premul.into_boxed_slice(),
+            run_start: run_start.into_boxed_slice(),
+            run_end: run_end.into_boxed_slice(),
+            distinct_runs,
             last_vis_step,
             all_opaque,
         })
@@ -5832,7 +6204,10 @@ impl Ramp {
             }
             offset
         };
-        let table = self.table.get_or_init(|| RampTable::new(self)).as_ref();
+        let table = self
+            .table
+            .get_or_init(|| RampTable::new(self).map(Box::new))
+            .as_deref();
         match table {
             Some(table) if (first..last).contains(&offset) => {
                 let step = ((offset - first) * table.steps_per_offset) as usize;
@@ -14504,6 +14879,7 @@ mod tests {
                 has_blend_subtree: false,
                 has_auto_visibility: false,
                 has_anchor_data: false,
+                has_motion_path: false,
             },
             images: Vec::new(),
             prose_selections: vec![crate::layout::ProseSpan {
@@ -15212,6 +15588,7 @@ mod tests {
                 has_blend_subtree: false,
                 has_auto_visibility: false,
                 has_anchor_data: false,
+                has_motion_path: false,
             },
             images: Vec::new(),
             prose_selections: Vec::new(),
@@ -15393,6 +15770,7 @@ mod tests {
                 has_blend_subtree: false,
                 has_auto_visibility: false,
                 has_anchor_data: false,
+                has_motion_path: false,
             },
             images: Vec::new(),
             prose_selections: Vec::new(),

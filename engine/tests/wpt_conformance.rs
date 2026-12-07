@@ -12912,3 +12912,1537 @@ mod css_values_4_math_and_subgrid_polish {
         assert_eq!(text_of(&mut host, "out"), "64,64,64,64,64,64,64");
     }
 }
+
+mod css_motion_path_and_individual_transforms {
+    use super::*;
+
+    fn center_of(host: &mut EngineHost, id: &str) -> (f32, f32) {
+        let raw = text_of(host, id);
+        let mut parts = raw.trim().split(',');
+        let x: f32 = parts.next().expect("cx").parse().expect("cx f32");
+        let y: f32 = parts.next().expect("cy").parse().expect("cy f32");
+        (x, y)
+    }
+
+    #[test]
+    fn offset_path_svg_open_path_distance_clamping_and_auto_rotate() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            body { background: #ffffff; }
+            #stage { position: relative; width: 300px; height: 200px; }
+            .dot {
+                position: absolute; left: 0; top: 0; width: 20px; height: 10px;
+                offset-path: path("M 20 20 L 120 20 L 120 120");
+                background: #ff0000;
+            }
+            #d_neg { offset-distance: -50%; offset-rotate: 0deg; }
+            #d_mid { offset-distance: 75%; offset-rotate: auto; }
+            #d_over { offset-distance: 150%; offset-rotate: 0deg; }
+        </style></head><body>
+            <div id="stage">
+                <div id="d_neg" class="dot"></div>
+                <div id="d_mid" class="dot"></div>
+                <div id="d_over" class="dot"></div>
+            </div>
+            <div id="out"></div>
+            <script>
+                const r = id => {
+                    const b = document.getElementById(id).getBoundingClientRect();
+                    return [b.left + b.width / 2, b.top + b.height / 2, b.width, b.height].map(Math.round).join(",");
+                };
+                document.getElementById("out").textContent = [r("d_neg"), r("d_mid"), r("d_over")].join("|");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+        // open path clamps -50% -> (20,20) and 150% -> (120,120); 75% is down segment (120,70) rotated 90deg -> 10x20 bbox
+        assert_eq!(
+            text_of(&mut host, "out"),
+            "20,20,20,10|120,70,10,20|120,120,20,10"
+        );
+        assert_eq!(&pixel_at(&canvas, 120, 70)[..3], &[255, 0, 0]);
+    }
+
+    #[test]
+    fn offset_path_svg_closed_path_modulo_wrap_and_cubic_bezier() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #stage { position: relative; width: 300px; height: 240px; }
+            .box { position: absolute; left: 0; top: 0; width: 20px; height: 20px; offset-rotate: 0deg; }
+            #wrap_pos { offset-path: path("M 20 20 L 120 20 L 120 120 L 20 120 Z"); offset-distance: 125%; }
+            #wrap_neg { offset-path: path("M 20 20 L 120 20 L 120 120 L 20 120 Z"); offset-distance: -25%; }
+            #cubic { offset-path: path("M 20 160 C 20 60, 180 60, 180 160"); offset-distance: 50%; }
+        </style></head><body>
+            <div id="stage">
+                <div id="wrap_pos" class="box"></div>
+                <div id="wrap_neg" class="box"></div>
+                <div id="cubic" class="box"></div>
+            </div>
+            <div id="out"></div>
+            <script>
+                const c = id => {
+                    const b = document.getElementById(id).getBoundingClientRect();
+                    return Math.round(b.left + b.width / 2) + "," + Math.round(b.top + b.height / 2);
+                };
+                document.getElementById("out").textContent = [c("wrap_pos"), c("wrap_neg"), c("cubic")].join("|");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // 125% wraps to 25% = (120,20), -25% wraps to 75% = (20,120), symmetric cubic midpoint at x=100, y=85
+        assert_eq!(text_of(&mut host, "out"), "120,20|20,120|100,85");
+    }
+
+    #[test]
+    fn offset_path_ray_angles_and_all_five_ray_sizes() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #stage { position: relative; width: 200px; height: 100px; }
+            .b { position: absolute; left: 0; top: 0; width: 20px; height: 20px; offset-distance: 100%; offset-rotate: 0deg; }
+            #cs { offset-path: ray(0deg closest-side); }
+            #fs { offset-path: ray(90deg farthest-side); }
+            #sides { offset-path: ray(90deg sides); }
+            #cc { offset-path: ray(90deg closest-corner at 40px 30px); }
+            #fc { offset-path: ray(180deg farthest-corner at 40px 30px); }
+        </style></head><body>
+            <div id="stage">
+                <div id="cs" class="b"></div>
+                <div id="fs" class="b"></div>
+                <div id="sides" class="b"></div>
+                <div id="cc" class="b"></div>
+                <div id="fc" class="b"></div>
+            </div>
+            <div id="out"></div>
+            <script>
+                const c = id => {
+                    const b = document.getElementById(id).getBoundingClientRect();
+                    return Math.round(b.left + b.width / 2) + "," + Math.round(b.top + b.height / 2);
+                };
+                document.getElementById("out").textContent = [c("cs"), c("fs"), c("sides"), c("cc"), c("fc")].join("|");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // stage 200x100 with default center (100,50)
+        // cs 0deg up by 50 -> (100,0); fs 90deg right by 100 -> (200,50); sides 90deg right by 100 -> (200,50)
+        // at (40,30): closest corner (0,0) dist=50 -> (90,30); farthest corner (200,100) dist=hypot(160,70)=175 -> (40,205)
+        assert_eq!(
+            text_of(&mut host, "out"),
+            "100,0|200,50|200,50|90,30|40,205"
+        );
+    }
+
+    #[test]
+    fn offset_path_ray_contain_and_at_position() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #stage { position: relative; width: 200px; height: 100px; }
+            .b { position: absolute; left: 0; top: 0; width: 40px; height: 20px; offset-distance: 100%; offset-rotate: 0deg; }
+            #contained { offset-path: ray(90deg closest-side contain); }
+            #positioned { offset-path: ray(90deg sides at 30px 40px); }
+        </style></head><body>
+            <div id="stage">
+                <div id="contained" class="b"></div>
+                <div id="positioned" class="b"></div>
+            </div>
+            <div id="out"></div>
+            <script>
+                const c = id => {
+                    const b = document.getElementById(id).getBoundingClientRect();
+                    return Math.round(b.left + b.width / 2) + "," + Math.round(b.top + b.height / 2);
+                };
+                document.getElementById("out").textContent = c("contained") + "|" + c("positioned");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // closest-side=50 reduced by 0.5*max(40,20)=20 -> 30 right of (100,50) = (130,50); sides from (30,40) east -> (200,40)
+        assert_eq!(text_of(&mut host, "out"), "130,50|200,40");
+    }
+
+    #[test]
+    fn offset_path_basic_shapes_circle_and_ellipse_clockwise_from_three_oclock() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #stage { position: relative; width: 240px; height: 200px; }
+            .b { position: absolute; left: 0; top: 0; width: 20px; height: 20px; offset-rotate: 0deg; }
+            #c0 { offset-path: circle(40px at 100px 100px); offset-distance: 0%; }
+            #c25 { offset-path: circle(40px at 100px 100px); offset-distance: 25%; }
+            #c50 { offset-path: circle(40px at 100px 100px); offset-distance: 50%; }
+            #c75 { offset-path: circle(40px at 100px 100px); offset-distance: 75%; }
+            #e50 { offset-path: ellipse(60px 30px at 100px 100px); offset-distance: 50%; }
+        </style></head><body>
+            <div id="stage">
+                <div id="c0" class="b"></div>
+                <div id="c25" class="b"></div>
+                <div id="c50" class="b"></div>
+                <div id="c75" class="b"></div>
+                <div id="e50" class="b"></div>
+            </div>
+            <div id="out"></div>
+            <script>
+                const c = id => {
+                    const b = document.getElementById(id).getBoundingClientRect();
+                    return Math.round(b.left + b.width / 2) + "," + Math.round(b.top + b.height / 2);
+                };
+                document.getElementById("out").textContent = [c("c0"), c("c25"), c("c50"), c("c75"), c("e50")].join("|");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        assert_eq!(
+            text_of(&mut host, "out"),
+            "140,100|100,140|60,100|100,60|40,100"
+        );
+    }
+
+    #[test]
+    fn offset_path_basic_shapes_inset_rect_xywh_polygon_and_coord_box() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #stage {
+                position: relative;
+                margin: 10px;
+                border: 10px solid transparent;
+                padding: 10px;
+                width: 240px;
+                height: 140px;
+            }
+            .b { position: absolute; left: 0; top: 0; width: 10px; height: 10px; offset-rotate: 0deg; }
+            #in0 { offset-path: inset(10px 20px 10px 20px) padding-box; offset-distance: 0%; }
+            #r0 { offset-path: rect(15px 150px 85px 25px) padding-box; offset-distance: 0%; }
+            #x0 { offset-path: xywh(30px 20px 80px 40px) padding-box; offset-distance: 0%; }
+            #p50 { offset-path: polygon(0px 0px, 100px 0px, 100px 100px, 0px 100px) content-box; offset-distance: 50%; }
+            #cb0 { offset-path: border-box; offset-distance: 0%; }
+            #cc0 { offset-path: content-box; offset-distance: 0%; }
+        </style></head><body>
+            <div id="stage">
+                <div id="in0" class="b"></div>
+                <div id="r0" class="b"></div>
+                <div id="x0" class="b"></div>
+                <div id="p50" class="b"></div>
+                <div id="cb0" class="b"></div>
+                <div id="cc0" class="b"></div>
+            </div>
+            <div id="out"></div>
+            <script>
+                const c = id => {
+                    const b = document.getElementById(id).getBoundingClientRect();
+                    return Math.round(b.left + b.width / 2) + "," + Math.round(b.top + b.height / 2);
+                };
+                document.getElementById("out").textContent = [c("in0"), c("r0"), c("x0"), c("p50"), c("cb0"), c("cc0")].join("|");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // stage border-box starts at (10,10), padding-box at (20,20), content-box at (30,30)
+        assert_eq!(
+            text_of(&mut host, "out"),
+            "40,30|45,35|50,40|130,130|10,10|30,30"
+        );
+    }
+
+    #[test]
+    fn offset_rotate_auto_reverse_additive_angle_and_fixed_angle() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            body { background: #ffffff; }
+            #stage { position: relative; width: 300px; height: 200px; }
+            .bar {
+                position: absolute; left: 0; top: 0; width: 40px; height: 10px;
+                offset-path: path("M 50 50 L 50 150");
+                offset-distance: 50%;
+            }
+            #auto { offset-rotate: auto; background: #ff0000; }
+            #rev { offset-rotate: reverse; }
+            #add1 { offset-rotate: auto -90deg; }
+            #add2 { offset-rotate: -90deg auto; }
+            #fix { offset-rotate: 0deg; }
+        </style></head><body>
+            <div id="stage">
+                <div id="auto" class="bar"></div>
+                <div id="rev" class="bar"></div>
+                <div id="add1" class="bar"></div>
+                <div id="add2" class="bar"></div>
+                <div id="fix" class="bar"></div>
+            </div>
+            <div id="out"></div>
+            <script>
+                const sz = id => {
+                    const b = document.getElementById(id).getBoundingClientRect();
+                    return Math.round(b.width) + "x" + Math.round(b.height);
+                };
+                document.getElementById("out").textContent = [sz("auto"), sz("rev"), sz("add1"), sz("add2"), sz("fix")].join("|");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+        // vertical downward path has tangent 90deg: auto/reverse -> 10x40; auto -90deg / -90deg auto / 0deg -> 40x10
+        assert_eq!(text_of(&mut host, "out"), "10x40|10x40|40x10|40x10|40x10");
+        assert_eq!(&pixel_at(&canvas, 50, 85)[..3], &[255, 0, 0]);
+        assert_eq!(&pixel_at(&canvas, 65, 100)[..3], &[255, 255, 255]);
+    }
+
+    #[test]
+    fn offset_anchor_auto_vs_explicit_position_and_transform_origin() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #stage { position: relative; width: 240px; height: 180px; }
+            .b {
+                position: absolute; left: 0; top: 0; width: 40px; height: 20px;
+                offset-path: path("M 100 80 L 200 80");
+                offset-distance: 0%;
+                offset-rotate: 0deg;
+            }
+            #def { offset-anchor: auto; }
+            #org { transform-origin: 0% 0%; offset-anchor: auto; }
+            #tl { offset-anchor: 0% 0%; }
+            #br { offset-anchor: 100% 100%; }
+        </style></head><body>
+            <div id="stage">
+                <div id="def" class="b"></div>
+                <div id="org" class="b"></div>
+                <div id="tl" class="b"></div>
+                <div id="br" class="b"></div>
+            </div>
+            <div id="out"></div>
+            <script>
+                const p = id => {
+                    const b = document.getElementById(id).getBoundingClientRect();
+                    return Math.round(b.left) + "," + Math.round(b.top);
+                };
+                document.getElementById("out").textContent = [p("def"), p("org"), p("tl"), p("br")].join("|");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // anchor aligns to (100,80): center(20,10)->(80,70), origin(0,0)->(100,80), tl(0,0)->(100,80), br(40,20)->(60,60)
+        assert_eq!(text_of(&mut host, "out"), "80,70|100,80|100,80|60,60");
+    }
+
+    #[test]
+    fn offset_position_normal_auto_and_explicit_with_none_and_ray() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #stage { position: relative; width: 200px; height: 100px; }
+            .b { position: absolute; left: 10px; top: 10px; width: 40px; height: 20px; }
+            #norm { offset-path: none; offset-position: normal; }
+            #pos_only { offset-path: none; offset-position: 100% 50%; }
+            #ray_pos { offset-path: ray(90deg sides); offset-position: 20px 30px; offset-distance: 50%; offset-rotate: 0deg; }
+            #circ_pos { offset-path: circle(20px); offset-position: 80px 60px; offset-distance: 0%; offset-rotate: 0deg; }
+        </style></head><body>
+            <div id="stage">
+                <div id="norm" class="b"></div>
+                <div id="pos_only" class="b"></div>
+                <div id="ray_pos" class="b"></div>
+                <div id="circ_pos" class="b"></div>
+            </div>
+            <div id="out"></div>
+            <script>
+                const p = id => {
+                    const b = document.getElementById(id).getBoundingClientRect();
+                    return Math.round(b.left) + "," + Math.round(b.top);
+                };
+                document.getElementById("out").textContent = [p("norm"), p("pos_only"), p("ray_pos"), p("circ_pos")].join("|");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // norm: stays at (10,10); pos_only: right-center(40,10) at (200,50)->(160,40)
+        // ray_pos: 50% of 180px from (20,30) = center (110,30)->(90,20); circ_pos: 3 o'clock (100,60)->(80,50)
+        assert_eq!(text_of(&mut host, "out"), "10,10|160,40|90,20|80,50");
+    }
+
+    #[test]
+    fn offset_shorthand_parsing_resets_longhands_and_overrides() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #stage { position: relative; width: 240px; height: 160px; }
+            .b { position: absolute; left: 0; top: 0; width: 20px; height: 10px; }
+            #reset {
+                offset-distance: 80%;
+                offset-rotate: 90deg;
+                offset-anchor: 0% 0%;
+                offset: path("M 40 40 L 140 40");
+            }
+            #full {
+                offset: path("M 20 80 L 120 80") 50% 0deg / 0% 0%;
+                offset-distance: 100%;
+            }
+        </style></head><body>
+            <div id="stage">
+                <div id="reset" class="b"></div>
+                <div id="full" class="b"></div>
+            </div>
+            <div id="out"></div>
+            <script>
+                const r = id => {
+                    const b = document.getElementById(id).getBoundingClientRect();
+                    return [b.left, b.top, b.width, b.height].map(Math.round).join(",");
+                };
+                document.getElementById("out").textContent = r("reset") + "|" + r("full");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // reset: shorthand resets distance=0%, rotate=auto (0deg), anchor=auto (10,5) -> left=30, top=35
+        // full: longhand distance=100% overrides 50%, anchor=0,0 at (120,80) -> left=120, top=80
+        assert_eq!(text_of(&mut host, "out"), "30,35,20,10|120,80,20,10");
+    }
+
+    #[test]
+    fn offset_distance_rotate_and_path_smooth_transitions() {
+        let mut host = open_host(
+            r#"<!doctype html><html><head><style>
+                * { margin: 0; padding: 0; box-sizing: border-box; }
+                body { background: #ffffff; }
+                #stage { position: relative; width: 240px; height: 200px; }
+                #box {
+                    position: absolute; left: 0; top: 0; width: 20px; height: 20px;
+                    background: #00aa00;
+                    offset-path: path("M 20 40 L 220 40");
+                    offset-distance: 0%;
+                    offset-rotate: 0deg;
+                    transition: offset-distance 200ms linear;
+                }
+                #box.go { offset-distance: 100%; }
+                #ray {
+                    position: absolute; left: 0; top: 0; width: 20px; height: 20px;
+                    offset-path: ray(0deg closest-side at 100px 100px);
+                    offset-distance: 60px;
+                    offset-rotate: 0deg;
+                    transition: offset-path 200ms linear;
+                }
+                #ray.go { offset-path: ray(90deg closest-side at 100px 100px); }
+            </style></head><body>
+                <div id="stage"><div id="box"></div><div id="ray"></div></div>
+                <button id="snap">s</button><div id="bpos"></div><div id="rpos"></div>
+                <script>
+                    document.getElementById("snap").addEventListener("click", () => {
+                        const c = id => {
+                            const b = document.getElementById(id).getBoundingClientRect();
+                            return (b.left + b.width / 2).toFixed(1) + "," + (b.top + b.height / 2).toFixed(1);
+                        };
+                        document.getElementById("bpos").textContent = c("box");
+                        document.getElementById("rpos").textContent = c("ray");
+                    });
+                </script>
+            </body></html>"#,
+            VIEWPORT,
+        );
+        snap(&mut host);
+        let (bx0, _) = center_of(&mut host, "bpos");
+        assert!((bx0 - 20.0).abs() < 1.0, "start bx={bx0}");
+
+        set_attr(&mut host, "box", "class", "go");
+        set_attr(&mut host, "ray", "class", "go");
+        host.input(InputEvent::AdvanceTime(1)).unwrap();
+        host.input(InputEvent::AdvanceTime(100)).unwrap();
+        snap(&mut host);
+        let (bx1, by1) = center_of(&mut host, "bpos");
+        let (rx1, ry1) = center_of(&mut host, "rpos");
+        assert!(
+            bx1 > 100.0 && bx1 < 140.0 && (by1 - 40.0).abs() < 1.0,
+            "mid box=({bx1},{by1})"
+        );
+        // ray at 45deg, dist 60 from (100,100) -> ~(142.4, 57.6)
+        assert!(
+            rx1 > 130.0 && rx1 < 155.0 && ry1 > 45.0 && ry1 < 70.0,
+            "mid ray=({rx1},{ry1})"
+        );
+        let canvas = render_frame(&mut host);
+        assert_eq!(
+            &pixel_at(&canvas, bx1.round() as u32, 40)[..3],
+            &[0, 170, 0]
+        );
+    }
+
+    #[test]
+    fn offset_distance_scroll_driven_animation_updates_on_scroll() {
+        let html = r#"<!doctype html><html><head><style>
+            @keyframes ride { from { offset-distance: 0%; } to { offset-distance: 100%; } }
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            body { height: 700px; background: #ffffff; }
+            #rider {
+                position: fixed; left: 0; top: 0; width: 20px; height: 20px;
+                background: #0000ff;
+                offset-path: path("M 20 50 L 220 50");
+                offset-rotate: 0deg;
+                animation: ride linear both;
+                animation-timeline: scroll(root);
+            }
+        </style></head><body>
+            <div id="rider"></div>
+            <div id="out"></div>
+            <script>
+                const cx = () => {
+                    const b = document.getElementById("rider").getBoundingClientRect();
+                    return Math.round(b.left + b.width / 2);
+                };
+                const x0 = cx();
+                window.scrollTo(0, 200);
+                const x1 = cx();
+                window.scrollTo(0, 400);
+                const x2 = cx();
+                window.scrollTo(0, 200);
+                document.getElementById("out").textContent = [x0, x1, x2].join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "20,120,220");
+        assert_eq!(&pixel_at(&canvas, 120, 50)[..3], &[0, 0, 255]);
+    }
+
+    #[test]
+    fn individual_transforms_compose_translate_rotate_scale_before_transform() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            body { background: #ffffff; }
+            #stage { position: relative; width: 320px; height: 240px; }
+            .b { position: absolute; left: 100px; top: 100px; width: 20px; height: 20px; }
+            #rot_then_tr { rotate: 90deg; transform: translate(40px, 0px); background: #ff0000; }
+            #scale_then_tr { scale: 2; transform: translate(20px, 0px); }
+            #full_chain {
+                translate: 30px 0px;
+                rotate: 90deg;
+                scale: 2;
+                transform: translate(10px, 0px);
+            }
+        </style></head><body>
+            <div id="stage">
+                <div id="rot_then_tr" class="b"></div>
+                <div id="scale_then_tr" class="b"></div>
+                <div id="full_chain" class="b"></div>
+            </div>
+            <div id="out"></div>
+            <script>
+                const c = id => {
+                    const b = document.getElementById(id).getBoundingClientRect();
+                    return [b.left + b.width / 2, b.top + b.height / 2, b.width].map(Math.round).join(",");
+                };
+                document.getElementById("out").textContent = [c("rot_then_tr"), c("scale_then_tr"), c("full_chain")].join("|");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+        // base center (110,110)
+        // rot_then_tr: rotate(90deg) * translate(40,0) shifts center by (0,+40) -> (110,150)
+        // scale_then_tr: scale(2) * translate(20,0) shifts center by (+40,0) -> (150,110), width 40
+        // full_chain: translate(30,0) * rotate(90deg) * scale(2) * translate(10,0) -> (140,130), width 40
+        assert_eq!(
+            text_of(&mut host, "out"),
+            "110,150,20|150,110,40|140,130,40"
+        );
+        assert_eq!(&pixel_at(&canvas, 110, 150)[..3], &[255, 0, 0]);
+        assert_eq!(&pixel_at(&canvas, 150, 110)[..3], &[255, 255, 255]);
+    }
+
+    #[test]
+    fn individual_transforms_respect_transform_origin_percent_scale_and_z_lengths() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            #stage { position: relative; width: 300px; height: 200px; }
+            .b { position: absolute; left: 50px; top: 50px; width: 40px; height: 20px; }
+            #orig0 { transform-origin: 0 0; scale: 150% 50%; }
+            #orig50 { transform-origin: 50% 50%; scale: 150% 50%; }
+            #tz { translate: 10px 20px 30px; }
+            #bad_tz { translate: 10px 20px 50%; }
+        </style></head><body>
+            <div id="stage">
+                <div id="orig0" class="b"></div>
+                <div id="orig50" class="b"></div>
+                <div id="tz" class="b"></div>
+                <div id="bad_tz" class="b"></div>
+            </div>
+            <div id="out"></div>
+            <script>
+                const r = id => {
+                    const b = document.getElementById(id).getBoundingClientRect();
+                    return [b.left, b.top, b.width, b.height].map(Math.round).join(",");
+                };
+                document.getElementById("out").textContent = [r("orig0"), r("orig50"), r("tz"), r("bad_tz")].join("|");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // orig0 stays anchored at (50,50) size 60x10; orig50 centers at (70,60)->(40,55,60,10)
+        // tz shifts to (60,70); bad_tz rejects percentage on z leaving box at (50,50)
+        assert_eq!(
+            text_of(&mut host, "out"),
+            "50,50,60,10|40,55,60,10|60,70,40,20|50,50,40,20"
+        );
+    }
+
+    #[test]
+    fn individual_rotate_axis_ordering_and_3d_slerp_transition() {
+        let mut host = open_host(
+            r#"<!doctype html><html><head><style>
+                * { margin: 0; padding: 0; box-sizing: border-box; }
+                #stage { position: relative; width: 300px; height: 200px; }
+                .b { position: absolute; left: 50px; top: 50px; width: 40px; height: 10px; }
+                #a { rotate: z 90deg; }
+                #b { rotate: 90deg z; }
+                #c { rotate: 0 0 1 90deg; }
+                #slerp {
+                    position: absolute; left: 140px; top: 50px; width: 40px; height: 40px;
+                    rotate: x 0deg;
+                    transition: rotate 200ms linear;
+                }
+                #slerp.go { rotate: y 90deg; }
+            </style></head><body>
+                <div id="stage">
+                    <div id="a" class="b"></div>
+                    <div id="b" class="b"></div>
+                    <div id="c" class="b"></div>
+                    <div id="slerp"></div>
+                </div>
+                <button id="snap">s</button><div id="out"></div><div id="sw"></div>
+                <script>
+                    const sz = id => {
+                        const b = document.getElementById(id).getBoundingClientRect();
+                        return Math.round(b.width) + "x" + Math.round(b.height);
+                    };
+                    document.getElementById("out").textContent = [sz("a"), sz("b"), sz("c")].join("|");
+                    document.getElementById("snap").addEventListener("click", () => {
+                        document.getElementById("sw").textContent = String(
+                            document.getElementById("slerp").getBoundingClientRect().width
+                        );
+                    });
+                </script>
+            </body></html>"#,
+            VIEWPORT,
+        );
+        let _ = render_frame(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "10x40|10x40|10x40");
+
+        set_attr(&mut host, "slerp", "class", "go");
+        host.input(InputEvent::AdvanceTime(1)).unwrap();
+        host.input(InputEvent::AdvanceTime(100)).unwrap();
+        snap(&mut host);
+        // 45deg around y shrinks width 40*cos(45deg) ~= 28.3
+        let w = parse_f32_text(&mut host, "sw");
+        assert!(w > 22.0 && w < 34.0, "3d rotate midpoint width={w}");
+    }
+
+    #[test]
+    fn individual_translate_and_scale_smooth_transitions_from_none() {
+        let mut host = open_host(
+            r#"<!doctype html><html><head><style>
+                * { margin: 0; padding: 0; box-sizing: border-box; }
+                #box {
+                    position: absolute; left: 20px; top: 20px; width: 20px; height: 20px;
+                    transform-origin: 0 0;
+                    translate: none;
+                    scale: none;
+                    transition: translate 200ms linear, scale 200ms linear;
+                }
+                #box.go { translate: 80px 40px; scale: 3 2; }
+            </style></head><body>
+                <div id="box"></div><button id="snap">s</button><div id="out"></div>
+                <script>
+                    document.getElementById("snap").addEventListener("click", () => {
+                        const b = document.getElementById("box").getBoundingClientRect();
+                        document.getElementById("out").textContent = [b.left, b.top, b.width, b.height].map(Math.round).join(",");
+                    });
+                </script>
+            </body></html>"#,
+            VIEWPORT,
+        );
+        snap(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "20,20,20,20");
+        set_attr(&mut host, "box", "class", "go");
+        host.input(InputEvent::AdvanceTime(1)).unwrap();
+        host.input(InputEvent::AdvanceTime(100)).unwrap();
+        snap(&mut host);
+        // halfway: translate=(40,20) -> left=60,top=40; scale=(2,1.5) -> size 40x30
+        assert_eq!(text_of(&mut host, "out"), "60,40,40,30");
+    }
+
+    #[test]
+    fn individual_transforms_and_motion_path_establish_containing_block() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            .wrap { margin: 30px 0 0 40px; width: 120px; height: 40px; }
+            #w_tr { translate: 0px 0px; }
+            #w_rot { rotate: 0deg; }
+            #w_sc { scale: 1; }
+            #w_mp { offset-path: path("M 100 20 L 200 20"); offset-distance: 0%; offset-rotate: 0deg; }
+            .abs { position: absolute; left: 5px; top: 5px; width: 10px; height: 10px; }
+        </style></head><body>
+            <div id="w_tr" class="wrap"><div id="a1" class="abs"></div></div>
+            <div id="w_rot" class="wrap"><div id="a2" class="abs"></div></div>
+            <div id="w_sc" class="wrap"><div id="a3" class="abs"></div></div>
+            <div id="w_mp" class="wrap"><div id="a4" class="abs"></div></div>
+            <div id="out"></div>
+            <script>
+                const rel = (p, c) => {
+                    const pr = document.getElementById(p).getBoundingClientRect();
+                    const cr = document.getElementById(c).getBoundingClientRect();
+                    return Math.round(cr.left - pr.left) + "," + Math.round(cr.top - pr.top);
+                };
+                document.getElementById("out").textContent = [
+                    rel("w_tr", "a1"), rel("w_rot", "a2"), rel("w_sc", "a3"), rel("w_mp", "a4")
+                ].join("|");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "5,5|5,5|5,5|5,5");
+    }
+
+    #[test]
+    fn svg_elements_apply_css_individual_transforms() {
+        let html = r##"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            #r {
+                translate: 60px 20px;
+                scale: 2;
+                transform-origin: 0 0;
+            }
+        </style></head><body>
+            <svg width="200" height="120" viewBox="0 0 200 120">
+                <rect id="r" x="0" y="0" width="20" height="20" fill="#ff0000"/>
+            </svg>
+        </body></html>"##;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+        // rect 0..20 scaled 2x -> 0..40, translated by (60,20) -> 60..100 x 20..60
+        assert_eq!(&pixel_at(&canvas, 10, 10)[..3], &[255, 255, 255]);
+        assert_eq!(&pixel_at(&canvas, 80, 40)[..3], &[255, 0, 0]);
+        assert_eq!(&pixel_at(&canvas, 110, 40)[..3], &[255, 255, 255]);
+    }
+
+    #[test]
+    fn css_supports_individual_transforms_and_motion_path_validation() {
+        let html = r#"<!doctype html><html><body>
+            <div id="out"></div>
+            <script>
+                const checks = [
+                    CSS.supports("translate", "10px 20px 30px"),
+                    CSS.supports("translate", "10px 20px 5%"),
+                    CSS.supports("translate", "auto"),
+                    CSS.supports("rotate", "45deg"),
+                    CSS.supports("rotate", "x 45deg"),
+                    CSS.supports("rotate", "45deg y"),
+                    CSS.supports("rotate", "1 0 0 45deg"),
+                    CSS.supports("rotate", "x y 45deg"),
+                    CSS.supports("scale", "150% 2"),
+                    CSS.supports("offset-path", 'path("M 0 0 L 10 10")'),
+                    CSS.supports("offset-path", "ray(45deg closest-side contain)"),
+                    CSS.supports("offset-path", "ray(45deg invalid)"),
+                    CSS.supports("offset-distance", "50%"),
+                    CSS.supports("offset-rotate", "auto 30deg"),
+                    CSS.supports("offset-rotate", "auto reverse"),
+                    CSS.supports("offset-anchor", "50% 0%"),
+                    CSS.supports("offset-position", "right 10px bottom 5px"),
+                    CSS.supports("offset", 'path("M 0 0 L 50 0") 50% auto / 0% 0%'),
+                    CSS.supports("offset", "50%"),
+                    CSS.supports("offset", "auto 45deg")
+                ];
+                document.getElementById("out").textContent = checks.join(",");
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        assert_eq!(
+            text_of(&mut host, "out"),
+            "true,false,false,true,true,true,true,false,true,true,true,false,true,true,false,true,true,true,true,false"
+        );
+    }
+
+    #[test]
+    fn offset_shorthand_transition_composes_with_individual_translate_and_transform() {
+        let mut host = open_host(
+            r#"<!doctype html><html><head><style>
+                * { margin: 0; padding: 0; box-sizing: border-box; }
+                body { background: #ffffff; }
+                #stage { position: relative; width: 300px; height: 200px; }
+                #mover {
+                    position: absolute; left: 0; top: 0; width: 20px; height: 20px;
+                    background: #cc00cc;
+                    translate: 20px 0px;
+                    offset: path("M 20 60 L 120 60") 0% 0deg;
+                    transform: translate(10px, 0px);
+                    transition: offset-distance 200ms linear;
+                }
+                #mover.go { offset-distance: 100%; }
+            </style></head><body>
+                <div id="stage"><div id="mover"></div></div>
+                <button id="snap">s</button><div id="pos"></div>
+                <script>
+                    document.getElementById("snap").addEventListener("click", () => {
+                        const b = document.getElementById("mover").getBoundingClientRect();
+                        document.getElementById("pos").textContent =
+                            (b.left + b.width / 2).toFixed(1) + "," + (b.top + b.height / 2).toFixed(1);
+                    });
+                </script>
+            </body></html>"#,
+            VIEWPORT,
+        );
+        snap(&mut host);
+        // start: translate(20) + path(20) + transform(10) = 50
+        let (x0, y0) = center_of(&mut host, "pos");
+        assert!(
+            (x0 - 50.0).abs() < 1.0 && (y0 - 60.0).abs() < 1.0,
+            "start=({x0},{y0})"
+        );
+        set_attr(&mut host, "mover", "class", "go");
+        host.input(InputEvent::AdvanceTime(1)).unwrap();
+        host.input(InputEvent::AdvanceTime(100)).unwrap();
+        snap(&mut host);
+        // mid: translate(20) + path(70) + transform(10) = 100
+        let (x1, y1) = center_of(&mut host, "pos");
+        assert!(
+            x1 > 90.0 && x1 < 110.0 && (y1 - 60.0).abs() < 1.0,
+            "mid=({x1},{y1})"
+        );
+        let canvas = render_frame(&mut host);
+        assert_eq!(
+            &pixel_at(&canvas, x1.round() as u32, 60)[..3],
+            &[204, 0, 204]
+        );
+    }
+}
+
+mod css_fragmentation_polish {
+    use super::*;
+
+    fn page_line_count(page: &LayoutDocument) -> usize {
+        let mut ys = Vec::new();
+        let mut stack = vec![&page.root];
+        while let Some(b) = stack.pop() {
+            for run in &b.text {
+                let y = run.y.round() as i32;
+                if !ys.iter().any(|&prev: &i32| (prev - y).abs() <= 2) {
+                    ys.push(y);
+                }
+            }
+            for child in &b.children {
+                stack.push(child);
+            }
+        }
+        ys.len()
+    }
+
+    fn page_has_node(page: &LayoutDocument, target: ceri_engine::NodeId) -> bool {
+        let mut stack = vec![&page.root];
+        while let Some(b) = stack.pop() {
+            if b.node == target {
+                return true;
+            }
+            for child in &b.children {
+                stack.push(child);
+            }
+        }
+        false
+    }
+
+    fn page_box_rect(
+        page: &LayoutDocument,
+        target: ceri_engine::NodeId,
+    ) -> Option<ceri_engine::Rect> {
+        let mut stack = vec![&page.root];
+        while let Some(b) = stack.pop() {
+            if b.node == target {
+                return Some(b.rect);
+            }
+            for child in &b.children {
+                stack.push(child);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn orphans_and_widows_enforce_minimum_lines_in_multicol() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            .mc {
+                width: 220px; column-count: 2; column-gap: 20px;
+                font-size: 16px; line-height: 20px;
+            }
+            #mc_keep p { orphans: 4; widows: 4; }
+            #mc_widow { height: 80px; column-fill: auto; }
+            #mc_widow p { orphans: 2; widows: 2; }
+            #mc_direct { height: 80px; column-fill: auto; orphans: 2; widows: 2; }
+        </style></head><body>
+            <div id="mc_keep" class="mc">
+                <p id="p_keep">one<br>two<br>three<br>four<br>five</p>
+            </div>
+            <div id="mc_widow" class="mc">
+                <p id="p_widow">one<br>two<br>three<br>four<br>five</p>
+            </div>
+            <div id="mc_direct" class="mc">one<br>two<br>three<br>four<br>five</div>
+            <div id="out"></div>
+            <script>
+                const keep = document.getElementById("p_keep").getClientRects();
+                const wid = document.getElementById("p_widow").getClientRects();
+                const hs = Array.from(wid).map(r => Math.round(r.height)).join(",");
+                document.getElementById("out").textContent = keep.length + "|" + wid.length + ":" + hs;
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        // p_keep: 5 lines with orphans=4, widows=4 (4+4>5) stays whole in col 0 (1 rect)
+        // p_widow: 5 lines in 80px col would split 4+1, widows=2 pulls line 4 so col 0 has 3 lines (60px) and col 1 has 2 lines (40px)
+        assert_eq!(text_of(&mut host, "out"), "1|2:60,40");
+    }
+
+    #[test]
+    fn orphans_and_widows_enforce_minimum_lines_in_paged_media() {
+        let doc = Document::parse(
+            r#"<!doctype html><html><body>
+                <div class="section">
+                    <p id="p1">l1<br>l2<br>l3<br>l4<br>l5</p>
+                </div>
+            </body></html>"#,
+        )
+        .expect("doc");
+        // content area height = 80px (4 lines at 20px), inherited widows=2 must pull line 4 to page 2 -> 3 + 2
+        let sheet = Stylesheet::parse(
+            r#"
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            @page { size: 200px 100px; margin: 10px; }
+            .section { font-size: 16px; line-height: 20px; orphans: 2; widows: 2; }
+            "#,
+        )
+        .expect("sheet");
+        let pages = LayoutDocument::paginate(
+            &doc,
+            &sheet,
+            Size {
+                width: 200.0,
+                height: 100.0,
+            },
+        );
+        assert_eq!(pages.len(), 2);
+        assert_eq!(page_line_count(&pages[0]), 3);
+        assert_eq!(page_line_count(&pages[1]), 2);
+
+        // when lead block leaves room for only 1 line (< orphans=2), whole paragraph moves to page 2
+        let doc2 = Document::parse(
+            r#"<!doctype html><html><body>
+                <div id="lead"></div>
+                <p id="p2">a<br>b<br>c<br>d</p>
+            </body></html>"#,
+        )
+        .expect("doc2");
+        let sheet2 = Stylesheet::parse(
+            r#"
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            @page { size: 200px 100px; margin: 10px; }
+            #lead { height: 55px; }
+            #p2 { font-size: 16px; line-height: 20px; orphans: 2; widows: 2; }
+            "#,
+        )
+        .expect("sheet2");
+        let pages2 = LayoutDocument::paginate(
+            &doc2,
+            &sheet2,
+            Size {
+                width: 200.0,
+                height: 100.0,
+            },
+        );
+        assert_eq!(pages2.len(), 2);
+        assert_eq!(page_line_count(&pages2[0]), 0);
+        assert_eq!(page_line_count(&pages2[1]), 4);
+    }
+
+    #[test]
+    fn chained_break_after_and_break_before_avoid_with_orphans() {
+        let doc = Document::parse(
+            r#"<!doctype html><html><body>
+                <div id="lead"></div>
+                <h2 id="h2">Heading</h2>
+                <h3 id="h3">Sub</h3>
+                <p id="body">a<br>b<br>c<br>d</p>
+            </body></html>"#,
+        )
+        .expect("doc");
+        // page content height = 120px; lead=55px leaves 65px. h2(20)+h3(20)+2 orphan lines(40)=80 > 65 -> whole chain moves together
+        let sheet = Stylesheet::parse(
+            r#"
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            @page { size: 220px 140px; margin: 10px; }
+            #lead { height: 55px; }
+            #h2 { height: 20px; break-after: avoid; }
+            #h3 { height: 20px; break-after: avoid; }
+            #body { font-size: 16px; line-height: 20px; orphans: 2; widows: 2; }
+            "#,
+        )
+        .expect("sheet");
+        let pages = LayoutDocument::paginate(
+            &doc,
+            &sheet,
+            Size {
+                width: 220.0,
+                height: 140.0,
+            },
+        );
+        let h2 = doc.find_element_by_id("h2").unwrap();
+        let h3 = doc.find_element_by_id("h3").unwrap();
+        let body = doc.find_element_by_id("body").unwrap();
+        assert_eq!(pages.len(), 2);
+        assert!(!page_has_node(&pages[0], h2) && !page_has_node(&pages[0], h3));
+        assert!(
+            page_has_node(&pages[1], h2)
+                && page_has_node(&pages[1], h3)
+                && page_has_node(&pages[1], body)
+        );
+    }
+
+    #[test]
+    fn break_inside_avoid_page_vs_avoid_column_scoping() {
+        // avoid-page allows splitting across columns, while avoid-column keeps whole in multicol
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            .mc { width: 220px; height: 60px; column-count: 2; column-gap: 20px; column-fill: auto; font-size: 16px; line-height: 20px; }
+            .lead { height: 20px; }
+            #ap { break-inside: avoid-page; orphans: 1; widows: 1; }
+            #ac { break-inside: avoid-column; orphans: 1; widows: 1; }
+        </style></head><body>
+            <div class="mc"><div class="lead"></div><p id="ap">a<br>b<br>c</p></div>
+            <div class="mc"><div class="lead"></div><p id="ac">a<br>b<br>c</p></div>
+            <div id="out"></div>
+            <script>
+                document.getElementById("out").textContent =
+                    document.getElementById("ap").getClientRects().length + "," +
+                    document.getElementById("ac").getClientRects().length;
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "2,1");
+
+        // in paged media, avoid-column still splits across pages while avoid-page stays whole
+        let doc = Document::parse(
+            r#"<!doctype html><html><body>
+                <div class="lead"></div>
+                <p id="ac">a<br>b<br>c</p>
+            </body></html>"#,
+        )
+        .expect("doc");
+        let sheet = Stylesheet::parse(
+            r#"
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            @page { size: 200px 80px; margin: 10px; }
+            .lead { height: 20px; }
+            #ac { font-size: 16px; line-height: 20px; break-inside: avoid-column; orphans: 1; widows: 1; }
+            "#,
+        )
+        .expect("sheet");
+        let pages = LayoutDocument::paginate(
+            &doc,
+            &sheet,
+            Size {
+                width: 200.0,
+                height: 80.0,
+            },
+        );
+        assert_eq!(pages.len(), 2);
+        assert_eq!(page_line_count(&pages[0]), 2);
+        assert_eq!(page_line_count(&pages[1]), 1);
+    }
+
+    #[test]
+    fn flex_row_stays_side_by_side_and_flex_wrap_fragments_by_row() {
+        let doc = Document::parse(
+            r#"<!doctype html><html><body>
+                <div id="row">
+                    <div id="r1" class="cell"></div>
+                    <div id="r2" class="cell"></div>
+                </div>
+                <div id="wrap">
+                    <div id="w1" class="wcell"></div>
+                    <div id="w2" class="wcell"></div>
+                    <div id="w3" class="wcell"></div>
+                    <div id="w4" class="wcell"></div>
+                </div>
+            </body></html>"#,
+        )
+        .expect("doc");
+        let sheet = Stylesheet::parse(
+            r#"
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            @page { size: 220px 110px; margin: 10px; }
+            #row { display: flex; width: 200px; }
+            .cell { width: 100px; height: 30px; }
+            #wrap { display: flex; flex-wrap: wrap; width: 200px; row-gap: 10px; }
+            .wcell { width: 100px; height: 40px; }
+            "#,
+        )
+        .expect("sheet");
+        // content area height = 90px: #row(30) + wrap row 1(40) = 70 fits on page 0; wrap row 2(40) splits to page 1
+        let pages = LayoutDocument::paginate(
+            &doc,
+            &sheet,
+            Size {
+                width: 220.0,
+                height: 110.0,
+            },
+        );
+        assert_eq!(pages.len(), 2);
+        let r1 = page_box_rect(&pages[0], doc.find_element_by_id("r1").unwrap()).unwrap();
+        let r2 = page_box_rect(&pages[0], doc.find_element_by_id("r2").unwrap()).unwrap();
+        assert!(
+            (r1.y - r2.y).abs() < 0.5 && (r2.x - r1.x - 100.0).abs() < 0.5,
+            "r1={r1:?} r2={r2:?}"
+        );
+        let w1 = page_box_rect(&pages[0], doc.find_element_by_id("w1").unwrap()).unwrap();
+        let w2 = page_box_rect(&pages[0], doc.find_element_by_id("w2").unwrap()).unwrap();
+        assert!((w1.y - w2.y).abs() < 0.5 && (w2.x - w1.x - 100.0).abs() < 0.5);
+        let w3 = page_box_rect(&pages[1], doc.find_element_by_id("w3").unwrap()).unwrap();
+        let w4 = page_box_rect(&pages[1], doc.find_element_by_id("w4").unwrap()).unwrap();
+        assert!((w3.y - w4.y).abs() < 0.5 && (w4.x - w3.x - 100.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn grid_multi_row_fragmentation_preserves_columns_and_row_spans() {
+        let doc = Document::parse(
+            r#"<!doctype html><html><body>
+                <div id="grid">
+                    <div id="span" class="item"></div>
+                    <div id="a" class="item"></div>
+                    <div id="b" class="item"></div>
+                    <div id="c" class="item"></div>
+                    <div id="d" class="item"></div>
+                </div>
+            </body></html>"#,
+        )
+        .expect("doc");
+        // 2-col grid: #span covers rows 1..3 (70px total), #c+#d sit in row 3 (35px)
+        // content area height = 90px: rows 1-2 stay atomically on page 0 (70px), row 3 breaks to page 1 preserving 2 columns
+        let sheet = Stylesheet::parse(
+            r#"
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            @page { size: 220px 110px; margin: 10px; }
+            #grid {
+                display: grid; width: 200px;
+                grid-template-columns: 100px 100px;
+                grid-template-rows: 30px 30px 35px;
+                row-gap: 10px;
+            }
+            #span { grid-column: 1; grid-row: 1 / 3; }
+            #a { grid-column: 2; grid-row: 1; }
+            #b { grid-column: 2; grid-row: 2; }
+            #c { grid-column: 1; grid-row: 3; }
+            #d { grid-column: 2; grid-row: 3; }
+            "#,
+        )
+        .expect("sheet");
+        let pages = LayoutDocument::paginate(
+            &doc,
+            &sheet,
+            Size {
+                width: 220.0,
+                height: 110.0,
+            },
+        );
+        assert_eq!(pages.len(), 2);
+        let id = |s| doc.find_element_by_id(s).unwrap();
+        assert!(
+            page_has_node(&pages[0], id("span"))
+                && page_has_node(&pages[0], id("a"))
+                && page_has_node(&pages[0], id("b"))
+        );
+        assert!(!page_has_node(&pages[0], id("c")));
+        let c = page_box_rect(&pages[1], id("c")).unwrap();
+        let d = page_box_rect(&pages[1], id("d")).unwrap();
+        assert!(
+            (c.y - d.y).abs() < 0.5 && (d.x - c.x - 100.0).abs() < 0.5,
+            "c={c:?} d={d:?}"
+        );
+    }
+
+    #[test]
+    fn decorated_container_slicing_strips_internal_borders_across_pages() {
+        let doc = Document::parse(
+            r#"<!doctype html><html><body>
+                <div id="card">
+                    <div class="row" style="background:#00cc00"></div>
+                    <div class="row" style="background:#0000cc"></div>
+                </div>
+            </body></html>"#,
+        )
+        .expect("doc");
+        // content area height = 70px: top border(6)+row1(50)=56 fits on page 0; row2(50)+bottom border(6)=56 moves to page 1
+        let sheet = Stylesheet::parse(
+            r#"
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            @page { size: 200px 90px; margin: 10px; background: #ffffff; }
+            #card { border: 6px solid #ff0000; background: #ffffff; }
+            .row { height: 50px; }
+            "#,
+        )
+        .expect("sheet");
+        let pages = LayoutDocument::paginate(
+            &doc,
+            &sheet,
+            Size {
+                width: 200.0,
+                height: 90.0,
+            },
+        );
+        assert_eq!(pages.len(), 2);
+        let c0 = pages[0].paint();
+        let c1 = pages[1].paint();
+        // page 0 keeps top red border at y=12, strips bottom red border right below row 1 (y=68 is white)
+        assert_eq!(&pixel_at(&c0, 100, 12)[..3], &[255, 0, 0]);
+        assert_eq!(&pixel_at(&c0, 100, 35)[..3], &[0, 204, 0]);
+        assert_eq!(&pixel_at(&c0, 100, 68)[..3], &[255, 255, 255]);
+        // page 1 strips top red border (y=12 is blue row 2) and keeps bottom red border at y=62
+        assert_eq!(&pixel_at(&c1, 100, 12)[..3], &[0, 0, 204]);
+        assert_eq!(&pixel_at(&c1, 100, 62)[..3], &[255, 0, 0]);
+    }
+
+    #[test]
+    fn paged_media_parity_blank_pages_break_combine_and_orphans_supports() {
+        let doc = Document::parse(
+            r#"<!doctype html><html><body>
+                <div id="cover"></div>
+                <div class="outer-avoid"><div id="chap"></div></div>
+            </body></html>"#,
+        )
+        .expect("doc");
+        // inner break-before: right beats outer break-before: avoid via BreakEdge::combine,
+        // inserting a :blank left page (index 1) so #chap lands on right page (index 2)
+        let sheet = Stylesheet::parse(
+            r#"
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            @page { size: 160px 100px; margin: 10px; background: #ffffff; }
+            @page :blank { background: #dddddd; }
+            #cover { height: 30px; background: #ff0000; }
+            .outer-avoid { break-before: avoid; }
+            #chap { height: 30px; background: #00aa00; break-before: right; }
+            "#,
+        )
+        .expect("sheet");
+        let pages = LayoutDocument::paginate(
+            &doc,
+            &sheet,
+            Size {
+                width: 160.0,
+                height: 100.0,
+            },
+        );
+        assert_eq!(pages.len(), 3);
+        let c1 = pages[1].paint();
+        let c2 = pages[2].paint();
+        assert_eq!(&pixel_at(&c1, 40, 40)[..3], &[221, 221, 221]);
+        assert_eq!(&pixel_at(&c2, 40, 20)[..3], &[0, 170, 0]);
+
+        let mut host = open_host(
+            r#"<!doctype html><html><body><div id="out"></div><script>
+                document.getElementById("out").textContent = [
+                    CSS.supports("orphans", "3"),
+                    CSS.supports("widows", "4"),
+                    CSS.supports("orphans", "0"),
+                    CSS.supports("widows", "-2"),
+                    CSS.supports("orphans", "1.5")
+                ].join(",");
+            </script></body></html>"#,
+            VIEWPORT,
+        );
+        let _ = render_frame(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "true,true,false,false,false");
+    }
+}
+
+mod css_scope_and_nesting_polish {
+    use super::*;
+
+    #[test]
+    fn scope_limit_colon_scope_excludes_root_vs_descendant_donut_reentry() {
+        assert_script_pass(
+            r#"<style>
+                @scope (.card) to (:scope.disabled) {
+                    :scope { padding-left: 20px; }
+                    p { color: rgb(0, 128, 0); }
+                }
+                @scope (.panel) to (.panel) {
+                    .tag { padding-top: 16px; }
+                }
+            </style>
+            <div id="active" class="card"><p id="p_ok">ok</p></div>
+            <div id="blocked" class="card disabled"><p id="p_no">no</p></div>
+            <div class="panel">
+                <span id="outer_tag" class="tag">o</span>
+                <div class="panel"><span id="inner_tag" class="tag">i</span></div>
+            </div>
+            <p id="out"></p>
+            <script>
+                const a = getComputedStyle(document.getElementById("active")).paddingLeft;
+                const b = getComputedStyle(document.getElementById("blocked")).paddingLeft;
+                const pOk = getComputedStyle(document.getElementById("p_ok")).color;
+                const pNo = getComputedStyle(document.getElementById("p_no")).color;
+                const oTag = getComputedStyle(document.getElementById("outer_tag")).paddingTop;
+                const iTag = getComputedStyle(document.getElementById("inner_tag")).paddingTop;
+                // nested .panel creates a fresh scope root, so inner_tag matches inside its own .panel scope
+                const ok = a === "20px" && b === "0px"
+                    && pOk === "rgb(0, 128, 0)" && pNo === "rgb(0, 0, 0)"
+                    && oTag === "16px" && iTag === "16px";
+                document.getElementById("out").textContent = ok ? "PASS" : `${a}|${b}|${pOk}|${pNo}|${oTag}|${iTag}`;
+            </script>"#,
+        );
+    }
+
+    #[test]
+    fn scope_proximity_tie_breaking_specificity_layers_and_important() {
+        assert_script_pass(
+            r#"<style>
+                @layer low, high;
+                /* inner scope written before outer scope still wins via proximity */
+                @scope (.inner) { p { color: rgb(0, 128, 0); } }
+                @scope (.outer) { p { color: rgb(255, 0, 0); } }
+                /* higher specificity beats closer proximity */
+                @scope (.outer) { p.hi { padding-left: 30px; } }
+                @scope (.inner) { p { padding-left: 10px; } }
+                /* higher cascade layer beats closer proximity; !important reverses layers */
+                @layer high {
+                    @scope (.outer) { p { padding-top: 24px; margin-left: 40px !important; } }
+                }
+                @layer low {
+                    @scope (.inner) { p { padding-top: 8px; margin-left: 12px !important; } }
+                }
+            </style>
+            <div class="outer"><div class="inner"><p id="t" class="hi">x</p></div></div>
+            <p id="out"></p>
+            <script>
+                const cs = getComputedStyle(document.getElementById("t"));
+                const ok = cs.color === "rgb(0, 128, 0)"
+                    && cs.paddingLeft === "30px"
+                    && cs.paddingTop === "24px"
+                    && cs.marginLeft === "12px";
+                document.getElementById("out").textContent = ok ? "PASS" : JSON.stringify({
+                    c: cs.color, pl: cs.paddingLeft, pt: cs.paddingTop, ml: cs.marginLeft
+                });
+            </script>"#,
+        );
+    }
+
+    #[test]
+    fn scope_with_nested_media_supports_and_container_conditional_rules() {
+        assert_script_pass(
+            r#"<style>
+                #box { container-type: inline-size; width: 240px; }
+                @scope (.card) to (.stop) {
+                    @media (min-width: 100px) {
+                        padding-left: 14px;
+                        > p { color: rgb(0, 0, 255); }
+                    }
+                    @supports (display: grid) {
+                        & .badge { padding-top: 18px; }
+                    }
+                    @container (min-width: 200px) {
+                        .badge { margin-left: 22px; }
+                    }
+                }
+            </style>
+            <div id="box">
+                <div id="c" class="card">
+                    <p id="p">hi</p>
+                    <span id="b" class="badge">ok</span>
+                    <div class="stop"><span id="s" class="badge">no</span></div>
+                </div>
+            </div>
+            <p id="out"></p>
+            <script>
+                const c = getComputedStyle(document.getElementById("c"));
+                const p = getComputedStyle(document.getElementById("p"));
+                const b = getComputedStyle(document.getElementById("b"));
+                const s = getComputedStyle(document.getElementById("s"));
+                const ok = c.paddingLeft === "14px"
+                    && p.color === "rgb(0, 0, 255)"
+                    && b.paddingTop === "18px"
+                    && b.marginLeft === "22px"
+                    && s.paddingTop === "0px"
+                    && s.marginLeft === "0px";
+                document.getElementById("out").textContent = ok ? "PASS" : JSON.stringify({
+                    c: c.paddingLeft, p: p.color, b: [b.paddingTop, b.marginLeft], s: [s.paddingTop, s.marginLeft]
+                });
+            </script>"#,
+        );
+    }
+
+    #[test]
+    fn scope_nested_inside_style_rule_and_nested_scope_inside_scope() {
+        assert_script_pass(
+            r#"<style>
+                .outer {
+                    @scope (.inner) to (.hole) {
+                        p { color: rgb(0, 128, 0); }
+                    }
+                    @scope (&) to (.stop) {
+                        > span { padding-left: 16px; }
+                    }
+                }
+                @scope (.a) {
+                    @scope (.b) to (.cut) {
+                        em { padding-top: 12px; }
+                    }
+                }
+            </style>
+            <div class="outer">
+                <span id="s_in">s</span>
+                <div class="inner"><p id="p_in">in</p><div class="hole"><p id="p_hole">out</p></div></div>
+                <div class="stop"><span id="s_out">no</span></div>
+            </div>
+            <div class="inner"><p id="p_outside">no</p></div>
+            <div class="a"><div class="b"><em id="e_in">yes</em><div class="cut"><em id="e_cut">no</em></div></div></div>
+            <div class="b"><em id="e_out">no</em></div>
+            <p id="out"></p>
+            <script>
+                const g = (id, prop) => getComputedStyle(document.getElementById(id))[prop];
+                const ok = g("p_in", "color") === "rgb(0, 128, 0)"
+                    && g("p_hole", "color") === "rgb(0, 0, 0)"
+                    && g("p_outside", "color") === "rgb(0, 0, 0)"
+                    && g("s_in", "paddingLeft") === "16px"
+                    && g("s_out", "paddingLeft") === "0px"
+                    && g("e_in", "paddingTop") === "12px"
+                    && g("e_cut", "paddingTop") === "0px"
+                    && g("e_out", "paddingTop") === "0px";
+                document.getElementById("out").textContent = ok ? "PASS" : [
+                    g("p_in", "color"), g("p_hole", "color"), g("p_outside", "color"),
+                    g("s_in", "paddingLeft"), g("s_out", "paddingLeft"),
+                    g("e_in", "paddingTop"), g("e_cut", "paddingTop"), g("e_out", "paddingTop")
+                ].join("|");
+            </script>"#,
+        );
+    }
+
+    #[test]
+    fn css_nesting_interleaved_declarations_preserve_source_order() {
+        assert_script_pass(
+            r#"<style>
+                .card {
+                    color: rgb(255, 0, 0);
+                    @media (min-width: 1px) {
+                        color: rgb(0, 0, 255);
+                        padding-left: 10px;
+                    }
+                    color: rgb(0, 128, 0);
+                }
+                @scope (.box) {
+                    padding-top: 5px;
+                    :where(:scope) { padding-top: 15px; margin-left: 8px; }
+                    padding-top: 25px;
+                }
+            </style>
+            <div id="c" class="card">x</div>
+            <div id="b" class="box">y</div>
+            <p id="out"></p>
+            <script>
+                const c = getComputedStyle(document.getElementById("c"));
+                const b = getComputedStyle(document.getElementById("b"));
+                const ok = c.color === "rgb(0, 128, 0)"
+                    && c.paddingLeft === "10px"
+                    && b.paddingTop === "25px"
+                    && b.marginLeft === "8px";
+                document.getElementById("out").textContent = ok ? "PASS" : JSON.stringify({
+                    c: [c.color, c.paddingLeft], b: [b.paddingTop, b.marginLeft]
+                });
+            </script>"#,
+        );
+    }
+
+    #[test]
+    fn css_nesting_ampersand_compounds_doubled_specificity_and_combinators() {
+        assert_script_pass(
+            r#"<style>
+                .item {
+                    div& { padding-left: 14px; }
+                    && { color: rgb(0, 128, 0); }
+                    & + & { padding-top: 18px; }
+                    &:not(.skip) { margin-left: 12px; }
+                }
+                .item.hi { color: rgb(255, 0, 0); }
+                .box {
+                    :has(> &) { padding-right: 20px; }
+                }
+            </style>
+            <div id="host"><div id="i1" class="item hi">1</div><div id="i2" class="item skip">2</div><div class="box"></div></div>
+            <p id="out"></p>
+            <script>
+                const i1 = getComputedStyle(document.getElementById("i1"));
+                const i2 = getComputedStyle(document.getElementById("i2"));
+                const host = getComputedStyle(document.getElementById("host"));
+                // && has specificity (0,2,0) equal to .item.hi; .item.hi appears later so red wins on color,
+                // while div& (0,1,1), & + &, :not(.skip), and :has(> &) all match cleanly
+                const ok = i1.paddingLeft === "14px"
+                    && i1.color === "rgb(255, 0, 0)"
+                    && i1.marginLeft === "12px"
+                    && i2.paddingTop === "18px"
+                    && i2.marginLeft === "0px"
+                    && host.paddingRight === "20px";
+                document.getElementById("out").textContent = ok ? "PASS" : JSON.stringify({
+                    i1: [i1.paddingLeft, i1.color, i1.marginLeft],
+                    i2: [i2.paddingTop, i2.marginLeft],
+                    host: host.paddingRight
+                });
+            </script>"#,
+        );
+    }
+
+    #[test]
+    fn css_nesting_top_level_ampersand_and_invalid_type_after_ampersand() {
+        assert_script_pass(
+            r#"<style>
+                & { padding-left: 15px; }
+                .box {
+                    padding-top: 10px;
+                    &div { padding-top: 99px; }
+                    div& { margin-left: 24px; }
+                }
+            </style>
+            <div id="b" class="box">x</div>
+            <p id="out"></p>
+            <script>
+                const root = getComputedStyle(document.documentElement);
+                const b = getComputedStyle(document.getElementById("b"));
+                const ok = root.paddingLeft === "15px"
+                    && b.paddingTop === "10px"
+                    && b.marginLeft === "24px";
+                document.getElementById("out").textContent = ok ? "PASS" : `${root.paddingLeft}|${b.paddingTop}|${b.marginLeft}`;
+            </script>"#,
+        );
+    }
+
+    #[test]
+    fn css_nesting_forgiving_is_drops_pseudo_elements_from_parent_list() {
+        assert_script_pass(
+            r#"<style>
+                .good, .ignored::before {
+                    & .child { padding-left: 28px; color: rgb(0, 128, 0); }
+                }
+            </style>
+            <div class="good"><span id="c" class="child">ok</span></div>
+            <p id="out"></p>
+            <script>
+                const cs = getComputedStyle(document.getElementById("c"));
+                const ok = cs.paddingLeft === "28px" && cs.color === "rgb(0, 128, 0)";
+                document.getElementById("out").textContent = ok ? "PASS" : `${cs.paddingLeft}|${cs.color}`;
+            </script>"#,
+        );
+    }
+}
