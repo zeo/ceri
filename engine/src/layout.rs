@@ -22697,7 +22697,7 @@ impl BidiBuilder {
                     (start..end)
                         .rev()
                         .find(|&idx| self.is_content[idx])
-                        .or_else(|| (end > start).then_some(end - 1))
+                        .or_else(|| (end > start).then(|| end - 1))
                         .map_or(base, |idx| levels[idx])
                 }
             };

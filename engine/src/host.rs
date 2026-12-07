@@ -635,6 +635,17 @@ pub enum EngineWorkerEvent {
         request_id: u64,
         failure: Option<NavigationFailure>,
     },
+    Evaluated {
+        id: u64,
+        result: Result<String, String>,
+    },
+    NavigationChanged {
+        url: String,
+        title: Option<String>,
+        can_back: bool,
+        can_forward: bool,
+        scroll: (f32, f32),
+    },
     // a live worker's page changed on its own and has a new frame to render
     Invalidated,
     // a live worker's own clock failed
@@ -645,6 +656,26 @@ pub(crate) enum EngineWorkerCommand {
     Navigate {
         request_id: u64,
         url: String,
+    },
+    GoBack {
+        request_id: u64,
+    },
+    GoForward {
+        request_id: u64,
+    },
+    Reload {
+        request_id: u64,
+    },
+    SetUserCss {
+        css: Option<String>,
+    },
+    Evaluate {
+        request_id: u64,
+        source: String,
+    },
+    SetScroll {
+        x: f32,
+        y: f32,
     },
     Input {
         request_id: u64,
@@ -843,6 +874,45 @@ impl EngineWorker {
         Ok(request_id)
     }
 
+    pub fn go_back(&mut self) -> Result<u64, String> {
+        let request_id = self.next_request();
+        self.queue(EngineWorkerCommand::GoBack { request_id })?;
+        Ok(request_id)
+    }
+
+    pub fn go_forward(&mut self) -> Result<u64, String> {
+        let request_id = self.next_request();
+        self.queue(EngineWorkerCommand::GoForward { request_id })?;
+        Ok(request_id)
+    }
+
+    pub fn reload(&mut self) -> Result<u64, String> {
+        let request_id = self.next_request();
+        self.queue(EngineWorkerCommand::Reload { request_id })?;
+        Ok(request_id)
+    }
+
+    pub fn set_user_css(&mut self, css: Option<String>) -> Result<u64, String> {
+        let request_id = self.next_request();
+        self.queue(EngineWorkerCommand::SetUserCss { css })?;
+        Ok(request_id)
+    }
+
+    pub fn evaluate(&mut self, source: impl Into<String>) -> Result<u64, String> {
+        let request_id = self.next_request();
+        self.queue(EngineWorkerCommand::Evaluate {
+            request_id,
+            source: source.into(),
+        })?;
+        Ok(request_id)
+    }
+
+    pub fn set_scroll(&mut self, x: f32, y: f32) -> Result<u64, String> {
+        let request_id = self.next_request();
+        self.queue(EngineWorkerCommand::SetScroll { x, y })?;
+        Ok(request_id)
+    }
+
     pub fn input(&mut self, event: InputEvent) -> Result<u64, String> {
         let request_id = self.next_request();
         self.queue(EngineWorkerCommand::Input { request_id, event })?;
@@ -921,20 +991,71 @@ fn normalize_scale(scale: f32) -> f32 {
     }
 }
 
+struct NavTracker {
+    url: String,
+    title: Option<String>,
+    can_back: bool,
+    can_forward: bool,
+}
+
+impl NavTracker {
+    fn capture(host: &EngineHost) -> Self {
+        Self {
+            url: host.browser.current_url_string().unwrap_or_default(),
+            title: host.browser.title(),
+            can_back: host.browser.can_go_back(),
+            can_forward: host.browser.can_go_forward(),
+        }
+    }
+
+    fn changed(&mut self, host: &EngineHost, force: bool) -> Option<EngineWorkerEvent> {
+        let next = Self::capture(host);
+        let differs = next.url != self.url
+            || next.title != self.title
+            || next.can_back != self.can_back
+            || next.can_forward != self.can_forward;
+        if !force && !differs {
+            return None;
+        }
+        *self = next;
+        Some(EngineWorkerEvent::NavigationChanged {
+            url: self.url.clone(),
+            title: self.title.clone(),
+            can_back: self.can_back,
+            can_forward: self.can_forward,
+            scroll: host.browser.document_scroll_offset(),
+        })
+    }
+}
+
 fn run_engine_worker(
     mut host: EngineHost,
     commands: Receiver<EngineWorkerCommand>,
     events: Sender<EngineWorkerEvent>,
     accessibility: Arc<a11y::SharedAccessibility>,
 ) {
+    let mut nav = NavTracker::capture(&host);
     while let Ok(command) = commands.recv() {
         if matches!(command, EngineWorkerCommand::Shutdown) {
             break;
         }
-        let Some(event) = answer(&mut host, command, &accessibility) else {
-            continue;
-        };
-        if events.send(event).is_err() {
+        let is_nav_cmd = matches!(
+            command,
+            EngineWorkerCommand::GoBack { .. }
+                | EngineWorkerCommand::GoForward { .. }
+                | EngineWorkerCommand::Reload { .. }
+        ) || (host.browser.is_web_mode()
+            && matches!(command, EngineWorkerCommand::Navigate { .. }));
+        let event = answer(&mut host, command, &accessibility);
+        if let Some(event) = event
+            && events.send(event).is_err()
+        {
+            break;
+        }
+        if (host.browser.is_web_mode() || is_nav_cmd)
+            && let Some(nav_event) = nav.changed(&host, is_nav_cmd)
+            && events.send(nav_event).is_err()
+        {
             break;
         }
     }
@@ -977,6 +1098,7 @@ fn run_live_engine_worker(
     let mut fine_timer = false;
     // whether a frame has been made since the page last rested
     let mut reserved = false;
+    let mut nav = NavTracker::capture(&host);
     // longer than the second a live readout or a clock waits between its frames
     const REST_AFTER: Duration = Duration::from_secs(5);
     loop {
@@ -1077,6 +1199,15 @@ fn run_live_engine_worker(
             }
         };
         let started = Instant::now();
+        let is_nav_cmd = matches!(
+            command,
+            Some(
+                EngineWorkerCommand::Navigate { .. }
+                    | EngineWorkerCommand::GoBack { .. }
+                    | EngineWorkerCommand::GoForward { .. }
+                    | EngineWorkerCommand::Reload { .. }
+            )
+        );
         let event = match command {
             Some(EngineWorkerCommand::Shutdown) => break,
             Some(command) => answer(&mut host, command, &accessibility),
@@ -1116,6 +1247,11 @@ fn run_live_engine_worker(
             if !send(event) {
                 break;
             }
+        }
+        if let Some(nav_event) = nav.changed(&host, is_nav_cmd)
+            && !send(nav_event)
+        {
+            break;
         }
         if host.is_dirty() && !announced && last_frame.is_none_or(|at| at.elapsed() >= frame) {
             announced = true;
@@ -1315,6 +1451,30 @@ fn answer(
             request_id,
             result: host.navigate(&url),
         },
+        EngineWorkerCommand::GoBack { request_id } => EngineWorkerEvent::Navigated {
+            request_id,
+            result: host.go_status(-1),
+        },
+        EngineWorkerCommand::GoForward { request_id } => EngineWorkerEvent::Navigated {
+            request_id,
+            result: host.go_status(1),
+        },
+        EngineWorkerCommand::Reload { request_id } => EngineWorkerEvent::Navigated {
+            request_id,
+            result: host.reload(),
+        },
+        EngineWorkerCommand::SetUserCss { css } => {
+            host.set_user_css(css);
+            return None;
+        }
+        EngineWorkerCommand::Evaluate { request_id, source } => EngineWorkerEvent::Evaluated {
+            id: request_id,
+            result: host.evaluate(&source),
+        },
+        EngineWorkerCommand::SetScroll { x, y } => {
+            host.set_scroll(x, y);
+            return None;
+        }
         EngineWorkerCommand::Input { request_id, event } => EngineWorkerEvent::Input {
             request_id,
             result: host.input(event),
@@ -1506,6 +1666,46 @@ impl EngineHost {
 
     pub fn forward(&mut self) -> Result<bool, NavigationError> {
         self.go(1)
+    }
+
+    fn go_status(&mut self, delta: isize) -> Result<NavigationStatus, NavigationError> {
+        let _ = self.go(delta)?;
+        Ok(self
+            .browser
+            .last_navigation_failure()
+            .map_or(NavigationStatus::Loaded, |failure| {
+                NavigationStatus::ErrorPage {
+                    status: failure.status,
+                }
+            }))
+    }
+
+    pub fn reload(&mut self) -> Result<NavigationStatus, NavigationError> {
+        self.smooth_scroll = None;
+        self.active_touches.clear();
+        self.touch_tap_start = None;
+        self.touch_prevented = false;
+        let status = self.browser.reload()?;
+        self.browser.sample_transitions(self.viewport)?;
+        self.dirty = true;
+        Ok(status)
+    }
+
+    pub fn set_user_css(&mut self, css: Option<String>) {
+        self.browser.set_user_stylesheet(css);
+        self.dirty = true;
+    }
+
+    pub fn evaluate(&mut self, source: &str) -> Result<String, String> {
+        let result = self.browser.evaluate_script(source);
+        self.dirty = true;
+        result
+    }
+
+    pub fn set_scroll(&mut self, x: f32, y: f32) {
+        self.smooth_scroll = None;
+        self.browser.set_document_scroll_offset(x, y);
+        self.dirty = true;
     }
 
     fn count_press(&mut self, x: f32, y: f32) -> u32 {
@@ -5787,5 +5987,119 @@ mod tests {
         assert!(px(&doc.pages[1], 50, 30)[2] >= 210);
         // print media guard dropped cleanly
         assert!(!crate::css::is_print_media());
+    }
+
+    #[test]
+    fn worker_web_mode_supports_history_evaluate_user_css_and_scroll() {
+        struct WebPages;
+        impl ResourceProvider for WebPages {
+            fn provide(&self, url: &AppUrl) -> Result<Option<Resource>, NavigationError> {
+                let html = match url.path() {
+                    "/one" => {
+                        "<title>One</title><style>body{margin:0;background:#ffffff}</style><div style='height:400px'>1</div>"
+                    }
+                    "/two" => {
+                        "<title>Two</title><style>body{margin:0;background:#eeeeee}</style><div style='height:400px'>2</div>"
+                    }
+                    _ => "<title>Other</title>",
+                };
+                Ok(Some(Resource::new("text/html", html.as_bytes().to_vec())))
+            }
+        }
+
+        let (wake_tx, _wake_rx) = mpsc::channel();
+        let notify = Arc::new(move || {
+            let _ = wake_tx.send(());
+        });
+        let mut worker = EngineWorker::spawn_live(
+            Size {
+                width: 120.0,
+                height: 100.0,
+            },
+            || {
+                Ok(
+                    Browser::with_resource_provider(ResourceBundle::default(), Rc::new(WebPages))
+                        .with_web_mode(true)
+                        .with_see_through(true),
+                )
+            },
+            notify,
+        )
+        .expect("worker spawns");
+
+        let wait_nav = |worker: &EngineWorker, expected_url: &str| loop {
+            match worker.wait().expect("event") {
+                EngineWorkerEvent::NavigationChanged {
+                    url,
+                    title,
+                    can_back,
+                    can_forward,
+                    scroll,
+                } => {
+                    assert_eq!(url, expected_url);
+                    return (title, can_back, can_forward, scroll);
+                }
+                _ => continue,
+            }
+        };
+
+        worker.navigate("https://site.test/one").expect("nav 1");
+        let (title1, back1, fwd1, _) = wait_nav(&worker, "https://site.test/one");
+        assert_eq!(title1.as_deref(), Some("One"));
+        assert!(!back1);
+        assert!(!fwd1);
+
+        worker.navigate("https://site.test/two").expect("nav 2");
+        let (title2, back2, fwd2, _) = wait_nav(&worker, "https://site.test/two");
+        assert_eq!(title2.as_deref(), Some("Two"));
+        assert!(back2);
+        assert!(!fwd2);
+
+        worker.go_back().expect("back");
+        let (title_b, back_b, fwd_b, _) = wait_nav(&worker, "https://site.test/one");
+        assert_eq!(title_b.as_deref(), Some("One"));
+        assert!(!back_b);
+        assert!(fwd_b);
+
+        worker.go_forward().expect("forward");
+        let (title_f, back_f, fwd_f, _) = wait_nav(&worker, "https://site.test/two");
+        assert_eq!(title_f.as_deref(), Some("Two"));
+        assert!(back_f);
+        assert!(!fwd_f);
+
+        worker.reload().expect("reload");
+        let (title_r, _, _, _) = wait_nav(&worker, "https://site.test/two");
+        assert_eq!(title_r.as_deref(), Some("Two"));
+
+        let eval_id = worker.evaluate("10 + 32").expect("eval");
+        loop {
+            match worker.wait().expect("eval event") {
+                EngineWorkerEvent::Evaluated { id, result } => {
+                    assert_eq!(id, eval_id);
+                    assert_eq!(result, Ok("42".to_string()));
+                    break;
+                }
+                _ => continue,
+            }
+        }
+
+        worker
+            .set_user_css(Some("body { background: #112233 !important; }".to_string()))
+            .expect("user css");
+        worker.set_scroll(0.0, 50.0).expect("set scroll");
+        worker.render().expect("render");
+        loop {
+            if let EngineWorkerEvent::Frame {
+                result: Ok(Some(frame)),
+                ..
+            } = worker.wait().expect("frame")
+            {
+                let stride = frame.canvas.width() as usize;
+                let px = &frame.canvas.rgba_pixels()[(5 * stride + 5) * 4..][..4];
+                assert_eq!(px, &[17, 34, 51, 255]);
+                break;
+            }
+        }
+        worker.shutdown();
     }
 }

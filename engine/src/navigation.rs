@@ -56,6 +56,7 @@ pub const FILES_ORIGIN: &str = "https://files.ceri.invalid";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppUrl {
     files: bool,
+    custom_origin: Option<String>,
     path: String,
     query: String,
     fragment: String,
@@ -98,21 +99,72 @@ impl AppUrl {
 
         Ok(Self {
             files,
+            custom_origin: None,
             path: decode_path(raw_path, files)?,
             query: query.to_string(),
             fragment: fragment.to_string(),
         })
     }
 
-    pub fn origin(&self) -> &'static str {
-        match self.files {
-            true => FILES_ORIGIN,
-            false => APP_ORIGIN,
+    pub fn parse_web(input: &str) -> Result<Self, NavigationError> {
+        let trimmed = input.trim();
+        let parsed = crate::weburl::Url::parse(trimmed, None)
+            .ok_or_else(|| NavigationError::InvalidUrl(input.to_string()))?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(NavigationError::InsecureScheme);
+        }
+        if parsed.hostname().is_empty() {
+            return Err(NavigationError::InvalidUrl(input.to_string()));
+        }
+        let origin = parsed.origin();
+        let raw_path = parsed.pathname();
+        let decoded =
+            String::from_utf8_lossy(&crate::weburl::percent_decode(&raw_path)).into_owned();
+        let path = if decoded.is_empty() {
+            "/".to_string()
+        } else {
+            decoded
+        };
+        let query = parsed.query().unwrap_or_default().to_string();
+        let fragment = parsed
+            .hash()
+            .strip_prefix('#')
+            .unwrap_or_default()
+            .to_string();
+        Ok(Self {
+            files: false,
+            custom_origin: Some(origin),
+            path,
+            query,
+            fragment,
+        })
+    }
+
+    pub fn origin(&self) -> &str {
+        match &self.custom_origin {
+            Some(origin) => origin.as_str(),
+            None => match self.files {
+                true => FILES_ORIGIN,
+                false => APP_ORIGIN,
+            },
         }
     }
 
-    pub fn host(&self) -> &'static str {
-        host_of(self.origin())
+    pub fn scheme(&self) -> &str {
+        match &self.custom_origin {
+            Some(origin) => origin.split("://").next().unwrap_or("https"),
+            None => "https",
+        }
+    }
+
+    pub fn host(&self) -> &str {
+        self.origin()
+            .split_once("://")
+            .map_or(self.origin(), |(_, host)| host)
+    }
+
+    pub(crate) fn is_custom_origin(&self) -> bool {
+        self.custom_origin.is_some()
     }
 
     pub fn is_files(&self) -> bool {
@@ -138,6 +190,7 @@ impl AppUrl {
     ) -> Self {
         Self {
             files: self.files,
+            custom_origin: self.custom_origin.clone(),
             path: self.path.clone(),
             query: query.into(),
             fragment: fragment.into(),
@@ -146,10 +199,30 @@ impl AppUrl {
 
     pub fn with_path(&self, path: &str) -> Result<Self, NavigationError> {
         let path = if path.is_empty() { "/" } else { path };
-        Self::parse(&format!("{}{path}", self.origin()))
+        if self.custom_origin.is_some() {
+            Self::parse_web(&format!("{}{path}", self.origin()))
+        } else {
+            Self::parse(&format!("{}{path}", self.origin()))
+        }
     }
 
     pub fn resolve(&self, reference: &str) -> Result<Self, NavigationError> {
+        if self.custom_origin.is_some() {
+            let trimmed = reference.trim();
+            if trimmed.starts_with("//") {
+                let candidate = format!("{}:{trimmed}", self.scheme());
+                return Self::parse_web(&candidate);
+            }
+            if has_http_scheme_prefix(trimmed) {
+                return Self::parse_web(trimmed);
+            }
+            let base_str = self.to_string();
+            let base_web = crate::weburl::Url::parse(&base_str, None)
+                .ok_or_else(|| NavigationError::InvalidUrl(base_str))?;
+            let resolved = crate::weburl::Url::parse(trimmed, Some(&base_web))
+                .ok_or_else(|| NavigationError::InvalidUrl(reference.to_string()))?;
+            return Self::parse_web(&resolved.to_string());
+        }
         if reference.contains("://") {
             return Self::parse(reference);
         }
@@ -181,6 +254,7 @@ impl AppUrl {
         };
         Ok(Self {
             files: self.files,
+            custom_origin: None,
             path: resolve_reference_path(&path, self.files)?,
             query: if query_present {
                 query.to_string()
@@ -192,6 +266,15 @@ impl AppUrl {
             fragment: fragment.to_string(),
         })
     }
+}
+
+fn has_http_scheme_prefix(input: &str) -> bool {
+    let lower_matches = |prefix: &str| {
+        input
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    };
+    lower_matches("http://") || lower_matches("https://")
 }
 
 impl fmt::Display for AppUrl {
@@ -734,15 +817,19 @@ impl ResourceBundle {
 
     // the bundle holds the app's own files; granted files come from the provider
     pub fn resource_at(&self, url: &AppUrl) -> Option<&Resource> {
-        match url.is_files() {
-            true => None,
-            false => self.resource(url.path()),
+        if url.is_files() || url.is_custom_origin() {
+            None
+        } else {
+            self.resource(url.path())
         }
     }
 
     fn load(&self, url: &AppUrl) -> Result<Resource, NavigationError> {
         if url.is_files() {
             return Err(NavigationError::WrongOrigin);
+        }
+        if url.is_custom_origin() {
+            return Err(NavigationError::ResourceNotFound(url.path().to_string()));
         }
         if let Some(resource) = self.resources.get(url.path()) {
             return Ok(resource.clone());
@@ -1006,6 +1093,8 @@ struct Page {
     // the parsed stylesheet, shared with the runtime so script can lay out the document to
     // measure it
     layout_inputs: Rc<RefCell<LayoutInputs>>,
+    // tracks the base stylesheet identity and user css last merged into layout_inputs
+    applied_user_stylesheet: RefCell<Option<(SheetIdentity, Option<String>)>>,
     // the page clock time the last layout's animations next change what they show
     animation_wake: Cell<Option<u64>>,
     // the animated images of the document, each playing from when it was first decoded
@@ -1053,6 +1142,8 @@ pub struct Browser {
     display: Option<((f32, f32), [f32; 4])>,
     // the window shows the desktop wherever the page paints nothing
     see_through: bool,
+    web_mode: bool,
+    user_stylesheet: Option<String>,
     last_navigation_failure: Option<NavigationFailure>,
     page: Option<Page>,
     current_url: Option<AppUrl>,
@@ -1065,6 +1156,9 @@ pub struct Browser {
     inspection: inspector::Inspection,
     local_storage: StorageHandle,
     session_storage: StorageHandle,
+    storage_directory: Option<PathBuf>,
+    web_local_storages: RefCell<BTreeMap<String, StorageHandle>>,
+    web_session_storages: RefCell<BTreeMap<String, StorageHandle>>,
     hovered_node: Option<NodeId>,
     // the scrollbar thumb under the pointer, which ::-webkit-scrollbar-thumb:hover matches
     hovered_thumb: Option<NodeId>,
@@ -1345,6 +1439,37 @@ impl Drop for Browser {
 }
 
 impl Browser {
+    fn storage_for_origin(&self, origin: &str) -> (StorageHandle, StorageHandle) {
+        if !self.web_mode {
+            return (self.local_storage.clone(), self.session_storage.clone());
+        }
+        let local = {
+            let mut locals = self.web_local_storages.borrow_mut();
+            locals
+                .entry(origin.to_string())
+                .or_insert_with(|| {
+                    let data = match &self.storage_directory {
+                        Some(root) => {
+                            let dir = root.join("origins").join(origin_storage_key(origin));
+                            StorageData::load_from_directory(&dir)
+                                .unwrap_or_else(|_| StorageData::new())
+                        }
+                        None => StorageData::new(),
+                    };
+                    Rc::new(RefCell::new(data))
+                })
+                .clone()
+        };
+        let session = {
+            let mut sessions = self.web_session_storages.borrow_mut();
+            sessions
+                .entry(origin.to_string())
+                .or_insert_with(|| Rc::new(RefCell::new(StorageData::new())))
+                .clone()
+        };
+        (local, session)
+    }
+
     // keeps by-value ScriptRuntime construction out of navigate_request's debug stack frame
     #[cfg_attr(debug_assertions, inline(never))]
     fn alloc_page_runtime(
@@ -1352,15 +1477,18 @@ impl Browser {
         document: Rc<RefCell<Document>>,
         url: AppUrl,
     ) -> Box<ScriptRuntime> {
-        Box::new(ScriptRuntime::with_resources_and_storage_and_runtime_info(
+        let (local_storage, session_storage) = self.storage_for_origin(url.origin());
+        let mut runtime = Box::new(ScriptRuntime::with_resources_and_storage_and_runtime_info(
             document,
             self.resources.clone(),
             self.resource_provider.clone(),
             url,
-            self.local_storage.clone(),
-            self.session_storage.clone(),
+            local_storage,
+            session_storage,
             self.host_runtime_info.clone(),
-        ))
+        ));
+        runtime.set_web_mode(self.web_mode);
+        runtime
     }
 
     #[cfg_attr(debug_assertions, inline(never))]
@@ -1377,7 +1505,7 @@ impl Browser {
         runtime.set_audio(self.audio_device.clone(), self.waker.clone());
         runtime.set_media_decoder(self.media_decoder.clone(), self.waker.clone());
         runtime.set_socket_waker(self.waker.clone());
-        if attach_bridge && let Some(bridge) = &self.host_bridge {
+        if attach_bridge && !self.web_mode && let Some(bridge) = &self.host_bridge {
             runtime.set_host_bridge(bridge.clone(), APP_ORIGIN.to_string(), self.waker.clone());
         }
         if let Some(time_zone) = &self.time_zone {
@@ -1442,6 +1570,8 @@ impl Browser {
             content_security_policy: None,
             display: None,
             see_through: false,
+            web_mode: false,
+            user_stylesheet: None,
             last_navigation_failure: None,
             page: None,
             current_url: None,
@@ -1454,6 +1584,9 @@ impl Browser {
             inspection: Default::default(),
             local_storage: Rc::new(RefCell::new(crate::script::StorageData::new())),
             session_storage: Rc::new(RefCell::new(crate::script::StorageData::new())),
+            storage_directory: None,
+            web_local_storages: RefCell::new(BTreeMap::new()),
+            web_session_storages: RefCell::new(BTreeMap::new()),
             hovered_node: None,
             hovered_thumb: None,
             container_sizes: std::cell::RefCell::default(),
@@ -1493,8 +1626,19 @@ impl Browser {
     }
 
     pub fn with_storage_directory(mut self, directory: impl AsRef<Path>) -> io::Result<Self> {
+        let directory = directory.as_ref();
         self.local_storage = Rc::new(RefCell::new(StorageData::load_from_directory(directory)?));
+        self.storage_directory = Some(fs::canonicalize(directory)?);
         Ok(self)
+    }
+
+    pub fn with_web_mode(mut self, enabled: bool) -> Self {
+        self.web_mode = enabled;
+        self
+    }
+
+    pub fn is_web_mode(&self) -> bool {
+        self.web_mode
     }
 
     pub fn with_file_picker(mut self, file_picker: Rc<dyn FilePicker>) -> Self {
@@ -1548,6 +1692,11 @@ impl Browser {
     // paints frames over nothing instead of white, for a transparent window
     pub fn set_see_through(&mut self, on: bool) {
         self.see_through = on;
+    }
+
+    pub fn with_see_through(mut self, enabled: bool) -> Self {
+        self.see_through = enabled;
+        self
     }
 
     pub fn with_content_security_policy(mut self, policy: impl Into<String>) -> Self {
@@ -1719,7 +1868,30 @@ impl Browser {
                 &|url: &AppUrl| self.load_subresource(url),
             );
         }
-        page.layout_inputs.borrow().stylesheet.clone()
+        let current = page.layout_inputs.borrow().stylesheet.clone();
+        let current_id = SheetIdentity::of(&current);
+        let applied = page.applied_user_stylesheet.borrow().clone();
+        let needs_merge = match &self.user_stylesheet {
+            Some(css) => match applied {
+                Some((ref id, Some(ref prev_css))) => *id != current_id || prev_css != css,
+                _ => true,
+            },
+            None => matches!(applied, Some((ref id, Some(_))) if *id == current_id),
+        };
+        if needs_merge {
+            let mut inputs = page.layout_inputs.borrow_mut();
+            let text =
+                join_with_user_css(&joined_sheets(&inputs.sheets), self.user_stylesheet.as_deref());
+            let (parsed, _) = Stylesheet::parse_recovering(&text);
+            let merged = Rc::new(parsed);
+            inputs.stylesheet = merged.clone();
+            *page.applied_user_stylesheet.borrow_mut() = self
+                .user_stylesheet
+                .as_ref()
+                .map(|css| (SheetIdentity::of(&merged), Some(css.clone())));
+            return merged;
+        }
+        current
     }
 
     fn layout_inputs(
@@ -1749,6 +1921,18 @@ impl Browser {
     }
 
     fn load_resource(&self, url: &AppUrl) -> Result<LoadedResource, NavigationError> {
+        if self.web_mode || url.is_custom_origin() {
+            if let Some(provider) = &self.resource_provider
+                && let Some((loaded_url, resource)) =
+                    load_provider_resource(provider.as_ref(), url)?
+            {
+                return Ok(LoadedResource {
+                    url: loaded_url,
+                    resource,
+                });
+            }
+            return Err(NavigationError::ResourceNotFound(url.path().to_string()));
+        }
         match self.resources.load(url) {
             Ok(resource) => Ok(LoadedResource {
                 url: url.clone(),
@@ -1824,8 +2008,13 @@ impl Browser {
     fn web_font_fetcher(&self) -> crate::font::WebFontFetcher {
         let resources = self.resources.clone();
         let provider = self.resource_provider.clone();
+        let web_mode = self.web_mode;
         Rc::new(move |url: &str| {
-            let parsed = AppUrl::parse(url).ok()?;
+            let parsed = if web_mode {
+                AppUrl::parse_web(url).ok()?
+            } else {
+                AppUrl::parse(url).ok()?
+            };
             let sent = crate::netlog::send();
             let loaded = find_subresource_in(&resources, provider.as_deref(), &parsed);
             crate::netlog::record(sent, &ResourceRequest::get(parsed.clone()), None, || {
@@ -1836,7 +2025,11 @@ impl Browser {
     }
 
     pub fn navigate(&mut self, input: &str) -> Result<NavigationStatus, NavigationError> {
-        let url = AppUrl::parse(input)?;
+        let url = if self.web_mode {
+            AppUrl::parse_web(input)?
+        } else {
+            AppUrl::parse(input)?
+        };
         self.navigate_url(
             url,
             HistoryCommit::Push {
@@ -1961,8 +2154,9 @@ impl Browser {
             runtime.report(failure);
         }
         runtime.report_refusals();
-        let (parsed_stylesheet, dropped_rules) =
-            Stylesheet::parse_recovering(&joined_sheets(&sheets));
+        let css_text =
+            join_with_user_css(&joined_sheets(&sheets), self.user_stylesheet.as_deref());
+        let (parsed_stylesheet, dropped_rules) = Stylesheet::parse_recovering(&css_text);
         for dropped in dropped_rules {
             runtime.report(format!("dropped CSS rule: {dropped}"));
         }
@@ -1992,11 +2186,18 @@ impl Browser {
         }
         self.persist_storage()?;
 
+        let applied_user_stylesheet = RefCell::new(self.user_stylesheet.as_ref().map(|css| {
+            (
+                SheetIdentity::of(&layout_inputs.borrow().stylesheet),
+                Some(css.clone()),
+            )
+        }));
         self.drop_page();
         self.page = Some(Page {
             document,
             runtime,
             layout_inputs,
+            applied_user_stylesheet,
             animation_wake: Cell::new(None),
             animated: RefCell::default(),
         });
@@ -2011,6 +2212,93 @@ impl Browser {
 
     pub fn current_url(&self) -> Option<&AppUrl> {
         self.current_url.as_ref()
+    }
+
+    pub fn current_url_string(&self) -> Option<String> {
+        self.current_url.as_ref().map(ToString::to_string)
+    }
+
+    pub fn can_go_back(&self) -> bool {
+        self.history_index.is_some_and(|index| index > 0)
+    }
+
+    pub fn can_go_forward(&self) -> bool {
+        self.history_index
+            .is_some_and(|index| index + 1 < self.history.len())
+    }
+
+    pub fn reload(&mut self) -> Result<NavigationStatus, NavigationError> {
+        self.traverse_history(0)
+    }
+
+    pub fn set_user_stylesheet(&mut self, css: Option<String>) {
+        if self.user_stylesheet == css {
+            return;
+        }
+        self.user_stylesheet = css;
+        self.layout_cache.borrow_mut().take();
+        self.painted.borrow_mut().take();
+        self.motion_read = None;
+        if let Some(page) = &self.page {
+            let mut inputs = page.layout_inputs.borrow_mut();
+            let text =
+                join_with_user_css(&joined_sheets(&inputs.sheets), self.user_stylesheet.as_deref());
+            let (parsed, _) = Stylesheet::parse_recovering(&text);
+            let merged = Rc::new(parsed);
+            inputs.stylesheet = merged.clone();
+            *page.applied_user_stylesheet.borrow_mut() = self
+                .user_stylesheet
+                .as_ref()
+                .map(|css| (SheetIdentity::of(&merged), Some(css.clone())));
+        }
+    }
+
+    pub fn evaluate_script(&mut self, source: &str) -> Result<String, String> {
+        let output = {
+            let page = self
+                .page
+                .as_mut()
+                .ok_or_else(|| NavigationError::NoPage.to_string())?;
+            page.runtime
+                .evaluate_script(source)
+                .map_err(|error| error.to_string())?
+        };
+        self.process_pending_navigation()
+            .map_err(|error| error.to_string())?;
+        Ok(output)
+    }
+
+    pub fn document_scroll_offset(&self) -> (f32, f32) {
+        self.page
+            .as_ref()
+            .map_or((0.0, 0.0), |page| page.runtime.document_scroll_offset())
+    }
+
+    pub fn set_document_scroll_offset(&mut self, x: f32, y: f32) {
+        if self.page.is_none() {
+            return;
+        }
+        let mut target = (
+            if x.is_finite() { x.max(0.0) } else { 0.0 },
+            if y.is_finite() { y.max(0.0) } else { 0.0 },
+        );
+        if self.viewport.width > 0.0 && self.viewport.height > 0.0 {
+            let viewport = Size {
+                width: self.viewport.width,
+                height: self.viewport.height,
+            };
+            if let Ok(layout) = self.layout(viewport) {
+                let max_x = (layout.root.scroll_content.width - layout.root.rect.width).max(0.0);
+                let max_y = (layout.root.scroll_content.height - layout.root.rect.height).max(0.0);
+                target.0 = target.0.clamp(0.0, max_x);
+                target.1 = target.1.clamp(0.0, max_y);
+            }
+        }
+        if let Some(page) = self.page.as_mut()
+            && page.runtime.set_document_scroll_offset(target)
+        {
+            let _ = page.runtime.dispatch_window_event("scroll");
+        }
     }
 
     pub fn last_navigation_failure(&self) -> Option<&NavigationFailure> {
@@ -2477,10 +2765,13 @@ impl Browser {
 
     // shows the engine's own recovery document, which a host uses after a failed restart
     pub fn show_recovery(&mut self, status: u16, detail: &str) {
-        let url = self
-            .current_url
-            .clone()
-            .or_else(|| AppUrl::parse(&format!("{APP_ORIGIN}/")).ok());
+        let url = self.current_url.clone().or_else(|| {
+            if self.web_mode {
+                AppUrl::parse_web("https://cerilium.invalid/").ok()
+            } else {
+                AppUrl::parse(&format!("{APP_ORIGIN}/")).ok()
+            }
+        });
         let Some(url) = url else {
             return;
         };
@@ -4214,7 +4505,14 @@ impl Browser {
         self.local_storage
             .borrow()
             .persist()
-            .map_err(|error| NavigationError::Storage(error.to_string()))
+            .map_err(|error| NavigationError::Storage(error.to_string()))?;
+        for storage in self.web_local_storages.borrow().values() {
+            storage
+                .borrow()
+                .persist()
+                .map_err(|error| NavigationError::Storage(error.to_string()))?;
+        }
+        Ok(())
     }
 
     fn follow_navigation(
@@ -4240,7 +4538,8 @@ impl Browser {
                     return Ok(NavigationStatus::Loaded);
                 }
                 // the page stays where it is and a link out of the app opens outside it
-                if outside_app(&reference)
+                if !self.web_mode
+                    && outside_app(&reference)
                     && let Some(opener) = &self.link_opener
                 {
                     opener.open(reference.trim());
@@ -4277,7 +4576,23 @@ impl Browser {
             // window.open: a page outside the app opens in the host's handler; the app has one
             // window per page, so an app page opens nowhere new
             NavigationRequest::Open { reference } => {
-                if outside_app(&reference)
+                if self.web_mode {
+                    let trimmed = reference.trim();
+                    if !trimmed.is_empty()
+                        && !trimmed
+                            .get(..11)
+                            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("javascript:"))
+                        && let Some(opener) = &self.link_opener
+                    {
+                        let target = self
+                            .current_url
+                            .as_ref()
+                            .and_then(|base| base.resolve(trimmed).ok())
+                            .map(|url| url.to_string())
+                            .unwrap_or_else(|| trimmed.to_string());
+                        opener.open(&target);
+                    }
+                } else if outside_app(&reference)
                     && let Some(opener) = &self.link_opener
                 {
                     opener.open(reference.trim());
@@ -4553,6 +4868,7 @@ impl Browser {
             runtime,
             document,
             layout_inputs,
+            applied_user_stylesheet: RefCell::new(None),
             animation_wake: Cell::new(None),
             animated: RefCell::default(),
         });
@@ -4729,6 +5045,34 @@ fn joined_sheets(sheets: &[(SheetSource, String)]) -> String {
         .filter(|text| !text.is_empty())
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn join_with_user_css(base: &str, user_css: Option<&str>) -> String {
+    match user_css.map(str::trim).filter(|css| !css.is_empty()) {
+        Some(css) if base.is_empty() => css.to_string(),
+        Some(css) => format!("{base}\n{css}"),
+        None => base.to_string(),
+    }
+}
+
+fn origin_storage_key(origin: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in origin.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    let slug: String = origin
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(40)
+        .collect();
+    format!("{slug}_{hash:016x}")
 }
 
 // splices each @import's stylesheet in place of the rule, inside the layer, supports and
@@ -13616,5 +13960,352 @@ A</div>
             initial.body().children[0].opacity,
             pulsed.body().children[0].opacity
         );
+    }
+
+    #[test]
+    fn app_url_parse_web_and_resolve_across_origins() {
+        let url = AppUrl::parse_web("HTTPS://Example.COM:443/docs/hello%20world?q=rust#top")
+            .expect("web url should parse");
+        assert_eq!(url.scheme(), "https");
+        assert_eq!(url.origin(), "https://example.com");
+        assert_eq!(url.host(), "example.com");
+        assert_eq!(url.path(), "/docs/hello world");
+        assert_eq!(url.query(), "q=rust");
+        assert_eq!(url.fragment(), "top");
+        assert_eq!(
+            url.to_string(),
+            "https://example.com/docs/hello world?q=rust#top"
+        );
+
+        let local = AppUrl::parse_web("http://LOCALHOST:8080/api").expect("http port url");
+        assert_eq!(local.scheme(), "http");
+        assert_eq!(local.origin(), "http://localhost:8080");
+        assert_eq!(local.host(), "localhost:8080");
+        assert_eq!(local.path(), "/api");
+
+        let default_http = AppUrl::parse_web("http://example.com:80").expect("default port 80");
+        assert_eq!(default_http.origin(), "http://example.com");
+        assert_eq!(default_http.path(), "/");
+
+        assert!(AppUrl::parse_web("ftp://example.com/file").is_err());
+        assert!(AppUrl::parse_web("javascript:void(0)").is_err());
+
+        let proto_rel = local
+            .resolve("//cdn.other.test/app.js")
+            .expect("protocol-relative");
+        assert_eq!(proto_rel.origin(), "http://cdn.other.test");
+        assert_eq!(proto_rel.path(), "/app.js");
+
+        let cross = url
+            .resolve("https://other.test:8443/v2/items?a=1#h")
+            .expect("absolute");
+        assert_eq!(cross.origin(), "https://other.test:8443");
+        assert_eq!(cross.path(), "/v2/items");
+        assert_eq!(cross.query(), "a=1");
+        assert_eq!(cross.fragment(), "h");
+
+        let rel = url.resolve("../sub/page.html?x=2").expect("relative");
+        assert_eq!(rel.origin(), "https://example.com");
+        assert_eq!(rel.path(), "/sub/page.html");
+        assert_eq!(rel.query(), "x=2");
+        assert_eq!(rel.fragment(), "");
+
+        let frag = url.resolve("#bottom").expect("fragment");
+        assert_eq!(frag.path(), "/docs/hello world");
+        assert_eq!(frag.query(), "q=rust");
+        assert_eq!(frag.fragment(), "bottom");
+    }
+
+    #[test]
+    fn web_mode_navigates_redirects_and_loads_cross_origin_resources() {
+        struct WebTestProvider;
+        impl ResourceProvider for WebTestProvider {
+            fn provide(&self, _url: &AppUrl) -> Result<Option<Resource>, NavigationError> {
+                Ok(None)
+            }
+
+            fn provide_response(
+                &self,
+                request: &ResourceRequest,
+            ) -> Result<Option<ResourceResponse>, NavigationError> {
+                let url = request.url();
+                let key = format!("{} {}{}", request.method(), url.origin(), url.path());
+                match key.as_str() {
+                    "GET https://alpha.example/" => {
+                        let html = r#"<!doctype html><html><head><title>Alpha</title>
+                        <link rel="stylesheet" href="https://beta.example:8443/theme.css"></head>
+                        <body><p id="out">init</p>
+                        <a id="go" href="https://beta.example:8443/next">next</a>
+                        <form id="f" method="post" action="https://alpha.example/submit">
+                            <input name="k" value="v">
+                        </form>
+                        <script src="//beta.example:8443/app.js"></script>
+                        </body></html>"#;
+                        Ok(Some(
+                            ResourceResponse::new(200, "text/html", BTreeMap::new(), html.as_bytes())
+                                .unwrap(),
+                        ))
+                    }
+                    "GET https://beta.example:8443/theme.css" => Ok(Some(
+                        ResourceResponse::new(
+                            200,
+                            "text/css",
+                            BTreeMap::new(),
+                            b"body { background: #102030; }".to_vec(),
+                        )
+                        .unwrap(),
+                    )),
+                    "GET https://beta.example:8443/app.js" => Ok(Some(
+                        ResourceResponse::new(
+                            200,
+                            "application/javascript",
+                            BTreeMap::new(),
+                            b"document.getElementById('out').textContent = location.origin + '|' + location.protocol;".to_vec(),
+                        )
+                        .unwrap(),
+                    )),
+                    "GET https://beta.example:8443/next" => Ok(Some(
+                        ResourceResponse::new(
+                            200,
+                            "text/html",
+                            BTreeMap::new(),
+                            b"<title>Beta</title><p id='p'>beta</p>".to_vec(),
+                        )
+                        .unwrap(),
+                    )),
+                    "GET https://alpha.example/redir" => {
+                        let mut headers = BTreeMap::new();
+                        headers.insert(
+                            "location".to_string(),
+                            "http://gamma.example/landed".to_string(),
+                        );
+                        Ok(Some(
+                            ResourceResponse::new(302, "text/plain", headers, Vec::new()).unwrap(),
+                        ))
+                    }
+                    "GET http://gamma.example/landed" => Ok(Some(
+                        ResourceResponse::new(
+                            200,
+                            "text/html",
+                            BTreeMap::new(),
+                            b"<title>Gamma</title><p id='g'>gamma</p>".to_vec(),
+                        )
+                        .unwrap(),
+                    )),
+                    "POST https://alpha.example/submit" => {
+                        let mut headers = BTreeMap::new();
+                        headers.insert(
+                            "location".to_string(),
+                            "https://beta.example:8443/next".to_string(),
+                        );
+                        Ok(Some(
+                            ResourceResponse::new(303, "text/plain", headers, Vec::new()).unwrap(),
+                        ))
+                    }
+                    _ => Ok(None),
+                }
+            }
+        }
+
+        let mut browser =
+            Browser::with_resource_provider(ResourceBundle::default(), Rc::new(WebTestProvider))
+                .with_web_mode(true);
+
+        assert_eq!(
+            browser
+                .navigate("https://alpha.example/")
+                .expect("alpha should load"),
+            NavigationStatus::Loaded
+        );
+        assert_eq!(
+            browser.current_url_string().as_deref(),
+            Some("https://alpha.example/")
+        );
+        assert!(!browser.can_go_back());
+        assert!(!browser.can_go_forward());
+        assert_eq!(
+            browser.evaluate_script("document.getElementById('out').textContent"),
+            Ok("https://alpha.example|https:".to_string())
+        );
+
+        browser.click_id("go").expect("link click should navigate");
+        assert_eq!(
+            browser.current_url_string().as_deref(),
+            Some("https://beta.example:8443/next")
+        );
+        assert!(browser.can_go_back());
+        assert!(!browser.can_go_forward());
+
+        assert!(browser.back().expect("back should succeed"));
+        assert_eq!(
+            browser.current_url_string().as_deref(),
+            Some("https://alpha.example/")
+        );
+        assert!(browser.can_go_forward());
+        assert!(browser.forward().expect("forward should succeed"));
+        assert_eq!(
+            browser.current_url_string().as_deref(),
+            Some("https://beta.example:8443/next")
+        );
+        assert_eq!(
+            browser.reload().expect("reload should succeed"),
+            NavigationStatus::Loaded
+        );
+
+        assert_eq!(
+            browser
+                .navigate("https://alpha.example/redir")
+                .expect("redirect should follow"),
+            NavigationStatus::Loaded
+        );
+        assert_eq!(
+            browser.current_url_string().as_deref(),
+            Some("http://gamma.example/landed")
+        );
+        assert_eq!(
+            browser.evaluate_script("location.protocol + '//' + location.host"),
+            Ok("http://gamma.example".to_string())
+        );
+
+        browser
+            .navigate("https://alpha.example/")
+            .expect("reload alpha");
+        browser
+            .evaluate_script("document.getElementById('f').requestSubmit()")
+            .expect("form submit");
+        assert_eq!(
+            browser.current_url_string().as_deref(),
+            Some("https://beta.example:8443/next")
+        );
+    }
+
+    #[test]
+    fn web_mode_routes_target_blank_and_window_open_to_link_opener() {
+        struct Opener(RefCell<Vec<String>>);
+        impl LinkOpener for Opener {
+            fn open(&self, url: &str) {
+                self.0.borrow_mut().push(url.to_string());
+            }
+        }
+        struct StaticWeb;
+        impl ResourceProvider for StaticWeb {
+            fn provide(&self, _url: &AppUrl) -> Result<Option<Resource>, NavigationError> {
+                Ok(Some(Resource::new(
+                    "text/html",
+                    br#"<a id="blank" target="_blank" href="/tab">tab</a>
+                    <a id="same" href="/stay">stay</a>
+                    <script>window.open("https://other.example/pop");</script>"#
+                        .to_vec(),
+                )))
+            }
+        }
+
+        let opened = Rc::new(Opener(RefCell::new(Vec::new())));
+        let mut browser =
+            Browser::with_resource_provider(ResourceBundle::default(), Rc::new(StaticWeb))
+                .with_web_mode(true)
+                .with_link_opener(opened.clone());
+        browser
+            .navigate("https://site.example/home")
+            .expect("page loads");
+        browser.click_id("blank").expect("target=_blank click");
+        assert_eq!(
+            browser.current_url_string().as_deref(),
+            Some("https://site.example/home")
+        );
+        assert_eq!(
+            *opened.0.borrow(),
+            vec![
+                "https://other.example/pop".to_string(),
+                "https://site.example/tab".to_string(),
+            ]
+        );
+        browser.click_id("same").expect("normal link navigates");
+        assert_eq!(
+            browser.current_url_string().as_deref(),
+            Some("https://site.example/stay")
+        );
+    }
+
+    #[test]
+    fn web_mode_isolates_storage_by_origin_and_applies_user_css_and_scroll() {
+        struct MultiOrigin;
+        impl ResourceProvider for MultiOrigin {
+            fn provide(&self, url: &AppUrl) -> Result<Option<Resource>, NavigationError> {
+                let html = format!(
+                    r#"<!doctype html><html><head><style>body {{ margin: 0; background: #ffffff; }}</style></head>
+                    <body><div id="box" style="width: 100px; height: 600px;">{}</div></body></html>"#,
+                    url.origin()
+                );
+                Ok(Some(Resource::new("text/html", html.into_bytes())))
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "ceri_web_storage_test_{}_{}",
+            std::process::id(),
+            next_generation()
+        ));
+        let mut browser =
+            Browser::with_resource_provider(ResourceBundle::default(), Rc::new(MultiOrigin))
+                .with_storage_directory(&dir)
+                .expect("storage dir")
+                .with_web_mode(true)
+                .with_see_through(true);
+
+        browser
+            .navigate("https://one.example/")
+            .expect("one loads");
+        browser
+            .evaluate_script("localStorage.setItem('k', 'v1'); sessionStorage.setItem('s', 's1')")
+            .expect("storage set");
+
+        browser
+            .navigate("https://two.example/")
+            .expect("two loads");
+        assert_eq!(
+            browser.evaluate_script("localStorage.getItem('k')"),
+            Ok("null".to_string())
+        );
+        assert_eq!(
+            browser.evaluate_script("sessionStorage.getItem('s')"),
+            Ok("null".to_string())
+        );
+        browser
+            .evaluate_script("localStorage.setItem('k', 'v2')")
+            .expect("two sets");
+
+        browser
+            .navigate("https://one.example/sub")
+            .expect("one sub loads");
+        assert_eq!(
+            browser.evaluate_script("localStorage.getItem('k')"),
+            Ok("v1".to_string())
+        );
+        assert_eq!(
+            browser.evaluate_script("sessionStorage.getItem('s')"),
+            Ok("s1".to_string())
+        );
+
+        let viewport = Size {
+            width: 100.0,
+            height: 100.0,
+        };
+        browser.set_viewport(viewport, 1.0);
+        let before = browser.paint(viewport).expect("paint before user css");
+        assert_eq!(pixel_at(&before, 10, 10), [255, 255, 255, 255]);
+
+        browser.set_user_stylesheet(Some("body { background: #102030 !important; }".to_string()));
+        let after = browser.paint(viewport).expect("paint with user css");
+        assert_eq!(pixel_at(&after, 10, 10), [16, 32, 48, 255]);
+
+        browser.set_user_stylesheet(None);
+        let restored = browser.paint(viewport).expect("paint restored");
+        assert_eq!(pixel_at(&restored, 10, 10), [255, 255, 255, 255]);
+
+        browser.set_document_scroll_offset(0.0, 120.0);
+        assert_eq!(browser.document_scroll_offset(), (0.0, 120.0));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

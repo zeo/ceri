@@ -2687,7 +2687,9 @@ impl AppWindow {
                     return self.recover(&error.to_string());
                 }
                 EngineWorkerEvent::Accessibility { .. }
-                | EngineWorkerEvent::NavigationFailure { .. } => {}
+                | EngineWorkerEvent::NavigationFailure { .. }
+                | EngineWorkerEvent::Evaluated { .. }
+                | EngineWorkerEvent::NavigationChanged { .. } => {}
             }
         }
         if request_redraw {

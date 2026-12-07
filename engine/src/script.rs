@@ -1110,6 +1110,7 @@ pub struct ScriptRuntime {
     resources: Option<ResourceBundle>,
     resource_provider: Option<Rc<dyn ResourceProvider>>,
     base_url: Option<AppUrl>,
+    web_mode: bool,
     global: Rc<RefCell<Environment>>,
     intrinsics: Box<Intrinsics>,
     active_realm: u16,
@@ -1473,6 +1474,35 @@ fn resolve_runtime_request(
     provider: Option<&dyn ResourceProvider>,
     request: &ResourceRequest,
 ) -> Result<Option<Resource>, ScriptError> {
+    if request.url().is_custom_origin() {
+        let sent = crate::netlog::send();
+        let resolved = resolve_runtime_response_with_redirects(
+            resources,
+            provider,
+            request,
+            FetchRedirectMode::Follow,
+        );
+        crate::netlog::record(sent, request, None, || match &resolved {
+            Ok(Some(resolved)) => Ok(crate::netlog::Reply::resource(
+                &resolved.url,
+                &Resource::new(
+                    resolved.response.mime_type().to_string(),
+                    resolved.response.body().to_vec(),
+                ),
+            )),
+            Ok(None) => Ok(crate::netlog::Reply::status(request.url(), 404)),
+            Err(error) => Err(error.message.clone()),
+        });
+        return resolved.map(|opt| {
+            opt.filter(|r| (200..300).contains(&r.response.status()))
+                .map(|r| {
+                    Resource::new(
+                        r.response.mime_type().to_string(),
+                        r.response.body().to_vec(),
+                    )
+                })
+        });
+    }
     let sent = crate::netlog::send();
     let resolved = match resources.resource_at(request.url()) {
         Some(resource) if request.method() == "GET" => Ok(Some(resource.clone())),
@@ -2432,6 +2462,7 @@ impl ScriptRuntime {
             viewport: ViewportMetrics::default(),
             resource_provider,
             base_url,
+            web_mode: false,
             global,
             intrinsics,
             active_realm: 0,
@@ -3517,6 +3548,43 @@ impl ScriptRuntime {
         self.interrupted = false;
     }
 
+    pub(crate) fn set_web_mode(&mut self, enabled: bool) {
+        self.web_mode = enabled;
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub(crate) fn evaluate_script(&mut self, source: &str) -> Result<String, ScriptError> {
+        let _heap = heap::enter(self.heap_id);
+        let outcome = self.eval_script_value(source);
+        let value = match outcome {
+            Ok(value) => value,
+            Err(error) => {
+                let message = self
+                    .pending_exception
+                    .take()
+                    .map(|(value, fallback)| {
+                        let text = value.string_value();
+                        if text.is_empty() { fallback } else { text }
+                    })
+                    .unwrap_or(error.message);
+                return Err(runtime_error(message));
+            }
+        };
+        let formatted = match value {
+            Value::String(text) => text.to_string(),
+            Value::Undefined => "undefined".to_string(),
+            Value::Null => "null".to_string(),
+            Value::Bool(flag) => flag.to_string(),
+            Value::Number(_) => value.string_value(),
+            other => self
+                .json_text(&other)
+                .unwrap_or_else(|_| other.string_value()),
+        };
+        self.drain_microtasks()?;
+        self.pump_workers().map(|_| ())?;
+        Ok(formatted)
+    }
+
     pub(crate) fn set_time_zone(&mut self, time_zone: Rc<dyn dates::TimeZone>) {
         self.time_zone = time_zone;
     }
@@ -3723,11 +3791,32 @@ impl ScriptRuntime {
             } else if let Some(form) = self.submit_form_for_click(node) {
                 self.request_submit(form)?;
             }
-            let reference = self.document.borrow().link_reference(node);
+            let link = {
+                let document = self.document.borrow();
+                document.link_reference(node).map(|href| {
+                    let target_blank = self.web_mode
+                        && std::iter::once(node)
+                            .chain(document.ancestors(node))
+                            .find_map(|candidate| {
+                                let element = document.element(candidate)?;
+                                (element.name == "a").then(|| {
+                                    element
+                                        .attr("target")
+                                        .is_some_and(|t| t.trim().eq_ignore_ascii_case("_blank"))
+                                })
+                            })
+                            .unwrap_or(false);
+                    (href, target_blank)
+                })
+            };
             if self.pending_navigation.is_none()
-                && let Some(reference) = reference
+                && let Some((reference, target_blank)) = link
             {
-                self.request_location_navigation(reference, false);
+                if target_blank {
+                    self.queue_navigation(NavigationRequest::Open { reference });
+                } else {
+                    self.request_location_navigation(reference, false);
+                }
             }
         }
         Ok(dispatch.handled || focused)
@@ -5809,15 +5898,10 @@ impl ScriptRuntime {
         match property {
             "href" => Ok(Value::String(url.to_string().into())),
             "origin" => Ok(Value::String(url.origin().to_string().into())),
-            "protocol" => Ok(Value::String("https:".to_string().into())),
-            "host" | "hostname" => Ok(Value::String(url.host().to_string().into())),
-            "port" => Ok(Value::String(
-                url.host()
-                    .rsplit_once(':')
-                    .map_or("", |(_, port)| port)
-                    .to_string()
-                    .into(),
-            )),
+            "protocol" => Ok(Value::String(format!("{}:", url.scheme()).into())),
+            "host" => Ok(Value::String(url.host().to_string().into())),
+            "hostname" => Ok(Value::String(Self::url_hostname(url.host()).to_string().into())),
+            "port" => Ok(Value::String(Self::url_port(url.host()).to_string().into())),
             "pathname" => Ok(Value::String(url.path().to_string().into())),
             "search" => Ok(Value::String(
                 (if url.query().is_empty() {
@@ -5842,6 +5926,24 @@ impl ScriptRuntime {
                 "location has no property {property}"
             ))),
         }
+    }
+
+    fn url_hostname(host: &str) -> &str {
+        if let Some(rest) = host.strip_prefix('[')
+            && let Some(end) = rest.find(']')
+        {
+            return &host[..end + 2];
+        }
+        host.rsplit_once(':').map_or(host, |(name, _)| name)
+    }
+
+    fn url_port(host: &str) -> &str {
+        if let Some(rest) = host.strip_prefix('[')
+            && let Some(end) = rest.find(']')
+        {
+            return rest[end + 1..].strip_prefix(':').unwrap_or("");
+        }
+        host.rsplit_once(':').map_or("", |(_, port)| port)
     }
 
     #[cfg_attr(debug_assertions, inline(never))]
@@ -12555,6 +12657,11 @@ impl ScriptRuntime {
             }
             Err(error) => return self.rejected_promise(error.message),
         };
+        let cross_origin = self.web_mode
+            && self
+                .base_url
+                .as_ref()
+                .is_some_and(|base| response.url.origin() != base.origin());
         self.fulfilled_promise(Value::Response(Rc::new(response_data(
             response.url.to_string(),
             response.response.status(),
@@ -12564,7 +12671,7 @@ impl ScriptRuntime {
             response.response.body().to_vec(),
             ResponseMetadata {
                 redirected: response.redirected,
-                response_type: "basic".to_string(),
+                response_type: if cross_origin { "cors" } else { "basic" }.to_string(),
             },
         ))))
     }
@@ -12806,8 +12913,12 @@ impl ScriptRuntime {
             .iter()
             .filter_map(|key| cache.entries.get(key))
             .map(|entry| {
-                let url = AppUrl::parse(&entry.request_url)
-                    .map_err(|error| runtime_error(error.to_string()))?;
+                let url = if self.web_mode {
+                    AppUrl::parse_web(&entry.request_url)
+                } else {
+                    AppUrl::parse(&entry.request_url)
+                }
+                .map_err(|error| runtime_error(error.to_string()))?;
                 Ok(Value::Request(request_handle(
                     url,
                     entry.request_method.clone(),
@@ -12853,8 +12964,12 @@ impl ScriptRuntime {
             }
             Value::Object(object) if matches!(object.borrow().class, ObjectClass::Url(_)) => {
                 let href = object_display(&object);
-                let url = AppUrl::parse(&href)
-                    .map_err(|_| runtime_error(format!("Cache rejected URL {href}")))?;
+                let url = if self.web_mode {
+                    AppUrl::parse_web(&href)
+                } else {
+                    AppUrl::parse(&href)
+                }
+                .map_err(|_| runtime_error(format!("Cache rejected URL {href}")))?;
                 Ok((url, "GET".to_string(), BTreeMap::new()))
             }
             _ => Err(runtime_error(
@@ -19015,6 +19130,7 @@ impl ScriptRuntime {
             resources: _,
             resource_provider: _,
             base_url: _,
+            web_mode: _,
             global: _,
             intrinsics: _,
             active_realm: _,
