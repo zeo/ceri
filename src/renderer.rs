@@ -1504,6 +1504,8 @@ enum WorkerMessage {
         handled: bool,
         tasks_run: usize,
         frame_requested: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ime_cursor_area: Option<[i32; 4]>,
         error: Option<String>,
     },
     EventAck {
@@ -2232,6 +2234,7 @@ fn worker_handle_input(
             handled: result.handled,
             tasks_run: result.tasks_run,
             frame_requested: result.frame_requested,
+            ime_cursor_area: result.ime_cursor_area,
             error: None,
         },
         Err(error) => WorkerMessage::InputAck {
@@ -2239,6 +2242,7 @@ fn worker_handle_input(
             handled: false,
             tasks_run: 0,
             frame_requested: false,
+            ime_cursor_area: None,
             error: Some(error.to_string()),
         },
     };
@@ -3077,6 +3081,7 @@ pub struct InputOutcome {
     pub handled: bool,
     pub tasks_run: usize,
     pub frame_requested: bool,
+    pub ime_cursor_area: Option<[i32; 4]>,
     pub recovered_from_crash: bool,
     pub in_recovery_page: bool,
 }
@@ -3287,6 +3292,24 @@ impl SandboxedRenderer {
         &self.config.window_label
     }
 
+    pub fn current_url(&self) -> Option<&str> {
+        self.current_url.as_deref()
+    }
+
+    pub fn current_origin(&self) -> Option<String> {
+        self.current_url.as_deref().and_then(origin_of_url)
+    }
+
+    // replaces the worker process cleanly when crossing a site-isolation origin boundary
+    pub fn recycle_process_for_origin_swap(&mut self) -> Result<u64, String> {
+        self.shutdown();
+        self.last_frame = None;
+        self.page_events.clear();
+        self.recovery = None;
+        self.start_worker()?;
+        Ok(self.epoch)
+    }
+
     pub fn viewport(&self) -> Size {
         self.config.viewport
     }
@@ -3356,30 +3379,46 @@ impl SandboxedRenderer {
 
     // non-blocking process health check; transitions to restart or recovery if the worker died
     pub fn check_alive(&mut self) -> Option<CrashReport> {
+        let report = self.poll_child_crash()?;
+        self.reap_and_handle(report.clone());
+        Some(report)
+    }
+
+    fn poll_child_crash(&mut self) -> Option<CrashReport> {
         let pid = self.child.as_ref()?.id();
         match self.child.as_mut()?.try_wait() {
             Ok(Some(code)) => {
                 // clear child immediately once reaped so we never signal a reused pid
                 self.child = None;
-                let report = CrashReport {
+                Some(CrashReport {
                     pid,
                     exit_code: Some(code),
                     reason: format!("renderer process {pid} exited unexpectedly (code {code})"),
-                };
-                self.reap_and_handle(report.clone());
-                Some(report)
+                })
             }
             Ok(None) => None,
             Err(error) => {
-                let report = CrashReport {
+                self.child = None;
+                Some(CrashReport {
                     pid,
                     exit_code: None,
                     reason: error.to_string(),
-                };
-                self.reap_and_handle(report.clone());
-                Some(report)
+                })
             }
         }
+    }
+
+    fn force_recovery_with_report(&mut self, report: CrashReport) {
+        self.writer = None;
+        self.reader = None;
+        self.last_frame = None;
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let detail = report.reason.clone();
+        self.crashes.push(report);
+        self.enter_recovery(&detail);
     }
 
     // kills the live worker process without entering intentional shutdown, used for crash testing
@@ -3472,6 +3511,7 @@ impl SandboxedRenderer {
                 handled: false,
                 tasks_run: 0,
                 frame_requested: false,
+                ime_cursor_area: None,
                 recovered_from_crash: false,
                 in_recovery_page: true,
             });
@@ -3488,12 +3528,14 @@ impl SandboxedRenderer {
                     handled,
                     tasks_run,
                     frame_requested,
+                    ime_cursor_area,
                     ..
                 }) if reply_id == request_id => {
                     return Ok(InputOutcome {
                         handled,
                         tasks_run,
                         frame_requested,
+                        ime_cursor_area,
                         recovered_from_crash,
                         in_recovery_page: false,
                     });
@@ -3504,6 +3546,7 @@ impl SandboxedRenderer {
                             handled: false,
                             tasks_run: 0,
                             frame_requested: true,
+                            ime_cursor_area: None,
                             recovered_from_crash: false,
                             in_recovery_page: true,
                         });
@@ -3516,6 +3559,7 @@ impl SandboxedRenderer {
                             handled: false,
                             tasks_run: 0,
                             frame_requested: true,
+                            ime_cursor_area: None,
                             recovered_from_crash: false,
                             in_recovery_page: true,
                         });
@@ -3628,6 +3672,7 @@ impl SandboxedRenderer {
             handled: false,
             tasks_run: 0,
             frame_requested: false,
+            ime_cursor_area: None,
             recovered_from_crash: false,
             in_recovery_page: self.recovery.is_some(),
         })
@@ -4918,12 +4963,61 @@ impl Drop for SandboxedRenderer {
     }
 }
 
-// coordinates multiple isolated sandboxed renderer windows with per-window crash recovery,
-// focus tracking, and cross-window event fan-out
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CrashBackoffPolicy {
+    pub base_delay_ms: u64,
+    pub max_delay_ms: u64,
+    pub window_ms: u64,
+    pub max_restarts_in_window: u32,
+}
+
+impl Default for CrashBackoffPolicy {
+    fn default() -> Self {
+        Self {
+            base_delay_ms: 50,
+            max_delay_ms: 2_000,
+            window_ms: 30_000,
+            max_restarts_in_window: 3,
+        }
+    }
+}
+
+impl CrashBackoffPolicy {
+    pub fn delay_ms_for_attempt(&self, attempt: u32) -> u64 {
+        if attempt == 0 || self.base_delay_ms == 0 {
+            return 0;
+        }
+        let shift = attempt.saturating_sub(1).min(30);
+        let factor = 1u64 << shift;
+        self.base_delay_ms
+            .saturating_mul(factor)
+            .min(self.max_delay_ms)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RendererPoolTelemetry {
+    pub total_opens: u64,
+    pub total_crashes: u64,
+    pub total_recoveries: u64,
+    pub backoff_throttles: u64,
+    pub crash_loops_tripped: u64,
+    pub total_backoff_ms: u64,
+    pub site_isolation_swaps: u64,
+    pub cross_origin_broadcasts_blocked: u64,
+}
+
+// coordinates multiple isolated sandboxed renderer windows with per-origin site isolation,
+// crash-loop exponential backoff, focus tracking, and cross-window event fan-out
 pub struct SandboxedRendererPool {
     windows: BTreeMap<String, SandboxedRenderer>,
+    window_origins: BTreeMap<String, String>,
+    crash_history: BTreeMap<String, VecDeque<std::time::Instant>>,
     focused: Option<String>,
     max_windows: usize,
+    site_isolation: bool,
+    backoff_policy: CrashBackoffPolicy,
+    telemetry: RendererPoolTelemetry,
 }
 
 impl SandboxedRendererPool {
@@ -4934,9 +5028,101 @@ impl SandboxedRendererPool {
     pub fn with_max_windows(max_windows: usize) -> Self {
         Self {
             windows: BTreeMap::new(),
+            window_origins: BTreeMap::new(),
+            crash_history: BTreeMap::new(),
             focused: None,
             max_windows: max_windows.max(1),
+            site_isolation: true,
+            backoff_policy: CrashBackoffPolicy::default(),
+            telemetry: RendererPoolTelemetry::default(),
         }
+    }
+
+    pub fn with_site_isolation(mut self, enabled: bool) -> Self {
+        self.site_isolation = enabled;
+        self
+    }
+
+    pub fn site_isolation(&self) -> bool {
+        self.site_isolation
+    }
+
+    pub fn with_backoff_policy(mut self, policy: CrashBackoffPolicy) -> Self {
+        self.backoff_policy = policy;
+        self
+    }
+
+    pub fn backoff_policy(&self) -> CrashBackoffPolicy {
+        self.backoff_policy
+    }
+
+    pub fn telemetry(&self) -> RendererPoolTelemetry {
+        self.telemetry
+    }
+
+    pub fn window_origin(&self, label: &str) -> Option<String> {
+        self.window_origins.get(label).cloned().or_else(|| {
+            self.windows
+                .get(label)
+                .and_then(SandboxedRenderer::current_origin)
+        })
+    }
+
+    pub fn windows_for_origin(&self, origin: &str) -> Vec<String> {
+        let needle = origin.to_ascii_lowercase();
+        self.windows
+            .keys()
+            .filter(|label| {
+                self.window_origin(label)
+                    .is_some_and(|o| o.eq_ignore_ascii_case(&needle))
+            })
+            .cloned()
+            .collect()
+    }
+
+    pub fn reset_window_backoff(&mut self, label: &str) {
+        self.crash_history.remove(label);
+    }
+
+    // locks a window to an origin; swaps the worker process if site isolation detects an origin change
+    pub fn lock_window_origin(&mut self, label: &str, origin: &str) -> Result<bool, String> {
+        let normalized =
+            origin_of_url(origin).ok_or_else(|| format!("invalid site origin '{origin}'"))?;
+        let prev = self.window_origins.get(label).cloned();
+        let needs_swap = self.site_isolation && prev.as_ref().is_some_and(|p| p != &normalized);
+        let window = self
+            .windows
+            .get_mut(label)
+            .ok_or_else(|| format!("unknown window '{label}'"))?;
+        if needs_swap {
+            window.recycle_process_for_origin_swap()?;
+            self.telemetry.site_isolation_swaps =
+                self.telemetry.site_isolation_swaps.saturating_add(1);
+        }
+        self.window_origins.insert(label.to_string(), normalized);
+        Ok(needs_swap)
+    }
+
+    // navigates a window while enforcing process-level site isolation across origin changes
+    pub fn navigate_window(&mut self, label: &str, url: &str) -> Result<NavigationOutcome, String> {
+        let next_origin = origin_of_url(url);
+        let prev_origin = self.window_origin(label);
+        let needs_swap = self.site_isolation
+            && matches!((&prev_origin, &next_origin), (Some(a), Some(b)) if a != b);
+        let window = self
+            .windows
+            .get_mut(label)
+            .ok_or_else(|| format!("unknown window '{label}'"))?;
+        if needs_swap {
+            window.recycle_process_for_origin_swap()?;
+            self.telemetry.site_isolation_swaps =
+                self.telemetry.site_isolation_swaps.saturating_add(1);
+        }
+        let outcome = window.navigate(url)?;
+        if let Some(origin) = next_origin {
+            self.window_origins.insert(label.to_string(), origin);
+        }
+        Ok(outcome)
     }
 
     pub fn len(&self) -> usize {
@@ -5018,6 +5204,7 @@ impl SandboxedRendererPool {
             let _ = old.set_focused(false);
         }
         self.windows.insert(label.clone(), renderer);
+        self.telemetry.total_opens = self.telemetry.total_opens.saturating_add(1);
         if take_focus || self.focused.is_none() {
             self.focused = Some(label);
         }
@@ -5028,6 +5215,8 @@ impl SandboxedRendererPool {
         let Some(mut renderer) = self.windows.remove(label) else {
             return false;
         };
+        self.window_origins.remove(label);
+        self.crash_history.remove(label);
         renderer.shutdown();
         if self.focused.as_deref() == Some(label) {
             self.focused = self.windows.keys().next().cloned();
@@ -5090,11 +5279,36 @@ impl SandboxedRendererPool {
         name: &str,
         payload: &str,
     ) -> BTreeMap<String, Result<EventOutcome, String>> {
+        let source_origin = if self.site_isolation {
+            self.window_origin(source)
+        } else {
+            None
+        };
+        let target_origins: BTreeMap<String, Option<String>> = if source_origin.is_some() {
+            self.windows
+                .keys()
+                .filter(|label| label.as_str() != source)
+                .map(|label| (label.clone(), self.window_origin(label)))
+                .collect()
+        } else {
+            BTreeMap::new()
+        };
         let mut results = BTreeMap::new();
         for (label, window) in &mut self.windows {
-            if label != source {
-                results.insert(label.clone(), window.emit_event(name, payload));
+            if label == source {
+                continue;
             }
+            if let Some(ref src_org) = source_origin
+                && let Some(Some(dst_org)) = target_origins.get(label)
+                && dst_org != src_org
+            {
+                self.telemetry.cross_origin_broadcasts_blocked = self
+                    .telemetry
+                    .cross_origin_broadcasts_blocked
+                    .saturating_add(1);
+                continue;
+            }
+            results.insert(label.clone(), window.emit_event(name, payload));
         }
         results
     }
@@ -5301,18 +5515,63 @@ impl SandboxedRendererPool {
             .collect()
     }
 
+    #[cfg_attr(debug_assertions, inline(never))]
     pub fn check_all_alive(&mut self) -> Vec<(String, CrashReport)> {
-        let mut crashed = Vec::new();
+        let mut detected = Vec::new();
         for (label, window) in &mut self.windows {
-            if let Some(report) = window.check_alive() {
-                crashed.push((label.clone(), report));
+            if let Some(report) = window.poll_child_crash() {
+                detected.push((label.clone(), report));
             }
         }
-        crashed
+        let now = std::time::Instant::now();
+        let window_dur = std::time::Duration::from_millis(self.backoff_policy.window_ms);
+        for (label, report) in &detected {
+            self.telemetry.total_crashes = self.telemetry.total_crashes.saturating_add(1);
+            let history = self.crash_history.entry(label.clone()).or_default();
+            while let Some(&front) = history.front() {
+                if now.saturating_duration_since(front) > window_dur {
+                    history.pop_front();
+                } else {
+                    break;
+                }
+            }
+            history.push_back(now);
+            let attempt = history.len() as u32;
+            let Some(window) = self.windows.get_mut(label) else {
+                continue;
+            };
+            let effective_limit = self
+                .backoff_policy
+                .max_restarts_in_window
+                .min(u32::from(window.config.max_restarts));
+            if attempt > effective_limit {
+                window.force_recovery_with_report(report.clone());
+                self.telemetry.crash_loops_tripped =
+                    self.telemetry.crash_loops_tripped.saturating_add(1);
+                continue;
+            }
+            let delay_ms = self.backoff_policy.delay_ms_for_attempt(attempt);
+            if delay_ms > 0 {
+                self.telemetry.backoff_throttles =
+                    self.telemetry.backoff_throttles.saturating_add(1);
+                self.telemetry.total_backoff_ms =
+                    self.telemetry.total_backoff_ms.saturating_add(delay_ms);
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            }
+            if window.reap_and_handle(report.clone()) {
+                self.telemetry.total_recoveries = self.telemetry.total_recoveries.saturating_add(1);
+            } else {
+                self.telemetry.crash_loops_tripped =
+                    self.telemetry.crash_loops_tripped.saturating_add(1);
+            }
+        }
+        detected
     }
 
     pub fn shutdown_all(&mut self) {
         let windows = std::mem::take(&mut self.windows);
+        self.window_origins.clear();
+        self.crash_history.clear();
         self.focused = None;
         for (_, mut window) in windows {
             window.shutdown();
@@ -8219,28 +8478,32 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         assert_eq!(drained.len(), MAX_QUEUED_PAGE_EVENTS);
         assert!(drained.last().unwrap().payload.contains("299"));
 
-        // ime composition across ipc clamps mid-utf8-char offsets and commits cleanly
+        // ime composition across ipc clamps mid-utf8-char offsets, reports candidate rect, and commits cleanly
         let ime_win = pool.window_mut("ime").unwrap();
-        let _ = ime_win
+        let focus_ack = ime_win
             .input(WireInputEvent::Click { x: 40.0, y: 15.0 })
             .expect("focus ime input");
-        assert!(
-            ime_win
-                .input(WireInputEvent::CompositionUpdate {
-                    text: "安😀".into(),
-                    cursor: Some((5, 1)),
-                })
-                .expect("ime preedit")
-                .handled
-        );
-        assert!(
-            ime_win
-                .input(WireInputEvent::CompositionCommit {
-                    text: "安😀".into(),
-                })
-                .expect("ime commit")
-                .handled
-        );
+        assert!(focus_ack.ime_cursor_area.is_some());
+        let preedit_ack = ime_win
+            .input(WireInputEvent::CompositionUpdate {
+                text: "安😀".into(),
+                cursor: Some((5, 1)),
+            })
+            .expect("ime preedit");
+        assert!(preedit_ack.handled);
+        let preedit_area = preedit_ack
+            .ime_cursor_area
+            .expect("ime preedit ack carries candidate rect");
+        assert!(preedit_area[2] > 0 && preedit_area[3] > 0);
+        let commit_ack = ime_win
+            .input(WireInputEvent::CompositionCommit {
+                text: "安😀".into(),
+            })
+            .expect("ime commit");
+        assert!(commit_ack.handled);
+        assert!(commit_ack.ime_cursor_area.is_some());
+        let blur_ack = ime_win.input(WireInputEvent::Blur).expect("ime blur");
+        assert_eq!(blur_ack.ime_cursor_area, None);
         let ime_tree = pool
             .accessibility_tree("ime")
             .expect("ime a11y")
@@ -8284,5 +8547,255 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             pool.window("burst").unwrap().rx_buffer_capacity()
         );
         pool.shutdown_all();
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_pool_site_isolation_boundaries() {
+        let html = r#"<!doctype html><html><body><p id="out">init</p><script>
+            const out = document.getElementById("out");
+            const log = [];
+            window.ceri.listen("send-msg", (ev) => {
+                window.ceri.emit("window:broadcast", { event: "sync", payload: ev.payload });
+            });
+            window.ceri.listen("sync", (ev) => {
+                log.push("got:" + ev.payload.tag);
+                out.textContent = log.join("|");
+            });
+        </script></body></html>"#;
+
+        struct OriginBroker {
+            html: Vec<u8>,
+        }
+        impl HostResourceBroker for OriginBroker {
+            fn resolve(&self, url: &str) -> ResourceReply {
+                if url.starts_with("https://app.ceri.invalid/")
+                    || url.starts_with("https://files.ceri.invalid/")
+                {
+                    ResourceReply::Ok {
+                        mime_type: "text/html; charset=utf-8".into(),
+                        body: self.html.clone(),
+                    }
+                } else {
+                    ResourceReply::NotFound
+                }
+            }
+        }
+
+        struct NoopBridge;
+        impl HostCommandBridge for NoopBridge {
+            fn permits(&self, _w: &str, _o: &str, _c: &str) -> bool {
+                true
+            }
+            fn invoke(&self, _call: CommandCall) -> Result<String, CommandError> {
+                Ok("null".into())
+            }
+        }
+
+        let broker: Arc<dyn HostResourceBroker> = Arc::new(OriginBroker {
+            html: html.as_bytes().to_vec(),
+        });
+        let mut pool = SandboxedRendererPool::with_max_windows(4).with_site_isolation(true);
+        assert!(pool.site_isolation());
+        for label in ["a1", "a2", "b1"] {
+            let mut cfg = test_worker_config(Size {
+                width: 240.0,
+                height: 160.0,
+            });
+            cfg.window_label = label.into();
+            cfg.focused = label == "a1";
+            cfg.max_restarts = 0;
+            pool.open_window(
+                cfg,
+                broker.clone(),
+                RendererBridges {
+                    commands: Some(Arc::new(NoopBridge)),
+                    dialogs: None,
+                },
+            )
+            .expect("open site window");
+        }
+        assert_eq!(pool.telemetry().total_opens, 3);
+
+        assert!(
+            pool.navigate_window("a1", "https://app.ceri.invalid/")
+                .expect("nav a1")
+                .ok
+        );
+        assert!(
+            pool.navigate_window("a2", "https://app.ceri.invalid/")
+                .expect("nav a2")
+                .ok
+        );
+        // load b1's listener page, then lock b1 into a separate site-isolation origin partition
+        assert!(
+            pool.window_mut("b1")
+                .unwrap()
+                .navigate("https://app.ceri.invalid/")
+                .expect("nav b1")
+                .ok
+        );
+        assert!(
+            !pool
+                .lock_window_origin("b1", "https://tenant-b.ceri.invalid")
+                .expect("lock b1 origin")
+        );
+        assert_eq!(
+            pool.windows_for_origin("https://app.ceri.invalid"),
+            vec!["a1".to_string(), "a2".to_string()]
+        );
+        assert_eq!(
+            pool.windows_for_origin("https://tenant-b.ceri.invalid"),
+            vec!["b1".to_string()]
+        );
+
+        // same-origin broadcast from a1 reaches a2 while cross-origin b1 is blocked
+        pool.emit_to("a1", "send-msg", "{\"tag\":\"alpha-only\"}")
+            .expect("emit broadcast");
+        let relayed = pool.relay_broadcasts();
+        assert_eq!(relayed.len(), 1);
+        assert_eq!(pool.telemetry().cross_origin_broadcasts_blocked, 1);
+        let a2_tree = pool.accessibility_tree("a2").expect("a2 a11y").unwrap();
+        let b1_tree = pool.accessibility_tree("b1").expect("b1 a11y").unwrap();
+        assert!(a2_tree.contains_text("got:alpha-only"), "{a2_tree:?}");
+        assert!(!b1_tree.contains_text("got:alpha-only"), "{b1_tree:?}");
+
+        // cross-origin navigation on a1 swaps to a fresh worker process (new pid + epoch bump)
+        let pid_before = pool.window("a1").unwrap().pid().expect("a1 pid before");
+        let epoch_before = pool.window_epoch("a1").expect("a1 epoch before");
+        let _ = pool
+            .navigate_window("a1", "https://external.ceri.invalid/start")
+            .expect("cross-origin nav");
+        let pid_after = pool.window("a1").unwrap().pid().expect("a1 pid after");
+        let epoch_after = pool.window_epoch("a1").expect("a1 epoch after");
+        assert_ne!(pid_before, pid_after, "cross-origin nav must swap process");
+        assert_eq!(epoch_after, epoch_before + 1);
+        assert_eq!(pool.telemetry().site_isolation_swaps, 1);
+        assert_eq!(
+            pool.window_origin("a1").as_deref(),
+            Some("https://external.ceri.invalid")
+        );
+
+        // returning to app.ceri.invalid swaps again, then same-origin navigation keeps the process
+        assert!(
+            pool.navigate_window("a1", "https://app.ceri.invalid/")
+                .expect("return to app origin")
+                .ok
+        );
+        let pid_app = pool.window("a1").unwrap().pid().expect("a1 pid app");
+        let epoch_app = pool.window_epoch("a1").expect("a1 epoch app");
+        assert_ne!(pid_after, pid_app);
+        assert_eq!(epoch_app, epoch_after + 1);
+        assert_eq!(pool.telemetry().site_isolation_swaps, 2);
+
+        assert!(
+            pool.navigate_window("a1", "https://app.ceri.invalid/next")
+                .expect("same-origin nav")
+                .ok
+        );
+        assert_eq!(pool.window("a1").unwrap().pid(), Some(pid_app));
+        assert_eq!(pool.window_epoch("a1"), Some(epoch_app));
+        assert_eq!(pool.telemetry().site_isolation_swaps, 2);
+
+        // lock_window_origin across origins also enforces a fresh process swap
+        assert!(
+            pool.lock_window_origin("b1", "https://tenant-c.ceri.invalid")
+                .expect("re-lock b1")
+        );
+        assert_eq!(pool.telemetry().site_isolation_swaps, 3);
+        assert!(pool.lock_window_origin("b1", "not a url").is_err());
+
+        pool.shutdown_all();
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_pool_crash_loop_backoff_and_telemetry() {
+        let policy = CrashBackoffPolicy {
+            base_delay_ms: 10,
+            max_delay_ms: 30,
+            window_ms: 15_000,
+            max_restarts_in_window: 2,
+        };
+        assert_eq!(policy.delay_ms_for_attempt(0), 0);
+        assert_eq!(policy.delay_ms_for_attempt(1), 10);
+        assert_eq!(policy.delay_ms_for_attempt(2), 20);
+        assert_eq!(policy.delay_ms_for_attempt(3), 30);
+        assert_eq!(policy.delay_ms_for_attempt(16), 30);
+
+        let broker: Arc<dyn HostResourceBroker> = Arc::new(MapBroker::new().insert(
+            "/",
+            "text/html; charset=utf-8",
+            b"<!doctype html><html><body><p>backoff-ok</p></body></html>".to_vec(),
+        ));
+        let mut pool = SandboxedRendererPool::with_max_windows(2).with_backoff_policy(policy);
+        assert_eq!(pool.backoff_policy(), policy);
+        let mut cfg = test_worker_config(Size {
+            width: 240.0,
+            height: 160.0,
+        });
+        cfg.window_label = "loop".into();
+        cfg.max_restarts = 5;
+        pool.open_window(cfg, broker, RendererBridges::default())
+            .expect("open loop window");
+        assert!(
+            pool.navigate_window("loop", "https://app.ceri.invalid/")
+                .expect("nav loop")
+                .ok
+        );
+
+        let wait_crash = |pool: &mut SandboxedRendererPool| {
+            pool.window_mut("loop")
+                .unwrap()
+                .terminate_child()
+                .expect("terminate loop child");
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while std::time::Instant::now() < deadline {
+                let crashed = pool.check_all_alive();
+                if crashed.iter().any(|(label, _)| label == "loop") {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!("timed out waiting for loop worker crash");
+        };
+
+        // crash 1 -> exponential backoff 10ms + clean recovery
+        let pid0 = pool.window("loop").unwrap().pid().expect("pid0");
+        wait_crash(&mut pool);
+        let pid1 = pool.window("loop").unwrap().pid().expect("pid1");
+        assert_ne!(pid0, pid1);
+        assert!(!pool.window("loop").unwrap().is_in_recovery());
+        assert_eq!(pool.telemetry().total_crashes, 1);
+        assert_eq!(pool.telemetry().total_recoveries, 1);
+        assert_eq!(pool.telemetry().backoff_throttles, 1);
+        assert_eq!(pool.telemetry().total_backoff_ms, 10);
+        assert_eq!(pool.telemetry().crash_loops_tripped, 0);
+
+        // crash 2 -> exponential backoff 20ms + clean recovery
+        wait_crash(&mut pool);
+        let pid2 = pool.window("loop").unwrap().pid().expect("pid2");
+        assert_ne!(pid1, pid2);
+        assert!(!pool.window("loop").unwrap().is_in_recovery());
+        assert_eq!(pool.telemetry().total_crashes, 2);
+        assert_eq!(pool.telemetry().total_recoveries, 2);
+        assert_eq!(pool.telemetry().backoff_throttles, 2);
+        assert_eq!(pool.telemetry().total_backoff_ms, 30);
+        assert_eq!(pool.telemetry().crash_loops_tripped, 0);
+
+        // crash 3 inside window exceeds max_restarts_in_window=2 -> trips circuit breaker into recovery
+        wait_crash(&mut pool);
+        assert!(pool.window("loop").unwrap().is_in_recovery());
+        assert_eq!(pool.telemetry().total_crashes, 3);
+        assert_eq!(pool.telemetry().total_recoveries, 2);
+        assert_eq!(pool.telemetry().crash_loops_tripped, 1);
+        assert_eq!(pool.telemetry().total_backoff_ms, 30);
+
+        pool.reset_window_backoff("loop");
+        pool.shutdown_all();
+    }
+
+    #[test]
+    fn sandboxed_renderer_pool_enforces_site_isolation_and_crash_loop_backoff() {
+        assert_pool_site_isolation_boundaries();
+        assert_pool_crash_loop_backoff_and_telemetry();
     }
 }

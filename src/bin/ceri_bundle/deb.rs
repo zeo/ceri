@@ -14,6 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const MAX_USTAR_MTIME: u64 = 0o77_777_777_777;
 const MAX_AR_SIZE: usize = 9_999_999_999;
 const MAX_ICON_DIM: u32 = 4096;
+const MAX_ICON_BYTES: u64 = 8 * 1024 * 1024;
 
 // winit loads these for x11 and wayland windows, whichever the session has
 const DEPENDS: &str = "libgcc-s1, libxkbcommon0, libxkbcommon-x11-0, libx11-6, libx11-xcb1, \
@@ -70,6 +71,11 @@ fn write_with_mtime(
         let executable =
             is_main || (program && std::fs::metadata(&path)?.permissions().mode() & 0o111 != 0);
         if is_main {
+            if bytes.is_empty() {
+                return Err(
+                    format!("debian bundle main binary {} is empty", project.binary).into(),
+                );
+            }
             found_main_binary = true;
             glibc = needed_glibc(&bytes);
         }
@@ -97,7 +103,7 @@ fn write_with_mtime(
     );
     let mut seen_icons = BTreeSet::new();
     for icon in &project.icons {
-        let bytes = std::fs::read(icon)?;
+        let bytes = super::read_regular_file_bounded(icon, MAX_ICON_BYTES, "debian icon")?;
         let ext = icon
             .extension()
             .and_then(|extension| extension.to_str())
@@ -770,6 +776,71 @@ mod tests {
             ..project
         };
         assert!(write_with_mtime(&dup_project, &app, &root.join("out3"), mtime).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn deb_rejects_empty_binary_symlinks_and_corrupt_or_symlinked_icons() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("ceri-deb-edge-{}-{nonce}", std::process::id()));
+        let app = root.join("app");
+        let out = root.join("out");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+
+        let png = root.join("ok.png");
+        let rgba = [1u8, 2, 3, 255].repeat(16 * 16);
+        std::fs::write(&png, ceri_engine::png_from_rgba(16, 16, &rgba)).unwrap();
+
+        let base = Project {
+            manifest: root.join("Cargo.toml"),
+            target_directory: root.join("target"),
+            identifier: "dev.ceri.debedge".into(),
+            name: "DebEdge".into(),
+            version: "1.0.0".into(),
+            description: None,
+            authors: Vec::new(),
+            publisher: None,
+            binary: "deb_edge".into(),
+            icons: vec![png.clone()],
+            resources: Vec::new(),
+            sign_command: Vec::new(),
+            mime_types: Vec::new(),
+            categories: Vec::new(),
+        };
+
+        // empty main binary fails cleanly
+        std::fs::write(app.join("deb_edge"), b"").unwrap();
+        assert!(write_with_mtime(&base, &app, &out, 1_700_000_000).is_err());
+
+        // symlinked icon fails cleanly
+        std::fs::write(app.join("deb_edge"), b"\x7fELFpayload").unwrap();
+        let sym_icon = root.join("link.png");
+        std::os::unix::fs::symlink(&png, &sym_icon).unwrap();
+        let sym_icon_proj = Project {
+            icons: vec![sym_icon],
+            ..base.clone()
+        };
+        assert!(write_with_mtime(&sym_icon_proj, &app, &out, 1_700_000_000).is_err());
+
+        // corrupt svg icon fails cleanly
+        let bad_svg = root.join("bad.svg");
+        std::fs::write(&bad_svg, b"<html>not svg</html>").unwrap();
+        let bad_svg_proj = Project {
+            icons: vec![bad_svg],
+            ..base.clone()
+        };
+        assert!(write_with_mtime(&bad_svg_proj, &app, &out, 1_700_000_000).is_err());
+
+        // symlink inside app tree fails cleanly
+        let sym_asset = app.join("escape.txt");
+        std::os::unix::fs::symlink(&png, &sym_asset).unwrap();
+        assert!(write_with_mtime(&base, &app, &out, 1_700_000_000).is_err());
 
         let _ = std::fs::remove_dir_all(&root);
     }

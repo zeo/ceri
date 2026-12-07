@@ -403,6 +403,23 @@ pub enum GpuTextureDimension {
     D2,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum GpuTextureViewDimension {
+    #[default]
+    D2,
+    D2Array,
+    Cube,
+}
+
+pub const fn max_mip_levels(width: u32, height: u32) -> u32 {
+    let max_dim = if width > height { width } else { height };
+    if max_dim == 0 {
+        0
+    } else {
+        32 - max_dim.leading_zeros()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GpuTextureDescriptor {
     pub label: Option<String>,
@@ -414,11 +431,103 @@ pub struct GpuTextureDescriptor {
     pub sample_count: u32,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GpuTextureExDescriptor {
+    pub label: Option<String>,
+    pub width: u32,
+    pub height: u32,
+    pub depth_or_array_layers: u32,
+    pub mip_level_count: u32,
+    pub format: GpuTextureFormat,
+    pub usage: GpuTextureUsage,
+    pub view_dimension: GpuTextureViewDimension,
+    pub sample_count: u32,
+}
+
+impl GpuTextureExDescriptor {
+    pub fn from_2d(desc: &GpuTextureDescriptor) -> Self {
+        Self {
+            label: desc.label.clone(),
+            width: desc.width,
+            height: desc.height,
+            depth_or_array_layers: 1,
+            mip_level_count: 1,
+            format: desc.format,
+            usage: desc.usage,
+            view_dimension: GpuTextureViewDimension::D2,
+            sample_count: desc.sample_count,
+        }
+    }
+
+    pub fn d2_mipmapped(
+        width: u32,
+        height: u32,
+        mip_level_count: u32,
+        format: GpuTextureFormat,
+        usage: GpuTextureUsage,
+    ) -> Self {
+        Self {
+            label: None,
+            width,
+            height,
+            depth_or_array_layers: 1,
+            mip_level_count,
+            format,
+            usage,
+            view_dimension: GpuTextureViewDimension::D2,
+            sample_count: 1,
+        }
+    }
+
+    pub fn d2_array(
+        width: u32,
+        height: u32,
+        array_layers: u32,
+        mip_level_count: u32,
+        format: GpuTextureFormat,
+        usage: GpuTextureUsage,
+    ) -> Self {
+        Self {
+            label: None,
+            width,
+            height,
+            depth_or_array_layers: array_layers,
+            mip_level_count,
+            format,
+            usage,
+            view_dimension: GpuTextureViewDimension::D2Array,
+            sample_count: 1,
+        }
+    }
+
+    pub fn cube(
+        size: u32,
+        mip_level_count: u32,
+        format: GpuTextureFormat,
+        usage: GpuTextureUsage,
+    ) -> Self {
+        Self {
+            label: None,
+            width: size,
+            height: size,
+            depth_or_array_layers: 6,
+            mip_level_count,
+            format,
+            usage,
+            view_dimension: GpuTextureViewDimension::Cube,
+            sample_count: 1,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct GpuTexture {
     id: u64,
     width: u32,
     height: u32,
+    mip_level_count: u32,
+    array_layers: u32,
+    view_dimension: GpuTextureViewDimension,
     format: GpuTextureFormat,
     usage: GpuTextureUsage,
     sample_count: u32,
@@ -437,6 +546,30 @@ impl GpuTexture {
         self.height
     }
 
+    pub const fn mip_level_count(self) -> u32 {
+        self.mip_level_count
+    }
+
+    pub const fn array_layers(self) -> u32 {
+        self.array_layers
+    }
+
+    pub const fn view_dimension(self) -> GpuTextureViewDimension {
+        self.view_dimension
+    }
+
+    pub const fn mip_size(self, mip_level: u32) -> (u32, u32) {
+        let w = match self.width.checked_shr(mip_level) {
+            Some(v) if v > 0 => v,
+            _ => 1,
+        };
+        let h = match self.height.checked_shr(mip_level) {
+            Some(v) if v > 0 => v,
+            _ => 1,
+        };
+        (w, h)
+    }
+
     pub const fn format(self) -> GpuTextureFormat {
         self.format
     }
@@ -447,6 +580,110 @@ impl GpuTexture {
 
     pub const fn sample_count(self) -> u32 {
         self.sample_count
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GpuTexelCopyBufferLayout {
+    pub offset: u64,
+    pub bytes_per_row: u32,
+    pub rows_per_image: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GpuTexelCopyTextureInfo {
+    pub texture: GpuTexture,
+    pub mip_level: u32,
+    pub origin: [u32; 3],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GpuExtent3d {
+    pub width: u32,
+    pub height: u32,
+    pub depth_or_array_layers: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GpuQueryType {
+    Occlusion,
+    Timestamp,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GpuQuerySetDescriptor {
+    pub label: Option<String>,
+    pub query_type: GpuQueryType,
+    pub count: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct GpuQuerySet {
+    id: u64,
+    query_type: GpuQueryType,
+    count: u32,
+}
+
+impl GpuQuerySet {
+    pub const fn id(self) -> u64 {
+        self.id
+    }
+
+    pub const fn query_type(self) -> GpuQueryType {
+        self.query_type
+    }
+
+    pub const fn count(self) -> u32 {
+        self.count
+    }
+}
+
+pub struct GpuExternalTexture {
+    device: GpuDevice,
+    texture: GpuTexture,
+    source_width: u32,
+    source_height: u32,
+    timestamp_secs: f64,
+    zero_copy: bool,
+    expired: bool,
+}
+
+impl GpuExternalTexture {
+    pub const fn texture(&self) -> GpuTexture {
+        self.texture
+    }
+
+    pub const fn width(&self) -> u32 {
+        self.source_width
+    }
+
+    pub const fn height(&self) -> u32 {
+        self.source_height
+    }
+
+    pub const fn timestamp_secs(&self) -> f64 {
+        self.timestamp_secs
+    }
+
+    pub const fn is_zero_copy(&self) -> bool {
+        self.zero_copy
+    }
+
+    pub const fn is_expired(&self) -> bool {
+        self.expired
+    }
+
+    pub fn expire(&mut self) {
+        if !self.expired {
+            self.expired = true;
+            self.device.destroy_texture(self.texture);
+        }
+    }
+}
+
+impl Drop for GpuExternalTexture {
+    fn drop(&mut self) {
+        self.expire();
     }
 }
 
@@ -655,6 +892,20 @@ pub enum GpuRenderProgram {
         uv_scale: [f32; 2],
         uv_offset: [f32; 2],
     },
+    // samples a specific mip level of a 2d texture at group 0 binding 0
+    SampleTextureMip {
+        mip_level: f32,
+    },
+    // samples a specific layer and mip of a texture_2d_array at group 0 binding 0
+    SampleTextureArray {
+        array_layer: u32,
+        mip_level: f32,
+    },
+    // samples one cube face (0=+x, 1=-x, 2=+y, 3=-y, 4=+z, 5=-z) and mip of a texture_cube
+    SampleTextureCube {
+        face: u32,
+        mip_level: f32,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -799,6 +1050,7 @@ enum GpuCommand {
         attachment: GpuRenderPassColorAttachment,
         depth_stencil: Option<GpuRenderPassDepthStencilAttachment>,
         ops: Vec<RenderDrawOp>,
+        occlusion_resets: Vec<(GpuQuerySet, u32)>,
     },
     CopyBufferToBuffer {
         src: GpuBuffer,
@@ -816,6 +1068,34 @@ enum GpuCommand {
         src: GpuBuffer,
         bytes_per_row: u32,
         dst: GpuTexture,
+    },
+    CopyBufferToTextureEx {
+        src: GpuBuffer,
+        layout: GpuTexelCopyBufferLayout,
+        dst: GpuTexelCopyTextureInfo,
+        size: GpuExtent3d,
+    },
+    CopyTextureToTexture {
+        src: GpuTexelCopyTextureInfo,
+        dst: GpuTexelCopyTextureInfo,
+        size: GpuExtent3d,
+    },
+    CopyTextureToBufferEx {
+        src: GpuTexelCopyTextureInfo,
+        dst: GpuBuffer,
+        layout: GpuTexelCopyBufferLayout,
+        size: GpuExtent3d,
+    },
+    WriteTimestamp {
+        query_set: GpuQuerySet,
+        query_index: u32,
+    },
+    ResolveQuerySet {
+        query_set: GpuQuerySet,
+        first_query: u32,
+        query_count: u32,
+        destination: GpuBuffer,
+        destination_offset: u64,
     },
 }
 
@@ -848,6 +1128,7 @@ struct RenderDrawOp {
     index_buffer: Option<(GpuBuffer, GpuIndexFormat, u64)>,
     viewport: Option<[f32; 4]>,
     scissor: Option<[u32; 4]>,
+    occlusion_query: Option<(GpuQuerySet, u32)>,
     draw: RenderDrawKind,
 }
 
@@ -891,6 +1172,8 @@ impl GpuCommandEncoder {
             index_buffer: None,
             viewport: None,
             scissor: None,
+            active_occlusion: None,
+            occlusion_resets: Vec::new(),
             ops: Vec::new(),
         }
     }
@@ -925,6 +1208,70 @@ impl GpuCommandEncoder {
             src,
             bytes_per_row,
             dst,
+        });
+    }
+
+    pub fn copy_buffer_to_texture_ex(
+        &mut self,
+        src: GpuBuffer,
+        layout: GpuTexelCopyBufferLayout,
+        dst: GpuTexelCopyTextureInfo,
+        size: GpuExtent3d,
+    ) {
+        self.commands.push(GpuCommand::CopyBufferToTextureEx {
+            src,
+            layout,
+            dst,
+            size,
+        });
+    }
+
+    pub fn copy_texture_to_texture(
+        &mut self,
+        src: GpuTexelCopyTextureInfo,
+        dst: GpuTexelCopyTextureInfo,
+        size: GpuExtent3d,
+    ) {
+        self.commands
+            .push(GpuCommand::CopyTextureToTexture { src, dst, size });
+    }
+
+    pub fn copy_texture_to_buffer_ex(
+        &mut self,
+        src: GpuTexelCopyTextureInfo,
+        dst: GpuBuffer,
+        layout: GpuTexelCopyBufferLayout,
+        size: GpuExtent3d,
+    ) {
+        self.commands.push(GpuCommand::CopyTextureToBufferEx {
+            src,
+            dst,
+            layout,
+            size,
+        });
+    }
+
+    pub fn write_timestamp(&mut self, query_set: GpuQuerySet, query_index: u32) {
+        self.commands.push(GpuCommand::WriteTimestamp {
+            query_set,
+            query_index,
+        });
+    }
+
+    pub fn resolve_query_set(
+        &mut self,
+        query_set: GpuQuerySet,
+        first_query: u32,
+        query_count: u32,
+        destination: GpuBuffer,
+        destination_offset: u64,
+    ) {
+        self.commands.push(GpuCommand::ResolveQuerySet {
+            query_set,
+            first_query,
+            query_count,
+            destination,
+            destination_offset,
         });
     }
 
@@ -996,6 +1343,8 @@ pub struct GpuRenderPass<'a> {
     index_buffer: Option<(GpuBuffer, GpuIndexFormat, u64)>,
     viewport: Option<[f32; 4]>,
     scissor: Option<[u32; 4]>,
+    active_occlusion: Option<(GpuQuerySet, u32)>,
+    occlusion_resets: Vec<(GpuQuerySet, u32)>,
     ops: Vec<RenderDrawOp>,
 }
 
@@ -1032,6 +1381,15 @@ impl GpuRenderPass<'_> {
         self.scissor = Some([x, y, width, height]);
     }
 
+    pub fn begin_occlusion_query(&mut self, query_set: GpuQuerySet, query_index: u32) {
+        self.active_occlusion = Some((query_set, query_index));
+        self.occlusion_resets.push((query_set, query_index));
+    }
+
+    pub fn end_occlusion_query(&mut self) {
+        self.active_occlusion = None;
+    }
+
     pub fn draw(&mut self, vertex_count: u32, first_vertex: u32) {
         if let Some(pipeline) = self.pipeline {
             self.ops.push(RenderDrawOp {
@@ -1041,6 +1399,7 @@ impl GpuRenderPass<'_> {
                 index_buffer: None,
                 viewport: self.viewport,
                 scissor: self.scissor,
+                occlusion_query: self.active_occlusion,
                 draw: RenderDrawKind::NonIndexed {
                     vertex_count,
                     first_vertex,
@@ -1058,6 +1417,7 @@ impl GpuRenderPass<'_> {
                 index_buffer: self.index_buffer,
                 viewport: self.viewport,
                 scissor: self.scissor,
+                occlusion_query: self.active_occlusion,
                 draw: RenderDrawKind::Indexed {
                     index_count,
                     first_index,
@@ -1076,6 +1436,7 @@ impl GpuRenderPass<'_> {
                 index_buffer: None,
                 viewport: self.viewport,
                 scissor: self.scissor,
+                occlusion_query: self.active_occlusion,
                 draw: RenderDrawKind::Indirect {
                     buffer: indirect_buffer,
                     offset: indirect_offset,
@@ -1093,6 +1454,7 @@ impl GpuRenderPass<'_> {
                 index_buffer: self.index_buffer,
                 viewport: self.viewport,
                 scissor: self.scissor,
+                occlusion_query: self.active_occlusion,
                 draw: RenderDrawKind::IndexedIndirect {
                     buffer: indirect_buffer,
                     offset: indirect_offset,
@@ -1105,10 +1467,12 @@ impl GpuRenderPass<'_> {
 impl Drop for GpuRenderPass<'_> {
     fn drop(&mut self) {
         let ops = std::mem::take(&mut self.ops);
+        let occlusion_resets = std::mem::take(&mut self.occlusion_resets);
         self.encoder.commands.push(GpuCommand::RenderPass {
             attachment: self.attachment,
             depth_stencil: self.depth_stencil,
             ops,
+            occlusion_resets,
         });
     }
 }
@@ -4565,10 +4929,35 @@ trait GpuBackend: Send {
     fn write_buffer(&mut self, id: u64, offset: u64, data: &[u8]) -> Result<(), String>;
     fn read_buffer(&mut self, id: u64, offset: u64, size: u64) -> Result<Vec<u8>, String>;
 
-    fn create_texture(&mut self, id: u64, desc: &GpuTextureDescriptor) -> Result<(), String>;
+    fn create_texture_ex(&mut self, id: u64, desc: &GpuTextureExDescriptor) -> Result<(), String>;
     fn destroy_texture(&mut self, id: u64);
     fn write_texture(&mut self, id: u64, data: &[u8], bytes_per_row: u32) -> Result<(), String>;
+    fn write_texture_subresource(
+        &mut self,
+        id: u64,
+        mip_level: u32,
+        array_layer: u32,
+        data: &[u8],
+        bytes_per_row: u32,
+    ) -> Result<(), String>;
     fn read_texture(&mut self, id: u64) -> Result<Vec<u8>, String>;
+    fn read_texture_subresource(
+        &mut self,
+        id: u64,
+        mip_level: u32,
+        array_layer: u32,
+    ) -> Result<Vec<u8>, String>;
+
+    #[cfg(target_os = "windows")]
+    fn import_shared_d3d11_texture(
+        &mut self,
+        _id: u64,
+        _shared_handle: isize,
+        _width: u32,
+        _height: u32,
+    ) -> Result<Option<GpuTextureFormat>, String> {
+        Ok(None)
+    }
 
     #[cfg(all(target_os = "windows", feature = "windowed"))]
     fn export_shared_texture(
@@ -4577,6 +4966,9 @@ trait GpuBackend: Send {
     ) -> Result<Option<SharedD3d11TextureHandle>, String> {
         Ok(None)
     }
+
+    fn create_query_set(&mut self, id: u64, desc: &GpuQuerySetDescriptor) -> Result<(), String>;
+    fn destroy_query_set(&mut self, id: u64);
 
     fn create_sampler(&mut self, id: u64, desc: &GpuSamplerDescriptor) -> Result<(), String>;
     fn destroy_sampler(&mut self, id: u64);
@@ -4614,10 +5006,44 @@ mod software {
     struct SwTexture {
         width: u32,
         height: u32,
+        mip_level_count: u32,
+        array_layers: u32,
+        view_dimension: GpuTextureViewDimension,
         format: GpuTextureFormat,
         usage: GpuTextureUsage,
         sample_count: u32,
-        data: Vec<u8>,
+        // indexed as array_layer * mip_level_count + mip_level
+        subresources: Vec<Vec<u8>>,
+    }
+
+    impl SwTexture {
+        fn mip_dims(&self, mip_level: u32) -> (u32, u32) {
+            let w = self.width.checked_shr(mip_level).unwrap_or(0).max(1);
+            let h = self.height.checked_shr(mip_level).unwrap_or(0).max(1);
+            (w, h)
+        }
+
+        fn subresource_index(&self, mip_level: u32, array_layer: u32) -> Option<usize> {
+            if mip_level >= self.mip_level_count || array_layer >= self.array_layers {
+                return None;
+            }
+            (array_layer as usize)
+                .checked_mul(self.mip_level_count as usize)?
+                .checked_add(mip_level as usize)
+        }
+
+        fn level0(&self) -> &[u8] {
+            &self.subresources[0]
+        }
+
+        fn level0_mut(&mut self) -> &mut [u8] {
+            &mut self.subresources[0]
+        }
+    }
+
+    struct SwQuerySet {
+        query_type: GpuQueryType,
+        values: Vec<u64>,
     }
 
     struct SwComputePipeline {
@@ -4639,6 +5065,11 @@ mod software {
             uv_scale: [f32; 2],
             uv_offset: [f32; 2],
         },
+        SampleSubresource {
+            array_layer: u32,
+            mip_level: f32,
+            expected_dim: GpuTextureViewDimension,
+        },
     }
 
     struct SwRenderPipeline {
@@ -4653,8 +5084,11 @@ mod software {
         buffers: HashMap<u64, SwBuffer>,
         textures: HashMap<u64, SwTexture>,
         samplers: HashMap<u64, GpuSamplerDescriptor>,
+        query_sets: HashMap<u64, SwQuerySet>,
         compute_pipelines: HashMap<u64, SwComputePipeline>,
         render_pipelines: HashMap<u64, SwRenderPipeline>,
+        clock_origin: Option<std::time::Instant>,
+        last_timestamp_ns: u64,
     }
 
     fn encode_rgba_pixel(format: GpuTextureFormat, c: [f32; 4]) -> [u8; 4] {
@@ -4748,18 +5182,20 @@ mod software {
             return true;
         };
         let sc = dtex.sample_count as usize;
+        let format = dtex.format;
         let idx =
             (((y as usize) * (dtex.width as usize) + (x as usize)) * sc + sample as usize) * 4;
-        if idx + 4 > dtex.data.len() {
+        let data = dtex.level0_mut();
+        if idx + 4 > data.len() {
             return false;
         }
-        let existing = f32::from_le_bytes(dtex.data[idx..idx + 4].try_into().unwrap());
-        let incoming = quantize_depth(dtex.format, z);
+        let existing = f32::from_le_bytes(data[idx..idx + 4].try_into().unwrap());
+        let incoming = quantize_depth(format, z);
         if !compare_depth(ds.depth_compare, incoming, existing) {
             return false;
         }
         if ds.depth_write_enabled {
-            dtex.data[idx..idx + 4].copy_from_slice(&incoming.to_le_bytes());
+            data[idx..idx + 4].copy_from_slice(&incoming.to_le_bytes());
         }
         true
     }
@@ -4773,37 +5209,41 @@ mod software {
         blend: GpuBlendState,
     ) {
         let sc = tex.sample_count as usize;
+        let format = tex.format;
         let idx = (((y as usize) * (tex.width as usize) + (x as usize)) * sc + sample as usize) * 4;
-        if idx + 4 > tex.data.len() {
+        let data = tex.level0_mut();
+        if idx + 4 > data.len() {
             return;
         }
         let final_color = match blend {
             GpuBlendState::Replace => src,
             GpuBlendState::AlphaBlending => {
-                let dst_px: [u8; 4] = tex.data[idx..idx + 4].try_into().unwrap();
-                blend_pixel(decode_rgba_pixel(tex.format, dst_px), src, blend)
+                let dst_px: [u8; 4] = data[idx..idx + 4].try_into().unwrap();
+                blend_pixel(decode_rgba_pixel(format, dst_px), src, blend)
             }
         };
-        let encoded = encode_rgba_pixel(tex.format, final_color);
-        tex.data[idx..idx + 4].copy_from_slice(&encoded);
+        let encoded = encode_rgba_pixel(format, final_color);
+        data[idx..idx + 4].copy_from_slice(&encoded);
     }
 
     fn resolve_msaa_texture(src: &SwTexture, dst: &mut SwTexture) {
         let sc = src.sample_count as usize;
         let pixels = (src.width as usize) * (src.height as usize);
         let half = sc / 2;
+        let src_data = src.level0();
+        let dst_data = dst.level0_mut();
         for px in 0..pixels {
             let mut sums = [0usize; 4];
             let base = px * sc * 4;
             for s in 0..sc {
                 let off = base + s * 4;
                 for (c, sum) in sums.iter_mut().enumerate() {
-                    *sum += src.data[off + c] as usize;
+                    *sum += src_data[off + c] as usize;
                 }
             }
             let out_off = px * 4;
             for (c, &sum) in sums.iter().enumerate() {
-                dst.data[out_off + c] = ((sum + half) / sc) as u8;
+                dst_data[out_off + c] = ((sum + half) / sc) as u8;
             }
         }
     }
@@ -4828,36 +5268,54 @@ mod software {
         }
     }
 
-    fn sample_texel(tex: &SwTexture, x: u32, y: u32) -> [f32; 4] {
-        let at = ((y * tex.width + x) * 4) as usize;
-        let px: [u8; 4] = tex.data[at..at + 4].try_into().unwrap();
-        decode_rgba_pixel(tex.format, px)
+    fn sample_texel_subresource(
+        data: &[u8],
+        width: u32,
+        format: GpuTextureFormat,
+        x: u32,
+        y: u32,
+    ) -> [f32; 4] {
+        let at = ((y * width + x) * 4) as usize;
+        let px: [u8; 4] = data[at..at + 4].try_into().unwrap();
+        decode_rgba_pixel(format, px)
     }
 
-    fn sample_texture(tex: &SwTexture, sampler: &GpuSamplerDescriptor, u: f32, v: f32) -> [f32; 4] {
+    fn sample_texture_subresource(
+        tex: &SwTexture,
+        mip_level: u32,
+        array_layer: u32,
+        sampler: &GpuSamplerDescriptor,
+        u: f32,
+        v: f32,
+    ) -> [f32; 4] {
+        let mip = mip_level.min(tex.mip_level_count.saturating_sub(1));
+        let layer = array_layer.min(tex.array_layers.saturating_sub(1));
+        let (w, h) = tex.mip_dims(mip);
+        let idx = tex.subresource_index(mip, layer).unwrap_or(0);
+        let data = &tex.subresources[idx];
         let linear = sampler.mag_filter == GpuFilterMode::Linear
             || sampler.min_filter == GpuFilterMode::Linear;
         if !linear {
-            let fx = (u * tex.width as f32).floor() as i32;
-            let fy = (v * tex.height as f32).floor() as i32;
-            let sx = wrap_texel_index(fx, tex.width, sampler.address_mode_u);
-            let sy = wrap_texel_index(fy, tex.height, sampler.address_mode_v);
-            return sample_texel(tex, sx, sy);
+            let fx = (u * w as f32).floor() as i32;
+            let fy = (v * h as f32).floor() as i32;
+            let sx = wrap_texel_index(fx, w, sampler.address_mode_u);
+            let sy = wrap_texel_index(fy, h, sampler.address_mode_v);
+            return sample_texel_subresource(data, w, tex.format, sx, sy);
         }
-        let fx = u * tex.width as f32 - 0.5;
-        let fy = v * tex.height as f32 - 0.5;
+        let fx = u * w as f32 - 0.5;
+        let fy = v * h as f32 - 0.5;
         let x0i = fx.floor() as i32;
         let y0i = fy.floor() as i32;
         let tx = fx - x0i as f32;
         let ty = fy - y0i as f32;
-        let x0 = wrap_texel_index(x0i, tex.width, sampler.address_mode_u);
-        let x1 = wrap_texel_index(x0i + 1, tex.width, sampler.address_mode_u);
-        let y0 = wrap_texel_index(y0i, tex.height, sampler.address_mode_v);
-        let y1 = wrap_texel_index(y0i + 1, tex.height, sampler.address_mode_v);
-        let c00 = sample_texel(tex, x0, y0);
-        let c10 = sample_texel(tex, x1, y0);
-        let c01 = sample_texel(tex, x0, y1);
-        let c11 = sample_texel(tex, x1, y1);
+        let x0 = wrap_texel_index(x0i, w, sampler.address_mode_u);
+        let x1 = wrap_texel_index(x0i + 1, w, sampler.address_mode_u);
+        let y0 = wrap_texel_index(y0i, h, sampler.address_mode_v);
+        let y1 = wrap_texel_index(y0i + 1, h, sampler.address_mode_v);
+        let c00 = sample_texel_subresource(data, w, tex.format, x0, y0);
+        let c10 = sample_texel_subresource(data, w, tex.format, x1, y0);
+        let c01 = sample_texel_subresource(data, w, tex.format, x0, y1);
+        let c11 = sample_texel_subresource(data, w, tex.format, x1, y1);
         let w00 = (1.0 - tx) * (1.0 - ty);
         let w10 = tx * (1.0 - ty);
         let w01 = (1.0 - tx) * ty;
@@ -4868,6 +5326,10 @@ mod software {
             c00[2] * w00 + c10[2] * w10 + c01[2] * w01 + c11[2] * w11,
             c00[3] * w00 + c10[3] * w10 + c01[3] * w01 + c11[3] * w11,
         ]
+    }
+
+    fn sample_texture(tex: &SwTexture, sampler: &GpuSamplerDescriptor, u: f32, v: f32) -> [f32; 4] {
+        sample_texture_subresource(tex, 0, 0, sampler, u, v)
     }
 
     impl GpuBackend for SoftwareBackend {
@@ -4934,17 +5396,34 @@ mod software {
             Ok(buf.data[start..end].to_vec())
         }
 
-        fn create_texture(&mut self, id: u64, desc: &GpuTextureDescriptor) -> Result<(), String> {
-            let len = (desc.width as usize)
-                .checked_mul(desc.height as usize)
-                .and_then(|px| px.checked_mul(desc.sample_count as usize))
-                .and_then(|px| px.checked_mul(desc.format.bytes_per_pixel() as usize))
-                .ok_or_else(|| "gpu texture byte size overflow".to_string())?;
-            let mut data = vec![0u8; len];
-            if desc.format.is_depth() {
-                let one = 1.0f32.to_le_bytes();
-                for px in data.as_chunks_mut::<4>().0 {
-                    *px = one;
+        #[cfg_attr(debug_assertions, inline(never))]
+        fn create_texture_ex(
+            &mut self,
+            id: u64,
+            desc: &GpuTextureExDescriptor,
+        ) -> Result<(), String> {
+            let bpp = desc.format.bytes_per_pixel() as usize;
+            let total_sub = (desc.depth_or_array_layers as usize)
+                .checked_mul(desc.mip_level_count as usize)
+                .ok_or_else(|| "gpu texture subresource count overflow".to_string())?;
+            let mut subresources = Vec::with_capacity(total_sub);
+            let one = 1.0f32.to_le_bytes();
+            for _layer in 0..desc.depth_or_array_layers {
+                for mip in 0..desc.mip_level_count {
+                    let mw = desc.width.checked_shr(mip).unwrap_or(0).max(1) as usize;
+                    let mh = desc.height.checked_shr(mip).unwrap_or(0).max(1) as usize;
+                    let len = mw
+                        .checked_mul(mh)
+                        .and_then(|px| px.checked_mul(desc.sample_count as usize))
+                        .and_then(|px| px.checked_mul(bpp))
+                        .ok_or_else(|| "gpu texture byte size overflow".to_string())?;
+                    let mut data = vec![0u8; len];
+                    if desc.format.is_depth() {
+                        for px in data.as_chunks_mut::<4>().0 {
+                            *px = one;
+                        }
+                    }
+                    subresources.push(data);
                 }
             }
             self.textures.insert(
@@ -4952,10 +5431,13 @@ mod software {
                 SwTexture {
                     width: desc.width,
                     height: desc.height,
+                    mip_level_count: desc.mip_level_count,
+                    array_layers: desc.depth_or_array_layers,
+                    view_dimension: desc.view_dimension,
                     format: desc.format,
                     usage: desc.usage,
                     sample_count: desc.sample_count,
-                    data,
+                    subresources,
                 },
             );
             Ok(())
@@ -4971,6 +5453,18 @@ mod software {
             data: &[u8],
             bytes_per_row: u32,
         ) -> Result<(), String> {
+            self.write_texture_subresource(id, 0, 0, data, bytes_per_row)
+        }
+
+        #[cfg_attr(debug_assertions, inline(never))]
+        fn write_texture_subresource(
+            &mut self,
+            id: u64,
+            mip_level: u32,
+            array_layer: u32,
+            data: &[u8],
+            bytes_per_row: u32,
+        ) -> Result<(), String> {
             let tex = self
                 .textures
                 .get_mut(&id)
@@ -4981,7 +5475,13 @@ mod software {
             if tex.sample_count != 1 {
                 return Err("cannot write_texture directly to a multisampled texture".to_string());
             }
-            let row_bytes = (tex.width as usize)
+            let sub_idx = tex
+                .subresource_index(mip_level, array_layer)
+                .ok_or_else(|| {
+                    format!("texture subresource mip={mip_level} layer={array_layer} out of range")
+                })?;
+            let (mw, mh) = tex.mip_dims(mip_level);
+            let row_bytes = (mw as usize)
                 .checked_mul(tex.format.bytes_per_pixel() as usize)
                 .ok_or_else(|| "write_texture row byte size overflow".to_string())?;
             if bytes_per_row != 0 && (bytes_per_row as usize) < row_bytes {
@@ -4991,7 +5491,7 @@ mod software {
             }
             let pitch = (bytes_per_row as usize).max(row_bytes);
             let needed = pitch
-                .checked_mul(tex.height as usize)
+                .checked_mul(mh as usize)
                 .ok_or_else(|| "write_texture byte size overflow".to_string())?;
             if data.len() < needed {
                 return Err(format!(
@@ -4999,15 +5499,26 @@ mod software {
                     data.len()
                 ));
             }
-            for y in 0..tex.height as usize {
+            let dst_sub = &mut tex.subresources[sub_idx];
+            for y in 0..mh as usize {
                 let src = &data[y * pitch..y * pitch + row_bytes];
-                let dst = &mut tex.data[y * row_bytes..(y + 1) * row_bytes];
+                let dst = &mut dst_sub[y * row_bytes..(y + 1) * row_bytes];
                 dst.copy_from_slice(src);
             }
             Ok(())
         }
 
         fn read_texture(&mut self, id: u64) -> Result<Vec<u8>, String> {
+            self.read_texture_subresource(id, 0, 0)
+        }
+
+        #[cfg_attr(debug_assertions, inline(never))]
+        fn read_texture_subresource(
+            &mut self,
+            id: u64,
+            mip_level: u32,
+            array_layer: u32,
+        ) -> Result<Vec<u8>, String> {
             let tex = self
                 .textures
                 .get(&id)
@@ -5021,7 +5532,31 @@ mod software {
             if !tex.usage.contains(GpuTextureUsage::COPY_SRC) {
                 return Err("gpu texture missing COPY_SRC usage for readback".to_string());
             }
-            Ok(tex.data.clone())
+            let sub_idx = tex
+                .subresource_index(mip_level, array_layer)
+                .ok_or_else(|| {
+                    format!("texture subresource mip={mip_level} layer={array_layer} out of range")
+                })?;
+            Ok(tex.subresources[sub_idx].clone())
+        }
+
+        fn create_query_set(
+            &mut self,
+            id: u64,
+            desc: &GpuQuerySetDescriptor,
+        ) -> Result<(), String> {
+            self.query_sets.insert(
+                id,
+                SwQuerySet {
+                    query_type: desc.query_type,
+                    values: vec![0u64; desc.count as usize],
+                },
+            );
+            Ok(())
+        }
+
+        fn destroy_query_set(&mut self, id: u64) {
+            self.query_sets.remove(&id);
         }
 
         fn create_sampler(&mut self, id: u64, desc: &GpuSamplerDescriptor) -> Result<(), String> {
@@ -5098,6 +5633,29 @@ mod software {
                     uv_scale: *uv_scale,
                     uv_offset: *uv_offset,
                 },
+                ShaderArtifact::RenderProgram(GpuRenderProgram::SampleTextureMip { mip_level }) => {
+                    SwRenderKind::SampleSubresource {
+                        array_layer: 0,
+                        mip_level: *mip_level,
+                        expected_dim: GpuTextureViewDimension::D2,
+                    }
+                }
+                ShaderArtifact::RenderProgram(GpuRenderProgram::SampleTextureArray {
+                    array_layer,
+                    mip_level,
+                }) => SwRenderKind::SampleSubresource {
+                    array_layer: *array_layer,
+                    mip_level: *mip_level,
+                    expected_dim: GpuTextureViewDimension::D2Array,
+                },
+                ShaderArtifact::RenderProgram(GpuRenderProgram::SampleTextureCube {
+                    face,
+                    mip_level,
+                }) => SwRenderKind::SampleSubresource {
+                    array_layer: (*face).min(5),
+                    mip_level: *mip_level,
+                    expected_dim: GpuTextureViewDimension::Cube,
+                },
                 ShaderArtifact::Wgsl(wgsl::ParsedModule::RenderSolid {
                     vertex_entry,
                     fragment_entry,
@@ -5165,8 +5723,15 @@ mod software {
                         attachment,
                         depth_stencil,
                         ops,
+                        occlusion_resets,
                     } => {
-                        self.submit_render_pass(*attachment, *depth_stencil, ops, bind_groups)?;
+                        self.submit_render_pass(
+                            *attachment,
+                            *depth_stencil,
+                            ops,
+                            occlusion_resets,
+                            bind_groups,
+                        )?;
                     }
                     GpuCommand::CopyBufferToBuffer {
                         src,
@@ -5218,6 +5783,46 @@ mod software {
                             .data
                             .clone();
                         self.write_texture(dst.id(), &buf, *bytes_per_row)?;
+                    }
+                    GpuCommand::CopyBufferToTextureEx {
+                        src,
+                        layout,
+                        dst,
+                        size,
+                    } => {
+                        self.submit_copy_buffer_to_texture_ex(*src, *layout, *dst, *size)?;
+                    }
+                    GpuCommand::CopyTextureToTexture { src, dst, size } => {
+                        self.submit_copy_texture_to_texture(*src, *dst, *size)?;
+                    }
+                    GpuCommand::CopyTextureToBufferEx {
+                        src,
+                        dst,
+                        layout,
+                        size,
+                    } => {
+                        self.submit_copy_texture_to_buffer_ex(*src, *dst, *layout, *size)?;
+                    }
+                    GpuCommand::WriteTimestamp {
+                        query_set,
+                        query_index,
+                    } => {
+                        self.submit_write_timestamp(*query_set, *query_index)?;
+                    }
+                    GpuCommand::ResolveQuerySet {
+                        query_set,
+                        first_query,
+                        query_count,
+                        destination,
+                        destination_offset,
+                    } => {
+                        self.submit_resolve_query_set(
+                            *query_set,
+                            *first_query,
+                            *query_count,
+                            *destination,
+                            *destination_offset,
+                        )?;
                     }
                 }
             }
@@ -5330,7 +5935,7 @@ mod software {
                             height: tex.height,
                             format: tex.format,
                             writable: false,
-                            pixels: tex.data.clone(),
+                            pixels: tex.level0().to_vec(),
                         });
                     }
                     wgsl::BindingKind::StorageTexture2dRgba8Write => {
@@ -5359,7 +5964,7 @@ mod software {
                             height: tex.height,
                             format: tex.format,
                             writable: true,
-                            pixels: tex.data.clone(),
+                            pixels: tex.level0().to_vec(),
                         });
                     }
                     _ => {
@@ -5464,7 +6069,7 @@ mod software {
                 if owned.writable
                     && let Some(tex) = self.textures.get_mut(&owned.tex_id)
                 {
-                    tex.data.copy_from_slice(&owned.pixels);
+                    tex.level0_mut().copy_from_slice(&owned.pixels);
                 }
             }
             Ok(())
@@ -5522,7 +6127,7 @@ mod software {
                     "copy_texture_to_buffer requires {total_bytes} bytes but destination buffer holds {dst_len}"
                 ));
             }
-            let tex_data = self.textures.get(&src.id()).unwrap().data.clone();
+            let tex_data = self.textures.get(&src.id()).unwrap().level0().to_vec();
             let dst_buf = self.buffers.get_mut(&dst.id()).unwrap();
             for y in 0..height {
                 dst_buf.data[y * pitch..y * pitch + row_bytes]
@@ -5535,13 +6140,465 @@ mod software {
         }
 
         #[cfg_attr(debug_assertions, inline(never))]
+        fn submit_copy_buffer_to_texture_ex(
+            &mut self,
+            src: GpuBuffer,
+            layout: GpuTexelCopyBufferLayout,
+            dst: GpuTexelCopyTextureInfo,
+            size: GpuExtent3d,
+        ) -> Result<(), String> {
+            if !src.usage().contains(GpuBufferUsage::COPY_SRC) {
+                return Err("copy_buffer_to_texture source missing COPY_SRC".to_string());
+            }
+            if !dst.texture.usage().contains(GpuTextureUsage::COPY_DST) {
+                return Err("copy_buffer_to_texture destination missing COPY_DST".to_string());
+            }
+            if size.width == 0 || size.height == 0 || size.depth_or_array_layers == 0 {
+                return Ok(());
+            }
+            let (bpp, dst_mw, dst_mh, dst_sub_base, mip_count) = {
+                let tex = self
+                    .textures
+                    .get(&dst.texture.id())
+                    .ok_or_else(|| format!("unknown copy dest texture {}", dst.texture.id()))?;
+                if tex.format.is_depth() || tex.sample_count != 1 {
+                    return Err(
+                        "copy_buffer_to_texture requires single-sampled color texture".to_string(),
+                    );
+                }
+                if dst.mip_level >= tex.mip_level_count {
+                    return Err(format!(
+                        "copy dest mip_level {} out of range",
+                        dst.mip_level
+                    ));
+                }
+                let layer_end = dst.origin[2]
+                    .checked_add(size.depth_or_array_layers)
+                    .ok_or_else(|| "copy dest layer range overflow".to_string())?;
+                if layer_end > tex.array_layers {
+                    return Err(format!(
+                        "copy dest layers {}..{} exceed array_layers {}",
+                        dst.origin[2], layer_end, tex.array_layers
+                    ));
+                }
+                let (mw, mh) = tex.mip_dims(dst.mip_level);
+                if dst.origin[0]
+                    .checked_add(size.width)
+                    .is_none_or(|end| end > mw)
+                    || dst.origin[1]
+                        .checked_add(size.height)
+                        .is_none_or(|end| end > mh)
+                {
+                    return Err(format!(
+                        "copy dest rect ({},{})+({}x{}) exceeds mip size {}x{}",
+                        dst.origin[0], dst.origin[1], size.width, size.height, mw, mh
+                    ));
+                }
+                (
+                    tex.format.bytes_per_pixel() as usize,
+                    mw as usize,
+                    mh as usize,
+                    dst.origin[2] as usize,
+                    tex.mip_level_count as usize,
+                )
+            };
+            let _ = dst_mh;
+            let row_bytes = (size.width as usize)
+                .checked_mul(bpp)
+                .ok_or_else(|| "copy_buffer_to_texture row byte overflow".to_string())?;
+            if layout.bytes_per_row != 0 && (layout.bytes_per_row as usize) < row_bytes {
+                return Err(format!(
+                    "copy_buffer_to_texture bytes_per_row {} smaller than row size {row_bytes}",
+                    layout.bytes_per_row
+                ));
+            }
+            let pitch = (layout.bytes_per_row as usize).max(row_bytes);
+            let rows_per_image = layout.rows_per_image.unwrap_or(size.height);
+            if rows_per_image < size.height {
+                return Err(format!(
+                    "copy_buffer_to_texture rows_per_image {rows_per_image} smaller than height {}",
+                    size.height
+                ));
+            }
+            let slice_bytes = pitch
+                .checked_mul(rows_per_image as usize)
+                .ok_or_else(|| "copy_buffer_to_texture slice byte overflow".to_string())?;
+            let base_off = usize::try_from(layout.offset)
+                .map_err(|_| "copy_buffer_to_texture buffer offset overflow".to_string())?;
+            let last_slice_bytes = pitch
+                .checked_mul((size.height - 1) as usize)
+                .and_then(|v| v.checked_add(row_bytes))
+                .ok_or_else(|| "copy_buffer_to_texture byte size overflow".to_string())?;
+            let needed = slice_bytes
+                .checked_mul((size.depth_or_array_layers - 1) as usize)
+                .and_then(|v| v.checked_add(last_slice_bytes))
+                .and_then(|v| base_off.checked_add(v))
+                .ok_or_else(|| "copy_buffer_to_texture end offset overflow".to_string())?;
+            let src_data = {
+                let buf = self
+                    .buffers
+                    .get(&src.id())
+                    .ok_or_else(|| format!("unknown copy source buffer {}", src.id()))?;
+                if needed > buf.data.len() {
+                    return Err(format!(
+                        "copy_buffer_to_texture needs {needed} bytes but buffer holds {}",
+                        buf.data.len()
+                    ));
+                }
+                buf.data[base_off..needed].to_vec()
+            };
+            let tex = self.textures.get_mut(&dst.texture.id()).unwrap();
+            let dst_stride = dst_mw * bpp;
+            let dst_x_off = dst.origin[0] as usize * bpp;
+            for l in 0..size.depth_or_array_layers as usize {
+                let sub_idx = (dst_sub_base + l) * mip_count + dst.mip_level as usize;
+                let dst_sub = &mut tex.subresources[sub_idx];
+                let src_layer = l * slice_bytes;
+                for y in 0..size.height as usize {
+                    let s_at = src_layer + y * pitch;
+                    let d_at = (dst.origin[1] as usize + y) * dst_stride + dst_x_off;
+                    dst_sub[d_at..d_at + row_bytes]
+                        .copy_from_slice(&src_data[s_at..s_at + row_bytes]);
+                }
+            }
+            Ok(())
+        }
+
+        #[cfg_attr(debug_assertions, inline(never))]
+        fn submit_copy_texture_to_texture(
+            &mut self,
+            src: GpuTexelCopyTextureInfo,
+            dst: GpuTexelCopyTextureInfo,
+            size: GpuExtent3d,
+        ) -> Result<(), String> {
+            if !src.texture.usage().contains(GpuTextureUsage::COPY_SRC) {
+                return Err("copy_texture_to_texture source missing COPY_SRC".to_string());
+            }
+            if !dst.texture.usage().contains(GpuTextureUsage::COPY_DST) {
+                return Err("copy_texture_to_texture destination missing COPY_DST".to_string());
+            }
+            if size.width == 0 || size.height == 0 || size.depth_or_array_layers == 0 {
+                return Ok(());
+            }
+            let (bpp, src_mw, dst_mw, src_mip_count, dst_mip_count, staged) = {
+                let stex = self
+                    .textures
+                    .get(&src.texture.id())
+                    .ok_or_else(|| format!("unknown copy source texture {}", src.texture.id()))?;
+                let dtex = self
+                    .textures
+                    .get(&dst.texture.id())
+                    .ok_or_else(|| format!("unknown copy dest texture {}", dst.texture.id()))?;
+                if stex.format != dtex.format {
+                    return Err(format!(
+                        "copy_texture_to_texture format mismatch {:?} vs {:?}",
+                        stex.format, dtex.format
+                    ));
+                }
+                if stex.format.is_depth() || stex.sample_count != 1 || dtex.sample_count != 1 {
+                    return Err(
+                        "copy_texture_to_texture requires single-sampled color textures"
+                            .to_string(),
+                    );
+                }
+                if src.mip_level >= stex.mip_level_count || dst.mip_level >= dtex.mip_level_count {
+                    return Err("copy_texture_to_texture mip_level out of range".to_string());
+                }
+                let src_layer_end = src.origin[2]
+                    .checked_add(size.depth_or_array_layers)
+                    .ok_or_else(|| "copy source layer overflow".to_string())?;
+                let dst_layer_end = dst.origin[2]
+                    .checked_add(size.depth_or_array_layers)
+                    .ok_or_else(|| "copy dest layer overflow".to_string())?;
+                if src_layer_end > stex.array_layers || dst_layer_end > dtex.array_layers {
+                    return Err("copy_texture_to_texture array layers out of range".to_string());
+                }
+                let (smw, smh) = stex.mip_dims(src.mip_level);
+                let (dmw, dmh) = dtex.mip_dims(dst.mip_level);
+                if src.origin[0]
+                    .checked_add(size.width)
+                    .is_none_or(|e| e > smw)
+                    || src.origin[1]
+                        .checked_add(size.height)
+                        .is_none_or(|e| e > smh)
+                    || dst.origin[0]
+                        .checked_add(size.width)
+                        .is_none_or(|e| e > dmw)
+                    || dst.origin[1]
+                        .checked_add(size.height)
+                        .is_none_or(|e| e > dmh)
+                {
+                    return Err("copy_texture_to_texture region out of bounds".to_string());
+                }
+                let bpp = stex.format.bytes_per_pixel() as usize;
+                let row_bytes = size.width as usize * bpp;
+                let src_stride = smw as usize * bpp;
+                let sx_off = src.origin[0] as usize * bpp;
+                let mut staged = Vec::with_capacity(
+                    size.depth_or_array_layers as usize * size.height as usize * row_bytes,
+                );
+                for l in 0..size.depth_or_array_layers as usize {
+                    let s_idx = (src.origin[2] as usize + l) * stex.mip_level_count as usize
+                        + src.mip_level as usize;
+                    let sub = &stex.subresources[s_idx];
+                    for y in 0..size.height as usize {
+                        let at = (src.origin[1] as usize + y) * src_stride + sx_off;
+                        staged.extend_from_slice(&sub[at..at + row_bytes]);
+                    }
+                }
+                (
+                    bpp,
+                    smw as usize,
+                    dmw as usize,
+                    stex.mip_level_count as usize,
+                    dtex.mip_level_count as usize,
+                    staged,
+                )
+            };
+            let _ = (src_mw, src_mip_count);
+            let row_bytes = size.width as usize * bpp;
+            let dst_stride = dst_mw * bpp;
+            let dx_off = dst.origin[0] as usize * bpp;
+            let dtex = self.textures.get_mut(&dst.texture.id()).unwrap();
+            let mut cursor = 0usize;
+            for l in 0..size.depth_or_array_layers as usize {
+                let d_idx = (dst.origin[2] as usize + l) * dst_mip_count + dst.mip_level as usize;
+                let sub = &mut dtex.subresources[d_idx];
+                for y in 0..size.height as usize {
+                    let at = (dst.origin[1] as usize + y) * dst_stride + dx_off;
+                    sub[at..at + row_bytes].copy_from_slice(&staged[cursor..cursor + row_bytes]);
+                    cursor += row_bytes;
+                }
+            }
+            Ok(())
+        }
+
+        #[cfg_attr(debug_assertions, inline(never))]
+        fn submit_copy_texture_to_buffer_ex(
+            &mut self,
+            src: GpuTexelCopyTextureInfo,
+            dst: GpuBuffer,
+            layout: GpuTexelCopyBufferLayout,
+            size: GpuExtent3d,
+        ) -> Result<(), String> {
+            if !src.texture.usage().contains(GpuTextureUsage::COPY_SRC) {
+                return Err("copy_texture_to_buffer source missing COPY_SRC".to_string());
+            }
+            if !dst.usage().contains(GpuBufferUsage::COPY_DST) {
+                return Err("copy_texture_to_buffer destination missing COPY_DST".to_string());
+            }
+            if size.width == 0 || size.height == 0 || size.depth_or_array_layers == 0 {
+                return Ok(());
+            }
+            let (bpp, src_mw, src_mip_count) = {
+                let stex = self
+                    .textures
+                    .get(&src.texture.id())
+                    .ok_or_else(|| format!("unknown copy source texture {}", src.texture.id()))?;
+                if stex.format.is_depth() || stex.sample_count != 1 {
+                    return Err(
+                        "copy_texture_to_buffer requires single-sampled color texture".to_string(),
+                    );
+                }
+                if src.mip_level >= stex.mip_level_count {
+                    return Err(format!(
+                        "copy source mip_level {} out of range",
+                        src.mip_level
+                    ));
+                }
+                let layer_end = src.origin[2]
+                    .checked_add(size.depth_or_array_layers)
+                    .ok_or_else(|| "copy source layer overflow".to_string())?;
+                if layer_end > stex.array_layers {
+                    return Err("copy_texture_to_buffer array layers out of range".to_string());
+                }
+                let (smw, smh) = stex.mip_dims(src.mip_level);
+                if src.origin[0]
+                    .checked_add(size.width)
+                    .is_none_or(|e| e > smw)
+                    || src.origin[1]
+                        .checked_add(size.height)
+                        .is_none_or(|e| e > smh)
+                {
+                    return Err("copy_texture_to_buffer region out of bounds".to_string());
+                }
+                (
+                    stex.format.bytes_per_pixel() as usize,
+                    smw as usize,
+                    stex.mip_level_count as usize,
+                )
+            };
+            let row_bytes = (size.width as usize)
+                .checked_mul(bpp)
+                .ok_or_else(|| "copy_texture_to_buffer row byte overflow".to_string())?;
+            if layout.bytes_per_row != 0 && (layout.bytes_per_row as usize) < row_bytes {
+                return Err(format!(
+                    "copy_texture_to_buffer bytes_per_row {} smaller than row size {row_bytes}",
+                    layout.bytes_per_row
+                ));
+            }
+            let pitch = (layout.bytes_per_row as usize).max(row_bytes);
+            let rows_per_image = layout.rows_per_image.unwrap_or(size.height);
+            if rows_per_image < size.height {
+                return Err(format!(
+                    "copy_texture_to_buffer rows_per_image {rows_per_image} smaller than height {}",
+                    size.height
+                ));
+            }
+            let slice_bytes = pitch
+                .checked_mul(rows_per_image as usize)
+                .ok_or_else(|| "copy_texture_to_buffer slice byte overflow".to_string())?;
+            let base_off = usize::try_from(layout.offset)
+                .map_err(|_| "copy_texture_to_buffer offset overflow".to_string())?;
+            let last_slice_bytes = pitch
+                .checked_mul((size.height - 1) as usize)
+                .and_then(|v| v.checked_add(row_bytes))
+                .ok_or_else(|| "copy_texture_to_buffer byte size overflow".to_string())?;
+            let needed = slice_bytes
+                .checked_mul((size.depth_or_array_layers - 1) as usize)
+                .and_then(|v| v.checked_add(last_slice_bytes))
+                .and_then(|v| base_off.checked_add(v))
+                .ok_or_else(|| "copy_texture_to_buffer end offset overflow".to_string())?;
+            let dst_len = self
+                .buffers
+                .get(&dst.id())
+                .ok_or_else(|| format!("unknown copy dest buffer {}", dst.id()))?
+                .data
+                .len();
+            if needed > dst_len {
+                return Err(format!(
+                    "copy_texture_to_buffer needs {needed} bytes but buffer holds {dst_len}"
+                ));
+            }
+            let src_stride = src_mw * bpp;
+            let sx_off = src.origin[0] as usize * bpp;
+            let mut staged = Vec::with_capacity(
+                size.depth_or_array_layers as usize * size.height as usize * row_bytes,
+            );
+            {
+                let stex = self.textures.get(&src.texture.id()).unwrap();
+                for l in 0..size.depth_or_array_layers as usize {
+                    let s_idx =
+                        (src.origin[2] as usize + l) * src_mip_count + src.mip_level as usize;
+                    let sub = &stex.subresources[s_idx];
+                    for y in 0..size.height as usize {
+                        let at = (src.origin[1] as usize + y) * src_stride + sx_off;
+                        staged.extend_from_slice(&sub[at..at + row_bytes]);
+                    }
+                }
+            }
+            let dst_buf = self.buffers.get_mut(&dst.id()).unwrap();
+            let mut cursor = 0usize;
+            for l in 0..size.depth_or_array_layers as usize {
+                let d_layer = base_off + l * slice_bytes;
+                for y in 0..size.height as usize {
+                    let d_at = d_layer + y * pitch;
+                    dst_buf.data[d_at..d_at + row_bytes]
+                        .copy_from_slice(&staged[cursor..cursor + row_bytes]);
+                    if pitch > row_bytes && d_at + pitch <= dst_buf.data.len() {
+                        dst_buf.data[d_at + row_bytes..d_at + pitch].fill(0);
+                    }
+                    cursor += row_bytes;
+                }
+            }
+            Ok(())
+        }
+
+        #[cfg_attr(debug_assertions, inline(never))]
+        fn submit_write_timestamp(
+            &mut self,
+            query_set: GpuQuerySet,
+            query_index: u32,
+        ) -> Result<(), String> {
+            let origin = *self
+                .clock_origin
+                .get_or_insert_with(std::time::Instant::now);
+            let now_ns = (origin.elapsed().as_nanos() as u64).max(self.last_timestamp_ns);
+            self.last_timestamp_ns = now_ns;
+            let qs = self
+                .query_sets
+                .get_mut(&query_set.id())
+                .ok_or_else(|| format!("unknown gpu query set {}", query_set.id()))?;
+            if qs.query_type != GpuQueryType::Timestamp {
+                return Err("write_timestamp requires a Timestamp query set".to_string());
+            }
+            let count = qs.values.len();
+            let slot = qs.values.get_mut(query_index as usize).ok_or_else(|| {
+                format!("timestamp query index {query_index} exceeds count {count}")
+            })?;
+            *slot = now_ns;
+            Ok(())
+        }
+
+        #[cfg_attr(debug_assertions, inline(never))]
+        fn submit_resolve_query_set(
+            &mut self,
+            query_set: GpuQuerySet,
+            first_query: u32,
+            query_count: u32,
+            destination: GpuBuffer,
+            destination_offset: u64,
+        ) -> Result<(), String> {
+            if !destination.usage().contains(GpuBufferUsage::COPY_DST) {
+                return Err("resolve_query_set destination missing COPY_DST".to_string());
+            }
+            if !destination_offset.is_multiple_of(8) {
+                return Err(format!(
+                    "resolve_query_set destination_offset {destination_offset} must be 8-byte aligned"
+                ));
+            }
+            let end_query = first_query
+                .checked_add(query_count)
+                .ok_or_else(|| "resolve_query_set query range overflow".to_string())?;
+            let bytes: Vec<u8> = {
+                let qs = self
+                    .query_sets
+                    .get(&query_set.id())
+                    .ok_or_else(|| format!("unknown gpu query set {}", query_set.id()))?;
+                if (end_query as usize) > qs.values.len() {
+                    return Err(format!(
+                        "resolve_query_set range {first_query}..{end_query} exceeds count {}",
+                        qs.values.len()
+                    ));
+                }
+                let mut out = Vec::with_capacity(query_count as usize * 8);
+                for &v in &qs.values[first_query as usize..end_query as usize] {
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+                out
+            };
+            if bytes.is_empty() {
+                return Ok(());
+            }
+            self.write_buffer(destination.id(), destination_offset, &bytes)
+        }
+
+        #[cfg_attr(debug_assertions, inline(never))]
         fn submit_render_pass(
             &mut self,
             attachment: GpuRenderPassColorAttachment,
             depth_stencil: Option<GpuRenderPassDepthStencilAttachment>,
             ops: &[RenderDrawOp],
+            occlusion_resets: &[(GpuQuerySet, u32)],
             bind_groups: &HashMap<u64, Vec<GpuBindGroupEntry>>,
         ) -> Result<(), String> {
+            for &(qs, idx) in occlusion_resets {
+                let set = self
+                    .query_sets
+                    .get_mut(&qs.id())
+                    .ok_or_else(|| format!("unknown gpu occlusion query set {}", qs.id()))?;
+                if set.query_type != GpuQueryType::Occlusion {
+                    return Err(
+                        "render pass occlusion query requires Occlusion query set".to_string()
+                    );
+                }
+                let count = set.values.len();
+                let slot = set
+                    .values
+                    .get_mut(idx as usize)
+                    .ok_or_else(|| format!("occlusion query index {idx} exceeds count {count}"))?;
+                *slot = 0;
+            }
             let target_id = attachment.texture.id();
             let mut target = self
                 .textures
@@ -5637,7 +6694,7 @@ mod software {
                 }
                 if let GpuDepthLoadOp::Clear(clear_z) = ds_att.depth_load_op {
                     let q = quantize_depth(dtex.format, clear_z).to_le_bytes();
-                    for px in dtex.data.as_chunks_mut::<4>().0 {
+                    for px in dtex.level0_mut().as_chunks_mut::<4>().0 {
                         *px = q;
                     }
                 }
@@ -5645,20 +6702,29 @@ mod software {
             }
             if let GpuLoadOp::Clear(rgba) = attachment.load_op {
                 let encoded = encode_rgba_pixel(target.format, rgba);
-                for px in target.data.as_chunks_mut::<4>().0 {
+                for px in target.level0_mut().as_chunks_mut::<4>().0 {
                     *px = encoded;
                 }
             }
+            let mut occlusion_deltas: Vec<(u64, u32, u64)> = Vec::new();
             let res = self.execute_render_ops(
                 &mut target,
                 depth_slot.as_mut().map(|(_, t)| t),
                 ops,
                 bind_groups,
+                &mut occlusion_deltas,
             );
-            if res.is_ok()
-                && let Some((_, ref mut rtex)) = resolve_slot
-            {
-                resolve_msaa_texture(&target, rtex);
+            if res.is_ok() {
+                for (qs_id, idx, samples) in occlusion_deltas {
+                    if let Some(set) = self.query_sets.get_mut(&qs_id)
+                        && let Some(slot) = set.values.get_mut(idx as usize)
+                    {
+                        *slot = slot.saturating_add(samples);
+                    }
+                }
+                if let Some((_, ref mut rtex)) = resolve_slot {
+                    resolve_msaa_texture(&target, rtex);
+                }
             }
             self.textures.insert(target_id, target);
             if let Some((r_id, rtex)) = resolve_slot {
@@ -5677,6 +6743,7 @@ mod software {
             mut depth_tex: Option<&mut SwTexture>,
             ops: &[RenderDrawOp],
             bind_groups: &HashMap<u64, Vec<GpuBindGroupEntry>>,
+            occlusion_deltas: &mut Vec<(u64, u32, u64)>,
         ) -> Result<(), String> {
             let (tw, th) = (target.width, target.height);
             for op in ops {
@@ -5714,6 +6781,7 @@ mod software {
                 ];
                 let [vx, vy, vw, vh] = viewport;
                 let [min_x, min_y, max_x, max_y] = bounds;
+                let mut passed = 0u64;
                 match &pipe.kind {
                     SwRenderKind::Solid {
                         color,
@@ -5755,6 +6823,7 @@ mod software {
                                         0.0,
                                     ) {
                                         write_texel_sample(target, x, y, s, resolved, pipe.blend);
+                                        passed += 1;
                                     }
                                 }
                             }
@@ -5812,13 +6881,14 @@ mod software {
                                         0.0,
                                     ) {
                                         write_texel_sample(target, x, y, s, c, pipe.blend);
+                                        passed += 1;
                                     }
                                 }
                             }
                         }
                     }
                     SwRenderKind::VertexColoredTriangles => {
-                        self.draw_vertex_triangles(
+                        passed = self.draw_vertex_triangles(
                             target,
                             depth_tex.as_deref_mut(),
                             op,
@@ -5829,7 +6899,7 @@ mod software {
                         )?;
                     }
                     SwRenderKind::VertexColoredTriangles3d => {
-                        self.draw_vertex_triangles(
+                        passed = self.draw_vertex_triangles(
                             target,
                             depth_tex.as_deref_mut(),
                             op,
@@ -5843,7 +6913,7 @@ mod software {
                         uv_scale,
                         uv_offset,
                     } => {
-                        self.draw_textured_quad(
+                        passed = self.draw_textured_quad(
                             target,
                             depth_tex.as_deref_mut(),
                             op,
@@ -5855,6 +6925,27 @@ mod software {
                             *uv_offset,
                         )?;
                     }
+                    SwRenderKind::SampleSubresource {
+                        array_layer,
+                        mip_level,
+                        expected_dim,
+                    } => {
+                        passed = self.draw_sampled_subresource(
+                            target,
+                            depth_tex.as_deref_mut(),
+                            op,
+                            pipe,
+                            bind_groups,
+                            viewport,
+                            bounds,
+                            *array_layer,
+                            *mip_level,
+                            *expected_dim,
+                        )?;
+                    }
+                }
+                if let Some((qs, idx)) = op.occlusion_query {
+                    occlusion_deltas.push((qs.id(), idx, passed));
                 }
             }
             Ok(())
@@ -5871,7 +6962,7 @@ mod software {
             viewport: [f32; 4],
             bounds: [u32; 4],
             is_3d: bool,
-        ) -> Result<(), String> {
+        ) -> Result<u64, String> {
             let Some((vb, vb_offset)) = op.vertex_buffer else {
                 return Err("vertex colored draw requires a bound vertex buffer".to_string());
             };
@@ -5936,7 +7027,7 @@ mod software {
                 }
             };
             if instance_count == 0 {
-                return Ok(());
+                return Ok(0);
             }
 
             let indices: Option<(Vec<u32>, i32)> = match resolved_draw {
@@ -6019,6 +7110,7 @@ mod software {
                 &[(0.0, 0.0)]
             };
 
+            let mut passed = 0u64;
             for _ in 0..instance_count.min(65_536) {
                 for tri in 0..tri_count {
                     let v_indices = match (&indices, resolved_draw) {
@@ -6108,13 +7200,14 @@ mod software {
                                         color,
                                         pipe.blend,
                                     );
+                                    passed += 1;
                                 }
                             }
                         }
                     }
                 }
             }
-            Ok(())
+            Ok(passed)
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -6130,7 +7223,7 @@ mod software {
             bounds: [u32; 4],
             uv_scale: [f32; 2],
             uv_offset: [f32; 2],
-        ) -> Result<(), String> {
+        ) -> Result<u64, String> {
             let skip = match op.draw {
                 RenderDrawKind::Indirect { buffer, offset } => {
                     let [vc, ic, _, _] = self.read_indirect_u32::<4>(buffer, offset)?;
@@ -6143,7 +7236,7 @@ mod software {
                 _ => false,
             };
             if skip {
-                return Ok(());
+                return Ok(0);
             }
             let group_id = op
                 .bind_groups
@@ -6182,6 +7275,7 @@ mod software {
             let y0 = (vy.max(0.0).floor() as u32).max(min_y).min(max_y);
             let x1 = ((vx + vw).ceil().max(0.0) as u32).min(max_x);
             let y1 = ((vy + vh).ceil().max(0.0) as u32).min(max_y);
+            let mut passed = 0u64;
             for y in y0..y1 {
                 let raw_v = if vh > 0.0 {
                     (y as f32 + 0.5 - vy) / vh
@@ -6207,11 +7301,104 @@ mod software {
                             0.0,
                         ) {
                             write_texel_sample(target, x, y, s, c, pipe.blend);
+                            passed += 1;
                         }
                     }
                 }
             }
-            Ok(())
+            Ok(passed)
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        #[cfg_attr(debug_assertions, inline(never))]
+        fn draw_sampled_subresource(
+            &self,
+            target: &mut SwTexture,
+            mut depth_tex: Option<&mut SwTexture>,
+            op: &RenderDrawOp,
+            pipe: &SwRenderPipeline,
+            bind_groups: &HashMap<u64, Vec<GpuBindGroupEntry>>,
+            viewport: [f32; 4],
+            bounds: [u32; 4],
+            array_layer: u32,
+            mip_level: f32,
+            expected_dim: GpuTextureViewDimension,
+        ) -> Result<u64, String> {
+            let group_id = op
+                .bind_groups
+                .iter()
+                .find(|(g, _)| *g == 0)
+                .map(|(_, id)| id.id())
+                .ok_or_else(|| "subresource sample requires bind group 0".to_string())?;
+            let entries = bind_groups
+                .get(&group_id)
+                .ok_or_else(|| format!("unknown bind group {group_id}"))?;
+            let src_tex_handle = entries
+                .iter()
+                .find_map(|e| match e.resource {
+                    GpuBindingResource::Texture(tex) if e.binding == 0 => Some(tex),
+                    _ => None,
+                })
+                .ok_or_else(|| "subresource sample missing texture at binding 0".to_string())?;
+            let src_tex = self
+                .textures
+                .get(&src_tex_handle.id())
+                .ok_or_else(|| "unknown sampled source texture".to_string())?;
+            if src_tex.view_dimension != expected_dim {
+                return Err(format!(
+                    "render pipeline expects {expected_dim:?} texture, got {:?}",
+                    src_tex.view_dimension
+                ));
+            }
+            let default_sampler = GpuSamplerDescriptor::default();
+            let sampler = match entries.iter().find_map(|e| match e.resource {
+                GpuBindingResource::Sampler(s) if e.binding == 1 => Some(s),
+                _ => None,
+            }) {
+                Some(handle) => self
+                    .samplers
+                    .get(&handle.id())
+                    .ok_or_else(|| format!("unknown gpu sampler {}", handle.id()))?,
+                None => &default_sampler,
+            };
+            let mip_u32 = mip_level.max(0.0).round() as u32;
+            let [vx, vy, vw, vh] = viewport;
+            let [min_x, min_y, max_x, max_y] = bounds;
+            let x0 = (vx.max(0.0).floor() as u32).max(min_x).min(max_x);
+            let y0 = (vy.max(0.0).floor() as u32).max(min_y).min(max_y);
+            let x1 = ((vx + vw).ceil().max(0.0) as u32).min(max_x);
+            let y1 = ((vy + vh).ceil().max(0.0) as u32).min(max_y);
+            let mut passed = 0u64;
+            for y in y0..y1 {
+                let v = if vh > 0.0 {
+                    (y as f32 + 0.5 - vy) / vh
+                } else {
+                    0.0
+                };
+                for x in x0..x1 {
+                    let u = if vw > 0.0 {
+                        (x as f32 + 0.5 - vx) / vw
+                    } else {
+                        0.0
+                    };
+                    let c =
+                        sample_texture_subresource(src_tex, mip_u32, array_layer, sampler, u, v);
+                    for s in 0..target.sample_count {
+                        if test_and_write_depth_sample(
+                            depth_tex.as_deref_mut(),
+                            pipe.depth_stencil,
+                            x,
+                            y,
+                            s,
+                            0.0,
+                        ) {
+                            write_texel_sample(target, x, y, s, c, pipe.blend);
+                            passed += 1;
+                        }
+                    }
+                }
+            }
+            Ok(passed)
         }
 
         fn read_uniform_vec4(
@@ -6263,11 +7450,12 @@ mod d3d11 {
     use super::*;
     use std::ffi::{CString, c_void};
     use std::sync::OnceLock;
-    use windows::Win32::Foundation::{HMODULE, RECT};
+    use windows::Win32::Foundation::{HANDLE, HMODULE, RECT, S_FALSE, S_OK};
     use windows::Win32::Graphics::Direct3D::{
         D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL,
         D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
-        D3D_SHADER_MACRO, D3D11_SRV_DIMENSION_BUFFEREX, D3D11_SRV_DIMENSION_TEXTURE2D, ID3DBlob,
+        D3D_SHADER_MACRO, D3D11_SRV_DIMENSION_BUFFEREX, D3D11_SRV_DIMENSION_TEXTURE2D,
+        D3D11_SRV_DIMENSION_TEXTURE2DARRAY, D3D11_SRV_DIMENSION_TEXTURECUBE, ID3DBlob,
     };
     use windows::Win32::Graphics::Direct3D11::{
         D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_DEPTH_STENCIL, D3D11_BIND_INDEX_BUFFER,
@@ -6286,20 +7474,24 @@ mod d3d11 {
         D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT, D3D11_FILTER_MIN_MAG_MIP_POINT,
         D3D11_FILTER_MIN_POINT_MAG_LINEAR_MIP_POINT, D3D11_INPUT_ELEMENT_DESC,
         D3D11_INPUT_PER_VERTEX_DATA, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
-        D3D11_RASTERIZER_DESC, D3D11_RENDER_TARGET_BLEND_DESC, D3D11_RENDER_TARGET_VIEW_DESC,
+        D3D11_QUERY_DATA_TIMESTAMP_DISJOINT, D3D11_QUERY_DESC, D3D11_QUERY_OCCLUSION,
+        D3D11_QUERY_TIMESTAMP, D3D11_QUERY_TIMESTAMP_DISJOINT, D3D11_RASTERIZER_DESC,
+        D3D11_RENDER_TARGET_BLEND_DESC, D3D11_RENDER_TARGET_VIEW_DESC,
         D3D11_RENDER_TARGET_VIEW_DESC_0, D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS,
-        D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS, D3D11_RTV_DIMENSION_TEXTURE2DMS, D3D11_SAMPLER_DESC,
-        D3D11_SDK_VERSION, D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC_0,
-        D3D11_STANDARD_MULTISAMPLE_PATTERN, D3D11_TEX2D_SRV, D3D11_TEX2D_UAV, D3D11_TEX2DMS_DSV,
-        D3D11_TEX2DMS_RTV, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE_ADDRESS_MIRROR,
-        D3D11_TEXTURE_ADDRESS_MODE, D3D11_TEXTURE_ADDRESS_WRAP, D3D11_TEXTURE2D_DESC,
-        D3D11_UAV_DIMENSION_BUFFER, D3D11_UAV_DIMENSION_TEXTURE2D,
-        D3D11_UNORDERED_ACCESS_VIEW_DESC, D3D11_UNORDERED_ACCESS_VIEW_DESC_0, D3D11_USAGE_DEFAULT,
-        D3D11_USAGE_STAGING, D3D11_VIEWPORT, ID3D11BlendState, ID3D11Buffer, ID3D11ComputeShader,
-        ID3D11DepthStencilState, ID3D11DepthStencilView, ID3D11Device, ID3D11DeviceContext,
-        ID3D11InputLayout, ID3D11PixelShader, ID3D11RasterizerState, ID3D11RenderTargetView,
-        ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11UnorderedAccessView,
-        ID3D11VertexShader,
+        D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS, D3D11_RESOURCE_MISC_TEXTURECUBE,
+        D3D11_RTV_DIMENSION_TEXTURE2DMS, D3D11_SAMPLER_DESC, D3D11_SDK_VERSION,
+        D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC_0,
+        D3D11_STANDARD_MULTISAMPLE_PATTERN, D3D11_TEX2D_ARRAY_SRV, D3D11_TEX2D_SRV,
+        D3D11_TEX2D_UAV, D3D11_TEX2DMS_DSV, D3D11_TEX2DMS_RTV, D3D11_TEXCUBE_SRV,
+        D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE_ADDRESS_MIRROR, D3D11_TEXTURE_ADDRESS_MODE,
+        D3D11_TEXTURE_ADDRESS_WRAP, D3D11_TEXTURE2D_DESC, D3D11_UAV_DIMENSION_BUFFER,
+        D3D11_UAV_DIMENSION_TEXTURE2D, D3D11_UNORDERED_ACCESS_VIEW_DESC,
+        D3D11_UNORDERED_ACCESS_VIEW_DESC_0, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+        D3D11_VIEWPORT, ID3D11Asynchronous, ID3D11BlendState, ID3D11Buffer, ID3D11ComputeShader,
+        ID3D11DepthStencilState, ID3D11DepthStencilView, ID3D11Device, ID3D11Device1,
+        ID3D11DeviceContext, ID3D11InputLayout, ID3D11PixelShader, ID3D11Query,
+        ID3D11RasterizerState, ID3D11RenderTargetView, ID3D11SamplerState,
+        ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11UnorderedAccessView, ID3D11VertexShader,
     };
     #[cfg(feature = "windowed")]
     use windows::Win32::Graphics::Direct3D11::{
@@ -6312,9 +7504,10 @@ mod d3d11 {
         DXGI_FORMAT_R32G32_FLOAT, DXGI_FORMAT_R32G32B32_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT,
         DXGI_SAMPLE_DESC,
     };
+    use windows::Win32::Graphics::Dxgi::IDXGIKeyedMutex;
     #[cfg(feature = "windowed")]
     use windows::Win32::Graphics::Dxgi::{
-        DXGI_SHARED_RESOURCE_READ, DXGI_SHARED_RESOURCE_WRITE, IDXGIKeyedMutex, IDXGIResource1,
+        DXGI_SHARED_RESOURCE_READ, DXGI_SHARED_RESOURCE_WRITE, IDXGIResource1,
     };
     use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     #[cfg(feature = "windowed")]
@@ -6521,6 +7714,9 @@ mod d3d11 {
         resource: ID3D11Texture2D,
         width: u32,
         height: u32,
+        mip_level_count: u32,
+        array_layers: u32,
+        view_dimension: GpuTextureViewDimension,
         format: GpuTextureFormat,
         usage: GpuTextureUsage,
         sample_count: u32,
@@ -6531,6 +7727,30 @@ mod d3d11 {
         // lazily created keyed-mutex shared export surface for zero-readback presenter handoff
         #[cfg(feature = "windowed")]
         shared_export: Option<(ID3D11Texture2D, IDXGIKeyedMutex)>,
+    }
+
+    impl D3dTexture {
+        fn mip_dims(&self, mip_level: u32) -> (u32, u32) {
+            let w = self.width.checked_shr(mip_level).unwrap_or(0).max(1);
+            let h = self.height.checked_shr(mip_level).unwrap_or(0).max(1);
+            (w, h)
+        }
+
+        fn subresource(&self, mip_level: u32, array_layer: u32) -> Option<u32> {
+            if mip_level >= self.mip_level_count || array_layer >= self.array_layers {
+                return None;
+            }
+            array_layer
+                .checked_mul(self.mip_level_count)?
+                .checked_add(mip_level)
+        }
+    }
+
+    struct D3dQuerySet {
+        query_type: GpuQueryType,
+        resolved: Vec<u64>,
+        pending_occlusion: Vec<Vec<ID3D11Query>>,
+        pending_timestamps: Vec<Option<(ID3D11Query, ID3D11Query, u64)>>,
     }
 
     struct D3dComputePipeline {
@@ -6549,6 +7769,7 @@ mod d3d11 {
         sample_count: u32,
         uniform_binding: Option<(u32, u32)>,
         uses_texture: bool,
+        expected_texture_dim: Option<GpuTextureViewDimension>,
     }
 
     pub(super) struct D3d11Backend {
@@ -6560,8 +7781,11 @@ mod d3d11 {
         buffers: HashMap<u64, D3dBuffer>,
         textures: HashMap<u64, D3dTexture>,
         samplers: HashMap<u64, ID3D11SamplerState>,
+        query_sets: HashMap<u64, D3dQuerySet>,
         compute_pipelines: HashMap<u64, D3dComputePipeline>,
         render_pipelines: HashMap<u64, D3dRenderPipeline>,
+        clock_origin: std::time::Instant,
+        last_timestamp_ns: u64,
     }
 
     // safety: gpu device serializes all backend access behind a single mutex
@@ -6622,8 +7846,11 @@ mod d3d11 {
                 buffers: HashMap::new(),
                 textures: HashMap::new(),
                 samplers: HashMap::new(),
+                query_sets: HashMap::new(),
                 compute_pipelines: HashMap::new(),
                 render_pipelines: HashMap::new(),
+                clock_origin: std::time::Instant::now(),
+                last_timestamp_ns: 0,
             })
         }
 
@@ -7227,7 +8454,12 @@ mod d3d11 {
             self.read_buffer_unchecked(id, offset, size)
         }
 
-        fn create_texture(&mut self, id: u64, desc: &GpuTextureDescriptor) -> Result<(), String> {
+        #[cfg_attr(debug_assertions, inline(never))]
+        fn create_texture_ex(
+            &mut self,
+            id: u64,
+            desc: &GpuTextureExDescriptor,
+        ) -> Result<(), String> {
             let is_depth = desc.format.is_depth();
             let fmt = dxgi_format(desc.format);
             let mut bind_flags = 0u32;
@@ -7264,11 +8496,16 @@ mod d3d11 {
             } else {
                 0
             };
+            let misc_flags = if desc.view_dimension == GpuTextureViewDimension::Cube {
+                D3D11_RESOURCE_MISC_TEXTURECUBE.0 as u32
+            } else {
+                0
+            };
             let tex_desc = D3D11_TEXTURE2D_DESC {
                 Width: desc.width,
                 Height: desc.height,
-                MipLevels: 1,
-                ArraySize: 1,
+                MipLevels: desc.mip_level_count,
+                ArraySize: desc.depth_or_array_layers,
                 Format: fmt,
                 SampleDesc: DXGI_SAMPLE_DESC {
                     Count: desc.sample_count,
@@ -7276,10 +8513,11 @@ mod d3d11 {
                 },
                 Usage: D3D11_USAGE_DEFAULT,
                 BindFlags: bind_flags,
+                MiscFlags: misc_flags,
                 ..Default::default()
             };
             let mut resource = None;
-            // safety: creates default 2d texture on owned d3d11 device
+            // safety: creates default 2d/array/cube texture on owned d3d11 device
             unsafe {
                 self.device
                     .CreateTexture2D(&tex_desc, None, Some(&mut resource))
@@ -7312,7 +8550,10 @@ mod d3d11 {
             } else {
                 None
             };
-            let rtv = if !is_depth && desc.usage.contains(GpuTextureUsage::RENDER_ATTACHMENT) {
+            let rtv = if !is_depth
+                && desc.usage.contains(GpuTextureUsage::RENDER_ATTACHMENT)
+                && desc.depth_or_array_layers == 1
+            {
                 let mut rtv_out = None;
                 let rtv_desc = (desc.sample_count > 1).then_some(D3D11_RENDER_TARGET_VIEW_DESC {
                     Format: fmt,
@@ -7340,13 +8581,37 @@ mod d3d11 {
                 && desc.sample_count == 1
                 && desc.usage.contains(GpuTextureUsage::TEXTURE_BINDING)
             {
-                let srv_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
-                    Format: fmt,
-                    ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2D,
-                    Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
-                        Texture2D: D3D11_TEX2D_SRV {
-                            MostDetailedMip: 0,
-                            MipLevels: 1,
+                let srv_desc = match desc.view_dimension {
+                    GpuTextureViewDimension::D2 => D3D11_SHADER_RESOURCE_VIEW_DESC {
+                        Format: fmt,
+                        ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2D,
+                        Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                            Texture2D: D3D11_TEX2D_SRV {
+                                MostDetailedMip: 0,
+                                MipLevels: desc.mip_level_count,
+                            },
+                        },
+                    },
+                    GpuTextureViewDimension::D2Array => D3D11_SHADER_RESOURCE_VIEW_DESC {
+                        Format: fmt,
+                        ViewDimension: D3D11_SRV_DIMENSION_TEXTURE2DARRAY,
+                        Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                            Texture2DArray: D3D11_TEX2D_ARRAY_SRV {
+                                MostDetailedMip: 0,
+                                MipLevels: desc.mip_level_count,
+                                FirstArraySlice: 0,
+                                ArraySize: desc.depth_or_array_layers,
+                            },
+                        },
+                    },
+                    GpuTextureViewDimension::Cube => D3D11_SHADER_RESOURCE_VIEW_DESC {
+                        Format: fmt,
+                        ViewDimension: D3D11_SRV_DIMENSION_TEXTURECUBE,
+                        Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                            TextureCube: D3D11_TEXCUBE_SRV {
+                                MostDetailedMip: 0,
+                                MipLevels: desc.mip_level_count,
+                            },
                         },
                     },
                 };
@@ -7366,6 +8631,7 @@ mod d3d11 {
             };
             let uav = if !is_depth
                 && desc.sample_count == 1
+                && desc.depth_or_array_layers == 1
                 && desc.usage.contains(GpuTextureUsage::STORAGE_BINDING)
             {
                 let uav_desc = D3D11_UNORDERED_ACCESS_VIEW_DESC {
@@ -7395,6 +8661,9 @@ mod d3d11 {
                     resource,
                     width: desc.width,
                     height: desc.height,
+                    mip_level_count: desc.mip_level_count,
+                    array_layers: desc.depth_or_array_layers,
+                    view_dimension: desc.view_dimension,
                     format: desc.format,
                     usage: desc.usage,
                     sample_count: desc.sample_count,
@@ -7419,6 +8688,18 @@ mod d3d11 {
             data: &[u8],
             bytes_per_row: u32,
         ) -> Result<(), String> {
+            self.write_texture_subresource(id, 0, 0, data, bytes_per_row)
+        }
+
+        #[cfg_attr(debug_assertions, inline(never))]
+        fn write_texture_subresource(
+            &mut self,
+            id: u64,
+            mip_level: u32,
+            array_layer: u32,
+            data: &[u8],
+            bytes_per_row: u32,
+        ) -> Result<(), String> {
             let tex = self
                 .textures
                 .get(&id)
@@ -7429,8 +8710,11 @@ mod d3d11 {
             if tex.sample_count != 1 {
                 return Err("cannot write_texture directly to a multisampled texture".to_string());
             }
-            let row_bytes = tex
-                .width
+            let subresource = tex.subresource(mip_level, array_layer).ok_or_else(|| {
+                format!("texture subresource mip={mip_level} layer={array_layer} out of range")
+            })?;
+            let (mw, mh) = tex.mip_dims(mip_level);
+            let row_bytes = mw
                 .checked_mul(tex.format.bytes_per_pixel())
                 .ok_or_else(|| "write_texture row byte size overflow".to_string())?;
             if bytes_per_row != 0 && bytes_per_row < row_bytes {
@@ -7440,7 +8724,7 @@ mod d3d11 {
             }
             let pitch = bytes_per_row.max(row_bytes);
             let needed = (pitch as usize)
-                .checked_mul(tex.height as usize)
+                .checked_mul(mh as usize)
                 .ok_or_else(|| "write_texture byte size overflow".to_string())?;
             if data.len() < needed {
                 return Err(format!(
@@ -7448,11 +8732,11 @@ mod d3d11 {
                     data.len()
                 ));
             }
-            // safety: data slice has at least pitch * height readable bytes
+            // safety: data slice has at least pitch * mh readable bytes
             unsafe {
                 self.context.UpdateSubresource(
                     &tex.resource,
-                    0,
+                    subresource,
                     None,
                     data.as_ptr().cast(),
                     pitch,
@@ -7463,6 +8747,16 @@ mod d3d11 {
         }
 
         fn read_texture(&mut self, id: u64) -> Result<Vec<u8>, String> {
+            self.read_texture_subresource(id, 0, 0)
+        }
+
+        #[cfg_attr(debug_assertions, inline(never))]
+        fn read_texture_subresource(
+            &mut self,
+            id: u64,
+            mip_level: u32,
+            array_layer: u32,
+        ) -> Result<Vec<u8>, String> {
             let tex = self
                 .textures
                 .get(&id)
@@ -7476,9 +8770,13 @@ mod d3d11 {
             if !tex.usage.contains(GpuTextureUsage::COPY_SRC) {
                 return Err("gpu texture missing COPY_SRC usage for readback".to_string());
             }
+            let subresource = tex.subresource(mip_level, array_layer).ok_or_else(|| {
+                format!("texture subresource mip={mip_level} layer={array_layer} out of range")
+            })?;
+            let (mw, mh) = tex.mip_dims(mip_level);
             let staging_desc = D3D11_TEXTURE2D_DESC {
-                Width: tex.width,
-                Height: tex.height,
+                Width: mw,
+                Height: mh,
                 MipLevels: 1,
                 ArraySize: 1,
                 Format: dxgi_format(tex.format),
@@ -7492,24 +8790,34 @@ mod d3d11 {
                 MiscFlags: 0,
             };
             let mut staging = None;
-            // safety: creates cpu-readable staging texture with identical dimensions and format
+            // safety: creates cpu-readable staging texture matching the requested mip dimensions
             unsafe {
                 self.device
                     .CreateTexture2D(&staging_desc, None, Some(&mut staging))
             }
             .map_err(|e| format!("staging texture creation failed: {e}"))?;
             let staging = staging.ok_or("staging texture returned none")?;
-            // safety: copies default texture into staging and maps row-by-row
+            let bpp = tex.format.bytes_per_pixel() as usize;
+            // safety: copies requested subresource into staging and maps row-by-row
             unsafe {
-                self.context.CopyResource(&staging, &tex.resource);
+                self.context.CopySubresourceRegion(
+                    &staging,
+                    0,
+                    0,
+                    0,
+                    0,
+                    &tex.resource,
+                    subresource,
+                    None,
+                );
                 let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
                 self.context
                     .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
                     .map_err(|e| format!("staging texture Map failed: {e}"))?;
-                let row_bytes = tex.width as usize * 4;
+                let row_bytes = mw as usize * bpp;
                 let pitch = mapped.RowPitch as usize;
-                let mut out = vec![0u8; row_bytes * tex.height as usize];
-                for y in 0..tex.height as usize {
+                let mut out = vec![0u8; row_bytes * mh as usize];
+                for y in 0..mh as usize {
                     let src = std::slice::from_raw_parts(
                         mapped.pData.cast::<u8>().add(y * pitch),
                         row_bytes,
@@ -7519,6 +8827,96 @@ mod d3d11 {
                 self.context.Unmap(&staging, 0);
                 Ok(out)
             }
+        }
+
+        #[cfg_attr(debug_assertions, inline(never))]
+        fn import_shared_d3d11_texture(
+            &mut self,
+            id: u64,
+            shared_handle: isize,
+            width: u32,
+            height: u32,
+        ) -> Result<Option<GpuTextureFormat>, String> {
+            if shared_handle == 0 || width == 0 || height == 0 {
+                return Ok(None);
+            }
+            let Ok(dev1) = self.device.cast::<ID3D11Device1>() else {
+                return Ok(None);
+            };
+            // safety: shared_handle is a caller-owned nt handle to a keyed-mutex d3d11 texture
+            let opened: ID3D11Texture2D =
+                match unsafe { dev1.OpenSharedResource1(HANDLE(shared_handle as *mut c_void)) } {
+                    Ok(tex) => tex,
+                    Err(_) => return Ok(None),
+                };
+            let mut src_desc = D3D11_TEXTURE2D_DESC::default();
+            // safety: reads texture descriptor from valid opened com interface
+            unsafe { opened.GetDesc(&mut src_desc) };
+            let format = match src_desc.Format {
+                DXGI_FORMAT_B8G8R8A8_UNORM => GpuTextureFormat::Bgra8Unorm,
+                DXGI_FORMAT_R8G8B8A8_UNORM => GpuTextureFormat::Rgba8Unorm,
+                _ => return Ok(None),
+            };
+            if src_desc.Width != width
+                || src_desc.Height != height
+                || src_desc.SampleDesc.Count != 1
+            {
+                return Ok(None);
+            }
+            let usage = GpuTextureUsage::TEXTURE_BINDING
+                | GpuTextureUsage::COPY_SRC
+                | GpuTextureUsage::COPY_DST;
+            let local_desc = GpuTextureExDescriptor::from_2d(&GpuTextureDescriptor {
+                label: Some("external-video-texture".to_string()),
+                width,
+                height,
+                format,
+                usage,
+                dimension: GpuTextureDimension::D2,
+                sample_count: 1,
+            });
+            self.create_texture_ex(id, &local_desc)?;
+            let local_res = self.textures.get(&id).unwrap().resource.clone();
+            if let Ok(mutex) = opened.cast::<IDXGIKeyedMutex>() {
+                // safety: acquires key 0 for gpu-to-gpu resource copy without cpu readback
+                unsafe {
+                    if mutex.AcquireSync(0, 1000).is_err() {
+                        self.textures.remove(&id);
+                        return Ok(None);
+                    }
+                    self.context.CopyResource(&local_res, &opened);
+                    self.context.Flush();
+                    let _ = mutex.ReleaseSync(0);
+                }
+            } else {
+                // safety: gpu-to-gpu copy when shared resource has no keyed mutex
+                unsafe {
+                    self.context.CopyResource(&local_res, &opened);
+                }
+            }
+            Ok(Some(format))
+        }
+
+        fn create_query_set(
+            &mut self,
+            id: u64,
+            desc: &GpuQuerySetDescriptor,
+        ) -> Result<(), String> {
+            let n = desc.count as usize;
+            self.query_sets.insert(
+                id,
+                D3dQuerySet {
+                    query_type: desc.query_type,
+                    resolved: vec![0u64; n],
+                    pending_occlusion: vec![Vec::new(); n],
+                    pending_timestamps: vec![None; n],
+                },
+            );
+            Ok(())
+        }
+
+        fn destroy_query_set(&mut self, id: u64) {
+            self.query_sets.remove(&id);
         }
 
         #[cfg(feature = "windowed")]
@@ -7732,125 +9130,153 @@ struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
 float4 ps_main(VSOut i) : SV_Target0 { return src_tex.Sample(src_samp, i.uv); }
 "#;
 
-            let (vs_bc, ps_bc, vertex_stride, uniform_binding, uses_texture) = match artifact {
-                ShaderArtifact::RenderProgram(GpuRenderProgram::FullscreenSolid(c)) => {
-                    let ps_src = format!(
-                        "struct VSOut {{ float4 pos : SV_Position; float2 uv : TEXCOORD0; }};\n\
-                         float4 ps_main(VSOut i) : SV_Target0 {{ return float4({:.7}f, {:.7}f, {:.7}f, {:.7}f); }}",
-                        c[0], c[1], c[2], c[3]
-                    );
-                    (
-                        compile_hlsl(FULLSCREEN_VS, "vs_main", "vs_5_0")?,
-                        compile_hlsl(&ps_src, "ps_main", "ps_5_0")?,
-                        0u32,
+            let (vs_bc, ps_bc, vertex_stride, uniform_binding, uses_texture, expected_texture_dim) =
+                match artifact {
+                    ShaderArtifact::RenderProgram(GpuRenderProgram::FullscreenSolid(c)) => {
+                        let ps_src = format!(
+                            "struct VSOut {{ float4 pos : SV_Position; float2 uv : TEXCOORD0; }};\n\
+                             float4 ps_main(VSOut i) : SV_Target0 {{ return float4({:.7}f, {:.7}f, {:.7}f, {:.7}f); }}",
+                            c[0], c[1], c[2], c[3]
+                        );
+                        (
+                            compile_hlsl(FULLSCREEN_VS, "vs_main", "vs_5_0")?,
+                            compile_hlsl(&ps_src, "ps_main", "ps_5_0")?,
+                            0u32,
+                            None,
+                            false,
+                            None,
+                        )
+                    }
+                    ShaderArtifact::RenderProgram(GpuRenderProgram::FullscreenGradient {
+                        top_left: a,
+                        bottom_right: b,
+                    }) => {
+                        let ps_src = format!(
+                            "struct VSOut {{ float4 pos : SV_Position; float2 uv : TEXCOORD0; }};\n\
+                             float4 ps_main(VSOut i) : SV_Target0 {{\n\
+                                 float t = 0.5f * (saturate(i.uv.x) + saturate(i.uv.y));\n\
+                                 float4 a = float4({:.7}f, {:.7}f, {:.7}f, {:.7}f);\n\
+                                 float4 b = float4({:.7}f, {:.7}f, {:.7}f, {:.7}f);\n\
+                                 return lerp(a, b, t);\n\
+                             }}",
+                            a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]
+                        );
+                        (
+                            compile_hlsl(FULLSCREEN_VS, "vs_main", "vs_5_0")?,
+                            compile_hlsl(&ps_src, "ps_main", "ps_5_0")?,
+                            0u32,
+                            None,
+                            false,
+                            None,
+                        )
+                    }
+                    ShaderArtifact::RenderProgram(GpuRenderProgram::VertexColoredTriangles) => (
+                        compile_hlsl(VERTEX_COLOR_HLSL, "vs_main", "vs_5_0")?,
+                        compile_hlsl(VERTEX_COLOR_HLSL, "ps_main", "ps_5_0")?,
+                        24u32,
                         None,
                         false,
-                    )
-                }
-                ShaderArtifact::RenderProgram(GpuRenderProgram::FullscreenGradient {
-                    top_left: a,
-                    bottom_right: b,
-                }) => {
-                    let ps_src = format!(
-                        "struct VSOut {{ float4 pos : SV_Position; float2 uv : TEXCOORD0; }};\n\
-                         float4 ps_main(VSOut i) : SV_Target0 {{\n\
-                             float t = 0.5f * (saturate(i.uv.x) + saturate(i.uv.y));\n\
-                             float4 a = float4({:.7}f, {:.7}f, {:.7}f, {:.7}f);\n\
-                             float4 b = float4({:.7}f, {:.7}f, {:.7}f, {:.7}f);\n\
-                             return lerp(a, b, t);\n\
-                         }}",
-                        a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]
-                    );
-                    (
-                        compile_hlsl(FULLSCREEN_VS, "vs_main", "vs_5_0")?,
-                        compile_hlsl(&ps_src, "ps_main", "ps_5_0")?,
-                        0u32,
+                        None,
+                    ),
+                    ShaderArtifact::RenderProgram(GpuRenderProgram::VertexColoredTriangles3d) => (
+                        compile_hlsl(VERTEX_COLOR_3D_HLSL, "vs_main", "vs_5_0")?,
+                        compile_hlsl(VERTEX_COLOR_3D_HLSL, "ps_main", "ps_5_0")?,
+                        28u32,
                         None,
                         false,
-                    )
-                }
-                ShaderArtifact::RenderProgram(GpuRenderProgram::VertexColoredTriangles) => (
-                    compile_hlsl(VERTEX_COLOR_HLSL, "vs_main", "vs_5_0")?,
-                    compile_hlsl(VERTEX_COLOR_HLSL, "ps_main", "ps_5_0")?,
-                    24u32,
-                    None,
-                    false,
-                ),
-                ShaderArtifact::RenderProgram(GpuRenderProgram::VertexColoredTriangles3d) => (
-                    compile_hlsl(VERTEX_COLOR_3D_HLSL, "vs_main", "vs_5_0")?,
-                    compile_hlsl(VERTEX_COLOR_3D_HLSL, "ps_main", "ps_5_0")?,
-                    28u32,
-                    None,
-                    false,
-                ),
-                ShaderArtifact::RenderProgram(GpuRenderProgram::TexturedQuad) => (
-                    compile_hlsl(FULLSCREEN_VS, "vs_main", "vs_5_0")?,
-                    compile_hlsl(TEXTURED_PS, "ps_main", "ps_5_0")?,
-                    0u32,
-                    None,
-                    true,
-                ),
-                ShaderArtifact::RenderProgram(GpuRenderProgram::TexturedQuadUv {
-                    uv_scale,
-                    uv_offset,
-                }) => {
-                    let ps_src = format!(
-                        "Texture2D src_tex : register(t0);\n\
-                         SamplerState src_samp : register(s0);\n\
-                         struct VSOut {{ float4 pos : SV_Position; float2 uv : TEXCOORD0; }};\n\
-                         float4 ps_main(VSOut i) : SV_Target0 {{\n\
-                             float2 uv = i.uv * float2({:.7}f, {:.7}f) + float2({:.7}f, {:.7}f);\n\
-                             return src_tex.Sample(src_samp, uv);\n\
-                         }}",
-                        uv_scale[0], uv_scale[1], uv_offset[0], uv_offset[1]
-                    );
-                    (
+                        None,
+                    ),
+                    ShaderArtifact::RenderProgram(GpuRenderProgram::TexturedQuad) => (
                         compile_hlsl(FULLSCREEN_VS, "vs_main", "vs_5_0")?,
-                        compile_hlsl(&ps_src, "ps_main", "ps_5_0")?,
+                        compile_hlsl(TEXTURED_PS, "ps_main", "ps_5_0")?,
                         0u32,
                         None,
                         true,
-                    )
-                }
-                ShaderArtifact::Wgsl(wgsl::ParsedModule::RenderSolid {
-                    vertex_entry,
-                    fragment_entry,
-                    color,
-                    uniform_binding,
-                }) => {
-                    if vertex_entry != &desc.vertex_entry || fragment_entry != &desc.fragment_entry
-                    {
-                        return Err("render entry point mismatch in wgsl module".to_string());
-                    }
-                    let ps_src = if let Some((_, bind)) = uniform_binding {
-                        if *bind >= wgsl::MAX_CB_SLOTS {
-                            return Err(format!(
-                                "render uniform binding {bind} exceeds d3d11 cb slot limit {}",
-                                wgsl::MAX_CB_SLOTS
-                            ));
-                        }
-                        format!(
-                            "cbuffer _u : register(b{bind}) {{ float4 u_color; }};\n\
+                        Some(GpuTextureViewDimension::D2),
+                    ),
+                    ShaderArtifact::RenderProgram(GpuRenderProgram::TexturedQuadUv {
+                        uv_scale,
+                        uv_offset,
+                    }) => {
+                        let ps_src = format!(
+                            "Texture2D src_tex : register(t0);\n\
+                             SamplerState src_samp : register(s0);\n\
                              struct VSOut {{ float4 pos : SV_Position; float2 uv : TEXCOORD0; }};\n\
-                             float4 ps_main(VSOut i) : SV_Target0 {{ return u_color; }}"
+                             float4 ps_main(VSOut i) : SV_Target0 {{\n\
+                                 float2 uv = i.uv * float2({:.7}f, {:.7}f) + float2({:.7}f, {:.7}f);\n\
+                                 return src_tex.Sample(src_samp, uv);\n\
+                             }}",
+                            uv_scale[0], uv_scale[1], uv_offset[0], uv_offset[1]
+                        );
+                        (
+                            compile_hlsl(FULLSCREEN_VS, "vs_main", "vs_5_0")?,
+                            compile_hlsl(&ps_src, "ps_main", "ps_5_0")?,
+                            0u32,
+                            None,
+                            true,
+                            Some(GpuTextureViewDimension::D2),
                         )
-                    } else {
-                        format!(
-                            "struct VSOut {{ float4 pos : SV_Position; float2 uv : TEXCOORD0; }};\n\
-                             float4 ps_main(VSOut i) : SV_Target0 {{ return float4({:.7}f, {:.7}f, {:.7}f, {:.7}f); }}",
-                            color[0], color[1], color[2], color[3]
+                    }
+                    ShaderArtifact::RenderProgram(
+                        prog @ (GpuRenderProgram::SampleTextureMip { .. }
+                        | GpuRenderProgram::SampleTextureArray { .. }
+                        | GpuRenderProgram::SampleTextureCube { .. }),
+                    ) => {
+                        let (ps_bc, dim) = Self::compile_extended_sample_ps(prog)?;
+                        (
+                            compile_hlsl(FULLSCREEN_VS, "vs_main", "vs_5_0")?,
+                            ps_bc,
+                            0u32,
+                            None,
+                            true,
+                            Some(dim),
                         )
-                    };
-                    (
-                        compile_hlsl(FULLSCREEN_VS, "vs_main", "vs_5_0")?,
-                        compile_hlsl(&ps_src, "ps_main", "ps_5_0")?,
-                        0u32,
-                        *uniform_binding,
-                        false,
-                    )
-                }
-                _ => return Err("unsupported shader module for d3d11 render pipeline".to_string()),
-            };
+                    }
+                    ShaderArtifact::Wgsl(wgsl::ParsedModule::RenderSolid {
+                        vertex_entry,
+                        fragment_entry,
+                        color,
+                        uniform_binding,
+                    }) => {
+                        if vertex_entry != &desc.vertex_entry
+                            || fragment_entry != &desc.fragment_entry
+                        {
+                            return Err("render entry point mismatch in wgsl module".to_string());
+                        }
+                        let ps_src = if let Some((_, bind)) = uniform_binding {
+                            if *bind >= wgsl::MAX_CB_SLOTS {
+                                return Err(format!(
+                                    "render uniform binding {bind} exceeds d3d11 cb slot limit {}",
+                                    wgsl::MAX_CB_SLOTS
+                                ));
+                            }
+                            format!(
+                                "cbuffer _u : register(b{bind}) {{ float4 u_color; }};\n\
+                                 struct VSOut {{ float4 pos : SV_Position; float2 uv : TEXCOORD0; }};\n\
+                                 float4 ps_main(VSOut i) : SV_Target0 {{ return u_color; }}"
+                            )
+                        } else {
+                            format!(
+                                "struct VSOut {{ float4 pos : SV_Position; float2 uv : TEXCOORD0; }};\n\
+                                 float4 ps_main(VSOut i) : SV_Target0 {{ return float4({:.7}f, {:.7}f, {:.7}f, {:.7}f); }}",
+                                color[0], color[1], color[2], color[3]
+                            )
+                        };
+                        (
+                            compile_hlsl(FULLSCREEN_VS, "vs_main", "vs_5_0")?,
+                            compile_hlsl(&ps_src, "ps_main", "ps_5_0")?,
+                            0u32,
+                            *uniform_binding,
+                            false,
+                            None,
+                        )
+                    }
+                    _ => {
+                        return Err(
+                            "unsupported shader module for d3d11 render pipeline".to_string()
+                        );
+                    }
+                };
 
             let mut vs = None;
             let mut ps = None;
@@ -7921,6 +9347,7 @@ float4 ps_main(VSOut i) : SV_Target0 { return src_tex.Sample(src_samp, i.uv); }
                     sample_count: desc.sample_count,
                     uniform_binding,
                     uses_texture,
+                    expected_texture_dim,
                 },
             );
             Ok(())
@@ -7962,8 +9389,15 @@ float4 ps_main(VSOut i) : SV_Target0 { return src_tex.Sample(src_samp, i.uv); }
                         attachment,
                         depth_stencil,
                         ops,
+                        occlusion_resets,
                     } => {
-                        self.submit_render_pass(*attachment, *depth_stencil, ops, bind_groups)?;
+                        self.submit_render_pass(
+                            *attachment,
+                            *depth_stencil,
+                            ops,
+                            occlusion_resets,
+                            bind_groups,
+                        )?;
                     }
                     GpuCommand::CopyBufferToBuffer {
                         src,
@@ -8087,6 +9521,46 @@ float4 ps_main(VSOut i) : SV_Target0 { return src_tex.Sample(src_samp, i.uv); }
                         let data = self.read_buffer(src.id(), 0, size)?;
                         self.write_texture(dst.id(), &data, *bytes_per_row)?;
                     }
+                    GpuCommand::CopyBufferToTextureEx {
+                        src,
+                        layout,
+                        dst,
+                        size,
+                    } => {
+                        self.submit_copy_buffer_to_texture_ex(*src, *layout, *dst, *size)?;
+                    }
+                    GpuCommand::CopyTextureToTexture { src, dst, size } => {
+                        self.submit_copy_texture_to_texture(*src, *dst, *size)?;
+                    }
+                    GpuCommand::CopyTextureToBufferEx {
+                        src,
+                        dst,
+                        layout,
+                        size,
+                    } => {
+                        self.submit_copy_texture_to_buffer_ex(*src, *dst, *layout, *size)?;
+                    }
+                    GpuCommand::WriteTimestamp {
+                        query_set,
+                        query_index,
+                    } => {
+                        self.submit_write_timestamp(*query_set, *query_index)?;
+                    }
+                    GpuCommand::ResolveQuerySet {
+                        query_set,
+                        first_query,
+                        query_count,
+                        destination,
+                        destination_offset,
+                    } => {
+                        self.submit_resolve_query_set(
+                            *query_set,
+                            *first_query,
+                            *query_count,
+                            *destination,
+                            *destination_offset,
+                        )?;
+                    }
                 }
             }
             Ok(())
@@ -8099,6 +9573,567 @@ float4 ps_main(VSOut i) : SV_Target0 { return src_tex.Sample(src_samp, i.uv); }
     }
 
     impl D3d11Backend {
+        #[cfg_attr(debug_assertions, inline(never))]
+        fn compile_extended_sample_ps(
+            prog: &GpuRenderProgram,
+        ) -> Result<(Vec<u8>, GpuTextureViewDimension), String> {
+            match prog {
+                GpuRenderProgram::SampleTextureMip { mip_level } => {
+                    let ps_src = format!(
+                        "Texture2D src_tex : register(t0);\n\
+                         SamplerState src_samp : register(s0);\n\
+                         struct VSOut {{ float4 pos : SV_Position; float2 uv : TEXCOORD0; }};\n\
+                         float4 ps_main(VSOut i) : SV_Target0 {{\n\
+                             return src_tex.SampleLevel(src_samp, i.uv, {:.7}f);\n\
+                         }}",
+                        mip_level.max(0.0)
+                    );
+                    Ok((
+                        compile_hlsl(&ps_src, "ps_main", "ps_5_0")?,
+                        GpuTextureViewDimension::D2,
+                    ))
+                }
+                GpuRenderProgram::SampleTextureArray {
+                    array_layer,
+                    mip_level,
+                } => {
+                    let ps_src = format!(
+                        "Texture2DArray src_tex : register(t0);\n\
+                         SamplerState src_samp : register(s0);\n\
+                         struct VSOut {{ float4 pos : SV_Position; float2 uv : TEXCOORD0; }};\n\
+                         float4 ps_main(VSOut i) : SV_Target0 {{\n\
+                             return src_tex.SampleLevel(src_samp, float3(i.uv, {:.1}f), {:.7}f);\n\
+                         }}",
+                        *array_layer as f32,
+                        mip_level.max(0.0)
+                    );
+                    Ok((
+                        compile_hlsl(&ps_src, "ps_main", "ps_5_0")?,
+                        GpuTextureViewDimension::D2Array,
+                    ))
+                }
+                GpuRenderProgram::SampleTextureCube { face, mip_level } => {
+                    let dir_expr = match (*face).min(5) {
+                        0 => "float3(1.0f, tc, -sc)",
+                        1 => "float3(-1.0f, tc, sc)",
+                        2 => "float3(sc, 1.0f, -tc)",
+                        3 => "float3(sc, -1.0f, tc)",
+                        4 => "float3(sc, tc, 1.0f)",
+                        _ => "float3(-sc, tc, -1.0f)",
+                    };
+                    let ps_src = format!(
+                        "TextureCube src_tex : register(t0);\n\
+                         SamplerState src_samp : register(s0);\n\
+                         struct VSOut {{ float4 pos : SV_Position; float2 uv : TEXCOORD0; }};\n\
+                         float4 ps_main(VSOut i) : SV_Target0 {{\n\
+                             float sc = 2.0f * i.uv.x - 1.0f;\n\
+                             float tc = 1.0f - 2.0f * i.uv.y;\n\
+                             return src_tex.SampleLevel(src_samp, {dir_expr}, {:.7}f);\n\
+                         }}",
+                        mip_level.max(0.0)
+                    );
+                    Ok((
+                        compile_hlsl(&ps_src, "ps_main", "ps_5_0")?,
+                        GpuTextureViewDimension::Cube,
+                    ))
+                }
+                _ => Err("unsupported extended sample render program".to_string()),
+            }
+        }
+
+        fn create_d3d_query(
+            &self,
+            query_type: windows::Win32::Graphics::Direct3D11::D3D11_QUERY,
+        ) -> Result<ID3D11Query, String> {
+            let desc = D3D11_QUERY_DESC {
+                Query: query_type,
+                MiscFlags: 0,
+            };
+            let mut out = None;
+            // safety: creates a d3d11 query on the owned device
+            unsafe { self.device.CreateQuery(&desc, Some(&mut out)) }
+                .map_err(|e| format!("d3d11 CreateQuery failed: {e}"))?;
+            out.ok_or_else(|| "d3d11 CreateQuery returned none".to_string())
+        }
+
+        #[cfg_attr(debug_assertions, inline(never))]
+        fn poll_query_data<T: Default>(&self, query: &ID3D11Query) -> Result<T, String> {
+            let async_q: ID3D11Asynchronous = query
+                .cast()
+                .map_err(|e| format!("d3d11 query cast to ID3D11Asynchronous failed: {e}"))?;
+            let mut value = T::default();
+            let size = std::mem::size_of::<T>() as u32;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                // safety: raw vtable get_data preserves s_ok vs s_false distinction
+                let hr = unsafe {
+                    (Interface::vtable(&self.context).GetData)(
+                        self.context.as_raw(),
+                        async_q.as_raw(),
+                        (&mut value as *mut T).cast(),
+                        size,
+                        0,
+                    )
+                };
+                if hr == S_OK {
+                    return Ok(value);
+                }
+                if hr != S_FALSE {
+                    return Err(format!("d3d11 GetData failed: {hr:?}"));
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Err("d3d11 query GetData timed out".to_string());
+                }
+                std::thread::yield_now();
+            }
+        }
+
+        #[cfg_attr(debug_assertions, inline(never))]
+        fn submit_copy_buffer_to_texture_ex(
+            &mut self,
+            src: GpuBuffer,
+            layout: GpuTexelCopyBufferLayout,
+            dst: GpuTexelCopyTextureInfo,
+            size: GpuExtent3d,
+        ) -> Result<(), String> {
+            if !src.usage().contains(GpuBufferUsage::COPY_SRC) {
+                return Err("copy_buffer_to_texture source missing COPY_SRC".to_string());
+            }
+            if !dst.texture.usage().contains(GpuTextureUsage::COPY_DST) {
+                return Err("copy_buffer_to_texture destination missing COPY_DST".to_string());
+            }
+            if size.width == 0 || size.height == 0 || size.depth_or_array_layers == 0 {
+                return Ok(());
+            }
+            let (bpp, dst_res, mip_count) = {
+                let tex = self
+                    .textures
+                    .get(&dst.texture.id())
+                    .ok_or_else(|| format!("unknown copy dest texture {}", dst.texture.id()))?;
+                if tex.format.is_depth() || tex.sample_count != 1 {
+                    return Err(
+                        "copy_buffer_to_texture requires single-sampled color texture".to_string(),
+                    );
+                }
+                if dst.mip_level >= tex.mip_level_count {
+                    return Err(format!(
+                        "copy dest mip_level {} out of range",
+                        dst.mip_level
+                    ));
+                }
+                let layer_end = dst.origin[2]
+                    .checked_add(size.depth_or_array_layers)
+                    .ok_or_else(|| "copy dest layer range overflow".to_string())?;
+                if layer_end > tex.array_layers {
+                    return Err("copy_buffer_to_texture array layers out of range".to_string());
+                }
+                let (mw, mh) = tex.mip_dims(dst.mip_level);
+                if dst.origin[0].checked_add(size.width).is_none_or(|e| e > mw)
+                    || dst.origin[1]
+                        .checked_add(size.height)
+                        .is_none_or(|e| e > mh)
+                {
+                    return Err("copy_buffer_to_texture region out of bounds".to_string());
+                }
+                (
+                    tex.format.bytes_per_pixel(),
+                    tex.resource.clone(),
+                    tex.mip_level_count,
+                )
+            };
+            let row_bytes = size
+                .width
+                .checked_mul(bpp)
+                .ok_or_else(|| "copy_buffer_to_texture row byte overflow".to_string())?;
+            if layout.bytes_per_row != 0 && layout.bytes_per_row < row_bytes {
+                return Err(format!(
+                    "copy_buffer_to_texture bytes_per_row {} smaller than row size {row_bytes}",
+                    layout.bytes_per_row
+                ));
+            }
+            let pitch = layout.bytes_per_row.max(row_bytes);
+            let rows_per_image = layout.rows_per_image.unwrap_or(size.height);
+            if rows_per_image < size.height {
+                return Err(format!(
+                    "copy_buffer_to_texture rows_per_image {rows_per_image} smaller than height {}",
+                    size.height
+                ));
+            }
+            let slice_bytes = (pitch as usize)
+                .checked_mul(rows_per_image as usize)
+                .ok_or_else(|| "copy_buffer_to_texture slice byte overflow".to_string())?;
+            let last_slice_bytes = (pitch as usize)
+                .checked_mul((size.height - 1) as usize)
+                .and_then(|v| v.checked_add(row_bytes as usize))
+                .ok_or_else(|| "copy_buffer_to_texture byte size overflow".to_string())?;
+            let read_len = slice_bytes
+                .checked_mul((size.depth_or_array_layers - 1) as usize)
+                .and_then(|v| v.checked_add(last_slice_bytes))
+                .ok_or_else(|| "copy_buffer_to_texture total byte overflow".to_string())?;
+            let data = self.read_buffer(src.id(), layout.offset, read_len as u64)?;
+            let dst_box = D3D11_BOX {
+                left: dst.origin[0],
+                top: dst.origin[1],
+                front: 0,
+                right: dst.origin[0] + size.width,
+                bottom: dst.origin[1] + size.height,
+                back: 1,
+            };
+            for l in 0..size.depth_or_array_layers {
+                let sub = (dst.origin[2] + l) * mip_count + dst.mip_level;
+                let ptr = unsafe { data.as_ptr().add(l as usize * slice_bytes) };
+                // safety: bounds validated against data length and dst mip dimensions
+                unsafe {
+                    self.context.UpdateSubresource(
+                        &dst_res,
+                        sub,
+                        Some(&dst_box),
+                        ptr.cast(),
+                        pitch,
+                        0,
+                    );
+                }
+            }
+            Ok(())
+        }
+
+        #[cfg_attr(debug_assertions, inline(never))]
+        fn submit_copy_texture_to_texture(
+            &mut self,
+            src: GpuTexelCopyTextureInfo,
+            dst: GpuTexelCopyTextureInfo,
+            size: GpuExtent3d,
+        ) -> Result<(), String> {
+            if !src.texture.usage().contains(GpuTextureUsage::COPY_SRC) {
+                return Err("copy_texture_to_texture source missing COPY_SRC".to_string());
+            }
+            if !dst.texture.usage().contains(GpuTextureUsage::COPY_DST) {
+                return Err("copy_texture_to_texture destination missing COPY_DST".to_string());
+            }
+            if size.width == 0 || size.height == 0 || size.depth_or_array_layers == 0 {
+                return Ok(());
+            }
+            let (src_res, dst_res, src_mips, dst_mips) = {
+                let stex = self
+                    .textures
+                    .get(&src.texture.id())
+                    .ok_or_else(|| format!("unknown copy source texture {}", src.texture.id()))?;
+                let dtex = self
+                    .textures
+                    .get(&dst.texture.id())
+                    .ok_or_else(|| format!("unknown copy dest texture {}", dst.texture.id()))?;
+                if stex.format != dtex.format {
+                    return Err(format!(
+                        "copy_texture_to_texture format mismatch {:?} vs {:?}",
+                        stex.format, dtex.format
+                    ));
+                }
+                if stex.format.is_depth() || stex.sample_count != 1 || dtex.sample_count != 1 {
+                    return Err(
+                        "copy_texture_to_texture requires single-sampled color textures"
+                            .to_string(),
+                    );
+                }
+                if src.mip_level >= stex.mip_level_count || dst.mip_level >= dtex.mip_level_count {
+                    return Err("copy_texture_to_texture mip_level out of range".to_string());
+                }
+                let src_layer_end = src.origin[2]
+                    .checked_add(size.depth_or_array_layers)
+                    .ok_or_else(|| "copy source layer overflow".to_string())?;
+                let dst_layer_end = dst.origin[2]
+                    .checked_add(size.depth_or_array_layers)
+                    .ok_or_else(|| "copy dest layer overflow".to_string())?;
+                if src_layer_end > stex.array_layers || dst_layer_end > dtex.array_layers {
+                    return Err("copy_texture_to_texture array layers out of range".to_string());
+                }
+                let (smw, smh) = stex.mip_dims(src.mip_level);
+                let (dmw, dmh) = dtex.mip_dims(dst.mip_level);
+                if src.origin[0]
+                    .checked_add(size.width)
+                    .is_none_or(|e| e > smw)
+                    || src.origin[1]
+                        .checked_add(size.height)
+                        .is_none_or(|e| e > smh)
+                    || dst.origin[0]
+                        .checked_add(size.width)
+                        .is_none_or(|e| e > dmw)
+                    || dst.origin[1]
+                        .checked_add(size.height)
+                        .is_none_or(|e| e > dmh)
+                {
+                    return Err("copy_texture_to_texture region out of bounds".to_string());
+                }
+                (
+                    stex.resource.clone(),
+                    dtex.resource.clone(),
+                    stex.mip_level_count,
+                    dtex.mip_level_count,
+                )
+            };
+            let src_box = D3D11_BOX {
+                left: src.origin[0],
+                top: src.origin[1],
+                front: 0,
+                right: src.origin[0] + size.width,
+                bottom: src.origin[1] + size.height,
+                back: 1,
+            };
+            for l in 0..size.depth_or_array_layers {
+                let src_sub = (src.origin[2] + l) * src_mips + src.mip_level;
+                let dst_sub = (dst.origin[2] + l) * dst_mips + dst.mip_level;
+                // safety: gpu-to-gpu subresource copy with validated bounds and matching format
+                unsafe {
+                    self.context.CopySubresourceRegion(
+                        &dst_res,
+                        dst_sub,
+                        dst.origin[0],
+                        dst.origin[1],
+                        0,
+                        &src_res,
+                        src_sub,
+                        Some(&src_box),
+                    );
+                }
+            }
+            Ok(())
+        }
+
+        #[cfg_attr(debug_assertions, inline(never))]
+        fn submit_copy_texture_to_buffer_ex(
+            &mut self,
+            src: GpuTexelCopyTextureInfo,
+            dst: GpuBuffer,
+            layout: GpuTexelCopyBufferLayout,
+            size: GpuExtent3d,
+        ) -> Result<(), String> {
+            if !src.texture.usage().contains(GpuTextureUsage::COPY_SRC) {
+                return Err("copy_texture_to_buffer source missing COPY_SRC".to_string());
+            }
+            if !dst.usage().contains(GpuBufferUsage::COPY_DST) {
+                return Err("copy_texture_to_buffer destination missing COPY_DST".to_string());
+            }
+            if size.width == 0 || size.height == 0 || size.depth_or_array_layers == 0 {
+                return Ok(());
+            }
+            let (bpp, src_mw) = {
+                let stex = self
+                    .textures
+                    .get(&src.texture.id())
+                    .ok_or_else(|| format!("unknown copy source texture {}", src.texture.id()))?;
+                if stex.format.is_depth() || stex.sample_count != 1 {
+                    return Err(
+                        "copy_texture_to_buffer requires single-sampled color texture".to_string(),
+                    );
+                }
+                if src.mip_level >= stex.mip_level_count {
+                    return Err("copy_texture_to_buffer mip_level out of range".to_string());
+                }
+                let layer_end = src.origin[2]
+                    .checked_add(size.depth_or_array_layers)
+                    .ok_or_else(|| "copy source layer overflow".to_string())?;
+                if layer_end > stex.array_layers {
+                    return Err("copy_texture_to_buffer array layers out of range".to_string());
+                }
+                let (smw, smh) = stex.mip_dims(src.mip_level);
+                if src.origin[0]
+                    .checked_add(size.width)
+                    .is_none_or(|e| e > smw)
+                    || src.origin[1]
+                        .checked_add(size.height)
+                        .is_none_or(|e| e > smh)
+                {
+                    return Err("copy_texture_to_buffer region out of bounds".to_string());
+                }
+                (stex.format.bytes_per_pixel() as usize, smw as usize)
+            };
+            let row_bytes = (size.width as usize)
+                .checked_mul(bpp)
+                .ok_or_else(|| "copy_texture_to_buffer row byte overflow".to_string())?;
+            if layout.bytes_per_row != 0 && (layout.bytes_per_row as usize) < row_bytes {
+                return Err(format!(
+                    "copy_texture_to_buffer bytes_per_row {} smaller than row size {row_bytes}",
+                    layout.bytes_per_row
+                ));
+            }
+            let pitch = (layout.bytes_per_row as usize).max(row_bytes);
+            let rows_per_image = layout.rows_per_image.unwrap_or(size.height);
+            if rows_per_image < size.height {
+                return Err(format!(
+                    "copy_texture_to_buffer rows_per_image {rows_per_image} smaller than height {}",
+                    size.height
+                ));
+            }
+            let slice_bytes = pitch
+                .checked_mul(rows_per_image as usize)
+                .ok_or_else(|| "copy_texture_to_buffer slice byte overflow".to_string())?;
+            let last_slice_bytes = pitch
+                .checked_mul((size.height - 1) as usize)
+                .and_then(|v| v.checked_add(row_bytes))
+                .ok_or_else(|| "copy_texture_to_buffer byte size overflow".to_string())?;
+            let total_bytes = slice_bytes
+                .checked_mul((size.depth_or_array_layers - 1) as usize)
+                .and_then(|v| v.checked_add(last_slice_bytes))
+                .ok_or_else(|| "copy_texture_to_buffer total byte overflow".to_string())?;
+            let dst_size = self
+                .buffers
+                .get(&dst.id())
+                .ok_or_else(|| format!("unknown copy dest buffer {}", dst.id()))?
+                .logical_size;
+            if layout
+                .offset
+                .checked_add(total_bytes as u64)
+                .is_none_or(|end| end > dst_size)
+            {
+                return Err(format!(
+                    "copy_texture_to_buffer requires {total_bytes} bytes at offset {} but buffer holds {dst_size}",
+                    layout.offset
+                ));
+            }
+            let mut out = vec![0u8; total_bytes];
+            let src_stride = src_mw * bpp;
+            let sx_off = src.origin[0] as usize * bpp;
+            for l in 0..size.depth_or_array_layers as usize {
+                let sub_bytes = self.read_texture_subresource(
+                    src.texture.id(),
+                    src.mip_level,
+                    src.origin[2] + l as u32,
+                )?;
+                let d_layer = l * slice_bytes;
+                for y in 0..size.height as usize {
+                    let s_at = (src.origin[1] as usize + y) * src_stride + sx_off;
+                    let d_at = d_layer + y * pitch;
+                    out[d_at..d_at + row_bytes].copy_from_slice(&sub_bytes[s_at..s_at + row_bytes]);
+                }
+            }
+            self.write_buffer(dst.id(), layout.offset, &out)
+        }
+
+        #[cfg_attr(debug_assertions, inline(never))]
+        fn submit_write_timestamp(
+            &mut self,
+            query_set: GpuQuerySet,
+            query_index: u32,
+        ) -> Result<(), String> {
+            {
+                let qs = self
+                    .query_sets
+                    .get(&query_set.id())
+                    .ok_or_else(|| format!("unknown gpu query set {}", query_set.id()))?;
+                if qs.query_type != GpuQueryType::Timestamp {
+                    return Err("write_timestamp requires a Timestamp query set".to_string());
+                }
+                if (query_index as usize) >= qs.resolved.len() {
+                    return Err(format!(
+                        "timestamp query index {query_index} exceeds count {}",
+                        qs.resolved.len()
+                    ));
+                }
+            }
+            let disjoint = self.create_d3d_query(D3D11_QUERY_TIMESTAMP_DISJOINT)?;
+            let ts = self.create_d3d_query(D3D11_QUERY_TIMESTAMP)?;
+            // safety: brackets timestamp query with disjoint begin and end on the immediate context
+            unsafe {
+                self.context.Begin(&disjoint);
+                self.context.End(&ts);
+                self.context.End(&disjoint);
+            }
+            let fallback_ns =
+                (self.clock_origin.elapsed().as_nanos() as u64).max(self.last_timestamp_ns);
+            let qs = self.query_sets.get_mut(&query_set.id()).unwrap();
+            qs.pending_timestamps[query_index as usize] = Some((ts, disjoint, fallback_ns));
+            Ok(())
+        }
+
+        #[cfg_attr(debug_assertions, inline(never))]
+        fn submit_resolve_query_set(
+            &mut self,
+            query_set: GpuQuerySet,
+            first_query: u32,
+            query_count: u32,
+            destination: GpuBuffer,
+            destination_offset: u64,
+        ) -> Result<(), String> {
+            if !destination.usage().contains(GpuBufferUsage::COPY_DST) {
+                return Err("resolve_query_set destination missing COPY_DST".to_string());
+            }
+            if !destination_offset.is_multiple_of(8) {
+                return Err(format!(
+                    "resolve_query_set destination_offset {destination_offset} must be 8-byte aligned"
+                ));
+            }
+            let end_query = first_query
+                .checked_add(query_count)
+                .ok_or_else(|| "resolve_query_set query range overflow".to_string())?;
+            let (qtype, pending_occ, pending_ts, mut values) = {
+                let qs = self
+                    .query_sets
+                    .get_mut(&query_set.id())
+                    .ok_or_else(|| format!("unknown gpu query set {}", query_set.id()))?;
+                if (end_query as usize) > qs.resolved.len() {
+                    return Err(format!(
+                        "resolve_query_set range {first_query}..{end_query} exceeds count {}",
+                        qs.resolved.len()
+                    ));
+                }
+                let start = first_query as usize;
+                let end = end_query as usize;
+                let occ: Vec<Vec<ID3D11Query>> = (start..end)
+                    .map(|i| std::mem::take(&mut qs.pending_occlusion[i]))
+                    .collect();
+                let ts: Vec<Option<(ID3D11Query, ID3D11Query, u64)>> = (start..end)
+                    .map(|i| qs.pending_timestamps[i].take())
+                    .collect();
+                (qs.query_type, occ, ts, qs.resolved[start..end].to_vec())
+            };
+            let has_pending =
+                pending_occ.iter().any(|v| !v.is_empty()) || pending_ts.iter().any(Option::is_some);
+            if has_pending {
+                // safety: flushes submitted queries so query readback completes promptly
+                unsafe {
+                    self.context.Flush();
+                }
+            }
+            match qtype {
+                GpuQueryType::Occlusion => {
+                    for (slot_val, queries) in values.iter_mut().zip(pending_occ) {
+                        for q in queries {
+                            let samples: u64 = self.poll_query_data(&q)?;
+                            *slot_val = slot_val.saturating_add(samples);
+                        }
+                    }
+                }
+                GpuQueryType::Timestamp => {
+                    for (slot_val, entry) in values.iter_mut().zip(pending_ts) {
+                        if let Some((ts_q, disj_q, fallback_ns)) = entry {
+                            let disj: D3D11_QUERY_DATA_TIMESTAMP_DISJOINT =
+                                self.poll_query_data(&disj_q)?;
+                            let ticks: u64 = self.poll_query_data(&ts_q)?;
+                            let ns = if !disj.Disjoint.as_bool() && disj.Frequency > 0 {
+                                ((u128::from(ticks) * 1_000_000_000u128)
+                                    / u128::from(disj.Frequency))
+                                    as u64
+                            } else {
+                                fallback_ns
+                            };
+                            let mono = ns.max(self.last_timestamp_ns);
+                            self.last_timestamp_ns = mono;
+                            *slot_val = mono;
+                        }
+                    }
+                }
+            }
+            if let Some(qs) = self.query_sets.get_mut(&query_set.id()) {
+                qs.resolved[first_query as usize..end_query as usize].copy_from_slice(&values);
+            }
+            if values.is_empty() {
+                return Ok(());
+            }
+            let mut bytes = Vec::with_capacity(values.len() * 8);
+            for v in values {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            self.write_buffer(destination.id(), destination_offset, &bytes)
+        }
         fn resolve_indirect_buffer(
             &self,
             buffer: GpuBuffer,
@@ -8469,8 +10504,28 @@ float4 ps_main(VSOut i) : SV_Target0 { return src_tex.Sample(src_samp, i.uv); }
             attachment: GpuRenderPassColorAttachment,
             depth_stencil: Option<GpuRenderPassDepthStencilAttachment>,
             ops: &[RenderDrawOp],
+            occlusion_resets: &[(GpuQuerySet, u32)],
             bind_groups: &HashMap<u64, Vec<GpuBindGroupEntry>>,
         ) -> Result<(), String> {
+            for &(qs, idx) in occlusion_resets {
+                let set = self
+                    .query_sets
+                    .get_mut(&qs.id())
+                    .ok_or_else(|| format!("unknown gpu occlusion query set {}", qs.id()))?;
+                if set.query_type != GpuQueryType::Occlusion {
+                    return Err(
+                        "render pass occlusion query requires Occlusion query set".to_string()
+                    );
+                }
+                if (idx as usize) >= set.resolved.len() {
+                    return Err(format!(
+                        "occlusion query index {idx} exceeds count {}",
+                        set.resolved.len()
+                    ));
+                }
+                set.resolved[idx as usize] = 0;
+                set.pending_occlusion[idx as usize].clear();
+            }
             let (rtv, color_res, tw, th, target_fmt, target_sc) = {
                 let tex = self
                     .textures
@@ -8593,6 +10648,7 @@ float4 ps_main(VSOut i) : SV_Target0 { return src_tex.Sample(src_samp, i.uv); }
                         pipe_sc,
                         uniform_binding,
                         uses_texture,
+                        expected_texture_dim,
                     ) = {
                         let p = self
                             .render_pipelines
@@ -8609,6 +10665,7 @@ float4 ps_main(VSOut i) : SV_Target0 { return src_tex.Sample(src_samp, i.uv); }
                             p.sample_count,
                             p.uniform_binding,
                             p.uses_texture,
+                            p.expected_texture_dim,
                         )
                     };
                     if pipe_sc != target_sc {
@@ -8765,13 +10822,21 @@ float4 ps_main(VSOut i) : SV_Target0 { return src_tex.Sample(src_samp, i.uv); }
                                 _ => None,
                             })
                             .ok_or_else(|| "textured quad missing texture binding 0".to_string())?;
-                        let srv = self
+                        let tex_entry = self
                             .textures
                             .get(&tex_handle.id())
-                            .and_then(|t| t.srv.clone())
-                            .ok_or_else(|| {
-                                "source texture missing TEXTURE_BINDING usage".to_string()
-                            })?;
+                            .ok_or_else(|| format!("unknown bound texture {}", tex_handle.id()))?;
+                        if let Some(expected_dim) = expected_texture_dim
+                            && tex_entry.view_dimension != expected_dim
+                        {
+                            return Err(format!(
+                                "render pipeline expects {expected_dim:?} texture, got {:?}",
+                                tex_entry.view_dimension
+                            ));
+                        }
+                        let srv = tex_entry.srv.clone().ok_or_else(|| {
+                            "source texture missing TEXTURE_BINDING usage".to_string()
+                        })?;
                         let samp = match entries.iter().find_map(|e| match e.resource {
                             GpuBindingResource::Sampler(s) if e.binding == 1 => Some(s),
                             _ => None,
@@ -8784,6 +10849,20 @@ float4 ps_main(VSOut i) : SV_Target0 { return src_tex.Sample(src_samp, i.uv); }
                             None => self.sampler.clone(),
                         };
                         Some((srv, samp))
+                    } else {
+                        None
+                    };
+
+                    let occ_query = if let Some((qs, idx)) = op.occlusion_query {
+                        let set = self.query_sets.get(&qs.id()).ok_or_else(|| {
+                            format!("unknown gpu occlusion query set {}", qs.id())
+                        })?;
+                        if set.query_type != GpuQueryType::Occlusion
+                            || (idx as usize) >= set.resolved.len()
+                        {
+                            return Err("invalid occlusion query set or index".to_string());
+                        }
+                        Some((qs.id(), idx, self.create_d3d_query(D3D11_QUERY_OCCLUSION)?))
                     } else {
                         None
                     };
@@ -8821,6 +10900,9 @@ float4 ps_main(VSOut i) : SV_Target0 { return src_tex.Sample(src_samp, i.uv); }
                                 .PSSetShaderResources(0, Some(&[Some(srv.clone())]));
                             self.context.PSSetSamplers(0, Some(&[Some(samp.clone())]));
                         }
+                        if let Some((_, _, q)) = &occ_query {
+                            self.context.Begin(q);
+                        }
                         match op.draw {
                             RenderDrawKind::NonIndexed {
                                 vertex_count,
@@ -8852,6 +10934,14 @@ float4 ps_main(VSOut i) : SV_Target0 { return src_tex.Sample(src_samp, i.uv); }
                                 }
                             }
                         }
+                        if let Some((_, _, q)) = &occ_query {
+                            self.context.End(q);
+                        }
+                    }
+                    if let Some((qs_id, idx, q)) = occ_query
+                        && let Some(set) = self.query_sets.get_mut(&qs_id)
+                    {
+                        set.pending_occlusion[idx as usize].push(q);
                     }
                 }
                 Ok(())
@@ -9149,6 +11239,10 @@ impl GpuDevice {
     }
 
     pub fn create_texture(&self, desc: &GpuTextureDescriptor) -> Result<GpuTexture, String> {
+        self.create_texture_ex(&GpuTextureExDescriptor::from_2d(desc))
+    }
+
+    pub fn create_texture_ex(&self, desc: &GpuTextureExDescriptor) -> Result<GpuTexture, String> {
         let mut state = self.lock();
         let max_dim = state.limits.max_texture_dimension_2d;
         if desc.width == 0 || desc.height == 0 || desc.width > max_dim || desc.height > max_dim {
@@ -9160,6 +11254,34 @@ impl GpuDevice {
         if desc.usage.is_empty() {
             return Err("gpu texture usage must not be empty".to_string());
         }
+        let max_mips = max_mip_levels(desc.width, desc.height);
+        if desc.mip_level_count == 0 || desc.mip_level_count > max_mips {
+            return Err(format!(
+                "gpu texture mip_level_count {} outside 1..={max_mips}",
+                desc.mip_level_count
+            ));
+        }
+        const MAX_ARRAY_LAYERS: u32 = 256;
+        if desc.depth_or_array_layers == 0 || desc.depth_or_array_layers > MAX_ARRAY_LAYERS {
+            return Err(format!(
+                "gpu texture array layers {} outside 1..={MAX_ARRAY_LAYERS}",
+                desc.depth_or_array_layers
+            ));
+        }
+        match desc.view_dimension {
+            GpuTextureViewDimension::D2 if desc.depth_or_array_layers != 1 => {
+                return Err("2d texture requires depth_or_array_layers == 1".to_string());
+            }
+            GpuTextureViewDimension::Cube
+                if desc.depth_or_array_layers != 6 || desc.width != desc.height =>
+            {
+                return Err(
+                    "cube texture requires square dimensions and depth_or_array_layers == 6"
+                        .to_string(),
+                );
+            }
+            _ => {}
+        }
         if !matches!(desc.sample_count, 1 | 4) {
             return Err(format!(
                 "gpu texture sample_count {} must be 1 or 4",
@@ -9167,6 +11289,15 @@ impl GpuDevice {
             ));
         }
         if desc.sample_count > 1 {
+            if desc.mip_level_count != 1
+                || desc.depth_or_array_layers != 1
+                || desc.view_dimension != GpuTextureViewDimension::D2
+            {
+                return Err(
+                    "multisampled gpu texture requires 1 mip level, 1 layer, and D2 view"
+                        .to_string(),
+                );
+            }
             if !desc.usage.contains(GpuTextureUsage::RENDER_ATTACHMENT) {
                 return Err("multisampled gpu texture requires RENDER_ATTACHMENT usage".to_string());
             }
@@ -9189,11 +11320,14 @@ impl GpuDevice {
             ));
         }
         let id = state.alloc_id();
-        state.backend.create_texture(id, desc)?;
+        state.backend.create_texture_ex(id, desc)?;
         Ok(GpuTexture {
             id,
             width: desc.width,
             height: desc.height,
+            mip_level_count: desc.mip_level_count,
+            array_layers: desc.depth_or_array_layers,
+            view_dimension: desc.view_dimension,
             format: desc.format,
             usage: desc.usage,
             sample_count: desc.sample_count,
@@ -9202,6 +11336,134 @@ impl GpuDevice {
 
     pub fn destroy_texture(&self, texture: GpuTexture) {
         self.lock().backend.destroy_texture(texture.id());
+    }
+
+    pub fn create_query_set(&self, desc: &GpuQuerySetDescriptor) -> Result<GpuQuerySet, String> {
+        const MAX_QUERY_COUNT: u32 = 4096;
+        if desc.count == 0 || desc.count > MAX_QUERY_COUNT {
+            return Err(format!(
+                "gpu query set count {} outside 1..={MAX_QUERY_COUNT}",
+                desc.count
+            ));
+        }
+        let mut state = self.lock();
+        let id = state.alloc_id();
+        state.backend.create_query_set(id, desc)?;
+        Ok(GpuQuerySet {
+            id,
+            query_type: desc.query_type,
+            count: desc.count,
+        })
+    }
+
+    pub fn destroy_query_set(&self, query_set: GpuQuerySet) {
+        self.lock().backend.destroy_query_set(query_set.id());
+    }
+
+    // imports a decoded video frame as a gpu texture, using shared-handle gpu copy on windows when possible
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub fn import_external_texture(
+        &self,
+        frame: &crate::video::VideoFrame,
+    ) -> Result<GpuExternalTexture, String> {
+        let max_dim = self.limits().max_texture_dimension_2d;
+        if frame.width == 0 || frame.height == 0 || frame.width > max_dim || frame.height > max_dim
+        {
+            return Err(format!(
+                "external video frame dimensions {}x{} outside 1..={max_dim}",
+                frame.width, frame.height
+            ));
+        }
+        let usage = GpuTextureUsage::TEXTURE_BINDING
+            | GpuTextureUsage::COPY_SRC
+            | GpuTextureUsage::COPY_DST;
+
+        #[cfg(target_os = "windows")]
+        if let Some(surface) = &frame.surface
+            && !surface.hdr10()
+            && surface.nv12_info().is_none()
+        {
+            let handle = surface.shared_handle();
+            if handle != 0 {
+                let mut state = self.lock();
+                let id = state.alloc_id();
+                if let Some(format) = state.backend.import_shared_d3d11_texture(
+                    id,
+                    handle,
+                    frame.width,
+                    frame.height,
+                )? {
+                    return Ok(GpuExternalTexture {
+                        device: self.clone(),
+                        texture: GpuTexture {
+                            id,
+                            width: frame.width,
+                            height: frame.height,
+                            mip_level_count: 1,
+                            array_layers: 1,
+                            view_dimension: GpuTextureViewDimension::D2,
+                            format,
+                            usage,
+                            sample_count: 1,
+                        },
+                        source_width: frame.width,
+                        source_height: frame.height,
+                        timestamp_secs: frame.time,
+                        zero_copy: true,
+                        expired: false,
+                    });
+                }
+            }
+        }
+
+        let expected = (frame.width as usize)
+            .checked_mul(frame.height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| "external video frame byte size overflow".to_string())?;
+        let owned;
+        let bgra: &[u8] = if !frame.bgra.is_empty() {
+            &frame.bgra
+        } else if let Some(surface) = &frame.surface {
+            owned = surface.read()?;
+            &owned
+        } else {
+            return Err(
+                "external video frame carries neither bgra pixels nor a gpu surface".into(),
+            );
+        };
+        if bgra.len() < expected {
+            return Err(format!(
+                "external video frame bgra length {} smaller than required {expected}",
+                bgra.len()
+            ));
+        }
+        let texture = self.create_texture(&GpuTextureDescriptor {
+            label: Some("external-video-texture".to_string()),
+            width: frame.width,
+            height: frame.height,
+            format: GpuTextureFormat::Bgra8Unorm,
+            usage,
+            dimension: GpuTextureDimension::D2,
+            sample_count: 1,
+        })?;
+        let row_bytes = frame.width * 4;
+        if let Err(err) =
+            self.lock()
+                .backend
+                .write_texture(texture.id(), &bgra[..expected], row_bytes)
+        {
+            self.destroy_texture(texture);
+            return Err(err);
+        }
+        Ok(GpuExternalTexture {
+            device: self.clone(),
+            texture,
+            source_width: frame.width,
+            source_height: frame.height,
+            timestamp_secs: frame.time,
+            zero_copy: false,
+            expired: false,
+        })
     }
 
     pub fn create_sampler(&self, desc: &GpuSamplerDescriptor) -> Result<GpuSampler, String> {
@@ -9380,6 +11642,17 @@ impl GpuDevice {
         self.lock().backend.read_texture(texture.id())
     }
 
+    pub fn read_texture_subresource(
+        &self,
+        texture: GpuTexture,
+        mip_level: u32,
+        array_layer: u32,
+    ) -> Result<Vec<u8>, String> {
+        self.lock()
+            .backend
+            .read_texture_subresource(texture.id(), mip_level, array_layer)
+    }
+
     #[cfg(all(target_os = "windows", feature = "windowed"))]
     pub(crate) fn export_shared_d3d11_texture(
         &self,
@@ -9434,6 +11707,26 @@ impl GpuQueue {
         self.lock()
             .backend
             .write_texture(texture.id(), data, bytes_per_row)
+    }
+
+    pub fn write_texture_subresource(
+        &self,
+        texture: GpuTexture,
+        mip_level: u32,
+        array_layer: u32,
+        data: &[u8],
+        bytes_per_row: u32,
+    ) -> Result<(), String> {
+        if !texture.usage().contains(GpuTextureUsage::COPY_DST) {
+            return Err("write_texture_subresource target missing COPY_DST usage".to_string());
+        }
+        self.lock().backend.write_texture_subresource(
+            texture.id(),
+            mip_level,
+            array_layer,
+            data,
+            bytes_per_row,
+        )
     }
 
     pub fn submit(&self, command_buffers: &[GpuCommandBuffer]) -> Result<(), String> {
@@ -11889,6 +14182,623 @@ mod tests {
                 GpuTextureFormat::Bgra8Unorm,
             );
             assert_canvas_surface_resize_and_msaa4_resolve(GpuAdapterOptions::warp());
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn sample_program_center_rgba(
+        device: &GpuDevice,
+        queue: &GpuQueue,
+        src: GpuTexture,
+        prog: GpuRenderProgram,
+    ) -> [u8; 4] {
+        let target = device
+            .create_texture(&GpuTextureDescriptor {
+                label: Some("sample-out".into()),
+                width: 4,
+                height: 4,
+                format: GpuTextureFormat::Rgba8Unorm,
+                usage: GpuTextureUsage::RENDER_ATTACHMENT | GpuTextureUsage::COPY_SRC,
+                dimension: GpuTextureDimension::D2,
+                sample_count: 1,
+            })
+            .expect("sample target");
+        let sh = device
+            .create_shader_module(GpuShaderSource::Render(prog))
+            .expect("sample shader");
+        let pipe = device
+            .create_render_pipeline(&GpuRenderPipelineDescriptor {
+                label: None,
+                module: sh,
+                vertex_entry: "vs_main".into(),
+                fragment_entry: "ps_main".into(),
+                target_format: GpuTextureFormat::Rgba8Unorm,
+                topology: GpuPrimitiveTopology::TriangleList,
+                blend: GpuBlendState::Replace,
+                depth_stencil: None,
+                sample_count: 1,
+            })
+            .expect("sample pipeline");
+        let bg = device
+            .create_bind_group(&GpuBindGroupDescriptor {
+                label: None,
+                entries: vec![GpuBindGroupEntry {
+                    binding: 0,
+                    resource: GpuBindingResource::Texture(src),
+                }],
+            })
+            .expect("sample bg");
+        let mut enc = device.create_command_encoder();
+        {
+            let mut pass = enc.begin_render_pass(GpuRenderPassColorAttachment {
+                texture: target,
+                resolve_target: None,
+                load_op: GpuLoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
+                store_op: GpuStoreOp::Store,
+            });
+            pass.set_pipeline(pipe);
+            pass.set_bind_group(0, bg);
+            pass.draw(3, 0);
+        }
+        queue.submit(&[enc.finish()]).expect("submit sample pass");
+        let px = device.read_texture(target).expect("read sample target");
+        device.destroy_texture(target);
+        let at = (2 * 4 + 2) * 4;
+        [px[at], px[at + 1], px[at + 2], px[at + 3]]
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_mipmaps_array_cube_and_subresource_copies(options: GpuAdapterOptions) {
+        let adapter = HostGpu::request_adapter(&options).expect("request adapter");
+        let (device, queue) = adapter.request_device().expect("request device");
+        let tex_usage = GpuTextureUsage::TEXTURE_BINDING
+            | GpuTextureUsage::COPY_DST
+            | GpuTextureUsage::COPY_SRC;
+
+        // invalid descriptor bounds fail cleanly
+        assert!(
+            device
+                .create_texture_ex(&GpuTextureExDescriptor {
+                    label: None,
+                    width: 8,
+                    height: 4,
+                    depth_or_array_layers: 6,
+                    mip_level_count: 1,
+                    format: GpuTextureFormat::Rgba8Unorm,
+                    usage: tex_usage,
+                    view_dimension: GpuTextureViewDimension::Cube,
+                    sample_count: 1,
+                })
+                .is_err()
+        );
+        assert!(
+            device
+                .create_texture_ex(&GpuTextureExDescriptor::d2_mipmapped(
+                    4,
+                    4,
+                    4,
+                    GpuTextureFormat::Rgba8Unorm,
+                    tex_usage,
+                ))
+                .is_err()
+        );
+
+        // 1. mipmapped 2d texture sampling across mip levels 0, 2, and 3
+        let mip_tex = device
+            .create_texture_ex(&GpuTextureExDescriptor::d2_mipmapped(
+                8,
+                8,
+                4,
+                GpuTextureFormat::Rgba8Unorm,
+                tex_usage,
+            ))
+            .expect("mipmapped 2d texture");
+        assert_eq!(mip_tex.mip_level_count(), 4);
+        assert_eq!(mip_tex.mip_size(2), (2, 2));
+        let mip_colors = [
+            [240u8, 20, 20, 255],
+            [20, 220, 20, 255],
+            [20, 40, 240, 255],
+            [230, 200, 30, 255],
+        ];
+        for (mip, &rgba) in mip_colors.iter().enumerate() {
+            let (mw, mh) = mip_tex.mip_size(mip as u32);
+            let data = rgba.repeat((mw * mh) as usize);
+            queue
+                .write_texture_subresource(mip_tex, mip as u32, 0, &data, mw * 4)
+                .expect("upload mip");
+        }
+        for mip in [0u32, 2, 3] {
+            let got = sample_program_center_rgba(
+                &device,
+                &queue,
+                mip_tex,
+                GpuRenderProgram::SampleTextureMip {
+                    mip_level: mip as f32,
+                },
+            );
+            assert_eq!(got, mip_colors[mip as usize], "mip {mip} mismatch");
+        }
+
+        // 2. texture_2d_array uploaded via copy_buffer_to_texture_ex and copied via copy_texture_to_texture
+        let arr_src = device
+            .create_texture_ex(&GpuTextureExDescriptor::d2_array(
+                4,
+                4,
+                3,
+                2,
+                GpuTextureFormat::Rgba8Unorm,
+                tex_usage,
+            ))
+            .expect("2d array src");
+        let arr_dst = device
+            .create_texture_ex(&GpuTextureExDescriptor::d2_array(
+                4,
+                4,
+                3,
+                2,
+                GpuTextureFormat::Rgba8Unorm,
+                tex_usage,
+            ))
+            .expect("2d array dst");
+        let layer_colors = [[200u8, 30, 50, 255], [40, 210, 80, 255], [60, 90, 230, 255]];
+        // pack 3 layers with 32-byte row pitch and 16-byte leading offset
+        let mut upload_bytes = vec![0u8; 16 + 3 * 4 * 32];
+        for (layer, &rgba) in layer_colors.iter().enumerate() {
+            for y in 0..4usize {
+                let off = 16 + layer * 4 * 32 + y * 32;
+                for x in 0..4usize {
+                    upload_bytes[off + x * 4..off + x * 4 + 4].copy_from_slice(&rgba);
+                }
+            }
+        }
+        let src_buf = device
+            .create_buffer(&GpuBufferDescriptor {
+                label: Some("arr-upload".into()),
+                size: upload_bytes.len() as u64,
+                usage: GpuBufferUsage::COPY_SRC | GpuBufferUsage::COPY_DST,
+                mapped_at_creation: false,
+            })
+            .expect("upload buf");
+        let rb_buf = device
+            .create_buffer(&GpuBufferDescriptor {
+                label: Some("arr-readback".into()),
+                size: 256,
+                usage: GpuBufferUsage::COPY_DST | GpuBufferUsage::MAP_READ,
+                mapped_at_creation: false,
+            })
+            .expect("readback buf");
+        queue
+            .write_buffer(src_buf, 0, &upload_bytes)
+            .expect("write upload buf");
+        let mip1_layer2 = [180u8, 120, 210, 255].repeat(4);
+        queue
+            .write_texture_subresource(arr_src, 1, 2, &mip1_layer2, 8)
+            .expect("write array mip 1");
+
+        let mut enc = device.create_command_encoder();
+        enc.copy_buffer_to_texture_ex(
+            src_buf,
+            GpuTexelCopyBufferLayout {
+                offset: 16,
+                bytes_per_row: 32,
+                rows_per_image: Some(4),
+            },
+            GpuTexelCopyTextureInfo {
+                texture: arr_src,
+                mip_level: 0,
+                origin: [0, 0, 0],
+            },
+            GpuExtent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 3,
+            },
+        );
+        // copy layers 1..3 mip 0 and a 2x2 subrect of layer 2 mip 1 into arr_dst
+        enc.copy_texture_to_texture(
+            GpuTexelCopyTextureInfo {
+                texture: arr_src,
+                mip_level: 0,
+                origin: [0, 0, 1],
+            },
+            GpuTexelCopyTextureInfo {
+                texture: arr_dst,
+                mip_level: 0,
+                origin: [0, 0, 1],
+            },
+            GpuExtent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 2,
+            },
+        );
+        enc.copy_texture_to_texture(
+            GpuTexelCopyTextureInfo {
+                texture: arr_src,
+                mip_level: 1,
+                origin: [0, 0, 2],
+            },
+            GpuTexelCopyTextureInfo {
+                texture: arr_dst,
+                mip_level: 1,
+                origin: [0, 0, 2],
+            },
+            GpuExtent3d {
+                width: 2,
+                height: 2,
+                depth_or_array_layers: 1,
+            },
+        );
+        enc.copy_texture_to_buffer_ex(
+            GpuTexelCopyTextureInfo {
+                texture: arr_dst,
+                mip_level: 1,
+                origin: [0, 0, 2],
+            },
+            rb_buf,
+            GpuTexelCopyBufferLayout {
+                offset: 8,
+                bytes_per_row: 16,
+                rows_per_image: Some(2),
+            },
+            GpuExtent3d {
+                width: 2,
+                height: 2,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(&[enc.finish()]).expect("submit array copies");
+        let rb = device.read_buffer(rb_buf, 8, 32).expect("readback mip1");
+        assert_eq!(&rb[0..8], &mip1_layer2[0..8]);
+        assert_eq!(&rb[16..24], &mip1_layer2[8..16]);
+
+        for layer in [1u32, 2] {
+            let got = sample_program_center_rgba(
+                &device,
+                &queue,
+                arr_dst,
+                GpuRenderProgram::SampleTextureArray {
+                    array_layer: layer,
+                    mip_level: 0.0,
+                },
+            );
+            assert_eq!(got, layer_colors[layer as usize], "array layer {layer}");
+        }
+        let got_mip1 = sample_program_center_rgba(
+            &device,
+            &queue,
+            arr_dst,
+            GpuRenderProgram::SampleTextureArray {
+                array_layer: 2,
+                mip_level: 1.0,
+            },
+        );
+        assert_eq!(got_mip1, [180, 120, 210, 255]);
+
+        // 3. texture_cube sampling across all 6 faces and mip 1
+        let cube = device
+            .create_texture_ex(&GpuTextureExDescriptor::cube(
+                4,
+                2,
+                GpuTextureFormat::Rgba8Unorm,
+                tex_usage,
+            ))
+            .expect("cube texture");
+        let face_colors = [
+            [250u8, 20, 20, 255],
+            [20, 250, 20, 255],
+            [20, 20, 250, 255],
+            [250, 250, 20, 255],
+            [20, 250, 250, 255],
+            [250, 20, 250, 255],
+        ];
+        for (face, &rgba) in face_colors.iter().enumerate() {
+            queue
+                .write_texture_subresource(cube, 0, face as u32, &rgba.repeat(16), 16)
+                .expect("write cube mip0");
+            let mip1_col = [rgba[0] / 2, rgba[1] / 2, rgba[2] / 2, 255];
+            queue
+                .write_texture_subresource(cube, 1, face as u32, &mip1_col.repeat(4), 8)
+                .expect("write cube mip1");
+        }
+        for face in 0..6u32 {
+            let got0 = sample_program_center_rgba(
+                &device,
+                &queue,
+                cube,
+                GpuRenderProgram::SampleTextureCube {
+                    face,
+                    mip_level: 0.0,
+                },
+            );
+            assert_eq!(got0, face_colors[face as usize], "cube face {face} mip0");
+            let got1 = sample_program_center_rgba(
+                &device,
+                &queue,
+                cube,
+                GpuRenderProgram::SampleTextureCube {
+                    face,
+                    mip_level: 1.0,
+                },
+            );
+            let exp1 = [
+                face_colors[face as usize][0] / 2,
+                face_colors[face as usize][1] / 2,
+                face_colors[face as usize][2] / 2,
+                255,
+            ];
+            assert_eq!(got1, exp1, "cube face {face} mip1");
+        }
+        let sub_rb = device
+            .read_texture_subresource(cube, 0, 4)
+            .expect("read cube face 4");
+        assert_eq!(&sub_rb[0..4], &face_colors[4]);
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_external_video_texture_import(options: GpuAdapterOptions) {
+        let adapter = HostGpu::request_adapter(&options).expect("request adapter");
+        let (device, queue) = adapter.request_device().expect("request device");
+        // bgra pixels for rgba=(220, 80, 30, 255)
+        let frame = crate::video::VideoFrame {
+            time: 1.25,
+            width: 4,
+            height: 4,
+            bgra: [30u8, 80, 220, 255].repeat(16),
+            surface: None,
+        };
+        let mut ext = device
+            .import_external_texture(&frame)
+            .expect("import cpu video frame");
+        assert!(!ext.is_zero_copy());
+        assert!(!ext.is_expired());
+        assert_eq!((ext.width(), ext.height()), (4, 4));
+        assert!((ext.timestamp_secs() - 1.25).abs() < 1e-6);
+        let got = sample_program_center_rgba(
+            &device,
+            &queue,
+            ext.texture(),
+            GpuRenderProgram::TexturedQuad,
+        );
+        assert_eq!(got, [220, 80, 30, 255]);
+        ext.expire();
+        assert!(ext.is_expired());
+
+        // exercise true shared-handle zero-copy d3d11 import when windowed warp is active
+        #[cfg(all(target_os = "windows", feature = "windowed"))]
+        if adapter.info().backend == GpuBackendKind::D3d11Warp {
+            struct SharedTestSurface {
+                shared: SharedD3d11TextureHandle,
+                fallback_bgra: Vec<u8>,
+            }
+            impl crate::video::VideoSurface for SharedTestSurface {
+                fn shared_handle(&self) -> isize {
+                    self.shared.raw_handle() as isize
+                }
+                fn read(&self) -> Result<Vec<u8>, String> {
+                    Ok(self.fallback_bgra.clone())
+                }
+            }
+            let src_tex = device
+                .create_texture(&GpuTextureDescriptor {
+                    label: Some("video-src".into()),
+                    width: 4,
+                    height: 4,
+                    format: GpuTextureFormat::Bgra8Unorm,
+                    usage: GpuTextureUsage::COPY_DST | GpuTextureUsage::COPY_SRC,
+                    dimension: GpuTextureDimension::D2,
+                    sample_count: 1,
+                })
+                .expect("video src tex");
+            // bgra for rgba=(50, 200, 140, 255)
+            queue
+                .write_texture(src_tex, &[140u8, 200, 50, 255].repeat(16), 16)
+                .expect("write video src");
+            let shared = device
+                .export_shared_d3d11_texture(src_tex)
+                .expect("export shared")
+                .expect("warp exports shared handle");
+            let surface_frame = crate::video::VideoFrame {
+                time: 2.5,
+                width: 4,
+                height: 4,
+                bgra: Vec::new(),
+                surface: Some(Arc::new(SharedTestSurface {
+                    shared,
+                    fallback_bgra: vec![0u8; 64],
+                })),
+            };
+            let zc = device
+                .import_external_texture(&surface_frame)
+                .expect("import zero-copy video surface");
+            assert!(zc.is_zero_copy(), "expected d3d11 zero-copy import");
+            let got_zc = sample_program_center_rgba(
+                &device,
+                &queue,
+                zc.texture(),
+                GpuRenderProgram::TexturedQuad,
+            );
+            assert_eq!(got_zc, [50, 200, 140, 255]);
+            device.destroy_texture(src_tex);
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_occlusion_and_timestamp_queries(options: GpuAdapterOptions) {
+        let adapter = HostGpu::request_adapter(&options).expect("request adapter");
+        let (device, queue) = adapter.request_device().expect("request device");
+        let color = device
+            .create_texture(&GpuTextureDescriptor {
+                label: Some("q-color".into()),
+                width: 8,
+                height: 8,
+                format: GpuTextureFormat::Rgba8Unorm,
+                usage: GpuTextureUsage::RENDER_ATTACHMENT | GpuTextureUsage::COPY_SRC,
+                dimension: GpuTextureDimension::D2,
+                sample_count: 1,
+            })
+            .expect("q color");
+        let depth = device
+            .create_texture(&GpuTextureDescriptor {
+                label: Some("q-depth".into()),
+                width: 8,
+                height: 8,
+                format: GpuTextureFormat::Depth32Float,
+                usage: GpuTextureUsage::RENDER_ATTACHMENT,
+                dimension: GpuTextureDimension::D2,
+                sample_count: 1,
+            })
+            .expect("q depth");
+        let sh = device
+            .create_shader_module(GpuShaderSource::Render(
+                GpuRenderProgram::VertexColoredTriangles3d,
+            ))
+            .expect("3d shader");
+        let pipe = device
+            .create_render_pipeline(&GpuRenderPipelineDescriptor {
+                label: None,
+                module: sh,
+                vertex_entry: "vs_main".into(),
+                fragment_entry: "ps_main".into(),
+                target_format: GpuTextureFormat::Rgba8Unorm,
+                topology: GpuPrimitiveTopology::TriangleList,
+                blend: GpuBlendState::Replace,
+                depth_stencil: Some(GpuDepthStencilState {
+                    format: GpuTextureFormat::Depth32Float,
+                    depth_write_enabled: true,
+                    depth_compare: GpuCompareFunction::Less,
+                }),
+                sample_count: 1,
+            })
+            .expect("3d depth pipe");
+
+        let make_quad = |z: f32, r: f32| -> Vec<u8> {
+            let verts: [[f32; 7]; 6] = [
+                [-1.0, -1.0, z, r, 0.2, 0.2, 1.0],
+                [1.0, -1.0, z, r, 0.2, 0.2, 1.0],
+                [1.0, 1.0, z, r, 0.2, 0.2, 1.0],
+                [-1.0, -1.0, z, r, 0.2, 0.2, 1.0],
+                [1.0, 1.0, z, r, 0.2, 0.2, 1.0],
+                [-1.0, 1.0, z, r, 0.2, 0.2, 1.0],
+            ];
+            let mut out = Vec::with_capacity(6 * 28);
+            for v in verts {
+                for f in v {
+                    out.extend_from_slice(&f.to_le_bytes());
+                }
+            }
+            out
+        };
+        let mut vb_bytes = Vec::new();
+        vb_bytes.extend_from_slice(&make_quad(0.5, 0.9));
+        vb_bytes.extend_from_slice(&make_quad(0.8, 0.1));
+        vb_bytes.extend_from_slice(&make_quad(0.2, 0.5));
+        let vb = device
+            .create_buffer(&GpuBufferDescriptor {
+                label: Some("q-vb".into()),
+                size: vb_bytes.len() as u64,
+                usage: GpuBufferUsage::VERTEX | GpuBufferUsage::COPY_DST,
+                mapped_at_creation: false,
+            })
+            .expect("q vb");
+        queue.write_buffer(vb, 0, &vb_bytes).expect("write vb");
+
+        let occ_qs = device
+            .create_query_set(&GpuQuerySetDescriptor {
+                label: Some("occ".into()),
+                query_type: GpuQueryType::Occlusion,
+                count: 4,
+            })
+            .expect("occ qs");
+        let ts_qs = device
+            .create_query_set(&GpuQuerySetDescriptor {
+                label: Some("ts".into()),
+                query_type: GpuQueryType::Timestamp,
+                count: 2,
+            })
+            .expect("ts qs");
+        let q_buf = device
+            .create_buffer(&GpuBufferDescriptor {
+                label: Some("q-res".into()),
+                size: 64,
+                usage: GpuBufferUsage::COPY_DST | GpuBufferUsage::MAP_READ,
+                mapped_at_creation: false,
+            })
+            .expect("q buf");
+
+        let mut enc = device.create_command_encoder();
+        enc.write_timestamp(ts_qs, 0);
+        {
+            let mut pass = enc.begin_render_pass_with_depth(
+                GpuRenderPassColorAttachment {
+                    texture: color,
+                    resolve_target: None,
+                    load_op: GpuLoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
+                    store_op: GpuStoreOp::Store,
+                },
+                Some(GpuRenderPassDepthStencilAttachment {
+                    texture: depth,
+                    depth_load_op: GpuDepthLoadOp::Clear(1.0),
+                    depth_store_op: GpuStoreOp::Store,
+                }),
+            );
+            pass.set_pipeline(pipe);
+            // query 0: fullscreen quad at z=0.5 -> 64 pixels pass
+            pass.set_vertex_buffer(vb, 0);
+            pass.begin_occlusion_query(occ_qs, 0);
+            pass.draw(6, 0);
+            pass.end_occlusion_query();
+            // query 1: occluded quad at z=0.8 -> 0 pixels pass
+            pass.set_vertex_buffer(vb, 6 * 28);
+            pass.begin_occlusion_query(occ_qs, 1);
+            pass.draw(6, 0);
+            pass.end_occlusion_query();
+            // query 2: empty scissor -> 0 pixels pass
+            pass.set_vertex_buffer(vb, 12 * 28);
+            pass.set_scissor_rect(0, 0, 0, 0);
+            pass.begin_occlusion_query(occ_qs, 2);
+            pass.draw(6, 0);
+            pass.end_occlusion_query();
+            // query 3: 4x3 scissored closer quad at z=0.2 -> 12 pixels pass
+            pass.set_scissor_rect(2, 2, 4, 3);
+            pass.begin_occlusion_query(occ_qs, 3);
+            pass.draw(6, 0);
+            pass.end_occlusion_query();
+        }
+        enc.write_timestamp(ts_qs, 1);
+        enc.resolve_query_set(occ_qs, 0, 4, q_buf, 0);
+        enc.resolve_query_set(ts_qs, 0, 2, q_buf, 32);
+        queue.submit(&[enc.finish()]).expect("submit query pass");
+
+        let raw = device.read_buffer(q_buf, 0, 48).expect("read query buf");
+        let words: Vec<u64> = raw
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|chunk| u64::from_le_bytes(*chunk))
+            .collect();
+        assert_eq!(&words[0..4], &[64, 0, 0, 12], "occlusion counts mismatch");
+        assert!(
+            words[5] >= words[4],
+            "timestamps must be monotonic: t0={} t1={}",
+            words[4],
+            words[5]
+        );
+        device.destroy_query_set(occ_qs);
+        device.destroy_query_set(ts_qs);
+    }
+
+    #[test]
+    fn gpu_mipmaps_arrays_cubes_external_textures_and_queries_match_across_backends() {
+        assert_mipmaps_array_cube_and_subresource_copies(GpuAdapterOptions::software());
+        assert_external_video_texture_import(GpuAdapterOptions::software());
+        assert_occlusion_and_timestamp_queries(GpuAdapterOptions::software());
+        #[cfg(target_os = "windows")]
+        {
+            assert_mipmaps_array_cube_and_subresource_copies(GpuAdapterOptions::warp());
+            assert_external_video_texture_import(GpuAdapterOptions::warp());
+            assert_occlusion_and_timestamp_queries(GpuAdapterOptions::warp());
         }
     }
 }

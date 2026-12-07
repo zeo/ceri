@@ -1854,23 +1854,12 @@ where
 }
 
 impl AppWindow {
-    fn create(
-        &mut self,
-        event_loop: &ActiveEventLoop,
-        context: &mut SoftwareContext,
-        monitors: &[Monitor],
-    ) -> Option<WindowId> {
-        let background = background_mode();
-        if background {
-            disable_background_throttling();
-            // the off-display place a run opens at is no place to remember
-            self.config.geometry_path = None;
-        }
-        let config = &self.config;
-        let remembered = config
-            .geometry_path
-            .as_deref()
-            .and_then(WindowGeometry::read);
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn build_base_window_attributes(
+        config: &WindowConfig,
+        background: bool,
+        remembered: Option<WindowGeometry>,
+    ) -> Box<winit::window::WindowAttributes> {
         let mut attributes = Window::default_attributes()
             .with_title(config.title.clone())
             .with_min_inner_size(LogicalSize::new(
@@ -1903,6 +1892,18 @@ impl AppWindow {
         if config.always_on_top && !background {
             attributes = attributes.with_window_level(WindowLevel::AlwaysOnTop);
         }
+        Box::new(attributes)
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn create_native_window(
+        config: &WindowConfig,
+        event_loop: &ActiveEventLoop,
+        monitors: &[Monitor],
+        background: bool,
+        remembered: Option<WindowGeometry>,
+    ) -> Option<Rc<Window>> {
+        let mut attributes = *Self::build_base_window_attributes(config, background, remembered);
         #[cfg(target_os = "windows")]
         {
             use winit::platform::windows::WindowAttributesExtWindows;
@@ -1953,25 +1954,22 @@ impl AppWindow {
         {
             attributes = attributes.with_window_icon(Some(icon));
         }
-        let window = match event_loop.create_window(attributes) {
-            Ok(window) => Rc::new(window),
+        match event_loop.create_window(attributes) {
+            Ok(window) => Some(Rc::new(window)),
             Err(error) => {
                 eprintln!("ceri: window creation failed: {error}");
-                return None;
+                None
             }
-        };
-        let mut output = match Output::open(
-            context,
-            &window,
-            self.config.transparent,
-            self.config.decorations,
-        ) {
-            Ok(output) => output,
-            Err(error) => {
-                eprintln!("ceri: {error}");
-                return None;
-            }
-        };
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn attach_created_window(
+        &mut self,
+        window: Rc<Window>,
+        mut output: Output,
+        remembered: Option<WindowGeometry>,
+    ) -> WindowId {
         let size = window.inner_size();
         if !self.config.transparent
             && let (Some(width), Some(height)) =
@@ -1998,6 +1996,7 @@ impl AppWindow {
             ..known
         });
         self.applied_title = Some(self.config.title.clone());
+        let id = window.id();
         self.window = Some(window);
         self.output = Some(output);
         self.announce_planes();
@@ -2010,7 +2009,41 @@ impl AppWindow {
         self.apply_preferences(scheme);
         self.publish();
         self.request_redraw();
-        self.window.as_ref().map(|window| window.id())
+        id
+    }
+
+    fn create(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        context: &mut SoftwareContext,
+        monitors: &[Monitor],
+    ) -> Option<WindowId> {
+        let background = background_mode();
+        if background {
+            disable_background_throttling();
+            // the off-display place a run opens at is no place to remember
+            self.config.geometry_path = None;
+        }
+        let remembered = self
+            .config
+            .geometry_path
+            .as_deref()
+            .and_then(WindowGeometry::read);
+        let window =
+            Self::create_native_window(&self.config, event_loop, monitors, background, remembered)?;
+        let output = match Output::open(
+            context,
+            &window,
+            self.config.transparent,
+            self.config.decorations,
+        ) {
+            Ok(output) => output,
+            Err(error) => {
+                eprintln!("ceri: {error}");
+                return None;
+            }
+        };
+        Some(self.attach_created_window(window, output, remembered))
     }
 
     fn act(&mut self, action: WindowAction) {

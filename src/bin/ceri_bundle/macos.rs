@@ -261,12 +261,14 @@ fn resolve_app_icon(icons: &[PathBuf]) -> Result<Option<Vec<u8>>, Box<dyn Error>
                 if direct_icns.is_some() {
                     return Err(format!("duplicate .icns icon at {}", icon.display()).into());
                 }
-                let bytes = std::fs::read(icon)?;
+                let bytes =
+                    super::read_regular_file_bounded(icon, MAX_ICNS_BYTES as u64, "macos icns")?;
                 validate_icns(&bytes)?;
                 direct_icns = Some(bytes);
             }
             Some("png") => {
-                let bytes = std::fs::read(icon)?;
+                let bytes =
+                    super::read_regular_file_bounded(icon, MAX_ICNS_BYTES as u64, "macos png")?;
                 let (w, h) = png_dimensions(&bytes).ok_or_else(|| {
                     format!(
                         "{} is not a valid png icon (1..={MAX_ICON_DIM})",
@@ -371,7 +373,10 @@ fn collect_bundle_entries(
             );
         } else {
             let target = format!("{root}/Contents/Resources/{relative}");
-            if entries.contains_key(&target) {
+            if entries
+                .keys()
+                .any(|existing| existing.eq_ignore_ascii_case(&target))
+            {
                 return Err(format!("macos bundle resource collision at {target}").into());
             }
             let executable = is_executable_payload(&bytes) && file_has_exec_bit(&full_path);
@@ -774,6 +779,68 @@ mod tests {
             ..dup_project
         };
         assert!(write_with_mtime(&bad_project, &app, &root.join("out4"), mtime).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn macos_bundle_rejects_empty_binary_icon_collision_and_symlink_inputs() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("ceri-macos-edge-{}-{nonce}", std::process::id()));
+        let app = root.join("app");
+        std::fs::create_dir_all(&app).unwrap();
+        let png16 = root.join("icon16.png");
+        std::fs::write(&png16, test_png(16, 16)).unwrap();
+
+        let base_project = Project {
+            manifest: root.join("Cargo.toml"),
+            target_directory: root.join("target"),
+            identifier: "dev.ceri.edge".into(),
+            name: "EdgeApp".into(),
+            version: "1.0.0".into(),
+            description: None,
+            authors: Vec::new(),
+            publisher: None,
+            binary: "edge_app".into(),
+            icons: vec![png16.clone()],
+            resources: Vec::new(),
+            sign_command: Vec::new(),
+            mime_types: Vec::new(),
+            categories: Vec::new(),
+        };
+
+        // missing and empty main binary are rejected
+        assert!(collect_bundle_entries(&base_project, &app).is_err());
+        let exec = super::executable_name(&base_project.binary);
+        std::fs::write(app.join(&exec), b"").unwrap();
+        assert!(collect_bundle_entries(&base_project, &app).is_err());
+
+        // case-insensitive collision with synthesized app icon file is rejected
+        std::fs::write(app.join(&exec), b"\xcf\xfa\xed\xfeBIN").unwrap();
+        std::fs::write(app.join("appicon.icns"), b"override").unwrap();
+        assert!(collect_bundle_entries(&base_project, &app).is_err());
+        let _ = std::fs::remove_file(app.join("appicon.icns"));
+        assert!(collect_bundle_entries(&base_project, &app).is_ok());
+
+        #[cfg(unix)]
+        {
+            // symlinked icon and symlinked resource inside app dir are rejected
+            let sym_icon = root.join("link16.png");
+            std::os::unix::fs::symlink(&png16, &sym_icon).unwrap();
+            let sym_proj = Project {
+                icons: vec![sym_icon],
+                ..base_project.clone()
+            };
+            assert!(collect_bundle_entries(&sym_proj, &app).is_err());
+
+            let sym_res = app.join("linked.txt");
+            std::os::unix::fs::symlink(&png16, &sym_res).unwrap();
+            assert!(collect_bundle_entries(&base_project, &app).is_err());
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }

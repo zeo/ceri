@@ -250,6 +250,13 @@ fn validate_header(header: &Header, body_len: usize) -> Result<(), String> {
     {
         return Err(format!("invalid setup executable {:?}", header.executable));
     }
+    if header.files.len() > super::MAX_BUNDLE_FILES {
+        return Err(format!(
+            "the setup manifest lists {} files, exceeding {} limit",
+            header.files.len(),
+            super::MAX_BUNDLE_FILES
+        ));
+    }
     let mut seen = BTreeSet::new();
     let mut total: usize = 0;
     let mut exe_size: Option<u64> = None;
@@ -268,6 +275,12 @@ fn validate_header(header: &Header, body_len: usize) -> Result<(), String> {
         total = total
             .checked_add(len)
             .ok_or_else(|| "setup file length sum overflows".to_string())?;
+        if (total as u64) > super::MAX_BUNDLE_TOTAL_BYTES {
+            return Err(format!(
+                "the setup total size {total} exceeds {} byte limit",
+                super::MAX_BUNDLE_TOTAL_BYTES
+            ));
+        }
         if relative.eq_ignore_ascii_case(&header.executable) {
             exe_size = Some(*length);
         }
@@ -906,6 +919,32 @@ mod tests {
         let mut exe = image();
         exe.extend(pack(&missing_exe, b"exeab"));
         assert!(unpack(&exe).unwrap().is_err());
+
+        // empty executable, file-count cap, bad version/exe name, and non-empty uninstaller body fail
+        let mut empty_exe = header(Kind::Setup);
+        empty_exe.files = vec![("clip.exe".into(), 0), ("assets/a.txt".into(), 5)];
+        let mut exe = image();
+        exe.extend(pack(&empty_exe, b"exeab"));
+        assert!(unpack(&exe).unwrap().is_err());
+
+        let mut too_many = header(Kind::Setup);
+        too_many.files = (0..=crate::MAX_BUNDLE_FILES)
+            .map(|i| (format!("f{i}.txt"), 0u64))
+            .collect();
+        too_many.files[0] = ("clip.exe".into(), 1);
+        assert!(validate_header(&too_many, 1).is_err());
+
+        let mut bad_ver = header(Kind::Setup);
+        bad_ver.version = "1.0\n0".into();
+        assert!(validate_header(&bad_ver, 5).is_err());
+
+        let mut bad_exe_name = header(Kind::Setup);
+        bad_exe_name.executable = "sub/clip.exe".into();
+        assert!(validate_header(&bad_exe_name, 5).is_err());
+
+        let mut non_empty_uninst = header(Kind::Uninstall);
+        non_empty_uninst.files.clear();
+        assert!(validate_header(&non_empty_uninst, 1).is_err());
 
         // pe signature directory extending past file end must be ignored
         let mut bad_sig = image();

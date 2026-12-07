@@ -86,6 +86,7 @@ struct Target {
     kind: Vec<String>,
 }
 
+#[derive(Clone)]
 struct Project {
     manifest: PathBuf,
     target_directory: PathBuf,
@@ -505,13 +506,22 @@ fn validate_resource_entries(
 }
 
 fn verify_bundle_manifest(app: &Path, executable: &str) -> Result<BundleManifestSummary, String> {
+    verify_bundle_manifest_with_limits(app, executable, MAX_BUNDLE_FILES, MAX_BUNDLE_TOTAL_BYTES)
+}
+
+fn verify_bundle_manifest_with_limits(
+    app: &Path,
+    executable: &str,
+    max_files: usize,
+    max_total_bytes: u64,
+) -> Result<BundleManifestSummary, String> {
     let files = app_files(app).map_err(|error| error.to_string())?;
     if files.is_empty() {
         return Err("bundle app directory contains no files".to_string());
     }
-    if files.len() > MAX_BUNDLE_FILES {
+    if files.len() > max_files {
         return Err(format!(
-            "bundle contains {} files, exceeding {MAX_BUNDLE_FILES} limit",
+            "bundle contains {} files, exceeding {max_files} limit",
             files.len()
         ));
     }
@@ -541,9 +551,9 @@ fn verify_bundle_manifest(app: &Path, executable: &str) -> Result<BundleManifest
         total_bytes = total_bytes
             .checked_add(len)
             .ok_or_else(|| "bundle total size overflow".to_string())?;
-        if total_bytes > MAX_BUNDLE_TOTAL_BYTES {
+        if total_bytes > max_total_bytes {
             return Err(format!(
-                "bundle size {total_bytes} exceeds {MAX_BUNDLE_TOTAL_BYTES} byte limit"
+                "bundle size {total_bytes} exceeds {max_total_bytes} byte limit"
             ));
         }
         if relative.eq_ignore_ascii_case(executable) {
@@ -560,6 +570,29 @@ fn verify_bundle_manifest(app: &Path, executable: &str) -> Result<BundleManifest
         total_bytes,
         executable_bytes,
     })
+}
+
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "macos", test)),
+    allow(dead_code)
+)]
+fn read_regular_file_bounded(path: &Path, max_bytes: u64, label: &str) -> Result<Vec<u8>, String> {
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|error| format!("cannot stat {label} {}: {error}", path.display()))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(format!(
+            "{label} {} must be a regular file (symlinks are not allowed)",
+            path.display()
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(format!(
+            "{label} {} size {} exceeds {max_bytes} byte limit",
+            path.display(),
+            meta.len()
+        ));
+    }
+    std::fs::read(path).map_err(|error| format!("cannot read {label} {}: {error}", path.display()))
 }
 
 fn cargo() -> OsString {
@@ -593,6 +626,13 @@ fn prepare_output(requested: &Path) -> io::Result<PathBuf> {
 }
 
 fn copy_tree(source: &Path, destination: &Path) -> io::Result<()> {
+    let root_meta = std::fs::symlink_metadata(source)?;
+    if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
+        return Err(invalid_input(format!(
+            "app resource tree root cannot be a symbolic link: {}",
+            source.display()
+        )));
+    }
     std::fs::create_dir(destination)?;
     for entry in std::fs::read_dir(source)? {
         let entry = entry?;
@@ -615,6 +655,13 @@ fn copy_tree(source: &Path, destination: &Path) -> io::Result<()> {
 
 // every file under the app folder as its path there, with forward slashes, in a stable order
 fn app_files(app: &Path) -> io::Result<Vec<(String, PathBuf)>> {
+    let root_meta = std::fs::symlink_metadata(app)?;
+    if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
+        return Err(invalid_input(format!(
+            "app bundle root cannot be a symbolic link: {}",
+            app.display()
+        )));
+    }
     let mut files = Vec::new();
     let mut pending = vec![app.to_path_buf()];
     while let Some(directory) = pending.pop() {
@@ -833,6 +880,41 @@ mod tests {
         assert_eq!(summary.file_count, 2);
         assert_eq!(summary.executable_bytes, 17);
         assert_eq!(summary.total_bytes, 22);
+
+        // file-count and total-byte caps fail cleanly
+        assert!(verify_bundle_manifest_with_limits(&dir, &exe, 1, 1024).is_err());
+        assert!(verify_bundle_manifest_with_limits(&dir, &exe, 10, 21).is_err());
+        assert!(verify_bundle_manifest_with_limits(&dir, &exe, 2, 22).is_ok());
+
+        // bounded regular file reader rejects directories and oversized files
+        assert!(read_regular_file_bounded(&dir.join("assets"), 1024, "asset").is_err());
+        assert!(read_regular_file_bounded(&dir.join(&exe), 8, "exe").is_err());
+        assert_eq!(
+            read_regular_file_bounded(&dir.join(&exe), 17, "exe")
+                .unwrap()
+                .len(),
+            17
+        );
+
+        #[cfg(unix)]
+        {
+            let link_file = dir.join("assets/escape.txt");
+            std::os::unix::fs::symlink(dir.join(&exe), &link_file).unwrap();
+            assert!(app_files(&dir).is_err());
+            assert!(verify_bundle_manifest(&dir, &exe).is_err());
+            assert!(read_regular_file_bounded(&link_file, 1024, "link").is_err());
+            let dst = dir.join("copy_out");
+            assert!(copy_tree(&dir.join("assets"), &dst).is_err());
+            let _ = std::fs::remove_file(&link_file);
+
+            let link_root = dir.parent().unwrap().join(format!(
+                "ceri-manifest-rootlink-{}-{nonce}",
+                std::process::id()
+            ));
+            std::os::unix::fs::symlink(&dir, &link_root).unwrap();
+            assert!(app_files(&link_root).is_err());
+            let _ = std::fs::remove_file(&link_root);
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
