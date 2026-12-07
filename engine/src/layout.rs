@@ -1343,7 +1343,7 @@ impl<'a> Subject<'a> {
                 }
             }
         } else {
-            for child in self.children(generated, stylesheet, parent, state) {
+            for child in self.children(&NO_GENERATED_CONTENT, stylesheet, parent, state) {
                 visit(child);
             }
         }
@@ -5962,8 +5962,20 @@ fn append_positioned_to(
     if nodes.is_empty() {
         return;
     }
+    let nodes = nodes.into_iter().map(|node| (node, None)).collect();
+    append_positioned_with_static_to(layout, nodes, context);
+}
+
+fn append_positioned_with_static_to(
+    layout: &mut LayoutBox,
+    nodes: Vec<(Subject<'_>, Option<(f32, f32)>)>,
+    context: PositionedLayoutContext<'_>,
+) {
+    if nodes.is_empty() {
+        return;
+    }
     let start = layout.children.len();
-    append_positioned_nodes(&mut layout.children, nodes, context);
+    append_positioned_nodes_with_static(&mut layout.children, nodes, context);
     let shift = layout.child_shift;
     for child in &mut layout.children[start..] {
         if shift != (0.0, 0.0) {
@@ -6006,6 +6018,18 @@ fn append_positioned_nodes(
     nodes: Vec<Subject<'_>>,
     context: PositionedLayoutContext<'_>,
 ) {
+    if nodes.is_empty() {
+        return;
+    }
+    let nodes = nodes.into_iter().map(|node| (node, None)).collect();
+    append_positioned_nodes_with_static(children, nodes, context);
+}
+
+fn append_positioned_nodes_with_static(
+    children: &mut Vec<Rc<LayoutBox>>,
+    nodes: Vec<(Subject<'_>, Option<(f32, f32)>)>,
+    context: PositionedLayoutContext<'_>,
+) {
     let PositionedLayoutContext {
         containing_block,
         viewport,
@@ -6015,7 +6039,7 @@ fn append_positioned_nodes(
         style_state,
         track_viewport,
     } = context;
-    for node in nodes {
+    for (node, static_pos) in nodes {
         let before_style = crate::css::moment_reports();
         let style = stylesheet.style_for_rc(node.style_context(&parent, style_state));
         let style_momentary = crate::css::moment_reports() != before_style;
@@ -6029,7 +6053,7 @@ fn append_positioned_nodes(
         } else {
             containing_block
         };
-        if let Some(layout) = layout_element_rc(ElementLayoutInput {
+        if let Some(mut layout) = layout_element_rc(ElementLayoutInput {
             node,
             containing_x: 0.0,
             containing_y: 0.0,
@@ -6041,18 +6065,31 @@ fn append_positioned_nodes(
             parent: parent.clone(),
             context: LayoutContext {
                 viewport: viewport_size,
-                containing_block: if mode == LayoutMode::Fixed {
-                    viewport
-                } else {
-                    containing_block
-                },
+                containing_block: block,
                 mode,
                 stylesheet,
                 style_state,
                 track_viewport,
             },
-            pre_style: Some((style, style_momentary)),
+            pre_style: Some((style.clone(), style_momentary)),
         }) {
+            if mode == LayoutMode::Absolute
+                && let Some((sx, sy)) = static_pos
+            {
+                let dx = if style.inset.left == Length::Auto && style.inset.right == Length::Auto {
+                    sx - block.x
+                } else {
+                    0.0
+                };
+                let dy = if style.inset.top == Length::Auto && style.inset.bottom == Length::Auto {
+                    sy - block.y
+                } else {
+                    0.0
+                };
+                if dx != 0.0 || dy != 0.0 {
+                    translate_layout_box(Rc::make_mut(&mut layout), dx, dy);
+                }
+            }
             children.push(layout);
         }
     }
@@ -8777,6 +8814,29 @@ fn layout_element_with_gutter(
             || generated[1]
                 .as_deref()
                 .is_some_and(crate::dom::text_has_bidi_trigger));
+    let mut flow_host = FlowBlockHost {
+        document: node.document,
+        block_style: style,
+        parent_font_size: font_size,
+        line_height,
+        content_x,
+        content_width,
+        explicit_height,
+        viewport,
+        descendant_block,
+        stylesheet,
+        style_state,
+        track_viewport,
+        reversed_list,
+        float_area: &float_area,
+        children: &mut children,
+        positioned: &mut positioned,
+        pending_margin: &mut pending_margin,
+        at_top_edge: &mut at_top_edge,
+        has_in_flow_content: &mut has_in_flow_content,
+        has_in_flow_block: &mut has_in_flow_block,
+        list_counter: &mut list_counter,
+    };
     let mut visit_child = |child,
                            pre_style: Option<(Rc<Style>, bool)>,
                            effective_parent: &ParentStyle,
@@ -8808,9 +8868,9 @@ fn layout_element_with_gutter(
                     && (style.space_collapse != SpaceCollapse::Collapse
                         || !value.trim().is_empty());
                 if visible_text {
-                    at_top_edge = false;
-                    has_in_flow_content = true;
-                    if let Some(pending) = pending_margin.take() {
+                    *flow_host.at_top_edge = false;
+                    *flow_host.has_in_flow_content = true;
+                    if let Some(pending) = flow_host.pending_margin.take() {
                         line.y += pending.total();
                     }
                 }
@@ -8834,11 +8894,21 @@ fn layout_element_with_gutter(
                     return;
                 }
                 if child_style.position.is_out_of_flow() {
-                    positioned.push(child);
+                    let static_y = if let Some(pending) = flow_host.pending_margin.as_ref() {
+                        line.y + pending.total()
+                    } else {
+                        line.y
+                    };
+                    let static_x = if line.used > 0.0 {
+                        content_x + line.used
+                    } else {
+                        content_x
+                    };
+                    flow_host.positioned.push((child, Some((static_x, static_y))));
                     return;
                 }
                 if child_style.float != Float::None {
-                    if let Some(pending) = pending_margin.take() {
+                    if let Some(pending) = flow_host.pending_margin.take() {
                         line.y += pending.total();
                         line.fit_to_floats(content_x, content_width);
                     }
@@ -8859,121 +8929,14 @@ fn layout_element_with_gutter(
                     return;
                 }
                 if !child_style.display.is_inline_level() {
-                    let list_ordinal = if child_style.display == Display::ListItem {
-                        if let Some(value) = child
-                            .element()
-                            .and_then(|element| element.attr("value"))
-                            .and_then(|value| value.trim().parse::<i32>().ok())
-                        {
-                            list_counter = value;
-                        }
-                        let ordinal = list_counter;
-                        list_counter += if reversed_list { -1 } else { 1 };
-                        ordinal
-                    } else {
-                        1
-                    };
-                    flush_line(
-                        &mut line,
-                        &mut text,
-                        content_x,
-                        content_width,
-                        style.text_align,
-                    );
-                    line.bidi = None;
-                    line.rtl = style.rtl;
-                    children.extend(line.placed.drain(..).map(Rc::new));
-                    has_in_flow_block = true;
-                    // adjacent vertical margins collapse into the larger one
-                    let child_font_size = child_style
-                        .font_size
-                        .resolve(font_size, font_size)
-                        .unwrap_or(font_size)
-                        .max(0.0);
-                    let child_top = flow_top_info(
+                    flow_host.place_block(
                         child,
-                        &child_style,
-                        child_font_size,
-                        content_width,
-                        explicit_height,
-                        (stylesheet, style_state),
-                    )
-                    .top;
-                    let child_top_total = child_top.total();
-                    let collapsed_with_top = at_top_edge && child_style.clear == Clear::None;
-                    let prev_pending = pending_margin.take();
-                    let mut child_y = if let Some(pending) = prev_pending {
-                        line.y + pending.join(child_top).total() - child_top_total
-                    } else if collapsed_with_top {
-                        // the margin that went through this box's top edge is its own now
-                        line.y - child_top_total
-                    } else {
-                        line.y
-                    };
-                    // clearance drops the border box below the floats it clears
-                    let mut had_clearance = false;
-                    if let Some(clear_to) = float_area.clearance(child_style.clear)
-                        && clear_to > child_y + child_top_total
-                    {
-                        child_y = clear_to - child_top_total;
-                        had_clearance = true;
-                    }
-                    // a box with its own formatting context sits beside floats, not under them
-                    let (child_x, child_width) = if establishes_formatting_context(&child_style) {
-                        let (left, right) = float_area.insets(
-                            child_y + child_top_total,
-                            1.0,
-                            content_x,
-                            content_width,
-                        );
-                        (content_x + left, (content_width - left - right).max(0.0))
-                    } else {
-                        (content_x, content_width)
-                    };
-                    if let Some(child_box) = layout_element_rc(ElementLayoutInput {
-                        node: child,
-                        containing_x: child_x,
-                        containing_y: child_y,
-                        containing_width: child_width,
-                        containing_height: explicit_height,
-                        size_override: (None, None),
-                        floats: Some(float_area.clone()),
-                        list_ordinal,
-                        parent: effective_parent.clone(),
-                        context: LayoutContext {
-                            viewport,
-                            containing_block: descendant_block,
-                            mode: LayoutMode::Flow,
-                            stylesheet,
-                            style_state,
-                            track_viewport,
-                        },
-                        pre_style: Some((child_style.clone(), child_momentary)),
-                    }) {
-                        if child_style.clear != Clear::None {
-                            has_in_flow_content = true;
-                        }
-                        if child_box.is_self_collapsing() && !had_clearance {
-                            if !collapsed_with_top {
-                                let child_collapse = child_box.bottom_collapse();
-                                pending_margin = Some(match prev_pending {
-                                    Some(pending) => pending.join(child_collapse),
-                                    None => child_collapse,
-                                });
-                                at_top_edge = false;
-                            }
-                        } else {
-                            at_top_edge = false;
-                            has_in_flow_content = true;
-                            line.y = child_box.rect.bottom();
-                            pending_margin = Some(child_box.bottom_collapse());
-                        }
-                        line.used = 0.0;
-                        line.height = line_height;
-                        line.fragments.clear();
-                        line.fit_to_floats(content_x, content_width);
-                        children.push(child_box);
-                    }
+                        child_style,
+                        child_momentary,
+                        effective_parent,
+                        &mut text,
+                        &mut line,
+                    );
                 } else {
                     if let Some(tail) = bidi_tail
                         && line.bidi.is_none()
@@ -8988,11 +8951,12 @@ fn layout_element_with_gutter(
                             style_state,
                         );
                     }
-                    at_top_edge = false;
-                    has_in_flow_content = true;
-                    if let Some(pending) = pending_margin.take() {
+                    *flow_host.at_top_edge = false;
+                    *flow_host.has_in_flow_content = true;
+                    if let Some(pending) = flow_host.pending_margin.take() {
                         line.y += pending.total();
                     }
+                    let mut split = BlockInlineTarget::Flow(&mut flow_host);
                     append_inline_element(
                         InlineElementInput {
                             node: child,
@@ -9006,6 +8970,7 @@ fn layout_element_with_gutter(
                         },
                         &mut text,
                         &mut line,
+                        Some(&mut split),
                     );
                 }
             }
@@ -9522,7 +9487,7 @@ struct BlockBoxFinish<'a> {
     child_parent: ParentStyle,
     text: Vec<TextRun>,
     children: Vec<Rc<LayoutBox>>,
-    positioned: Vec<Subject<'a>>,
+    positioned: Vec<(Subject<'a>, Option<(f32, f32)>)>,
     marker_render: Option<MarkerRender>,
     marker_style: &'a Style,
     marker_font_size: f32,
@@ -9771,7 +9736,7 @@ fn finish_block_layout_box(input: BlockBoxFinish<'_>) -> LayoutBox {
     apply_relative_offset(&mut layout, style, containing_block, font_size);
     apply_transform(&mut layout, style, font_size);
     let positioned_block = padding_block(&layout);
-    append_positioned_to(
+    append_positioned_with_static_to(
         &mut layout,
         positioned,
         PositionedLayoutContext {
@@ -14443,6 +14408,21 @@ fn layout_multicol_element(
         atoms.clear();
     };
 
+    let mut cols_host = ColumnsBlockHost {
+        document: node.document,
+        block_style: style,
+        col_width,
+        line_height,
+        explicit_height,
+        viewport,
+        descendant_block,
+        stylesheet,
+        style_state,
+        track_viewport,
+        seg_atoms: &mut seg_atoms,
+        positioned: &mut positioned,
+        next_group: &mut next_group,
+    };
     let raw_children = node.children(&generated, stylesheet, &child_parent, style_state);
     let block_bidi_active =
         style.rtl || style.unicode_bidi != UnicodeBidi::Normal || element_dir_auto(node);
@@ -14481,14 +14461,14 @@ fn layout_multicol_element(
                     continue;
                 }
                 if child_style.position.is_out_of_flow() {
-                    positioned.push(child);
+                    cols_host.positioned.push(child);
                     continue;
                 }
                 if !child_style.display.is_inline_level() && child_style.is_column_span_all() {
-                    flush_inline_into_atoms(&mut inline_line, &mut inline_text, &mut seg_atoms);
+                    flush_inline_into_atoms(&mut inline_line, &mut inline_text, cols_host.seg_atoms);
                     inline_line.bidi = None;
                     inline_line.rtl = style.rtl;
-                    flush_segment(&mut seg_atoms, true, &mut cur_y, &mut text, &mut children);
+                    flush_segment(cols_host.seg_atoms, true, &mut cur_y, &mut text, &mut children);
                     if let Some(spanner) = layout_element_rc(ElementLayoutInput {
                         node: child,
                         containing_x: content_x,
@@ -14513,41 +14493,14 @@ fn layout_multicol_element(
                         children.push(spanner);
                     }
                 } else if !child_style.display.is_inline_level() {
-                    flush_inline_into_atoms(&mut inline_line, &mut inline_text, &mut seg_atoms);
-                    inline_line.bidi = None;
-                    inline_line.rtl = style.rtl;
-                    let bb = child_style.break_before;
-                    let ba = child_style.break_after;
-                    let bi = child_style.break_inside;
-                    if let Some(child_box) = layout_element_rc(ElementLayoutInput {
-                        node: child,
-                        containing_x: 0.0,
-                        containing_y: 0.0,
-                        containing_width: col_width,
-                        containing_height: explicit_height,
-                        size_override: (None, None),
-                        floats: None,
-                        list_ordinal: 1,
-                        parent: child_parent.clone(),
-                        context: LayoutContext {
-                            viewport,
-                            containing_block: descendant_block,
-                            mode: LayoutMode::Flow,
-                            stylesheet,
-                            style_state,
-                            track_viewport,
-                        },
-                        pre_style: Some((child_style, child_momentary)),
-                    }) {
-                        push_block_atoms(
-                            child_box,
-                            (bb, ba, bi),
-                            None,
-                            false,
-                            &mut next_group,
-                            &mut seg_atoms,
-                        );
-                    }
+                    cols_host.place_block(
+                        child,
+                        child_style,
+                        child_momentary,
+                        &child_parent,
+                        &mut inline_text,
+                        &mut inline_line,
+                    );
                 } else {
                     if block_may_bidi && inline_line.bidi.is_none() {
                         attach_paragraph_bidi(
@@ -14560,6 +14513,7 @@ fn layout_multicol_element(
                             style_state,
                         );
                     }
+                    let mut split = BlockInlineTarget::Columns(&mut cols_host);
                     append_inline_element(
                         InlineElementInput {
                             node: child,
@@ -14573,13 +14527,14 @@ fn layout_multicol_element(
                         },
                         &mut inline_text,
                         &mut inline_line,
+                        Some(&mut split),
                     );
                 }
             }
         }
     }
-    flush_inline_into_atoms(&mut inline_line, &mut inline_text, &mut seg_atoms);
-    flush_segment(&mut seg_atoms, false, &mut cur_y, &mut text, &mut children);
+    flush_inline_into_atoms(&mut inline_line, &mut inline_text, cols_host.seg_atoms);
+    flush_segment(cols_host.seg_atoms, false, &mut cur_y, &mut text, &mut children);
 
     let vertical_inner = padding.top + padding.bottom + border.top + border.bottom;
     let final_content_height = explicit_height
@@ -20657,6 +20612,13 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
             width
         }
     };
+    if minimum
+        && !definite
+        && node.replaced()
+        && (style.width.has_percent() || style.max_width.has_percent())
+    {
+        return extras + bounded(0.0);
+    }
     if own_width && let Some(width) = sized(style.width) {
         return extras + bounded(content_box(width).max(0.0));
     }
@@ -23126,10 +23088,311 @@ fn attach_text_pieces_bidi(
     line.bidi = Some(bidi);
 }
 
-fn append_inline_element(
-    input: InlineElementInput<'_>,
+struct FlowBlockHost<'r, 'doc> {
+    document: &'doc Document,
+    block_style: &'r Style,
+    parent_font_size: f32,
+    line_height: f32,
+    content_x: f32,
+    content_width: f32,
+    explicit_height: Option<f32>,
+    viewport: Size,
+    descendant_block: ContainingBlock,
+    stylesheet: &'doc Stylesheet,
+    style_state: &'doc StyleState,
+    track_viewport: bool,
+    reversed_list: bool,
+    float_area: &'r Rc<FloatArea>,
+    children: &'r mut Vec<Rc<LayoutBox>>,
+    positioned: &'r mut Vec<(Subject<'doc>, Option<(f32, f32)>)>,
+    pending_margin: &'r mut Option<MarginCollapse>,
+    at_top_edge: &'r mut bool,
+    has_in_flow_content: &'r mut bool,
+    has_in_flow_block: &'r mut bool,
+    list_counter: &'r mut i32,
+}
+
+impl<'r, 'doc> FlowBlockHost<'r, 'doc> {
+    fn place_block(
+        &mut self,
+        child: Subject<'_>,
+        child_style: Rc<Style>,
+        child_momentary: bool,
+        effective_parent: &ParentStyle,
+        text: &mut Vec<TextRun>,
+        line: &mut InlineLine,
+    ) {
+        let list_ordinal = if child_style.display == Display::ListItem {
+            if let Some(value) = child
+                .element()
+                .and_then(|element| element.attr("value"))
+                .and_then(|value| value.trim().parse::<i32>().ok())
+            {
+                *self.list_counter = value;
+            }
+            let ordinal = *self.list_counter;
+            *self.list_counter += if self.reversed_list { -1 } else { 1 };
+            ordinal
+        } else {
+            1
+        };
+        if line.has_content() || !line.placed.is_empty() {
+            flush_line(
+                line,
+                text,
+                self.content_x,
+                self.content_width,
+                self.block_style.text_align,
+            );
+            line.open_inlines.clear();
+            self.children.extend(line.placed.drain(..).map(Rc::new));
+        } else {
+            clear_empty_line_edges(line);
+        }
+        line.bidi = None;
+        line.rtl = self.block_style.rtl;
+        *self.has_in_flow_block = true;
+        // adjacent vertical margins collapse into the larger one
+        let child_font_size = child_style
+            .font_size
+            .resolve(self.parent_font_size, self.parent_font_size)
+            .unwrap_or(self.parent_font_size)
+            .max(0.0);
+        let child_top = flow_top_info(
+            child,
+            &child_style,
+            child_font_size,
+            self.content_width,
+            self.explicit_height,
+            (self.stylesheet, self.style_state),
+        )
+        .top;
+        let child_top_total = child_top.total();
+        let collapsed_with_top = *self.at_top_edge && child_style.clear == Clear::None;
+        let prev_pending = self.pending_margin.take();
+        let mut child_y = if let Some(pending) = prev_pending {
+            line.y + pending.join(child_top).total() - child_top_total
+        } else if collapsed_with_top {
+            // the margin that went through this box's top edge is its own now
+            line.y - child_top_total
+        } else {
+            line.y
+        };
+        // clearance drops the border box below the floats it clears
+        let mut had_clearance = false;
+        if let Some(clear_to) = self.float_area.clearance(child_style.clear)
+            && clear_to > child_y + child_top_total
+        {
+            child_y = clear_to - child_top_total;
+            had_clearance = true;
+        }
+        // a box with its own formatting context sits beside floats, not under them
+        let (child_x, child_width) = if establishes_formatting_context(&child_style) {
+            let (left, right) = self.float_area.insets(
+                child_y + child_top_total,
+                1.0,
+                self.content_x,
+                self.content_width,
+            );
+            (
+                self.content_x + left,
+                (self.content_width - left - right).max(0.0),
+            )
+        } else {
+            (self.content_x, self.content_width)
+        };
+        if let Some(child_box) = layout_element_rc(ElementLayoutInput {
+            node: child,
+            containing_x: child_x,
+            containing_y: child_y,
+            containing_width: child_width,
+            containing_height: self.explicit_height,
+            size_override: (None, None),
+            floats: Some(self.float_area.clone()),
+            list_ordinal,
+            parent: effective_parent.clone(),
+            context: LayoutContext {
+                viewport: self.viewport,
+                containing_block: self.descendant_block,
+                mode: LayoutMode::Flow,
+                stylesheet: self.stylesheet,
+                style_state: self.style_state,
+                track_viewport: self.track_viewport,
+            },
+            pre_style: Some((child_style.clone(), child_momentary)),
+        }) {
+            if child_style.clear != Clear::None {
+                *self.has_in_flow_content = true;
+            }
+            if child_box.is_self_collapsing() && !had_clearance {
+                if !collapsed_with_top {
+                    let child_collapse = child_box.bottom_collapse();
+                    *self.pending_margin = Some(match prev_pending {
+                        Some(pending) => pending.join(child_collapse),
+                        None => child_collapse,
+                    });
+                    *self.at_top_edge = false;
+                }
+            } else {
+                *self.at_top_edge = false;
+                *self.has_in_flow_content = true;
+                line.y = child_box.rect.bottom();
+                *self.pending_margin = Some(child_box.bottom_collapse());
+            }
+            line.used = 0.0;
+            line.height = self.line_height;
+            line.fragments.clear();
+            line.fit_to_floats(self.content_x, self.content_width);
+            self.children.push(child_box);
+        }
+    }
+}
+
+struct ColumnsBlockHost<'r, 'doc> {
+    document: &'doc Document,
+    block_style: &'r Style,
+    col_width: f32,
+    line_height: f32,
+    explicit_height: Option<f32>,
+    viewport: Size,
+    descendant_block: ContainingBlock,
+    stylesheet: &'doc Stylesheet,
+    style_state: &'doc StyleState,
+    track_viewport: bool,
+    seg_atoms: &'r mut Vec<FragmentAtom>,
+    positioned: &'r mut Vec<Subject<'doc>>,
+    next_group: &'r mut usize,
+}
+
+impl<'r, 'doc> ColumnsBlockHost<'r, 'doc> {
+    fn place_block(
+        &mut self,
+        child: Subject<'_>,
+        child_style: Rc<Style>,
+        child_momentary: bool,
+        effective_parent: &ParentStyle,
+        inline_text: &mut Vec<TextRun>,
+        inline_line: &mut InlineLine,
+    ) {
+        if inline_line.has_content() || !inline_line.placed.is_empty() {
+            flush_line(
+                inline_line,
+                inline_text,
+                0.0,
+                self.col_width,
+                self.block_style.text_align,
+            );
+            inline_line.open_inlines.clear();
+            let placed: Vec<Rc<LayoutBox>> = inline_line.placed.drain(..).map(Rc::new).collect();
+            if !inline_text.is_empty() || !placed.is_empty() {
+                let bands =
+                    collect_line_bands(inline_text, &placed, 0.0, inline_line.y, self.line_height);
+                for band in bands {
+                    let h = band.height;
+                    self.seg_atoms.push(FragmentAtom {
+                        kind: FragmentAtomKind::DirectLine(band),
+                        height: h,
+                        margin_top: 0.0,
+                        margin_bottom: 0.0,
+                        break_before: BreakEdge::Auto,
+                        break_after: BreakEdge::Auto,
+                        page_name: None,
+                    });
+                }
+                inline_text.clear();
+            }
+        } else {
+            clear_empty_line_edges(inline_line);
+        }
+        inline_line.y = 0.0;
+        inline_line.used = 0.0;
+        inline_line.height = self.line_height;
+        inline_line.fragments.clear();
+        inline_line.bidi = None;
+        inline_line.rtl = self.block_style.rtl;
+        let bb = child_style.break_before;
+        let ba = child_style.break_after;
+        let bi = child_style.break_inside;
+        if let Some(child_box) = layout_element_rc(ElementLayoutInput {
+            node: child,
+            containing_x: 0.0,
+            containing_y: 0.0,
+            containing_width: self.col_width,
+            containing_height: self.explicit_height,
+            size_override: (None, None),
+            floats: None,
+            list_ordinal: 1,
+            parent: effective_parent.clone(),
+            context: LayoutContext {
+                viewport: self.viewport,
+                containing_block: self.descendant_block,
+                mode: LayoutMode::Flow,
+                stylesheet: self.stylesheet,
+                style_state: self.style_state,
+                track_viewport: self.track_viewport,
+            },
+            pre_style: Some((child_style, child_momentary)),
+        }) {
+            push_block_atoms(
+                child_box,
+                (bb, ba, bi),
+                None,
+                false,
+                self.next_group,
+                self.seg_atoms,
+            );
+        }
+    }
+}
+
+enum BlockInlineTarget<'b, 'r, 'doc> {
+    Flow(&'b mut FlowBlockHost<'r, 'doc>),
+    Columns(&'b mut ColumnsBlockHost<'r, 'doc>),
+}
+
+impl<'b, 'r, 'doc> BlockInlineTarget<'b, 'r, 'doc> {
+    fn push_positioned(&mut self, child: Subject<'_>) {
+        if child.generated.is_some() {
+            return;
+        }
+        match self {
+            Self::Flow(host) => host.positioned.push((Subject::new(host.document, child.node), None)),
+            Self::Columns(host) => host.positioned.push(Subject::new(host.document, child.node)),
+        }
+    }
+
+    fn place_block(
+        &mut self,
+        child: Subject<'_>,
+        child_style: Rc<Style>,
+        effective_parent: &ParentStyle,
+        text: &mut Vec<TextRun>,
+        line: &mut InlineLine,
+    ) {
+        match self {
+            Self::Flow(host) => {
+                host.place_block(child, child_style, false, effective_parent, text, line)
+            }
+            Self::Columns(host) => {
+                host.place_block(child, child_style, false, effective_parent, text, line)
+            }
+        }
+    }
+}
+
+fn clear_empty_line_edges(line: &mut InlineLine) {
+    line.used = 0.0;
+    line.fragments.clear();
+    if let Some(ref mut buf) = line.balance {
+        buf.pending_opening_edges.clear();
+    }
+}
+
+fn append_inline_element<'node, 'b, 'r, 'doc>(
+    input: InlineElementInput<'node>,
     text: &mut Vec<TextRun>,
     line: &mut InlineLine,
+    mut split: Option<&mut BlockInlineTarget<'b, 'r, 'doc>>,
 ) {
     if input.node.name() == "br" {
         if !line.has_content() {
@@ -23154,9 +23417,21 @@ fn append_inline_element(
     if style.display == Display::None {
         return;
     }
+    if style.position.is_out_of_flow() {
+        if let Some(target) = split.as_deref_mut() {
+            target.push_positioned(input.node);
+        }
+        return;
+    }
     if style.float != Float::None && !style.position.is_out_of_flow() {
         place_float(input, &style, line);
         return;
+    }
+    if !style.display.is_inline_level() {
+        if let Some(target) = split.as_deref_mut() {
+            target.place_block(input.node, style, &input.parent, text, line);
+            return;
+        }
     }
     if matches!(
         style.display,
@@ -23233,6 +23508,7 @@ fn append_inline_element(
                     },
                     text,
                     line,
+                    split.as_deref_mut(),
                 ),
             },
         );
@@ -23282,6 +23558,7 @@ fn append_inline_element(
                 },
                 text,
                 line,
+                split.as_deref_mut(),
             ),
         },
     );
@@ -31177,5 +31454,83 @@ mod tests {
         assert_eq!(red_center, &[255, 0, 0, 255]);
         let abs_px = &canvas.rgba_pixels()[(50 * stride + 20) * 4..][..4];
         assert_eq!(abs_px, &[0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn block_in_inline_splits_pre_code_lines_and_stacks_before_counters() {
+        let css = r#"
+            pre { margin: 0; white-space: pre; font-size: 16px; line-height: 20px; }
+            code { position: relative; display: block; padding-left: 24px; counter-reset: line; }
+            span.line { display: block; counter-increment: line; }
+            span.line::before {
+                position: absolute;
+                left: 0;
+                width: 20px;
+                content: counter(line);
+            }
+        "#;
+        let mut doc = Document::parse_markup(
+            r#"<!doctype html><html><body><pre><code><code><span id="l1" class="line"><span>a</span></span><span id="l2" class="line"><span>b</span></span></code></code></pre></body></html>"#,
+        )
+        .unwrap();
+        let host = doc.create_element("div");
+        let root = doc.root();
+        let body = doc
+            .descendants(root)
+            .find(|&id| doc.element(id).is_some_and(|el| el.name == "body"))
+            .unwrap();
+        doc.append_child(body, host).unwrap();
+        let _ = doc.attach_shadow(host, true);
+
+        let sheet = Stylesheet::parse(css).unwrap();
+        let result = layout(
+            &doc,
+            &sheet,
+            Size {
+                width: 300.0,
+                height: 200.0,
+            },
+        );
+        let l1 = find_box_by_node(&result.root, doc.find_element_by_id("l1").unwrap()).unwrap();
+        let l2 = find_box_by_node(&result.root, doc.find_element_by_id("l2").unwrap()).unwrap();
+        assert!(l2.rect.y > l1.rect.y, "l1={:?} l2={:?}", l1.rect, l2.rect);
+
+        let b1: Vec<_> = l1.children.iter().filter(|c| c.tag == "::before").collect();
+        let b2: Vec<_> = l2.children.iter().filter(|c| c.tag == "::before").collect();
+        assert_eq!(b1.len(), 1, "expected single ::before on l1 even with shadow root");
+        assert_eq!(b2.len(), 1, "expected single ::before on l2 even with shadow root");
+        assert!((b1[0].rect.y - l1.rect.y).abs() < 0.5);
+        assert!((b2[0].rect.y - l2.rect.y).abs() < 0.5);
+        assert_eq!(b1[0].text[0].text.trim(), "1");
+        assert_eq!(b2[0].text[0].text.trim(), "2");
+    }
+
+    #[test]
+    fn compressible_replaced_element_has_zero_min_content_under_percent_max_width() {
+        let css = r#"
+            #outer { display: grid; width: 320px; }
+            #wrap { display: block; }
+            #inner { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+            img { display: block; width: 1000px; max-width: 100%; height: auto; }
+        "#;
+        let doc = Document::parse_markup(
+            r#"<!doctype html><html><body><div id="outer"><div id="wrap"><div id="inner"><img width="1000" height="500"><img width="1000" height="500"><img width="1000" height="500"></div></div></div></body></html>"#,
+        )
+        .unwrap();
+        let sheet = Stylesheet::parse(css).unwrap();
+        let result = layout(
+            &doc,
+            &sheet,
+            Size {
+                width: 400.0,
+                height: 300.0,
+            },
+        );
+        let wrap = find_box_by_node(&result.root, doc.find_element_by_id("wrap").unwrap()).unwrap();
+        assert!(
+            (wrap.rect.width - 320.0).abs() < 0.5,
+            "compressible images must not expand auto grid item beyond 320px: {:?}",
+            wrap.rect
+        );
     }
 }

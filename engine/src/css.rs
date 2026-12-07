@@ -491,6 +491,9 @@ fn parse_css_string(token: &str) -> Option<String> {
                 && ws.is_ascii_whitespace()
             {
                 chars.next();
+                if ws == '\r' && chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
             }
             let decoded = char::from_u32(value).unwrap_or('\u{FFFD}');
             out.push(if value == 0 { '\u{FFFD}' } else { decoded });
@@ -1883,7 +1886,11 @@ impl Matching {
     fn of(document: &Document, state: &StyleState, sheet: &Stylesheet) -> Self {
         Self {
             document: document.identity(),
-            selector_version: document.selector_version(),
+            selector_version: if sheet.follows_versions() {
+                document.selector_version()
+            } else {
+                document.version()
+            },
             hovered_part: state.hovered_part,
             focused: state.focused,
             focus_visible: state.focus_visible,
@@ -8703,6 +8710,15 @@ impl Stylesheet {
             context.pseudo,
             context.state,
         );
+        self.evaluate_content_values(&values, context, lookup_counter)
+    }
+
+    fn evaluate_content_values(
+        &self,
+        values: &Cascade,
+        context: StyleContext<'_>,
+        lookup_counter: &dyn Fn(&str) -> Vec<i32>,
+    ) -> ContentResult {
         let Some((_, _, raw)) = values.get("content") else {
             return ContentResult::Normal;
         };
@@ -10080,25 +10096,10 @@ impl Stylesheet {
             context.pseudo,
             context.state,
         );
-        let (_, _, raw) = values.get("content")?;
-        let empty = BTreeMap::new();
-        let custom_properties =
-            inherited_custom_properties(context.state, context.document, context.node)
-                .unwrap_or(&empty);
-        let resolved = resolve_custom_value(raw, custom_properties)?;
-        let resolved = resolved.trim();
-        if resolved.eq_ignore_ascii_case("none") || resolved.eq_ignore_ascii_case("normal") {
-            return None;
+        match self.evaluate_content_values(&values, context, &|_| Vec::new()) {
+            ContentResult::Text(text) => Some(text),
+            ContentResult::Normal | ContentResult::None => None,
         }
-        let quoted = resolved
-            .strip_prefix('"')
-            .and_then(|rest| rest.strip_suffix('"'))
-            .or_else(|| {
-                resolved
-                    .strip_prefix('\'')
-                    .and_then(|rest| rest.strip_suffix('\''))
-            })?;
-        Some(quoted.to_string())
     }
 
     pub(crate) fn has_auto_content_visibility(&self) -> bool {
@@ -10187,8 +10188,7 @@ impl Stylesheet {
                 || self.has_animations
                 || !context.state.script_animations.is_empty()
                 || has_active_scroll_timelines());
-        let eligible = self.follows_versions()
-            && !context.document.has_shadow_roots()
+        let eligible = !context.document.has_shadow_roots()
             && context.state.forced_colors.is_none()
             && name != "svg"
             && !has_reg_motion
@@ -12612,10 +12612,6 @@ impl Stylesheet {
     ) -> Rc<Cascade> {
         let cascade = || Rc::new(self.cascade(document, node, pseudo, state));
         // a shadow tree's sheet is its style elements' text, which no version follows
-        if !self.follows_versions() {
-            crate::profile::count("style: cascade unkept, sheet reads unversioned state");
-            return cascade();
-        }
         if document.has_shadow_roots() {
             crate::profile::count("style: cascade unkept, shadow roots");
             return cascade();
@@ -12635,13 +12631,14 @@ impl Stylesheet {
             let pass = STYLE_PASS.with(std::cell::Cell::get);
             if cascades.pass != pass {
                 let matching = Matching::of(document, state, self);
-                let written_only = cascades.matching.as_ref().is_some_and(|kept| {
-                    *kept
-                        == Matching {
-                            selector_version: kept.selector_version,
-                            ..matching.clone()
-                        }
-                });
+                let written_only = self.follows_versions()
+                    && cascades.matching.as_ref().is_some_and(|kept| {
+                        *kept
+                            == Matching {
+                                selector_version: kept.selector_version,
+                                ..matching.clone()
+                            }
+                    });
                 if written_only && cascades.matching.as_ref() != Some(&matching) {
                     // writes to the tree restyle what they reach, not the whole document
                     let since = cascades.since;
@@ -21070,6 +21067,7 @@ iframe { border: 2px inset }
 video { object-fit: contain }
 audio:not([controls]) { display: none }
 dialog:not([open]), input[type="hidden" i], datalist, template, [hidden]:not([hidden="until-found" i]) { display: none }
+noscript { display: none !important }
 dialog { position: absolute; left: 0; right: 0; width: fit-content; height: fit-content; margin: auto; border: solid; padding: 1em; background-color: white; color: black }
 dialog:modal { position: fixed; overflow: auto; top: 0; bottom: 0; max-width: calc(100% - 6px - 2em); max-height: calc(100% - 6px - 2em); user-select: text; visibility: visible; overlay: auto }
 dialog:modal::backdrop { display: block; position: fixed; inset: 0; background-color: rgba(0, 0, 0, 0.1) }
@@ -29384,5 +29382,36 @@ mod tests {
             FontWeight::NORMAL,
         );
         assert_ne!(until_style.display, Display::None);
+    }
+
+    #[test]
+    fn cascade_content_decodes_css_hex_escapes() {
+        let document =
+            Document::parse_markup("<i class='fa-solid'></i><span class='other'></span>").unwrap();
+        let sheet = Stylesheet::parse(
+            r#".fa-solid::before { content: "\f1b3"; } .other::before { content: "\00F15C \f143"; }"#,
+        )
+        .unwrap();
+        let icon = document
+            .descendants(document.root())
+            .find(|&id| {
+                document
+                    .element(id)
+                    .is_some_and(|el| el.has_class("fa-solid"))
+            })
+            .unwrap();
+        let other = document
+            .descendants(document.root())
+            .find(|&id| document.element(id).is_some_and(|el| el.has_class("other")))
+            .unwrap();
+        let state = StyleState::default();
+        assert_eq!(
+            sheet.generated_content_pair(&document, icon, &state),
+            [Some("\u{f1b3}".to_string()), None]
+        );
+        assert_eq!(
+            sheet.generated_content_pair(&document, other, &state),
+            [Some("\u{f15c}\u{f143}".to_string()), None]
+        );
     }
 }

@@ -4525,8 +4525,11 @@ fn decode_entities(input: &str) -> String {
         let semicolon = ampersand + 1 + relative_semicolon;
         let entity = &input[ampersand + 1..semicolon];
         if let Some(decoded) = decode_entity(entity) {
-            output.push(decoded);
+            output.push_str(&decoded);
             cursor = semicolon + 1;
+        } else if let Some(next_amp) = entity.find('&') {
+            output.push_str(&input[ampersand..ampersand + 1 + next_amp]);
+            cursor = ampersand + 1 + next_amp;
         } else {
             output.push_str(&input[ampersand..=semicolon]);
             cursor = semicolon + 1;
@@ -4535,25 +4538,17 @@ fn decode_entities(input: &str) -> String {
     output
 }
 
-fn decode_entity(entity: &str) -> Option<char> {
-    match entity {
-        "amp" => Some('&'),
-        "apos" => Some('\''),
-        "gt" => Some('>'),
-        "lt" => Some('<'),
-        "nbsp" => Some('\u{a0}'),
-        "quot" => Some('"'),
-        "shy" => Some('\u{ad}'),
-        _ => {
-            let number = entity
-                .strip_prefix("#x")
-                .or_else(|| entity.strip_prefix("#X"));
-            let number = number
-                .map(|number| u32::from_str_radix(number, 16).ok())
-                .or_else(|| entity.strip_prefix('#').map(|number| number.parse().ok()))??;
-            char::from_u32(number)
-        }
+fn decode_entity(entity: &str) -> Option<std::borrow::Cow<'static, str>> {
+    if let Some(named) = crate::entities::decode_named_entity(entity) {
+        return Some(std::borrow::Cow::Borrowed(named));
     }
+    let number = entity
+        .strip_prefix("#x")
+        .or_else(|| entity.strip_prefix("#X"));
+    let number = number
+        .map(|number| u32::from_str_radix(number, 16).ok())
+        .or_else(|| entity.strip_prefix('#').map(|number| number.parse().ok()))??;
+    char::from_u32(number).map(|ch| std::borrow::Cow::Owned(ch.to_string()))
 }
 
 #[cfg(test)]
@@ -4992,5 +4987,17 @@ mod tests {
         assert!(element.classes().next().is_none());
         assert!(!element.has_class("alpha"));
         assert_eq!(element.id_attr(), Some("box1"));
+    }
+
+    #[test]
+    fn decode_entities_handles_html5_named_references_and_bare_ampersand() {
+        assert_eq!(
+            decode_entities("Rust&rsquo;s crate&mdash;registry &copy; 2026 &hellip;"),
+            "Rust\u{2019}s crate\u{2014}registry \u{00a9} 2026 \u{2026}"
+        );
+        assert_eq!(
+            decode_entities("a & b &rsquo;c&unknown; &nbsp;d"),
+            "a & b \u{2019}c&unknown; \u{00a0}d"
+        );
     }
 }

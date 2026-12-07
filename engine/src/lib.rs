@@ -311,6 +311,8 @@ mod devtools;
 mod dom;
 #[cfg(windows)]
 mod dwrite;
+#[rustfmt::skip]
+mod entities;
 mod filter;
 mod font;
 mod gif;

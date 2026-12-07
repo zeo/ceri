@@ -1345,6 +1345,7 @@ pub struct ScriptRuntime {
     host_runtime_info: Option<HostRuntimeInfo>,
     bridge: Option<Box<bridge::BridgeState>>,
     module_cache: BTreeMap<String, ModuleNamespace>,
+    resolved_module_urls: HashMap<String, AppUrl>,
     cyclic_modules: HashMap<String, modules::CyclicModule>,
     next_async_eval_order: u64,
     crypto_keys: HashMap<usize, CryptoKeyData>,
@@ -2643,6 +2644,7 @@ impl ScriptRuntime {
             locale: "en-US".to_string(),
             host_runtime_info,
             module_cache: BTreeMap::new(),
+            resolved_module_urls: HashMap::default(),
             cyclic_modules: HashMap::default(),
             next_async_eval_order: 0,
             crypto_keys: HashMap::default(),
@@ -3714,6 +3716,24 @@ impl ScriptRuntime {
             return Err(runtime_error(
                 "dynamic import is unavailable without resources",
             ));
+        }
+        let cached_url = self
+            .resolved_module_urls
+            .get(&url.to_string())
+            .cloned()
+            .unwrap_or_else(|| url.clone());
+        let cache_key = match import_type {
+            None => cached_url.to_string(),
+            Some(DynamicImportType::Json) => format!("json:{cached_url}"),
+            Some(DynamicImportType::Text) => format!("text:{cached_url}"),
+        };
+        if let Some(cached) = self.module_cache.get(&cache_key).cloned() {
+            let promises = if import_type.is_none() {
+                self.start_cached_module_evaluation(&cache_key, defer_phase)
+            } else {
+                Vec::new()
+            };
+            return Ok((cached, promises));
         }
         let resources = self.resources.clone().unwrap_or_default();
         let provider = self.resource_provider.clone();
@@ -19441,6 +19461,7 @@ impl ScriptRuntime {
             host_runtime_info: _,
             bridge: _,
             module_cache: _,
+            resolved_module_urls: _,
             cyclic_modules: _,
             next_async_eval_order: _,
             crypto_keys: _,

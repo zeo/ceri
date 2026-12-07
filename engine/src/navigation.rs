@@ -4584,6 +4584,22 @@ impl Browser {
         Ok(self.layout(viewport)?.describe())
     }
 
+    // renders the active document as a multi-page pdf 1.4 byte stream without mutating viewport
+    pub fn print_pdf(&mut self, options: crate::host::PrintOptions) -> Result<Vec<u8>, String> {
+        let _ = self.pump();
+        let orig = self.viewport;
+        let orig_size = Size {
+            width: orig.width,
+            height: orig.height,
+        };
+        let doc = crate::host::render_browser_print_pages(self, options);
+        self.set_viewport(orig_size, orig.device_pixel_ratio);
+        if orig_size.width > 0.0 && orig_size.height > 0.0 {
+            let _ = self.layout(orig_size);
+        }
+        crate::host::encode_pdf(&doc?)
+    }
+
     // active document, stylesheet, fonts, and raw sheet texts for paged print rendering
     pub(crate) fn print_inputs(&self) -> Result<PrintInputs, NavigationError> {
         let page = self.page.as_ref().ok_or(NavigationError::NoPage)?;
@@ -15013,6 +15029,9 @@ A</div>
             "https://crates.io/",
             "https://duckduckgo.com/",
             "https://tailwindcss.com/",
+            "https://github.com/rust-lang/rust",
+            "https://www.rust-lang.org/",
+            "https://svelte.dev/",
         ] {
             if let Some(ref f) = only
                 && !f.split(',').any(|part| target.contains(part))
@@ -15052,6 +15071,9 @@ A</div>
                         logs.len(),
                         errs.len()
                     );
+                    if !errs.is_empty() {
+                        eprintln!("  ERRS {target_owned}: {errs:?}");
+                    }
                     for (lvl, msg) in errs.iter().take(12) {
                         eprintln!("  [{lvl}] {msg}");
                     }
@@ -15394,5 +15416,124 @@ A</div>
         );
         let painted = browser.paint(viewport).expect("paint should succeed");
         assert!(painted.non_background_pixels() > 0);
+    }
+
+    #[test]
+    fn wave7_noscript_hidden_even_when_author_sets_display_grid() {
+        let mut bundle = ResourceBundle::default();
+        bundle
+            .insert(
+                "/index.html",
+                "text/html",
+                b"<!doctype html><html><head><style>noscript { display: grid !important; }</style></head><body><noscript><p>Please enable JS</p></noscript><h1>Ok</h1></body></html>".to_vec(),
+            )
+            .unwrap();
+        let mut browser = Browser::new(bundle);
+        browser.navigate("https://app.ceri.invalid/").unwrap();
+        let disp = browser
+            .evaluate_script("getComputedStyle(document.querySelector('noscript')).display")
+            .unwrap();
+        assert_eq!(disp, "none");
+    }
+
+    #[test]
+    fn wave7_es_module_fetch_deduplicates_static_and_dynamic_imports() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        struct CountingProvider(Arc<AtomicUsize>);
+        impl ResourceProvider for CountingProvider {
+            fn provide(&self, url: &AppUrl) -> Result<Option<Resource>, NavigationError> {
+                match url.path() {
+                    "/" | "/index.html" => Ok(Some(Resource {
+                        mime_type: "text/html".into(),
+                        body: br#"<!doctype html><script type="module" src="/entry.js"></script>"#
+                            .to_vec(),
+                    })),
+                    "/entry.js" => Ok(Some(Resource {
+                        mime_type: "text/javascript".into(),
+                        body: br#"
+                            import { a } from '/a.js';
+                            import { b } from '/b.js';
+                            window.__mods = [a, b];
+                            import('/shared.js').then((m) => { window.__dyn = m.n; });
+                        "#
+                        .to_vec(),
+                    })),
+                    "/a.js" => Ok(Some(Resource {
+                        mime_type: "text/javascript".into(),
+                        body: b"import { n } from '/shared.js'; export const a = n + 1;".to_vec(),
+                    })),
+                    "/b.js" => Ok(Some(Resource {
+                        mime_type: "text/javascript".into(),
+                        body: b"import { n } from '/shared.js'; export const b = n + 2;".to_vec(),
+                    })),
+                    "/shared.js" => {
+                        self.0.fetch_add(1, Ordering::Relaxed);
+                        Ok(Some(Resource {
+                            mime_type: "text/javascript".into(),
+                            body: b"export const n = 40;".to_vec(),
+                        }))
+                    }
+                    _ => Ok(None),
+                }
+            }
+        }
+
+        let shared_fetches = Arc::new(AtomicUsize::new(0));
+        let mut browser = Browser::with_resource_provider(
+            ResourceBundle::default(),
+            Rc::new(CountingProvider(shared_fetches.clone())),
+        )
+        .with_web_mode(true);
+        browser.navigate("https://mod.test/").unwrap();
+        let _ = browser.advance_time(50);
+        assert_eq!(shared_fetches.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            browser
+                .evaluate_script("JSON.stringify([window.__mods, window.__dyn])")
+                .as_deref(),
+            Ok("[[41,42],40]")
+        );
+    }
+
+    #[test]
+    fn wave7_web_mode_print_pdf_returns_valid_pdf_bytes() {
+        struct PdfSite;
+        impl ResourceProvider for PdfSite {
+            fn provide(&self, url: &AppUrl) -> Result<Option<Resource>, NavigationError> {
+                match url.path() {
+                    "/" => Ok(Some(Resource {
+                        mime_type: "text/html".into(),
+                        body: b"<!doctype html><html><body><h1>Wave 7 PDF</h1><p>Page body</p></body></html>".to_vec(),
+                    })),
+                    _ => Ok(None),
+                }
+            }
+        }
+        let mut browser =
+            Browser::with_resource_provider(ResourceBundle::default(), Rc::new(PdfSite))
+                .with_web_mode(true);
+        browser.navigate("https://pdf.test/").unwrap();
+        let bytes = browser
+            .print_pdf(crate::host::PrintOptions::default())
+            .expect("web_mode print_pdf should succeed");
+        assert!(bytes.starts_with(b"%PDF-"), "expected PDF header");
+
+        let mut host = crate::host::EngineHost::new(
+            Browser::with_resource_provider(ResourceBundle::default(), Rc::new(PdfSite))
+                .with_web_mode(true),
+            Size {
+                width: 800.0,
+                height: 600.0,
+            },
+        );
+        host.navigate("https://pdf.test/").unwrap();
+        let host_bytes = host
+            .print_pdf_bytes(crate::host::PrintOptions::default())
+            .expect("host print_pdf_bytes should succeed");
+        assert!(host_bytes.starts_with(b"%PDF-"));
     }
 }

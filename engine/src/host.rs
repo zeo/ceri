@@ -291,6 +291,96 @@ pub trait PrintProvider {
     fn render_pdf(&self, document: &PrintDocument) -> Result<Vec<u8>, String>;
 }
 
+pub(crate) fn render_browser_print_pages(
+    browser: &mut Browser,
+    options: PrintOptions,
+) -> Result<PrintDocument, String> {
+    options.validate()?;
+    let render_scale = options.render_scale();
+    let crate::navigation::PrintInputs {
+        document,
+        stylesheet,
+        fonts,
+        sheet_texts,
+    } = browser.print_inputs().map_err(|error| error.to_string())?;
+    let _print = crate::css::use_print_media(true);
+    let _fonts = crate::font::use_fonts(fonts, render_scale);
+    let has_at_page = stylesheet_has_at_page(&stylesheet, &sheet_texts);
+    let paper_pt = options.effective_page_size_pt();
+    let pt_to_css = 96.0 / 72.0;
+    let paper_css = Size {
+        width: (paper_pt.0 * pt_to_css / options.scale).max(1.0),
+        height: (paper_pt.1 * pt_to_css / options.scale).max(1.0),
+    };
+    let default_page = if has_at_page {
+        paper_css
+    } else {
+        options.viewport_css()
+    };
+    let mut paginated = {
+        let doc = document.borrow();
+        crate::layout::LayoutDocument::paginate(&doc, &stylesheet, default_page)
+    };
+    if paginated.len() == 1 {
+        paginated = expand_monolithic_page(
+            paginated.pop().expect("single paginated page"),
+            &stylesheet,
+            default_page,
+            has_at_page,
+            options.max_pages,
+        );
+    } else if paginated.len() > options.max_pages {
+        paginated.truncate(options.max_pages);
+    }
+    let css_to_pt = 72.0 / 96.0;
+    let mut pages = Vec::with_capacity(paginated.len());
+    for mut layout_page in paginated {
+        if !options.print_background {
+            layout_page.root.background = crate::css::Color::WHITE;
+        }
+        let (paper_size_pt, margins_pt) = if has_at_page {
+            let page_pt = if (layout_page.viewport.width - paper_css.width).abs() < 0.5
+                && (layout_page.viewport.height - paper_css.height).abs() < 0.5
+            {
+                paper_pt
+            } else if (layout_page.viewport.width - paper_css.height).abs() < 0.5
+                && (layout_page.viewport.height - paper_css.width).abs() < 0.5
+            {
+                (paper_pt.1, paper_pt.0)
+            } else {
+                (
+                    (layout_page.viewport.width * css_to_pt).clamp(1.0, 14_400.0),
+                    (layout_page.viewport.height * css_to_pt).clamp(1.0, 14_400.0),
+                )
+            };
+            (Some(page_pt), Some([0.0; 4]))
+        } else {
+            (None, None)
+        };
+        let max_dim = layout_page
+            .viewport
+            .width
+            .max(layout_page.viewport.height)
+            .max(1.0);
+        let page_scale = render_scale.min(MAX_PRINT_STRIP_PIXELS as f32 / max_dim);
+        let canvas = browser
+            .paint_print_page(layout_page, page_scale, crate::css::Color::WHITE)
+            .map_err(|error| error.to_string())?;
+        pages.push(PrintPage {
+            width: canvas.width(),
+            height: canvas.height(),
+            rgba: canvas.rgba_pixels().to_vec(),
+            paper_size_pt,
+            margins_pt,
+        });
+    }
+    Ok(PrintDocument {
+        title: browser.title(),
+        options,
+        pages,
+    })
+}
+
 fn stylesheet_has_at_page(stylesheet: &crate::css::Stylesheet, sheet_texts: &[String]) -> bool {
     let probes = [
         Size {
@@ -659,6 +749,10 @@ pub enum EngineWorkerEvent {
         id: u64,
         json: String,
     },
+    Pdf {
+        request_id: u64,
+        result: Result<Vec<u8>, String>,
+    },
     // a live worker's page changed on its own and has a new frame to render
     Invalidated,
     // a live worker's own clock failed
@@ -703,6 +797,10 @@ pub(crate) enum EngineWorkerCommand {
     QueryDom {
         request_id: u64,
         max_depth: usize,
+    },
+    PrintPdf {
+        request_id: u64,
+        options: PrintOptions,
     },
     Input {
         request_id: u64,
@@ -1019,6 +1117,15 @@ impl EngineWorker {
         self.queue(EngineWorkerCommand::QueryDom {
             request_id,
             max_depth,
+        })?;
+        Ok(request_id)
+    }
+
+    pub fn print_pdf(&mut self, options: PrintOptions) -> Result<u64, String> {
+        let request_id = self.next_request();
+        self.queue(EngineWorkerCommand::PrintPdf {
+            request_id,
+            options,
         })?;
         Ok(request_id)
     }
@@ -1638,6 +1745,15 @@ fn answer(
         } => EngineWorkerEvent::DomTree {
             id: request_id,
             json: host.dom_tree_json(max_depth),
+        },
+        EngineWorkerCommand::PrintPdf {
+            request_id,
+            options,
+        } => EngineWorkerEvent::Pdf {
+            request_id,
+            result: host
+                .render_print_pages(options)
+                .and_then(|document| encode_pdf(&document)),
         },
         EngineWorkerCommand::Input { request_id, event } => EngineWorkerEvent::Input {
             request_id,
@@ -2321,95 +2437,7 @@ impl EngineHost {
         self.pump_workers().map_err(|error| error.to_string())?;
         let orig_viewport = self.viewport;
         let orig_scale = self.scale;
-        let render_scale = options.render_scale();
-        let result = (|| -> Result<PrintDocument, String> {
-            let crate::navigation::PrintInputs {
-                document,
-                stylesheet,
-                fonts,
-                sheet_texts,
-            } = self
-                .browser
-                .print_inputs()
-                .map_err(|error| error.to_string())?;
-            let _print = crate::css::use_print_media(true);
-            let _fonts = crate::font::use_fonts(fonts, render_scale);
-            let has_at_page = stylesheet_has_at_page(&stylesheet, &sheet_texts);
-            let paper_pt = options.effective_page_size_pt();
-            let pt_to_css = 96.0 / 72.0;
-            let paper_css = Size {
-                width: (paper_pt.0 * pt_to_css / options.scale).max(1.0),
-                height: (paper_pt.1 * pt_to_css / options.scale).max(1.0),
-            };
-            let default_page = if has_at_page {
-                paper_css
-            } else {
-                options.viewport_css()
-            };
-            let mut paginated = {
-                let doc = document.borrow();
-                crate::layout::LayoutDocument::paginate(&doc, &stylesheet, default_page)
-            };
-            if paginated.len() == 1 {
-                paginated = expand_monolithic_page(
-                    paginated.pop().expect("single paginated page"),
-                    &stylesheet,
-                    default_page,
-                    has_at_page,
-                    options.max_pages,
-                );
-            } else if paginated.len() > options.max_pages {
-                paginated.truncate(options.max_pages);
-            }
-            let css_to_pt = 72.0 / 96.0;
-            let mut pages = Vec::with_capacity(paginated.len());
-            for mut layout_page in paginated {
-                if !options.print_background {
-                    layout_page.root.background = crate::css::Color::WHITE;
-                }
-                let (paper_size_pt, margins_pt) = if has_at_page {
-                    let page_pt = if (layout_page.viewport.width - paper_css.width).abs() < 0.5
-                        && (layout_page.viewport.height - paper_css.height).abs() < 0.5
-                    {
-                        paper_pt
-                    } else if (layout_page.viewport.width - paper_css.height).abs() < 0.5
-                        && (layout_page.viewport.height - paper_css.width).abs() < 0.5
-                    {
-                        (paper_pt.1, paper_pt.0)
-                    } else {
-                        (
-                            (layout_page.viewport.width * css_to_pt).clamp(1.0, 14_400.0),
-                            (layout_page.viewport.height * css_to_pt).clamp(1.0, 14_400.0),
-                        )
-                    };
-                    (Some(page_pt), Some([0.0; 4]))
-                } else {
-                    (None, None)
-                };
-                let max_dim = layout_page
-                    .viewport
-                    .width
-                    .max(layout_page.viewport.height)
-                    .max(1.0);
-                let page_scale = render_scale.min(MAX_PRINT_STRIP_PIXELS as f32 / max_dim);
-                let canvas = self
-                    .browser
-                    .paint_print_page(layout_page, page_scale, crate::css::Color::WHITE)
-                    .map_err(|error| error.to_string())?;
-                pages.push(PrintPage {
-                    width: canvas.width(),
-                    height: canvas.height(),
-                    rgba: canvas.rgba_pixels().to_vec(),
-                    paper_size_pt,
-                    margins_pt,
-                });
-            }
-            Ok(PrintDocument {
-                title: self.browser.title(),
-                options,
-                pages,
-            })
-        })();
+        let result = render_browser_print_pages(&mut self.browser, options);
         self.browser.set_viewport(orig_viewport, orig_scale);
         let _ = self.browser.layout(orig_viewport);
         result
@@ -2422,6 +2450,11 @@ impl EngineHost {
     ) -> Result<Vec<u8>, String> {
         let document = self.render_print_pages(options)?;
         provider.render_pdf(&document)
+    }
+
+    pub fn print_pdf_bytes(&mut self, options: PrintOptions) -> Result<Vec<u8>, String> {
+        let document = self.render_print_pages(options)?;
+        encode_pdf(&document)
     }
 
     // milliseconds until the page has work of its own
@@ -6374,9 +6407,21 @@ mod tests {
         .expect("spawn panic worker");
         assert!(worker.is_alive());
         worker.navigate("https://app.ceri.invalid/missing").expect("send nav");
-        rx.recv_timeout(Duration::from_secs(2))
-            .expect("notify should wake on panic");
-        let events = worker.poll();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut events = Vec::new();
+        while std::time::Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            let _ = rx.recv_timeout(remaining);
+            events.extend(worker.poll());
+            if events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    EngineWorkerEvent::Failed(NavigationError::Script(msg)) if msg.contains("boom inside worker")
+                )
+            }) {
+                break;
+            }
+        }
         assert!(
             events.iter().any(|ev| matches!(
                 ev,

@@ -225,17 +225,25 @@ impl ScriptRuntime {
                 }
             }
         }
-        let promises = if defer_phase {
+        let promises = self.start_cached_module_evaluation(&key, defer_phase);
+        Ok((self.module_cache[&key].clone(), promises))
+    }
+
+    pub(super) fn start_cached_module_evaluation(
+        &mut self,
+        key: &str,
+        defer_phase: bool,
+    ) -> Vec<PromiseHandle> {
+        if defer_phase {
             let mut async_deps = Vec::new();
-            self.gather_async_transitive(&key, &mut HashSet::default(), &mut async_deps);
+            self.gather_async_transitive(key, &mut HashSet::default(), &mut async_deps);
             async_deps
                 .into_iter()
                 .map(|dep| self.evaluate_cyclic_module(&dep))
                 .collect()
         } else {
-            vec![self.evaluate_cyclic_module(&key)]
-        };
-        Ok((self.module_cache[&key].clone(), promises))
+            vec![self.evaluate_cyclic_module(key)]
+        }
     }
 
     fn is_module_scc_evaluated(&self, key: &str) -> bool {
@@ -999,27 +1007,44 @@ impl ScriptRuntime {
             }
             let mapped = self.import_map.resolve(&specifier, &url);
             let target_ref = mapped.as_deref().unwrap_or(&specifier);
-            let (dependency_url, bytes) = loader.load_module_bytes(&url, target_ref, &kind)?;
-            let dependency = module_cache_key(&dependency_url, &kind);
+            let candidate_url = url.resolve(target_ref).ok();
+            let cached_dependency = candidate_url.as_ref().and_then(|resolved_req| {
+                let final_url = self
+                    .resolved_module_urls
+                    .get(&resolved_req.to_string())
+                    .unwrap_or(resolved_req);
+                let dep = module_cache_key(final_url, &kind);
+                (graph.records.contains_key(&dep) || self.module_cache.contains_key(&dep))
+                    .then_some(dep)
+            });
+            let dependency = if let Some(existing) = cached_dependency {
+                existing
+            } else {
+                let (dependency_url, bytes) = loader.load_module_bytes(&url, target_ref, &kind)?;
+                if let Some(resolved_req) = candidate_url {
+                    self.resolved_module_urls
+                        .insert(resolved_req.to_string(), dependency_url.clone());
+                }
+                let dep = module_cache_key(&dependency_url, &kind);
+                if !graph.records.contains_key(&dep) && !self.module_cache.contains_key(&dep) {
+                    if matches!(kind, ast::ImportKind::Script) {
+                        let dependency_source = String::from_utf8(bytes).map_err(|_| {
+                            runtime_error(format!("module {} is not UTF-8", dependency_url.path()))
+                        })?;
+                        self.instantiate(graph, &dependency_source, dependency_url, loader)?;
+                    } else {
+                        self.instantiate_synthetic(graph, bytes, dependency_url, &kind)?;
+                    }
+                }
+                dep
+            };
             if let Some(record) = graph.records.get_mut(&key) {
                 record.dependencies.push((
                     specifier.to_string(),
                     kind.clone(),
                     deferred,
-                    dependency.clone(),
+                    dependency,
                 ));
-            }
-            if !graph.records.contains_key(&dependency)
-                && !self.module_cache.contains_key(&dependency)
-            {
-                if matches!(kind, ast::ImportKind::Script) {
-                    let dependency_source = String::from_utf8(bytes).map_err(|_| {
-                        runtime_error(format!("module {} is not UTF-8", dependency_url.path()))
-                    })?;
-                    self.instantiate(graph, &dependency_source, dependency_url, loader)?;
-                } else {
-                    self.instantiate_synthetic(graph, bytes, dependency_url, &kind)?;
-                }
             }
         }
         Ok(())

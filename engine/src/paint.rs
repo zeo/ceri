@@ -12140,21 +12140,48 @@ fn paint_text_shadow(
         width: run.width + reach * 2.0,
         height: run.font_size * 1.5 + reach * 2.0,
     };
-    // the blur reads past the clip, so the layer holds the whole shadow
-    let (Some(whole), Some(bounds)) = (
-        DeviceBounds::of(canvas, area, None),
-        DeviceBounds::of(canvas, area, clip),
-    ) else {
+    // the blur reads past the clip, so the layer holds the shadow up to reach past the painted
+    // bounds even across the canvas edge
+    let Some(bounds) = DeviceBounds::of(canvas, area, clip) else {
         return;
     };
-    // three box blurs approach a gaussian with the blur radius as twice its deviation
     let radius = ((shadow.blur / 2.0) * canvas.scale).round().max(1.0) as usize;
-    let width = whole.right - whole.left;
-    let height = whole.bottom - whole.top;
+    let margin = reach + 2.0;
+    let bounds_area = Rect {
+        x: canvas.shift.0 + bounds.left as f32 / canvas.scale - margin,
+        y: canvas.shift.1 + bounds.top as f32 / canvas.scale - margin,
+        width: (bounds.right - bounds.left) as f32 / canvas.scale + margin * 2.0,
+        height: (bounds.bottom - bounds.top) as f32 / canvas.scale + margin * 2.0,
+    };
+    let Some(clamped_area) = intersect_clip(Some(bounds_area), area) else {
+        return;
+    };
+    let left = ((clamped_area.x - canvas.shift.0) * canvas.scale).floor() as i32;
+    let top = ((clamped_area.y - canvas.shift.1) * canvas.scale).floor() as i32;
+    let right = ((clamped_area.right() - canvas.shift.0) * canvas.scale).ceil() as i32;
+    let bottom = ((clamped_area.bottom() - canvas.shift.1) * canvas.scale).ceil() as i32;
+    if right <= left || bottom <= top {
+        return;
+    }
+    let width = (right - left) as u32;
+    let height = (bottom - top) as u32;
     let layer_shift = (
-        canvas.shift.0 + whole.left as f32 / canvas.scale,
-        canvas.shift.1 + whole.top as f32 / canvas.scale,
+        canvas.shift.0 + left as f32 / canvas.scale,
+        canvas.shift.1 + top as f32 / canvas.scale,
     );
+    let make_layer = || Canvas {
+        width,
+        height,
+        scale: canvas.scale,
+        background: Color::transparent(),
+        opaque: false,
+        pixels: take_layer_buffer(width as usize * height as usize * 4),
+        shift: layer_shift,
+        nudge: canvas.nudge,
+        masks: Vec::new(),
+        revision: Revision::default(),
+        planes: None,
+    };
     let fonts = crate::font::active_fonts();
     let cacheable = !run.decoration.has_lines()
         && !fonts.is_builtin()
@@ -12192,7 +12219,7 @@ fn paint_text_shadow(
             canvas.composite_pixels(&cached, width, height, layer_shift, bounds, 1.0);
             return;
         }
-        let mut layer = canvas.layer(whole);
+        let mut layer = make_layer();
         paint_outline_text_colored(&mut layer, run, color, None, at, &fonts, true, 0.0);
         box_blur_passes(&mut layer, radius, 3);
         let cached: Rc<[u8]> = Rc::from(layer.pixels.as_slice());
@@ -12215,7 +12242,7 @@ fn paint_text_shadow(
         canvas.composite(layer, bounds, 1.0);
         return;
     }
-    let mut layer = canvas.layer(whole);
+    let mut layer = make_layer();
     paint_glyphs_colored(&mut layer, run, color, None, at, true);
     if run.decoration.has_lines() {
         paint_decoration_lines_colored(&mut layer, run, color, None, at);

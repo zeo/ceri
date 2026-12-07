@@ -2692,7 +2692,8 @@ impl AppWindow {
                 | EngineWorkerEvent::NavigationChanged { .. }
                 | EngineWorkerEvent::Console { .. }
                 | EngineWorkerEvent::Metrics { .. }
-                | EngineWorkerEvent::DomTree { .. } => {}
+                | EngineWorkerEvent::DomTree { .. }
+                | EngineWorkerEvent::Pdf { .. } => {}
             }
         }
         if request_redraw {
