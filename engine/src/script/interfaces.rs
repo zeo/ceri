@@ -769,6 +769,7 @@ static INTERFACES: &[Interface] = &[
             ("href", Url("href")),
             ("target", Attr("target")),
             ("rel", Attr("rel")),
+            ("relList", ReadOnly),
             ("download", Attr("download")),
             ("origin", ReadOnly),
             ("protocol", ReadWrite),
@@ -883,7 +884,7 @@ static INTERFACES: &[Interface] = &[
     Interface {
         name: "HTMLLinkElement",
         parent: "HTMLElement",
-        members: &[("href", Url("href")), ("rel", Attr("rel"))],
+        members: &[("href", Url("href")), ("rel", Attr("rel")), ("relList", ReadOnly)],
     },
     Interface {
         name: "HTMLStyleElement",

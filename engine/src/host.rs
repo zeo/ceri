@@ -1412,20 +1412,28 @@ fn run_live_engine_worker(
             }
             other => other,
         };
-        let raw_elapsed = last_tick.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
-        let max_step = if last_frame.is_none() { 50 } else { 1000 };
-        let elapsed = raw_elapsed.min(max_step);
-        if raw_elapsed > max_step {
-            last_tick = Instant::now();
+        let skip_first_frame_tick = last_frame.is_none()
+            && command
+                .as_ref()
+                .is_some_and(|cmd| !matches!(cmd, EngineWorkerCommand::Input { .. }));
+        if !skip_first_frame_tick {
+            let raw_elapsed = last_tick.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+            let max_step = if last_frame.is_none() { 50 } else { 1000 };
+            let elapsed = raw_elapsed.min(max_step);
+            if raw_elapsed > max_step {
+                last_tick = Instant::now();
+            } else {
+                last_tick += Duration::from_millis(elapsed);
+            }
+            // the clock starts with the first page
+            if host.browser.current_url().is_some()
+                && let Err(error) = host.input(InputEvent::AdvanceTime(elapsed))
+            {
+                send(EngineWorkerEvent::Failed(error));
+                break;
+            }
         } else {
-            last_tick += Duration::from_millis(elapsed);
-        }
-        // the clock starts with the first page
-        if host.browser.current_url().is_some()
-            && let Err(error) = host.input(InputEvent::AdvanceTime(elapsed))
-        {
-            send(EngineWorkerEvent::Failed(error));
-            break;
+            last_tick = Instant::now();
         }
         let slot_open = last_frame.is_none_or(|at| at.elapsed() >= frame);
         let command = match command {
@@ -1495,6 +1503,9 @@ fn run_live_engine_worker(
             if let EngineWorkerEvent::Frame { result, .. } = &event {
                 announced = false;
                 if matches!(result, Ok(Some(_))) {
+                    if last_frame.is_none() {
+                        last_tick = Instant::now();
+                    }
                     last_frame = Some(started);
                     reserved = true;
                 }
@@ -6652,6 +6663,67 @@ mod tests {
         let node_json: serde_json::Value =
             serde_json::from_str(&got.expect("NodeInspected")).expect("json");
         assert_eq!(node_json["tag"].as_str(), Some("p"));
+        worker.shutdown();
+    }
+
+    #[test]
+    fn live_worker_delivers_first_frame_before_zero_delay_timer() {
+        let mut worker = EngineWorker::spawn_live(
+            Size {
+                width: 240.0,
+                height: 160.0,
+            },
+            || {
+                let mut res = ResourceBundle::default();
+                res.insert(
+                    "/",
+                    "text/html",
+                    "<html><body><p id='p'>initial</p><script>setTimeout(() => { document.getElementById('p').textContent = 'updated'; }, 0);</script></body></html>",
+                )
+                .expect("insert");
+                Ok(Browser::new(res))
+            },
+            Arc::new(|| {}),
+        )
+        .expect("spawn_live");
+        worker.navigate("https://app.ceri.invalid/").expect("nav");
+        let mut got_first_frame = false;
+        let mut saw_updated = false;
+        for _ in 0..200 {
+            for ev in worker.poll() {
+                match ev {
+                    EngineWorkerEvent::Navigated { .. } => {
+                        let _ = worker.render();
+                    }
+                    EngineWorkerEvent::Invalidated => {
+                        let _ = worker.render();
+                    }
+                    EngineWorkerEvent::Frame {
+                        result: Ok(Some(_)),
+                        ..
+                    } => {
+                        if !got_first_frame {
+                            got_first_frame = true;
+                            let _ = worker.evaluate(
+                                "document.getElementById('p').textContent".to_string(),
+                            );
+                        }
+                    }
+                    EngineWorkerEvent::Evaluated {
+                        result: Ok(text), ..
+                    } if text == "updated" => {
+                        saw_updated = true;
+                    }
+                    _ => {}
+                }
+            }
+            if got_first_frame && saw_updated {
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(got_first_frame, "first frame must render without stalling");
+        assert!(saw_updated, "zero-delay timer should still fire after first frame");
         worker.shutdown();
     }
 }

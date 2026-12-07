@@ -668,6 +668,9 @@ impl ScriptRuntime {
             Value::ClassList(handle) => {
                 Ok(self.element_attribute(&handle, "class").unwrap_or_default())
             }
+            Value::RelList(handle) => {
+                Ok(self.element_attribute(&handle, "rel").unwrap_or_default())
+            }
             other => {
                 let primitive = self.coerce_primitive(other, Hint::String)?;
                 self.coerce_string(primitive)
@@ -1173,6 +1176,8 @@ impl ScriptRuntime {
             },
             Value::Navigator => intrinsics.hosts["Navigator"].clone(),
             Value::History(_) => intrinsics.hosts["History"].clone(),
+            Value::Storage(_) => intrinsics.hosts["Storage"].clone(),
+            Value::ClassList(_) | Value::RelList(_) => intrinsics.hosts["DOMTokenList"].clone(),
             Value::AbortSignal(_) => intrinsics.dom.prototype("AbortSignal"),
             Value::FileList(_) => intrinsics.hosts["FileList"].clone(),
             Value::CanvasContext(_) => intrinsics.hosts["CanvasRenderingContext2D"].clone(),
@@ -3973,7 +3978,11 @@ impl ScriptRuntime {
             }
             Value::Undefined | Value::Null => Err(self.not_iterable(callsite, &value)),
             Value::ClassList(handle) => Ok(VmIterator::List {
-                values: self.class_tokens(handle),
+                values: self.token_list_values(handle, "class"),
+                index: 0,
+            }),
+            Value::RelList(handle) => Ok(VmIterator::List {
+                values: self.token_list_values(handle, "rel"),
                 index: 0,
             }),
             other => match host_iterable_values(other) {

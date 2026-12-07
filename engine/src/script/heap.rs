@@ -1686,6 +1686,7 @@ impl Tracer {
             | Value::Dataset(handle)
             | Value::Style(handle)
             | Value::ClassList(handle)
+            | Value::RelList(handle)
             | Value::AnimatedClass(handle) => self.trace_element(handle),
             Value::NodeList(list) => {
                 if self.visit_rc(list) {
@@ -1855,7 +1856,6 @@ impl Tracer {
             | Builtin::ResponseRedirectConstructor
             | Builtin::NumberIsFinite
             | Builtin::ArrayIsArray
-            | Builtin::ElementClassListSupports
             | Builtin::Fetch
             | Builtin::SubtleDigest
             | Builtin::SubtleImportKey
@@ -1927,18 +1927,19 @@ impl Tracer {
             | Builtin::ElementGetAttribute(h)
             | Builtin::ElementQuerySelector(h)
             | Builtin::ElementQuerySelectorAll(h)
-            | Builtin::ElementClassListAdd(h)
-            | Builtin::ElementClassListRemove(h)
-            | Builtin::ElementClassListContains(h)
-            | Builtin::ElementClassListToggle(h)
-            | Builtin::ElementClassListItem(h)
-            | Builtin::ElementClassListReplace(h)
-            | Builtin::ElementClassListToString(h)
-            | Builtin::ElementClassListForEach(h)
+            | Builtin::TokenListAdd(h, _)
+            | Builtin::TokenListRemove(h, _)
+            | Builtin::TokenListContains(h, _)
+            | Builtin::TokenListToggle(h, _)
+            | Builtin::TokenListItem(h, _)
+            | Builtin::TokenListReplace(h, _)
+            | Builtin::TokenListSupports(h, _)
+            | Builtin::TokenListToString(h, _)
+            | Builtin::TokenListForEach(h, _)
             | Builtin::StyleGetPropertyValue(h)
             | Builtin::StyleSetProperty(h)
             | Builtin::StyleRemoveProperty(h) => self.trace_element(h),
-            Builtin::ElementClassListWalk(boxed) => self.trace_element(&boxed.0),
+            Builtin::TokenListWalk(boxed) => self.trace_element(&boxed.0),
             Builtin::NodeListItem(list)
             | Builtin::NodeListForEach(list)
             | Builtin::NodeListKeys(list)

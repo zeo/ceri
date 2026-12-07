@@ -44,12 +44,13 @@ pub(super) fn key_id(value: &Value) -> KeyId {
         Value::Symbol(key) => KeyId::Symbol(key.to_string()),
         Value::BigInt(value) => KeyId::BigInt(value.clone()),
         Value::Binding(cell) | Value::ConstBinding(cell) => key_id(&cell.borrow()),
-        // a node and its style, dataset and class list views share one handle
+        // a node and its style, dataset and token list views share one handle
         Value::Element(handle) => KeyId::Node(Rc::as_ptr(handle) as usize, 0),
         Value::Style(handle) => KeyId::Node(Rc::as_ptr(handle) as usize, 1),
         Value::Dataset(handle) => KeyId::Node(Rc::as_ptr(handle) as usize, 2),
         Value::ClassList(handle) => KeyId::Node(Rc::as_ptr(handle) as usize, 3),
         Value::AnimatedClass(handle) => KeyId::Node(Rc::as_ptr(handle) as usize, 4),
+        Value::RelList(handle) => KeyId::Node(Rc::as_ptr(handle) as usize, 5),
         Value::Object(handle) => KeyId::Object(handle.id()),
         Value::Array(handle) => KeyId::Array(handle.id()),
         other => KeyId::Address(value_address(other)),

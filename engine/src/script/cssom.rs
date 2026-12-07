@@ -375,15 +375,12 @@ impl ScriptRuntime {
     pub(super) fn style_sheet_of(&mut self, node: NodeId) -> Value {
         let connected = {
             let document = self.document.borrow();
+            let root = document.tree_root(node);
             document
                 .element(node)
                 .is_some_and(|element| element.name == "style")
-                && matches!(
-                    document.kind(document.tree_root(node)),
-                    Some(crate::dom::NodeKind::Document | crate::dom::NodeKind::Fragment)
-                )
-                && (document.tree_root(node) == document.root()
-                    || document.shadow_host(document.tree_root(node)).is_some())
+                && (matches!(document.kind(root), Some(crate::dom::NodeKind::Document))
+                    || document.shadow_host(root).is_some())
         };
         if !connected {
             return Value::Null;
@@ -832,6 +829,40 @@ mod tests {
         );
         assert!(
             matches!(&sheets[1], crate::dom::StylesheetSource::Cssom(text) if text == ".a { color: blue }")
+        );
+    }
+
+    #[test]
+    fn detached_html_document_style_element_has_live_sheet() {
+        let document = Rc::new(RefCell::new(
+            Document::parse_markup("<p id='out'></p>").expect("markup parses"),
+        ));
+        let mut runtime = ScriptRuntime::with_resources(
+            document.clone(),
+            ResourceBundle::default(),
+            AppUrl::parse("https://app.ceri.invalid/").expect("base URL"),
+        );
+        runtime
+            .execute(
+                r#"
+                const doc = document.implementation.createHTMLDocument("");
+                const style = doc.createElement("style");
+                doc.head.appendChild(style);
+                const sheet = style.sheet;
+                const idx = sheet.insertRule(".detached { color: red }", 0);
+                document.getElementById("out").textContent = [
+                    sheet !== null,
+                    sheet instanceof CSSStyleSheet,
+                    idx,
+                    sheet.cssRules.length,
+                ].join("|");
+                "#,
+            )
+            .expect("createHTMLDocument style.sheet should succeed");
+        let out = document.borrow().find_element_by_id("out").unwrap();
+        assert_eq!(
+            document.borrow().element_text_content(out).as_deref(),
+            Some("true|true|0|1")
         );
     }
 }

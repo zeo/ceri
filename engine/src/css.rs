@@ -23148,7 +23148,7 @@ fn parse_line_height(value: &str) -> Option<(Length, bool)> {
     if value.eq_ignore_ascii_case("normal") {
         return Some((Length::Auto, false));
     }
-    if let Ok(multiplier) = value.parse::<f32>() {
+    if let Some(multiplier) = parse_registered_number(value) {
         return Some((Length::em(multiplier), false));
     }
     parse_length(value).map(|length| (length, true))
@@ -29413,5 +29413,24 @@ mod tests {
             sheet.generated_content_pair(&document, other, &state),
             [Some("\u{f15c}\u{f143}".to_string()), None]
         );
+    }
+
+    #[test]
+    fn line_height_evaluates_unitless_calc_as_em_multiplier() {
+        let stylesheet =
+            Stylesheet::parse("p { font-size: 18px; line-height: calc(1.75 / 1.125); }").unwrap();
+        let style = style_within(
+            &stylesheet,
+            &Element::new("p"),
+            &[],
+            16.0,
+            Color::BLACK,
+            FontWeight::NORMAL,
+        );
+        let resolved = style
+            .line_height
+            .resolve(0.0, style.font_size.resolve(0.0, 16.0).unwrap_or(16.0))
+            .expect("line-height resolves");
+        assert!((resolved - 28.0).abs() < 0.01, "got {resolved}");
     }
 }

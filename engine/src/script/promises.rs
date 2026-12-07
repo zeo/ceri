@@ -244,7 +244,11 @@ impl ScriptRuntime {
         self.promise_resolve_with(&constructor, value)
     }
 
-    fn invoke_then(&mut self, promise: Value, arguments: Vec<Value>) -> Result<Value, ScriptError> {
+    pub(super) fn invoke_then(
+        &mut self,
+        promise: Value,
+        arguments: Vec<Value>,
+    ) -> Result<Value, ScriptError> {
         let then = self.get_property(&promise, "then")?;
         self.call_function(then, promise, arguments)
     }

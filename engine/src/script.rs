@@ -641,6 +641,7 @@ enum Value {
     Error(ErrorHandle),
     Style(ElementHandle),
     ClassList(ElementHandle),
+    RelList(ElementHandle),
     // an svg element's className, which reads and writes its class through baseVal
     AnimatedClass(ElementHandle),
     Event(Rc<events::EventRecord>),
@@ -701,7 +702,7 @@ const VALUE_TAG_STRING: u8 = 8;
 const VALUE_TAG_ELEMENT: u8 = 9;
 const VALUE_TAG_BINDING: u8 = 12;
 const VALUE_TAG_CONST_BINDING: u8 = 13;
-const VALUE_TAG_COUNT: u8 = 68;
+const VALUE_TAG_COUNT: u8 = 69;
 
 #[derive(Clone, Debug, PartialEq)]
 enum CloneValue {
@@ -777,6 +778,28 @@ pub(super) enum HeadersMember {
     Entries,
     ForEach,
     Set,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TokenAttr {
+    Class,
+    Rel,
+}
+
+impl TokenAttr {
+    fn attr_name(self) -> &'static str {
+        match self {
+            Self::Class => "class",
+            Self::Rel => "rel",
+        }
+    }
+
+    fn list_value(self, handle: ElementHandle) -> Value {
+        match self {
+            Self::Class => Value::ClassList(handle),
+            Self::Rel => Value::RelList(handle),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -946,17 +969,17 @@ enum Builtin {
     ResponseRedirectConstructor,
     NumberIsFinite,
     ArrayIsArray,
-    ElementClassListAdd(ElementHandle),
-    ElementClassListRemove(ElementHandle),
-    ElementClassListContains(ElementHandle),
-    ElementClassListToggle(ElementHandle),
-    ElementClassListItem(ElementHandle),
-    ElementClassListReplace(ElementHandle),
-    ElementClassListSupports,
-    ElementClassListToString(ElementHandle),
-    ElementClassListForEach(ElementHandle),
+    TokenListAdd(ElementHandle, TokenAttr),
+    TokenListRemove(ElementHandle, TokenAttr),
+    TokenListContains(ElementHandle, TokenAttr),
+    TokenListToggle(ElementHandle, TokenAttr),
+    TokenListItem(ElementHandle, TokenAttr),
+    TokenListReplace(ElementHandle, TokenAttr),
+    TokenListSupports(ElementHandle, TokenAttr),
+    TokenListToString(ElementHandle, TokenAttr),
+    TokenListForEach(ElementHandle, TokenAttr),
     // an iterator over the tokens: their indexes, the tokens, or pairs of both
-    ElementClassListWalk(Box<(ElementHandle, &'static str)>),
+    TokenListWalk(Box<(ElementHandle, TokenAttr, &'static str)>),
     StyleGetPropertyValue(ElementHandle),
     StyleSetProperty(ElementHandle),
     StyleRemoveProperty(ElementHandle),
@@ -5978,6 +6001,9 @@ impl ScriptRuntime {
             "dataset" => Value::Dataset(handle.clone()),
             "style" => Value::Style(handle),
             "classList" => Value::ClassList(handle),
+            "relList" if is_named("link") || is_named("a") || is_named("area") => {
+                Value::RelList(handle)
+            }
             "querySelector" => bound(Builtin::ElementQuerySelector),
             "querySelectorAll" => bound(Builtin::ElementQuerySelectorAll),
             "click" => bound(Builtin::ElementClick),
@@ -6395,37 +6421,8 @@ impl ScriptRuntime {
                 ),
                 _ => Value::Undefined,
             }),
-            Value::ClassList(handle) => match property {
-                "add" => Ok(Value::builtin(Builtin::ElementClassListAdd(handle))),
-                "remove" => Ok(Value::builtin(Builtin::ElementClassListRemove(handle))),
-                "contains" => Ok(Value::builtin(Builtin::ElementClassListContains(handle))),
-                "toggle" => Ok(Value::builtin(Builtin::ElementClassListToggle(handle))),
-                "item" => Ok(Value::builtin(Builtin::ElementClassListItem(handle))),
-                "replace" => Ok(Value::builtin(Builtin::ElementClassListReplace(handle))),
-                "supports" => Ok(Value::builtin(Builtin::ElementClassListSupports)),
-                "toString" => Ok(Value::builtin(Builtin::ElementClassListToString(handle))),
-                "length" => Ok(Value::Number(self.class_tokens(&handle).len() as f64)),
-                "value" => Ok(Value::String(
-                    self.element_attribute(&handle, "class")
-                        .unwrap_or_default()
-                        .into(),
-                )),
-                "forEach" => Ok(Value::builtin(Builtin::ElementClassListForEach(handle))),
-                "keys" => Ok(Value::builtin(Builtin::ElementClassListWalk(Box::new((
-                    handle, "keys",
-                ))))),
-                "entries" => Ok(Value::builtin(Builtin::ElementClassListWalk(Box::new((
-                    handle, "entries",
-                ))))),
-                "values" | "@@iterator" => Ok(Value::builtin(Builtin::ElementClassListWalk(
-                    Box::new((handle, "values")),
-                ))),
-                _ => Ok(property
-                    .parse::<usize>()
-                    .ok()
-                    .and_then(|index| self.class_tokens(&handle).into_iter().nth(index))
-                    .unwrap_or(Value::Undefined)),
-            },
+            Value::ClassList(handle) => self.member_token_list(handle, TokenAttr::Class, property),
+            Value::RelList(handle) => self.member_token_list(handle, TokenAttr::Rel, property),
             Value::Location(url) => Self::member_location(&url, property),
             Value::History(history) => Self::member_history(&history, property),
             Value::Storage(storage) => match property {
@@ -6871,6 +6868,9 @@ impl ScriptRuntime {
             }
             Value::ClassList(handle) if property == "value" => {
                 self.set_element_attribute(&handle, "class", value_string)
+            }
+            Value::RelList(handle) if property == "value" => {
+                self.set_element_attribute(&handle, "rel", value_string)
             }
             Value::AnimatedClass(handle) if property == "baseVal" => {
                 self.set_element_attribute(&handle, "class", value_string)
@@ -9834,16 +9834,16 @@ impl ScriptRuntime {
             | Builtin::ElementQuerySelectorAll(_)
             | Builtin::IteratorNext(_)
             | Builtin::IteratorJoin(_)
-            | Builtin::ElementClassListAdd(_)
-            | Builtin::ElementClassListRemove(_)
-            | Builtin::ElementClassListContains(_)
-            | Builtin::ElementClassListToggle(_)
-            | Builtin::ElementClassListItem(_)
-            | Builtin::ElementClassListReplace(_)
-            | Builtin::ElementClassListForEach(_)
-            | Builtin::ElementClassListWalk(_)
-            | Builtin::ElementClassListSupports
-            | Builtin::ElementClassListToString(_)
+            | Builtin::TokenListAdd(_, _)
+            | Builtin::TokenListRemove(_, _)
+            | Builtin::TokenListContains(_, _)
+            | Builtin::TokenListToggle(_, _)
+            | Builtin::TokenListItem(_, _)
+            | Builtin::TokenListReplace(_, _)
+            | Builtin::TokenListForEach(_, _)
+            | Builtin::TokenListWalk(_)
+            | Builtin::TokenListSupports(_, _)
+            | Builtin::TokenListToString(_, _)
             | Builtin::StyleGetPropertyValue(_)
             | Builtin::StyleSetProperty(_)
             | Builtin::StyleRemoveProperty(_)) => {
@@ -12403,41 +12403,45 @@ impl ScriptRuntime {
                     .join(&separator);
                 Ok(Value::String(joined.into()))
             }
-            Builtin::ElementClassListAdd(handle) => {
+            Builtin::TokenListAdd(handle, kind) => {
                 for argument in arguments {
-                    let class = class_name(&argument)?;
-                    self.add_class(&handle, &class)?;
+                    let token = class_name(&argument)?;
+                    self.token_list_add(&handle, kind, &token)?;
                 }
                 Ok(Value::Undefined)
             }
-            Builtin::ElementClassListRemove(handle) => {
+            Builtin::TokenListRemove(handle, kind) => {
                 for argument in arguments {
-                    let class = class_name(&argument)?;
-                    self.remove_class(&handle, &class)?;
+                    let token = class_name(&argument)?;
+                    self.token_list_remove(&handle, kind, &token)?;
                 }
                 Ok(Value::Undefined)
             }
-            Builtin::ElementClassListContains(handle) => {
-                let class = first_class_name(&arguments)?;
-                Ok(Value::Bool(self.has_class(&handle, &class)?))
+            Builtin::TokenListContains(handle, kind) => {
+                let token = first_class_name(&arguments)?;
+                Ok(Value::Bool(self.token_list_contains(&handle, kind, &token)))
             }
-            Builtin::ElementClassListToggle(handle) => {
-                let class = first_class_name(&arguments)?;
+            Builtin::TokenListToggle(handle, kind) => {
+                let token = first_class_name(&arguments)?;
                 let force = arguments.get(1).map(Value::truthy);
-                Ok(Value::Bool(self.toggle_class(&handle, &class, force)?))
+                Ok(Value::Bool(self.token_list_toggle(&handle, kind, &token, force)?))
             }
-            Builtin::ElementClassListItem(handle) => {
+            Builtin::TokenListItem(handle, kind) => {
                 let index = arguments.first().map_or(Ok(0.0), Value::number)?;
                 Ok((index >= 0.0)
-                    .then(|| self.class_tokens(&handle).into_iter().nth(index as usize))
+                    .then(|| {
+                        self.token_list_values(&handle, kind.attr_name())
+                            .into_iter()
+                            .nth(index as usize)
+                    })
                     .flatten()
                     .unwrap_or(Value::Null))
             }
             // the new token takes the place of the old one, or goes if it is there already
-            Builtin::ElementClassListReplace(handle) => {
+            Builtin::TokenListReplace(handle, kind) => {
                 let old = first_class_name(&arguments)?;
                 let new = class_name(arguments.get(1).unwrap_or(&Value::Undefined))?;
-                let tokens = self.class_tokens(&handle);
+                let tokens = self.token_list_values(&handle, kind.attr_name());
                 let found = tokens
                     .iter()
                     .any(|token| token.string_value() == old);
@@ -12450,11 +12454,11 @@ impl ScriptRuntime {
                             names.push(name);
                         }
                     }
-                    self.set_element_attribute(&handle, "class", names.join(" "));
+                    self.set_element_attribute(&handle, kind.attr_name(), names.join(" "));
                 }
                 Ok(Value::Bool(found))
             }
-            Builtin::ElementClassListForEach(handle) => {
+            Builtin::TokenListForEach(handle, kind) => {
                 let callback = arguments.first().cloned().unwrap_or(Value::Undefined);
                 if !is_callable(&callback) {
                     return Err(self.type_error(
@@ -12462,38 +12466,55 @@ impl ScriptRuntime {
                     ));
                 }
                 let this = arguments.get(1).cloned().unwrap_or(Value::Undefined);
-                for (index, token) in self.class_tokens(&handle).into_iter().enumerate() {
+                for (index, token) in self
+                    .token_list_values(&handle, kind.attr_name())
+                    .into_iter()
+                    .enumerate()
+                {
                     self.call_function(
                         callback.clone(),
                         this.clone(),
                         vec![
                             token,
                             Value::Number(index as f64),
-                            Value::ClassList(handle.clone()),
+                            kind.list_value(handle.clone()),
                         ],
                     )?;
                 }
                 Ok(Value::Undefined)
             }
-            Builtin::ElementClassListWalk(walk) => {
-                let (handle, kind) = *walk;
+            Builtin::TokenListWalk(walk) => {
+                let (handle, kind, which) = *walk;
                 Ok(iterator_value(
-                self.class_tokens(&handle)
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, token)| match kind {
-                        "keys" => Value::Number(index as f64),
-                        "values" => token,
-                        _ => Self::new_array(vec![Value::Number(index as f64), token]),
-                    })
-                    .collect(),
-            ))
+                    self.token_list_values(&handle, kind.attr_name())
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, token)| match which {
+                            "keys" => Value::Number(index as f64),
+                            "values" => token,
+                            _ => Self::new_array(vec![Value::Number(index as f64), token]),
+                        })
+                        .collect(),
+                ))
             }
-            Builtin::ElementClassListSupports => Err(self.type_error(
+            Builtin::TokenListSupports(handle, TokenAttr::Rel) => {
+                let token = arguments
+                    .first()
+                    .map(Value::string_value)
+                    .unwrap_or_default();
+                let tag = self
+                    .document
+                    .borrow()
+                    .element(handle.id)
+                    .map(|element| element.name.clone())
+                    .unwrap_or_default();
+                Ok(Value::Bool(rel_list_supports(&tag, &token)))
+            }
+            Builtin::TokenListSupports(_, TokenAttr::Class) => Err(self.type_error(
                 "Failed to execute 'supports' on 'DOMTokenList': DOMTokenList has no supported tokens.",
             )),
-            Builtin::ElementClassListToString(handle) => Ok(Value::String(
-                self.element_attribute(&handle, "class")
+            Builtin::TokenListToString(handle, kind) => Ok(Value::String(
+                self.element_attribute(&handle, kind.attr_name())
                     .unwrap_or_default()
                     .into(),
             )),
@@ -13353,11 +13374,53 @@ impl ScriptRuntime {
             .is_some_and(|element| element.namespace == crate::dom::Namespace::Svg)
     }
 
-    // the element's class names in order, each once, as its token list holds them
-    fn class_tokens(&self, handle: &ElementHandle) -> Vec<Value> {
-        let class = self.element_attribute(handle, "class").unwrap_or_default();
+    fn member_token_list(
+        &self,
+        handle: ElementHandle,
+        kind: TokenAttr,
+        property: &str,
+    ) -> Result<Value, ScriptError> {
+        let attr = kind.attr_name();
+        match property {
+            "add" => Ok(Value::builtin(Builtin::TokenListAdd(handle, kind))),
+            "remove" => Ok(Value::builtin(Builtin::TokenListRemove(handle, kind))),
+            "contains" => Ok(Value::builtin(Builtin::TokenListContains(handle, kind))),
+            "toggle" => Ok(Value::builtin(Builtin::TokenListToggle(handle, kind))),
+            "item" => Ok(Value::builtin(Builtin::TokenListItem(handle, kind))),
+            "replace" => Ok(Value::builtin(Builtin::TokenListReplace(handle, kind))),
+            "supports" => Ok(Value::builtin(Builtin::TokenListSupports(handle, kind))),
+            "toString" => Ok(Value::builtin(Builtin::TokenListToString(handle, kind))),
+            "length" => Ok(Value::Number(
+                self.token_list_values(&handle, attr).len() as f64,
+            )),
+            "value" => Ok(Value::String(
+                self.element_attribute(&handle, attr)
+                    .unwrap_or_default()
+                    .into(),
+            )),
+            "forEach" => Ok(Value::builtin(Builtin::TokenListForEach(handle, kind))),
+            "keys" => Ok(Value::builtin(Builtin::TokenListWalk(Box::new((
+                handle, kind, "keys",
+            ))))),
+            "entries" => Ok(Value::builtin(Builtin::TokenListWalk(Box::new((
+                handle, kind, "entries",
+            ))))),
+            "values" | "@@iterator" => Ok(Value::builtin(Builtin::TokenListWalk(Box::new((
+                handle, kind, "values",
+            ))))),
+            _ => Ok(property
+                .parse::<usize>()
+                .ok()
+                .and_then(|index| self.token_list_values(&handle, attr).into_iter().nth(index))
+                .unwrap_or(Value::Undefined)),
+        }
+    }
+
+    // the element's unique tokens in order for a whitespace-delimited attribute
+    fn token_list_values(&self, handle: &ElementHandle, attr: &str) -> Vec<Value> {
+        let raw = self.element_attribute(handle, attr).unwrap_or_default();
         let mut names: Vec<&str> = Vec::new();
-        for name in class.split_ascii_whitespace() {
+        for name in raw.split_ascii_whitespace() {
             if !names.contains(&name) {
                 names.push(name);
             }
@@ -13368,36 +13431,128 @@ impl ScriptRuntime {
             .collect()
     }
 
-    fn has_class(&self, handle: &ElementHandle, class: &str) -> Result<bool, ScriptError> {
-        Ok(self.document.borrow().has_class(handle.id, class))
+    fn token_list_contains(&self, handle: &ElementHandle, kind: TokenAttr, token: &str) -> bool {
+        match kind {
+            TokenAttr::Class => self.document.borrow().has_class(handle.id, token),
+            TokenAttr::Rel => self
+                .element_attribute(handle, "rel")
+                .is_some_and(|raw| raw.split_ascii_whitespace().any(|t| t == token)),
+        }
     }
 
-    fn add_class(&mut self, handle: &ElementHandle, class: &str) -> Result<(), ScriptError> {
-        self.document
-            .borrow_mut()
-            .edit_element(handle.id, "class", |element| element.add_class(class));
-        Ok(())
-    }
-
-    fn remove_class(&mut self, handle: &ElementHandle, class: &str) -> Result<(), ScriptError> {
-        self.document
-            .borrow_mut()
-            .edit_element(handle.id, "class", |element| element.remove_class(class));
-        Ok(())
-    }
-
-    fn toggle_class(
+    fn token_list_add(
         &mut self,
         handle: &ElementHandle,
-        class: &str,
+        kind: TokenAttr,
+        token: &str,
+    ) -> Result<(), ScriptError> {
+        match kind {
+            TokenAttr::Class => {
+                self.document
+                    .borrow_mut()
+                    .edit_element(handle.id, "class", |element| element.add_class(token));
+            }
+            TokenAttr::Rel => {
+                let raw = self.element_attribute(handle, "rel").unwrap_or_default();
+                let mut names: Vec<&str> = raw.split_ascii_whitespace().collect();
+                if !names.contains(&token) {
+                    names.push(token);
+                    self.set_element_attribute(handle, "rel", names.join(" "));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn token_list_remove(
+        &mut self,
+        handle: &ElementHandle,
+        kind: TokenAttr,
+        token: &str,
+    ) -> Result<(), ScriptError> {
+        match kind {
+            TokenAttr::Class => {
+                self.document
+                    .borrow_mut()
+                    .edit_element(handle.id, "class", |element| element.remove_class(token));
+            }
+            TokenAttr::Rel => {
+                let raw = self.element_attribute(handle, "rel").unwrap_or_default();
+                let next: Vec<&str> = raw
+                    .split_ascii_whitespace()
+                    .filter(|t| *t != token)
+                    .collect();
+                self.set_element_attribute(handle, "rel", next.join(" "));
+            }
+        }
+        Ok(())
+    }
+
+    fn token_list_toggle(
+        &mut self,
+        handle: &ElementHandle,
+        kind: TokenAttr,
+        token: &str,
         force: Option<bool>,
     ) -> Result<bool, ScriptError> {
-        self.document
-            .borrow_mut()
-            .edit_element(handle.id, "class", |element| {
-                element.toggle_class(class, force)
-            })
-            .ok_or_else(|| runtime_error("classList requires an element"))
+        match kind {
+            TokenAttr::Class => self
+                .document
+                .borrow_mut()
+                .edit_element(handle.id, "class", |element| {
+                    element.toggle_class(token, force)
+                })
+                .ok_or_else(|| runtime_error("classList requires an element")),
+            TokenAttr::Rel => {
+                let present = self.token_list_contains(handle, kind, token);
+                let want = force.unwrap_or(!present);
+                if want {
+                    self.token_list_add(handle, kind, token)?;
+                } else {
+                    self.token_list_remove(handle, kind, token)?;
+                }
+                Ok(want)
+            }
+        }
+    }
+}
+
+// html spec relList supported token checks per element type
+fn rel_list_supports(tag: &str, token: &str) -> bool {
+    let lower = token.to_ascii_lowercase();
+    match tag {
+        "link" => matches!(
+            lower.as_str(),
+            "stylesheet"
+                | "icon"
+                | "shortcut"
+                | "preload"
+                | "prefetch"
+                | "modulepreload"
+                | "preconnect"
+                | "dns-prefetch"
+                | "canonical"
+                | "alternate"
+                | "manifest"
+                | "mask-icon"
+                | "apple-touch-icon"
+        ),
+        "a" | "area" => matches!(
+            lower.as_str(),
+            "noopener"
+                | "noreferrer"
+                | "opener"
+                | "nofollow"
+                | "external"
+                | "bookmark"
+                | "help"
+                | "license"
+                | "next"
+                | "prev"
+                | "search"
+                | "tag"
+        ),
+        _ => false,
     }
 }
 
@@ -14527,6 +14682,7 @@ impl Value {
             Self::Error(error) => Self::Error(error.clone()),
             Self::Style(style) => Self::Style(style.clone()),
             Self::ClassList(list) => Self::ClassList(list.clone()),
+            Self::RelList(list) => Self::RelList(list.clone()),
             Self::AnimatedClass(class) => Self::AnimatedClass(class.clone()),
             Self::Event(event) => Self::Event(event.clone()),
             Self::Response(response) => Self::Response(response.clone()),
@@ -14677,6 +14833,7 @@ impl Value {
             Self::Error(error) => format!("{}: {}", error.name, error.message),
             Self::Style(_) => "[style]".to_string(),
             Self::ClassList(_) => "[classList]".to_string(),
+            Self::RelList(_) => "[object DOMTokenList]".to_string(),
             Self::AnimatedClass(_) => "[object SVGAnimatedString]".to_string(),
             Self::Event(_) => "[event]".to_string(),
             Self::Request(_) => "[object Request]".to_string(),
@@ -18579,6 +18736,7 @@ fn value_typeof(value: &Value) -> &'static str {
         | Value::Dataset(_)
         | Value::Style(_)
         | Value::ClassList(_)
+        | Value::RelList(_)
         | Value::AnimatedClass(_)
         | Value::Event(_)
         | Value::Request(_)
@@ -19293,6 +19451,7 @@ fn values_equal_slow(left: &Value, right: &Value) -> bool {
         (Value::ArrayIter(left), Value::ArrayIter(right)) => left == right,
         (Value::Dataset(left), Value::Dataset(right))
         | (Value::ClassList(left), Value::ClassList(right))
+        | (Value::RelList(left), Value::RelList(right))
         | (Value::AnimatedClass(left), Value::AnimatedClass(right)) => Rc::ptr_eq(left, right),
         (Value::Event(left), Value::Event(right)) => Rc::ptr_eq(left, right),
         (Value::FormData(left), Value::FormData(right)) => Rc::ptr_eq(left, right),
@@ -29410,6 +29569,56 @@ mod tests {
         assert_eq!(
             doc.borrow().element_text_content(out).as_deref(),
             Some("POST:1")
+        );
+    }
+
+    #[test]
+    fn wave9_storage_global_rel_list_and_wasm_streaming() {
+        let doc = document("<link id='l' rel='prefetch preload'><a id='a' rel='noopener'></a><div id='d' class='x'></div><p id='out'></p>");
+        let mut runtime = ScriptRuntime::with_resources(
+            doc.clone(),
+            ResourceBundle::default(),
+            AppUrl::parse("https://app.ceri.invalid/").expect("base URL"),
+        );
+        runtime
+            .execute(
+                r#"
+                const link = document.getElementById("l");
+                const anchor = document.getElementById("a");
+                const div = document.getElementById("d");
+                let classSupportsErr = "";
+                try { div.classList.supports("x"); } catch (e) { classSupportsErr = e.name; }
+                const wasmBytes = new Uint8Array([
+                    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+                    0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f,
+                    0x03, 0x02, 0x01, 0x00,
+                    0x07, 0x05, 0x01, 0x01, 0x66, 0x00, 0x00,
+                    0x0a, 0x06, 0x01, 0x04, 0x00, 0x41, 0x07, 0x0b,
+                ]);
+                const p1 = WebAssembly.compileStreaming(new Response(wasmBytes, { status: 200 }));
+                const p2 = WebAssembly.instantiateStreaming(Promise.resolve(new Response(wasmBytes, { status: 200 })));
+                Promise.all([p1, p2]).then(([mod, res]) => {
+                    document.getElementById("out").textContent = [
+                        typeof Storage,
+                        localStorage instanceof Storage,
+                        link.relList instanceof DOMTokenList,
+                        link.relList.contains("prefetch"),
+                        link.relList.supports("prefetch"),
+                        link.relList.supports("bogus"),
+                        anchor.relList.supports("noopener"),
+                        classSupportsErr,
+                        mod instanceof WebAssembly.Module,
+                        res.instance.exports.f(),
+                    ].join("|");
+                });
+                "#,
+            )
+            .expect("wave9 web globals script should run");
+        runtime.advance_time(10).expect("advance");
+        let out = doc.borrow().find_element_by_id("out").unwrap();
+        assert_eq!(
+            doc.borrow().element_text_content(out).as_deref(),
+            Some("function|true|true|true|true|false|true|TypeError|true|7")
         );
     }
 }

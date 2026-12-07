@@ -114,6 +114,13 @@ pub(super) enum WasmMember {
     Validate,
     Compile,
     Instantiate,
+    CompileStreaming,
+    InstantiateStreaming,
+    StreamingArrayBuffer,
+    StreamingFinish {
+        instantiate: bool,
+        import_obj: Rc<Value>,
+    },
     ModuleConstructor,
     ModuleExports,
     ModuleImports,
@@ -148,11 +155,16 @@ impl WasmMember {
     }
 
     pub(super) fn trace(&self, tracer: &mut super::heap::Tracer) {
-        if let Self::Function(func) = self
-            && tracer.visit_rc(func)
-            && let Some(instance) = &func.instance
-        {
-            instance.trace(tracer);
+        match self {
+            Self::Function(func) if tracer.visit_rc(func) => {
+                if let Some(instance) = &func.instance {
+                    instance.trace(tracer);
+                }
+            }
+            Self::StreamingFinish { import_obj, .. } if tracer.visit_rc(import_obj) => {
+                tracer.trace_value(import_obj);
+            }
+            _ => {}
         }
     }
 }
@@ -509,6 +521,8 @@ pub(super) fn create(
     add_ns_fn("validate", WasmMember::Validate, 1);
     add_ns_fn("compile", WasmMember::Compile, 1);
     add_ns_fn("instantiate", WasmMember::Instantiate, 1);
+    add_ns_fn("compileStreaming", WasmMember::CompileStreaming, 1);
+    add_ns_fn("instantiateStreaming", WasmMember::InstantiateStreaming, 1);
 
     let abstract_module_source_proto = plain(object_prototype);
     let abstract_module_source = build.constructor(
@@ -2336,6 +2350,51 @@ impl ScriptRuntime {
                         self.rejected_promise_value(reason)
                     }
                 }))
+            }
+            M::CompileStreaming | M::InstantiateStreaming => {
+                let instantiate = matches!(member, M::InstantiateStreaming);
+                let source = arguments.first().cloned().unwrap_or(Value::Undefined);
+                let import_obj = Rc::new(arguments.get(1).cloned().unwrap_or(Value::Undefined));
+                let resolved = self.promise_resolve_intrinsic(source)?;
+                let read_step = self.native_function(Native::Wasm(M::StreamingArrayBuffer), "", 1);
+                let finish_step = self.native_function(
+                    Native::Wasm(M::StreamingFinish {
+                        instantiate,
+                        import_obj,
+                    }),
+                    "",
+                    1,
+                );
+                let buf_promise = self.invoke_then(resolved, vec![read_step])?;
+                self.invoke_then(buf_promise, vec![finish_step])
+            }
+            M::StreamingArrayBuffer => {
+                let response = arguments.first().cloned().unwrap_or(Value::Undefined);
+                let Value::Response(resp_data) = response.resolve() else {
+                    return Err(self.type_error(
+                        "Failed to execute streaming WebAssembly: argument 1 must be a Response or Promise resolving to a Response",
+                    ));
+                };
+                let ok = resp_data.status >= 200 && resp_data.status < 300;
+                if !ok {
+                    return Err(
+                        self.type_error("WebAssembly streaming response has unsuccessful HTTP status")
+                    );
+                }
+                let ab = self.get_property(&response, "arrayBuffer")?;
+                self.call_function(ab, response, Vec::new())
+            }
+            M::StreamingFinish {
+                instantiate,
+                import_obj,
+            } => {
+                let bytes_val = arguments.first().cloned().unwrap_or(Value::Undefined);
+                let target = if *instantiate {
+                    M::Instantiate
+                } else {
+                    M::Compile
+                };
+                self.call_wasm(&target, Value::Undefined, vec![bytes_val, (**import_obj).clone()])
             }
             M::ModuleExports | M::ModuleImports | M::ModuleCustomSections => {
                 self.call_wasm_module_static(member, arguments)

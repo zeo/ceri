@@ -15041,6 +15041,8 @@ A</div>
             "https://svelte.dev/",
             "https://htmx.org/",
             "https://vite.dev/",
+            "https://astro.build/",
+            "https://www.solidjs.com/",
         ] {
             if let Some(ref f) = only
                 && !f.split(',').any(|part| target.contains(part))
