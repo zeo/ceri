@@ -1,7 +1,8 @@
 use crate::border::BorderStyle;
 use crate::css::{
     BackgroundLayer, BackgroundSize, BlendMode, Color, Gradient, GradientKind, GradientStop,
-    LayerImage, ObjectFit, Overflow, Position, PseudoElement, Radial, RadialSize, Style,
+    LayerImage, MaskBox, MaskMode, ObjectFit, Overflow, Position, PseudoElement, Radial,
+    RadialSize, Style,
 };
 use crate::image::Image;
 use crate::layout::{
@@ -248,17 +249,30 @@ impl Canvas {
     }
 
     pub fn non_background_pixels(&self) -> usize {
-        let background = [
+        let rgb_mask = u32::from_ne_bytes([0xFF, 0xFF, 0xFF, 0x00]);
+        let bg = u32::from_ne_bytes([
             self.background.red,
             self.background.green,
             self.background.blue,
-        ];
-        self.pixels
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .filter(|pixel| pixel[..3] != background)
-            .count()
+            0,
+        ]);
+        let pixels = self.pixels.as_chunks::<4>().0;
+        let mut count = 0usize;
+        let (chunks, rem) = pixels.as_chunks::<8>();
+        for chunk in chunks {
+            count += usize::from((u32::from_ne_bytes(chunk[0]) & rgb_mask) != bg)
+                + usize::from((u32::from_ne_bytes(chunk[1]) & rgb_mask) != bg)
+                + usize::from((u32::from_ne_bytes(chunk[2]) & rgb_mask) != bg)
+                + usize::from((u32::from_ne_bytes(chunk[3]) & rgb_mask) != bg)
+                + usize::from((u32::from_ne_bytes(chunk[4]) & rgb_mask) != bg)
+                + usize::from((u32::from_ne_bytes(chunk[5]) & rgb_mask) != bg)
+                + usize::from((u32::from_ne_bytes(chunk[6]) & rgb_mask) != bg)
+                + usize::from((u32::from_ne_bytes(chunk[7]) & rgb_mask) != bg);
+        }
+        for pixel in rem {
+            count += usize::from((u32::from_ne_bytes(*pixel) & rgb_mask) != bg);
+        }
+        count
     }
 
     pub fn write_ppm(&self, path: &Path) -> io::Result<()> {
@@ -306,29 +320,39 @@ impl Canvas {
     // stores them
     pub fn write_png(&self, path: &Path) -> io::Result<()> {
         let channels = if self.opaque { 3 } else { 4 };
-        let mut bytes = Vec::with_capacity(self.width as usize * channels * self.height as usize);
-        for row in 0..self.height as usize {
-            let start = row * self.bytes_per_row();
-            for pixel in self.pixels[start..start + self.width as usize * 4]
-                .as_chunks::<4>()
+        let pixel_count = self.width as usize * self.height as usize;
+        let mut bytes = vec![0u8; pixel_count * channels];
+        let src_pixels = &self.pixels[..pixel_count * 4];
+        if self.opaque {
+            for (dst, pixel) in bytes
+                .as_chunks_mut::<3>()
                 .0
-                .iter()
+                .iter_mut()
+                .zip(src_pixels.as_chunks::<4>().0.iter())
             {
-                if self.opaque {
-                    bytes.extend_from_slice(&pixel[..3]);
-                    continue;
-                }
+                *dst = [pixel[0], pixel[1], pixel[2]];
+            }
+        } else {
+            for (dst, pixel) in bytes
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(src_pixels.as_chunks::<4>().0.iter())
+            {
                 let alpha = u32::from(pixel[3]);
-                let straight = |value: u8| match alpha {
-                    0 => 0,
-                    _ => ((u32::from(value) * 255 + alpha / 2) / alpha).min(255) as u8,
-                };
-                bytes.extend_from_slice(&[
-                    straight(pixel[0]),
-                    straight(pixel[1]),
-                    straight(pixel[2]),
-                    pixel[3],
-                ]);
+                if alpha == 255 {
+                    *dst = *pixel;
+                } else if alpha == 0 {
+                    *dst = [0, 0, 0, 0];
+                } else {
+                    let half = alpha / 2;
+                    *dst = [
+                        ((u32::from(pixel[0]) * 255 + half) / alpha).min(255) as u8,
+                        ((u32::from(pixel[1]) * 255 + half) / alpha).min(255) as u8,
+                        ((u32::from(pixel[2]) * 255 + half) / alpha).min(255) as u8,
+                        pixel[3],
+                    ];
+                }
             }
         }
         std::fs::write(path, encode_png(self.width, self.height, channels, &bytes))
@@ -689,7 +713,7 @@ impl Canvas {
         clip: Option<crate::layout::Rect>,
     ) {
         let bounds = glyph_bounds(self.width, self.height, clip);
-        let tables = [color.red, color.green, color.blue].map(text_gamma);
+        let tables = [color.red, color.green, color.blue].map(text_gamma_mask);
         let no_masks = self.masks.is_empty();
         self.blend_subpixels_prepared(x, y, glyph, color, bounds, tables, no_masks);
     }
@@ -741,12 +765,9 @@ impl Canvas {
                         if (cr | cg | cb) == 0 {
                             continue;
                         }
-                        let f0 = i32::from(t0[usize::from(cr)] >> 3);
-                        let f1 = i32::from(t1[usize::from(cg)] >> 3);
-                        let f2 = i32::from(t2[usize::from(cb)] >> 3);
-                        let m0 = f0 + (f0 >> 4);
-                        let m1 = f1 + (f1 >> 4);
-                        let m2 = f2 + (f2 >> 4);
+                        let m0 = i32::from(t0[usize::from(cr)]);
+                        let m1 = i32::from(t1[usize::from(cg)]);
+                        let m2 = i32::from(t2[usize::from(cb)]);
                         if (m0 | m1 | m2) == 0 {
                             continue;
                         }
@@ -773,12 +794,9 @@ impl Canvas {
                         if (cr | cg | cb) == 0 {
                             continue;
                         }
-                        let f0 = i32::from(t0[usize::from(cr)] >> 3);
-                        let f1 = i32::from(t1[usize::from(cg)] >> 3);
-                        let f2 = i32::from(t2[usize::from(cb)] >> 3);
-                        let m0 = ((f0 + (f0 >> 4)) * alpha) >> 8;
-                        let m1 = ((f1 + (f1 >> 4)) * alpha) >> 8;
-                        let m2 = ((f2 + (f2 >> 4)) * alpha) >> 8;
+                        let m0 = (i32::from(t0[usize::from(cr)]) * alpha) >> 8;
+                        let m1 = (i32::from(t1[usize::from(cg)]) * alpha) >> 8;
+                        let m2 = (i32::from(t2[usize::from(cb)]) * alpha) >> 8;
                         if (m0 | m1 | m2) == 0 {
                             continue;
                         }
@@ -800,9 +818,7 @@ impl Canvas {
                 let pixel_x = (x + column as i32) as u32;
                 let at = (glyph_row + column) * 3;
                 let mut masks = [0, 1, 2].map(|channel| {
-                    let five =
-                        i32::from(tables[channel][usize::from(glyph.coverage[at + channel])] >> 3);
-                    five + (five >> 4)
+                    i32::from(tables[channel][usize::from(glyph.coverage[at + channel])])
                 });
                 if masks == [0; 3] {
                     continue;
@@ -3181,45 +3197,142 @@ impl Canvas {
         }
     }
 
-    // the mask layers paint like backgrounds placed from the border box, and their alpha
-    // becomes coverage for the whole subtree
-    fn push_image_mask(&mut self, layout_box: &LayoutBox, images: &[ImageLayer], rect: Rect) {
-        let mask = match DeviceBounds::of(self, rect, None) {
-            Some(bounds) => {
-                let outer = Shape::from_rect(rect, layout_box.radii);
-                let mut layer = self.layer(bounds);
-                paint_layers(
-                    &mut layer,
-                    &layout_box.masks,
-                    layout_box,
-                    images,
-                    outer,
-                    outer,
-                    1.0,
-                    None,
-                );
-                let alpha = layer
-                    .pixels
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|pixel| pixel[3])
-                    .collect();
-                recycle_layer(layer.pixels);
-                Mask::Alpha {
-                    left: bounds.left,
-                    top: bounds.top,
-                    width: bounds.right - bounds.left,
-                    alpha,
-                }
-            }
-            None => Mask::Alpha {
+    fn mask_bounds_rect(&self, layout_box: &LayoutBox, rect: Rect) -> Rect {
+        let expands = layout_box.masks.iter().any(|layer| {
+            layer.clip == MaskBox::NoClip || matches!(layer.image, LayerImage::SvgMaskScene(_))
+        });
+        if expands {
+            let offset = (rect.x - layout_box.rect.x, rect.y - layout_box.rect.y);
+            let subtree = subtree_bounds(layout_box, offset);
+            union_rect(rect, subtree)
+        } else {
+            rect
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn build_image_mask(
+        &self,
+        layout_box: &LayoutBox,
+        images: &[ImageLayer],
+        rect: Rect,
+        bounds_rect: Rect,
+    ) -> Mask {
+        let Some(bounds) = DeviceBounds::of(self, bounds_rect, None) else {
+            return Mask::Alpha {
                 left: 0,
                 top: 0,
                 width: 0,
                 alpha: Vec::new(),
-            },
+            };
         };
+        let bw = bounds.right - bounds.left;
+        let bh = bounds.bottom - bounds.top;
+        let count = bw as usize * bh as usize;
+        let mut acc = vec![0.0_f32; count];
+        let border = layout_box.border.widths;
+        let border_insets = [border.top, border.right, border.bottom, border.left];
+        let full_layout_rect = Rect {
+            x: self.shift.0 + bounds.left as f32 / self.scale,
+            y: self.shift.1 + bounds.top as f32 / self.scale,
+            width: bw as f32 / self.scale,
+            height: bh as f32 / self.scale,
+        };
+        for (rev_idx, layer) in layout_box.masks.iter().rev().enumerate() {
+            let content_insets = layer.mask_insets.as_deref().copied().unwrap_or([0.0; 4]);
+            let origin_rect = mask_origin_rect(rect, border_insets, content_insets, layer.origin);
+            let clip_shape = mask_clip_shape(
+                rect,
+                layout_box.radii,
+                border_insets,
+                content_insets,
+                layer.clip,
+                full_layout_rect,
+            );
+            let src = match &layer.image {
+                LayerImage::None | LayerImage::SvgMask(_) => vec![0.0_f32; count],
+                LayerImage::SvgMaskScene(scene) => {
+                    let img = crate::svg::rasterize_mask_scene(
+                        scene,
+                        origin_rect,
+                        (bounds.left, bounds.top, bw, bh),
+                        self.scale,
+                    );
+                    let use_alpha = match layer.mode {
+                        MaskMode::Alpha => true,
+                        MaskMode::Luminance => false,
+                        MaskMode::MatchSource => scene.alpha_mode,
+                    };
+                    img.pixels
+                        .iter()
+                        .map(|m| {
+                            if m.alpha == 0 {
+                                return 0.0;
+                            }
+                            let ma = f32::from(m.alpha) / 255.0;
+                            if use_alpha {
+                                ma
+                            } else {
+                                let lum = (0.2126 * f32::from(m.red)
+                                    + 0.7152 * f32::from(m.green)
+                                    + 0.0722 * f32::from(m.blue))
+                                    / 255.0;
+                                (lum * ma).clamp(0.0, 1.0)
+                            }
+                        })
+                        .collect()
+                }
+                LayerImage::Gradient(_) | LayerImage::Url(_) => {
+                    let mut scratch = self.layer(bounds);
+                    paint_single_mask_layer(
+                        &mut scratch,
+                        layer,
+                        layout_box,
+                        images,
+                        origin_rect,
+                        clip_shape,
+                        layout_box.font_size,
+                    );
+                    let use_luminance = layer.mode == MaskMode::Luminance;
+                    let cov = scratch
+                        .pixels
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|p| {
+                            if use_luminance {
+                                ((0.2126 * f32::from(p[0])
+                                    + 0.7152 * f32::from(p[1])
+                                    + 0.0722 * f32::from(p[2]))
+                                    / 255.0)
+                                    .clamp(0.0, 1.0)
+                            } else {
+                                f32::from(p[3]) / 255.0
+                            }
+                        })
+                        .collect();
+                    recycle_layer(scratch.pixels);
+                    cov
+                }
+            };
+            crate::svg::combine_mask_alpha(&mut acc, &src, rev_idx == 0, layer.composite);
+        }
+        let alpha = acc
+            .into_iter()
+            .map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
+            .collect();
+        Mask::Alpha {
+            left: bounds.left,
+            top: bounds.top,
+            width: bw,
+            alpha,
+        }
+    }
+
+    // the mask layers paint and composite according to css masking level 1
+    fn push_image_mask(&mut self, layout_box: &LayoutBox, images: &[ImageLayer], rect: Rect) {
+        let bounds_rect = self.mask_bounds_rect(layout_box, rect);
+        let mask = self.build_image_mask(layout_box, images, rect, bounds_rect);
         self.masks.push(mask);
     }
 
@@ -4431,8 +4544,9 @@ fn pack_two_pixels(pixel: [u8; 4]) -> u64 {
     p | (p << 32)
 }
 
-#[inline(always)]
-fn blend_step3_row(
+#[cfg_attr(debug_assertions, inline(never))]
+#[cfg_attr(not(debug_assertions), inline(always))]
+fn blend_const_step_row<const STEP: usize>(
     span: &mut [[u8; 4]],
     last_in: &mut u32,
     last_out: &mut [u8; 4],
@@ -4440,7 +4554,7 @@ fn blend_step3_row(
 ) {
     let mut cur_in = *last_in;
     let mut cur_out = *last_out;
-    let (chunks, rem) = span.as_chunks_mut::<3>();
+    let (chunks, rem) = span.as_chunks_mut::<STEP>();
     let (blocks, tail) = chunks.as_chunks_mut::<8>();
     for block in blocks {
         let p0 = u32::from_ne_bytes(block[0][0]);
@@ -4502,7 +4616,8 @@ fn blend_step3_row(
     *last_out = cur_out;
 }
 
-#[inline(always)]
+#[cfg_attr(debug_assertions, inline(never))]
+#[cfg_attr(not(debug_assertions), inline(always))]
 fn blend_strided_row(
     span: &mut [[u8; 4]],
     step: usize,
@@ -4579,7 +4694,8 @@ fn blend_strided_row(
 }
 
 // caches the previous unblended row so identical vertical spans copy the already-blended row via memcpy
-#[inline(always)]
+#[cfg_attr(debug_assertions, inline(never))]
+#[cfg_attr(not(debug_assertions), inline(always))]
 fn paint_rows_with_repeat(
     canvas: &mut Canvas,
     y_range: std::ops::Range<u32>,
@@ -4614,7 +4730,8 @@ fn paint_rows_with_repeat(
     let mut consecutive_misses = 0_u32;
     for pixel_y in y0 + 1..y_range.end {
         let row_base = pixel_y as usize * stride;
-        if canvas.pixels[row_base + byte_start..row_base + byte_end] == prev_src[..] {
+        let try_match = consecutive_misses < 4 || (pixel_y & 7) == 0;
+        if try_match && canvas.pixels[row_base + byte_start..row_base + byte_end] == prev_src[..] {
             consecutive_misses = 0;
             let prev_base = prev_blended_y as usize * stride;
             let (before, after) = canvas.pixels.split_at_mut(row_base);
@@ -4837,7 +4954,12 @@ impl DownColumns {
                                     last_x,
                                     stride,
                                     |span| {
-                                        blend_step3_row(span, &mut last_in, &mut last_out, lut_fn)
+                                        blend_const_step_row::<3>(
+                                            span,
+                                            &mut last_in,
+                                            &mut last_out,
+                                            lut_fn,
+                                        )
                                     },
                                 );
                             } else if step >= 8 {
@@ -4900,7 +5022,12 @@ impl DownColumns {
                                     last_x,
                                     stride,
                                     |span| {
-                                        blend_step3_row(span, &mut last_in, &mut last_out, lut_fn)
+                                        blend_const_step_row::<3>(
+                                            span,
+                                            &mut last_in,
+                                            &mut last_out,
+                                            lut_fn,
+                                        )
                                     },
                                 );
                             } else if step >= 8 {
@@ -5393,17 +5520,36 @@ fn text_run_ink(run: &TextRun, offset: (f32, f32)) -> Rect {
     };
     let stroke = run.decoration.stroke.width.max(0.0);
     // glyphs, accents and italic slants can slightly overhang their advance box
-    let h_pad = (run.font_size * 0.5).max(2.0) + stroke;
-    let v_top = (run.font_size * 0.4).max(2.0) + stroke;
+    let mut h_pad = (run.font_size * 0.5).max(2.0) + stroke;
+    let mut v_top = (run.font_size * 0.4).max(2.0) + stroke;
     let deco = if run.decoration.has_lines() {
-        run.decoration
-            .thickness
-            .unwrap_or((run.font_size / 14.0).max(1.0))
-            * 4.0
+        let l4 = run.decoration.l4_data();
+        let thick = match l4.thickness {
+            crate::css::DecorationThickness::Length(len) => len
+                .resolve(run.font_size, run.font_size)
+                .unwrap_or((run.font_size / 14.0).max(1.0))
+                .max(0.0),
+            _ => (run.font_size / 14.0).max(1.0),
+        };
+        let u_off = match l4.underline_offset {
+            crate::css::UnderlineOffset::Auto => (run.font_size * 0.1).max(1.0),
+            crate::css::UnderlineOffset::Length(len) => len
+                .resolve(run.font_size, run.font_size)
+                .unwrap_or(0.0)
+                .abs(),
+        };
+        thick * 4.0 + u_off
     } else {
         0.0
     };
-    let v_bot = stroke + deco;
+    let mut v_bot = stroke + deco;
+    if run.decoration.has_emphasis() {
+        let l4 = run.decoration.l4_data();
+        let em_pad = (run.font_size * 0.5).max(4.0) + l4.emphasis_clearance + 4.0;
+        h_pad += em_pad;
+        v_top += em_pad;
+        v_bot += em_pad;
+    }
     let mut bounds = Rect {
         x: base.x - h_pad,
         y: base.y - v_top,
@@ -6032,6 +6178,9 @@ impl Shape {
         };
         if along_x <= 0.0 || along_y <= 0.0 {
             return edge;
+        }
+        if radius_x == radius_y {
+            return (along_x * along_x + along_y * along_y).sqrt() - radius_x;
         }
         // the ellipse's implicit distance over its gradient approximates the true distance
         let (normal_x, normal_y) = (along_x / radius_x, along_y / radius_y);
@@ -8059,7 +8208,15 @@ fn node_area_clipped(
     clip: Rect,
     area: &mut Region,
 ) -> bool {
-    if nodes.contains(&layout_box.node) {
+    if nodes.is_empty() {
+        return true;
+    }
+    let matched = if nodes.len() == 1 {
+        layout_box.node == nodes[0]
+    } else {
+        nodes.contains(&layout_box.node)
+    };
+    if matched {
         let Some(box_ink) = ink(layout_box, ancestor_offset) else {
             return false;
         };
@@ -8083,9 +8240,16 @@ fn node_area_clipped(
             }
         }
     }
+    if layout_box.children.is_empty() {
+        return !(matched && layout_box.transform.is_some());
+    }
     if layout_box.transform.is_some() {
         // a transformed layer's ink is out of reach, so a redrawn image under it repaints all
-        return !has_node(layout_box, nodes);
+        return !(matched
+            || layout_box
+                .children
+                .iter()
+                .any(|child| has_node(child, nodes)));
     }
     let offset = visual_offset_for(layout_box, ancestor_offset);
     let child_clip = if layout_box.overflow.clips() || layout_box.is_document() {
@@ -8165,14 +8329,26 @@ fn save_region_margin(canvas: &Canvas, kept: DeviceBounds, reach: DeviceBounds) 
         let start = row * stride + left_off;
         saved.extend_from_slice(&canvas.pixels[start..start + row_bytes]);
     }
-    for row in kept.top as usize..kept.bottom as usize {
-        let row_start = row * stride;
-        saved.extend_from_slice(
-            &canvas.pixels[row_start + left_off..row_start + left_off + left_bytes],
-        );
-        saved.extend_from_slice(
-            &canvas.pixels[row_start + right_off..row_start + right_off + right_bytes],
-        );
+    if left_bytes > 0 && right_bytes > 0 {
+        for row in kept.top as usize..kept.bottom as usize {
+            let row_start = row * stride;
+            saved.extend_from_slice(
+                &canvas.pixels[row_start + left_off..row_start + left_off + left_bytes],
+            );
+            saved.extend_from_slice(
+                &canvas.pixels[row_start + right_off..row_start + right_off + right_bytes],
+            );
+        }
+    } else if left_bytes > 0 {
+        for row in kept.top as usize..kept.bottom as usize {
+            let start = row * stride + left_off;
+            saved.extend_from_slice(&canvas.pixels[start..start + left_bytes]);
+        }
+    } else if right_bytes > 0 {
+        for row in kept.top as usize..kept.bottom as usize {
+            let start = row * stride + right_off;
+            saved.extend_from_slice(&canvas.pixels[start..start + right_bytes]);
+        }
     }
     for row in kept.bottom as usize..reach.bottom as usize {
         let start = row * stride + left_off;
@@ -10195,6 +10371,7 @@ fn paint_context(
                     }),
                     ancestor_offset,
                     opacity,
+                    skip_mask: false,
                 },
                 &mut None,
             );
@@ -10221,6 +10398,7 @@ fn paint_context(
                 clip: None,
                 ancestor_offset,
                 opacity: 1.0,
+                skip_mask: false,
             },
             &mut None,
         );
@@ -10247,16 +10425,21 @@ fn paint_context(
         && !layout_box.is_document();
     // filter effects 2 backdrop root triggers isolate descendant backdrop-filter readback
     let needs_backdrop_isolation = !layout_box.is_document()
-        && has_backdrop_descendant(layout_box)
         && (opacity < 1.0
             || needs_own_filter
             || has_backdrop
             || needs_blend
             || layout_box.clip_path.is_some()
-            || !layout_box.masks.is_empty());
+            || !layout_box.masks.is_empty())
+        && has_backdrop_descendant(layout_box);
+    let needs_group_mask = !layout_box.masks.is_empty()
+        && !layout_box.children.is_empty()
+        && !needs_own_filter
+        && skip.is_none();
     let needs_group_layer = needs_blend
         || needs_isolation
         || needs_backdrop_isolation
+        || needs_group_mask
         || (opacity < 1.0 && !fades_without_layer(layout_box));
     let rect = visual_rect_for(layout_box, ancestor_offset);
     let backdrop_for_layer = if skip.is_none() && has_backdrop {
@@ -10293,6 +10476,7 @@ fn paint_context(
                         clip: None,
                         ancestor_offset,
                         opacity: 1.0,
+                        skip_mask: false,
                     },
                     &mut None,
                 );
@@ -10300,7 +10484,7 @@ fn paint_context(
         );
         return;
     }
-    // group opacity, mix-blend-mode, and isolated stacking/backdrop contexts paint into a layer first
+    // group opacity, mix-blend-mode, group masks, and isolated stacking/backdrop contexts paint into a layer first
     if needs_group_layer {
         // the layer spans the whole subtree whatever the clip, so where its pixels land never
         // depends on how much of it a frame repaints
@@ -10331,9 +10515,15 @@ fn paint_context(
                 clip,
                 ancestor_offset,
                 opacity: 1.0,
+                skip_mask: needs_group_mask,
             },
             &mut None,
         );
+        if needs_group_mask {
+            let bounds_rect = layer.mask_bounds_rect(layout_box, rect);
+            let mask = layer.build_image_mask(layout_box, images, rect, bounds_rect);
+            apply_mask_to_canvas(&mut layer, &mask);
+        }
         if needs_blend {
             canvas.composite_blended(layer, bounds, opacity, layout_box.mix_blend_mode);
         } else {
@@ -10350,6 +10540,7 @@ fn paint_context(
             clip,
             ancestor_offset,
             opacity,
+            skip_mask: false,
         },
         skip,
     );
@@ -10394,6 +10585,7 @@ fn paint_3d_context(
                         clip,
                         ancestor_offset: plane.ancestor_offset,
                         opacity: plane.opacity,
+                        skip_mask: false,
                     },
                     &mut None,
                 );
@@ -10434,6 +10626,7 @@ fn paint_3d_context(
                     clip: None,
                     ancestor_offset: plane.ancestor_offset,
                     opacity: 1.0,
+                    skip_mask: false,
                 },
                 &mut None,
             );
@@ -10703,6 +10896,8 @@ struct ContextPaint<'a> {
     ancestor_offset: (f32, f32),
     // the opacity this box's own surface paints with; a group layer applies it later
     opacity: f32,
+    // true when the enclosing group layer applies layout_box.masks after compositing children
+    skip_mask: bool,
 }
 
 fn paint_context_contents(
@@ -10717,10 +10912,12 @@ fn paint_context_contents(
         clip,
         ancestor_offset,
         opacity,
+        skip_mask,
     } = paint;
     let offset = visual_offset_for(layout_box, ancestor_offset);
     let rect = visual_rect_for(layout_box, ancestor_offset);
     let skipping_own = skip.is_some();
+    let apply_inline_mask = !skip_mask && !layout_box.masks.is_empty();
     let content_clip = if skipping_own {
         if layout_box.overflow.clips() || layout_box.is_document() {
             Some(
@@ -10738,7 +10935,7 @@ fn paint_context_contents(
             }
             canvas.push_clip_path(region, (rect.x, rect.y));
         }
-        if !layout_box.masks.is_empty() {
+        if apply_inline_mask {
             canvas.push_image_mask(layout_box, images, rect);
         }
         paint_box_surface(canvas, layout_box, images, clip, offset, rect, opacity)
@@ -10786,7 +10983,7 @@ fn paint_context_contents(
         paint_outline(canvas, layout_box, rect, opacity, clip);
     }
     if !skipping_own {
-        if !layout_box.masks.is_empty() {
+        if apply_inline_mask {
             canvas.pop_mask();
         }
         if layout_box.clip_path.is_some() {
@@ -11897,6 +12094,7 @@ fn paint_layers_multi(
                     );
                 }
             }
+            LayerImage::None | LayerImage::SvgMask(_) | LayerImage::SvgMaskScene(_) => {}
         }
     }
 }
@@ -11949,8 +12147,313 @@ fn paint_layers(
                     },
                 );
             }
+            LayerImage::None | LayerImage::SvgMask(_) | LayerImage::SvgMaskScene(_) => {}
         }
     }
+}
+
+fn inset_rect_by(rect: Rect, insets: [f32; 4]) -> Rect {
+    Rect {
+        x: rect.x + insets[3],
+        y: rect.y + insets[0],
+        width: (rect.width - insets[1] - insets[3]).max(0.0),
+        height: (rect.height - insets[0] - insets[2]).max(0.0),
+    }
+}
+
+fn inset_radii_by(radii: CornerRadii, insets: [f32; 4]) -> CornerRadii {
+    [
+        (
+            (radii[0].0 - insets[3]).max(0.0),
+            (radii[0].1 - insets[0]).max(0.0),
+        ),
+        (
+            (radii[1].0 - insets[1]).max(0.0),
+            (radii[1].1 - insets[0]).max(0.0),
+        ),
+        (
+            (radii[2].0 - insets[1]).max(0.0),
+            (radii[2].1 - insets[2]).max(0.0),
+        ),
+        (
+            (radii[3].0 - insets[3]).max(0.0),
+            (radii[3].1 - insets[2]).max(0.0),
+        ),
+    ]
+}
+
+fn mask_origin_rect(
+    rect: Rect,
+    border_insets: [f32; 4],
+    content_insets: [f32; 4],
+    origin: MaskBox,
+) -> Rect {
+    match origin {
+        MaskBox::ContentBox | MaskBox::FillBox => inset_rect_by(rect, content_insets),
+        MaskBox::PaddingBox => inset_rect_by(rect, border_insets),
+        MaskBox::BorderBox | MaskBox::StrokeBox | MaskBox::ViewBox | MaskBox::NoClip => rect,
+    }
+}
+
+fn mask_clip_shape(
+    rect: Rect,
+    radii: CornerRadii,
+    border_insets: [f32; 4],
+    content_insets: [f32; 4],
+    clip: MaskBox,
+    full_rect: Rect,
+) -> Shape {
+    match clip {
+        MaskBox::NoClip => Shape::square(full_rect),
+        MaskBox::ContentBox | MaskBox::FillBox => Shape::from_rect(
+            inset_rect_by(rect, content_insets),
+            inset_radii_by(radii, content_insets),
+        ),
+        MaskBox::PaddingBox => Shape::from_rect(
+            inset_rect_by(rect, border_insets),
+            inset_radii_by(radii, border_insets),
+        ),
+        MaskBox::BorderBox | MaskBox::StrokeBox | MaskBox::ViewBox => Shape::from_rect(rect, radii),
+    }
+}
+
+fn apply_mask_to_canvas(canvas: &mut Canvas, mask: &Mask) {
+    let row_bytes = canvas.width as usize * 4;
+    for row in 0..canvas.height {
+        let row_start = row as usize * row_bytes;
+        for col in 0..canvas.width {
+            let cov = mask.coverage((col as f32 + 0.5, row as f32 + 0.5));
+            if cov < 1.0 {
+                let start = row_start + col as usize * 4;
+                if cov <= 0.0 {
+                    canvas.pixels[start..start + 4].fill(0);
+                } else {
+                    for ch in &mut canvas.pixels[start..start + 4] {
+                        *ch = (f32::from(*ch) * cov).round() as u8;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn paint_single_mask_layer(
+    canvas: &mut Canvas,
+    layer: &BackgroundLayer,
+    layout_box: &LayoutBox,
+    images: &[ImageLayer],
+    origin_rect: Rect,
+    clip_shape: Shape,
+    font_size: f32,
+) {
+    let repeat = (layer.repeat.x, layer.repeat.y);
+    match &layer.image {
+        LayerImage::Gradient(gradient) => {
+            let tile = background_placement(origin_rect, None, layer, font_size);
+            if let Some(ramp) = Ramp::new(canvas, gradient, tile, repeat, font_size, 1.0) {
+                canvas.fill_shape(clip_shape, &Paint::Ramp(ramp), None);
+            }
+        }
+        LayerImage::Url(source) => {
+            let inline_img;
+            let image_ref = if let Some(found) = images
+                .iter()
+                .find(|image| image.background == Some(*source) && image.node == layout_box.node)
+            {
+                &found.image
+            } else if let Some(url) = crate::image::image_source_url(*source)
+                && let Some((mime, bytes)) = crate::image::decode_data_url(&url)
+                && let Ok(decoded) = crate::image::decode_image(&bytes, &mime)
+            {
+                inline_img = decoded;
+                &inline_img
+            } else {
+                return;
+            };
+            let natural = (image_ref.width as f32, image_ref.height as f32);
+            paint_image(
+                canvas,
+                ImageDraw {
+                    image: image_ref,
+                    placement: background_placement(origin_rect, Some(natural), layer, font_size),
+                    area: clip_shape,
+                    clip: None,
+                    opacity: 1.0,
+                    repeat,
+                    video: None,
+                },
+            );
+        }
+        LayerImage::None | LayerImage::SvgMask(_) | LayerImage::SvgMaskScene(_) => {}
+    }
+}
+
+// rasterizes a css gradient or data-url mask layer for svg elements into [0, 1] coverage
+#[cfg_attr(debug_assertions, inline(never))]
+pub(crate) fn rasterize_css_mask_layer_for_svg(
+    layer: &BackgroundLayer,
+    data_image: Option<&Image>,
+    origin_ext: [f32; 4],
+    clip_ext: Option<[f32; 4]>,
+    user_to_device: [f32; 6],
+    size: (u32, u32),
+    font_size: f32,
+) -> Vec<f32> {
+    let (w, h) = size;
+    let count = w as usize * h as usize;
+    if count == 0 {
+        return Vec::new();
+    }
+    let origin_rect = Rect {
+        x: origin_ext[0],
+        y: origin_ext[1],
+        width: (origin_ext[2] - origin_ext[0]).max(0.0),
+        height: (origin_ext[3] - origin_ext[1]).max(0.0),
+    };
+    let [a, b, c, d, e, f] = user_to_device;
+    let use_luminance = layer.mode == MaskMode::Luminance;
+    let extract = |pixels: &[u8]| -> Vec<f32> {
+        pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| {
+                if use_luminance {
+                    ((0.2126 * f32::from(p[0])
+                        + 0.7152 * f32::from(p[1])
+                        + 0.0722 * f32::from(p[2]))
+                        / 255.0)
+                        .clamp(0.0, 1.0)
+                } else {
+                    f32::from(p[3]) / 255.0
+                }
+            })
+            .collect()
+    };
+    let paint_onto = |canvas: &mut Canvas, clip_shape: Shape| {
+        let repeat = (layer.repeat.x, layer.repeat.y);
+        match &layer.image {
+            LayerImage::Gradient(gradient) => {
+                let tile = background_placement(origin_rect, None, layer, font_size);
+                if let Some(ramp) = Ramp::new(canvas, gradient, tile, repeat, font_size, 1.0) {
+                    canvas.fill_shape(clip_shape, &Paint::Ramp(ramp), None);
+                }
+            }
+            LayerImage::Url(_) => {
+                if let Some(img) = data_image {
+                    let natural = (img.width as f32, img.height as f32);
+                    paint_image(
+                        canvas,
+                        ImageDraw {
+                            image: img,
+                            placement: background_placement(
+                                origin_rect,
+                                Some(natural),
+                                layer,
+                                font_size,
+                            ),
+                            area: clip_shape,
+                            clip: None,
+                            opacity: 1.0,
+                            repeat,
+                            video: None,
+                        },
+                    );
+                }
+            }
+            LayerImage::None | LayerImage::SvgMask(_) | LayerImage::SvgMaskScene(_) => {}
+        }
+    };
+    // axis-aligned uniform scale renders directly into device-sized canvas without resampling
+    if b == 0.0 && c == 0.0 && a > 0.0 && (a - d).abs() <= 1e-4 {
+        let mut scratch = Canvas::device(w, h, a, Color::transparent());
+        scratch.shift = (-e / a, -f / a);
+        let full_user = Rect {
+            x: -e / a,
+            y: -f / a,
+            width: w as f32 / a,
+            height: h as f32 / a,
+        };
+        let clip_shape = match clip_ext {
+            Some([cx0, cy0, cx1, cy1]) => Shape::square(Rect {
+                x: cx0,
+                y: cy0,
+                width: (cx1 - cx0).max(0.0),
+                height: (cy1 - cy0).max(0.0),
+            }),
+            None => Shape::square(full_user),
+        };
+        paint_onto(&mut scratch, clip_shape);
+        let cov = extract(&scratch.pixels);
+        recycle_layer(scratch.pixels);
+        return cov;
+    }
+    let Some(inv) = crate::svg::invert(user_to_device) else {
+        return vec![0.0_f32; count];
+    };
+    let corners = [
+        (0.0_f32, 0.0_f32),
+        (w as f32, 0.0),
+        (0.0, h as f32),
+        (w as f32, h as f32),
+    ];
+    let mut u_min_x = f32::INFINITY;
+    let mut u_min_y = f32::INFINITY;
+    let mut u_max_x = f32::NEG_INFINITY;
+    let mut u_max_y = f32::NEG_INFINITY;
+    for (px, py) in corners {
+        let ux = inv[0] * px + inv[2] * py + inv[4];
+        let uy = inv[1] * px + inv[3] * py + inv[5];
+        u_min_x = u_min_x.min(ux);
+        u_min_y = u_min_y.min(uy);
+        u_max_x = u_max_x.max(ux);
+        u_max_y = u_max_y.max(uy);
+    }
+    let user_bounds = Rect {
+        x: u_min_x,
+        y: u_min_y,
+        width: (u_max_x - u_min_x).max(1.0),
+        height: (u_max_y - u_min_y).max(1.0),
+    };
+    let scale = a.hypot(b).max(c.hypot(d)).clamp(0.5, 4.0);
+    let mut scratch = Canvas::transparent(user_bounds, scale);
+    let clip_shape = match clip_ext {
+        Some([cx0, cy0, cx1, cy1]) => Shape::square(Rect {
+            x: cx0,
+            y: cy0,
+            width: (cx1 - cx0).max(0.0),
+            height: (cy1 - cy0).max(0.0),
+        }),
+        None => Shape::square(user_bounds),
+    };
+    paint_onto(&mut scratch, clip_shape);
+    let mut out = vec![0.0_f32; count];
+    let sw = scratch.width as usize;
+    let sh = scratch.height as usize;
+    for py in 0..h as usize {
+        for px in 0..w as usize {
+            let ux = inv[0] * (px as f32 + 0.5) + inv[2] * (py as f32 + 0.5) + inv[4];
+            let uy = inv[1] * (px as f32 + 0.5) + inv[3] * (py as f32 + 0.5) + inv[5];
+            let sx = ((ux - scratch.shift.0) * scratch.scale).floor() as isize;
+            let sy = ((uy - scratch.shift.1) * scratch.scale).floor() as isize;
+            if sx >= 0 && sy >= 0 && (sx as usize) < sw && (sy as usize) < sh {
+                let idx = (sy as usize * sw + sx as usize) * 4;
+                let p = &scratch.pixels[idx..idx + 4];
+                out[py * w as usize + px] = if use_luminance {
+                    ((0.2126 * f32::from(p[0])
+                        + 0.7152 * f32::from(p[1])
+                        + 0.0722 * f32::from(p[2]))
+                        / 255.0)
+                        .clamp(0.0, 1.0)
+                } else {
+                    f32::from(p[3]) / 255.0
+                };
+            }
+        }
+    }
+    recycle_layer(scratch.pixels);
+    out
 }
 
 // inline element backgrounds and borders sit under the text of their block
@@ -13007,7 +13510,18 @@ fn paint_text(canvas: &mut Canvas, run: &TextRun, clip: Option<Rect>, offset: (f
                 }
             });
         }
-        let overhang = run.font_size + run.decoration.stroke.width.max(0.0);
+        let mut overhang = run.font_size + run.decoration.stroke.width.max(0.0);
+        if run.decoration.has_emphasis() || run.decoration.has_lines() {
+            let l4 = run.decoration.l4_data();
+            let u_off = match l4.underline_offset {
+                crate::css::UnderlineOffset::Auto => 0.0,
+                crate::css::UnderlineOffset::Length(len) => len
+                    .resolve(run.font_size, run.font_size)
+                    .unwrap_or(0.0)
+                    .abs(),
+            };
+            overhang += u_off + l4.emphasis_clearance + (run.font_size * 0.5).max(4.0);
+        }
         if intersect_clip(Some(clip), outset_rect(bounds, overhang)).is_none() {
             return;
         }
@@ -13036,6 +13550,9 @@ fn paint_text(canvas: &mut Canvas, run: &TextRun, clip: Option<Rect>, offset: (f
     if run.decoration.has_lines() {
         paint_decoration_lines(canvas, run, clip, offset);
     }
+    if run.decoration.has_emphasis() {
+        paint_horizontal_emphasis(canvas, run, clip, offset);
+    }
 }
 
 #[cold]
@@ -13052,6 +13569,13 @@ fn paint_vertical_text(canvas: &mut Canvas, run: &TextRun, clip: Option<Rect>, o
     if run.text_orientation == crate::css::TextOrientation::Upright {
         let fonts = crate::font::active_fonts();
         let step = run.font_size + run.letter_spacing;
+        let mut cell_deco = crate::css::TextDecoration {
+            underline: false,
+            overline: false,
+            line_through: false,
+            ..run.decoration
+        };
+        cell_deco.clear_emphasis();
         for (index, ch) in run.text.chars().enumerate() {
             let mut single = String::with_capacity(ch.len_utf8());
             single.push(ch);
@@ -13067,67 +13591,71 @@ fn paint_vertical_text(canvas: &mut Canvas, run: &TextRun, clip: Option<Rect>, o
                 width: char_w,
                 writing_mode: crate::css::WritingMode::HorizontalTb,
                 text_orientation: crate::css::TextOrientation::Mixed,
-                decoration: crate::css::TextDecoration {
-                    underline: false,
-                    overline: false,
-                    line_through: false,
-                    ..run.decoration
-                },
+                decoration: cell_deco,
                 ..run.clone()
             };
             paint_text(canvas, &cell, clip, offset);
         }
         if run.decoration.has_lines() {
-            let thickness = run
-                .decoration
-                .thickness
-                .unwrap_or((run.font_size / 14.0).max(1.0));
-            let color = run.decoration.color.unwrap_or(run.color);
-            let right_edge = run.x + offset.0 + strip;
-            let left_edge = run.x + offset.0;
-            if run.decoration.underline {
-                let x = if run.writing_mode.is_vertical_rl() {
-                    right_edge
-                } else {
-                    left_edge
+            let l4 = run.decoration.l4_data();
+            let thickness = resolve_decoration_thickness(&fonts, run, &l4);
+            if thickness > 0.0 {
+                let color = run.decoration.color.unwrap_or(run.color);
+                let right_edge = run.x + offset.0 + strip;
+                let left_edge = run.x + offset.0;
+                let u_off = match l4.underline_offset {
+                    crate::css::UnderlineOffset::Auto => 0.0,
+                    crate::css::UnderlineOffset::Length(len) => {
+                        len.resolve(run.font_size, run.font_size).unwrap_or(0.0)
+                    }
                 };
-                fill_rect_optional(
-                    canvas,
-                    x,
-                    run.y + offset.1,
-                    thickness,
-                    run.width,
-                    color,
-                    clip,
-                );
+                if run.decoration.underline {
+                    let x = if run.writing_mode.is_vertical_rl() {
+                        right_edge + u_off
+                    } else {
+                        left_edge - u_off
+                    };
+                    fill_rect_optional(
+                        canvas,
+                        x,
+                        run.y + offset.1,
+                        thickness,
+                        run.width,
+                        color,
+                        clip,
+                    );
+                }
+                if run.decoration.overline {
+                    let x = if run.writing_mode.is_vertical_rl() {
+                        left_edge
+                    } else {
+                        right_edge
+                    };
+                    fill_rect_optional(
+                        canvas,
+                        x,
+                        run.y + offset.1,
+                        thickness,
+                        run.width,
+                        color,
+                        clip,
+                    );
+                }
+                if run.decoration.line_through {
+                    fill_rect_optional(
+                        canvas,
+                        run.x + offset.0 + (strip - thickness) * 0.5,
+                        run.y + offset.1,
+                        thickness,
+                        run.width,
+                        color,
+                        clip,
+                    );
+                }
             }
-            if run.decoration.overline {
-                let x = if run.writing_mode.is_vertical_rl() {
-                    left_edge
-                } else {
-                    right_edge
-                };
-                fill_rect_optional(
-                    canvas,
-                    x,
-                    run.y + offset.1,
-                    thickness,
-                    run.width,
-                    color,
-                    clip,
-                );
-            }
-            if run.decoration.line_through {
-                fill_rect_optional(
-                    canvas,
-                    run.x + offset.0 + (strip - thickness) * 0.5,
-                    run.y + offset.1,
-                    thickness,
-                    run.width,
-                    color,
-                    clip,
-                );
-            }
+        }
+        if run.decoration.has_emphasis() {
+            paint_vertical_emphasis(canvas, run, clip, offset, strip, true);
         }
         return;
     }
@@ -13152,11 +13680,14 @@ fn paint_vertical_text(canvas: &mut Canvas, run: &TextRun, clip: Option<Rect>, o
         },
         scale,
     );
+    let mut sideways_deco = run.decoration;
+    sideways_deco.clear_emphasis();
     let horizontal = TextRun {
         x: pad,
         y: pad,
         writing_mode: crate::css::WritingMode::HorizontalTb,
         text_orientation: crate::css::TextOrientation::Mixed,
+        decoration: sideways_deco,
         ..run.clone()
     };
     paint_text(&mut scratch, &horizontal, None, (0.0, 0.0));
@@ -13214,6 +13745,9 @@ fn paint_vertical_text(canvas: &mut Canvas, run: &TextRun, clip: Option<Rect>, o
         }
     }
     recycle_layer(scratch.pixels);
+    if run.decoration.has_emphasis() {
+        paint_vertical_emphasis(canvas, run, clip, offset, strip, false);
+    }
 }
 
 #[derive(PartialEq)]
@@ -13663,6 +14197,273 @@ fn paint_decoration_lines(
     paint_decoration_lines_colored(canvas, run, run.color, clip, offset);
 }
 
+fn font_underline_thickness(fonts: &crate::font::FontSet, run: &TextRun) -> Option<f32> {
+    if fonts.is_builtin() {
+        return None;
+    }
+    let sample = run.text.chars().find(|c| !c.is_whitespace()).unwrap_or('x');
+    let chosen = fonts.face_for(sample, run.font_stack, run.font)?;
+    let start = chosen.face.table(b"post")?;
+    let data = chosen.face.data();
+    if start + 12 > data.len() {
+        return None;
+    }
+    let thick = i16::from_be_bytes([data[start + 10], data[start + 11]]);
+    if thick <= 0 {
+        return None;
+    }
+    let upem = chosen.face.units_per_em().max(1.0);
+    Some((f32::from(thick) / upem * run.font_size).max(1.0))
+}
+
+fn resolve_decoration_thickness(
+    fonts: &crate::font::FontSet,
+    run: &TextRun,
+    l4: &crate::css::TextDecorationL4Data,
+) -> f32 {
+    let default_t = (run.font_size / 14.0).max(1.0);
+    match l4.thickness {
+        crate::css::DecorationThickness::Auto => default_t,
+        crate::css::DecorationThickness::FromFont => {
+            font_underline_thickness(fonts, run).unwrap_or(default_t)
+        }
+        crate::css::DecorationThickness::Length(len) => len
+            .resolve(run.font_size, run.font_size)
+            .unwrap_or(default_t)
+            .max(0.0),
+    }
+}
+
+fn resolve_underline_y(baseline: f32, size: f32, l4: &crate::css::TextDecorationL4Data) -> f32 {
+    match l4.underline_offset {
+        crate::css::UnderlineOffset::Auto => baseline + (size * 0.1).max(1.0),
+        crate::css::UnderlineOffset::Length(len) => {
+            baseline + len.resolve(size, size).unwrap_or((size * 0.1).max(1.0))
+        }
+    }
+}
+
+fn is_cjk_ideograph(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x3040..=0x30ff
+            | 0x3400..=0x4dbf
+            | 0x4e00..=0x9fff
+            | 0xac00..=0xd7af
+            | 0xf900..=0xfaff
+            | 0x20000..=0x2a6df
+    )
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn compute_skip_ink_segments(
+    canvas: &Canvas,
+    run: &TextRun,
+    left: f32,
+    top: f32,
+    width: f32,
+    thickness: f32,
+    offset: (f32, f32),
+    skip_ink: crate::css::SkipInk,
+) -> Vec<(f32, f32)> {
+    if skip_ink == crate::css::SkipInk::None || width <= 0.0 || thickness <= 0.0 {
+        return vec![(left, left + width)];
+    }
+    let fonts = crate::font::active_fonts();
+    // under auto, skip ink for alphabetic/non-cjk glyphs while leaving cjk ideographs continuous
+    let mut cjk_ranges: Vec<(f32, f32)> = Vec::new();
+    if skip_ink == crate::css::SkipInk::Auto {
+        let mut has_non_cjk = false;
+        let mut cx = run.x + offset.0;
+        for ch in run.text.chars() {
+            let mut buf = [0_u8; 4];
+            let s = ch.encode_utf8(&mut buf);
+            let adv = if fonts.is_builtin() {
+                text_advance(run.font_size)
+            } else {
+                fonts.measure(s, run.font_stack, run.font_size, run.font)
+            } + run.letter_spacing;
+            if is_cjk_ideograph(ch) {
+                cjk_ranges.push((cx, cx + adv));
+            } else if !ch.is_whitespace() {
+                has_non_cjk = true;
+            }
+            cx += adv;
+        }
+        if !has_non_cjk {
+            return vec![(left, left + width)];
+        }
+    }
+    let band_rect = Rect {
+        x: left,
+        y: top - 1.0,
+        width,
+        height: (thickness + 2.0).max(2.0),
+    };
+    let scale = canvas.scale.max(1.0);
+    let mut scratch = Canvas::transparent(band_rect, scale);
+    let bw = scratch.width as usize;
+    let bh = scratch.height as usize;
+    if bw == 0 || bh == 0 {
+        recycle_layer(scratch.pixels);
+        return vec![(left, left + width)];
+    }
+    let black_run = TextRun {
+        color: Color::opaque(0, 0, 0),
+        decoration: crate::css::TextDecoration::default(),
+        ..run.clone()
+    };
+    paint_glyphs(&mut scratch, &black_run, None, offset, true);
+    let mut inked = vec![false; bw];
+    let stride = bw * 4;
+    for (col, slot) in inked.iter_mut().enumerate() {
+        if !cjk_ranges.is_empty() {
+            let lx = scratch.shift.0 + (col as f32 + 0.5) / scale;
+            if cjk_ranges.iter().any(|&(a, b)| lx >= a && lx <= b) {
+                continue;
+            }
+        }
+        let x_off = col * 4 + 3;
+        for row in 0..bh {
+            if scratch.pixels[row * stride + x_off] >= 32 {
+                *slot = true;
+                break;
+            }
+        }
+    }
+    // builtin 5x7 bitmap glyphs lack descenders and cjk bitmaps, so synthesize their ink spans
+    if fonts.is_builtin() {
+        let baseline = run.y + offset.1 + fonts.ascent(run.font_stack, run.font_size);
+        let in_descender_band = top >= baseline - 1.0 && top <= baseline + run.font_size * 0.3;
+        let in_glyph_body = top + thickness > run.y + offset.1 && top < baseline;
+        if in_descender_band || (skip_ink == crate::css::SkipInk::All && in_glyph_body) {
+            let cell = text_advance(run.font_size) + run.letter_spacing;
+            let glyph_w = text_advance(run.font_size) * (5.0 / 6.0);
+            let mut cx = run.x + offset.0;
+            for ch in run.text.chars() {
+                let mark = (in_descender_band
+                    && matches!(ch, 'g' | 'j' | 'p' | 'q' | 'y' | '\u{00e7}' | ',' | ';'))
+                    || (skip_ink == crate::css::SkipInk::All
+                        && in_glyph_body
+                        && is_cjk_ideograph(ch));
+                if mark {
+                    let c0 = (((cx - scratch.shift.0) * scale).floor().max(0.0) as usize).min(bw);
+                    let c1 = (((cx + glyph_w - scratch.shift.0) * scale).ceil().max(0.0) as usize)
+                        .min(bw);
+                    if c0 < c1 {
+                        inked[c0..c1].fill(true);
+                    }
+                }
+                cx += cell;
+            }
+        }
+    }
+    recycle_layer(scratch.pixels);
+    if !inked.iter().any(|&v| v) {
+        return vec![(left, left + width)];
+    }
+    let gap = ((thickness * 0.75).clamp(1.0, 4.0) * scale).round() as usize;
+    let mut skipped = vec![false; bw];
+    for (col, &has_ink) in inked.iter().enumerate() {
+        if has_ink {
+            let start = col.saturating_sub(gap);
+            let end = (col + gap + 1).min(bw);
+            skipped[start..end].fill(true);
+        }
+    }
+    let mut segments = Vec::new();
+    let mut seg_start: Option<usize> = None;
+    for (col, &skip) in skipped.iter().enumerate() {
+        if !skip {
+            if seg_start.is_none() {
+                seg_start = Some(col);
+            }
+        } else if let Some(start) = seg_start.take() {
+            let l = scratch.shift.0 + start as f32 / scale;
+            let r = scratch.shift.0 + col as f32 / scale;
+            if r - l >= 0.5 {
+                segments.push((l, r));
+            }
+        }
+    }
+    if let Some(start) = seg_start {
+        let l = scratch.shift.0 + start as f32 / scale;
+        let r = scratch.shift.0 + bw as f32 / scale;
+        if r - l >= 0.5 {
+            segments.push((l, r));
+        }
+    }
+    segments
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_decoration_stroke(
+    canvas: &mut Canvas,
+    style: crate::css::DecorationStyle,
+    left: f32,
+    top: f32,
+    width: f32,
+    thickness: f32,
+    color: Color,
+    clip: Option<Rect>,
+) {
+    match style {
+        crate::css::DecorationStyle::Solid => {
+            fill_rect_optional(canvas, left, top, width, thickness, color, clip);
+        }
+        crate::css::DecorationStyle::Double => {
+            fill_rect_optional(canvas, left, top, width, thickness, color, clip);
+            fill_rect_optional(
+                canvas,
+                left,
+                top + thickness * 2.0,
+                width,
+                thickness,
+                color,
+                clip,
+            );
+        }
+        crate::css::DecorationStyle::Dotted | crate::css::DecorationStyle::Dashed => {
+            let dash = if style == crate::css::DecorationStyle::Dotted {
+                thickness
+            } else {
+                thickness * 3.0
+            };
+            let mut x = left;
+            while x < left + width {
+                fill_rect_optional(
+                    canvas,
+                    x,
+                    top,
+                    dash.min(left + width - x),
+                    thickness,
+                    color,
+                    clip,
+                );
+                x += dash * 2.0;
+            }
+        }
+        crate::css::DecorationStyle::Wavy => {
+            let period = thickness * 4.0;
+            let mut x = left;
+            let mut up = true;
+            while x < left + width {
+                let next = (x + period / 2.0).min(left + width);
+                let (from, to) = if up {
+                    (top + thickness, top - thickness)
+                } else {
+                    (top - thickness, top + thickness)
+                };
+                canvas.fill_segment(((x, from), (next, to)), thickness, color, clip);
+                x = next;
+                up = !up;
+            }
+        }
+    }
+}
+
 fn paint_decoration_lines_colored(
     canvas: &mut Canvas,
     run: &TextRun,
@@ -13672,10 +14473,14 @@ fn paint_decoration_lines_colored(
 ) {
     let fonts = crate::font::active_fonts();
     let decoration = run.decoration;
+    let l4 = decoration.l4_data();
     let size = run.font_size;
     let ascent = fonts.ascent(run.font_stack, size);
     let baseline = run.y + offset.1 + ascent;
-    let thickness = decoration.thickness.unwrap_or((size / 14.0).max(1.0));
+    let thickness = resolve_decoration_thickness(&fonts, run, &l4);
+    if thickness <= 0.0 {
+        return;
+    }
     let color = decoration.color.unwrap_or(base_color);
     // a space a run picked up after its last word belongs to the text that follows, so the
     // lines stop at the word
@@ -13688,70 +14493,475 @@ fn paint_decoration_lines_colored(
     };
     let left = run.x + offset.0 + if run.rtl { tail } else { 0.0 };
     let width = (run.width - tail).max(0.0);
-    let mut lines = Vec::new();
+    if width <= 0.0 {
+        return;
+    }
+    let mut lines: Vec<(f32, bool)> = Vec::new();
     if decoration.underline {
-        lines.push(baseline + (size * 0.1).max(1.0));
+        lines.push((resolve_underline_y(baseline, size, &l4), true));
     }
     if decoration.overline {
-        lines.push(baseline - ascent);
+        lines.push((baseline - ascent, true));
     }
     if decoration.line_through {
-        lines.push(baseline - size * 0.3);
+        lines.push((baseline - size * 0.3, false));
     }
-    for top in lines {
-        match decoration.style {
-            crate::css::DecorationStyle::Solid => {
-                fill_rect_optional(canvas, left, top, width, thickness, color, clip);
-            }
-            crate::css::DecorationStyle::Double => {
-                fill_rect_optional(canvas, left, top, width, thickness, color, clip);
-                fill_rect_optional(
-                    canvas,
-                    left,
-                    top + thickness * 2.0,
-                    width,
-                    thickness,
-                    color,
-                    clip,
-                );
-            }
-            crate::css::DecorationStyle::Dotted | crate::css::DecorationStyle::Dashed => {
-                let dash = if decoration.style == crate::css::DecorationStyle::Dotted {
-                    thickness
-                } else {
-                    thickness * 3.0
+    for (top, can_skip_ink) in lines {
+        if can_skip_ink && l4.skip_ink != crate::css::SkipInk::None {
+            let segments = compute_skip_ink_segments(
+                canvas,
+                run,
+                left,
+                top,
+                width,
+                thickness,
+                offset,
+                l4.skip_ink,
+            );
+            for (seg_l, seg_r) in segments {
+                let seg_clip = Rect {
+                    x: seg_l,
+                    y: -1.0e6,
+                    width: (seg_r - seg_l).max(0.0),
+                    height: 2.0e6,
                 };
-                let mut x = left;
-                while x < left + width {
-                    fill_rect_optional(
+                let combined = match clip {
+                    Some(c) => intersect_clip(Some(c), seg_clip),
+                    None => Some(seg_clip),
+                };
+                if combined.is_some() {
+                    draw_decoration_stroke(
                         canvas,
-                        x,
+                        decoration.style,
+                        left,
                         top,
-                        dash.min(left + width - x),
+                        width,
                         thickness,
                         color,
-                        clip,
+                        combined,
                     );
-                    x += dash * 2.0;
                 }
             }
-            crate::css::DecorationStyle::Wavy => {
-                let period = thickness * 4.0;
-                let mut x = left;
-                let mut up = true;
-                while x < left + width {
-                    let next = (x + period / 2.0).min(left + width);
-                    let (from, to) = if up {
-                        (top + thickness, top - thickness)
-                    } else {
-                        (top - thickness, top + thickness)
+        } else {
+            draw_decoration_stroke(
+                canvas,
+                decoration.style,
+                left,
+                top,
+                width,
+                thickness,
+                color,
+                clip,
+            );
+        }
+    }
+}
+
+fn should_emphasize_char(ch: char) -> bool {
+    if ch.is_whitespace() || ch.is_control() {
+        return false;
+    }
+    // css text decoration 3/4 skips general punctuation except #, %, &, @, section, pilcrow
+    if matches!(
+        ch,
+        '#' | '%' | '&' | '@' | '\u{00a7}' | '\u{00b6}' | '\u{2030}' | '\u{2031}' | '\u{203b}'
+    ) {
+        return true;
+    }
+    if ch.is_ascii_punctuation()
+        || matches!(
+            ch as u32,
+            0x2010..=0x2027
+                | 0x2032..=0x205e
+                | 0x3001..=0x3003
+                | 0x3008..=0x301f
+                | 0xff01..=0xff0f
+                | 0xff1a..=0xff20
+                | 0xff3b..=0xff40
+                | 0xff5b..=0xff65
+        )
+    {
+        return false;
+    }
+    true
+}
+
+fn paint_emphasis_disk(
+    canvas: &mut Canvas,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    color: Color,
+    clip: Option<Rect>,
+) {
+    let bounds_rect = Rect {
+        x: cx - radius - 1.0,
+        y: cy - radius - 1.0,
+        width: (radius + 1.0) * 2.0,
+        height: (radius + 1.0) * 2.0,
+    };
+    let Some(bounds) = DeviceBounds::of(canvas, bounds_rect, clip) else {
+        return;
+    };
+    let scale = canvas.scale;
+    let dcx = (cx - canvas.shift.0) * scale;
+    let dcy = (cy - canvas.shift.1) * scale;
+    let dr = radius * scale;
+    for row in bounds.top..bounds.bottom {
+        let dy = row as f32 + 0.5 - dcy;
+        for col in bounds.left..bounds.right {
+            let dx = col as f32 + 0.5 - dcx;
+            let dist = dx.hypot(dy);
+            let cov = (dr + 0.5 - dist).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                let c = Color {
+                    alpha: (f32::from(color.alpha) * cov).round() as u8,
+                    ..color
+                };
+                canvas.blend_pixel(col, row, c);
+            }
+        }
+    }
+}
+
+fn paint_emphasis_ring(
+    canvas: &mut Canvas,
+    cx: f32,
+    cy: f32,
+    outer_r: f32,
+    inner_r: f32,
+    color: Color,
+    clip: Option<Rect>,
+) {
+    let bounds_rect = Rect {
+        x: cx - outer_r - 1.0,
+        y: cy - outer_r - 1.0,
+        width: (outer_r + 1.0) * 2.0,
+        height: (outer_r + 1.0) * 2.0,
+    };
+    let Some(bounds) = DeviceBounds::of(canvas, bounds_rect, clip) else {
+        return;
+    };
+    let scale = canvas.scale;
+    let dcx = (cx - canvas.shift.0) * scale;
+    let dcy = (cy - canvas.shift.1) * scale;
+    let do_r = outer_r * scale;
+    let di_r = inner_r * scale;
+    for row in bounds.top..bounds.bottom {
+        let dy = row as f32 + 0.5 - dcy;
+        for col in bounds.left..bounds.right {
+            let dx = col as f32 + 0.5 - dcx;
+            let dist = dx.hypot(dy);
+            let out_cov = (do_r + 0.5 - dist).clamp(0.0, 1.0);
+            let in_cov = (dist - (di_r - 0.5)).clamp(0.0, 1.0);
+            let cov = out_cov.min(in_cov);
+            if cov > 0.0 {
+                let c = Color {
+                    alpha: (f32::from(color.alpha) * cov).round() as u8,
+                    ..color
+                };
+                canvas.blend_pixel(col, row, c);
+            }
+        }
+    }
+}
+
+fn paint_emphasis_poly(
+    canvas: &mut Canvas,
+    points: &[(f32, f32)],
+    filled: bool,
+    stroke_w: f32,
+    color: Color,
+    clip: Option<Rect>,
+) {
+    if filled {
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for &(px, py) in points {
+            min_x = min_x.min(px);
+            min_y = min_y.min(py);
+            max_x = max_x.max(px);
+            max_y = max_y.max(py);
+        }
+        let bounds_rect = Rect {
+            x: min_x - 1.0,
+            y: min_y - 1.0,
+            width: max_x - min_x + 2.0,
+            height: max_y - min_y + 2.0,
+        };
+        let Some(bounds) = DeviceBounds::of(canvas, bounds_rect, clip) else {
+            return;
+        };
+        let scale = canvas.scale;
+        let dev_pts: Vec<(f32, f32)> = points
+            .iter()
+            .map(|&(px, py)| ((px - canvas.shift.0) * scale, (py - canvas.shift.1) * scale))
+            .collect();
+        for row in bounds.top..bounds.bottom {
+            for col in bounds.left..bounds.right {
+                let cov = crate::clip_path::polygon_coverage(
+                    &dev_pts,
+                    false,
+                    (col as f32 + 0.5, row as f32 + 0.5),
+                );
+                if cov > 0.0 {
+                    let c = Color {
+                        alpha: (f32::from(color.alpha) * cov).round() as u8,
+                        ..color
                     };
-                    canvas.fill_segment(((x, from), (next, to)), thickness, color, clip);
-                    x = next;
-                    up = !up;
+                    canvas.blend_pixel(col, row, c);
                 }
             }
         }
+    } else {
+        for i in 0..points.len() {
+            let a = points[i];
+            let b = points[(i + 1) % points.len()];
+            canvas.fill_segment((a, b), stroke_w, color, clip);
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn paint_emphasis_mark(
+    canvas: &mut Canvas,
+    run: &TextRun,
+    style: &crate::css::EmphasisStyle,
+    cx: f32,
+    cy: f32,
+    mark_size: f32,
+    vertical: bool,
+    color: Color,
+    clip: Option<Rect>,
+) {
+    let stroke_w = (mark_size * 0.14).max(1.0);
+    match style {
+        crate::css::EmphasisStyle::None => {}
+        crate::css::EmphasisStyle::Mark(fill, shape) => {
+            let filled = *fill == crate::css::EmphasisFill::Filled;
+            let resolved = match shape {
+                crate::css::EmphasisShape::Default => {
+                    if vertical {
+                        crate::css::EmphasisShape::Sesame
+                    } else {
+                        crate::css::EmphasisShape::Circle
+                    }
+                }
+                other => *other,
+            };
+            match resolved {
+                crate::css::EmphasisShape::Dot => {
+                    let r = (mark_size * 0.22).max(1.4);
+                    if filled {
+                        paint_emphasis_disk(canvas, cx, cy, r, color, clip);
+                    } else {
+                        paint_emphasis_ring(
+                            canvas,
+                            cx,
+                            cy,
+                            r + 0.5,
+                            (r - stroke_w).max(0.5),
+                            color,
+                            clip,
+                        );
+                    }
+                }
+                crate::css::EmphasisShape::Circle | crate::css::EmphasisShape::Default => {
+                    let r = (mark_size * 0.40).max(2.2);
+                    if filled {
+                        paint_emphasis_disk(canvas, cx, cy, r, color, clip);
+                    } else {
+                        paint_emphasis_ring(
+                            canvas,
+                            cx,
+                            cy,
+                            r,
+                            (r - stroke_w).max(0.8),
+                            color,
+                            clip,
+                        );
+                    }
+                }
+                crate::css::EmphasisShape::DoubleCircle => {
+                    let r_out = (mark_size * 0.44).max(2.8);
+                    let r_in = (mark_size * 0.22).max(1.2);
+                    paint_emphasis_ring(
+                        canvas,
+                        cx,
+                        cy,
+                        r_out,
+                        (r_out - stroke_w * 0.85).max(r_in + 0.6),
+                        color,
+                        clip,
+                    );
+                    if filled {
+                        paint_emphasis_disk(canvas, cx, cy, r_in, color, clip);
+                    } else {
+                        paint_emphasis_ring(
+                            canvas,
+                            cx,
+                            cy,
+                            r_in,
+                            (r_in - stroke_w * 0.7).max(0.5),
+                            color,
+                            clip,
+                        );
+                    }
+                }
+                crate::css::EmphasisShape::Triangle => {
+                    let h = mark_size * 0.42;
+                    let w = mark_size * 0.44;
+                    let pts = [(cx, cy - h), (cx + w, cy + h * 0.8), (cx - w, cy + h * 0.8)];
+                    paint_emphasis_poly(canvas, &pts, filled, stroke_w, color, clip);
+                }
+                crate::css::EmphasisShape::Sesame => {
+                    // slanted sesame teardrop rotated ~35deg
+                    let a = mark_size * 0.44;
+                    let b = mark_size * 0.20;
+                    let (cos, sin) = (0.819_f32, 0.574_f32);
+                    let rot =
+                        |lx: f32, ly: f32| (cx + lx * cos - ly * sin, cy + lx * sin + ly * cos);
+                    let pts = [rot(0.0, -a), rot(b, 0.0), rot(0.0, a), rot(-b, 0.0)];
+                    paint_emphasis_poly(canvas, &pts, filled, stroke_w, color, clip);
+                }
+            }
+        }
+        crate::css::EmphasisStyle::String(cluster) => {
+            let fonts = crate::font::active_fonts();
+            let w = if fonts.is_builtin() {
+                text_advance(mark_size) * cluster.chars().count() as f32
+            } else {
+                fonts.measure(cluster, run.font_stack, mark_size, run.font)
+            };
+            let mark_run = TextRun {
+                text: cluster.clone(),
+                x: cx - w * 0.5,
+                y: cy - mark_size * 0.5,
+                width: w,
+                font_size: mark_size,
+                letter_spacing: 0.0,
+                font_stack: run.font_stack,
+                color,
+                font: run.font,
+                node: None,
+                node_offset: 0,
+                source_len: 0,
+                rtl: false,
+                writing_mode: crate::css::WritingMode::HorizontalTb,
+                text_orientation: crate::css::TextOrientation::Mixed,
+                decoration: crate::css::TextDecoration::default(),
+            };
+            paint_glyphs_colored(canvas, &mark_run, color, clip, (0.0, 0.0), false);
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn paint_horizontal_emphasis(
+    canvas: &mut Canvas,
+    run: &TextRun,
+    clip: Option<Rect>,
+    offset: (f32, f32),
+) {
+    let l4 = run.decoration.l4_data();
+    if l4.emphasis_style == crate::css::EmphasisStyle::None {
+        return;
+    }
+    let fonts = crate::font::active_fonts();
+    let mark_size = (run.font_size * 0.5).max(4.0);
+    let color = l4.emphasis_color.unwrap_or(run.color);
+    let cy = if l4.emphasis_position.over {
+        run.y + offset.1 - l4.emphasis_clearance - mark_size * 0.55
+    } else {
+        run.y + offset.1 + run.font_size + l4.emphasis_clearance + mark_size * 0.45
+    };
+    let mut cx = run.x + offset.0;
+    for ch in run.text.chars() {
+        let mut buf = [0_u8; 4];
+        let s = ch.encode_utf8(&mut buf);
+        let char_w = if fonts.is_builtin() {
+            text_advance(run.font_size)
+        } else {
+            fonts.measure(s, run.font_stack, run.font_size, run.font)
+        };
+        if should_emphasize_char(ch) {
+            paint_emphasis_mark(
+                canvas,
+                run,
+                &l4.emphasis_style,
+                cx + char_w * 0.5,
+                cy,
+                mark_size,
+                false,
+                color,
+                clip,
+            );
+        }
+        cx += char_w + run.letter_spacing;
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn paint_vertical_emphasis(
+    canvas: &mut Canvas,
+    run: &TextRun,
+    clip: Option<Rect>,
+    offset: (f32, f32),
+    strip: f32,
+    upright: bool,
+) {
+    let l4 = run.decoration.l4_data();
+    if l4.emphasis_style == crate::css::EmphasisStyle::None {
+        return;
+    }
+    let fonts = crate::font::active_fonts();
+    let mark_size = (run.font_size * 0.5).max(4.0);
+    let color = l4.emphasis_color.unwrap_or(run.color);
+    let cx = if l4.emphasis_position.right {
+        run.x + offset.0 + strip + l4.emphasis_clearance + mark_size * 0.55
+    } else {
+        run.x + offset.0 - l4.emphasis_clearance - mark_size * 0.55
+    };
+    let mut cy = run.y + offset.1;
+    let upright_step = run.font_size + run.letter_spacing;
+    for ch in run.text.chars() {
+        let adv = if upright {
+            run.font_size
+        } else if fonts.is_builtin() {
+            text_advance(run.font_size)
+        } else {
+            let mut buf = [0_u8; 4];
+            fonts.measure(
+                ch.encode_utf8(&mut buf),
+                run.font_stack,
+                run.font_size,
+                run.font,
+            )
+        };
+        if should_emphasize_char(ch) {
+            paint_emphasis_mark(
+                canvas,
+                run,
+                &l4.emphasis_style,
+                cx,
+                cy + adv * 0.5,
+                mark_size,
+                true,
+                color,
+                clip,
+            );
+        }
+        cy += if upright {
+            upright_step
+        } else {
+            adv + run.letter_spacing
+        };
     }
 }
 
@@ -13935,12 +15145,14 @@ fn paint_outline_text_colored(
     let no_planes = canvas.planes().is_empty();
     let no_masks = canvas.masks.is_empty();
     let subpixel_tables = (lcd && canvas.opaque && no_planes)
-        .then(|| [color.red, color.green, color.blue].map(text_gamma));
+        .then(|| [color.red, color.green, color.blue].map(text_gamma_mask));
     let baseline_y = baseline.round() as i32;
     let has_clip = device_clip.is_some();
     let glyph_pad = device_size + stroke * scale + 4.0;
     let clip_left = run_bounds.0 as f32;
     let clip_right = run_bounds.1 as f32;
+    let mut last_color_face: usize = 0;
+    let mut last_face_has_color = false;
     for (index, glyph) in shaped.glyphs.iter().enumerate() {
         let Some(face) = &glyph.face else {
             continue;
@@ -13969,7 +15181,16 @@ fn paint_outline_text_colored(
         let colored = if stroke > 0.0 {
             None
         } else {
-            fonts.color_glyph(face, glyph.glyph, device_size, x, color)
+            let face_ptr = Rc::as_ptr(&face.face) as usize;
+            if face_ptr != last_color_face {
+                last_color_face = face_ptr;
+                last_face_has_color = crate::color_glyph::has_color(&face.face);
+            }
+            if last_face_has_color {
+                fonts.color_glyph(face, glyph.glyph, device_size, x, color)
+            } else {
+                None
+            }
         };
         if let Some(colored) = colored {
             canvas.blend_color_glyph(
@@ -14031,6 +15252,21 @@ fn text_gamma(luminance: u8) -> &'static [u8; 256] {
         })
     });
     &tables[usize::from(luminance >> 5)]
+}
+
+// pre-quantized 0..=32 lcd16 blend masks for each luminance bucket
+fn text_gamma_mask(luminance: u8) -> &'static [u8; 256] {
+    static MASKS: std::sync::OnceLock<[[u8; 256]; 8]> = std::sync::OnceLock::new();
+    let masks = MASKS.get_or_init(|| {
+        std::array::from_fn(|level| {
+            let table = text_gamma((level as u8) << 5);
+            std::array::from_fn(|i| {
+                let five = table[i] >> 3;
+                five + (five >> 4)
+            })
+        })
+    });
+    &masks[usize::from(luminance >> 5)]
 }
 
 fn correcting_table(src: f32, (gamma, contrast): (f32, f32)) -> [u8; 256] {

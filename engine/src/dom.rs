@@ -97,14 +97,20 @@ pub(crate) fn id_bloom_mask(id: &str) -> u64 {
 }
 
 #[inline]
-pub(crate) fn attr_bloom_mask(name: &str) -> u64 {
+pub(crate) const fn attr_bloom_mask(name: &str) -> u64 {
+    let bytes = name.as_bytes();
     let mut hash = 0xcbf2_9ce4_8422_2325_u64 ^ 0xd6e8_feb8_6659_fd93;
-    for &byte in name.as_bytes() {
-        hash ^= u64::from(byte.to_ascii_lowercase());
+    let mut i = 0;
+    while i < bytes.len() {
+        hash ^= bytes[i].to_ascii_lowercase() as u64;
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        i += 1;
     }
     (1_u64 << (hash & 63)) | (1_u64 << ((hash >> 6) & 63))
 }
+
+const CLASS_ATTR_BLOOM: u64 = attr_bloom_mask("class");
+const ID_ATTR_BLOOM: u64 = attr_bloom_mask("id");
 
 // cached byte ranges of whitespace-separated tokens inside the "class" attribute value
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -233,8 +239,19 @@ impl Attributes {
         }
     }
 
-    #[inline]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn get(&self, name: &str) -> Option<&String> {
+        if name == "class" {
+            return self
+                .class_index
+                .map(|i| &self.entries[i.get() as usize - 1].1);
+        }
+        if name == "id" {
+            return self.id_index.map(|i| &self.entries[i.get() as usize - 1].1);
+        }
+        if (self.attr_bloom & attr_bloom_mask(name)) == 0 {
+            return None;
+        }
         self.entries
             .iter()
             .find(|(key, _)| key == name)
@@ -250,8 +267,16 @@ impl Attributes {
     pub fn insert(&mut self, name: String, value: String) -> Option<String> {
         let is_class = name == "class";
         let is_id = !is_class && name == "id";
-        let mut mask = 0u64;
-        let existing = if is_class {
+        let mut mask = if is_class {
+            CLASS_ATTR_BLOOM
+        } else if is_id {
+            ID_ATTR_BLOOM
+        } else {
+            0u64
+        };
+        let existing = if self.entries.is_empty() {
+            None
+        } else if is_class {
             self.class_index.map(|i| i.get() as usize - 1)
         } else if is_id {
             self.id_index.map(|i| i.get() as usize - 1)
@@ -290,8 +315,16 @@ impl Attributes {
     pub(crate) fn insert_str(&mut self, name: &str, value: String) -> Option<String> {
         let is_class = name == "class";
         let is_id = !is_class && name == "id";
-        let mut mask = 0u64;
-        let existing = if is_class {
+        let mut mask = if is_class {
+            CLASS_ATTR_BLOOM
+        } else if is_id {
+            ID_ATTR_BLOOM
+        } else {
+            0u64
+        };
+        let existing = if self.entries.is_empty() {
+            None
+        } else if is_class {
             self.class_index.map(|i| i.get() as usize - 1)
         } else if is_id {
             self.id_index.map(|i| i.get() as usize - 1)
@@ -331,7 +364,14 @@ impl Attributes {
         if !self.contains_key(&name) {
             let is_class = name == "class";
             let is_id = !is_class && name == "id";
-            self.attr_bloom |= attr_bloom_mask(&name);
+            let mask = if is_class {
+                CLASS_ATTR_BLOOM
+            } else if is_id {
+                ID_ATTR_BLOOM
+            } else {
+                attr_bloom_mask(&name)
+            };
+            self.attr_bloom |= mask;
             let index = self.entries.len();
             self.entries.push((name, value));
             if is_class {
@@ -342,8 +382,77 @@ impl Attributes {
         }
     }
 
+    // updates or inserts in one lookup; returns None when the value already matches
+    pub(crate) fn set_if_changed(
+        &mut self,
+        name: &str,
+        value: String,
+    ) -> Option<(Option<String>, usize)> {
+        let is_class = name == "class";
+        let is_id = !is_class && name == "id";
+        let mut mask = if is_class {
+            CLASS_ATTR_BLOOM
+        } else if is_id {
+            ID_ATTR_BLOOM
+        } else {
+            0u64
+        };
+        let existing = if self.entries.is_empty() {
+            None
+        } else if is_class {
+            self.class_index.map(|i| i.get() as usize - 1)
+        } else if is_id {
+            self.id_index.map(|i| i.get() as usize - 1)
+        } else {
+            mask = attr_bloom_mask(name);
+            if (self.attr_bloom & mask) == 0 {
+                None
+            } else {
+                self.entries.iter().position(|(key, _)| key == name)
+            }
+        };
+        let (index, replaced) = match existing {
+            Some(index) => {
+                if self.entries[index].1 == value {
+                    return None;
+                }
+                (
+                    index,
+                    Some(std::mem::replace(&mut self.entries[index].1, value)),
+                )
+            }
+            None => {
+                if mask == 0 {
+                    mask = attr_bloom_mask(name);
+                }
+                self.attr_bloom |= mask;
+                let index = self.entries.len();
+                self.entries.push((name.to_string(), value));
+                (index, None)
+            }
+        };
+        if is_class {
+            self.rebuild_class_cache(index);
+        } else if is_id {
+            self.id_index = std::num::NonZeroU32::new((index + 1) as u32);
+        }
+        Some((replaced, index))
+    }
+
     pub fn remove(&mut self, name: &str) -> Option<String> {
-        let index = self.entries.iter().position(|(key, _)| key == name)?;
+        if self.entries.is_empty() {
+            return None;
+        }
+        let index = if name == "class" {
+            self.class_index?.get() as usize - 1
+        } else if name == "id" {
+            self.id_index?.get() as usize - 1
+        } else {
+            if (self.attr_bloom & attr_bloom_mask(name)) == 0 {
+                return None;
+            }
+            self.entries.iter().position(|(key, _)| key == name)?
+        };
         let removed = self.entries.remove(index).1;
         let mut bloom = 0u64;
         for (key, _) in &self.entries {
@@ -2805,7 +2914,8 @@ impl Document {
         };
         let key_ref: &str = &key;
         if self.mutations.is_none() && self.element_changes.is_none() {
-            let unblocked = key_ref == "style" && self.blocked_styles.remove(&id);
+            let is_style = key_ref == "style";
+            let unblocked = is_style && self.blocked_styles.remove(&id);
             let NodeKind::Element(element) = &mut self.slots[id.index()]
                 .node
                 .as_mut()
@@ -2814,36 +2924,40 @@ impl Document {
             else {
                 return false;
             };
-            if unblocked {
+            let (old, index) = if unblocked {
                 element.attrs.remove("style");
-            }
-            if !unblocked && element.attr(key_ref) == Some(value.as_str()) {
-                return true;
-            }
-            let old = element.attrs.insert_str(key_ref, value);
+                element
+                    .attrs
+                    .set_if_changed(key_ref, value)
+                    .expect("removed style must insert")
+            } else {
+                let Some(updated) = element.attrs.set_if_changed(key_ref, value) else {
+                    return true;
+                };
+                updated
+            };
             let attr_name = key_ref;
-            let new_value = element.attr(attr_name);
-            let custom_style = attr_name == "style"
+            let new_str = element.attrs.entries[index].1.as_str();
+            let custom_style = is_style
                 && (unblocked
                     || old.as_deref().is_some_and(|v| v.contains("--"))
-                    || new_value.is_some_and(|v| v.contains("--")));
-            let mentions_cv = attr_name == "style"
+                    || new_str.contains("--"));
+            let mentions_cv = is_style
                 && !self.has_inline_content_visibility
-                && new_value.is_some_and(style_mentions_content_visibility);
-            let mentions_timeline = attr_name == "style"
+                && style_mentions_content_visibility(new_str);
+            let mentions_timeline = is_style
                 && !self.has_inline_scroll_timeline
-                && new_value.is_some_and(style_mentions_scroll_timeline);
+                && style_mentions_scroll_timeline(new_str);
             let mentions_bidi = !self.has_bidi_content
-                && ((attr_name == "dir" && new_value.is_some())
-                    || (attr_name == "style" && new_value.is_some_and(style_mentions_bidi)));
-            let changed = (attr_name != "style")
-                .then(|| attribute_change(attr_name, old.as_deref(), new_value));
+                && (attr_name == "dir" || (is_style && style_mentions_bidi(new_str)));
+            let changed =
+                (!is_style).then(|| attribute_change(attr_name, old.as_deref(), Some(new_str)));
             self.version += 1;
             self.mark_written(id);
             if mentions_bidi {
                 self.has_bidi_content = true;
             }
-            if attr_name == "style" {
+            if is_style {
                 self.inline_style_version = next_stamp();
                 if mentions_cv {
                     self.has_inline_content_visibility = true;
@@ -3585,9 +3699,9 @@ impl Element {
         }
     }
 
-    #[inline]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn attr(&self, name: &str) -> Option<&str> {
-        if self.attrs.is_empty() {
+        if (self.attrs.attr_bloom & attr_bloom_mask(name)) == 0 {
             return None;
         }
         if let Some(value) = self.attrs.get(name) {

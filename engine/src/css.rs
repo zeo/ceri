@@ -100,7 +100,7 @@ pub struct TextDecoration {
     pub(crate) style: DecorationStyle,
     // none follows the text's color
     pub(crate) color: Option<Color>,
-    pub(crate) thickness: Option<f32>,
+    pub(crate) l4: TextDecorationL4,
     pub(crate) shadows: TextShadowList,
     pub(crate) stroke: TextStroke,
 }
@@ -108,6 +108,172 @@ pub struct TextDecoration {
 impl TextDecoration {
     pub(crate) fn has_lines(&self) -> bool {
         self.underline || self.overline || self.line_through
+    }
+
+    #[inline]
+    pub(crate) fn has_emphasis(&self) -> bool {
+        self.l4.has_emphasis()
+    }
+
+    pub(crate) fn l4_data(&self) -> TextDecorationL4Data {
+        self.l4.data()
+    }
+
+    pub(crate) fn mutate_l4(&mut self, f: impl FnOnce(&mut TextDecorationL4Data)) {
+        let mut data = self.l4.data();
+        f(&mut data);
+        self.l4 = TextDecorationL4::intern(data);
+    }
+
+    pub(crate) fn set_emphasis_clearance(&mut self, clearance: f32) {
+        if clearance <= 0.0 && self.l4.0 == 0 {
+            return;
+        }
+        self.mutate_l4(|data| data.emphasis_clearance = clearance.max(0.0));
+    }
+
+    pub(crate) fn clear_emphasis(&mut self) {
+        if !self.has_emphasis() {
+            return;
+        }
+        self.mutate_l4(|data| {
+            data.emphasis_style = EmphasisStyle::None;
+            data.emphasis_clearance = 0.0;
+        });
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) enum DecorationThickness {
+    #[default]
+    Auto,
+    FromFont,
+    Length(Length),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) enum UnderlineOffset {
+    #[default]
+    Auto,
+    Length(Length),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum SkipInk {
+    #[default]
+    Auto,
+    None,
+    All,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum EmphasisFill {
+    #[default]
+    Filled,
+    Open,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum EmphasisShape {
+    // resolves to circle in horizontal writing mode and sesame in vertical writing mode
+    #[default]
+    Default,
+    Dot,
+    Circle,
+    DoubleCircle,
+    Triangle,
+    Sesame,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum EmphasisStyle {
+    #[default]
+    None,
+    Mark(EmphasisFill, EmphasisShape),
+    String(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct EmphasisPosition {
+    pub(crate) over: bool,
+    pub(crate) right: bool,
+}
+
+impl Default for EmphasisPosition {
+    fn default() -> Self {
+        Self {
+            over: true,
+            right: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct TextDecorationL4Data {
+    pub(crate) thickness: DecorationThickness,
+    pub(crate) underline_offset: UnderlineOffset,
+    pub(crate) skip_ink: SkipInk,
+    pub(crate) emphasis_style: EmphasisStyle,
+    pub(crate) emphasis_color: Option<Color>,
+    pub(crate) emphasis_position: EmphasisPosition,
+    // outward offset past ruby annotations when ruby occupies the same side as emphasis marks
+    pub(crate) emphasis_clearance: f32,
+}
+
+// high bit flags active emphasis so hot text paths skip thread-local table lookups
+const HAS_EMPHASIS_BIT: u32 = 1 << 31;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct TextDecorationL4(u32);
+
+#[derive(Default)]
+struct TextDecorationL4Table {
+    entries: Vec<TextDecorationL4Data>,
+}
+
+thread_local! {
+    static TEXT_DECORATION_L4: RefCell<TextDecorationL4Table> =
+        RefCell::new(TextDecorationL4Table::default());
+}
+
+impl TextDecorationL4 {
+    #[inline]
+    pub(crate) fn has_emphasis(self) -> bool {
+        (self.0 & HAS_EMPHASIS_BIT) != 0
+    }
+
+    pub(crate) fn intern(data: TextDecorationL4Data) -> Self {
+        if data == TextDecorationL4Data::default() {
+            return Self(0);
+        }
+        let flag = if data.emphasis_style != EmphasisStyle::None {
+            HAS_EMPHASIS_BIT
+        } else {
+            0
+        };
+        TEXT_DECORATION_L4.with(|cell| {
+            let mut table = cell.borrow_mut();
+            if let Some(pos) = table.entries.iter().position(|entry| entry == &data) {
+                return Self(((pos + 1) as u32) | flag);
+            }
+            let id = (table.entries.len() + 1) as u32;
+            table.entries.push(data);
+            Self(id | flag)
+        })
+    }
+
+    pub(crate) fn data(self) -> TextDecorationL4Data {
+        let idx = (self.0 & !HAS_EMPHASIS_BIT) as usize;
+        if idx == 0 {
+            return TextDecorationL4Data::default();
+        }
+        TEXT_DECORATION_L4.with(|cell| {
+            cell.borrow()
+                .entries
+                .get(idx - 1)
+                .cloned()
+                .unwrap_or_default()
+        })
     }
 }
 
@@ -246,6 +412,228 @@ fn apply_text_stroke(stroke: &mut TextStroke, value: &str) {
     *stroke = parsed;
 }
 
+fn parse_decoration_thickness(value: &str) -> Option<DecorationThickness> {
+    let trimmed = value.trim();
+    if trimmed.eq_ignore_ascii_case("auto") {
+        return Some(DecorationThickness::Auto);
+    }
+    if trimmed.eq_ignore_ascii_case("from-font") {
+        return Some(DecorationThickness::FromFont);
+    }
+    if trimmed.starts_with('-') {
+        return None;
+    }
+    let len = parse_length(trimmed)?;
+    if len == Length::Auto {
+        return None;
+    }
+    Some(DecorationThickness::Length(len))
+}
+
+fn parse_underline_offset(value: &str) -> Option<UnderlineOffset> {
+    let trimmed = value.trim();
+    if trimmed.eq_ignore_ascii_case("auto") {
+        return Some(UnderlineOffset::Auto);
+    }
+    let len = parse_length(trimmed)?;
+    if len == Length::Auto {
+        return None;
+    }
+    Some(UnderlineOffset::Length(len))
+}
+
+fn parse_skip_ink(value: &str) -> Option<SkipInk> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "auto" => Some(SkipInk::Auto),
+        "none" => Some(SkipInk::None),
+        "all" => Some(SkipInk::All),
+        _ => None,
+    }
+}
+
+fn first_grapheme(s: &str) -> String {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return String::new();
+    };
+    let mut out = String::new();
+    out.push(first);
+    for ch in chars {
+        // keep trailing combining marks attached to the base character
+        if matches!(ch as u32, 0x0300..=0x036f | 0x1ab0..=0x1aff | 0x1dc0..=0x1dff | 0x20d0..=0x20ff | 0xfe00..=0xfe0f | 0xfe20..=0xfe2f)
+        {
+            out.push(ch);
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn parse_emphasis_fill(word: &str) -> Option<EmphasisFill> {
+    match word.to_ascii_lowercase().as_str() {
+        "filled" => Some(EmphasisFill::Filled),
+        "open" => Some(EmphasisFill::Open),
+        _ => None,
+    }
+}
+
+fn parse_emphasis_shape(word: &str) -> Option<EmphasisShape> {
+    match word.to_ascii_lowercase().as_str() {
+        "dot" => Some(EmphasisShape::Dot),
+        "circle" => Some(EmphasisShape::Circle),
+        "double-circle" => Some(EmphasisShape::DoubleCircle),
+        "triangle" => Some(EmphasisShape::Triangle),
+        "sesame" => Some(EmphasisShape::Sesame),
+        _ => None,
+    }
+}
+
+fn parse_emphasis_style(value: &str) -> Option<EmphasisStyle> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.eq_ignore_ascii_case("none") {
+        return Some(EmphasisStyle::None);
+    }
+    if (trimmed.starts_with('"') && trimmed.ends_with('"'))
+        || (trimmed.starts_with('\'') && trimmed.ends_with('\''))
+    {
+        let parsed = parse_css_string(trimmed)?;
+        let cluster = first_grapheme(&parsed);
+        return Some(if cluster.is_empty() {
+            EmphasisStyle::None
+        } else {
+            EmphasisStyle::String(cluster)
+        });
+    }
+    let words = split_words(trimmed);
+    if words.is_empty() || words.len() > 2 {
+        return None;
+    }
+    let mut fill: Option<EmphasisFill> = None;
+    let mut shape: Option<EmphasisShape> = None;
+    for word in words {
+        if let Some(f) = parse_emphasis_fill(word) {
+            if fill.is_some() {
+                return None;
+            }
+            fill = Some(f);
+        } else {
+            let s = parse_emphasis_shape(word)?;
+            if shape.is_some() {
+                return None;
+            }
+            shape = Some(s);
+        }
+    }
+    Some(EmphasisStyle::Mark(
+        fill.unwrap_or(EmphasisFill::Filled),
+        shape.unwrap_or(EmphasisShape::Default),
+    ))
+}
+
+fn parse_emphasis_position(value: &str) -> Option<EmphasisPosition> {
+    let words = split_words(value.trim());
+    if words.is_empty() || words.len() > 2 {
+        return None;
+    }
+    let mut over: Option<bool> = None;
+    let mut right: Option<bool> = None;
+    for word in words {
+        match word.to_ascii_lowercase().as_str() {
+            "over" if over.is_none() => over = Some(true),
+            "under" if over.is_none() => over = Some(false),
+            "right" if right.is_none() => right = Some(true),
+            "left" if right.is_none() => right = Some(false),
+            _ => return None,
+        }
+    }
+    Some(EmphasisPosition {
+        over: over?,
+        right: right.unwrap_or(true),
+    })
+}
+
+fn apply_emphasis_shorthand(
+    decoration: &mut TextDecoration,
+    value: &str,
+    color_fn: &dyn Fn(&str) -> Option<Color>,
+) {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let words = split_words(trimmed);
+    let mut saw_none = false;
+    let mut fill: Option<EmphasisFill> = None;
+    let mut shape: Option<EmphasisShape> = None;
+    let mut custom_str: Option<String> = None;
+    let mut em_color: Option<Option<Color>> = None;
+    for word in words {
+        if word.eq_ignore_ascii_case("none") {
+            if saw_none || fill.is_some() || shape.is_some() || custom_str.is_some() {
+                return;
+            }
+            saw_none = true;
+        } else if (word.starts_with('"') && word.ends_with('"'))
+            || (word.starts_with('\'') && word.ends_with('\''))
+        {
+            if saw_none || fill.is_some() || shape.is_some() || custom_str.is_some() {
+                return;
+            }
+            let Some(parsed) = parse_css_string(word) else {
+                return;
+            };
+            custom_str = Some(first_grapheme(&parsed));
+        } else if let Some(f) = parse_emphasis_fill(word) {
+            if saw_none || fill.is_some() || custom_str.is_some() {
+                return;
+            }
+            fill = Some(f);
+        } else if let Some(s) = parse_emphasis_shape(word) {
+            if saw_none || shape.is_some() || custom_str.is_some() {
+                return;
+            }
+            shape = Some(s);
+        } else if word.eq_ignore_ascii_case("currentcolor") {
+            if em_color.is_some() {
+                return;
+            }
+            em_color = Some(None);
+        } else if let Some(c) = color_fn(word) {
+            if em_color.is_some() {
+                return;
+            }
+            em_color = Some(Some(c));
+        } else {
+            return;
+        }
+    }
+    let style = if saw_none {
+        EmphasisStyle::None
+    } else if let Some(cluster) = custom_str {
+        if cluster.is_empty() {
+            EmphasisStyle::None
+        } else {
+            EmphasisStyle::String(cluster)
+        }
+    } else if fill.is_some() || shape.is_some() {
+        EmphasisStyle::Mark(
+            fill.unwrap_or(EmphasisFill::Filled),
+            shape.unwrap_or(EmphasisShape::Default),
+        )
+    } else {
+        EmphasisStyle::None
+    };
+    let color = em_color.flatten();
+    decoration.mutate_l4(|data| {
+        data.emphasis_style = style;
+        data.emphasis_color = color;
+    });
+}
+
 // the decoration keywords of text-decoration and its longhands, added to what the element
 // already draws, since an element cannot take back a line its ancestor draws
 fn apply_decoration(
@@ -253,12 +641,15 @@ fn apply_decoration(
     value: &str,
     color: &dyn Fn(&str) -> Option<Color>,
 ) {
+    let mut thickness_update: Option<DecorationThickness> = None;
     for word in split_words(value) {
         match word.to_ascii_lowercase().as_str() {
             "underline" => decoration.underline = true,
             "overline" => decoration.overline = true,
             "line-through" => decoration.line_through = true,
-            "none" | "auto" | "from-font" => {}
+            "none" => {}
+            "auto" => thickness_update = Some(DecorationThickness::Auto),
+            "from-font" => thickness_update = Some(DecorationThickness::FromFont),
             "solid" => decoration.style = DecorationStyle::Solid,
             "double" => decoration.style = DecorationStyle::Double,
             "dotted" => decoration.style = DecorationStyle::Dotted,
@@ -267,13 +658,14 @@ fn apply_decoration(
             other => {
                 if let Some(parsed) = color(other) {
                     decoration.color = Some(parsed);
-                } else if let Some(thickness) =
-                    parse_length(other).and_then(|length| length.resolve(0.0, 16.0))
-                {
-                    decoration.thickness = Some(thickness.max(0.0));
+                } else if let Some(t) = parse_decoration_thickness(other) {
+                    thickness_update = Some(t);
                 }
             }
         }
+    }
+    if let Some(thickness) = thickness_update {
+        decoration.mutate_l4(|data| data.thickness = thickness);
     }
 }
 
@@ -2376,22 +2768,22 @@ fn share_borrowed_cascade(
             (property.as_ref(), order, value.as_ref()).hash(&mut hasher);
             sum.wrapping_add(hasher.finish())
         });
-    let alike = shared.entry(hash).or_default();
-    alike.retain(|kept| kept.strong_count() > 0);
-    if let Some(found) = alike
-        .iter()
-        .filter_map(std::rc::Weak::upgrade)
-        .find(|kept| {
-            kept.len() == cascade.len()
+    if let Some(alike) = shared.get(&hash) {
+        for kept in alike {
+            if let Some(upgraded) = kept.upgrade()
+                && upgraded.len() == cascade.len()
                 && cascade.iter().all(|(property, (rank, order, value))| {
-                    kept.get(property.as_ref()).is_some_and(|(kr, ko, kv)| {
+                    upgraded.get(property.as_ref()).is_some_and(|(kr, ko, kv)| {
                         kr == rank && ko == order && kv.as_str() == value.as_ref()
                     })
                 })
-        })
-    {
-        return found;
+            {
+                return upgraded;
+            }
+        }
     }
+    let alike = shared.entry(hash).or_default();
+    alike.retain(|kept| kept.strong_count() > 0);
     let owned: Cascade = cascade
         .into_iter()
         .map(|(property, (rank, order, value))| {
@@ -2415,6 +2807,7 @@ struct AncestorBlooms {
     selector_version: u64,
     stamp: u32,
     slots: Vec<AncestorBloomSlot>,
+    scratch: Vec<(NodeId, NodeId)>,
 }
 
 thread_local! {
@@ -2430,6 +2823,7 @@ thread_local! {
             selector_version: 0,
             stamp: 1,
             slots: Vec::new(),
+            scratch: Vec::new(),
         })
     };
 }
@@ -2457,10 +2851,42 @@ fn ancestor_bloom(document: &Document, node: NodeId) -> u128 {
         {
             return slot.bloom;
         }
-        let mut chain = Vec::new();
-        let mut current = node;
+        let Some(first_parent) = document.parent_element(node) else {
+            if cache.slots.len() <= idx {
+                cache.slots.resize(idx + 1, AncestorBloomSlot::default());
+            }
+            cache.slots[idx] = AncestorBloomSlot {
+                stamp,
+                generation,
+                bloom: 0,
+            };
+            return 0;
+        };
+        let fp_idx = first_parent.index();
+        if let Some(slot) = cache.slots.get(fp_idx)
+            && slot.stamp == stamp
+            && slot.generation == first_parent.generation()
+        {
+            let mut bloom = slot.bloom;
+            if let Some(element) = document.element(first_parent) {
+                bloom |= element.self_ancestor_bloom();
+            }
+            if cache.slots.len() <= idx {
+                cache.slots.resize(idx + 1, AncestorBloomSlot::default());
+            }
+            cache.slots[idx] = AncestorBloomSlot {
+                stamp,
+                generation,
+                bloom,
+            };
+            return bloom;
+        }
+        let mut chain = std::mem::take(&mut cache.scratch);
+        chain.clear();
+        chain.push((node, first_parent));
+        let mut current = first_parent;
         let mut base = 0_u128;
-        let mut max_idx = idx;
+        let mut max_idx = idx.max(fp_idx);
         while let Some(parent) = document.parent_element(current) {
             chain.push((current, parent));
             let p_idx = parent.index();
@@ -2480,7 +2906,7 @@ fn ancestor_bloom(document: &Document, node: NodeId) -> u128 {
                 .resize(max_idx + 1, AncestorBloomSlot::default());
         }
         let mut bloom = base;
-        for (child, parent) in chain.into_iter().rev() {
+        for &(child, parent) in chain.iter().rev() {
             if let Some(element) = document.element(parent) {
                 bloom |= element.self_ancestor_bloom();
             }
@@ -2495,6 +2921,8 @@ fn ancestor_bloom(document: &Document, node: NodeId) -> u128 {
             generation,
             bloom,
         };
+        chain.clear();
+        cache.scratch = chain;
         bloom
     })
 }
@@ -2509,6 +2937,8 @@ pub(crate) fn forget_custom_property_passes() {
         let mut cache = cache.borrow_mut();
         cache.slots.clear();
         cache.slots.shrink_to_fit();
+        cache.scratch.clear();
+        cache.scratch.shrink_to_fit();
         cache.stamp = 1;
     });
     INHERITED_CUSTOM_CACHE.with(|cache| {
@@ -3796,10 +4226,55 @@ pub(crate) struct Gradient {
     pub(crate) interpolation: Option<ColorInterpolation>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum MaskMode {
+    #[default]
+    MatchSource,
+    Alpha,
+    Luminance,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum MaskComposite {
+    #[default]
+    Add,
+    Subtract,
+    Intersect,
+    Exclude,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum MaskBox {
+    ContentBox,
+    PaddingBox,
+    #[default]
+    BorderBox,
+    FillBox,
+    StrokeBox,
+    ViewBox,
+    // valid on mask-clip only
+    NoClip,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum LayerImage {
+    // transparent placeholder layer inside multi-layer mask stacks
+    None,
     Url(crate::image::ImageSource),
     Gradient(Gradient),
+    // svg <mask id="..."> reference from url(#id)
+    SvgMask(u32),
+    // resolved svg <mask> scene built during html layout
+    SvgMaskScene(Rc<crate::svg::MaskScene>),
+}
+
+// mask-only longhand lists kept boxed so background layer lists stay compact
+#[derive(Clone, Debug, Default, PartialEq)]
+struct MaskLayerLists {
+    modes: Vec<MaskMode>,
+    composites: Vec<MaskComposite>,
+    clips: Vec<MaskBox>,
+    origins: Vec<MaskBox>,
 }
 
 // the background or mask longhand lists; the others cycle to the length of the image list
@@ -3809,6 +4284,23 @@ pub(crate) struct Layers {
     sizes: Vec<BackgroundSize>,
     positions: Vec<(Length, Length)>,
     repeats: Vec<BackgroundRepeat>,
+    mask: Option<Box<MaskLayerLists>>,
+}
+
+impl Layers {
+    fn mask_mut(&mut self) -> &mut MaskLayerLists {
+        self.mask.get_or_insert_with(Default::default)
+    }
+
+    fn normalize_mask(&mut self) {
+        if self
+            .mask
+            .as_deref()
+            .is_some_and(|m| m == &MaskLayerLists::default())
+        {
+            self.mask = None;
+        }
+    }
 }
 
 // one image layer as paint draws it
@@ -3818,6 +4310,12 @@ pub(crate) struct BackgroundLayer {
     pub(crate) size: BackgroundSize,
     pub(crate) position: (Length, Length),
     pub(crate) repeat: BackgroundRepeat,
+    pub(crate) mode: MaskMode,
+    pub(crate) composite: MaskComposite,
+    pub(crate) clip: MaskBox,
+    pub(crate) origin: MaskBox,
+    // border + padding insets [top, right, bottom, left] resolved only for content-box/fill-box masks
+    pub(crate) mask_insets: Option<Box<[f32; 4]>>,
 }
 
 // layer lists kept outside the copyable computed style
@@ -3829,17 +4327,27 @@ thread_local! {
         RefCell::new(crate::intern::Table::new());
 }
 
+fn cycled_layer<T: Copy>(list: &[T], index: usize, initial: T) -> T {
+    list.get(index % list.len().max(1))
+        .copied()
+        .unwrap_or(initial)
+}
+
 impl LayerList {
+    pub(crate) fn has_active_layers(self) -> bool {
+        LAYER_LISTS.with(|lists| {
+            lists
+                .borrow()
+                .get(self.0)
+                .is_some_and(|layers| layers.images.iter().any(Option::is_some))
+        })
+    }
+
     // first layer on top; a layer whose image is none paints nothing
     pub(crate) fn layers(self) -> Vec<BackgroundLayer> {
         let Some(layers) = LAYER_LISTS.with(|lists| lists.borrow().get(self.0)) else {
             return Vec::new();
         };
-        fn cycled<T: Copy>(list: &[T], index: usize, initial: T) -> T {
-            list.get(index % list.len().max(1))
-                .copied()
-                .unwrap_or(initial)
-        }
         layers
             .images
             .iter()
@@ -3847,14 +4355,66 @@ impl LayerList {
             .filter_map(|(index, image)| {
                 Some(BackgroundLayer {
                     image: image.clone()?,
-                    size: cycled(&layers.sizes, index, BackgroundSize::Auto),
-                    position: cycled(&layers.positions, index, (Length::px(0.0), Length::px(0.0))),
-                    repeat: cycled(
+                    size: cycled_layer(&layers.sizes, index, BackgroundSize::Auto),
+                    position: cycled_layer(
+                        &layers.positions,
+                        index,
+                        (Length::px(0.0), Length::px(0.0)),
+                    ),
+                    repeat: cycled_layer(
                         &layers.repeats,
                         index,
                         BackgroundRepeat { x: true, y: true },
                     ),
+                    mode: MaskMode::MatchSource,
+                    composite: MaskComposite::Add,
+                    clip: MaskBox::BorderBox,
+                    origin: MaskBox::BorderBox,
+                    mask_insets: None,
                 })
+            })
+            .collect()
+    }
+
+    // first layer on top; empty when all mask images are none, otherwise keeps none slots for compositing
+    pub(crate) fn mask_layers(self) -> Vec<BackgroundLayer> {
+        let Some(layers) = LAYER_LISTS.with(|lists| lists.borrow().get(self.0)) else {
+            return Vec::new();
+        };
+        if !layers.images.iter().any(Option::is_some) {
+            return Vec::new();
+        }
+        let m = layers.mask.as_deref();
+        layers
+            .images
+            .iter()
+            .enumerate()
+            .map(|(index, image)| BackgroundLayer {
+                image: image.clone().unwrap_or(LayerImage::None),
+                size: cycled_layer(&layers.sizes, index, BackgroundSize::Auto),
+                position: cycled_layer(
+                    &layers.positions,
+                    index,
+                    (Length::px(0.0), Length::px(0.0)),
+                ),
+                repeat: cycled_layer(
+                    &layers.repeats,
+                    index,
+                    BackgroundRepeat { x: true, y: true },
+                ),
+                mode: m.map_or(MaskMode::MatchSource, |ml| {
+                    cycled_layer(&ml.modes, index, MaskMode::MatchSource)
+                }),
+                composite: m.map_or(MaskComposite::Add, |ml| {
+                    cycled_layer(&ml.composites, index, MaskComposite::Add)
+                }),
+                clip: m.map_or(MaskBox::BorderBox, |ml| {
+                    cycled_layer(&ml.clips, index, MaskBox::BorderBox)
+                }),
+                origin: m.map_or(MaskBox::BorderBox, |ml| {
+                    cycled_layer(&ml.origins, index, MaskBox::BorderBox)
+                }),
+                mask_insets: None,
             })
             .collect()
     }
@@ -5978,7 +6538,29 @@ impl Style {
     }
 
     pub(crate) fn mask_layers(&self) -> Vec<BackgroundLayer> {
-        self.masks.map(LayerList::layers).unwrap_or_default()
+        if let Some(list) = self.masks {
+            return list.mask_layers();
+        }
+        let url = self.svg.mask_url();
+        if url != 0 {
+            return vec![BackgroundLayer {
+                image: LayerImage::SvgMask(url),
+                size: BackgroundSize::Auto,
+                position: (Length::px(0.0), Length::px(0.0)),
+                repeat: BackgroundRepeat { x: true, y: true },
+                mode: MaskMode::MatchSource,
+                composite: MaskComposite::Add,
+                clip: MaskBox::BorderBox,
+                origin: MaskBox::BorderBox,
+                mask_insets: None,
+            }];
+        }
+        Vec::new()
+    }
+
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    pub(crate) fn has_active_mask(&self) -> bool {
+        self.masks.is_some_and(LayerList::has_active_layers) || self.svg.mask_url() != 0
     }
 
     pub(crate) fn contain_intrinsic_axes(&self) -> [ContainIntrinsic; 2] {
@@ -10961,10 +11543,12 @@ impl Stylesheet {
             && !has_reg_motion
             && !has_active_scroll_timelines()
             && own.is_none_or(|node| {
-                let sized_media = matches!(name, "img" | "canvas" | "video")
+                let sized_media = !context.state.image_sizes.is_empty()
+                    && matches!(name, "img" | "canvas" | "video")
                     && context.state.image_sizes.contains_key(&node);
                 !sized_media
-                    && !context.state.script_animations.contains_key(&node)
+                    && (context.state.script_animations.is_empty()
+                        || !context.state.script_animations.contains_key(&node))
                     && !has_node_transition(context.state, node)
                     && !self.has_starting_transition(context.document, node)
             });
@@ -12846,17 +13430,24 @@ impl Stylesheet {
         element: &Element,
         state: &StyleState,
     ) -> bool {
-        if state.script_animations.contains_key(&node) {
+        if !state.script_animations.is_empty() && state.script_animations.contains_key(&node) {
             return true;
         }
-        if !document.style_blocked(node)
-            && element
-                .attr("style")
-                .is_some_and(|inline| inline.contains("transition") || inline.contains("animation"))
+        if element
+            .attr("style")
+            .is_some_and(|inline| inline.contains("transition") || inline.contains("animation"))
+            && !document.style_blocked(node)
         {
             return true;
         }
         let is_root = is_root_element(document, node, state);
+        if !self
+            .indexes
+            .motion_index
+            .has_candidates(element, None, is_root)
+        {
+            return false;
+        }
         let elem_bloom = element.class_bloom();
         let ancestors = ancestor_bloom(document, node);
         let active_flags = active_state_flags(state);
@@ -13655,10 +14246,14 @@ impl Stylesheet {
             crate::profile::count("style: cascade unkept, outside a style pass");
             return cascade();
         }
-        let inline = document
-            .element(node)
-            .and_then(|element| element.attr("style"))
-            .filter(|_| pseudo.is_none() && !document.style_blocked(node));
+        let inline = if pseudo.is_none() {
+            document
+                .element(node)
+                .and_then(|element| element.attr("style"))
+                .filter(|_| !document.style_blocked(node))
+        } else {
+            None
+        };
         let pseudo_key = pseudo_cache_key(pseudo);
         let key = (node, pseudo_key);
         let cached = {
@@ -21242,11 +21837,48 @@ fn reset_inherited_property(style: &mut Style, from: &Style, property: &str) -> 
         "text-align" => style.text_align = from.text_align,
         "text-transform" => style.text_transform = from.text_transform,
         "text-decoration" | "-webkit-text-decoration" | "text-decoration-line" => {
+            let from_t = from.text_decoration.l4_data().thickness;
+            let mut l4 = style.text_decoration.l4_data();
+            l4.thickness = from_t;
             style.text_decoration = TextDecoration {
+                l4: TextDecorationL4::intern(l4),
                 shadows: style.text_decoration.shadows,
                 stroke: style.text_decoration.stroke,
                 ..from.text_decoration
             };
+        }
+        "text-decoration-thickness" => {
+            let t = from.text_decoration.l4_data().thickness;
+            style.text_decoration.mutate_l4(|d| d.thickness = t);
+        }
+        "text-underline-offset" => {
+            let o = from.text_decoration.l4_data().underline_offset;
+            style.text_decoration.mutate_l4(|d| d.underline_offset = o);
+        }
+        "text-decoration-skip-ink" => {
+            let s = from.text_decoration.l4_data().skip_ink;
+            style.text_decoration.mutate_l4(|d| d.skip_ink = s);
+        }
+        "text-emphasis" | "-webkit-text-emphasis" => {
+            let fd = from.text_decoration.l4_data();
+            style.text_decoration.mutate_l4(|d| {
+                d.emphasis_style = fd.emphasis_style;
+                d.emphasis_color = fd.emphasis_color;
+            });
+        }
+        "text-emphasis-style" | "-webkit-text-emphasis-style" => {
+            let es = from.text_decoration.l4_data().emphasis_style;
+            style.text_decoration.mutate_l4(|d| d.emphasis_style = es);
+        }
+        "text-emphasis-color" | "-webkit-text-emphasis-color" => {
+            let ec = from.text_decoration.l4_data().emphasis_color;
+            style.text_decoration.mutate_l4(|d| d.emphasis_color = ec);
+        }
+        "text-emphasis-position" | "-webkit-text-emphasis-position" => {
+            let ep = from.text_decoration.l4_data().emphasis_position;
+            style
+                .text_decoration
+                .mutate_l4(|d| d.emphasis_position = ep);
         }
         "text-shadow" => style.text_decoration.shadows = from.text_decoration.shadows,
         "visibility" => style.visibility = from.visibility,
@@ -21433,9 +22065,26 @@ fn reset_property(style: &mut Style, from: &Style, property: &str) {
                 .map_or(Length::px(0.0), |s| s.data().margin);
             style.shape_outside = ShapeOutsideStyle::intern(data);
         }
-        "mask" => {
+        "mask" | "-webkit-mask" => {
             style.masks = from.masks;
             style.svg.set_mask_url(from.svg.mask_url());
+        }
+        "mask-image"
+        | "mask-mode"
+        | "mask-composite"
+        | "mask-clip"
+        | "mask-origin"
+        | "mask-position"
+        | "mask-repeat"
+        | "mask-size"
+        | "-webkit-mask-image"
+        | "-webkit-mask-composite"
+        | "-webkit-mask-clip"
+        | "-webkit-mask-origin"
+        | "-webkit-mask-position"
+        | "-webkit-mask-repeat"
+        | "-webkit-mask-size" => {
+            reset_mask_longhand(style, from, property);
         }
         "backdrop-filter" => style.backdrop_filter = from.backdrop_filter,
         "opacity" => style.opacity = from.opacity,
@@ -21808,6 +22457,16 @@ const SUPPORTED_PROPERTIES: &[&str] = &[
     "text-decoration-style",
     "text-decoration-color",
     "text-decoration-thickness",
+    "text-decoration-skip-ink",
+    "text-underline-offset",
+    "text-emphasis",
+    "text-emphasis-style",
+    "text-emphasis-color",
+    "text-emphasis-position",
+    "-webkit-text-emphasis",
+    "-webkit-text-emphasis-style",
+    "-webkit-text-emphasis-color",
+    "-webkit-text-emphasis-position",
     "text-shadow",
     "-webkit-text-stroke",
     "-webkit-text-stroke-width",
@@ -21816,7 +22475,10 @@ const SUPPORTED_PROPERTIES: &[&str] = &[
     "background-clip",
     "-webkit-background-clip",
     "-webkit-mask",
+    "-webkit-mask-clip",
+    "-webkit-mask-composite",
     "-webkit-mask-image",
+    "-webkit-mask-origin",
     "-webkit-mask-position",
     "-webkit-mask-repeat",
     "-webkit-mask-size",
@@ -21977,7 +22639,11 @@ const SUPPORTED_PROPERTIES: &[&str] = &[
     "margin-right",
     "margin-top",
     "mask",
+    "mask-clip",
+    "mask-composite",
     "mask-image",
+    "mask-mode",
+    "mask-origin",
     "mask-position",
     "mask-repeat",
     "mask-size",
@@ -23105,8 +23771,8 @@ u, ins { text-decoration: underline }
 s, strike, del { text-decoration: line-through }
 ruby { display: ruby }
 rb { display: ruby-base }
-rt { display: ruby-text; font-size: 50%; line-height: 1 }
-rtc { display: ruby-text-container; font-size: 50%; line-height: 1 }
+rt { display: ruby-text; font-size: 50%; line-height: 1; text-emphasis: none }
+rtc { display: ruby-text-container; font-size: 50%; line-height: 1; text-emphasis: none }
 rp { display: none }
 center, th, caption { text-align: center }
 ul, ol, menu { padding-left: 40px }
@@ -23553,9 +24219,55 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
         "text-decoration"
         | "text-decoration-line"
         | "text-decoration-style"
-        | "text-decoration-color"
-        | "text-decoration-thickness" => {
+        | "text-decoration-color" => {
             apply_decoration(&mut style.text_decoration, value, &parse_color)
+        }
+        "text-decoration-thickness" => {
+            if let Some(thickness) = parse_decoration_thickness(value) {
+                style
+                    .text_decoration
+                    .mutate_l4(|data| data.thickness = thickness);
+            }
+        }
+        "text-underline-offset" => {
+            if let Some(offset) = parse_underline_offset(value) {
+                style
+                    .text_decoration
+                    .mutate_l4(|data| data.underline_offset = offset);
+            }
+        }
+        "text-decoration-skip-ink" => {
+            if let Some(skip) = parse_skip_ink(value) {
+                style.text_decoration.mutate_l4(|data| data.skip_ink = skip);
+            }
+        }
+        "text-emphasis" | "-webkit-text-emphasis" => {
+            apply_emphasis_shorthand(&mut style.text_decoration, value, &parse_color);
+        }
+        "text-emphasis-style" | "-webkit-text-emphasis-style" => {
+            if let Some(em_style) = parse_emphasis_style(value) {
+                style
+                    .text_decoration
+                    .mutate_l4(|data| data.emphasis_style = em_style);
+            }
+        }
+        "text-emphasis-color" | "-webkit-text-emphasis-color" => {
+            if value.trim().eq_ignore_ascii_case("currentcolor") {
+                style
+                    .text_decoration
+                    .mutate_l4(|data| data.emphasis_color = None);
+            } else if let Some(color) = parse_color(value) {
+                style
+                    .text_decoration
+                    .mutate_l4(|data| data.emphasis_color = Some(color));
+            }
+        }
+        "text-emphasis-position" | "-webkit-text-emphasis-position" => {
+            if let Some(pos) = parse_emphasis_position(value) {
+                style
+                    .text_decoration
+                    .mutate_l4(|data| data.emphasis_position = pos);
+            }
         }
         "text-shadow" => {
             if let Some(list) = parse_text_shadows(value) {
@@ -24144,12 +24856,21 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
         | "mask-size"
         | "mask-position"
         | "mask-repeat"
+        | "mask-mode"
+        | "mask-composite"
+        | "mask-clip"
+        | "mask-origin"
         | "-webkit-mask-image"
         | "-webkit-mask-size"
         | "-webkit-mask-position"
-        | "-webkit-mask-repeat" => {
-            if let Some(list) = edit_layers(style.masks, property, value) {
+        | "-webkit-mask-repeat"
+        | "-webkit-mask-composite"
+        | "-webkit-mask-clip"
+        | "-webkit-mask-origin" => {
+            if let Some(list) = edit_mask_layers(style.masks, style.svg.mask_url(), property, value)
+            {
                 style.masks = Some(list);
+                style.svg.set_mask_url(0);
             }
         }
         "aspect-ratio" => {
@@ -25306,6 +26027,102 @@ fn parse_layer_image(value: &str) -> Option<Option<LayerImage>> {
     parse_gradient(value).map(|gradient| Some(LayerImage::Gradient(gradient)))
 }
 
+fn parse_mask_image(value: &str) -> Option<Option<LayerImage>> {
+    let value = value.trim();
+    if value.eq_ignore_ascii_case("none") {
+        return Some(None);
+    }
+    if let Some(id) = crate::svg::parse_url_ref(value) {
+        return Some(Some(LayerImage::SvgMask(id)));
+    }
+    parse_layer_image(value)
+}
+
+fn parse_mask_mode(value: &str) -> Option<MaskMode> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "match-source" => Some(MaskMode::MatchSource),
+        "alpha" => Some(MaskMode::Alpha),
+        "luminance" => Some(MaskMode::Luminance),
+        _ => None,
+    }
+}
+
+fn parse_mask_composite(value: &str) -> Option<MaskComposite> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "add" | "source-over" => Some(MaskComposite::Add),
+        "subtract" | "source-out" => Some(MaskComposite::Subtract),
+        "intersect" | "source-in" => Some(MaskComposite::Intersect),
+        "exclude" | "xor" => Some(MaskComposite::Exclude),
+        _ => None,
+    }
+}
+
+fn parse_mask_box(value: &str, allow_no_clip: bool) -> Option<MaskBox> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "content-box" => Some(MaskBox::ContentBox),
+        "padding-box" => Some(MaskBox::PaddingBox),
+        "border-box" => Some(MaskBox::BorderBox),
+        "fill-box" => Some(MaskBox::FillBox),
+        "stroke-box" => Some(MaskBox::StrokeBox),
+        "view-box" => Some(MaskBox::ViewBox),
+        "no-clip" if allow_no_clip => Some(MaskBox::NoClip),
+        _ => None,
+    }
+}
+
+fn layers_snapshot(list: Option<LayerList>, svg_mask_url: u32) -> Layers {
+    if let Some(list) = list
+        && let Some(layers) = LAYER_LISTS.with(|lists| lists.borrow().get(list.0))
+    {
+        return (*layers).clone();
+    }
+    let mut layers = Layers::default();
+    if svg_mask_url != 0 {
+        layers.images.push(Some(LayerImage::SvgMask(svg_mask_url)));
+    }
+    layers
+}
+
+fn reset_mask_longhand(style: &mut Style, from: &Style, property: &str) {
+    let mut layers = layers_snapshot(style.masks, style.svg.mask_url());
+    let src = layers_snapshot(from.masks, from.svg.mask_url());
+    match property.rsplit('-').next().unwrap_or_default() {
+        "image" => layers.images = src.images,
+        "size" => layers.sizes = src.sizes,
+        "position" => layers.positions = src.positions,
+        "repeat" => layers.repeats = src.repeats,
+        "mode" => {
+            layers.mask_mut().modes = src.mask.map_or_else(Vec::new, |m| m.modes);
+            layers.normalize_mask();
+        }
+        "composite" => {
+            layers.mask_mut().composites = src.mask.map_or_else(Vec::new, |m| m.composites);
+            layers.normalize_mask();
+        }
+        "clip" => {
+            layers.mask_mut().clips = src.mask.map_or_else(Vec::new, |m| m.clips);
+            layers.normalize_mask();
+        }
+        "origin" => {
+            layers.mask_mut().origins = src.mask.map_or_else(Vec::new, |m| m.origins);
+            layers.normalize_mask();
+        }
+        _ => return,
+    }
+    if layers == Layers::default() {
+        style.masks = None;
+    } else {
+        let key_val = format!(
+            "reset:{}:{:?}:{}",
+            style.svg.mask_url(),
+            from.masks.map(|l| l.0),
+            from.svg.mask_url()
+        );
+        style.masks = Some(intern_layers(style.masks, property, &key_val, layers));
+    }
+    style.svg.set_mask_url(0);
+}
+
 // a longhand edits one list of the layers already declared
 fn edit_layers(list: Option<LayerList>, property: &str, value: &str) -> Option<LayerList> {
     let mut layers = list
@@ -25326,6 +26143,48 @@ fn edit_layers(list: Option<LayerList>, property: &str, value: &str) -> Option<L
         _ => return None,
     }
     Some(intern_layers(list, property, value, layers))
+}
+
+fn edit_mask_layers(
+    list: Option<LayerList>,
+    svg_mask_url: u32,
+    property: &str,
+    value: &str,
+) -> Option<LayerList> {
+    let mut layers = layers_snapshot(list, svg_mask_url);
+    let parts = split_top_level(value);
+    let parts = parts.iter().map(|part| part.trim());
+    match property.rsplit('-').next()? {
+        "image" => layers.images = parts.map(parse_mask_image).collect::<Option<_>>()?,
+        "size" => layers.sizes = parts.map(parse_background_size).collect::<Option<_>>()?,
+        "position" => {
+            layers.positions = parts
+                .map(parse_background_position)
+                .collect::<Option<_>>()?
+        }
+        "repeat" => layers.repeats = parts.map(parse_background_repeat).collect::<Option<_>>()?,
+        "mode" => layers.mask_mut().modes = parts.map(parse_mask_mode).collect::<Option<_>>()?,
+        "composite" => {
+            layers.mask_mut().composites = parts.map(parse_mask_composite).collect::<Option<_>>()?
+        }
+        "clip" => {
+            layers.mask_mut().clips = parts
+                .map(|part| parse_mask_box(part, true))
+                .collect::<Option<_>>()?
+        }
+        "origin" => {
+            layers.mask_mut().origins = parts
+                .map(|part| parse_mask_box(part, false))
+                .collect::<Option<_>>()?
+        }
+        _ => return None,
+    }
+    let key_val = if svg_mask_url != 0 {
+        format!("#{svg_mask_url}|{value}")
+    } else {
+        value.to_string()
+    };
+    Some(intern_layers(list, property, &key_val, layers))
 }
 
 // keyed by the list edited and the current color, which a gradient stop may take
@@ -27020,7 +27879,9 @@ struct InheritedCustomCache {
     document: u64,
     selector_version: u64,
     stamp: u64,
+    only_owner: Option<NodeId>,
     slots: Vec<InheritedCustomSlot>,
+    scratch: Vec<NodeId>,
 }
 
 thread_local! {
@@ -27030,7 +27891,9 @@ thread_local! {
             document: 0,
             selector_version: 0,
             stamp: 1,
+            only_owner: None,
             slots: Vec::new(),
+            scratch: Vec::new(),
         })
     };
 }
@@ -27056,15 +27919,17 @@ pub(crate) fn inherited_custom_properties<'a>(
     let props_id = state.custom_properties.id();
     let doc_id = document.identity();
     let version = document.selector_version();
-    let single_owner = (state.custom_properties.len() == 1)
-        .then(|| state.custom_properties.iter().next())
-        .flatten();
     let owner = INHERITED_CUSTOM_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         if cache.props_id != props_id
             || cache.document != doc_id
             || cache.selector_version != version
         {
+            if cache.props_id != props_id {
+                cache.only_owner = (state.custom_properties.len() == 1)
+                    .then(|| state.custom_properties.keys().next().copied())
+                    .flatten();
+            }
             cache.props_id = props_id;
             cache.document = doc_id;
             cache.selector_version = version;
@@ -27083,8 +27948,54 @@ pub(crate) fn inherited_custom_properties<'a>(
         {
             return slot.owner;
         }
-        let mut chain = Vec::new();
-        let mut current = node;
+        let single_owner = cache.only_owner;
+        let own_hit = if let Some(only) = single_owner {
+            node == only
+        } else {
+            state.custom_properties.contains_key(&node)
+        };
+        if own_hit {
+            if idx >= cache.slots.len() {
+                cache.slots.resize(idx + 1, InheritedCustomSlot::default());
+            }
+            cache.slots[idx] = InheritedCustomSlot {
+                stamp,
+                generation,
+                owner: Some(node),
+            };
+            return Some(node);
+        }
+        let Some(first_parent) = document.parent(node) else {
+            if idx >= cache.slots.len() {
+                cache.slots.resize(idx + 1, InheritedCustomSlot::default());
+            }
+            cache.slots[idx] = InheritedCustomSlot {
+                stamp,
+                generation,
+                owner: None,
+            };
+            return None;
+        };
+        let fp_idx = first_parent.index();
+        if let Some(slot) = cache.slots.get(fp_idx)
+            && slot.stamp == stamp
+            && slot.generation == first_parent.generation()
+        {
+            let resolved = slot.owner;
+            if idx >= cache.slots.len() {
+                cache.slots.resize(idx + 1, InheritedCustomSlot::default());
+            }
+            cache.slots[idx] = InheritedCustomSlot {
+                stamp,
+                generation,
+                owner: resolved,
+            };
+            return resolved;
+        }
+        let mut chain = std::mem::take(&mut cache.scratch);
+        chain.clear();
+        chain.push(node);
+        let mut current = first_parent;
         let mut resolved = None;
         let mut max_idx = idx;
         loop {
@@ -27096,7 +28007,7 @@ pub(crate) fn inherited_custom_properties<'a>(
                 resolved = slot.owner;
                 break;
             }
-            if let Some((&only_owner, _)) = single_owner {
+            if let Some(only_owner) = single_owner {
                 if current == only_owner {
                     resolved = Some(only_owner);
                     chain.push(current);
@@ -27121,19 +28032,18 @@ pub(crate) fn inherited_custom_properties<'a>(
                 .slots
                 .resize(max_idx + 1, InheritedCustomSlot::default());
         }
-        for member in chain {
+        for &member in &chain {
             cache.slots[member.index()] = InheritedCustomSlot {
                 stamp,
                 generation: member.generation(),
                 owner: resolved,
             };
         }
+        chain.clear();
+        cache.scratch = chain;
         resolved
     });
     let owner = owner?;
-    if let Some((_, map)) = single_owner {
-        return Some(map);
-    }
     state.custom_properties.get(&owner)
 }
 
@@ -27223,11 +28133,11 @@ fn find_var_function(value: &str) -> Option<usize> {
     if bytes.len() < 5 {
         return None;
     }
-    let mut pos = 3;
+    let mut pos = 0;
     while pos < bytes.len() {
-        let rel = bytes[pos..].iter().position(|&b| b == b'(')?;
+        let rel = value[pos..].find('(')?;
         let open = pos + rel;
-        if bytes[open - 3..open].eq_ignore_ascii_case(b"var") {
+        if open >= 3 && bytes[open - 3..open].eq_ignore_ascii_case(b"var") {
             return Some(open - 3);
         }
         pos = open + 1;
@@ -27573,17 +28483,51 @@ fn parse_layer_shorthand(value: &str, mask: bool) -> Option<(Layers, Color)> {
         let mut image = None;
         let mut positions = Vec::new();
         let mut repeat = Vec::new();
+        let mut mode: Option<MaskMode> = None;
+        let mut composite: Option<MaskComposite> = None;
+        let mut origin: Option<MaskBox> = None;
+        let mut clip: Option<MaskBox> = None;
         for word in split_words(place).into_iter().chain(trailing) {
             let lower = word.to_ascii_lowercase();
-            if image.is_none()
-                && let Some(parsed) = parse_layer_image(word)
-            {
+            let parsed_image = if image.is_none() {
+                if mask {
+                    parse_mask_image(word)
+                } else {
+                    parse_layer_image(word)
+                }
+            } else {
+                None
+            };
+            if let Some(parsed) = parsed_image {
                 image = Some(parsed);
             } else if matches!(
                 lower.as_str(),
-                "repeat" | "no-repeat" | "repeat-x" | "repeat-y"
+                "repeat" | "no-repeat" | "repeat-x" | "repeat-y" | "space" | "round"
             ) {
                 repeat.push(word);
+            } else if mask
+                && mode.is_none()
+                && let Some(parsed) = parse_mask_mode(word)
+            {
+                mode = Some(parsed);
+            } else if mask
+                && composite.is_none()
+                && let Some(parsed) = parse_mask_composite(word)
+            {
+                composite = Some(parsed);
+            } else if mask && let Some(parsed) = parse_mask_box(word, true) {
+                if parsed == MaskBox::NoClip {
+                    if clip.is_some() {
+                        return None;
+                    }
+                    clip = Some(MaskBox::NoClip);
+                } else if origin.is_none() {
+                    origin = Some(parsed);
+                } else if clip.is_none() {
+                    clip = Some(parsed);
+                } else {
+                    return None;
+                }
             } else if !mask
                 && index + 1 == parts.len()
                 && let Some(color) = parse_color(word)
@@ -27591,9 +28535,8 @@ fn parse_layer_shorthand(value: &str, mask: bool) -> Option<(Layers, Color)> {
                 background = color;
             } else if !matches!(
                 (mask, lower.as_str()),
-                (_, "border-box" | "padding-box" | "content-box")
+                (false, "border-box" | "padding-box" | "content-box")
                     | (false, "scroll" | "fixed" | "local")
-                    | (true, "alpha" | "match-source" | "add")
             ) {
                 positions.push(word);
             }
@@ -27614,6 +28557,15 @@ fn parse_layer_shorthand(value: &str, mask: bool) -> Option<(Layers, Color)> {
         } else {
             parse_background_repeat(&repeat.join(" "))?
         });
+        if mask {
+            let ml = layers.mask_mut();
+            ml.modes.push(mode.unwrap_or(MaskMode::MatchSource));
+            ml.composites.push(composite.unwrap_or(MaskComposite::Add));
+            let resolved_origin = origin.unwrap_or(MaskBox::BorderBox);
+            let resolved_clip = clip.or(origin).unwrap_or(MaskBox::BorderBox);
+            ml.origins.push(resolved_origin);
+            ml.clips.push(resolved_clip);
+        }
     }
     Some((layers, background))
 }
@@ -27667,13 +28619,28 @@ pub(crate) fn parse_background_position(value: &str) -> Option<(Length, Length)>
 
 fn parse_background_repeat(value: &str) -> Option<BackgroundRepeat> {
     let repeat = |x, y| Some(BackgroundRepeat { x, y });
-    match value.trim().to_ascii_lowercase().as_str() {
-        "repeat" | "repeat repeat" => repeat(true, true),
-        "no-repeat" | "no-repeat no-repeat" => repeat(false, false),
-        "repeat-x" | "repeat no-repeat" => repeat(true, false),
-        "repeat-y" | "no-repeat repeat" => repeat(false, true),
-        _ => None,
+    let trimmed = value.trim().to_ascii_lowercase();
+    match trimmed.as_str() {
+        "repeat" | "repeat repeat" => return repeat(true, true),
+        "no-repeat" | "no-repeat no-repeat" => return repeat(false, false),
+        "repeat-x" | "repeat no-repeat" => return repeat(true, false),
+        "repeat-y" | "no-repeat repeat" => return repeat(false, true),
+        "space" | "round" => return repeat(true, true),
+        _ => {}
     }
+    let words = split_words(&trimmed);
+    if words.len() == 2 {
+        let axis = |w: &str| match w {
+            "repeat" | "space" | "round" => Some(true),
+            "no-repeat" => Some(false),
+            _ => None,
+        };
+        return Some(BackgroundRepeat {
+            x: axis(words[0])?,
+            y: axis(words[1])?,
+        });
+    }
+    None
 }
 
 // "16 / 9", "1.5" or "auto 4 / 3"; Some(None) clears a declared ratio
@@ -27812,41 +28779,54 @@ fn default_display(name: &str) -> Display {
 // the text without its comments, and after each comment taken out, where it was in the text
 // left and how many bytes all of them so far took
 fn strip_comments(source: &str) -> (String, Vec<(usize, usize)>) {
-    let mut output = String::with_capacity(source.len());
+    if !source.contains("/*") {
+        return (source.to_owned(), Vec::new());
+    }
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut output = String::with_capacity(len);
     let mut shifts = Vec::new();
-    let mut characters = source.char_indices().peekable();
-    let mut quote = None;
-    while let Some((index, character)) = characters.next() {
+    let mut quote: Option<u8> = None;
+    let mut chunk_start = 0usize;
+    let mut i = 0usize;
+    while i < len {
+        let b = bytes[i];
         match quote {
             Some(expected) => {
-                output.push(character);
-                if character == '\\' {
-                    if let Some((_, escaped)) = characters.next() {
-                        output.push(escaped);
-                    }
-                } else if character == expected {
+                if b == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b == expected {
                     quote = None;
                 }
+                i += 1;
             }
-            None if character == '/' && source[index..].starts_with("/*") => {
-                match source[index + 2..].find("*/") {
+            None if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' => {
+                output.push_str(&source[chunk_start..i]);
+                match source[i + 2..].find("*/") {
                     Some(end) => {
-                        let resume = index + 2 + end + 2;
+                        let resume = i + 2 + end + 2;
                         shifts.push((output.len(), resume - output.len()));
-                        while characters.peek().is_some_and(|(next, _)| *next < resume) {
-                            characters.next();
-                        }
+                        i = resume;
+                        chunk_start = resume;
                     }
-                    None => break,
+                    None => {
+                        chunk_start = len;
+                        break;
+                    }
                 }
             }
             None => {
-                if matches!(character, '"' | '\'') {
-                    quote = Some(character);
+                if b == b'"' || b == b'\'' {
+                    quote = Some(b);
                 }
-                output.push(character);
+                i += 1;
             }
         }
+    }
+    if chunk_start < len {
+        output.push_str(&source[chunk_start..]);
     }
     (output, shifts)
 }

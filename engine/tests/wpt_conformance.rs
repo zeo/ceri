@@ -15836,3 +15836,1107 @@ Hi</div>"#;
         );
     }
 }
+
+mod css_masking_level_1 {
+    use super::*;
+
+    fn paint_html(html: &str, width: f32, height: f32) -> ceri_engine::Canvas {
+        let doc = Document::parse(html).expect("doc");
+        let sheet = Stylesheet::parse(&doc.style_text()).expect("sheet");
+        layout(&doc, &sheet, Size { width, height }).paint()
+    }
+
+    #[test]
+    fn mask_image_linear_and_radial_gradient_alpha_masking() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            #lin { width: 80px; height: 40px; background: #ff0000; mask-image: linear-gradient(to right, #000 50%, transparent 50%); }
+            #rad { width: 80px; height: 80px; background: #0000ff; mask-image: radial-gradient(circle at 40px 40px, #000 20px, transparent 21px); }
+        </style>
+        <div id="lin"></div><div id="rad"></div>"#;
+        let canvas = paint_html(html, 100.0, 140.0);
+        assert_eq!(&pixel_at(&canvas, 15, 20)[..3], &[255, 0, 0]);
+        assert_eq!(&pixel_at(&canvas, 65, 20)[..3], &[255, 255, 255]);
+        assert_eq!(&pixel_at(&canvas, 40, 80)[..3], &[0, 0, 255]);
+        assert_eq!(&pixel_at(&canvas, 5, 45)[..3], &[255, 255, 255]);
+    }
+
+    #[test]
+    fn mask_mode_luminance_vs_alpha_and_match_source() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            div { width: 80px; height: 24px; background: #ff0000; }
+            #lum { mask-image: linear-gradient(to right, #ffffff 50%, #000000 50%); mask-mode: luminance; }
+            #alp { mask-image: linear-gradient(to right, #ffffff 50%, #000000 50%); mask-mode: alpha; }
+            #ms { mask-image: linear-gradient(to right, #ffffff 50%, #000000 50%); mask-mode: match-source; }
+        </style>
+        <div id="lum"></div><div id="alp"></div><div id="ms"></div>"#;
+        let canvas = paint_html(html, 100.0, 90.0);
+        // luminance keeps white half and hides black half
+        assert_eq!(&pixel_at(&canvas, 15, 12)[..3], &[255, 0, 0]);
+        assert_eq!(&pixel_at(&canvas, 65, 12)[..3], &[255, 255, 255]);
+        // alpha and match-source on css gradient keep both opaque halves
+        assert_eq!(&pixel_at(&canvas, 65, 36)[..3], &[255, 0, 0]);
+        assert_eq!(&pixel_at(&canvas, 65, 60)[..3], &[255, 0, 0]);
+    }
+
+    #[test]
+    fn mask_composite_add_subtract_intersect_and_exclude() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            div {
+                width: 80px; height: 20px; background: #00aa00;
+                mask-image:
+                    linear-gradient(to right, #000 60px, transparent 60px),
+                    linear-gradient(to right, transparent 20px, #000 20px);
+            }
+            #add { mask-composite: add; }
+            #sub { mask-composite: subtract; }
+            #int { mask-composite: intersect; }
+            #exc { mask-composite: exclude; }
+        </style>
+        <div id="add"></div><div id="sub"></div><div id="int"></div><div id="exc"></div>"#;
+        let canvas = paint_html(html, 100.0, 100.0);
+        let green = [0, 170, 0];
+        let white = [255, 255, 255];
+        // add: union covers [0,80]
+        assert_eq!(&pixel_at(&canvas, 10, 10)[..3], &green);
+        assert_eq!(&pixel_at(&canvas, 40, 10)[..3], &green);
+        assert_eq!(&pixel_at(&canvas, 70, 10)[..3], &green);
+        // subtract (source-out): top [0,60] minus bottom [20,80] = [0,20]
+        assert_eq!(&pixel_at(&canvas, 10, 30)[..3], &green);
+        assert_eq!(&pixel_at(&canvas, 40, 30)[..3], &white);
+        assert_eq!(&pixel_at(&canvas, 70, 30)[..3], &white);
+        // intersect (source-in): overlap [20,60]
+        assert_eq!(&pixel_at(&canvas, 10, 50)[..3], &white);
+        assert_eq!(&pixel_at(&canvas, 40, 50)[..3], &green);
+        assert_eq!(&pixel_at(&canvas, 70, 50)[..3], &white);
+        // exclude (xor): [0,20] U [60,80]
+        assert_eq!(&pixel_at(&canvas, 10, 70)[..3], &green);
+        assert_eq!(&pixel_at(&canvas, 40, 70)[..3], &white);
+        assert_eq!(&pixel_at(&canvas, 70, 70)[..3], &green);
+    }
+
+    #[test]
+    fn mask_composite_multi_layer_with_none_slot_and_bottom_layer() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            div { width: 60px; height: 20px; background: #ff0000; }
+            #all-none { mask-image: none, none; }
+            #int-none { mask-image: linear-gradient(#000, #000), none; mask-composite: intersect; }
+            #add-none { mask-image: linear-gradient(#000, #000), none; mask-composite: add; }
+        </style>
+        <div id="all-none"></div><div id="int-none"></div><div id="add-none"></div>"#;
+        let canvas = paint_html(html, 80.0, 80.0);
+        // all-none disables masking so box paints normally
+        assert_eq!(&pixel_at(&canvas, 30, 10)[..3], &[255, 0, 0]);
+        // intersect with transparent none layer yields empty mask
+        assert_eq!(&pixel_at(&canvas, 30, 30)[..3], &[255, 255, 255]);
+        // add with transparent none layer keeps opaque top layer
+        assert_eq!(&pixel_at(&canvas, 30, 50)[..3], &[255, 0, 0]);
+    }
+
+    #[test]
+    fn mask_clip_border_padding_and_content_box() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            body { background: #ffffff; }
+            .b {
+                width: 80px; height: 40px;
+                border: 8px solid #0000ff;
+                padding: 8px;
+                background: #ff0000;
+                mask-image: linear-gradient(#000, #000);
+            }
+            #border { mask-clip: border-box; }
+            #pad { mask-clip: padding-box; }
+            #content { mask-clip: content-box; }
+        </style>
+        <div id="border" class="b"></div>
+        <div id="pad" class="b"></div>
+        <div id="content" class="b"></div>"#;
+        let canvas = paint_html(html, 100.0, 140.0);
+        // border-box shows border (x=4), padding (x=12), and content (x=40)
+        assert_eq!(&pixel_at(&canvas, 4, 20)[..3], &[0, 0, 255]);
+        assert_eq!(&pixel_at(&canvas, 12, 20)[..3], &[255, 0, 0]);
+        // padding-box clips border (x=4 white) but keeps padding (x=12 red)
+        assert_eq!(&pixel_at(&canvas, 4, 60)[..3], &[255, 255, 255]);
+        assert_eq!(&pixel_at(&canvas, 12, 60)[..3], &[255, 0, 0]);
+        // content-box clips border (x=4) and padding (x=12) while keeping content (x=40)
+        assert_eq!(&pixel_at(&canvas, 4, 100)[..3], &[255, 255, 255]);
+        assert_eq!(&pixel_at(&canvas, 12, 100)[..3], &[255, 255, 255]);
+        assert_eq!(&pixel_at(&canvas, 40, 100)[..3], &[255, 0, 0]);
+    }
+
+    #[test]
+    fn mask_clip_no_clip_preserves_overflowing_child_outside_border_box() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            .wrap {
+                position: relative;
+                width: 40px; height: 40px;
+                background: #ff0000;
+                mask-image: linear-gradient(#000, #000);
+                mask-repeat: repeat;
+            }
+            #clipped { mask-clip: border-box; }
+            #unclipped { margin-top: 10px; mask-clip: no-clip; }
+            .child { position: absolute; left: 50px; top: 5px; width: 30px; height: 30px; background: #00aa00; }
+        </style>
+        <div id="clipped" class="wrap"><div class="child"></div></div>
+        <div id="unclipped" class="wrap"><div class="child"></div></div>"#;
+        let canvas = paint_html(html, 120.0, 120.0);
+        // border-box clips the overflowing child at x=65
+        assert_eq!(&pixel_at(&canvas, 65, 20)[..3], &[255, 255, 255]);
+        // no-clip lets the repeating mask cover the overflowing child at x=65, y=70
+        assert_eq!(&pixel_at(&canvas, 65, 70)[..3], &[0, 170, 0]);
+    }
+
+    #[test]
+    fn mask_origin_content_padding_border_box_placement() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            body { background: #ffffff; }
+            .b {
+                width: 100px; height: 40px;
+                border: 10px solid #0000ff;
+                padding: 5px 15px;
+                background: #ff0000;
+                mask-image: linear-gradient(#000, #000);
+                mask-size: 20px 40px;
+                mask-repeat: no-repeat;
+                mask-position: 0px 0px;
+                mask-clip: border-box;
+            }
+            #o-border { mask-origin: border-box; }
+            #o-pad { mask-origin: padding-box; }
+            #o-content { mask-origin: content-box; }
+        </style>
+        <div id="o-border" class="b"></div>
+        <div id="o-pad" class="b"></div>
+        <div id="o-content" class="b"></div>"#;
+        let canvas = paint_html(html, 120.0, 140.0);
+        // border-box origin covers x=[0..20]: visible at x=5 (border), hidden at x=30
+        assert_eq!(&pixel_at(&canvas, 5, 20)[..3], &[0, 0, 255]);
+        assert_eq!(&pixel_at(&canvas, 30, 20)[..3], &[255, 255, 255]);
+        // padding-box origin covers x=[10..30]: hidden at x=5, visible at x=20
+        assert_eq!(&pixel_at(&canvas, 5, 60)[..3], &[255, 255, 255]);
+        assert_eq!(&pixel_at(&canvas, 20, 60)[..3], &[255, 0, 0]);
+        // content-box origin covers x=[25..45]: hidden at x=18, visible at x=35
+        assert_eq!(&pixel_at(&canvas, 18, 100)[..3], &[255, 255, 255]);
+        assert_eq!(&pixel_at(&canvas, 35, 100)[..3], &[255, 0, 0]);
+    }
+
+    #[test]
+    fn mask_position_size_and_repeat_longhands_and_tiling() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            #tile {
+                width: 80px; height: 40px; background: #0000ff;
+                mask-image: linear-gradient(to right, #000 50%, transparent 50%);
+                mask-size: 20px 20px;
+                mask-repeat: repeat-x;
+                mask-position: 0px 10px;
+            }
+        </style>
+        <div id="tile"></div>"#;
+        let canvas = paint_html(html, 100.0, 60.0);
+        // top band y=4 is outside repeat-x strip y=[10..30]
+        assert_eq!(&pixel_at(&canvas, 5, 4)[..3], &[255, 255, 255]);
+        // inside y=20, stripes repeat every 20px: [0..10], [20..30], [40..50] visible
+        assert_eq!(&pixel_at(&canvas, 5, 20)[..3], &[0, 0, 255]);
+        assert_eq!(&pixel_at(&canvas, 15, 20)[..3], &[255, 255, 255]);
+        assert_eq!(&pixel_at(&canvas, 25, 20)[..3], &[0, 0, 255]);
+        assert_eq!(&pixel_at(&canvas, 35, 20)[..3], &[255, 255, 255]);
+    }
+
+    #[test]
+    fn mask_shorthand_full_syntax_and_two_box_origin_clip_rule() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; box-sizing: border-box; }
+            body { background: #ffffff; }
+            #box {
+                width: 100px; height: 50px;
+                border: 10px solid #0000ff;
+                padding: 10px;
+                background: #ff0000;
+                mask: linear-gradient(to right, #ffffff 50%, #000000 50%) 0px 0px / 40px 50px no-repeat content-box padding-box luminance;
+            }
+        </style>
+        <div id="box"></div>"#;
+        let canvas = paint_html(html, 120.0, 70.0);
+        // origin is content-box (x=20), white half is 20px wide -> x=[20..40] visible
+        assert_eq!(&pixel_at(&canvas, 5, 25)[..3], &[255, 255, 255]);
+        assert_eq!(&pixel_at(&canvas, 15, 25)[..3], &[255, 255, 255]);
+        assert_eq!(&pixel_at(&canvas, 30, 25)[..3], &[255, 0, 0]);
+        assert_eq!(&pixel_at(&canvas, 50, 25)[..3], &[255, 255, 255]);
+    }
+
+    #[test]
+    fn mask_shorthand_multi_layer_and_webkit_mask_aliases() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            #multi {
+                width: 80px; height: 24px; background: #ff0000;
+                mask:
+                    linear-gradient(to right, #000 60px, transparent 60px) exclude,
+                    linear-gradient(to right, transparent 20px, #000 20px);
+            }
+            #wk {
+                width: 80px; height: 24px; background: #0000ff;
+                -webkit-mask-image:
+                    linear-gradient(to right, #000 60px, transparent 60px),
+                    linear-gradient(to right, transparent 20px, #000 20px);
+                -webkit-mask-composite: source-in;
+            }
+        </style>
+        <div id="multi"></div><div id="wk"></div>"#;
+        let canvas = paint_html(html, 100.0, 70.0);
+        // multi exclude keeps [0..20] and [60..80], hides [20..60]
+        assert_eq!(&pixel_at(&canvas, 10, 12)[..3], &[255, 0, 0]);
+        assert_eq!(&pixel_at(&canvas, 40, 12)[..3], &[255, 255, 255]);
+        assert_eq!(&pixel_at(&canvas, 70, 12)[..3], &[255, 0, 0]);
+        // webkit source-in == intersect keeps [20..60] only
+        assert_eq!(&pixel_at(&canvas, 10, 36)[..3], &[255, 255, 255]);
+        assert_eq!(&pixel_at(&canvas, 40, 36)[..3], &[0, 0, 255]);
+        assert_eq!(&pixel_at(&canvas, 70, 36)[..3], &[255, 255, 255]);
+    }
+
+    #[test]
+    fn mask_image_url_data_svg_on_html_with_alpha_and_luminance() {
+        let svg_url = "data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='60'%20height='30'%3E%3Crect%20x='0'%20y='0'%20width='30'%20height='30'%20fill='white'/%3E%3Crect%20x='30'%20y='0'%20width='30'%20height='30'%20fill='black'/%3E%3C/svg%3E";
+        let html = format!(
+            r#"<style>
+            * {{ margin: 0; padding: 0; }}
+            body {{ background: #ffffff; }}
+            #a {{ width: 60px; height: 30px; background: #ff0000; mask-image: url("{svg_url}"); mask-mode: luminance; }}
+            #b {{ width: 60px; height: 30px; background: #0000ff; mask-image: url("{svg_url}"); mask-mode: alpha; }}
+        </style>
+        <div id="a"></div><div id="b"></div>"#
+        );
+        let canvas = paint_html(&html, 80.0, 80.0);
+        // luminance mode shows white left half and hides black right half
+        assert_eq!(&pixel_at(&canvas, 15, 15)[..3], &[255, 0, 0]);
+        assert_eq!(&pixel_at(&canvas, 45, 15)[..3], &[255, 255, 255]);
+        // alpha mode shows both opaque halves
+        assert_eq!(&pixel_at(&canvas, 15, 45)[..3], &[0, 0, 255]);
+        assert_eq!(&pixel_at(&canvas, 45, 45)[..3], &[0, 0, 255]);
+    }
+
+    #[test]
+    fn mask_image_svg_mask_element_on_html_luminance_and_mask_type_alpha() {
+        let html = r##"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            #m-lum { width: 80px; height: 30px; background: #ff0000; mask: url(#svg-lum); }
+            #m-alp { width: 80px; height: 30px; background: #00aa00; mask: url(#svg-alp); }
+        </style>
+        <svg width="0" height="0" style="position:absolute">
+            <defs>
+                <mask id="svg-lum">
+                    <rect x="0" y="0" width="40" height="30" fill="#ffffff" />
+                    <rect x="40" y="0" width="40" height="30" fill="#000000" />
+                </mask>
+                <mask id="svg-alp" style="mask-type: alpha">
+                    <rect x="0" y="0" width="40" height="30" fill="#000000" />
+                </mask>
+            </defs>
+        </svg>
+        <div id="m-lum"></div>
+        <div id="m-alp"></div>"##;
+        let canvas = paint_html(html, 100.0, 80.0);
+        // default mask-type: luminance keeps white left half and hides black right half
+        assert_eq!(&pixel_at(&canvas, 20, 15)[..3], &[255, 0, 0]);
+        assert_eq!(&pixel_at(&canvas, 60, 15)[..3], &[255, 255, 255]);
+        // mask-type: alpha keeps opaque black left half and hides transparent right half
+        assert_eq!(&pixel_at(&canvas, 20, 45)[..3], &[0, 170, 0]);
+        assert_eq!(&pixel_at(&canvas, 60, 45)[..3], &[255, 255, 255]);
+    }
+
+    #[test]
+    fn mask_image_svg_mask_element_on_html_with_mask_mode_override() {
+        let html = r##"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            #override-alpha { width: 80px; height: 30px; background: #0000ff; mask-image: url(#dark-mask); mask-mode: alpha; }
+            #default-lum { width: 80px; height: 30px; background: #0000ff; mask-image: url(#dark-mask); mask-mode: match-source; }
+        </style>
+        <svg width="0" height="0" style="position:absolute">
+            <defs>
+                <mask id="dark-mask">
+                    <rect x="0" y="0" width="40" height="30" fill="#000000" />
+                </mask>
+            </defs>
+        </svg>
+        <div id="override-alpha"></div>
+        <div id="default-lum"></div>"##;
+        let canvas = paint_html(html, 100.0, 80.0);
+        // mask-mode: alpha overrides default svg luminance so opaque black rect reveals left half
+        assert_eq!(&pixel_at(&canvas, 20, 15)[..3], &[0, 0, 255]);
+        assert_eq!(&pixel_at(&canvas, 60, 15)[..3], &[255, 255, 255]);
+        // match-source uses luminance so black rect hides everything
+        assert_eq!(&pixel_at(&canvas, 20, 45)[..3], &[255, 255, 255]);
+    }
+
+    #[test]
+    fn mask_image_svg_mask_element_object_bounding_box_and_user_space() {
+        let html = r##"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            #obb { width: 100px; height: 40px; background: #ff0000; mask-image: url(#obb-mask); }
+        </style>
+        <svg width="0" height="0" style="position:absolute">
+            <defs>
+                <mask id="obb-mask" maskContentUnits="objectBoundingBox">
+                    <rect x="0.25" y="0" width="0.5" height="1" fill="#ffffff" />
+                </mask>
+            </defs>
+        </svg>
+        <div id="obb"></div>"##;
+        let canvas = paint_html(html, 120.0, 60.0);
+        // objectBoundingBox [0.25..0.75] of 100px => [25..75] visible
+        assert_eq!(&pixel_at(&canvas, 10, 20)[..3], &[255, 255, 255]);
+        assert_eq!(&pixel_at(&canvas, 50, 20)[..3], &[255, 0, 0]);
+        assert_eq!(&pixel_at(&canvas, 90, 20)[..3], &[255, 255, 255]);
+    }
+
+    #[test]
+    fn mask_html_group_isolation_prevents_double_masking_overlapping_children() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #000000; }
+            #parent {
+                width: 60px; height: 60px;
+                background: #ff0000;
+                mask-image: linear-gradient(rgba(0, 0, 0, 0.5), rgba(0, 0, 0, 0.5));
+            }
+            #child { width: 60px; height: 60px; background: #0000ff; }
+        </style>
+        <div id="parent"><div id="child"></div></div>"#;
+        let canvas = paint_html(html, 80.0, 80.0);
+        let p = pixel_at(&canvas, 30, 30);
+        // opaque blue child completely covers red parent inside the isolated group, then masked 50% over black -> ~(0, 0, 128)
+        assert!(
+            p[0] <= 2 && p[1] <= 2 && (124..=132).contains(&p[2]),
+            "group isolation must mask flattened group once without red bleeding through: {p:?}"
+        );
+    }
+
+    #[test]
+    fn mask_on_svg_element_css_gradient_alpha_and_luminance() {
+        let html = r##"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            #r1 { mask-image: linear-gradient(to right, #000 50%, transparent 50%); }
+            #r2 { mask-image: linear-gradient(to right, #ffffff 50%, #000000 50%); mask-mode: luminance; }
+        </style>
+        <svg width="100" height="80">
+            <rect id="r1" x="10" y="5" width="80" height="30" fill="#ff0000" />
+            <rect id="r2" x="10" y="45" width="80" height="30" fill="#00aa00" />
+        </svg>"##;
+        let canvas = paint_html(html, 120.0, 100.0);
+        assert_eq!(&pixel_at(&canvas, 30, 20)[..3], &[255, 0, 0]);
+        assert_eq!(&pixel_at(&canvas, 70, 20)[..3], &[255, 255, 255]);
+        assert_eq!(&pixel_at(&canvas, 30, 60)[..3], &[0, 170, 0]);
+        assert_eq!(&pixel_at(&canvas, 70, 60)[..3], &[255, 255, 255]);
+    }
+
+    #[test]
+    fn mask_on_svg_element_multi_layer_composite_subtract_intersect_exclude() {
+        let html = r##"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            rect {
+                mask-image:
+                    linear-gradient(to right, #000 60px, transparent 60px),
+                    linear-gradient(to right, transparent 20px, #000 20px);
+            }
+            #s { mask-composite: subtract; }
+            #i { mask-composite: intersect; }
+            #e { mask-composite: exclude; }
+        </style>
+        <svg width="100" height="100">
+            <rect id="s" x="0" y="0" width="80" height="25" fill="#ff0000" />
+            <rect id="i" x="0" y="30" width="80" height="25" fill="#00aa00" />
+            <rect id="e" x="0" y="60" width="80" height="25" fill="#0000ff" />
+        </svg>"##;
+        let canvas = paint_html(html, 100.0, 100.0);
+        // subtract keeps [0..20]
+        assert_eq!(&pixel_at(&canvas, 10, 12)[..3], &[255, 0, 0]);
+        assert_eq!(&pixel_at(&canvas, 40, 12)[..3], &[255, 255, 255]);
+        // intersect keeps [20..60]
+        assert_eq!(&pixel_at(&canvas, 10, 42)[..3], &[255, 255, 255]);
+        assert_eq!(&pixel_at(&canvas, 40, 42)[..3], &[0, 170, 0]);
+        assert_eq!(&pixel_at(&canvas, 70, 42)[..3], &[255, 255, 255]);
+        // exclude keeps [0..20] and [60..80]
+        assert_eq!(&pixel_at(&canvas, 10, 72)[..3], &[0, 0, 255]);
+        assert_eq!(&pixel_at(&canvas, 40, 72)[..3], &[255, 255, 255]);
+        assert_eq!(&pixel_at(&canvas, 70, 72)[..3], &[0, 0, 255]);
+    }
+
+    #[test]
+    fn mask_on_svg_element_origin_and_clip_fill_stroke_view_box_and_no_clip() {
+        let html = r##"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            #fill-clip {
+                mask-image: linear-gradient(#000, #000);
+                mask-clip: fill-box;
+            }
+            #stroke-clip {
+                mask-image: linear-gradient(#000, #000);
+                mask-clip: stroke-box;
+            }
+            #view-origin {
+                mask-image: linear-gradient(to right, #000 50px, transparent 50px);
+                mask-origin: view-box;
+                mask-clip: no-clip;
+            }
+        </style>
+        <svg width="100" height="120">
+            <rect id="fill-clip" x="20" y="10" width="40" height="20" fill="#ff0000" stroke="#0000ff" stroke-width="10" />
+            <rect id="stroke-clip" x="20" y="50" width="40" height="20" fill="#ff0000" stroke="#0000ff" stroke-width="10" />
+            <rect id="view-origin" x="30" y="90" width="40" height="20" fill="#00aa00" />
+        </svg>"##;
+        let canvas = paint_html(html, 120.0, 130.0);
+        // fill-box clips the outer half of the 10px stroke at x=17 (outside [20..60])
+        assert_eq!(&pixel_at(&canvas, 17, 20)[..3], &[255, 255, 255]);
+        assert_eq!(&pixel_at(&canvas, 40, 20)[..3], &[255, 0, 0]);
+        // stroke-box keeps the outer stroke at x=17
+        assert_eq!(&pixel_at(&canvas, 17, 60)[..3], &[0, 0, 255]);
+        // view-box origin places 50px split at x=50 in viewport, cutting [30..70] in half
+        assert_eq!(&pixel_at(&canvas, 40, 100)[..3], &[0, 170, 0]);
+        assert_eq!(&pixel_at(&canvas, 60, 100)[..3], &[255, 255, 255]);
+    }
+
+    #[test]
+    fn mask_on_svg_element_url_mask_with_mask_mode_override_and_data_url() {
+        let data_svg = "data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='60'%20height='30'%3E%3Crect%20x='0'%20y='0'%20width='30'%20height='30'%20fill='black'/%3E%3C/svg%3E";
+        let html = format!(
+            r##"<style>
+            * {{ margin: 0; padding: 0; }}
+            body {{ background: #ffffff; }}
+            #r-svg {{ mask: url(#m-dark); mask-mode: alpha; }}
+            #r-data {{ mask-image: url("{data_svg}"); mask-mode: alpha; mask-repeat: no-repeat; }}
+        </style>
+        <svg width="100" height="80">
+            <defs>
+                <mask id="m-dark"><rect x="0" y="0" width="40" height="30" fill="#000000" /></mask>
+            </defs>
+            <rect id="r-svg" x="0" y="0" width="80" height="30" fill="#ff0000" />
+            <rect id="r-data" x="0" y="40" width="60" height="30" fill="#0000ff" />
+        </svg>"##
+        );
+        let canvas = paint_html(&html, 100.0, 90.0);
+        // alpha override on black svg <mask> rect reveals left [0..40]
+        assert_eq!(&pixel_at(&canvas, 20, 15)[..3], &[255, 0, 0]);
+        assert_eq!(&pixel_at(&canvas, 60, 15)[..3], &[255, 255, 255]);
+        // data url svg mask reveals left [0..30]
+        assert_eq!(&pixel_at(&canvas, 15, 55)[..3], &[0, 0, 255]);
+        assert_eq!(&pixel_at(&canvas, 45, 55)[..3], &[255, 255, 255]);
+    }
+
+    #[test]
+    fn mask_at_supports_and_initial_inherit_reset_behavior() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            #sup { width: 40px; height: 40px; background: #ff0000; }
+            @supports (mask-mode: luminance) and (mask-composite: exclude) and (mask-clip: no-clip) and (mask-origin: view-box) {
+                #sup { background: #00aa00; }
+            }
+            #reset {
+                width: 40px; height: 40px; background: #0000ff;
+                mask-image: linear-gradient(transparent, transparent);
+                mask-image: initial;
+            }
+        </style>
+        <div id="sup"></div><div id="reset"></div>"#;
+        let canvas = paint_html(html, 60.0, 100.0);
+        assert_eq!(&pixel_at(&canvas, 20, 20)[..3], &[0, 170, 0]);
+        // mask-image: initial clears the transparent mask so blue box shows
+        assert_eq!(&pixel_at(&canvas, 20, 60)[..3], &[0, 0, 255]);
+    }
+}
+
+mod css_text_decoration_l4_and_emphasis {
+    use super::*;
+
+    fn paint_html(html: &str, width: f32, height: f32) -> ceri_engine::Canvas {
+        let doc = Document::parse(html).expect("doc");
+        let sheet = Stylesheet::parse(&doc.style_text()).expect("sheet");
+        layout(&doc, &sheet, Size { width, height }).paint()
+    }
+
+    fn color_rows(
+        canvas: &ceri_engine::Canvas,
+        x_range: std::ops::Range<u32>,
+        y_range: std::ops::Range<u32>,
+        pred: impl Fn([u8; 4]) -> bool,
+    ) -> Vec<u32> {
+        let mut rows = Vec::new();
+        for y in y_range {
+            if x_range.clone().any(|x| pred(pixel_at(canvas, x, y))) {
+                rows.push(y);
+            }
+        }
+        rows
+    }
+
+    fn count_color_pixels(
+        canvas: &ceri_engine::Canvas,
+        x_range: std::ops::Range<u32>,
+        y_range: std::ops::Range<u32>,
+        pred: impl Fn([u8; 4]) -> bool,
+    ) -> usize {
+        let mut count = 0;
+        for y in y_range {
+            for x in x_range.clone() {
+                if pred(pixel_at(canvas, x, y)) {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    fn is_red(p: [u8; 4]) -> bool {
+        p[0] > 200 && p[1] < 60 && p[2] < 60
+    }
+
+    fn is_blue(p: [u8; 4]) -> bool {
+        p[2] > 200 && p[0] < 60 && p[1] < 60
+    }
+
+    fn is_green(p: [u8; 4]) -> bool {
+        p[1] > 140 && p[0] < 60 && p[2] < 60
+    }
+
+    #[test]
+    fn text_underline_offset_auto_zero_positive_negative_and_percentage() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; color: #000000; font-size: 20px; line-height: 50px; }
+            p { text-decoration: underline #ff0000; text-decoration-skip-ink: none; }
+            #zero { text-underline-offset: 0px; }
+            #pos { text-underline-offset: 8px; }
+            #neg { text-underline-offset: -4px; }
+            #pct { text-underline-offset: 50%; }
+        </style>
+        <p id="zero">aaaa</p>
+        <p id="pos">aaaa</p>
+        <p id="neg">aaaa</p>
+        <p id="pct">aaaa</p>"#;
+        let canvas = paint_html(html, 160.0, 220.0);
+        let z_y = *color_rows(&canvas, 0..100, 0..50, is_red)
+            .first()
+            .expect("zero");
+        let p_y = *color_rows(&canvas, 0..100, 50..100, is_red)
+            .first()
+            .expect("pos")
+            - 50;
+        let n_y = *color_rows(&canvas, 0..100, 100..150, is_red)
+            .first()
+            .expect("neg")
+            - 100;
+        let pct_y = *color_rows(&canvas, 0..100, 150..200, is_red)
+            .first()
+            .expect("pct")
+            - 150;
+        assert!(
+            p_y >= z_y + 7 && p_y <= z_y + 9,
+            "8px offset must shift down ~8px: zero={z_y} pos={p_y}"
+        );
+        assert!(
+            n_y + 3 <= z_y && n_y + 5 >= z_y,
+            "-4px offset must shift up ~4px: zero={z_y} neg={n_y}"
+        );
+        // 50% of 20px font-size == 10px
+        assert!(
+            pct_y >= z_y + 9 && pct_y <= z_y + 11,
+            "50% offset must shift down ~10px: zero={z_y} pct={pct_y}"
+        );
+    }
+
+    #[test]
+    fn text_underline_offset_inherits_and_survives_text_decoration_shorthand() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; color: #000000; font-size: 20px; line-height: 40px; }
+            #ref { text-decoration: underline #ff0000; text-underline-offset: 0px; text-decoration-skip-ink: none; }
+            #parent { text-underline-offset: 8px; text-decoration-skip-ink: none; }
+            #child { text-decoration: underline #ff0000; }
+        </style>
+        <p id="ref">aaaa</p>
+        <div id="parent"><span id="child">aaaa</span></div>"#;
+        let canvas = paint_html(html, 160.0, 100.0);
+        let r_y = *color_rows(&canvas, 0..100, 0..40, is_red)
+            .first()
+            .expect("ref");
+        let c_y = *color_rows(&canvas, 0..100, 40..80, is_red)
+            .first()
+            .expect("child")
+            - 40;
+        assert!(
+            c_y >= r_y + 7,
+            "inherited text-underline-offset must not be reset by text-decoration shorthand: ref={r_y} child={c_y}"
+        );
+    }
+
+    #[test]
+    fn text_decoration_thickness_auto_from_font_length_percentage_and_zero() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; color: #000000; font-size: 20px; line-height: 40px; }
+            p { text-decoration: underline #ff0000; text-decoration-skip-ink: none; text-underline-offset: 4px; }
+            #auto { text-decoration-thickness: auto; }
+            #ff { text-decoration-thickness: from-font; }
+            #px { text-decoration-thickness: 6px; }
+            #pct { text-decoration-thickness: 25%; }
+            #zero { text-decoration-thickness: 0px; }
+        </style>
+        <p id="auto">aaaa</p>
+        <p id="ff">aaaa</p>
+        <p id="px">aaaa</p>
+        <p id="pct">aaaa</p>
+        <p id="zero">aaaa</p>"#;
+        let canvas = paint_html(html, 160.0, 220.0);
+        let h_auto = color_rows(&canvas, 0..100, 0..40, is_red).len();
+        let h_ff = color_rows(&canvas, 0..100, 40..80, is_red).len();
+        let h_px = color_rows(&canvas, 0..100, 80..120, is_red).len();
+        let h_pct = color_rows(&canvas, 0..100, 120..160, is_red).len();
+        let h_zero = color_rows(&canvas, 0..100, 160..200, is_red).len();
+        assert!(h_auto >= 1 && h_ff >= 1, "auto={h_auto} from-font={h_ff}");
+        assert!((5..=7).contains(&h_px), "6px thickness rows={h_px}");
+        // 25% of 20px == 5px
+        assert!((4..=6).contains(&h_pct), "25% thickness rows={h_pct}");
+        assert_eq!(h_zero, 0, "0px thickness must draw no underline");
+    }
+
+    #[test]
+    fn text_decoration_thickness_in_shorthand_and_all_line_styles() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; color: #000000; font-size: 20px; line-height: 44px; }
+            #sh { text-decoration: underline solid #ff0000 5px; text-decoration-skip-ink: none; text-underline-offset: 4px; }
+            #dbl { text-decoration: underline double #0000ff 3px; text-decoration-skip-ink: none; text-underline-offset: 4px; }
+            #wavy { text-decoration: underline wavy #00aa00 2px; text-decoration-skip-ink: none; text-underline-offset: 4px; }
+        </style>
+        <p id="sh">aaaa</p>
+        <p id="dbl">aaaa</p>
+        <p id="wavy">aaaa</p>"#;
+        let canvas = paint_html(html, 160.0, 150.0);
+        let sh_rows = color_rows(&canvas, 0..100, 0..44, is_red);
+        let dbl_rows = color_rows(&canvas, 0..100, 44..88, is_blue);
+        let wavy_rows = color_rows(&canvas, 0..100, 88..132, is_green);
+        assert!(sh_rows.len() >= 4, "shorthand 5px rows={sh_rows:?}");
+        // double draws two 3px bars separated by a 3px gap
+        assert!(
+            dbl_rows.last().unwrap() - dbl_rows.first().unwrap() >= 7,
+            "double 3px span={dbl_rows:?}"
+        );
+        assert!(wavy_rows.len() >= 3, "wavy 2px rows={wavy_rows:?}");
+    }
+
+    #[test]
+    fn text_decoration_skip_ink_auto_and_all_skip_descenders_while_none_draws_through() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; color: #000000; font-size: 24px; line-height: 44px; }
+            p { text-decoration: underline #ff0000 2px; text-underline-offset: 2px; }
+            #none { text-decoration-skip-ink: none; }
+            #auto { text-decoration-skip-ink: auto; }
+            #all { text-decoration-skip-ink: all; }
+        </style>
+        <p id="none">pgyqpgyq</p>
+        <p id="auto">pgyqpgyq</p>
+        <p id="all">pgyqpgyq</p>"#;
+        let canvas = paint_html(html, 240.0, 150.0);
+        let none_px = count_color_pixels(&canvas, 0..220, 0..44, is_red);
+        let auto_px = count_color_pixels(&canvas, 0..220, 44..88, is_red);
+        let all_px = count_color_pixels(&canvas, 0..220, 88..132, is_red);
+        assert!(none_px > 40, "none should draw full underline: {none_px}");
+        assert!(
+            auto_px < none_px && all_px < none_px,
+            "auto ({auto_px}) and all ({all_px}) must skip descender ink vs none ({none_px})"
+        );
+    }
+
+    #[test]
+    fn text_decoration_skip_ink_never_skips_line_through() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; color: #000000; font-size: 24px; line-height: 44px; }
+            p { text-decoration: line-through #ff0000 2px; }
+            #none { text-decoration-skip-ink: none; }
+            #all { text-decoration-skip-ink: all; }
+        </style>
+        <p id="none">MMMM</p>
+        <p id="all">MMMM</p>"#;
+        let canvas = paint_html(html, 180.0, 100.0);
+        let none_px = count_color_pixels(&canvas, 0..160, 0..44, is_red);
+        let all_px = count_color_pixels(&canvas, 0..160, 44..88, is_red);
+        assert_eq!(
+            none_px, all_px,
+            "line-through must never skip ink: none={none_px} all={all_px}"
+        );
+        assert!(none_px > 20);
+    }
+
+    #[test]
+    fn text_decoration_skip_ink_auto_continuous_on_cjk_vs_all_skips_cjk() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; color: #000000; font-size: 24px; line-height: 44px; }
+            p { text-decoration: underline #ff0000 2px; text-underline-offset: -12px; }
+            #none { text-decoration-skip-ink: none; }
+            #auto { text-decoration-skip-ink: auto; }
+            #all { text-decoration-skip-ink: all; }
+        </style>
+        <p id="none">&#28450;&#23383;&#28450;&#23383;</p>
+        <p id="auto">&#28450;&#23383;&#28450;&#23383;</p>
+        <p id="all">&#28450;&#23383;&#28450;&#23383;</p>"#;
+        let canvas = paint_html(html, 200.0, 150.0);
+        let none_px = count_color_pixels(&canvas, 0..180, 0..44, is_red);
+        let auto_px = count_color_pixels(&canvas, 0..180, 44..88, is_red);
+        let all_px = count_color_pixels(&canvas, 0..180, 88..132, is_red);
+        // auto keeps cjk underline continuous (matching none), while all skips intersecting cjk ink
+        assert_eq!(
+            auto_px, none_px,
+            "auto should not skip cjk: auto={auto_px} none={none_px}"
+        );
+        assert!(
+            all_px < auto_px,
+            "all should skip intersecting cjk ink: all={all_px} auto={auto_px}"
+        );
+    }
+
+    #[test]
+    fn text_decoration_skip_ink_preserves_dashed_and_wavy_styles() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; color: #000000; font-size: 24px; line-height: 44px; }
+            #d-none { text-decoration: underline dashed #0000ff 2px; text-underline-offset: 2px; text-decoration-skip-ink: none; }
+            #d-auto { text-decoration: underline dashed #0000ff 2px; text-underline-offset: 2px; text-decoration-skip-ink: auto; }
+            #w-none { text-decoration: underline wavy #00aa00 2px; text-underline-offset: 2px; text-decoration-skip-ink: none; }
+            #w-auto { text-decoration: underline wavy #00aa00 2px; text-underline-offset: 2px; text-decoration-skip-ink: auto; }
+        </style>
+        <p id="d-none">apagayap</p>
+        <p id="d-auto">apagayap</p>
+        <p id="w-none">apagayap</p>
+        <p id="w-auto">apagayap</p>"#;
+        let canvas = paint_html(html, 240.0, 200.0);
+        let dn = count_color_pixels(&canvas, 0..220, 0..44, is_blue);
+        let da = count_color_pixels(&canvas, 0..220, 44..88, is_blue);
+        let wn = count_color_pixels(&canvas, 0..220, 88..132, is_green);
+        let wa = count_color_pixels(&canvas, 0..220, 132..176, is_green);
+        assert!(da > 0 && da < dn, "dashed skip-ink: auto={da} none={dn}");
+        assert!(wa > 0 && wa < wn, "wavy skip-ink: auto={wa} none={wn}");
+    }
+
+    #[test]
+    fn text_emphasis_style_filled_and_open_dot_circle_double_circle() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; color: #000000; font-size: 24px; line-height: 50px; padding-top: 16px; }
+            p { text-emphasis-color: #ff0000; }
+            #dot { text-emphasis-style: filled dot; }
+            #circ { text-emphasis-style: filled circle; }
+            #open-circ { text-emphasis-style: open circle; }
+            #dbl { text-emphasis-style: double-circle; }
+        </style>
+        <p id="dot">AA</p>
+        <p id="circ">AA</p>
+        <p id="open-circ">AA</p>
+        <p id="dbl">AA</p>"#;
+        let canvas = paint_html(html, 120.0, 240.0);
+        let dot_px = count_color_pixels(&canvas, 0..100, 0..66, is_red);
+        let circ_px = count_color_pixels(&canvas, 0..100, 66..116, is_red);
+        let open_px = count_color_pixels(&canvas, 0..100, 116..166, is_red);
+        let dbl_px = count_color_pixels(&canvas, 0..100, 166..216, is_red);
+        assert!(
+            dot_px > 0 && circ_px > dot_px,
+            "filled circle ({circ_px}) > dot ({dot_px})"
+        );
+        assert!(
+            open_px > 0 && open_px < circ_px,
+            "open circle ({open_px}) < filled circle ({circ_px})"
+        );
+        assert!(
+            dbl_px > open_px,
+            "double-circle ({dbl_px}) > open circle ({open_px})"
+        );
+    }
+
+    #[test]
+    fn text_emphasis_style_triangle_and_sesame_filled_vs_open() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; color: #000000; font-size: 24px; line-height: 50px; padding-top: 16px; }
+            p { text-emphasis-color: #0000ff; }
+            #ft { text-emphasis-style: filled triangle; }
+            #ot { text-emphasis-style: open triangle; }
+            #fs { text-emphasis-style: filled sesame; }
+            #os { text-emphasis-style: open sesame; }
+        </style>
+        <p id="ft">AA</p>
+        <p id="ot">AA</p>
+        <p id="fs">AA</p>
+        <p id="os">AA</p>"#;
+        let canvas = paint_html(html, 120.0, 240.0);
+        let ft = count_color_pixels(&canvas, 0..100, 0..66, is_blue);
+        let ot = count_color_pixels(&canvas, 0..100, 66..116, is_blue);
+        let fs = count_color_pixels(&canvas, 0..100, 116..166, is_blue);
+        let os = count_color_pixels(&canvas, 0..100, 166..216, is_blue);
+        assert!(
+            ft > 10 && ot > 10 && fs > 10 && os > 10,
+            "all shapes must paint: {ft} {ot} {fs} {os}"
+        );
+        assert_ne!(ft, ot, "filled and open triangle should differ");
+        assert_ne!(fs, os, "filled and open sesame should differ");
+    }
+
+    #[test]
+    fn text_emphasis_style_custom_string_and_first_grapheme_truncation() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; color: #000000; font-size: 24px; line-height: 50px; padding-top: 16px; }
+            #one { text-emphasis: "x" #ff0000; }
+            #trunc { text-emphasis: "xyz" #ff0000; }
+        </style>
+        <p id="one">AA</p>
+        <p id="trunc">AA</p>"#;
+        let canvas = paint_html(html, 120.0, 130.0);
+        let one_px = count_color_pixels(&canvas, 0..100, 0..66, is_red);
+        let trunc_px = count_color_pixels(&canvas, 0..100, 66..116, is_red);
+        assert!(one_px > 0, "custom string emphasis should paint");
+        assert_eq!(
+            one_px, trunc_px,
+            "multi-char string must truncate to first grapheme cluster: one={one_px} trunc={trunc_px}"
+        );
+    }
+
+    #[test]
+    fn text_emphasis_color_explicit_and_currentcolor_and_shorthand_reset() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; font-size: 24px; line-height: 50px; padding-top: 16px; }
+            #cur { color: #00aa00; text-emphasis-style: circle; text-emphasis-color: currentcolor; }
+            #reset { color: #0000ff; text-emphasis-color: #ff0000; text-emphasis: circle; }
+        </style>
+        <p id="cur">A</p>
+        <p id="reset">A</p>"#;
+        let canvas = paint_html(html, 80.0, 140.0);
+        // currentcolor draws green emphasis marks above the green glyph (y < 24)
+        assert!(count_color_pixels(&canvas, 0..60, 0..24, is_green) > 0);
+        // shorthand without color resets emphasis-color back to currentcolor (blue), not red
+        assert_eq!(count_color_pixels(&canvas, 0..60, 50..120, is_red), 0);
+        assert!(count_color_pixels(&canvas, 0..60, 50..85, is_blue) > 0);
+    }
+
+    #[test]
+    fn text_emphasis_skips_whitespace_and_punctuation_but_marks_symbols() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; color: #000000; font-size: 24px; line-height: 50px; padding-top: 16px; }
+            p { text-emphasis: filled circle #ff0000; }
+        </style>
+        <p id="punc">.,! </p>
+        <p id="sym">#%</p>"#;
+        let canvas = paint_html(html, 120.0, 140.0);
+        assert_eq!(
+            count_color_pixels(&canvas, 0..100, 0..66, is_red),
+            0,
+            "punctuation and spaces must not receive emphasis marks"
+        );
+        assert!(
+            count_color_pixels(&canvas, 0..100, 66..120, is_red) > 10,
+            "# and % must receive emphasis marks"
+        );
+    }
+
+    #[test]
+    fn text_emphasis_position_over_vs_under_in_horizontal_writing_mode() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; color: #000000; font-size: 20px; line-height: 50px; padding-top: 20px; }
+            #over { text-emphasis: filled circle #ff0000; text-emphasis-position: over right; }
+            #under { text-emphasis: filled circle #0000ff; text-emphasis-position: under left; }
+        </style>
+        <p id="over">AA</p>
+        <p id="under">AA</p>"#;
+        let canvas = paint_html(html, 100.0, 150.0);
+        let over_rows = color_rows(&canvas, 0..80, 0..70, is_red);
+        let under_rows = color_rows(&canvas, 0..80, 70..140, is_blue);
+        assert!(!over_rows.is_empty() && !under_rows.is_empty());
+        let over_rel = *over_rows.first().unwrap();
+        let under_rel = *under_rows.first().unwrap() - 50;
+        assert!(
+            under_rel > over_rel + 18,
+            "under mark ({under_rel}) must paint well below over mark ({over_rel})"
+        );
+    }
+
+    #[test]
+    fn text_emphasis_position_right_vs_left_in_vertical_rl_and_vertical_lr() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; color: #000000; font-size: 20px; line-height: 28px; }
+            .v { height: 100px; text-orientation: upright; margin-left: 30px; }
+            #vr { writing-mode: vertical-rl; text-emphasis: filled circle #ff0000; text-emphasis-position: over right; }
+            #vl { writing-mode: vertical-lr; text-emphasis: filled circle #0000ff; text-emphasis-position: over left; }
+        </style>
+        <div id="vr" class="v">AA</div>
+        <div id="vl" class="v">AA</div>"#;
+        let canvas = paint_html(html, 140.0, 220.0);
+        let r_xs: Vec<u32> = (0..140)
+            .filter(|&x| (0..100).any(|y| is_red(pixel_at(&canvas, x, y))))
+            .collect();
+        let l_xs: Vec<u32> = (0..140)
+            .filter(|&x| (100..200).any(|y| is_blue(pixel_at(&canvas, x, y))))
+            .collect();
+        assert!(
+            !r_xs.is_empty() && !l_xs.is_empty(),
+            "r={r_xs:?} l={l_xs:?}"
+        );
+        // text column sits at x=[30..58]: right marks sit at x > 55, left marks sit at x < 32
+        assert!(
+            *r_xs.first().unwrap() > 54 && *l_xs.last().unwrap() < 32,
+            "vertical right marks ({r_xs:?}) must be right of column and left marks ({l_xs:?}) left of column"
+        );
+    }
+
+    #[test]
+    fn text_emphasis_default_shape_circle_horizontal_vs_sesame_vertical() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; color: #000000; font-size: 24px; line-height: 50px; }
+            #h-def { padding-top: 16px; text-emphasis-style: filled; text-emphasis-color: #ff0000; }
+            #h-cir { text-emphasis-style: filled circle; text-emphasis-color: #ff0000; }
+            #v-def { writing-mode: vertical-rl; text-orientation: upright; height: 80px; margin-left: 20px; text-emphasis-style: filled; text-emphasis-color: #0000ff; }
+            #v-ses { writing-mode: vertical-rl; text-orientation: upright; height: 80px; margin-left: 20px; text-emphasis-style: filled sesame; text-emphasis-color: #0000ff; }
+        </style>
+        <p id="h-def">A</p>
+        <p id="h-cir">A</p>
+        <div id="v-def">A</div>
+        <div id="v-ses">A</div>"#;
+        let canvas = paint_html(html, 120.0, 300.0);
+        let h_def = count_color_pixels(&canvas, 0..80, 0..66, is_red);
+        let h_cir = count_color_pixels(&canvas, 0..80, 66..116, is_red);
+        let v_def = count_color_pixels(&canvas, 0..100, 116..196, is_blue);
+        let v_ses = count_color_pixels(&canvas, 0..100, 196..276, is_blue);
+        assert!(h_def > 10 && v_def > 10);
+        assert_eq!(
+            h_def, h_cir,
+            "horizontal default shape must match filled circle"
+        );
+        assert_eq!(
+            v_def, v_ses,
+            "vertical default shape must match filled sesame"
+        );
+    }
+
+    #[test]
+    fn text_emphasis_with_ruby_same_side_places_marks_outside_ruby_annotation() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; color: #000000; font-size: 20px; padding-top: 20px; }
+            ruby { ruby-position: over; text-emphasis: filled circle #ff0000; text-emphasis-position: over right; }
+            rt { color: #0000ff; }
+        </style>
+        <ruby>AA<rt>bb</rt></ruby>"#;
+        let canvas = paint_html(html, 120.0, 100.0);
+        let red_rows = color_rows(&canvas, 0..100, 0..90, is_red);
+        let blue_rows = color_rows(&canvas, 0..100, 0..90, is_blue);
+        assert!(
+            !red_rows.is_empty() && !blue_rows.is_empty(),
+            "red={red_rows:?} blue={blue_rows:?}"
+        );
+        // emphasis marks (red) must sit above ruby <rt> annotation (blue)
+        assert!(
+            *red_rows.last().unwrap() < *blue_rows.first().unwrap(),
+            "same-side emphasis marks ({red_rows:?}) must sit outside/above ruby <rt> ({blue_rows:?})"
+        );
+    }
+
+    #[test]
+    fn text_emphasis_with_ruby_opposite_sides_places_ruby_over_and_marks_under() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; color: #000000; font-size: 20px; padding-top: 20px; }
+            ruby { ruby-position: over; text-emphasis: filled circle #ff0000; text-emphasis-position: under right; }
+            rt { color: #0000ff; }
+        </style>
+        <ruby>AA<rt>bb</rt></ruby>"#;
+        let canvas = paint_html(html, 120.0, 100.0);
+        let red_rows = color_rows(&canvas, 0..100, 0..90, is_red);
+        let blue_rows = color_rows(&canvas, 0..100, 0..90, is_blue);
+        assert!(!red_rows.is_empty() && !blue_rows.is_empty());
+        // ruby <rt> (blue) sits above base while emphasis marks (red) sit below base
+        assert!(
+            *blue_rows.last().unwrap() < *red_rows.first().unwrap(),
+            "ruby over ({blue_rows:?}) and emphasis under ({red_rows:?}) must sit on opposite sides"
+        );
+    }
+
+    #[test]
+    fn text_emphasis_with_vertical_ruby_and_rt_ua_text_emphasis_none() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; color: #000000; font-size: 20px; }
+            #wrap { writing-mode: vertical-rl; text-orientation: upright; height: 100px; margin-left: 20px; }
+            ruby { ruby-position: over; text-emphasis: filled circle #ff0000; text-emphasis-position: over right; }
+            rt { color: #0000ff; }
+        </style>
+        <div id="wrap"><ruby>AA<rt>bb</rt></ruby></div>"#;
+        let canvas = paint_html(html, 140.0, 120.0);
+        let red_xs: Vec<u32> = (0..140)
+            .filter(|&x| (0..110).any(|y| is_red(pixel_at(&canvas, x, y))))
+            .collect();
+        let blue_xs: Vec<u32> = (0..140)
+            .filter(|&x| (0..110).any(|y| is_blue(pixel_at(&canvas, x, y))))
+            .collect();
+        assert!(
+            !red_xs.is_empty() && !blue_xs.is_empty(),
+            "red={red_xs:?} blue={blue_xs:?}"
+        );
+        // in vertical-rl with ruby over (right) and emphasis right, emphasis sits outside/right of <rt>
+        assert!(
+            *red_xs.first().unwrap() > *blue_xs.last().unwrap(),
+            "vertical ruby same-side emphasis ({red_xs:?}) must sit to the right of <rt> ({blue_xs:?})"
+        );
+    }
+
+    #[test]
+    fn text_decoration_l4_and_emphasis_at_supports_and_inheritance() {
+        let html = r#"<style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            #sup { width: 40px; height: 40px; background: #ff0000; }
+            @supports (text-underline-offset: 4px)
+                and (text-decoration-thickness: from-font)
+                and (text-decoration-skip-ink: auto)
+                and (text-emphasis-style: open sesame)
+                and (text-emphasis-color: red)
+                and (text-emphasis-position: under left) {
+                #sup { background: #00aa00; }
+            }
+            #inh-parent { color: #000000; font-size: 20px; line-height: 50px; padding-top: 16px; text-emphasis: filled circle #0000ff; }
+            #inh-off { text-emphasis-style: none; }
+        </style>
+        <div id="sup"></div>
+        <div id="inh-parent"><span id="inh-on">A</span><span id="inh-off">A</span></div>"#;
+        let canvas = paint_html(html, 120.0, 130.0);
+        assert_eq!(&pixel_at(&canvas, 20, 20)[..3], &[0, 170, 0]);
+        // inherited emphasis paints blue marks on first A, none on second A
+        assert!(count_color_pixels(&canvas, 0..18, 40..100, is_blue) > 0);
+        assert_eq!(count_color_pixels(&canvas, 20..60, 40..100, is_blue), 0);
+    }
+}

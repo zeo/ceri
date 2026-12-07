@@ -9640,13 +9640,23 @@ fn layout_skipped_element_box(
     let (overflow, overflow_axes) = effective_overflow(style);
     let filters = crate::filter::Filters::of(style, font_size);
     let has_backdrop_filter = !filters.backdrop().is_empty();
+    let box_border = BoxBorder::of(style);
     let mut layout = LayoutBox {
         node: node.node,
         tag: name.to_string(),
         rect,
         background: style.background,
         backgrounds: style.layers(),
-        masks: style.mask_layers(),
+        masks: box_masks(
+            node.document,
+            style,
+            rect,
+            box_border.widths,
+            padding,
+            stylesheet,
+            style_state,
+            font_size,
+        ),
         background_clip_text: style.background_clip_text,
         object_fit: style.object_fit,
         object_position: style.object_position.map(Box::new),
@@ -9662,7 +9672,7 @@ fn layout_skipped_element_box(
         view_transition_snapshot: None,
         shadows: resolve_shadows(style.shadows, content_width, font_size),
         filters,
-        border: BoxBorder::of(style),
+        border: box_border,
         outline: box_outline(style),
         text: Vec::new(),
         control: None,
@@ -9971,13 +9981,23 @@ fn finish_block_layout_box(input: BlockBoxFinish<'_>) -> LayoutBox {
     let has_blend_subtree =
         style.mix_blend_mode != crate::css::BlendMode::Normal || flags.has_blend_subtree;
     let child_has_auto_visibility = has_auto_visibility || flags.has_auto_visibility;
+    let box_border = BoxBorder::of(style);
     let mut layout = LayoutBox {
         node: node.node,
         tag: name.to_string(),
         rect,
         background: style.background,
         backgrounds: style.layers(),
-        masks: style.mask_layers(),
+        masks: box_masks(
+            node.document,
+            style,
+            rect,
+            box_border.widths,
+            padding,
+            stylesheet,
+            style_state,
+            font_size,
+        ),
         background_clip_text: style.background_clip_text,
         object_fit: style.object_fit,
         object_position: style.object_position.map(Box::new),
@@ -9993,7 +10013,7 @@ fn finish_block_layout_box(input: BlockBoxFinish<'_>) -> LayoutBox {
         view_transition_snapshot: None,
         shadows: resolve_shadows(style.shadows, content_width, font_size),
         filters,
-        border: BoxBorder::of(style),
+        border: box_border,
         outline: box_outline(style),
         text,
         control,
@@ -11685,7 +11705,16 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         rect,
         background: style.background,
         backgrounds: style.layers(),
-        masks: style.mask_layers(),
+        masks: box_masks(
+            node.document,
+            style,
+            rect,
+            border,
+            padding,
+            stylesheet,
+            style_state,
+            font_size,
+        ),
         background_clip_text: style.background_clip_text,
         object_fit: style.object_fit,
         object_position: style.object_position.map(Box::new),
@@ -12757,7 +12786,16 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         rect,
         background: style.background,
         backgrounds: style.layers(),
-        masks: style.mask_layers(),
+        masks: box_masks(
+            node.document,
+            style,
+            rect,
+            border,
+            padding,
+            stylesheet,
+            style_state,
+            font_size,
+        ),
         background_clip_text: style.background_clip_text,
         object_fit: style.object_fit,
         object_position: style.object_position.map(Box::new),
@@ -13908,7 +13946,16 @@ fn layout_vertical_block_element(
         rect,
         background: style.background,
         backgrounds: style.layers(),
-        masks: style.mask_layers(),
+        masks: box_masks(
+            node.document,
+            style,
+            rect,
+            border,
+            padding,
+            stylesheet,
+            style_state,
+            font_size,
+        ),
         background_clip_text: style.background_clip_text,
         object_fit: style.object_fit,
         object_position: style.object_position.map(Box::new),
@@ -14277,6 +14324,34 @@ fn collect_ruby_pairs(
     pairs
 }
 
+fn ruby_pair_tier_sums(pair: &RubyPair) -> (f32, f32) {
+    let mut over_sum = 0.0_f32;
+    let mut under_sum = 0.0_f32;
+    for (tier, rt) in pair.annotations.iter().enumerate() {
+        if rt.style.ruby_position.is_over_for_tier(tier) {
+            over_sum += rt.block_size;
+        } else {
+            under_sum += rt.block_size;
+        }
+    }
+    (over_sum, under_sum)
+}
+
+fn ruby_pair_emphasis_space(pair: &RubyPair, vertical: bool) -> (f32, f32, f32) {
+    if !pair.base.style.text_decoration.has_emphasis() {
+        return (0.0, 0.0, 0.0);
+    }
+    let (over_sum, under_sum) = ruby_pair_tier_sums(pair);
+    let pos = pair.base.style.text_decoration.l4_data().emphasis_position;
+    let em_size = (pair.base.font_size * 0.5).max(4.0);
+    let on_over = if vertical { pos.right } else { pos.over };
+    if on_over {
+        (em_size, 0.0, over_sum)
+    } else {
+        (0.0, em_size, under_sum)
+    }
+}
+
 #[cold]
 #[inline(never)]
 fn ruby_intrinsic_width(
@@ -14304,17 +14379,10 @@ fn ruby_intrinsic_width(
         let mut max_base = used_line_height(style, font_size);
         for pair in &pairs {
             max_base = max_base.max(pair.base.block_size);
-            let mut over_sum = 0.0_f32;
-            let mut under_sum = 0.0_f32;
-            for (tier, rt) in pair.annotations.iter().enumerate() {
-                if rt.style.ruby_position.is_over_for_tier(tier) {
-                    over_sum += rt.block_size;
-                } else {
-                    under_sum += rt.block_size;
-                }
-            }
-            max_over = max_over.max(over_sum);
-            max_under = max_under.max(under_sum);
+            let (over_sum, under_sum) = ruby_pair_tier_sums(pair);
+            let (em_over, em_under, _) = ruby_pair_emphasis_space(pair, true);
+            max_over = max_over.max(over_sum + em_over);
+            max_under = max_under.max(under_sum + em_under);
         }
         max_under + max_base + max_over
     } else if style.ruby_position == crate::css::RubyPosition::InterCharacter {
@@ -14577,17 +14645,10 @@ fn place_ruby_vertical(
     let mut max_base = used_line_height(style, font_size);
     for pair in pairs {
         max_base = max_base.max(pair.base.block_size);
-        let mut over_sum = 0.0_f32;
-        let mut under_sum = 0.0_f32;
-        for (tier, rt) in pair.annotations.iter().enumerate() {
-            if rt.style.ruby_position.is_over_for_tier(tier) {
-                over_sum += rt.block_size;
-            } else {
-                under_sum += rt.block_size;
-            }
-        }
-        max_over = max_over.max(over_sum);
-        max_under = max_under.max(under_sum);
+        let (over_sum, under_sum) = ruby_pair_tier_sums(pair);
+        let (em_over, em_under, _) = ruby_pair_emphasis_space(pair, true);
+        max_over = max_over.max(over_sum + em_over);
+        max_under = max_under.max(under_sum + em_under);
     }
     let base_x = content_x + max_under;
     let mut cursor_y = content_y;
@@ -14609,6 +14670,18 @@ fn place_ruby_vertical(
             false,
             &mut base_runs,
         );
+        let (em_over, _, clearance) = ruby_pair_emphasis_space(pair, true);
+        if clearance > 0.0 {
+            let strip = pair.base.font_size * 1.35;
+            let extra = if em_over > 0.0 {
+                clearance + (max_base - strip).max(0.0)
+            } else {
+                clearance
+            };
+            for run in &mut base_runs {
+                run.decoration.set_emphasis_clearance(extra);
+            }
+        }
         if let Some(base_box) = make_ruby_piece_box(
             &pair.base,
             Rect {
@@ -14755,17 +14828,10 @@ fn place_ruby_horizontal(
     let mut max_base = used_line_height(style, font_size);
     for pair in pairs {
         max_base = max_base.max(pair.base.block_size);
-        let mut over_sum = 0.0_f32;
-        let mut under_sum = 0.0_f32;
-        for (tier, rt) in pair.annotations.iter().enumerate() {
-            if rt.style.ruby_position.is_over_for_tier(tier) {
-                over_sum += rt.block_size;
-            } else {
-                under_sum += rt.block_size;
-            }
-        }
-        max_over = max_over.max(over_sum);
-        max_under = max_under.max(under_sum);
+        let (over_sum, under_sum) = ruby_pair_tier_sums(pair);
+        let (em_over, em_under, _) = ruby_pair_emphasis_space(pair, false);
+        max_over = max_over.max(over_sum + em_over);
+        max_under = max_under.max(under_sum + em_under);
     }
     let base_top = content_y + max_over;
     let mut cursor_x = content_x;
@@ -14786,6 +14852,17 @@ fn place_ruby_horizontal(
             style.rtl,
             &mut base_runs,
         );
+        let (_, em_under, clearance) = ruby_pair_emphasis_space(pair, false);
+        if clearance > 0.0 {
+            let extra = if em_under > 0.0 {
+                clearance + (max_base - pair.base.font_size).max(0.0)
+            } else {
+                clearance
+            };
+            for run in &mut base_runs {
+                run.decoration.set_emphasis_clearance(extra);
+            }
+        }
         if let Some(base_box) = make_ruby_piece_box(
             &pair.base,
             Rect {
@@ -14935,7 +15012,16 @@ fn layout_ruby_element(input: GridLayoutInput<'_>) -> LayoutBox {
         rect: final_rect,
         background: style.background,
         backgrounds: style.layers(),
-        masks: style.mask_layers(),
+        masks: box_masks(
+            node.document,
+            style,
+            final_rect,
+            border,
+            padding,
+            stylesheet,
+            style_state,
+            font_size,
+        ),
         background_clip_text: style.background_clip_text,
         object_fit: style.object_fit,
         object_position: style.object_position.map(Box::new),
@@ -16663,7 +16749,16 @@ fn layout_multicol_element(
         rect,
         background: style.background,
         backgrounds: style.layers(),
-        masks: style.mask_layers(),
+        masks: box_masks(
+            node.document,
+            style,
+            rect,
+            border,
+            padding,
+            stylesheet,
+            style_state,
+            font_size,
+        ),
         background_clip_text: style.background_clip_text,
         object_fit: style.object_fit,
         object_position: style.object_position.map(Box::new),
@@ -17551,7 +17646,16 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         rect,
         background: style.background,
         backgrounds: style.layers(),
-        masks: style.mask_layers(),
+        masks: box_masks(
+            node.document,
+            style,
+            rect,
+            border,
+            padding,
+            stylesheet,
+            style_state,
+            font_size,
+        ),
         background_clip_text: style.background_clip_text,
         object_fit: style.object_fit,
         object_position: style.object_position.map(Box::new),
@@ -19362,7 +19466,16 @@ fn finalize_subgrid(
         rect,
         background: sub.style.background,
         backgrounds: sub.style.layers(),
-        masks: sub.style.mask_layers(),
+        masks: box_masks(
+            sub.node.document,
+            &sub.style,
+            rect,
+            sub.border,
+            sub.padding,
+            env.stylesheet,
+            env.style_state,
+            sub.font_size,
+        ),
         background_clip_text: sub.style.background_clip_text,
         object_fit: sub.style.object_fit,
         object_position: sub.style.object_position.map(Box::new),
@@ -22026,7 +22139,16 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
         rect,
         background: style.background,
         backgrounds: style.layers(),
-        masks: style.mask_layers(),
+        masks: box_masks(
+            node.document,
+            style,
+            rect,
+            table_border,
+            padding,
+            stylesheet,
+            style_state,
+            font_size,
+        ),
         background_clip_text: style.background_clip_text,
         object_fit: style.object_fit,
         object_position: style.object_position.map(Box::new),
@@ -24032,7 +24154,7 @@ fn creates_stacking_context(style: &Style) -> bool {
         || style.transform_style_3d
         || style.perspective.is_some()
         || style.clip_path.is_some()
-        || style.masks.is_some_and(|masks| !masks.layers().is_empty())
+        || style.has_active_mask()
         || style.filter.is_some()
         || style.backdrop_filter.is_some()
         || style.mix_blend_mode != crate::css::BlendMode::Normal
@@ -24040,6 +24162,113 @@ fn creates_stacking_context(style: &Style) -> bool {
         || style.content_visibility != ContentVisibility::Visible
         || matches!(style.position, Position::Fixed | Position::Sticky)
         || (style.position != Position::Static && style.z_index.is_some())
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn box_masks(
+    document: &Document,
+    style: &Style,
+    rect: Rect,
+    border: ResolvedEdges,
+    padding: ResolvedEdges,
+    stylesheet: &Stylesheet,
+    style_state: &StyleState,
+    font_size: f32,
+) -> Vec<crate::css::BackgroundLayer> {
+    if style.masks.is_none() && style.svg.mask_url() == 0 {
+        Vec::new()
+    } else {
+        resolve_box_masks(
+            document,
+            style,
+            rect,
+            border,
+            padding,
+            stylesheet,
+            style_state,
+            font_size,
+        )
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn resolve_box_masks(
+    document: &Document,
+    style: &Style,
+    rect: Rect,
+    border: ResolvedEdges,
+    padding: ResolvedEdges,
+    stylesheet: &Stylesheet,
+    style_state: &StyleState,
+    font_size: f32,
+) -> Vec<crate::css::BackgroundLayer> {
+    if !style.has_active_mask() {
+        return Vec::new();
+    }
+    let mut masks = style.mask_layers();
+    let content_insets = [
+        border.top + padding.top,
+        border.right + padding.right,
+        border.bottom + padding.bottom,
+        border.left + padding.left,
+    ];
+    let has_svg_mask = masks
+        .iter()
+        .any(|m| matches!(m.image, crate::css::LayerImage::SvgMask(_)));
+    let parent_text =
+        has_svg_mask.then(|| crate::css::SharedText::of(&crate::css::inherited_text(style)));
+    for layer in &mut masks {
+        if matches!(
+            layer.origin,
+            crate::css::MaskBox::ContentBox | crate::css::MaskBox::FillBox
+        ) || matches!(
+            layer.clip,
+            crate::css::MaskBox::ContentBox | crate::css::MaskBox::FillBox
+        ) {
+            layer.mask_insets = Some(Box::new(content_insets));
+        }
+        if let crate::css::LayerImage::SvgMask(handle) = layer.image {
+            let Some(ref ptext) = parent_text else {
+                continue;
+            };
+            let style_of = |child: NodeId,
+                            parent: &Style,
+                            parent_text: &crate::css::SharedText,
+                            parent_font: f32| {
+                let s = stylesheet.style_for_rc(crate::css::StyleContext {
+                    document,
+                    node: child,
+                    pseudo: None,
+                    parent_font_size: parent_font,
+                    parent_color: parent.color,
+                    parent_weight: parent.font_weight,
+                    parent_text: parent_text.clone(),
+                    state: style_state,
+                });
+                let f = s
+                    .font_size
+                    .resolve(parent_font, parent_font)
+                    .unwrap_or(parent_font)
+                    .max(0.0);
+                (s, f)
+            };
+            if let Some(scene) = crate::svg::build_html_mask(
+                document,
+                handle,
+                (rect.width, rect.height),
+                (style, ptext, font_size),
+                &style_of,
+            ) {
+                layer.image = crate::css::LayerImage::SvgMaskScene(Rc::new(scene));
+            } else {
+                layer.image = crate::css::LayerImage::None;
+            }
+        }
+    }
+    masks
 }
 
 #[inline(always)]
