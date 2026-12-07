@@ -190,10 +190,16 @@ impl ScriptRuntime {
     }
 
     fn set_last_index(&mut self, regexp: &Value, index: usize) -> Result<(), ScriptError> {
-        if let Value::Object(obj) = regexp
-            && obj.borrow_mut().set_plain_last_index(index)
-        {
-            return Ok(());
+        if let Value::Object(obj) = regexp {
+            let heap = unsafe { &*super::heap::heap_ptr(self.heap_id) };
+            if let Some(target) = unsafe { heap.object_mut(obj) }
+                && target.set_plain_last_index(index)
+            {
+                return Ok(());
+            }
+            if obj.borrow_mut().set_plain_last_index(index) {
+                return Ok(());
+            }
         }
         self.set_property(regexp, "lastIndex", Value::Number(index as f64), true)
     }
@@ -874,12 +880,26 @@ impl ScriptRuntime {
         replacement: &Value,
         callable: bool,
     ) -> Result<Value, ScriptError> {
-        let subject = text.to_utf16();
         let flags = data.regex.flags;
         let full_unicode = flags.unicode || flags.unicode_sets;
+        if text.is_ascii_fast()
+            && !flags.sticky
+            && data.regex.names.is_empty()
+            && let Some(fast) = data.regex.ascii_fast()
+            && let Some(result) = self.call_regexp_replace_ascii_fast(
+                this,
+                fast,
+                flags.global,
+                &text,
+                replacement,
+                callable,
+            )?
+        {
+            return Ok(result);
+        }
+        let subject = text.to_utf16();
         let mut found_list = Vec::new();
         if flags.global {
-            self.set_last_index(this, 0)?;
             let mut pos = 0usize;
             while pos <= subject.len() {
                 let found = data
@@ -894,6 +914,7 @@ impl ScriptRuntime {
                     captures: found.captures,
                 });
                 if found_list.len() > MAX_RUNTIME_ARRAY_LENGTH {
+                    self.set_last_index(this, 0)?;
                     return Err(self.range_error("replace results exceed the deterministic limit"));
                 }
                 pos = if start == end {
@@ -985,6 +1006,188 @@ impl ScriptRuntime {
         }
         output.extend_from_slice(&subject[next_source_pos..]);
         Ok(Value::String(JsStr::from_utf16(&output)))
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn call_regexp_replace_ascii_fast(
+        &mut self,
+        this: &Value,
+        fast: &super::pattern::AsciiFast,
+        global: bool,
+        text: &JsStr,
+        replacement: &Value,
+        callable: bool,
+    ) -> Result<Option<Value>, ScriptError> {
+        let bytes = text.as_bytes();
+        let has_cap1 = fast.has_capture1();
+        if !callable {
+            let Value::String(tpl_str) = replacement else {
+                return Ok(None);
+            };
+            if !tpl_str.is_ascii_fast() {
+                return Ok(None);
+            }
+            let tpl = tpl_str.as_bytes();
+            let has_dollar = tpl.contains(&b'$');
+            if has_dollar {
+                // fast-path only templates whose $ escapes are $$, $&, or $1 (not followed by a digit)
+                let mut i = 0;
+                while i < tpl.len() {
+                    if tpl[i] == b'$' {
+                        match tpl.get(i + 1).copied() {
+                            Some(b'$' | b'&') => i += 2,
+                            Some(b'1')
+                                if has_cap1 && !tpl.get(i + 2).is_some_and(u8::is_ascii_digit) =>
+                            {
+                                i += 2;
+                            }
+                            None => i += 1,
+                            _ => return Ok(None),
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            if global {
+                self.set_last_index(this, 0)?;
+            }
+            let Some((first_s, first_e)) = fast.find_next(bytes, 0) else {
+                return Ok(Some(Value::String(text.clone())));
+            };
+            let mut out = Vec::with_capacity(bytes.len() + tpl.len());
+            let push_tpl = |out: &mut Vec<u8>, matched: &[u8]| {
+                if !has_dollar {
+                    out.extend_from_slice(tpl);
+                    return;
+                }
+                let mut i = 0;
+                while i < tpl.len() {
+                    if tpl[i] == b'$' {
+                        match tpl.get(i + 1).copied() {
+                            Some(b'$') => {
+                                out.push(b'$');
+                                i += 2;
+                            }
+                            Some(b'&' | b'1') => {
+                                out.extend_from_slice(matched);
+                                i += 2;
+                            }
+                            _ => {
+                                out.push(b'$');
+                                i += 1;
+                            }
+                        }
+                    } else {
+                        out.push(tpl[i]);
+                        i += 1;
+                    }
+                }
+            };
+            out.extend_from_slice(&bytes[..first_s]);
+            push_tpl(&mut out, &bytes[first_s..first_e]);
+            let mut next_pos = first_e;
+            if global {
+                let mut count = 1usize;
+                while let Some((s, e)) = fast.find_next(bytes, next_pos) {
+                    count += 1;
+                    if count > MAX_RUNTIME_ARRAY_LENGTH {
+                        return Err(
+                            self.range_error("replace results exceed the deterministic limit")
+                        );
+                    }
+                    out.extend_from_slice(&bytes[next_pos..s]);
+                    push_tpl(&mut out, &bytes[s..e]);
+                    next_pos = e;
+                }
+            }
+            out.extend_from_slice(&bytes[next_pos..]);
+            // safety: text and template are both ASCII
+            let s = unsafe { std::str::from_utf8_unchecked(&out) };
+            return Ok(Some(Value::String(JsStr::new_ascii(s))));
+        }
+        if global {
+            self.set_last_index(this, 0)?;
+        }
+        let Some((first_s, first_e)) = fast.find_next(bytes, 0) else {
+            return Ok(Some(Value::String(text.clone())));
+        };
+        let mut spans = vec![(first_s, first_e)];
+        if global {
+            let mut pos = first_e;
+            while let Some((s, e)) = fast.find_next(bytes, pos) {
+                spans.push((s, e));
+                if spans.len() > MAX_RUNTIME_ARRAY_LENGTH {
+                    return Err(self.range_error("replace results exceed the deterministic limit"));
+                }
+                pos = e;
+            }
+        }
+        let mut out_ascii: Option<Vec<u8>> = Some(Vec::with_capacity(bytes.len()));
+        let mut out_utf16: Vec<u16> = Vec::new();
+        let mut next_pos = 0usize;
+        for (start, end) in spans {
+            // safety: text is ASCII
+            let matched =
+                JsStr::new_ascii(unsafe { std::str::from_utf8_unchecked(&bytes[start..end]) });
+            let mut call_args = Vec::with_capacity(if has_cap1 { 4 } else { 3 });
+            call_args.push(Value::String(matched.clone()));
+            if has_cap1 {
+                call_args.push(Value::String(matched));
+            }
+            call_args.push(Value::Number(start as f64));
+            call_args.push(Value::String(text.clone()));
+            let result = self.call_function(replacement.clone(), Value::Undefined, call_args)?;
+            let rep = self.coerce_js_str(result)?;
+            if let Some(buf) = out_ascii.as_mut() {
+                if rep.is_ascii_fast() {
+                    buf.extend_from_slice(&bytes[next_pos..start]);
+                    buf.extend_from_slice(rep.as_bytes());
+                } else {
+                    out_utf16.reserve(buf.len() + (start - next_pos) + rep.len());
+                    out_utf16.extend(buf.iter().map(|&b| u16::from(b)));
+                    out_utf16.extend(bytes[next_pos..start].iter().map(|&b| u16::from(b)));
+                    out_utf16.extend(rep.to_utf16());
+                    out_ascii = None;
+                }
+            } else {
+                out_utf16.extend(bytes[next_pos..start].iter().map(|&b| u16::from(b)));
+                out_utf16.extend(rep.to_utf16());
+            }
+            next_pos = end;
+        }
+        if let Some(mut buf) = out_ascii {
+            buf.extend_from_slice(&bytes[next_pos..]);
+            let s = unsafe { std::str::from_utf8_unchecked(&buf) };
+            Ok(Some(Value::String(JsStr::new_ascii(s))))
+        } else {
+            out_utf16.extend(bytes[next_pos..].iter().map(|&b| u16::from(b)));
+            Ok(Some(Value::String(JsStr::from_utf16(&out_utf16))))
+        }
+    }
+
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub(super) fn call_regexp_replace_slice(
+        &mut self,
+        this: &Value,
+        subject: &Value,
+        replacement: &Value,
+    ) -> Result<Value, ScriptError> {
+        let text = self.coerce_js_str(subject.clone())?;
+        let callable = is_callable(replacement);
+        let replacement = if callable {
+            replacement.clone()
+        } else {
+            Value::String(self.coerce_js_str(replacement.clone())?)
+        };
+        let heap = unsafe { &*super::heap::heap_ptr(self.heap_id) };
+        if let Some(data) = self.plain_regexp_data(heap, this)
+            && self.regexp_flags_and_exec_intact(heap)
+        {
+            return self.call_regexp_replace_fast(this, &data, text, &replacement, callable);
+        }
+        self.call_regexp_replace(this.clone(), &[Value::String(text), replacement])
     }
 
     #[cfg_attr(not(debug_assertions), inline(always))]

@@ -111,6 +111,16 @@ impl ModuleRecord {
     }
 }
 
+pub(super) fn decode_utf8_text(bytes: Vec<u8>) -> String {
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return String::from_utf8_lossy(&bytes[3..]).into_owned();
+    }
+    match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+    }
+}
+
 fn module_cache_key(url: &AppUrl, kind: &ast::ImportKind) -> String {
     match kind {
         ast::ImportKind::Script => url.to_string(),
@@ -849,11 +859,7 @@ impl ScriptRuntime {
                     .map_err(|_| runtime_error(format!("module {} is not UTF-8", url.path())))?;
                 self.parse_json(&text)?
             }
-            ast::ImportKind::Text => {
-                let text = String::from_utf8(bytes)
-                    .map_err(|_| runtime_error(format!("module {} is not UTF-8", url.path())))?;
-                Value::String(text.into())
-            }
+            ast::ImportKind::Text => Value::String(decode_utf8_text(bytes).into()),
             ast::ImportKind::Bytes => {
                 let length = bytes.len();
                 let buffer = Rc::new(RefCell::new(ByteBuffer {

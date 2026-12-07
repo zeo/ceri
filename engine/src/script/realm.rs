@@ -3015,7 +3015,7 @@ impl ScriptRuntime {
         let (shape, slots) = match property.slot {
             Slot::Data(value) => (
                 self.intrinsics.data_descriptor_shape.clone(),
-                vec![
+                [
                     Slot::Data(value.resolve()),
                     Slot::Data(Value::Bool(property.writable)),
                     Slot::Data(Value::Bool(property.enumerable)),
@@ -3024,7 +3024,7 @@ impl ScriptRuntime {
             ),
             Slot::Accessor(accessors) => (
                 self.intrinsics.accessor_descriptor_shape.clone(),
-                vec![
+                [
                     Slot::Data(accessors.get.clone().unwrap_or(Value::Undefined)),
                     Slot::Data(accessors.set.clone().unwrap_or(Value::Undefined)),
                     Slot::Data(Value::Bool(property.enumerable)),
@@ -3032,7 +3032,8 @@ impl ScriptRuntime {
                 ],
             ),
         };
-        let object = heap.alloc_object_fast(JsObject::from_shape(
+        let object = heap.alloc_object_fast(JsObject::from_shape_array4(
+            heap,
             shape,
             slots,
             Some(self.intrinsics.object_prototype.clone()),
@@ -3432,6 +3433,25 @@ impl ScriptRuntime {
     ) -> Result<(Property, [bool; 6]), ScriptError> {
         if is_primitive(value) {
             return Err(self.type_error("Property description must be an object"));
+        }
+        if let Value::Object(desc_h) = value {
+            let heap = unsafe { &*super::heap::heap_ptr(self.heap_id) };
+            if let Some(desc_obj) = unsafe { heap.object_ref(desc_h) }
+                && matches!(desc_obj.class, ObjectClass::Ordinary)
+                && !desc_obj.is_orphan()
+            {
+                let proto_clean = match &desc_obj.prototype {
+                    None => true,
+                    Some(p) => {
+                        ObjectHandle::ptr_eq(p, &self.intrinsics.object_prototype)
+                            && unsafe { heap.object_ref(p) }
+                                .is_some_and(|o| o.shape_id == self.intrinsics.object_proto_shape)
+                    }
+                };
+                if proto_clean && let Some(parsed) = desc_obj.extract_plain_descriptor(heap) {
+                    return Ok(parsed);
+                }
+            }
         }
         let mut present = [false; 6];
         let mut read =

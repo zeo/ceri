@@ -359,6 +359,10 @@ impl<T> Slab<T> {
     }
 
     fn sweep(&self) -> usize {
+        self.sweep_with(|_| {})
+    }
+
+    fn sweep_with(&self, mut on_dead: impl FnMut(&mut T)) -> usize {
         if self.active_borrows.get() != 0 {
             return 0;
         }
@@ -396,6 +400,9 @@ impl<T> Slab<T> {
                     survivors += 1;
                 } else {
                     unsafe {
+                        if let Some(val) = (*entry.value.get()).as_mut() {
+                            on_dead(val);
+                        }
                         *entry.value.get() = None;
                     }
                     let mut next_gen = ((meta & META_GEN_MASK) + 1) & META_GEN_MASK;
@@ -461,6 +468,8 @@ pub(super) struct Heap {
     gc_threshold: Cell<usize>,
     // size-bucketed recycled scope slot vectors (caps 4/8/16/32) avoiding reallocs on reuse
     slot_pool: UnsafeCell<[Vec<Vec<Value>>; 4]>,
+    // recycled 4-slot JsObject property buffers avoiding mimalloc churn on descriptors and small objects
+    prop_slot4_pool: UnsafeCell<Vec<*mut super::object::Slot>>,
     error_stacks: UnsafeCell<HashMap<NonZeroU64, JsStr>>,
     #[cfg(all(
         target_arch = "x86_64",
@@ -486,6 +495,16 @@ impl Heap {
     }
 }
 
+impl Drop for Heap {
+    fn drop(&mut self) {
+        let pool = self.prop_slot4_pool.get_mut();
+        for ptr in pool.drain(..) {
+            // safety: every pooled pointer came from Vec::<Slot>::with_capacity(4)
+            drop(unsafe { Vec::from_raw_parts(ptr, 0, 4) });
+        }
+    }
+}
+
 impl Heap {
     fn new(id: u16) -> Box<Self> {
         Box::new(Self {
@@ -496,6 +515,7 @@ impl Heap {
             allocs_since_gc: Cell::new(0),
             gc_threshold: Cell::new(MINIMUM_THRESHOLD),
             slot_pool: UnsafeCell::new([const { Vec::new() }; 4]),
+            prop_slot4_pool: UnsafeCell::new(Vec::new()),
             error_stacks: UnsafeCell::new(HashMap::default()),
             #[cfg(all(
                 target_arch = "x86_64",
@@ -503,6 +523,32 @@ impl Heap {
             ))]
             jit_pool: UnsafeCell::new(super::jit::JitPool::default()),
         })
+    }
+
+    #[inline(always)]
+    pub(super) fn pop_prop_slot4(&self) -> std::ptr::NonNull<super::object::Slot> {
+        let pool = unsafe { &mut *self.prop_slot4_pool.get() };
+        if let Some(ptr) = pool.pop() {
+            // safety: pooled pointers are non-null allocations of capacity 4
+            return unsafe { std::ptr::NonNull::new_unchecked(ptr) };
+        }
+        let mut vec = std::mem::ManuallyDrop::new(Vec::<super::object::Slot>::with_capacity(4));
+        std::ptr::NonNull::new(vec.as_mut_ptr()).expect("vec pointer is non-null")
+    }
+
+    #[inline(always)]
+    pub(super) fn recycle_prop_slot4(&self, ptr: *mut super::object::Slot) -> bool {
+        const PROP_SLOT4_POOL_CAP: usize = 512;
+        let pool = unsafe { &mut *self.prop_slot4_pool.get() };
+        if pool.len() < PROP_SLOT4_POOL_CAP {
+            if pool.capacity() == 0 {
+                pool.reserve_exact(PROP_SLOT4_POOL_CAP);
+            }
+            pool.push(ptr);
+            true
+        } else {
+            false
+        }
     }
 
     #[inline(always)]
@@ -2318,7 +2364,11 @@ impl ScriptRuntime {
 
         // invalidate JIT GetGlobal inline caches before sweeping any handles
         self.global.bump_version();
-        let cleared = heap.objects.sweep() + heap.arrays.sweep() + heap.scopes.sweep();
+        let cleared = heap
+            .objects
+            .sweep_with(|obj| obj.properties.recycle_into(heap))
+            + heap.arrays.sweep()
+            + heap.scopes.sweep();
         let stacks = unsafe { &mut *heap.error_stacks.get() };
         if !stacks.is_empty() {
             stacks.retain(|&raw, _| {

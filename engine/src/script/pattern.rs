@@ -173,6 +173,97 @@ impl AsciiSplit {
     }
 }
 
+pub(super) enum AsciiFast {
+    Class {
+        mask: u128,
+        repeat_plus: bool,
+        capture1: bool,
+    },
+    Literal {
+        bytes: Box<[u8]>,
+        ignore_case: bool,
+        capture1: bool,
+    },
+}
+
+impl AsciiFast {
+    #[inline]
+    pub(super) fn has_capture1(&self) -> bool {
+        match self {
+            Self::Class { capture1, .. } | Self::Literal { capture1, .. } => *capture1,
+        }
+    }
+
+    #[inline]
+    pub(super) fn find_next(&self, hay: &[u8], from: usize) -> Option<(usize, usize)> {
+        if from >= hay.len() {
+            return None;
+        }
+        match self {
+            Self::Class {
+                mask, repeat_plus, ..
+            } => {
+                let mask = *mask;
+                let mut i = from;
+                while i < hay.len() {
+                    let b = hay[i];
+                    if b < 128 && (mask & (1u128 << b)) != 0 {
+                        let mut end = i + 1;
+                        if *repeat_plus {
+                            while end < hay.len() {
+                                let nb = hay[end];
+                                if nb < 128 && (mask & (1u128 << nb)) != 0 {
+                                    end += 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                        return Some((i, end));
+                    }
+                    i += 1;
+                }
+                None
+            }
+            Self::Literal {
+                bytes, ignore_case, ..
+            } => {
+                let n = bytes.len();
+                if hay.len() - from < n {
+                    return None;
+                }
+                if !*ignore_case {
+                    if n == 1 {
+                        let b0 = bytes[0];
+                        return hay[from..]
+                            .iter()
+                            .position(|&b| b == b0)
+                            .map(|off| (from + off, from + off + 1));
+                    }
+                    // safety: caller guarantees ASCII hay and ASCII literal bytes
+                    let hay_str = unsafe { std::str::from_utf8_unchecked(&hay[from..]) };
+                    let needle_str = unsafe { std::str::from_utf8_unchecked(bytes) };
+                    return hay_str
+                        .find(needle_str)
+                        .map(|off| (from + off, from + off + n));
+                }
+                let first_lo = bytes[0].to_ascii_lowercase();
+                let limit = hay.len() - n;
+                let mut i = from;
+                while i <= limit {
+                    if hay[i].to_ascii_lowercase() == first_lo
+                        && hay[i + 1..i + n].eq_ignore_ascii_case(&bytes[1..])
+                    {
+                        return Some((i, i + n));
+                    }
+                    i += 1;
+                }
+                None
+            }
+        }
+    }
+}
+
 pub(super) struct Regex {
     program: Vec<Inst>,
     classes: Vec<Class>,
@@ -185,6 +276,8 @@ pub(super) struct Regex {
     ascii_units: std::cell::OnceCell<Option<u128>>,
     // pre-classified ascii fast split pattern (single unit or greedy `+` repeat)
     ascii_split: std::cell::OnceCell<Option<(AsciiSplit, bool)>>,
+    // pre-classified ascii fast replace/search pattern
+    ascii_fast: std::cell::OnceCell<Option<AsciiFast>>,
 }
 
 // the start and end of each group, group 0 first
@@ -2022,6 +2115,7 @@ impl Regex {
             flags,
             ascii_units: std::cell::OnceCell::new(),
             ascii_split: std::cell::OnceCell::new(),
+            ascii_fast: std::cell::OnceCell::new(),
         })
     }
 
@@ -2086,6 +2180,123 @@ impl Regex {
         })
     }
 
+    pub(super) fn ascii_fast(&self) -> Option<&AsciiFast> {
+        self.ascii_fast
+            .get_or_init(|| {
+                if !self.names.is_empty() || self.groups > 2 {
+                    return None;
+                }
+                let prog = self.program.as_slice();
+                if prog.len() < 4 || !matches!(prog.first(), Some(Inst::Save(0))) {
+                    return None;
+                }
+                if !matches!(
+                    prog.get(prog.len() - 2..),
+                    Some([Inst::Save(1), Inst::Match])
+                ) {
+                    return None;
+                }
+                let inner = &prog[1..prog.len() - 2];
+                let (core, capture1, base_pc) = if self.groups == 2 {
+                    if inner.len() >= 3
+                        && matches!(inner.first(), Some(Inst::Save(2)))
+                        && matches!(inner.last(), Some(Inst::Save(3)))
+                    {
+                        (&inner[1..inner.len() - 1], true, 2usize)
+                    } else {
+                        return None;
+                    }
+                } else {
+                    (inner, false, 1usize)
+                };
+                if core.is_empty() {
+                    return None;
+                }
+                let char_mask = |expected: u32, ic: bool| -> u128 {
+                    (0..128u32).fold(0u128, |bits, unit| {
+                        let ok = unit == expected
+                            || (ic
+                                && self.canonical_with(unit, true)
+                                    == self.canonical_with(expected, true));
+                        bits | (u128::from(ok) << unit)
+                    })
+                };
+                let class_mask = |class: &Class| -> u128 {
+                    (0..128u32).fold(0u128, |bits, unit| {
+                        bits | (u128::from(self.class_matches(class, unit)) << unit)
+                    })
+                };
+                match core {
+                    [Inst::Char(c, ic)] => {
+                        return Some(AsciiFast::Class {
+                            mask: char_mask(*c, *ic),
+                            repeat_plus: false,
+                            capture1,
+                        });
+                    }
+                    [Inst::Class(idx)] => {
+                        return Some(AsciiFast::Class {
+                            mask: class_mask(&self.classes[*idx]),
+                            repeat_plus: false,
+                            capture1,
+                        });
+                    }
+                    [
+                        Inst::Char(c1, ic1),
+                        Inst::Split(a, b),
+                        Inst::Char(c2, ic2),
+                        Inst::Jump(j),
+                    ] if c1 == c2
+                        && ic1 == ic2
+                        && *a == base_pc + 2
+                        && *b == base_pc + 4
+                        && *j == base_pc + 1 =>
+                    {
+                        return Some(AsciiFast::Class {
+                            mask: char_mask(*c1, *ic1),
+                            repeat_plus: true,
+                            capture1,
+                        });
+                    }
+                    [
+                        Inst::Class(i1),
+                        Inst::Split(a, b),
+                        Inst::Class(i2),
+                        Inst::Jump(j),
+                    ] if self.classes[*i1] == self.classes[*i2]
+                        && *a == base_pc + 2
+                        && *b == base_pc + 4
+                        && *j == base_pc + 1 =>
+                    {
+                        return Some(AsciiFast::Class {
+                            mask: class_mask(&self.classes[*i1]),
+                            repeat_plus: true,
+                            capture1,
+                        });
+                    }
+                    _ => {}
+                }
+                // plain ascii literal sequence
+                let first_ic = match core[0] {
+                    Inst::Char(c, ic) if c < 128 => ic,
+                    _ => return None,
+                };
+                let mut bytes = Vec::with_capacity(core.len());
+                for inst in core {
+                    match *inst {
+                        Inst::Char(c, ic) if c < 128 && ic == first_ic => bytes.push(c as u8),
+                        _ => return None,
+                    }
+                }
+                Some(AsciiFast::Literal {
+                    bytes: bytes.into_boxed_slice(),
+                    ignore_case: first_ic,
+                    capture1,
+                })
+            })
+            .as_ref()
+    }
+
     // the first match at or after start (only at start when sticky)
     pub(super) fn find(
         &self,
@@ -2095,26 +2306,31 @@ impl Regex {
     ) -> Result<Option<Match>, String> {
         let mut steps = 0u64;
         let mut position = start;
-        while position <= subject.len() {
-            if self.may_start_at(subject, position)
-                && let Some(captures) = self.run(subject, position, &mut steps)?
-            {
-                return Ok(Some(Match { captures }));
-            }
-            if sticky {
-                break;
-            }
-            position += 1;
-            // unicode mode never starts inside a surrogate pair
-            if self.flags.full_unicode()
-                && position < subject.len()
-                && (0xdc00..0xe000).contains(&subject[position])
-                && (0xd800..0xdc00).contains(&subject[position - 1])
-            {
+        let mut state = take_scratch_state(self.groups * 2, self.marks);
+        let result = (|| {
+            while position <= subject.len() {
+                if self.may_start_at(subject, position)
+                    && let Some(captures) = self.run(subject, position, &mut state, &mut steps)?
+                {
+                    return Ok(Some(Match { captures }));
+                }
+                if sticky {
+                    break;
+                }
                 position += 1;
+                // unicode mode never starts inside a surrogate pair
+                if self.flags.full_unicode()
+                    && position < subject.len()
+                    && (0xdc00..0xe000).contains(&subject[position])
+                    && (0xd800..0xdc00).contains(&subject[position - 1])
+                {
+                    position += 1;
+                }
             }
-        }
-        Ok(None)
+            Ok(None)
+        })();
+        return_scratch_state(state);
+        result
     }
 
     // whether a code unit is a whole match, for a pattern that is one character or one class
@@ -2167,14 +2383,15 @@ impl Regex {
         &self,
         subject: &[u16],
         start: usize,
+        state: &mut State,
         steps: &mut u64,
     ) -> Result<Option<Captures>, String> {
-        let mut state = State {
-            slots: vec![None; self.groups * 2],
-            marks: vec![None; self.marks],
-        };
+        state.slots.fill(None);
+        state.marks.fill(None);
+        state.stack.clear();
+        state.undo.clear();
         if self
-            .execute(subject, 0, start, false, &mut state, steps)?
+            .execute(subject, 0, start, false, state, steps)?
             .is_some()
         {
             let captures = (0..self.groups)
@@ -2331,17 +2548,8 @@ impl Regex {
         state: &mut State,
         steps: &mut u64,
     ) -> Result<Option<usize>, String> {
-        enum Entry {
-            Branch {
-                pc: usize,
-                position: usize,
-                undo: usize,
-            },
-            Slot(usize, Option<usize>),
-            Mark(usize, Option<usize>),
-        }
-        let mut stack: Vec<Entry> = Vec::new();
-        let mut undo: Vec<Entry> = Vec::new();
+        let stack_base = state.stack.len();
+        let undo_base = state.undo.len();
         let (mut pc, mut position) = (pc, position);
         loop {
             *steps += 1;
@@ -2425,30 +2633,38 @@ impl Regex {
                     }
                 }
                 Inst::Split(first, second) => {
-                    stack.push(Entry::Branch {
+                    state.stack.push(Entry::Branch {
                         pc: second,
                         position,
-                        undo: undo.len(),
+                        undo: state.undo.len(),
                     });
                     pc = first;
                 }
                 Inst::Jump(target) => pc = target,
                 Inst::Save(slot) => {
-                    undo.push(Entry::Slot(slot, state.slots[slot]));
+                    if state.stack.len() > stack_base {
+                        state.undo.push(Entry::Slot(slot, state.slots[slot]));
+                    }
                     state.slots[slot] = Some(position);
                     pc += 1;
                 }
                 Inst::Clear(low, high) => {
+                    let record = state.stack.len() > stack_base;
                     for (slot, saved) in state.slots.iter_mut().enumerate().take(high + 1).skip(low)
                     {
                         if saved.is_some() {
-                            undo.push(Entry::Slot(slot, saved.take()));
+                            let prev = saved.take();
+                            if record {
+                                state.undo.push(Entry::Slot(slot, prev));
+                            }
                         }
                     }
                     pc += 1;
                 }
                 Inst::Mark(mark) => {
-                    undo.push(Entry::Mark(mark, state.marks[mark]));
+                    if state.stack.len() > stack_base {
+                        state.undo.push(Entry::Mark(mark, state.marks[mark]));
+                    }
                     state.marks[mark] = Some(position);
                     pc += 1;
                 }
@@ -2600,11 +2816,11 @@ impl Regex {
                     if found != negate {
                         if negate {
                             state.slots = saved;
-                        } else {
+                        } else if state.stack.len() > stack_base {
                             // keep the captures the assertion set, undoable as a unit
                             for (slot, old) in saved.into_iter().enumerate() {
                                 if state.slots[slot] != old {
-                                    undo.push(Entry::Slot(slot, old));
+                                    state.undo.push(Entry::Slot(slot, old));
                                 }
                             }
                         }
@@ -2615,30 +2831,33 @@ impl Regex {
                     }
                 }
                 Inst::Match => {
+                    state.stack.truncate(stack_base);
+                    state.undo.truncate(undo_base);
                     return Ok(Some(position));
                 }
             }
             if fail {
                 loop {
-                    match stack.pop() {
-                        None => return Ok(None),
-                        Some(Entry::Branch {
-                            pc: next,
-                            position: at,
-                            undo: depth,
-                        }) => {
-                            while undo.len() > depth {
-                                match undo.pop() {
-                                    Some(Entry::Slot(slot, old)) => state.slots[slot] = old,
-                                    Some(Entry::Mark(mark, old)) => state.marks[mark] = old,
-                                    _ => {}
-                                }
+                    if state.stack.len() <= stack_base {
+                        state.undo.truncate(undo_base);
+                        return Ok(None);
+                    }
+                    if let Some(Entry::Branch {
+                        pc: next,
+                        position: at,
+                        undo: depth,
+                    }) = state.stack.pop()
+                    {
+                        while state.undo.len() > depth {
+                            match state.undo.pop() {
+                                Some(Entry::Slot(slot, old)) => state.slots[slot] = old,
+                                Some(Entry::Mark(mark, old)) => state.marks[mark] = old,
+                                _ => {}
                             }
-                            pc = next;
-                            position = at;
-                            break;
                         }
-                        Some(_) => {}
+                        pc = next;
+                        position = at;
+                        break;
                     }
                 }
             }
@@ -2646,9 +2865,55 @@ impl Regex {
     }
 }
 
+enum Entry {
+    Branch {
+        pc: usize,
+        position: usize,
+        undo: usize,
+    },
+    Slot(usize, Option<usize>),
+    Mark(usize, Option<usize>),
+}
+
 struct State {
     slots: Vec<Option<usize>>,
     marks: Vec<Option<usize>>,
+    stack: Vec<Entry>,
+    undo: Vec<Entry>,
+}
+
+thread_local! {
+    static SCRATCH_STATE: std::cell::RefCell<Option<State>> = const { std::cell::RefCell::new(None) };
+}
+
+fn take_scratch_state(slots_len: usize, marks_len: usize) -> State {
+    let mut state = SCRATCH_STATE
+        .try_with(|cell| cell.borrow_mut().take())
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| State {
+            slots: Vec::new(),
+            marks: Vec::new(),
+            stack: Vec::new(),
+            undo: Vec::new(),
+        });
+    state.slots.resize(slots_len, None);
+    state.marks.resize(marks_len, None);
+    state
+}
+
+fn return_scratch_state(mut state: State) {
+    if state.slots.capacity() <= 64
+        && state.marks.capacity() <= 64
+        && state.stack.capacity() <= 256
+        && state.undo.capacity() <= 256
+    {
+        state.stack.clear();
+        state.undo.clear();
+        let _ = SCRATCH_STATE.try_with(|cell| {
+            *cell.borrow_mut() = Some(state);
+        });
+    }
 }
 
 // Canonicalize: simple uppercase outside unicode mode (never mapping non-ASCII to ASCII),

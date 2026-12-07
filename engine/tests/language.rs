@@ -6711,3 +6711,564 @@ fn subtle_crypto_aes_cbc_ctr_ecdsa_ecdh_p256_vectors() {
         ]
     );
 }
+
+#[test]
+fn dynamic_import_bytes_and_text_utf8_bom_and_lossy() {
+    let document = Document::parse("<p></p>").expect("document");
+    let mut bundle = ResourceBundle::default();
+    bundle
+        .insert(
+            "/payload.bin",
+            "application/octet-stream",
+            vec![0x00, 0x7f, 0x80, 0xff],
+        )
+        .expect("insert bin");
+    bundle
+        .insert(
+            "/bom.txt",
+            "text/plain",
+            vec![0xef, 0xbb, 0xbf, b'h', b'i', 0xff],
+        )
+        .expect("insert bom");
+    let base = AppUrl::parse(&format!("{APP_ORIGIN}/index.js")).expect("base url");
+    let mut runtime = ScriptRuntime::with_resources(Rc::new(RefCell::new(document)), bundle, base);
+    runtime
+        .execute(
+            r#"
+            (async () => {
+              const binNs = await import("./payload.bin", { with: { type: "bytes" } });
+              const bytes = binNs.default;
+              let immutableReject = false;
+              try { bytes.buffer.transfer(); } catch (e) { immutableReject = e instanceof TypeError; }
+              const txtNs = await import("./bom.txt", { with: { type: "text" } });
+              const text = txtNs.default;
+              console.log([
+                bytes instanceof Uint8Array,
+                bytes.buffer.immutable,
+                immutableReject,
+                Array.from(bytes).join(","),
+                text.length === 3,
+                text.slice(0, 2) === "hi",
+                text.charCodeAt(2) === 0xfffd,
+              ].join("|"));
+            })();
+            "#,
+        )
+        .expect("dynamic bytes/text script");
+    runtime.advance_time(10).expect("promises settle");
+    assert_eq!(
+        runtime.logs(),
+        &["true|true|true|0,127,128,255|true|true|true"]
+    );
+}
+
+#[test]
+fn subtle_crypto_ed25519_x25519_rsa_pss_oaep_vectors() {
+    let document = Document::parse("<p></p>").expect("document");
+    let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+    runtime
+        .execute(
+            r#"
+            (async () => {
+              const fromHex = (h) => {
+                const out = new Uint8Array(h.length / 2);
+                for (let i = 0; i < out.length; i++) out[i] = parseInt(h.slice(i * 2, i * 2 + 2), 16);
+                return out;
+              };
+              const toHex = (buf) => Array.from(new Uint8Array(buf), (b) => b.toString(16).padStart(2, "0")).join("");
+              const b64u = (hexStr) => btoa(String.fromCharCode(...fromHex(hexStr))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+
+              // ed25519 rfc 8032 section 7.1 test 1 (empty) and test 3 (af82)
+              const ed1Jwk = {
+                kty: "OKP",
+                crv: "Ed25519",
+                x: b64u("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"),
+                d: b64u("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"),
+                ext: true,
+              };
+              const ed1Priv = await crypto.subtle.importKey("jwk", ed1Jwk, "Ed25519", true, ["sign"]);
+              const ed1Pkcs8 = await crypto.subtle.exportKey("pkcs8", ed1Priv);
+              const ed1PrivRe = await crypto.subtle.importKey("pkcs8", ed1Pkcs8, { name: "Ed25519" }, false, ["sign"]);
+              const ed1Sig = await crypto.subtle.sign("Ed25519", ed1PrivRe, new Uint8Array(0));
+              const ed1PubRaw = fromHex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a");
+              const ed1Pub = await crypto.subtle.importKey("raw", ed1PubRaw, "Ed25519", true, ["verify"]);
+              const ed1Spki = await crypto.subtle.exportKey("spki", ed1Pub);
+              const ed1PubRe = await crypto.subtle.importKey("spki", ed1Spki, "Ed25519", true, ["verify"]);
+              const ed1Ok = await crypto.subtle.verify("Ed25519", ed1PubRe, ed1Sig, new Uint8Array(0));
+              const ed1Bad = new Uint8Array(ed1Sig).slice();
+              ed1Bad[0] ^= 1;
+              const ed1Fail = await crypto.subtle.verify("Ed25519", ed1PubRe, ed1Bad, new Uint8Array(0));
+              const ed3Priv = await crypto.subtle.importKey("jwk", {
+                kty: "OKP",
+                crv: "Ed25519",
+                x: b64u("fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025"),
+                d: b64u("c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7"),
+                ext: true,
+              }, "Ed25519", false, ["sign"]);
+              const ed3Sig = await crypto.subtle.sign("Ed25519", ed3Priv, fromHex("af82"));
+              const edGen = await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"]);
+              const edGenJwk = await crypto.subtle.exportKey("jwk", edGen.privateKey);
+              const edGenSig = await crypto.subtle.sign("Ed25519", edGen.privateKey, new TextEncoder().encode("wave13-ed25519"));
+              const edGenVer = await crypto.subtle.verify("Ed25519", edGen.publicKey, edGenSig, new TextEncoder().encode("wave13-ed25519"));
+
+              // x25519 rfc 7748 section 6.1 alice/bob + low-order rejection + deriveKey
+              const xAlicePriv = await crypto.subtle.importKey("jwk", {
+                kty: "OKP",
+                crv: "X25519",
+                x: b64u("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"),
+                d: b64u("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a"),
+                ext: true,
+              }, "X25519", true, ["deriveBits", "deriveKey"]);
+              const xBobPub = await crypto.subtle.importKey(
+                "raw",
+                fromHex("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f"),
+                "X25519",
+                true,
+                [],
+              );
+              const xBobSpki = await crypto.subtle.exportKey("spki", xBobPub);
+              const xBobPubRe = await crypto.subtle.importKey("spki", xBobSpki, "X25519", true, []);
+              const xShared = toHex(await crypto.subtle.deriveBits({ name: "X25519", public: xBobPubRe }, xAlicePriv, 256));
+              const xZeroPub = await crypto.subtle.importKey("raw", new Uint8Array(32), "X25519", true, []);
+              let xLowOrderErr = "";
+              try {
+                await crypto.subtle.deriveBits({ name: "X25519", public: xZeroPub }, xAlicePriv, 256);
+              } catch (e) {
+                xLowOrderErr = e.name;
+              }
+              const xA = await crypto.subtle.generateKey("X25519", true, ["deriveBits", "deriveKey"]);
+              const xB = await crypto.subtle.generateKey("X25519", true, ["deriveBits", "deriveKey"]);
+              const xAesA = await crypto.subtle.deriveKey({ name: "X25519", public: xB.publicKey }, xA.privateKey, { name: "AES-GCM", length: 256 }, false, ["encrypt"]);
+              const xAesB = await crypto.subtle.deriveKey({ name: "X25519", public: xA.publicKey }, xB.privateKey, { name: "AES-GCM", length: 256 }, false, ["decrypt"]);
+              const iv = new Uint8Array(12);
+              const xCt = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, xAesA, new TextEncoder().encode("x25519-gcm"));
+              const xPt = new TextDecoder().decode(await crypto.subtle.decrypt({ name: "AES-GCM", iv }, xAesB, xCt));
+
+              // rsa-oaep and rsa-pss using pkcs#1 v2.1 example 1.1 1024-bit key + 1024-bit keygen
+              const rsaJwk = {
+                kty: "RSA",
+                n: b64u("a8b3b284af8eb50b387034a860f146c4919f318763cd6c5598c8ae4811a1e0abc4c7e0b082d693a5e7fced675cf4668512772c0cbc64a742c6c630f533c8cc72f62ae833c40bf25842e984bb78bdbf97c0107d55bdb662f5c4e0fab9845cb5148ef7392dd3aaff93ae1e6b667bb3d4247616d4f5ba10d4cfd226de88d39f16fb"),
+                e: b64u("010001"),
+                d: b64u("53339cfdb79fc8466a655c7316aca85c55fd8f6dd898fdaf119517ef4f52e8fd8e258df93fee180fa0e4ab29693cd83b152a553d4ac4d1812b8b9fa5af0e7f55fe7304df41570926f3311f15c4d65a732c483116ee3d3d2d0af3549ad9bf7cbfb78ad884f84d5beb04724dc7369b31def37d0cf539e9cfcdd3de653729ead5d1"),
+                p: b64u("d32737e7267ffe1341b2d5c0d150a81b586fb3132bed2f8d5262864a9cb9f30af38be448598d413a172efb802c21acf1c11c520c2f26a471dcad212eac7ca39d"),
+                q: b64u("cc8853d1d54da630fac004f471f281c7b8982d8224a490edbeb33d3e3d5cc93c4765703d1dd791642f1f116a0dd852be2419b2af72bfe9a030e860b0288b5d77"),
+                dp: b64u("0e12bf1718e9cef5599ba1c3882fe8046a90874eefce8f2ccc20e4f2741fb0a33a3848aec9c9305fbecbd2d76819967d4671acc6431e4037968db37878e695c1"),
+                dq: b64u("95297b0f95a2fa67d00707d609dfd4fc05c89dafc2ef6d6ea55bec771ea333734d9251e79082ecda866efef13c459e1a631386b7e354c899f5f112ca85d71583"),
+                qi: b64u("4f456c502493bdc0ed2ab756a3a6ed4d67352a697d4216e93212b127a63d5411ce6fa98d5dbefd73263e3728142743818166ed7dd63687dd2a8ca1d2f4fbd8e1"),
+                ext: true,
+              };
+              const oaepPriv = await crypto.subtle.importKey("jwk", rsaJwk, { name: "RSA-OAEP", hash: "SHA-256" }, true, ["decrypt"]);
+              const oaepPub = await crypto.subtle.importKey("jwk", { kty: "RSA", n: rsaJwk.n, e: rsaJwk.e, ext: true }, { name: "RSA-OAEP", hash: "SHA-256" }, true, ["encrypt"]);
+              const oaepSpki = await crypto.subtle.exportKey("spki", oaepPub);
+              const oaepPkcs8 = await crypto.subtle.exportKey("pkcs8", oaepPriv);
+              const oaepPubRe = await crypto.subtle.importKey("spki", oaepSpki, { name: "RSA-OAEP", hash: "SHA-256" }, true, ["encrypt"]);
+              const oaepPrivRe = await crypto.subtle.importKey("pkcs8", oaepPkcs8, { name: "RSA-OAEP", hash: "SHA-256" }, true, ["decrypt"]);
+              const oaepJwkOut = await crypto.subtle.exportKey("jwk", oaepPubRe);
+              let rawExportErr = "";
+              try { await crypto.subtle.exportKey("raw", oaepPubRe); } catch (e) { rawExportErr = e.name; }
+              const lbl = new TextEncoder().encode("oaep-label");
+              const oaepCt = await crypto.subtle.encrypt({ name: "RSA-OAEP", label: lbl }, oaepPubRe, new TextEncoder().encode("secret-oaep"));
+              const oaepPt = new TextDecoder().decode(await crypto.subtle.decrypt({ name: "RSA-OAEP", label: lbl }, oaepPrivRe, oaepCt));
+              let wrongLblErr = "";
+              try {
+                await crypto.subtle.decrypt({ name: "RSA-OAEP", label: new TextEncoder().encode("wrong") }, oaepPrivRe, oaepCt);
+              } catch (e) {
+                wrongLblErr = e.name;
+              }
+
+              const pssGen = await crypto.subtle.generateKey(
+                { name: "RSA-PSS", modulusLength: 1024, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" },
+                true,
+                ["sign", "verify"],
+              );
+              const pssMsg = new TextEncoder().encode("wave13-rsa-pss");
+              const pssSig = await crypto.subtle.sign({ name: "RSA-PSS", saltLength: 32 }, pssGen.privateKey, pssMsg);
+              const pssOk = await crypto.subtle.verify({ name: "RSA-PSS", saltLength: 32 }, pssGen.publicKey, pssSig, pssMsg);
+              const pssBad = new Uint8Array(pssSig).slice();
+              pssBad[0] ^= 0x80;
+              const pssFail = await crypto.subtle.verify({ name: "RSA-PSS", saltLength: 32 }, pssGen.publicKey, pssBad, pssMsg);
+              const pssJwk = await crypto.subtle.exportKey("jwk", pssGen.publicKey);
+
+              console.log([
+                toHex(ed1Sig) === "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
+                ed1Ok,
+                !ed1Fail,
+                toHex(ed3Sig) === "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a",
+                edGen.publicKey.algorithm.name === "Ed25519" && edGenJwk.kty === "OKP" && edGenJwk.crv === "Ed25519" && edGenVer,
+              ].join("|"));
+              console.log([
+                xShared === "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742",
+                xLowOrderErr,
+                xPt === "x25519-gcm",
+                oaepPubRe.algorithm.modulusLength === 1024 && oaepPubRe.algorithm.hash.name === "SHA-256",
+                oaepJwkOut.alg === "RSA-OAEP-256" && rawExportErr === "NotSupportedError",
+                oaepPt === "secret-oaep" && wrongLblErr === "OperationError",
+                pssOk && !pssFail && pssJwk.alg === "PS256" && pssGen.publicKey.algorithm.publicExponent.length === 3,
+              ].join("|"));
+            })();
+            "#,
+        )
+        .expect("subtle ed25519/x25519/rsa test");
+    runtime.advance_time(20).expect("crypto promises settle");
+    assert_eq!(
+        runtime.logs(),
+        &[
+            "true|true|true|true|true",
+            "true|OperationError|true|true|true|true|true",
+        ]
+    );
+}
+
+#[test]
+fn webgpu_mrt_stencil_and_3d_textures_across_adapters() {
+    for mode in ["default", "software"] {
+        let document = Document::parse("<p></p>").expect("document");
+        let mut runtime = ScriptRuntime::new(Rc::new(RefCell::new(document)));
+        let adapter_opts = if mode == "software" {
+            r#"{ powerPreference: "software" }"#
+        } else {
+            "{}"
+        };
+        let script = format!(
+            r#"
+            (async () => {{
+              const adapter = await navigator.gpu.requestAdapter({adapter_opts});
+              const device = await adapter.requestDevice();
+
+              // 1. mrt with 4 targets, mixed formats, independent blend and writeMask
+              const mkTarget = (format) => device.createTexture({{
+                size: [4, 4],
+                format,
+                usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
+              }});
+              const t0 = mkTarget("rgba8unorm");
+              const t1 = mkTarget("bgra8unorm");
+              const t2 = mkTarget("rgba8unorm");
+              const t3 = mkTarget("rgba8unorm");
+              const mrtShader = device.createShaderModule({{
+                code: `
+                  struct FragOut {{
+                    @location(0) c0: vec4<f32>,
+                    @location(1) c1: vec4<f32>,
+                    @location(2) c2: vec4<f32>,
+                    @location(3) c3: vec4<f32>,
+                  }};
+                  @vertex fn vs(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {{
+                    return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+                  }}
+                  @fragment fn fs_mrt() -> FragOut {{
+                    return FragOut(
+                      vec4<f32>(1.0, 0.0, 0.0, 1.0),
+                      vec4<f32>(0.0, 1.0, 0.0, 1.0),
+                      vec4<f32>(1.0, 1.0, 1.0, 1.0),
+                      vec4<f32>(0.0, 0.0, 1.0, 0.5)
+                    );
+                  }}
+                `,
+              }});
+              const mrtPipe = device.createRenderPipeline({{
+                layout: "auto",
+                vertex: {{ module: mrtShader, entryPoint: "vs" }},
+                fragment: {{
+                  module: mrtShader,
+                  entryPoint: "fs_mrt",
+                  targets: [
+                    {{ format: "rgba8unorm" }},
+                    {{ format: "bgra8unorm" }},
+                    {{ format: "rgba8unorm", writeMask: GPUColorWrite.GREEN | GPUColorWrite.ALPHA }},
+                    {{ format: "rgba8unorm", blend: {{ color: {{}}, alpha: {{}} }} }},
+                  ],
+                }},
+              }});
+              let tooManyTargetsErr = "";
+              try {{
+                device.createRenderPipeline({{
+                  layout: "auto",
+                  vertex: {{ module: mrtShader, entryPoint: "vs" }},
+                  fragment: {{
+                    module: mrtShader,
+                    entryPoint: "fs_mrt",
+                    targets: [
+                      {{ format: "rgba8unorm" }},
+                      {{ format: "rgba8unorm" }},
+                      {{ format: "rgba8unorm" }},
+                      {{ format: "rgba8unorm" }},
+                      {{ format: "rgba8unorm" }},
+                    ],
+                  }},
+                }});
+              }} catch (e) {{ tooManyTargetsErr = e.name; }}
+
+              const enc = device.createCommandEncoder();
+              const pass = enc.beginRenderPass({{
+                colorAttachments: [
+                  {{ view: t0.createView(), loadOp: "clear", clearValue: [0, 0, 0, 1], storeOp: "store" }},
+                  {{ view: t1.createView(), loadOp: "clear", clearValue: [0, 0, 0, 1], storeOp: "store" }},
+                  {{ view: t2.createView(), loadOp: "clear", clearValue: [0.2, 0.0, 0.4, 1.0], storeOp: "store" }},
+                  {{ view: t3.createView(), loadOp: "clear", clearValue: [1.0, 0.0, 0.0, 1.0], storeOp: "store" }},
+                ],
+              }});
+              pass.setPipeline(mrtPipe);
+              pass.draw(3);
+              pass.end();
+
+              const readPx = async (tex) => {{
+                const buf = device.createBuffer({{ size: 256 * 4, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ }});
+                const c = device.createCommandEncoder();
+                c.copyTextureToBuffer({{ texture: tex }}, {{ buffer: buf, bytesPerRow: 256 }}, [4, 4, 1]);
+                device.queue.submit([c.finish()]);
+                await buf.mapAsync(GPUMapMode.READ);
+                const px = Array.from(new Uint8Array(buf.getMappedRange()).slice(0, 4));
+                buf.unmap();
+                buf.destroy();
+                return px;
+              }};
+              device.queue.submit([enc.finish()]);
+              const p0 = await readPx(t0);
+              const p1 = await readPx(t1);
+              const p2 = await readPx(t2);
+              const p3 = await readPx(t3);
+
+              // 2. stencil ops with depth24plus-stencil8 + setStencilReference + loadOp load
+              const sColor = mkTarget("rgba8unorm");
+              const sDs = device.createTexture({{
+                size: [4, 4],
+                format: "depth24plus-stencil8",
+                usage: GPUTextureUsage.RENDER_ATTACHMENT,
+              }});
+              const greenShader = device.createShaderModule({{
+                code: `
+                  @vertex fn vs(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {{
+                    return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+                  }}
+                  @fragment fn fs() -> @location(0) vec4<f32> {{
+                    return vec4<f32>(0.0, 1.0, 0.0, 1.0);
+                  }}
+                `,
+              }});
+              const blueShader = device.createShaderModule({{
+                code: `
+                  @vertex fn vs(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {{
+                    return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+                  }}
+                  @fragment fn fs() -> @location(0) vec4<f32> {{
+                    return vec4<f32>(0.0, 0.0, 1.0, 1.0);
+                  }}
+                `,
+              }});
+              const writeStencilPipe = device.createRenderPipeline({{
+                layout: "auto",
+                vertex: {{ module: greenShader, entryPoint: "vs" }},
+                fragment: {{ module: greenShader, entryPoint: "fs", targets: [{{ format: "rgba8unorm", writeMask: 0 }}] }},
+                depthStencil: {{
+                  format: "depth24plus-stencil8",
+                  depthWriteEnabled: false,
+                  depthCompare: "always",
+                  stencilFront: {{ compare: "always", failOp: "keep", depthFailOp: "keep", passOp: "replace" }},
+                  stencilBack: {{ compare: "always", failOp: "keep", depthFailOp: "keep", passOp: "replace" }},
+                  stencilReadMask: 0xff,
+                  stencilWriteMask: 0xff,
+                }},
+              }});
+              const testStencilPipe = device.createRenderPipeline({{
+                layout: "auto",
+                vertex: {{ module: blueShader, entryPoint: "vs" }},
+                fragment: {{ module: blueShader, entryPoint: "fs", targets: [{{ format: "rgba8unorm" }}] }},
+                depthStencil: {{
+                  format: "depth24plus-stencil8",
+                  depthWriteEnabled: false,
+                  depthCompare: "always",
+                  stencilFront: {{ compare: "equal", failOp: "keep", depthFailOp: "keep", passOp: "keep" }},
+                  stencilBack: {{ compare: "equal", failOp: "keep", depthFailOp: "keep", passOp: "keep" }},
+                  stencilReadMask: 0x0f,
+                  stencilWriteMask: 0x00,
+                  depthBias: 2,
+                  depthBiasSlopeScale: 0.5,
+                  depthBiasClamp: 0.01,
+                }},
+              }});
+              let badBiasErr = "";
+              try {{
+                device.createRenderPipeline({{
+                  layout: "auto",
+                  vertex: {{ module: blueShader, entryPoint: "vs" }},
+                  fragment: {{ module: blueShader, entryPoint: "fs", targets: [{{ format: "rgba8unorm" }}] }},
+                  depthStencil: {{
+                    format: "depth24plus-stencil8",
+                    depthBiasSlopeScale: Number.NaN,
+                  }},
+                }});
+              }} catch (e) {{ badBiasErr = e.name; }}
+              const sEnc = device.createCommandEncoder();
+              const sp1 = sEnc.beginRenderPass({{
+                colorAttachments: [{{ view: sColor.createView(), loadOp: "clear", clearValue: [1, 0, 0, 1], storeOp: "store" }}],
+                depthStencilAttachment: {{
+                  view: sDs.createView(),
+                  depthLoadOp: "clear",
+                  depthClearValue: 1.0,
+                  depthStoreOp: "store",
+                  stencilLoadOp: "clear",
+                  stencilClearValue: 0,
+                  stencilStoreOp: "store",
+                }},
+              }});
+              sp1.setPipeline(writeStencilPipe);
+              sp1.setStencilReference(0x15);
+              sp1.draw(3);
+              sp1.end();
+              const sp2 = sEnc.beginRenderPass({{
+                colorAttachments: [{{ view: sColor.createView(), loadOp: "load", storeOp: "store" }}],
+                depthStencilAttachment: {{
+                  view: sDs.createView(),
+                  depthLoadOp: "load",
+                  depthStoreOp: "store",
+                  stencilLoadOp: "load",
+                  stencilStoreOp: "store",
+                }},
+              }});
+              sp2.setPipeline(testStencilPipe);
+              sp2.setStencilReference(0x06);
+              sp2.draw(3);
+              sp2.end();
+              device.queue.submit([sEnc.finish()]);
+              const sMiss = await readPx(sColor);
+
+              const sEnc2 = device.createCommandEncoder();
+              const sp3 = sEnc2.beginRenderPass({{
+                colorAttachments: [{{ view: sColor.createView(), loadOp: "load", storeOp: "store" }}],
+                depthStencilAttachment: {{
+                  view: sDs.createView(),
+                  depthLoadOp: "load",
+                  depthStoreOp: "store",
+                  stencilLoadOp: "load",
+                  stencilStoreOp: "store",
+                }},
+              }});
+              sp3.setPipeline(testStencilPipe);
+              sp3.setStencilReference(0x05);
+              sp3.draw(3);
+              sp3.end();
+              device.queue.submit([sEnc2.finish()]);
+              const sHit = await readPx(sColor);
+
+              // 3. 3d textures: create, writeTexture slices/mips, copyTextureToTexture, compute texture_3d
+              let bad3dAtt = "";
+              try {{
+                device.createTexture({{
+                  size: [4, 4, 4],
+                  dimension: "3d",
+                  format: "rgba8unorm",
+                  usage: GPUTextureUsage.RENDER_ATTACHMENT,
+                }});
+              }} catch (e) {{ bad3dAtt = e.name; }}
+              let bad3dDepth = "";
+              try {{
+                device.createTexture({{
+                  size: [4, 4, 4],
+                  dimension: "3d",
+                  format: "depth32float",
+                  usage: GPUTextureUsage.TEXTURE_BINDING,
+                }});
+              }} catch (e) {{ bad3dDepth = e.name; }}
+
+              const vol = device.createTexture({{
+                size: [4, 4, 4],
+                dimension: "3d",
+                mipLevelCount: 3,
+                format: "rgba8unorm",
+                usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC,
+              }});
+              const volCopy = device.createTexture({{
+                size: [4, 4, 4],
+                dimension: "3d",
+                mipLevelCount: 3,
+                format: "rgba8unorm",
+                usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC,
+              }});
+              const sliceCols = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255, 255, 0, 255]];
+              for (let z = 0; z < 4; z++) {{
+                const data = new Uint8Array(4 * 4 * 4);
+                for (let i = 0; i < 16; i++) data.set(sliceCols[z], i * 4);
+                device.queue.writeTexture({{ texture: vol, mipLevel: 0, origin: [0, 0, z] }}, data, {{ bytesPerRow: 16 }}, [4, 4, 1]);
+              }}
+              const mip1 = new Uint8Array(2 * 2 * 4);
+              for (let i = 0; i < 4; i++) mip1.set([40, 80, 120, 255], i * 4);
+              device.queue.writeTexture({{ texture: vol, mipLevel: 1, origin: [0, 0, 1] }}, mip1, {{ bytesPerRow: 8 }}, [2, 2, 1]);
+
+              const cEnc = device.createCommandEncoder();
+              cEnc.copyTextureToTexture({{ texture: vol, mipLevel: 0 }}, {{ texture: volCopy, mipLevel: 0 }}, [4, 4, 4]);
+              cEnc.copyTextureToTexture({{ texture: vol, mipLevel: 1 }}, {{ texture: volCopy, mipLevel: 1 }}, [2, 2, 2]);
+              const samp = device.createSampler({{ minFilter: "nearest", magFilter: "nearest", addressModeU: "clamp-to-edge", addressModeV: "clamp-to-edge", addressModeW: "repeat" }});
+              const outBuf = device.createBuffer({{ size: 32, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC }});
+              const readBuf = device.createBuffer({{ size: 32, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ }});
+              const csMod = device.createShaderModule({{
+                code: `
+                  @group(0) @binding(0) var vol: texture_3d<f32>;
+                  @group(0) @binding(1) var samp: sampler;
+                  @group(0) @binding(2) var<storage, read_write> out: array<u32>;
+                  @compute @workgroup_size(1)
+                  fn main() {{
+                    let d0 = textureDimensions(vol);
+                    let d1 = textureDimensions(vol, 1u);
+                    let loaded = textureLoad(vol, vec3<u32>(1u, 1u, 2u), 0u);
+                    let wrapped = textureSampleLevel(vol, samp, vec3<f32>(0.5, 0.5, 1.375), 0.0);
+                    out[0u] = d0.x;
+                    out[1u] = d0.y;
+                    out[2u] = d0.z;
+                    out[3u] = d1.z;
+                    out[4u] = u32(loaded.b * 255.0 + 0.5);
+                    out[5u] = u32(wrapped.g * 255.0 + 0.5);
+                  }}
+                `,
+              }});
+              const csPipe = device.createComputePipeline({{ layout: "auto", compute: {{ module: csMod, entryPoint: "main" }} }});
+              const csBg = device.createBindGroup({{
+                layout: csPipe.getBindGroupLayout(0),
+                entries: [
+                  {{ binding: 0, resource: volCopy.createView() }},
+                  {{ binding: 1, resource: samp }},
+                  {{ binding: 2, resource: {{ buffer: outBuf }} }},
+                ],
+              }});
+              const cp = cEnc.beginComputePass();
+              cp.setPipeline(csPipe);
+              cp.setBindGroup(0, csBg);
+              cp.dispatchWorkgroups(1);
+              cp.end();
+              cEnc.copyBufferToBuffer(outBuf, 0, readBuf, 0, 32);
+              device.queue.submit([cEnc.finish()]);
+              await readBuf.mapAsync(GPUMapMode.READ);
+              const meta = Array.from(new Uint32Array(readBuf.getMappedRange()).slice(0, 6));
+              readBuf.unmap();
+
+              console.log([
+                GPUColorWrite.ALL === 15,
+                tooManyTargetsErr,
+                p0.join(",") === "255,0,0,255",
+                p1.join(",") === "0,255,0,255",
+                p2[0] > 40 && p2[0] < 60 && p2[1] === 255 && p2[2] > 95 && p2[2] < 110 && p2[3] === 255,
+                p3[0] > 120 && p3[0] < 136 && p3[2] > 120 && p3[2] < 136,
+                sMiss.join(",") === "255,0,0,255",
+                sHit.join(",") === "0,0,255,255",
+                badBiasErr,
+                bad3dAtt,
+                bad3dDepth,
+                vol.dimension === "3d" && vol.depthOrArrayLayers === 4 && vol.mipLevelCount === 3,
+                meta.join(",") === "4,4,4,2,255,255",
+              ].join("|"));
+            }})();
+            "#
+        );
+        runtime
+            .execute(&script)
+            .expect("webgpu mrt/stencil/3d script");
+        runtime.advance_time(30).expect("webgpu promises settle");
+        assert_eq!(
+            runtime.logs(),
+            &[
+                "true|OperationError|true|true|true|true|true|true|OperationError|OperationError|OperationError|true|true"
+            ],
+            "webgpu mrt/stencil/3d mismatch on adapter mode {mode}"
+        );
+    }
+}

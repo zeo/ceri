@@ -1,7 +1,7 @@
-// pure-rust webcrypto subtlecrypto: digest, hmac, aes-gcm/cbc/ctr, hkdf, pbkdf2, ecdsa/ecdh p-256
+// pure-rust webcrypto subtlecrypto: digest, hmac, aes-gcm/cbc/ctr, hkdf, pbkdf2, ecdsa/ecdh p-256, ed25519, x25519, rsa-pss, rsa-oaep
 
-use super::p256;
 use super::*;
+use super::{curve25519, p256, rsa};
 
 const MAX_DERIVE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_AES_GCM_PLAINTEXT: usize = 64 * 1024 * 1024;
@@ -25,14 +25,38 @@ impl CryptoKeyType {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum CryptoKeyAlgorithm {
-    Hmac { hash: String },
-    AesGcm { length_bits: u16 },
-    AesCbc { length_bits: u16 },
-    AesCtr { length_bits: u16 },
+    Hmac {
+        hash: String,
+    },
+    AesGcm {
+        length_bits: u16,
+    },
+    AesCbc {
+        length_bits: u16,
+    },
+    AesCtr {
+        length_bits: u16,
+    },
     Hkdf,
     Pbkdf2,
-    Ecdsa { named_curve: &'static str },
-    Ecdh { named_curve: &'static str },
+    Ecdsa {
+        named_curve: &'static str,
+    },
+    Ecdh {
+        named_curve: &'static str,
+    },
+    Ed25519,
+    X25519,
+    RsaPss {
+        modulus_length: u32,
+        public_exponent: Vec<u8>,
+        hash: String,
+    },
+    RsaOaep {
+        modulus_length: u32,
+        public_exponent: Vec<u8>,
+        hash: String,
+    },
 }
 
 impl CryptoKeyAlgorithm {
@@ -46,6 +70,10 @@ impl CryptoKeyAlgorithm {
             Self::Pbkdf2 => "PBKDF2",
             Self::Ecdsa { .. } => "ECDSA",
             Self::Ecdh { .. } => "ECDH",
+            Self::Ed25519 => "Ed25519",
+            Self::X25519 => "X25519",
+            Self::RsaPss { .. } => "RSA-PSS",
+            Self::RsaOaep { .. } => "RSA-OAEP",
         }
     }
 }
@@ -884,6 +912,310 @@ fn parse_jwk_ec_key(
     }
 }
 
+fn rsa_jwk_alg(alg_name: &str, hash: &str) -> Result<&'static str, SubtleErr> {
+    match (alg_name, hash) {
+        ("RSA-PSS", "SHA-1") => Ok("PS1"),
+        ("RSA-PSS", "SHA-256") => Ok("PS256"),
+        ("RSA-PSS", "SHA-384") => Ok("PS384"),
+        ("RSA-PSS", "SHA-512") => Ok("PS512"),
+        ("RSA-OAEP", "SHA-1") => Ok("RSA-OAEP"),
+        ("RSA-OAEP", "SHA-256") => Ok("RSA-OAEP-256"),
+        ("RSA-OAEP", "SHA-384") => Ok("RSA-OAEP-384"),
+        ("RSA-OAEP", "SHA-512") => Ok("RSA-OAEP-512"),
+        _ => Err(("NotSupportedError", format!("unsupported hash {hash}"))),
+    }
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn parse_jwk_okp_key(
+    kind: curve25519::OkpKind,
+    value: Option<&Value>,
+    extractable: bool,
+) -> Result<(CryptoKeyType, Vec<u8>), SubtleErr> {
+    let alg_name = match kind {
+        curve25519::OkpKind::Ed25519 => "Ed25519",
+        curve25519::OkpKind::X25519 => "X25519",
+    };
+    let Some(Value::Object(obj)) = value.map(Value::resolve) else {
+        return Err(("TypeError", "JWK keyData must be an object".to_string()));
+    };
+    let obj = obj.borrow();
+    let kty = obj.get("kty").map(Value::string_value).unwrap_or_default();
+    if kty != "OKP" {
+        return Err((
+            "DataError",
+            format!("{alg_name} JWK kty must be OKP, got {kty}"),
+        ));
+    }
+    let crv = obj.get("crv").map(Value::string_value).unwrap_or_default();
+    if crv != alg_name {
+        return Err((
+            "DataError",
+            format!("{alg_name} JWK crv must be {alg_name}, got {crv}"),
+        ));
+    }
+    if let Some(ext_val) = obj.get("ext")
+        && extractable
+        && !ext_val.truthy()
+    {
+        return Err((
+            "DataError",
+            "JWK ext is false for extractable key".to_string(),
+        ));
+    }
+    if let Some(alg_val) = obj.get("alg") {
+        let alg = alg_val.string_value();
+        let ok = match kind {
+            curve25519::OkpKind::Ed25519 => alg == "Ed25519" || alg == "EdDSA",
+            curve25519::OkpKind::X25519 => alg == "X25519",
+        };
+        if !ok {
+            return Err(("DataError", format!("{alg_name} JWK alg {alg} is invalid")));
+        }
+    }
+    if let Some(use_val) = obj.get("use") {
+        let use_str = use_val.string_value();
+        let expected_use = match kind {
+            curve25519::OkpKind::Ed25519 => "sig",
+            curve25519::OkpKind::X25519 => "enc",
+        };
+        if use_str != expected_use {
+            return Err((
+                "DataError",
+                format!("{alg_name} JWK use {use_str} does not match {expected_use}"),
+            ));
+        }
+    }
+    let decode32 = |field: &str| -> Result<[u8; 32], SubtleErr> {
+        let Some(v) = obj.get(field) else {
+            return Err(("DataError", format!("{alg_name} JWK requires {field}")));
+        };
+        let raw = subtle_base64url_decode(&v.string_value()).ok_or_else(|| {
+            (
+                "DataError",
+                format!("{alg_name} JWK {field} is not valid base64url"),
+            )
+        })?;
+        if raw.len() != 32 {
+            return Err((
+                "DataError",
+                format!("{alg_name} JWK {field} must be 32 bytes"),
+            ));
+        }
+        let mut arr = [0u8; 32];
+        arr.copy_from_slice(&raw);
+        Ok(arr)
+    };
+    let x = decode32("x")?;
+    if kind == curve25519::OkpKind::Ed25519 {
+        curve25519::validate_ed25519_public(&x).map_err(|m| ("DataError", m))?;
+    }
+    if obj.get("d").is_some() {
+        let d = decode32("d")?;
+        let derived = match kind {
+            curve25519::OkpKind::Ed25519 => curve25519::ed25519_public_key(&d),
+            curve25519::OkpKind::X25519 => curve25519::x25519_public_key(&d),
+        };
+        if derived != x {
+            return Err((
+                "DataError",
+                format!("{alg_name} JWK public x does not match private d"),
+            ));
+        }
+        let mut stored = Vec::with_capacity(64);
+        stored.extend_from_slice(&d);
+        stored.extend_from_slice(&x);
+        Ok((CryptoKeyType::Private, stored))
+    } else {
+        Ok((CryptoKeyType::Public, x.to_vec()))
+    }
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn parse_jwk_rsa_key(
+    alg_name: &str,
+    hash: &str,
+    value: Option<&Value>,
+    extractable: bool,
+) -> Result<(CryptoKeyType, rsa::RsaKeyMaterial), SubtleErr> {
+    let Some(Value::Object(obj)) = value.map(Value::resolve) else {
+        return Err(("TypeError", "JWK keyData must be an object".to_string()));
+    };
+    let obj = obj.borrow();
+    let kty = obj.get("kty").map(Value::string_value).unwrap_or_default();
+    if kty != "RSA" {
+        return Err((
+            "DataError",
+            format!("{alg_name} JWK kty must be RSA, got {kty}"),
+        ));
+    }
+    if let Some(ext_val) = obj.get("ext")
+        && extractable
+        && !ext_val.truthy()
+    {
+        return Err((
+            "DataError",
+            "JWK ext is false for extractable key".to_string(),
+        ));
+    }
+    if let Some(alg_val) = obj.get("alg") {
+        let alg = alg_val.string_value();
+        let expected = rsa_jwk_alg(alg_name, hash)?;
+        if alg != expected {
+            return Err((
+                "DataError",
+                format!("{alg_name} JWK alg {alg} does not match {expected}"),
+            ));
+        }
+    }
+    let decode_req = |field: &str| -> Result<Vec<u8>, SubtleErr> {
+        let Some(v) = obj.get(field) else {
+            return Err(("DataError", format!("{alg_name} JWK requires {field}")));
+        };
+        subtle_base64url_decode(&v.string_value()).ok_or_else(|| {
+            (
+                "DataError",
+                format!("{alg_name} JWK {field} is not valid base64url"),
+            )
+        })
+    };
+    let decode_opt = |field: &str| -> Result<Option<Vec<u8>>, SubtleErr> {
+        let Some(v) = obj.get(field) else {
+            return Ok(None);
+        };
+        subtle_base64url_decode(&v.string_value())
+            .map(Some)
+            .ok_or_else(|| {
+                (
+                    "DataError",
+                    format!("{alg_name} JWK {field} is not valid base64url"),
+                )
+            })
+    };
+    let (n, e) = rsa::validate_public_components(&decode_req("n")?, &decode_req("e")?)
+        .map_err(|m| ("DataError", m))?;
+    if obj.get("d").is_some() {
+        let d = decode_req("d")?;
+        let p = decode_opt("p")?;
+        let q = decode_opt("q")?;
+        let dp = decode_opt("dp")?;
+        let dq = decode_opt("dq")?;
+        let qi = decode_opt("qi")?;
+        let crt_count = [
+            p.is_some(),
+            q.is_some(),
+            dp.is_some(),
+            dq.is_some(),
+            qi.is_some(),
+        ]
+        .into_iter()
+        .filter(|&b| b)
+        .count();
+        if crt_count != 0 && crt_count != 5 {
+            return Err((
+                "DataError",
+                format!("{alg_name} private JWK must provide all or none of p, q, dp, dq, qi"),
+            ));
+        }
+        Ok((
+            CryptoKeyType::Private,
+            rsa::RsaKeyMaterial {
+                n,
+                e,
+                d: Some(d),
+                p,
+                q,
+                dp,
+                dq,
+                qi,
+            },
+        ))
+    } else {
+        Ok((
+            CryptoKeyType::Public,
+            rsa::RsaKeyMaterial {
+                n,
+                e,
+                d: None,
+                p: None,
+                q: None,
+                dp: None,
+                dq: None,
+                qi: None,
+            },
+        ))
+    }
+}
+
+fn parse_rsa_keygen_params(value: Option<&Value>) -> Result<(u32, Vec<u8>, String), SubtleErr> {
+    let Some(Value::Object(obj)) = value.map(Value::resolve) else {
+        return Err(("TypeError", "RSA algorithm must be an object".to_string()));
+    };
+    let hash = parse_hash_prop(value)?;
+    let (mod_val, exp_val) = {
+        let b = obj.borrow();
+        (
+            b.get("modulusLength").cloned(),
+            b.get("publicExponent").cloned(),
+        )
+    };
+    let mod_f = mod_val.and_then(|v| v.number().ok()).ok_or_else(|| {
+        (
+            "TypeError",
+            "RSA modulusLength must be a number".to_string(),
+        )
+    })?;
+    if !mod_f.is_finite() || mod_f < 512.0 || mod_f > 4096.0 {
+        return Err((
+            "OperationError",
+            "RSA modulusLength must be between 512 and 4096 bits".to_string(),
+        ));
+    }
+    let modulus_length = mod_f.trunc() as u32;
+    if !modulus_length.is_multiple_of(8) {
+        return Err((
+            "OperationError",
+            "RSA modulusLength must be a multiple of 8".to_string(),
+        ));
+    }
+    let public_exponent = subtle_buffer_bytes(exp_val.as_ref()).map_err(|m| ("TypeError", m))?;
+    Ok((modulus_length, public_exponent, hash))
+}
+
+fn parse_rsa_pss_salt_length(value: Option<&Value>) -> Result<usize, SubtleErr> {
+    let Some(Value::Object(obj)) = value.map(Value::resolve) else {
+        return Err(("TypeError", "RSA-PSS params must be an object".to_string()));
+    };
+    let salt_f = obj
+        .borrow()
+        .get("saltLength")
+        .and_then(|v| v.number().ok())
+        .ok_or_else(|| {
+            (
+                "TypeError",
+                "RSA-PSS saltLength must be a number".to_string(),
+            )
+        })?;
+    if !salt_f.is_finite() || salt_f < 0.0 || salt_f > 4096.0 {
+        return Err((
+            "OperationError",
+            "RSA-PSS saltLength is out of range".to_string(),
+        ));
+    }
+    Ok(salt_f.trunc() as usize)
+}
+
+fn parse_rsa_oaep_label(value: Option<&Value>) -> Result<Vec<u8>, SubtleErr> {
+    let Some(Value::Object(obj)) = value.map(Value::resolve) else {
+        return Ok(Vec::new());
+    };
+    let label_val = obj.borrow().get("label").cloned();
+    match label_val {
+        None | Some(Value::Undefined) => Ok(Vec::new()),
+        Some(v) => subtle_buffer_bytes(Some(&v)).map_err(|m| ("TypeError", m)),
+    }
+}
+
 fn parse_aes_cbc_params(value: Option<&Value>) -> Result<Vec<u8>, SubtleErr> {
     let Some(Value::Object(obj)) = value.map(Value::resolve) else {
         return Err((
@@ -1107,6 +1439,39 @@ impl ScriptRuntime {
                     Value::String((*named_curve).into()),
                 ),
             ]),
+            CryptoKeyAlgorithm::Ed25519 => {
+                plain_object(vec![("name".to_string(), Value::String("Ed25519".into()))])
+            }
+            CryptoKeyAlgorithm::X25519 => {
+                plain_object(vec![("name".to_string(), Value::String("X25519".into()))])
+            }
+            CryptoKeyAlgorithm::RsaPss {
+                modulus_length,
+                public_exponent,
+                hash,
+            }
+            | CryptoKeyAlgorithm::RsaOaep {
+                modulus_length,
+                public_exponent,
+                hash,
+            } => {
+                let hash_obj = plain_object(vec![(
+                    "name".to_string(),
+                    Value::String(hash.clone().into()),
+                )]);
+                let exp_buf = Rc::new(RefCell::new(ByteBuffer::from(public_exponent.clone())));
+                let exp_arr =
+                    typed::new_typed(typed::ElementKind::Uint8, exp_buf, 0, public_exponent.len());
+                plain_object(vec![
+                    ("name".to_string(), Value::String(algorithm.name().into())),
+                    (
+                        "modulusLength".to_string(),
+                        Value::Number(f64::from(*modulus_length)),
+                    ),
+                    ("publicExponent".to_string(), exp_arr),
+                    ("hash".to_string(), hash_obj),
+                ])
+            }
         };
         let usages_arr = Self::new_array(
             usages
@@ -1257,6 +1622,12 @@ impl ScriptRuntime {
             "ECDSA" | "ECDH" => {
                 self.subtle_import_ec_key(&format, &alg_name, arguments, extractable)
             }
+            "ED25519" | "X25519" => {
+                self.subtle_import_okp_key(&format, &alg_name, arguments, extractable)
+            }
+            "RSA-PSS" | "RSA-OAEP" => {
+                self.subtle_import_rsa_key(&format, &alg_name, arguments, extractable)
+            }
             "HKDF" | "PBKDF2" => {
                 if format != "raw" {
                     return self.subtle_reject(
@@ -1384,6 +1755,184 @@ impl ScriptRuntime {
     }
 
     #[cfg_attr(debug_assertions, inline(never))]
+    fn subtle_import_okp_key(
+        &mut self,
+        format: &str,
+        alg_name: &str,
+        arguments: &[Value],
+        extractable: bool,
+    ) -> Result<Value, ScriptError> {
+        let kind = if alg_name == "ED25519" {
+            curve25519::OkpKind::Ed25519
+        } else {
+            curve25519::OkpKind::X25519
+        };
+        let label = match kind {
+            curve25519::OkpKind::Ed25519 => "Ed25519",
+            curve25519::OkpKind::X25519 => "X25519",
+        };
+        let (key_type, key_bytes) = match format {
+            "raw" => {
+                let raw = match subtle_buffer_bytes(arguments.get(1)) {
+                    Ok(b) => b,
+                    Err(m) => return self.subtle_reject("TypeError", m),
+                };
+                if kind == curve25519::OkpKind::Ed25519 {
+                    let pk = match curve25519::validate_ed25519_public(&raw) {
+                        Ok(p) => p,
+                        Err(m) => return self.subtle_reject("DataError", m),
+                    };
+                    (CryptoKeyType::Public, pk.to_vec())
+                } else {
+                    if raw.len() != 32 {
+                        return self.subtle_reject(
+                            "DataError",
+                            format!("X25519 raw key must be 32 bytes, got {}", raw.len()),
+                        );
+                    }
+                    (CryptoKeyType::Public, raw)
+                }
+            }
+            "spki" => {
+                let der = match subtle_buffer_bytes(arguments.get(1)) {
+                    Ok(b) => b,
+                    Err(m) => return self.subtle_reject("TypeError", m),
+                };
+                let pk = match curve25519::decode_spki(kind, &der) {
+                    Ok(p) => p,
+                    Err(m) => return self.subtle_reject("DataError", m),
+                };
+                (CryptoKeyType::Public, pk.to_vec())
+            }
+            "pkcs8" => {
+                let der = match subtle_buffer_bytes(arguments.get(1)) {
+                    Ok(b) => b,
+                    Err(m) => return self.subtle_reject("TypeError", m),
+                };
+                let (sk, pk) = match curve25519::decode_pkcs8(kind, &der) {
+                    Ok(pair) => pair,
+                    Err(m) => return self.subtle_reject("DataError", m),
+                };
+                let mut stored = Vec::with_capacity(64);
+                stored.extend_from_slice(&sk);
+                stored.extend_from_slice(&pk);
+                (CryptoKeyType::Private, stored)
+            }
+            "jwk" => match parse_jwk_okp_key(kind, arguments.get(1), extractable) {
+                Ok(pair) => pair,
+                Err((n, m)) => return self.subtle_reject(n, m),
+            },
+            _ => {
+                return self.subtle_reject(
+                    "NotSupportedError",
+                    format!("SubtleCrypto.importKey does not support format {format}"),
+                );
+            }
+        };
+        let (allowed, allow_empty): (&[&str], bool) = match (kind, key_type) {
+            (curve25519::OkpKind::Ed25519, CryptoKeyType::Public) => (&["verify"], true),
+            (curve25519::OkpKind::Ed25519, CryptoKeyType::Private) => (&["sign"], false),
+            (curve25519::OkpKind::X25519, CryptoKeyType::Public) => (&[], true),
+            (curve25519::OkpKind::X25519, CryptoKeyType::Private) => {
+                (&["deriveBits", "deriveKey"], false)
+            }
+            _ => unreachable!(),
+        };
+        let usages =
+            match self.subtle_key_usages_for_opt(arguments.get(4), allowed, label, allow_empty) {
+                Ok(u) => u,
+                Err((n, m)) => return self.subtle_reject(n, m),
+            };
+        let alg = match kind {
+            curve25519::OkpKind::Ed25519 => CryptoKeyAlgorithm::Ed25519,
+            curve25519::OkpKind::X25519 => CryptoKeyAlgorithm::X25519,
+        };
+        let key = self.make_crypto_key(key_type, extractable, alg, usages, key_bytes);
+        Ok(Value::Promise(self.fulfilled_promise(key)))
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn subtle_import_rsa_key(
+        &mut self,
+        format: &str,
+        alg_name: &str,
+        arguments: &[Value],
+        extractable: bool,
+    ) -> Result<Value, ScriptError> {
+        let hash = match parse_hash_prop(arguments.get(2)) {
+            Ok(h) => h,
+            Err((n, m)) => return self.subtle_reject(n, m),
+        };
+        let (key_type, mat) = match format {
+            "spki" => {
+                let der = match subtle_buffer_bytes(arguments.get(1)) {
+                    Ok(b) => b,
+                    Err(m) => return self.subtle_reject("TypeError", m),
+                };
+                let mat = match rsa::decode_spki(&der) {
+                    Ok(m) => m,
+                    Err(m) => return self.subtle_reject("DataError", m),
+                };
+                (CryptoKeyType::Public, mat)
+            }
+            "pkcs8" => {
+                let der = match subtle_buffer_bytes(arguments.get(1)) {
+                    Ok(b) => b,
+                    Err(m) => return self.subtle_reject("TypeError", m),
+                };
+                let mat = match rsa::decode_pkcs8(&der) {
+                    Ok(m) => m,
+                    Err(m) => return self.subtle_reject("DataError", m),
+                };
+                (CryptoKeyType::Private, mat)
+            }
+            "jwk" => match parse_jwk_rsa_key(alg_name, &hash, arguments.get(1), extractable) {
+                Ok(pair) => pair,
+                Err((n, m)) => return self.subtle_reject(n, m),
+            },
+            _ => {
+                return self.subtle_reject(
+                    "NotSupportedError",
+                    format!("{alg_name} importKey does not support format {format}"),
+                );
+            }
+        };
+        let (allowed, allow_empty): (&[&str], bool) = match (alg_name, key_type) {
+            ("RSA-PSS", CryptoKeyType::Public) => (&["verify"], true),
+            ("RSA-PSS", CryptoKeyType::Private) => (&["sign"], false),
+            ("RSA-OAEP", CryptoKeyType::Public) => (&["encrypt", "wrapKey"], true),
+            ("RSA-OAEP", CryptoKeyType::Private) => (&["decrypt", "unwrapKey"], false),
+            _ => unreachable!(),
+        };
+        let usages = match self.subtle_key_usages_for_opt(
+            arguments.get(4),
+            allowed,
+            alg_name,
+            allow_empty,
+        ) {
+            Ok(u) => u,
+            Err((n, m)) => return self.subtle_reject(n, m),
+        };
+        let modulus_length = mat.modulus_bits() as u32;
+        let public_exponent = mat.e.clone();
+        let alg = if alg_name == "RSA-PSS" {
+            CryptoKeyAlgorithm::RsaPss {
+                modulus_length,
+                public_exponent,
+                hash,
+            }
+        } else {
+            CryptoKeyAlgorithm::RsaOaep {
+                modulus_length,
+                public_exponent,
+                hash,
+            }
+        };
+        let key = self.make_crypto_key(key_type, extractable, alg, usages, mat.encode_internal());
+        Ok(Value::Promise(self.fulfilled_promise(key)))
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
     fn subtle_call_export_key(&mut self, arguments: &[Value]) -> Result<Value, ScriptError> {
         let format = arguments
             .first()
@@ -1421,11 +1970,17 @@ impl ScriptRuntime {
             return self.subtle_reject("InvalidAccessError", "key is not extractable".to_string());
         }
         let exported = match format.as_str() {
-            "raw" => match key_type {
-                CryptoKeyType::Secret | CryptoKeyType::Public => {
+            "raw" => match (&algorithm, key_type) {
+                (CryptoKeyAlgorithm::RsaPss { .. } | CryptoKeyAlgorithm::RsaOaep { .. }, _) => {
+                    return self.subtle_reject(
+                        "NotSupportedError",
+                        format!("{} keys cannot be exported in raw format", algorithm.name()),
+                    );
+                }
+                (_, CryptoKeyType::Secret | CryptoKeyType::Public) => {
                     Value::Bytes(Rc::new(RefCell::new(bytes.into())))
                 }
-                CryptoKeyType::Private => {
+                (_, CryptoKeyType::Private) => {
                     return self.subtle_reject(
                         "InvalidAccessError",
                         "private keys cannot be exported in raw format".to_string(),
@@ -1433,107 +1988,226 @@ impl ScriptRuntime {
                 }
             },
             "spki" => {
-                if key_type != CryptoKeyType::Public || bytes.len() != 65 {
+                if key_type != CryptoKeyType::Public {
                     return self.subtle_reject(
                         "InvalidAccessError",
-                        "spki export requires an EC public key".to_string(),
+                        "spki export requires a public key".to_string(),
                     );
                 }
-                let mut pt = [0u8; 65];
-                pt.copy_from_slice(&bytes);
-                let der = p256::encode_spki(&pt);
+                let der = match &algorithm {
+                    CryptoKeyAlgorithm::Ecdsa { .. } | CryptoKeyAlgorithm::Ecdh { .. }
+                        if bytes.len() == 65 =>
+                    {
+                        let mut pt = [0u8; 65];
+                        pt.copy_from_slice(&bytes);
+                        p256::encode_spki(&pt)
+                    }
+                    CryptoKeyAlgorithm::Ed25519 if bytes.len() == 32 => {
+                        let mut pk = [0u8; 32];
+                        pk.copy_from_slice(&bytes);
+                        curve25519::encode_spki(curve25519::OkpKind::Ed25519, &pk)
+                    }
+                    CryptoKeyAlgorithm::X25519 if bytes.len() == 32 => {
+                        let mut pk = [0u8; 32];
+                        pk.copy_from_slice(&bytes);
+                        curve25519::encode_spki(curve25519::OkpKind::X25519, &pk)
+                    }
+                    CryptoKeyAlgorithm::RsaPss { .. } | CryptoKeyAlgorithm::RsaOaep { .. } => {
+                        let mat = match rsa::RsaKeyMaterial::decode_internal(&bytes) {
+                            Ok(m) => m,
+                            Err(m) => return self.subtle_reject("OperationError", m),
+                        };
+                        rsa::encode_spki(&mat)
+                    }
+                    _ => {
+                        return self.subtle_reject(
+                            "InvalidAccessError",
+                            "spki export requires an asymmetric public key".to_string(),
+                        );
+                    }
+                };
                 Value::Bytes(Rc::new(RefCell::new(der.into())))
             }
             "pkcs8" => {
-                if key_type != CryptoKeyType::Private || bytes.len() != 97 {
+                if key_type != CryptoKeyType::Private {
                     return self.subtle_reject(
                         "InvalidAccessError",
-                        "pkcs8 export requires an EC private key".to_string(),
+                        "pkcs8 export requires a private key".to_string(),
                     );
                 }
-                let mut d = [0u8; 32];
-                let mut pt = [0u8; 65];
-                d.copy_from_slice(&bytes[..32]);
-                pt.copy_from_slice(&bytes[32..97]);
-                let der = p256::encode_pkcs8(&d, &pt);
+                let der = match &algorithm {
+                    CryptoKeyAlgorithm::Ecdsa { .. } | CryptoKeyAlgorithm::Ecdh { .. }
+                        if bytes.len() == 97 =>
+                    {
+                        let mut d = [0u8; 32];
+                        let mut pt = [0u8; 65];
+                        d.copy_from_slice(&bytes[..32]);
+                        pt.copy_from_slice(&bytes[32..97]);
+                        p256::encode_pkcs8(&d, &pt)
+                    }
+                    CryptoKeyAlgorithm::Ed25519 if bytes.len() == 64 => {
+                        let mut sk = [0u8; 32];
+                        sk.copy_from_slice(&bytes[..32]);
+                        curve25519::encode_pkcs8(curve25519::OkpKind::Ed25519, &sk)
+                    }
+                    CryptoKeyAlgorithm::X25519 if bytes.len() == 64 => {
+                        let mut sk = [0u8; 32];
+                        sk.copy_from_slice(&bytes[..32]);
+                        curve25519::encode_pkcs8(curve25519::OkpKind::X25519, &sk)
+                    }
+                    CryptoKeyAlgorithm::RsaPss { .. } | CryptoKeyAlgorithm::RsaOaep { .. } => {
+                        let mat = match rsa::RsaKeyMaterial::decode_internal(&bytes) {
+                            Ok(m) => m,
+                            Err(m) => return self.subtle_reject("OperationError", m),
+                        };
+                        match rsa::encode_pkcs8(&mat) {
+                            Ok(d) => d,
+                            Err(m) => return self.subtle_reject("OperationError", m),
+                        }
+                    }
+                    _ => {
+                        return self.subtle_reject(
+                            "InvalidAccessError",
+                            "pkcs8 export requires an asymmetric private key".to_string(),
+                        );
+                    }
+                };
                 Value::Bytes(Rc::new(RefCell::new(der.into())))
             }
-            "jwk" => match &algorithm {
-                CryptoKeyAlgorithm::Hmac { hash } => {
-                    let alg = subtle_jwk_hmac_alg(hash);
-                    let k = subtle_base64url_encode(&bytes);
-                    let key_ops = Self::new_array(
-                        usages
-                            .into_iter()
-                            .map(|u| Value::String(u.into()))
-                            .collect(),
-                    );
-                    self.object_from_entries(vec![
-                        ("kty".to_string(), Value::String("oct".into())),
-                        ("k".to_string(), Value::String(k.into())),
-                        ("alg".to_string(), Value::String(alg.into())),
-                        ("ext".to_string(), Value::Bool(true)),
-                        ("key_ops".to_string(), key_ops),
-                    ])
-                }
-                CryptoKeyAlgorithm::AesGcm { length_bits }
-                | CryptoKeyAlgorithm::AesCbc { length_bits }
-                | CryptoKeyAlgorithm::AesCtr { length_bits } => {
-                    let alg = aes_jwk_alg(algorithm.name(), *length_bits);
-                    let k = subtle_base64url_encode(&bytes);
-                    let key_ops = Self::new_array(
-                        usages
-                            .into_iter()
-                            .map(|u| Value::String(u.into()))
-                            .collect(),
-                    );
-                    self.object_from_entries(vec![
-                        ("kty".to_string(), Value::String("oct".into())),
-                        ("k".to_string(), Value::String(k.into())),
-                        ("alg".to_string(), Value::String(alg.into())),
-                        ("ext".to_string(), Value::Bool(true)),
-                        ("key_ops".to_string(), key_ops),
-                    ])
-                }
-                CryptoKeyAlgorithm::Ecdsa { named_curve }
-                | CryptoKeyAlgorithm::Ecdh { named_curve } => {
-                    let pub_slice = if key_type == CryptoKeyType::Private {
-                        &bytes[32..97]
-                    } else {
-                        &bytes[..65]
-                    };
-                    let x = subtle_base64url_encode(&pub_slice[1..33]);
-                    let y = subtle_base64url_encode(&pub_slice[33..65]);
-                    let key_ops = Self::new_array(
-                        usages
-                            .into_iter()
-                            .map(|u| Value::String(u.into()))
-                            .collect(),
-                    );
-                    let mut entries = vec![
-                        ("kty".to_string(), Value::String("EC".into())),
-                        ("crv".to_string(), Value::String((*named_curve).into())),
-                        ("x".to_string(), Value::String(x.into())),
-                        ("y".to_string(), Value::String(y.into())),
-                        ("ext".to_string(), Value::Bool(true)),
-                        ("key_ops".to_string(), key_ops),
-                    ];
-                    if key_type == CryptoKeyType::Private {
-                        let d = subtle_base64url_encode(&bytes[..32]);
-                        entries.push(("d".to_string(), Value::String(d.into())));
-                    }
-                    self.object_from_entries(entries)
-                }
-                CryptoKeyAlgorithm::Hkdf | CryptoKeyAlgorithm::Pbkdf2 => {
-                    return self.subtle_reject(
-                        "NotSupportedError",
-                        format!("{} keys cannot be exported", algorithm.name()),
-                    );
-                }
+            "jwk" => match self.subtle_export_jwk(key_type, &algorithm, usages, &bytes) {
+                Ok(v) => v,
+                Err((n, m)) => return self.subtle_reject(n, m),
             },
             _ => unreachable!(),
         };
         Ok(Value::Promise(self.fulfilled_promise(exported)))
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn subtle_export_jwk(
+        &self,
+        key_type: CryptoKeyType,
+        algorithm: &CryptoKeyAlgorithm,
+        usages: Vec<String>,
+        bytes: &[u8],
+    ) -> Result<Value, SubtleErr> {
+        let key_ops = Self::new_array(
+            usages
+                .into_iter()
+                .map(|u| Value::String(u.into()))
+                .collect(),
+        );
+        match algorithm {
+            CryptoKeyAlgorithm::Hmac { hash } => {
+                let alg = subtle_jwk_hmac_alg(hash);
+                let k = subtle_base64url_encode(bytes);
+                Ok(self.object_from_entries(vec![
+                    ("kty".to_string(), Value::String("oct".into())),
+                    ("k".to_string(), Value::String(k.into())),
+                    ("alg".to_string(), Value::String(alg.into())),
+                    ("ext".to_string(), Value::Bool(true)),
+                    ("key_ops".to_string(), key_ops),
+                ]))
+            }
+            CryptoKeyAlgorithm::AesGcm { length_bits }
+            | CryptoKeyAlgorithm::AesCbc { length_bits }
+            | CryptoKeyAlgorithm::AesCtr { length_bits } => {
+                let alg = aes_jwk_alg(algorithm.name(), *length_bits);
+                let k = subtle_base64url_encode(bytes);
+                Ok(self.object_from_entries(vec![
+                    ("kty".to_string(), Value::String("oct".into())),
+                    ("k".to_string(), Value::String(k.into())),
+                    ("alg".to_string(), Value::String(alg.into())),
+                    ("ext".to_string(), Value::Bool(true)),
+                    ("key_ops".to_string(), key_ops),
+                ]))
+            }
+            CryptoKeyAlgorithm::Ecdsa { named_curve }
+            | CryptoKeyAlgorithm::Ecdh { named_curve } => {
+                let pub_slice = if key_type == CryptoKeyType::Private {
+                    &bytes[32..97]
+                } else {
+                    &bytes[..65]
+                };
+                let x = subtle_base64url_encode(&pub_slice[1..33]);
+                let y = subtle_base64url_encode(&pub_slice[33..65]);
+                let mut entries = vec![
+                    ("kty".to_string(), Value::String("EC".into())),
+                    ("crv".to_string(), Value::String((*named_curve).into())),
+                    ("x".to_string(), Value::String(x.into())),
+                    ("y".to_string(), Value::String(y.into())),
+                    ("ext".to_string(), Value::Bool(true)),
+                    ("key_ops".to_string(), key_ops),
+                ];
+                if key_type == CryptoKeyType::Private {
+                    let d = subtle_base64url_encode(&bytes[..32]);
+                    entries.push(("d".to_string(), Value::String(d.into())));
+                }
+                Ok(self.object_from_entries(entries))
+            }
+            CryptoKeyAlgorithm::Ed25519 | CryptoKeyAlgorithm::X25519 => {
+                let crv = algorithm.name();
+                let pub_slice = if key_type == CryptoKeyType::Private {
+                    &bytes[32..64]
+                } else {
+                    &bytes[..32]
+                };
+                let x = subtle_base64url_encode(pub_slice);
+                let mut entries = vec![
+                    ("kty".to_string(), Value::String("OKP".into())),
+                    ("crv".to_string(), Value::String(crv.into())),
+                    ("x".to_string(), Value::String(x.into())),
+                    ("ext".to_string(), Value::Bool(true)),
+                    ("key_ops".to_string(), key_ops),
+                ];
+                if key_type == CryptoKeyType::Private {
+                    let d = subtle_base64url_encode(&bytes[..32]);
+                    entries.push(("d".to_string(), Value::String(d.into())));
+                }
+                Ok(self.object_from_entries(entries))
+            }
+            CryptoKeyAlgorithm::RsaPss { hash, .. } | CryptoKeyAlgorithm::RsaOaep { hash, .. } => {
+                let mat = rsa::RsaKeyMaterial::decode_internal(bytes)
+                    .map_err(|m| ("OperationError", m))?;
+                let alg = rsa_jwk_alg(algorithm.name(), hash)?;
+                let mut entries = vec![
+                    ("kty".to_string(), Value::String("RSA".into())),
+                    ("alg".to_string(), Value::String(alg.into())),
+                    (
+                        "n".to_string(),
+                        Value::String(subtle_base64url_encode(&mat.n).into()),
+                    ),
+                    (
+                        "e".to_string(),
+                        Value::String(subtle_base64url_encode(&mat.e).into()),
+                    ),
+                    ("ext".to_string(), Value::Bool(true)),
+                    ("key_ops".to_string(), key_ops),
+                ];
+                if key_type == CryptoKeyType::Private {
+                    for (name, field) in [
+                        ("d", &mat.d),
+                        ("p", &mat.p),
+                        ("q", &mat.q),
+                        ("dp", &mat.dp),
+                        ("dq", &mat.dq),
+                        ("qi", &mat.qi),
+                    ] {
+                        if let Some(val) = field {
+                            entries.push((
+                                name.to_string(),
+                                Value::String(subtle_base64url_encode(val).into()),
+                            ));
+                        }
+                    }
+                }
+                Ok(self.object_from_entries(entries))
+            }
+            CryptoKeyAlgorithm::Hkdf | CryptoKeyAlgorithm::Pbkdf2 => Err((
+                "NotSupportedError",
+                format!("{} keys cannot be exported", algorithm.name()),
+            )),
+        }
     }
 
     #[cfg_attr(debug_assertions, inline(never))]
@@ -1661,6 +2335,12 @@ impl ScriptRuntime {
                 ]);
                 Ok(Value::Promise(self.fulfilled_promise(pair)))
             }
+            "ED25519" | "X25519" => {
+                self.subtle_generate_okp_keypair(&alg_name, arguments, extractable)
+            }
+            "RSA-PSS" | "RSA-OAEP" => {
+                self.subtle_generate_rsa_keypair(&alg_name, arguments, extractable)
+            }
             _ => self.subtle_reject(
                 "NotSupportedError",
                 format!("SubtleCrypto.generateKey does not support algorithm {alg_name}"),
@@ -1669,12 +2349,165 @@ impl ScriptRuntime {
     }
 
     #[cfg_attr(debug_assertions, inline(never))]
+    fn subtle_generate_okp_keypair(
+        &mut self,
+        alg_name: &str,
+        arguments: &[Value],
+        extractable: bool,
+    ) -> Result<Value, ScriptError> {
+        let is_ed = alg_name == "ED25519";
+        let label = if is_ed { "Ed25519" } else { "X25519" };
+        let allowed: &[&str] = if is_ed {
+            &["sign", "verify"]
+        } else {
+            &["deriveBits", "deriveKey"]
+        };
+        let usages = match self.subtle_key_usages_for(arguments.get(2), allowed, label) {
+            Ok(u) => u,
+            Err((n, m)) => return self.subtle_reject(n, m),
+        };
+        let (pub_usages, priv_usages): (Vec<String>, Vec<String>) = if is_ed {
+            (
+                usages.iter().filter(|u| *u == "verify").cloned().collect(),
+                usages.iter().filter(|u| *u == "sign").cloned().collect(),
+            )
+        } else {
+            (Vec::new(), usages)
+        };
+        if priv_usages.is_empty() {
+            return self.subtle_reject(
+                "SyntaxError",
+                format!("{label} private key usages cannot be empty"),
+            );
+        }
+        let (sk, pk) = match if is_ed {
+            curve25519::ed25519_generate_keypair()
+        } else {
+            curve25519::x25519_generate_keypair()
+        } {
+            Ok(pair) => pair,
+            Err(m) => return self.subtle_reject("OperationError", m),
+        };
+        let mut priv_stored = Vec::with_capacity(64);
+        priv_stored.extend_from_slice(&sk);
+        priv_stored.extend_from_slice(&pk);
+        let alg = if is_ed {
+            CryptoKeyAlgorithm::Ed25519
+        } else {
+            CryptoKeyAlgorithm::X25519
+        };
+        let public_key = self.make_crypto_key(
+            CryptoKeyType::Public,
+            true,
+            alg.clone(),
+            pub_usages,
+            pk.to_vec(),
+        );
+        let private_key = self.make_crypto_key(
+            CryptoKeyType::Private,
+            extractable,
+            alg,
+            priv_usages,
+            priv_stored,
+        );
+        let pair = self.object_from_entries(vec![
+            ("publicKey".to_string(), public_key),
+            ("privateKey".to_string(), private_key),
+        ]);
+        Ok(Value::Promise(self.fulfilled_promise(pair)))
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn subtle_generate_rsa_keypair(
+        &mut self,
+        alg_name: &str,
+        arguments: &[Value],
+        extractable: bool,
+    ) -> Result<Value, ScriptError> {
+        let (modulus_length, public_exponent, hash) =
+            match parse_rsa_keygen_params(arguments.first()) {
+                Ok(p) => p,
+                Err((n, m)) => return self.subtle_reject(n, m),
+            };
+        let allowed: &[&str] = if alg_name == "RSA-PSS" {
+            &["sign", "verify"]
+        } else {
+            &["encrypt", "decrypt", "wrapKey", "unwrapKey"]
+        };
+        let usages = match self.subtle_key_usages_for(arguments.get(2), allowed, alg_name) {
+            Ok(u) => u,
+            Err((n, m)) => return self.subtle_reject(n, m),
+        };
+        let (pub_usages, priv_usages): (Vec<String>, Vec<String>) = if alg_name == "RSA-PSS" {
+            (
+                usages.iter().filter(|u| *u == "verify").cloned().collect(),
+                usages.iter().filter(|u| *u == "sign").cloned().collect(),
+            )
+        } else {
+            (
+                usages
+                    .iter()
+                    .filter(|u| *u == "encrypt" || *u == "wrapKey")
+                    .cloned()
+                    .collect(),
+                usages
+                    .iter()
+                    .filter(|u| *u == "decrypt" || *u == "unwrapKey")
+                    .cloned()
+                    .collect(),
+            )
+        };
+        if priv_usages.is_empty() {
+            return self.subtle_reject(
+                "SyntaxError",
+                format!("{alg_name} private key usages cannot be empty"),
+            );
+        }
+        let mat = match rsa::generate_keypair(modulus_length as usize, &public_exponent) {
+            Ok(m) => m,
+            Err(m) => return self.subtle_reject("OperationError", m),
+        };
+        let alg = if alg_name == "RSA-PSS" {
+            CryptoKeyAlgorithm::RsaPss {
+                modulus_length: mat.modulus_bits() as u32,
+                public_exponent: mat.e.clone(),
+                hash,
+            }
+        } else {
+            CryptoKeyAlgorithm::RsaOaep {
+                modulus_length: mat.modulus_bits() as u32,
+                public_exponent: mat.e.clone(),
+                hash,
+            }
+        };
+        let public_key = self.make_crypto_key(
+            CryptoKeyType::Public,
+            true,
+            alg.clone(),
+            pub_usages,
+            mat.public_only().encode_internal(),
+        );
+        let private_key = self.make_crypto_key(
+            CryptoKeyType::Private,
+            extractable,
+            alg,
+            priv_usages,
+            mat.encode_internal(),
+        );
+        let pair = self.object_from_entries(vec![
+            ("publicKey".to_string(), public_key),
+            ("privateKey".to_string(), private_key),
+        ]);
+        Ok(Value::Promise(self.fulfilled_promise(pair)))
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
     fn subtle_call_sign(&mut self, arguments: &[Value]) -> Result<Value, ScriptError> {
         let alg = match subtle_algorithm_name(arguments.first()) {
             Ok(name) => name,
             Err(error) => return self.subtle_reject("TypeError", error.message),
         };
-        if alg != "HMAC" && alg != "ECDSA" {
+        if !matches!(alg.as_str(), "HMAC" | "ECDSA" | "ED25519" | "RSA-PSS") {
             return self.subtle_reject(
                 "NotSupportedError",
                 format!("SubtleCrypto.sign does not support algorithm {alg}"),
@@ -1753,6 +2586,51 @@ impl ScriptRuntime {
                     Err(m) => self.subtle_reject("OperationError", m),
                 }
             }
+            "ED25519" => {
+                if key_type != CryptoKeyType::Private
+                    || !matches!(key_alg, CryptoKeyAlgorithm::Ed25519)
+                    || key_bytes.len() != 64
+                {
+                    return self.subtle_reject(
+                        "InvalidAccessError",
+                        "Ed25519 sign requires an Ed25519 private key".to_string(),
+                    );
+                }
+                let mut seed = [0u8; 32];
+                seed.copy_from_slice(&key_bytes[..32]);
+                let sig = curve25519::ed25519_sign(&seed, &data);
+                Ok(Value::Promise(self.fulfilled_promise(Value::Bytes(
+                    Rc::new(RefCell::new(sig.to_vec().into())),
+                ))))
+            }
+            "RSA-PSS" => {
+                let CryptoKeyAlgorithm::RsaPss { hash, .. } = key_alg else {
+                    return self.subtle_reject(
+                        "InvalidAccessError",
+                        "RSA-PSS sign requires an RSA-PSS private key".to_string(),
+                    );
+                };
+                if key_type != CryptoKeyType::Private {
+                    return self.subtle_reject(
+                        "InvalidAccessError",
+                        "RSA-PSS sign requires an RSA-PSS private key".to_string(),
+                    );
+                }
+                let salt_len = match parse_rsa_pss_salt_length(arguments.first()) {
+                    Ok(s) => s,
+                    Err((n, m)) => return self.subtle_reject(n, m),
+                };
+                let mat = match rsa::RsaKeyMaterial::decode_internal(&key_bytes) {
+                    Ok(m) => m,
+                    Err(m) => return self.subtle_reject("OperationError", m),
+                };
+                match rsa::pss_sign_with_salt(&mat, &hash, salt_len, &data, None) {
+                    Ok(sig) => Ok(Value::Promise(
+                        self.fulfilled_promise(Value::Bytes(Rc::new(RefCell::new(sig.into())))),
+                    )),
+                    Err(m) => self.subtle_reject("OperationError", m),
+                }
+            }
             _ => unreachable!(),
         }
     }
@@ -1763,7 +2641,7 @@ impl ScriptRuntime {
             Ok(name) => name,
             Err(error) => return self.subtle_reject("TypeError", error.message),
         };
-        if alg != "HMAC" && alg != "ECDSA" {
+        if !matches!(alg.as_str(), "HMAC" | "ECDSA" | "ED25519" | "RSA-PSS") {
             return self.subtle_reject(
                 "NotSupportedError",
                 format!("SubtleCrypto.verify does not support algorithm {alg}"),
@@ -1842,6 +2720,45 @@ impl ScriptRuntime {
                 let ok = p256::ecdsa_verify(&pt, &digest, &signature);
                 Ok(Value::Promise(self.fulfilled_promise(Value::Bool(ok))))
             }
+            "ED25519" => {
+                if key_type != CryptoKeyType::Public
+                    || !matches!(key_alg, CryptoKeyAlgorithm::Ed25519)
+                    || key_bytes.len() != 32
+                {
+                    return self.subtle_reject(
+                        "InvalidAccessError",
+                        "Ed25519 verify requires an Ed25519 public key".to_string(),
+                    );
+                }
+                let mut pk = [0u8; 32];
+                pk.copy_from_slice(&key_bytes);
+                let ok = curve25519::ed25519_verify(&pk, &data, &signature);
+                Ok(Value::Promise(self.fulfilled_promise(Value::Bool(ok))))
+            }
+            "RSA-PSS" => {
+                let CryptoKeyAlgorithm::RsaPss { hash, .. } = key_alg else {
+                    return self.subtle_reject(
+                        "InvalidAccessError",
+                        "RSA-PSS verify requires an RSA-PSS public key".to_string(),
+                    );
+                };
+                if key_type != CryptoKeyType::Public {
+                    return self.subtle_reject(
+                        "InvalidAccessError",
+                        "RSA-PSS verify requires an RSA-PSS public key".to_string(),
+                    );
+                }
+                let salt_len = match parse_rsa_pss_salt_length(arguments.first()) {
+                    Ok(s) => s,
+                    Err((n, m)) => return self.subtle_reject(n, m),
+                };
+                let mat = match rsa::RsaKeyMaterial::decode_internal(&key_bytes) {
+                    Ok(m) => m,
+                    Err(m) => return self.subtle_reject("OperationError", m),
+                };
+                let ok = rsa::pss_verify(&mat, &hash, salt_len, &data, &signature);
+                Ok(Value::Promise(self.fulfilled_promise(Value::Bool(ok))))
+            }
             _ => unreachable!(),
         }
     }
@@ -1857,7 +2774,7 @@ impl ScriptRuntime {
             Ok(name) => name,
             Err(error) => return self.subtle_reject("TypeError", error.message),
         };
-        if !matches!(alg.as_str(), "AES-GCM" | "AES-CBC" | "AES-CTR") {
+        if !matches!(alg.as_str(), "AES-GCM" | "AES-CBC" | "AES-CTR" | "RSA-OAEP") {
             return self.subtle_reject(
                 "NotSupportedError",
                 format!("SubtleCrypto.{op} does not support algorithm {alg}"),
@@ -1869,13 +2786,16 @@ impl ScriptRuntime {
                 format!("SubtleCrypto.{op} requires a CryptoKey"),
             );
         };
-        let Some((key_alg, key_bytes, allowed)) = self.crypto_keys.get(&key_obj.id()).map(|k| {
-            (
-                k.algorithm.clone(),
-                k.bytes.clone(),
-                k.usages.iter().any(|u| u == op),
-            )
-        }) else {
+        let Some((key_type, key_alg, key_bytes, allowed)) =
+            self.crypto_keys.get(&key_obj.id()).map(|k| {
+                (
+                    k.key_type,
+                    k.algorithm.clone(),
+                    k.bytes.clone(),
+                    k.usages.iter().any(|u| u == op),
+                )
+            })
+        else {
             return self.subtle_reject(
                 "TypeError",
                 format!("SubtleCrypto.{op} requires a CryptoKey"),
@@ -1927,6 +2847,39 @@ impl ScriptRuntime {
                 };
                 aes_ctr_crypt(&key_bytes, &counter, len_bits, &data)
             }
+            "RSA-OAEP" => {
+                let CryptoKeyAlgorithm::RsaOaep { hash, .. } = key_alg else {
+                    return self.subtle_reject(
+                        "InvalidAccessError",
+                        "key algorithm does not match RSA-OAEP".to_string(),
+                    );
+                };
+                let expected_type = if encrypt {
+                    CryptoKeyType::Public
+                } else {
+                    CryptoKeyType::Private
+                };
+                if key_type != expected_type {
+                    return self.subtle_reject(
+                        "InvalidAccessError",
+                        format!("RSA-OAEP {op} requires a {} key", expected_type.as_str()),
+                    );
+                }
+                let label = match parse_rsa_oaep_label(arguments.first()) {
+                    Ok(l) => l,
+                    Err((n, m)) => return self.subtle_reject(n, m),
+                };
+                let mat = match rsa::RsaKeyMaterial::decode_internal(&key_bytes) {
+                    Ok(m) => m,
+                    Err(m) => return self.subtle_reject("OperationError", m),
+                };
+                if encrypt {
+                    rsa::oaep_encrypt_with_seed(&mat, &hash, &label, &data, None)
+                        .map_err(|m| ("OperationError", m))
+                } else {
+                    rsa::oaep_decrypt(&mat, &hash, &label, &data).map_err(|m| ("OperationError", m))
+                }
+            }
             _ => unreachable!(),
         };
         match res {
@@ -1958,53 +2911,69 @@ impl ScriptRuntime {
                 format!("key does not allow {required_usage} usage"),
             ));
         }
-        if alg == "ECDH" {
-            if key.key_type != CryptoKeyType::Private
-                || !matches!(key.algorithm, CryptoKeyAlgorithm::Ecdh { .. })
-                || key.bytes.len() < 32
-            {
+        if alg == "ECDH" || alg == "X25519" {
+            let is_x25519 = alg == "X25519";
+            let valid_priv = if is_x25519 {
+                key.key_type == CryptoKeyType::Private
+                    && matches!(key.algorithm, CryptoKeyAlgorithm::X25519)
+                    && key.bytes.len() == 64
+            } else {
+                key.key_type == CryptoKeyType::Private
+                    && matches!(key.algorithm, CryptoKeyAlgorithm::Ecdh { .. })
+                    && key.bytes.len() >= 32
+            };
+            if !valid_priv {
                 return Err((
                     "InvalidAccessError",
-                    "ECDH derivation requires an ECDH private baseKey".to_string(),
+                    format!("{alg} derivation requires a matching private baseKey"),
                 ));
             }
             let Some(Value::Object(params_obj)) = alg_val.map(Value::resolve) else {
-                return Err(("TypeError", "ECDH params must be an object".to_string()));
+                return Err(("TypeError", format!("{alg} params must be an object")));
             };
             let peer_val = params_obj.borrow().get("public").cloned();
             let Some(Value::Object(peer_obj)) = peer_val.as_ref().map(Value::resolve) else {
                 return Err((
                     "TypeError",
-                    "ECDH params.public must be a CryptoKey".to_string(),
+                    format!("{alg} params.public must be a CryptoKey"),
                 ));
             };
             let Some(peer_key) = self.crypto_keys.get(&peer_obj.id()) else {
                 return Err((
                     "TypeError",
-                    "ECDH params.public must be a CryptoKey".to_string(),
+                    format!("{alg} params.public must be a CryptoKey"),
                 ));
             };
+            let expected_pub_len = if is_x25519 { 32 } else { 65 };
             if peer_key.key_type != CryptoKeyType::Public
                 || peer_key.algorithm != key.algorithm
-                || peer_key.bytes.len() != 65
+                || peer_key.bytes.len() != expected_pub_len
             {
                 return Err((
                     "InvalidAccessError",
-                    "ECDH public key must be a matching ECDH P-256 public key".to_string(),
+                    format!("{alg} public key must be a matching {alg} public key"),
                 ));
             }
             let bits = out_bits.unwrap_or(256);
             if bits > 256 {
                 return Err((
                     "OperationError",
-                    "ECDH derived bit length exceeds P-256 coordinate size (256 bits)".to_string(),
+                    format!("{alg} derived bit length exceeds 256 bits"),
                 ));
             }
-            let mut d = [0u8; 32];
-            let mut pt = [0u8; 65];
-            d.copy_from_slice(&key.bytes[..32]);
-            pt.copy_from_slice(&peer_key.bytes);
-            let secret = p256::ecdh_shared_secret(&d, &pt).map_err(|m| ("OperationError", m))?;
+            let secret = if is_x25519 {
+                let mut sk = [0u8; 32];
+                let mut pk = [0u8; 32];
+                sk.copy_from_slice(&key.bytes[..32]);
+                pk.copy_from_slice(&peer_key.bytes);
+                curve25519::x25519_shared_secret(&sk, &pk).map_err(|m| ("OperationError", m))?
+            } else {
+                let mut d = [0u8; 32];
+                let mut pt = [0u8; 65];
+                d.copy_from_slice(&key.bytes[..32]);
+                pt.copy_from_slice(&peer_key.bytes);
+                p256::ecdh_shared_secret(&d, &pt).map_err(|m| ("OperationError", m))?
+            };
             if bits == 0 {
                 return Ok(Vec::new());
             }

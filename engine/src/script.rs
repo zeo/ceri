@@ -12,6 +12,7 @@ mod collections;
 mod compiler;
 mod console;
 mod cssom;
+mod curve25519;
 mod custom;
 mod dates;
 mod debugger;
@@ -74,6 +75,7 @@ mod ranges;
 mod realm;
 mod reflect;
 mod regexp;
+mod rsa;
 mod script_elements;
 mod segmenter;
 mod sockets;
@@ -1137,6 +1139,7 @@ impl Environment {
 enum DynamicImportType {
     Json,
     Text,
+    Bytes,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1398,6 +1401,7 @@ pub struct ScriptRuntime {
     console_counts: HashMap<String, u64>,
     // wall-clock milliseconds when the page clock started
     time_origin: f64,
+    wall_started: std::time::Instant,
     time_zone: Rc<dyn dates::TimeZone>,
     // the locale Intl and navigator.language fall back to
     locale: String,
@@ -2655,6 +2659,7 @@ impl ScriptRuntime {
             time_origin: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0.0, |elapsed| elapsed.as_millis() as f64),
+            wall_started: std::time::Instant::now(),
             time_zone: Rc::new(dates::Utc),
             locale: "en-US".to_string(),
             host_runtime_info,
@@ -3726,10 +3731,29 @@ impl ScriptRuntime {
                 if let Some(cached) = self.module_cache.get(&key) {
                     return Ok((cached.clone(), Vec::new()));
                 }
-                let source = String::from_utf8(resource.body().to_vec())
-                    .map_err(|_| runtime_error(format!("module {} is not UTF-8", url.path())))?;
+                let source = modules::decode_utf8_text(resource.body().to_vec());
                 let mut values = BTreeMap::new();
                 values.insert("default".to_string(), Value::String(source.into()));
+                let ns = ModuleNamespace::with_key(key.as_str(), values);
+                self.module_cache.insert(key, ns.clone());
+                Ok((ns, Vec::new()))
+            }
+            Some(DynamicImportType::Bytes) => {
+                let key = format!("bytes:{url}");
+                if let Some(cached) = self.module_cache.get(&key) {
+                    return Ok((cached.clone(), Vec::new()));
+                }
+                let bytes = resource.body().to_vec();
+                let length = bytes.len();
+                let buffer = Rc::new(RefCell::new(ByteBuffer {
+                    bytes,
+                    max: None,
+                    detached: false,
+                }));
+                self.set_buffer_flag(&buffer, realm::BUFFER_FLAG_IMMUTABLE);
+                let value = typed::new_typed(typed::ElementKind::Uint8, buffer, 0, length);
+                let mut values = BTreeMap::new();
+                values.insert("default".to_string(), value);
                 let ns = ModuleNamespace::with_key(key.as_str(), values);
                 self.module_cache.insert(key, ns.clone());
                 Ok((ns, Vec::new()))
@@ -18906,6 +18930,7 @@ impl ScriptRuntime {
             console_timers: _,
             console_counts: _,
             time_origin: _,
+            wall_started: _,
             time_zone: _,
             locale: _,
             host_runtime_info: _,
@@ -19238,6 +19263,7 @@ fn parse_dynamic_import_type(
     match &**module_type {
         "json" => Ok(Some(DynamicImportType::Json)),
         "text" => Ok(Some(DynamicImportType::Text)),
+        "bytes" => Ok(Some(DynamicImportType::Bytes)),
         _ => Err(runtime_error(format!(
             "unsupported dynamic import type {module_type}"
         ))),

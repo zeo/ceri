@@ -1,7 +1,0 @@
-test/language/expressions/dynamic-import/await-import-evaluation.js
-test/language/import/import-attributes/text-empty.js
-test/language/import/import-attributes/text-string.js
-test/language/import/import-attributes/text-via-namespace.js
-test/language/import/import-bytes/bytes-from-empty.js
-test/language/import/import-bytes/bytes-from-png.js
-test/language/import/import-bytes/bytes-from-txt.js

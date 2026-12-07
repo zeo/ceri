@@ -430,6 +430,8 @@ pub(super) struct Code {
     pub(super) layout: Rc<Layout>,
     pub(super) blocks: Vec<Rc<Layout>>,
     pub(super) param_slots: Vec<Option<u16>>,
+    // simple identifier rest parameter slot, populated directly when simple_params is true
+    pub(super) rest_slot: Option<u16>,
     pub(super) kind: FunctionKind,
     pub(super) is_async: bool,
     pub(super) is_generator: bool,
@@ -480,6 +482,8 @@ pub(super) struct Code {
     pub(super) strict_or_arrow: bool,
     // true when this arrow captures lexical this on its Closure rather than via a parent scope slot
     pub(super) uses_lexical_this: bool,
+    // true when this function or an inner arrow may read [[HomeObject]] via super or direct eval
+    pub(super) uses_home: bool,
     // true for top-level script and module bodies
     pub(super) is_script: bool,
     // the module URL this code was compiled in, shared by every closure of this code
@@ -1413,6 +1417,7 @@ impl Compiler {
             None,
             true,
             Vec::new(),
+            None,
         );
         code.layout = layout;
         code.eval_context = context;
@@ -1576,6 +1581,7 @@ impl Compiler {
             None,
             true,
             Vec::new(),
+            None,
         );
         code.layout = layout;
         Ok(Rc::new(code))
@@ -1738,6 +1744,7 @@ impl Compiler {
             None,
             true,
             Vec::new(),
+            None,
         ));
         let has_tla = code.ops.iter().any(|op| matches!(op, Op::Await));
         Ok(ModuleCode {
@@ -1806,6 +1813,7 @@ impl Compiler {
         self_scope: Option<Rc<Layout>>,
         simple_params: bool,
         param_slots: Vec<Option<u16>>,
+        rest_slot: Option<u16>,
     ) -> Code {
         let empty = || ScopeInfo::new(ScopeKind::Function, true).layout();
         let layout = match state.is_global {
@@ -1884,12 +1892,41 @@ impl Compiler {
                 }
             }
         }
+        let mut uses_home = state.eval_code || state.home_slot.is_some();
+        if !uses_home {
+            for op in &ops {
+                let needs = match op {
+                    Op::SuperBase
+                    | Op::GetSuper(_)
+                    | Op::GetSuperIndex
+                    | Op::SetSuper(_)
+                    | Op::SetSuperIndex
+                    | Op::SuperCall(_)
+                    | Op::SuperCallSpread
+                    | Op::InitHomeSlot(_)
+                    | Op::CallEval(_)
+                    | Op::CallEvalSpread
+                    | Op::TailCallEval(_)
+                    | Op::TailCallEvalSpread => true,
+                    Op::Closure(index) => {
+                        let child = &state.children[*index as usize];
+                        child.kind == FunctionKind::Arrow && child.uses_home
+                    }
+                    _ => false,
+                };
+                if needs {
+                    uses_home = true;
+                    break;
+                }
+            }
+        }
         let mut uses_regs = !state.is_global
             && !state.eval_code
             && !is_async
             && !is_generator
             && self_scope.is_none()
             && simple_params
+            && rest_slot.is_none()
             && state.arguments_slot.is_none()
             && state.this_slot.is_none()
             && state.new_target_slot.is_none()
@@ -2082,6 +2119,7 @@ impl Compiler {
             fast_call,
             strict_or_arrow,
             uses_lexical_this,
+            uses_home,
             is_script: state.is_global,
             url: std::cell::OnceCell::new(),
             #[cfg(all(
@@ -2101,6 +2139,7 @@ impl Compiler {
             layout,
             blocks: state.blocks,
             param_slots,
+            rest_slot,
             kind,
             is_async,
             is_generator,
@@ -3955,9 +3994,9 @@ impl Compiler {
             self_scope = Some(outer.layout());
             state.scopes.push(outer);
         }
-        // pure literal defaults and non-computed destructuring patterns with no rest, arguments,
-        // eval, generator, or async need neither an arguments array nor a separate var environment
-        // because defaults cannot read bindings or capture closures
+        // pure literal defaults, non-computed destructuring, and identifier rest with no
+        // arguments, eval, generator, or async need neither an arguments array nor a separate var
+        // environment because defaults cannot read bindings or capture closures
         let pure_simple_params = function.rest.is_none()
             && function
                 .params
@@ -3968,10 +4007,13 @@ impl Compiler {
             && !function.is_async
             && function.eval_context.is_none()
             && function.kind != FunctionKind::DerivedConstructor
-            && function.rest.is_none()
+            && function
+                .rest
+                .as_ref()
+                .is_none_or(|rest| matches!(rest, Pattern::Identifier(_)))
             && !function_uses_arguments(&function.body, &function.params)
-            && function.params.iter().all(is_fast_param_pattern)
-            && params_bound_names_unique(&function.params);
+            && params_bound_names_unique(&function.params, function.rest.as_ref())
+            && is_safe_fast_params(&function.params, function.rest.as_ref(), &function.body);
         // with parameter expressions the body's vars live in a variable
         // environment of their own over the parameters, so closures made in the
         // parameter list never see them, as the function instantiation steps give
@@ -4003,6 +4045,7 @@ impl Compiler {
         }
         let simple_params = pure_simple_params || fast_default_params;
         let mut param_slots = Vec::new();
+        let mut rest_slot = None;
         let mut param_names = Vec::new();
         if simple_params {
             let mut structured_names = Vec::new();
@@ -4031,6 +4074,10 @@ impl Compiler {
             for name in structured_names {
                 param_names.push(name.clone());
                 self.declare(&name, BindingKind::Param);
+            }
+            if let Some(Pattern::Identifier(rest_name)) = &function.rest {
+                param_names.push(rest_name.clone());
+                rest_slot = Some(self.declare(rest_name, BindingKind::Param));
             }
         } else {
             // declare parameter slots first so defaults see tdz for later params
@@ -4173,6 +4220,7 @@ impl Compiler {
             self_scope,
             simple_params,
             param_slots,
+            rest_slot,
         );
         code.eval_context = function.eval_context.unwrap_or_default();
         Ok(Rc::new(code))
@@ -5084,8 +5132,22 @@ impl Compiler {
                         }
                         _ => false,
                     };
-                    let name = property_name(key).map(|name| self.name(name)).unwrap_or(0);
-                    self.compile_function_value(function)?;
+                    let static_name = property_name(key);
+                    let name = static_name.map(|name| self.name(name)).unwrap_or(0);
+                    let inferred = if !computed
+                        && let Some(static_name) = static_name
+                        && !super::object::is_symbol_key(static_name)
+                        && !static_name.starts_with(super::object::PRIVATE_PREFIX)
+                    {
+                        Some(match kind {
+                            MethodKind::Method => Name::from(static_name),
+                            MethodKind::Getter => Name::from(format!("get {static_name}")),
+                            MethodKind::Setter => Name::from(format!("set {static_name}")),
+                        })
+                    } else {
+                        None
+                    };
+                    self.compile_function_named(function, inferred.as_ref())?;
                     match kind {
                         MethodKind::Method => {
                             self.emit(Op::DefineLiteralMethod { computed, name });
@@ -5734,10 +5796,189 @@ fn is_fast_param_pattern(pattern: &Pattern) -> bool {
     }
 }
 
-fn params_bound_names_unique(params: &[Pattern]) -> bool {
+fn is_fast_param_structure(pattern: &Pattern) -> bool {
+    match pattern {
+        Pattern::Identifier(_) => true,
+        Pattern::Expression(_) => false,
+        Pattern::Default { target, .. } => is_fast_param_structure(target),
+        Pattern::Object { properties, rest } => {
+            properties.iter().all(|(key, value)| {
+                matches!(key, PropertyKey::Static(_)) && is_fast_param_structure(value)
+            }) && rest
+                .as_deref()
+                .is_none_or(|r| matches!(r, Pattern::Identifier(_)))
+        }
+        Pattern::Array { elements, rest } => {
+            elements.iter().flatten().all(is_fast_param_structure)
+                && rest
+                    .as_deref()
+                    .is_none_or(|r| matches!(r, Pattern::Identifier(_)))
+        }
+    }
+}
+
+fn collect_nested_function_names(statements: &[Stmt], out: &mut Vec<Name>) {
+    for stmt in statements {
+        match stmt {
+            Stmt::Function(f) => {
+                if let Some(name) = &f.name {
+                    out.push(name.clone());
+                }
+            }
+            Stmt::Block(body) => collect_nested_function_names(body, out),
+            Stmt::If {
+                consequent,
+                alternate,
+                ..
+            } => {
+                collect_nested_function_names(std::slice::from_ref(consequent), out);
+                if let Some(alt) = alternate {
+                    collect_nested_function_names(std::slice::from_ref(alt), out);
+                }
+            }
+            Stmt::Labeled { body, .. }
+            | Stmt::While { body, .. }
+            | Stmt::DoWhile { body, .. }
+            | Stmt::With { body, .. }
+            | Stmt::For { body, .. }
+            | Stmt::ForIn { body, .. }
+            | Stmt::ForOf { body, .. } => {
+                collect_nested_function_names(std::slice::from_ref(body), out);
+            }
+            Stmt::Switch { cases, .. } => {
+                for case in cases {
+                    collect_nested_function_names(&case.body, out);
+                }
+            }
+            Stmt::Try {
+                block,
+                handler,
+                finalizer,
+            } => {
+                collect_nested_function_names(block, out);
+                if let Some(h) = handler {
+                    collect_nested_function_names(&h.body, out);
+                }
+                if let Some(fin) = finalizer {
+                    collect_nested_function_names(fin, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn pattern_defaults_safe(pattern: &Pattern, forbidden: &[Name]) -> bool {
+    match pattern {
+        Pattern::Identifier(_) => true,
+        Pattern::Expression(_) => false,
+        Pattern::Default { target, default } => {
+            if !pattern_defaults_safe(target, forbidden) {
+                return false;
+            }
+            if is_pure_const_default(default) {
+                return true;
+            }
+            let mut safe = true;
+            let mut check = |expr: &Expr| {
+                if !safe {
+                    return;
+                }
+                match expr {
+                    Expr::Function(_)
+                    | Expr::Class(_)
+                    | Expr::Assign { .. }
+                    | Expr::Update { .. }
+                    | Expr::Yield { .. }
+                    | Expr::Await(_) => safe = false,
+                    Expr::Object(props)
+                        if props
+                            .iter()
+                            .any(|p| matches!(p, ObjectProperty::Method { .. })) =>
+                    {
+                        safe = false;
+                    }
+                    Expr::Call {
+                        callee,
+                        optional: false,
+                        ..
+                    } if matches!(&**callee, Expr::Identifier(name) if &**name == "eval") => {
+                        safe = false;
+                    }
+                    Expr::Identifier(name) if forbidden.iter().any(|f| f == name) => {
+                        safe = false;
+                    }
+                    _ => {}
+                }
+            };
+            walk_expression(default, &mut check);
+            safe
+        }
+        Pattern::Object { properties, rest } => {
+            properties
+                .iter()
+                .all(|(_, value)| pattern_defaults_safe(value, forbidden))
+                && rest
+                    .as_deref()
+                    .is_none_or(|r| pattern_defaults_safe(r, forbidden))
+        }
+        Pattern::Array { elements, rest } => {
+            elements
+                .iter()
+                .flatten()
+                .all(|el| pattern_defaults_safe(el, forbidden))
+                && rest
+                    .as_deref()
+                    .is_none_or(|r| pattern_defaults_safe(r, forbidden))
+        }
+    }
+}
+
+fn is_safe_fast_params(params: &[Pattern], rest: Option<&Pattern>, body: &[Stmt]) -> bool {
+    if params.iter().all(is_fast_param_pattern) {
+        return true;
+    }
+    if !params.iter().all(is_fast_param_structure) {
+        return false;
+    }
+    let mut body_declared = Vec::new();
+    collect_var_names(body, &mut body_declared);
+    for (name, _) in lexical_declarations(body) {
+        body_declared.push(name);
+    }
+    collect_nested_function_names(body, &mut body_declared);
+    let mut per_param: Vec<Vec<Name>> = Vec::with_capacity(params.len());
+    for param in params {
+        let mut names = Vec::new();
+        bound_names(param, &mut names);
+        per_param.push(names);
+    }
+    let mut rest_names = Vec::new();
+    if let Some(rest) = rest {
+        bound_names(rest, &mut rest_names);
+    }
+    let mut forbidden = Vec::new();
+    for (pos, param) in params.iter().enumerate() {
+        forbidden.clear();
+        forbidden.extend(body_declared.iter().cloned());
+        for later in &per_param[pos..] {
+            forbidden.extend(later.iter().cloned());
+        }
+        forbidden.extend(rest_names.iter().cloned());
+        if !pattern_defaults_safe(param, &forbidden) {
+            return false;
+        }
+    }
+    true
+}
+
+fn params_bound_names_unique(params: &[Pattern], rest: Option<&Pattern>) -> bool {
     let mut names = Vec::new();
     for param in params {
         bound_names(param, &mut names);
+    }
+    if let Some(rest) = rest {
+        bound_names(rest, &mut names);
     }
     for i in 0..names.len() {
         for j in (i + 1)..names.len() {

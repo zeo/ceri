@@ -2055,6 +2055,136 @@ extern "sysv64" fn helper_define_field(
     }
 }
 
+extern "sysv64" fn helper_define_accessor_leaf(
+    heap: *const Heap,
+    code: *const Code,
+    name: u32,
+    getter: u32,
+    obj_ptr: *const Value,
+    fn_ptr: *const Value,
+) -> u32 {
+    unsafe {
+        let (Value::Object(object), Value::Object(fn_h)) = (&*obj_ptr, &*fn_ptr) else {
+            return 0;
+        };
+        let key: &str = (&*code).names.get_unchecked(name as usize);
+        if super::object::is_symbol_key(key) || key.starts_with(super::object::PRIVATE_PREFIX) {
+            return 0;
+        }
+        let heap = &*heap;
+        if let Some(fn_obj) = heap.object_ref(fn_h)
+            && let ObjectClass::Function(closure) = &fn_obj.class
+            && closure.code.uses_home
+        {
+            closure.set_home_object(object.clone());
+        }
+        let Some(target) = heap.object_mut(object) else {
+            return 0;
+        };
+        let func = Value::Object(fn_h.clone());
+        let ok = if getter != 0 {
+            target.merge_accessor_fast(key, Some(func), None, true)
+        } else {
+            target.merge_accessor_fast(key, None, Some(func), true)
+        };
+        u32::from(ok.is_ok())
+    }
+}
+
+extern "sysv64" fn helper_define_literal_method_leaf(
+    heap: *const Heap,
+    code: *const Code,
+    name: u32,
+    obj_ptr: *const Value,
+    fn_ptr: *const Value,
+) -> u32 {
+    unsafe {
+        let (Value::Object(object), Value::Object(fn_h)) = (&*obj_ptr, &*fn_ptr) else {
+            return 0;
+        };
+        let key: &str = (&*code).names.get_unchecked(name as usize);
+        if super::object::is_symbol_key(key) || key.starts_with(super::object::PRIVATE_PREFIX) {
+            return 0;
+        }
+        let heap = &*heap;
+        if let Some(fn_obj) = heap.object_ref(fn_h)
+            && let ObjectClass::Function(closure) = &fn_obj.class
+            && closure.code.uses_home
+        {
+            closure.set_home_object(object.clone());
+        }
+        let Some(target) = heap.object_mut(object) else {
+            return 0;
+        };
+        target.define_key(
+            key,
+            super::object::Property::data(Value::Object(fn_h.clone())),
+        );
+        1
+    }
+}
+
+extern "sysv64" fn helper_array_spread_leaf(
+    rt: *const ScriptRuntime,
+    heap: *const Heap,
+    dst_ptr: *const Value,
+    src_ptr: *const Value,
+) -> u32 {
+    unsafe {
+        let (Value::Array(dst_h), Value::Array(src_h)) = (&*dst_ptr, &*src_ptr) else {
+            return 0;
+        };
+        if super::heap::ArrayHandle::ptr_eq(dst_h, src_h) {
+            return 0;
+        }
+        let rt = &*rt;
+        let heap = &*heap;
+        if !rt.extra_realms.is_empty() || !rt.array_protos_clean(heap) {
+            return 0;
+        }
+        let iter_ok = heap
+            .object_ref(&rt.intrinsics.array_prototype)
+            .is_some_and(|p| p.array_iterator_intact(&rt.intrinsics.array_values));
+        if !iter_ok {
+            return 0;
+        }
+        let next_ok = heap
+            .object_ref(&rt.intrinsics.array_iterator_prototype)
+            .is_some_and(|proto| {
+                proto.shape_keys().first().is_some_and(|k| &**k == "next")
+                    && matches!(
+                        proto.properties.first(),
+                        Some(super::object::Slot::Data(Value::Object(next_obj)))
+                            if heap.object_ref(next_obj).is_some_and(|o| matches!(
+                                &o.class,
+                                ObjectClass::Native(n) if matches!(**n, Native::ArrayIteratorNext)
+                            ))
+                    )
+            });
+        if !next_ok {
+            return 0;
+        }
+        let Some(src) = heap.array_ref(src_h) else {
+            return 0;
+        };
+        if src.extra.is_some() {
+            return 0;
+        }
+        let src_len = src.values.len();
+        let Some(dst) = heap.array_mut(dst_h) else {
+            return 0;
+        };
+        if dst.values.len().saturating_add(src_len) > MAX_RUNTIME_ARRAY_LENGTH {
+            return 0;
+        }
+        dst.values.reserve(src_len);
+        for v in &src.values {
+            dst.values.push(v.clone().filled());
+        }
+        1
+    }
+}
+
 #[inline(always)]
 unsafe fn fast_frame_closure<'a>(heap: &'a Heap, ff: &FastFrame) -> Option<&'a Rc<Closure>> {
     unsafe {
@@ -2156,7 +2286,7 @@ extern "sysv64" fn helper_closure(run: *mut JitRun, child_idx: u32, out: *mut Va
                 } else {
                     closure.scope.clone()
                 };
-                let home = if child.kind == super::ast::FunctionKind::Arrow {
+                let home = if child.kind == super::ast::FunctionKind::Arrow && child.uses_home {
                     closure.home()
                 } else {
                     None
@@ -2438,11 +2568,13 @@ extern "sysv64" fn helper_in_leaf(
 ) -> u32 {
     // 0 = slow path, 1 = false, 2 = true
     unsafe {
-        let Value::String(key) = &*left else {
+        let (Value::String(key) | Value::Symbol(key)) = &*left else {
             return 0;
         };
-        let Value::Object(obj) = &*right else {
-            return 0;
+        let obj = match &*right {
+            Value::Object(obj) => obj,
+            Value::Element(handle) => &handle.object,
+            _ => return 0,
         };
         let rt = &*rt;
         let heap = &*heap;
@@ -3127,6 +3259,53 @@ unsafe fn try_fast_leaf_object_math(
                     return true;
                 }
             }
+            Native::ObjectDefineProperty if count_usize >= 3 => {
+                if let (Value::Object(target_h), Value::String(key), Value::Object(desc_h)) = (
+                    &*stack_ptr.add(arg_start),
+                    &*stack_ptr.add(arg_start + 1),
+                    &*stack_ptr.add(arg_start + 2),
+                ) && !ObjectHandle::ptr_eq(target_h, desc_h)
+                {
+                    let rt = &*ctx.rt;
+                    let desc_parsed = heap.object_ref(desc_h).and_then(|desc_obj| {
+                        if !matches!(desc_obj.class, ObjectClass::Ordinary) || desc_obj.is_orphan()
+                        {
+                            return None;
+                        }
+                        let proto_clean = match &desc_obj.prototype {
+                            None => true,
+                            Some(p) => {
+                                ObjectHandle::ptr_eq(p, &rt.intrinsics.object_prototype)
+                                    && heap.object_ref(p).is_some_and(|o| {
+                                        o.shape_id == rt.intrinsics.object_proto_shape
+                                    })
+                            }
+                        };
+                        proto_clean
+                            .then(|| desc_obj.extract_plain_descriptor(heap))
+                            .flatten()
+                    });
+                    if let Some((prop, present)) = desc_parsed
+                        && let Some(target_obj) = heap.object_mut(target_h)
+                        && matches!(target_obj.class, ObjectClass::Ordinary)
+                        && !target_obj.is_orphan()
+                        && target_obj
+                            .define_descriptor_fast(key, prop, present)
+                            .is_ok()
+                    {
+                        let out = Value::Object(target_h.clone());
+                        if is_method {
+                            drop_slot_fast(stack_ptr.add(return_base));
+                        }
+                        for i in (arg_start + 1)..sp_len {
+                            drop_slot_fast(stack_ptr.add(i));
+                        }
+                        std::ptr::write(stack_ptr.add(return_base), out);
+                        ctx.sp = stack_ptr.add(return_base + 1);
+                        return true;
+                    }
+                }
+            }
             Native::Math(mf) => {
                 use super::numbers::MathFunction as MF;
                 let result = match (mf, count_usize) {
@@ -3214,49 +3393,60 @@ unsafe fn try_fast_leaf_object_math(
                         fn_obj.class,
                         ObjectClass::Function(_) | ObjectClass::Native(_) | ObjectClass::Bound(_)
                     )
-                    && let Some(super::object::Slot::Data(Value::Number(raw_len))) =
-                        fn_obj.slot_ref("length")
-                    && let Some(super::object::Slot::Data(Value::String(target_name))) =
-                        fn_obj.slot_ref("name")
                 {
-                    let bound_len = count_usize.saturating_sub(1);
-                    let raw_len = *raw_len;
-                    let length = if raw_len == f64::INFINITY {
-                        f64::INFINITY
-                    } else if raw_len.is_finite() {
-                        (fast_trunc(raw_len).max(0.0) - bound_len as f64).max(0.0)
-                    } else {
-                        0.0
-                    };
-                    let key = (target_name.clone(), length.to_bits());
-                    let rt = &*ctx.rt;
-                    if let Some(template) = rt.bound_templates.get(&key) {
-                        let prototype = fn_obj.prototype_or(&rt.intrinsics);
-                        let bound_this = if count_usize >= 1 {
-                            std::ptr::read(stack_ptr.add(arg_start))
+                    let keys = fn_obj.shape_keys();
+                    let (len_slot, name_slot) =
+                        if keys.len() >= 2 && &*keys[0] == "length" && &*keys[1] == "name" {
+                            (fn_obj.properties.first(), fn_obj.properties.get(1))
                         } else {
-                            Value::Undefined
+                            (fn_obj.slot_ref("length"), fn_obj.slot_ref("name"))
                         };
-                        let bound_args = if bound_len == 0 {
-                            Vec::new()
+                    if let (
+                        Some(super::object::Slot::Data(Value::Number(raw_len))),
+                        Some(super::object::Slot::Data(Value::String(target_name))),
+                    ) = (len_slot, name_slot)
+                    {
+                        let bound_len = count_usize.saturating_sub(1);
+                        let raw_len = *raw_len;
+                        let length = if raw_len == f64::INFINITY {
+                            f64::INFINITY
+                        } else if raw_len.is_finite() {
+                            (fast_trunc(raw_len).max(0.0) - bound_len as f64).max(0.0)
                         } else {
-                            let mut v = Vec::with_capacity(bound_len);
-                            for i in 0..bound_len {
-                                v.push(std::ptr::read(stack_ptr.add(arg_start + 1 + i)));
-                            }
-                            v
+                            0.0
                         };
-                        let target_val = std::ptr::read(stack_ptr.add(return_base));
-                        let class = ObjectClass::Bound(Box::new(super::object::BoundFunction {
-                            target: target_val,
-                            this: bound_this,
-                            arguments: bound_args,
-                        }));
-                        let made = heap
-                            .alloc_object_fast(JsObject::from_template(template, prototype, class));
-                        std::ptr::write(stack_ptr.add(return_base), Value::Object(made));
-                        ctx.sp = stack_ptr.add(return_base + 1);
-                        return true;
+                        let key = (target_name.clone(), length.to_bits());
+                        let rt = &*ctx.rt;
+                        if let Some(template) = rt.bound_templates.get(&key) {
+                            let prototype = fn_obj.prototype_or(&rt.intrinsics);
+                            let bound_this = if count_usize >= 1 {
+                                std::ptr::read(stack_ptr.add(arg_start))
+                            } else {
+                                Value::Undefined
+                            };
+                            let bound_args = if bound_len == 0 {
+                                Vec::new()
+                            } else {
+                                let mut v = Vec::with_capacity(bound_len);
+                                for i in 0..bound_len {
+                                    v.push(std::ptr::read(stack_ptr.add(arg_start + 1 + i)));
+                                }
+                                v
+                            };
+                            let target_val = std::ptr::read(stack_ptr.add(return_base));
+                            let class =
+                                ObjectClass::Bound(Box::new(super::object::BoundFunction {
+                                    target: target_val,
+                                    this: bound_this,
+                                    arguments: bound_args,
+                                }));
+                            let made = heap.alloc_object_fast(JsObject::from_template(
+                                template, prototype, class,
+                            ));
+                            std::ptr::write(stack_ptr.add(return_base), Value::Object(made));
+                            ctx.sp = stack_ptr.add(return_base + 1);
+                            return true;
+                        }
                     }
                 }
             }
@@ -3762,6 +3952,100 @@ unsafe fn try_fast_leaf_string(
                     }
                 }
             }
+            super::strings::StringMethod::CharAt if count_usize <= 1 => {
+                if let Value::String(text) = &*stack_ptr.add(return_base) {
+                    let idx_opt = if count_usize == 0 {
+                        Some(0.0)
+                    } else {
+                        match &*stack_ptr.add(arg_start) {
+                            Value::Undefined => Some(0.0),
+                            Value::Number(n) => Some(fast_trunc(*n)),
+                            _ => None,
+                        }
+                    };
+                    if let Some(idx) = idx_opt {
+                        let ch_opt = if idx < 0.0 || idx >= text.len() as f64 {
+                            Some(JsStr::new_ascii(""))
+                        } else if idx == 0.0 && text.as_bytes()[0] < 0x80 {
+                            Some(JsStr::new_ascii(&text[..1]))
+                        } else if text.is_ascii_fast() {
+                            let i = idx as usize;
+                            Some(JsStr::new_ascii(&text[i..i + 1]))
+                        } else {
+                            None
+                        };
+                        if let Some(ch) = ch_opt {
+                            std::ptr::read(stack_ptr.add(return_base)).fast_drop();
+                            std::ptr::write(stack_ptr.add(return_base), Value::String(ch));
+                            ctx.sp = stack_ptr.add(return_base + 1);
+                            return true;
+                        }
+                    }
+                }
+            }
+            super::strings::StringMethod::Trim => {
+                if let Value::String(text) = &*stack_ptr.add(return_base)
+                    && text.is_ascii_fast()
+                {
+                    let bytes = text.as_bytes();
+                    let is_ws = |b: u8| b == b' ' || (0x09..=0x0d).contains(&b);
+                    let mut start = 0usize;
+                    while start < bytes.len() && is_ws(bytes[start]) {
+                        start += 1;
+                    }
+                    let mut end = bytes.len();
+                    while end > start && is_ws(bytes[end - 1]) {
+                        end -= 1;
+                    }
+                    if start == 0 && end == bytes.len() {
+                        for i in callee_at..sp_len {
+                            drop_slot_fast(stack_ptr.add(i));
+                        }
+                        ctx.sp = stack_ptr.add(return_base + 1);
+                        return true;
+                    }
+                    let trimmed = if start == end {
+                        JsStr::new_ascii("")
+                    } else {
+                        JsStr::new_ascii(&text[start..end])
+                    };
+                    for i in return_base..sp_len {
+                        drop_slot_fast(stack_ptr.add(i));
+                    }
+                    std::ptr::write(stack_ptr.add(return_base), Value::String(trimmed));
+                    ctx.sp = stack_ptr.add(return_base + 1);
+                    return true;
+                }
+            }
+            super::strings::StringMethod::ToUpperCase => {
+                if let Value::String(text) = &*stack_ptr.add(return_base)
+                    && text.is_ascii_fast()
+                {
+                    let bytes = text.as_bytes();
+                    if !bytes.iter().any(u8::is_ascii_lowercase) {
+                        for i in callee_at..sp_len {
+                            drop_slot_fast(stack_ptr.add(i));
+                        }
+                        ctx.sp = stack_ptr.add(return_base + 1);
+                        return true;
+                    } else if bytes.len() <= 256 {
+                        let mut buf = std::mem::MaybeUninit::<[u8; 256]>::uninit();
+                        let ptr = buf.as_mut_ptr() as *mut u8;
+                        for (i, &b) in bytes.iter().enumerate() {
+                            *ptr.add(i) = b.to_ascii_uppercase();
+                        }
+                        let upper = JsStr::new_ascii(std::str::from_utf8_unchecked(
+                            std::slice::from_raw_parts(ptr, bytes.len()),
+                        ));
+                        for i in return_base..sp_len {
+                            drop_slot_fast(stack_ptr.add(i));
+                        }
+                        std::ptr::write(stack_ptr.add(return_base), Value::String(upper));
+                        ctx.sp = stack_ptr.add(return_base + 1);
+                        return true;
+                    }
+                }
+            }
             super::strings::StringMethod::ToLowerCase => {
                 if let Value::String(text) = &*stack_ptr.add(return_base)
                     && text.is_ascii_fast()
@@ -3804,7 +4088,12 @@ unsafe fn try_fast_leaf_string(
                 {
                     let out = match sm {
                         super::strings::StringMethod::Includes => {
-                            Value::Bool(text.contains(needle.as_str()))
+                            let found = if needle.len() == 1 {
+                                text.as_bytes().contains(&needle.as_bytes()[0])
+                            } else {
+                                text.contains(needle.as_str())
+                            };
+                            Value::Bool(found)
                         }
                         super::strings::StringMethod::StartsWith => {
                             Value::Bool(text.starts_with(needle.as_str()))
@@ -3813,7 +4102,13 @@ unsafe fn try_fast_leaf_string(
                             Value::Bool(text.ends_with(needle.as_str()))
                         }
                         super::strings::StringMethod::IndexOf => {
-                            Value::Number(text.find(needle.as_str()).map_or(-1.0, |i| i as f64))
+                            let pos = if needle.len() == 1 {
+                                let b = needle.as_bytes()[0];
+                                text.as_bytes().iter().position(|&c| c == b)
+                            } else {
+                                text.find(needle.as_str())
+                            };
+                            Value::Number(pos.map_or(-1.0, |i| i as f64))
                         }
                         _ => unreachable!(),
                     };
@@ -3844,37 +4139,25 @@ unsafe fn try_fast_leaf_dom(
         ..
     } = call;
     unsafe {
-        if count_usize > 4 || !(*ctx.rt).custom_definitions.is_empty() || !member.is_leaf_hot() {
+        if count_usize > 4 || !(*ctx.rt).custom_definitions.is_empty() || !member.is_hot() {
             return false;
         }
         let stack_ptr = ctx.stack_ptr;
-        if !matches!(&*stack_ptr.add(return_base), Value::Element(_)) {
+        let this_ref = &*stack_ptr.add(return_base);
+        if !matches!(this_ref, Value::Element(_) | Value::Document) {
             return false;
         }
-        let mut args = [
-            Value::Undefined,
-            Value::Undefined,
-            Value::Undefined,
-            Value::Undefined,
-        ];
-        for (i, slot) in args.iter_mut().take(count_usize).enumerate() {
-            *slot = std::ptr::read(stack_ptr.add(arg_start + i));
+        let args_slice = std::slice::from_raw_parts(stack_ptr.add(arg_start), count_usize);
+        let Some(value) = (*ctx.rt).call_dom_leaf_hot(member, this_ref, args_slice) else {
+            return false;
+        };
+        for i in 0..count_usize {
+            drop_slot_fast(stack_ptr.add(arg_start + i));
         }
-        let this = std::ptr::read(stack_ptr.add(return_base));
-        let outcome = (*ctx.rt).call_dom_hot(member, &this, &args[..count_usize]);
-        for slot in &mut args[..count_usize] {
-            std::mem::replace(slot, Value::Undefined).fast_drop();
-        }
-        std::mem::forget(args);
-        this.fast_drop();
-        match outcome {
-            Ok(Some(value)) => {
-                std::ptr::write(stack_ptr.add(return_base), value);
-                ctx.sp = stack_ptr.add(return_base + 1);
-                true
-            }
-            _ => unreachable!("is_leaf_hot DOM members are infallible on Value::Element"),
-        }
+        drop_slot_fast(stack_ptr.add(return_base));
+        std::ptr::write(stack_ptr.add(return_base), value);
+        ctx.sp = stack_ptr.add(return_base + 1);
+        true
     }
 }
 
@@ -4020,6 +4303,7 @@ fn specialized_leaf_target(native: &Native, is_method: bool) -> Option<*const u8
         | Native::ObjectGetOwnPropertyNames
         | Native::ObjectKeys
         | Native::ObjectCreate
+        | Native::ObjectDefineProperty
         | Native::ObjectGetOwnPropertyDescriptor
         | Native::ObjectHasOwn
         | Native::ObjectGetPrototypeOf
@@ -4052,14 +4336,17 @@ fn specialized_leaf_target(native: &Native, is_method: bool) -> Option<*const u8
             SM::Slice
             | SM::Substring
             | SM::CharCodeAt
+            | SM::CharAt
+            | SM::Trim
             | SM::LocaleCompare
             | SM::ToLowerCase
+            | SM::ToUpperCase
             | SM::Includes
             | SM::StartsWith
             | SM::EndsWith
             | SM::IndexOf,
         ) if is_method => Some(leaf_call_string as *const () as *const u8),
-        Native::Dom(member) if is_method && member.is_leaf_hot() => {
+        Native::Dom(member) if is_method && member.is_hot() => {
             Some(leaf_call_dom as *const () as *const u8)
         }
         _ => None,
@@ -4108,6 +4395,7 @@ unsafe fn try_fast_leaf_native(
             | Native::ObjectGetOwnPropertyNames
             | Native::ObjectKeys
             | Native::ObjectCreate
+            | Native::ObjectDefineProperty
             | Native::ObjectGetOwnPropertyDescriptor
             | Native::ObjectHasOwn
             | Native::ObjectGetPrototypeOf
@@ -4366,6 +4654,52 @@ unsafe fn helper_call_slow(
     }
 }
 
+#[inline(always)]
+unsafe fn fill_scoped_params(
+    heap: &Heap,
+    code: &Code,
+    slots: &mut [Value],
+    arg_base: *mut Value,
+    count_usize: usize,
+) {
+    unsafe {
+        let param_count = code.param_slots.len();
+        let copy_count = count_usize.min(param_count);
+        if copy_count > 0 {
+            for (position, slot) in code.param_slots.iter().take(copy_count).enumerate() {
+                let arg_ptr = arg_base.add(position);
+                if let Some(slot) = slot {
+                    // slots were freshly filled with Copy Value::Undefined, so overwrite directly
+                    let arg = std::ptr::read(arg_ptr);
+                    std::ptr::write(slots.as_mut_ptr().add(*slot as usize), arg);
+                } else {
+                    drop_slot_fast(arg_ptr);
+                }
+            }
+        }
+        if let Some(rest_slot) = code.rest_slot {
+            let rest_vec = if count_usize > param_count {
+                let rem = count_usize - param_count;
+                let mut v = Vec::with_capacity(rem);
+                std::ptr::copy_nonoverlapping(arg_base.add(param_count), v.as_mut_ptr(), rem);
+                v.set_len(rem);
+                v
+            } else {
+                Vec::new()
+            };
+            let rest_arr = heap.alloc_array_fast(ArrayData::from(rest_vec));
+            std::ptr::write(
+                slots.as_mut_ptr().add(rest_slot as usize),
+                Value::Array(rest_arr),
+            );
+        } else if count_usize > copy_count {
+            for i in copy_count..count_usize {
+                drop_slot_fast(arg_base.add(i));
+            }
+        }
+    }
+}
+
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 unsafe fn helper_call_scoped(
@@ -4390,24 +4724,13 @@ unsafe fn helper_call_scoped(
         let max_pushes = code.max_pushes as usize;
         let max_scope_depth = code.max_scope_depth;
         let initial_stack = if code.simple_params {
-            if count_usize > 0 {
-                let stack_ptr = ctx.stack_ptr;
-                let param_count = code.param_slots.len();
-                let copy_count = count_usize.min(param_count);
-                for (position, slot) in code.param_slots.iter().take(copy_count).enumerate() {
-                    let arg_ptr = stack_ptr.add(arg_start + position);
-                    if let Some(slot) = slot {
-                        // slots were freshly filled with Copy Value::Undefined, so overwrite directly
-                        let arg = std::ptr::read(arg_ptr);
-                        std::ptr::write(slots.as_mut_ptr().add(*slot as usize), arg);
-                    } else {
-                        drop_slot_fast(arg_ptr);
-                    }
-                }
-                for i in (arg_start + copy_count)..(arg_start + count_usize) {
-                    drop_slot_fast(stack_ptr.add(i));
-                }
-            }
+            fill_scoped_params(
+                heap,
+                &code,
+                &mut slots,
+                ctx.stack_ptr.add(arg_start),
+                count_usize,
+            );
             let cap_slots =
                 (ctx.stack_end as usize - ctx.stack_ptr as usize) / std::mem::size_of::<Value>();
             if arg_start + max_pushes > cap_slots {
@@ -4971,21 +5294,13 @@ unsafe fn push_scoped_fast_frame_rust(
         let stack_ptr = ctx.stack_ptr;
         let code = &closure.code;
         let mut slots = heap.alloc_scope_slots(code.layout.names.len(), false);
-        if count_usize > 0 {
-            let copy_count = count_usize.min(code.param_slots.len());
-            for (position, slot) in code.param_slots.iter().take(copy_count).enumerate() {
-                let arg_ptr = stack_ptr.add(arg_start + position);
-                if let Some(slot) = slot {
-                    let arg = std::ptr::read(arg_ptr);
-                    std::ptr::write(slots.as_mut_ptr().add(*slot as usize), arg);
-                } else {
-                    drop_slot_fast(arg_ptr);
-                }
-            }
-            for i in (arg_start + copy_count)..(arg_start + count_usize) {
-                drop_slot_fast(stack_ptr.add(i));
-            }
-        }
+        fill_scoped_params(
+            heap,
+            code,
+            &mut slots,
+            stack_ptr.add(arg_start),
+            count_usize,
+        );
         let slot_ptr = slots.as_mut_ptr();
         let slot_len = slots.len();
         let scope = heap.alloc_scope_fast(Scope {
@@ -6073,21 +6388,7 @@ unsafe fn try_tail_call_scoped_js(
             Value::Window
         };
         let mut slots = heap.alloc_scope_slots(code.layout.names.len(), false);
-        if count_usize > 0 {
-            let copy_count = count_usize.min(code.param_slots.len());
-            for (position, slot) in code.param_slots.iter().take(copy_count).enumerate() {
-                let arg_ptr = arg_start_ptr.add(position);
-                if let Some(slot) = slot {
-                    let arg = std::ptr::read(arg_ptr);
-                    std::ptr::write(slots.as_mut_ptr().add(*slot as usize), arg);
-                } else {
-                    drop_slot_fast(arg_ptr);
-                }
-            }
-            for i in copy_count..count_usize {
-                drop_slot_fast(arg_start_ptr.add(i));
-            }
-        }
+        fill_scoped_params(heap, code, &mut slots, arg_start_ptr, count_usize);
         let slot_ptr = slots.as_mut_ptr();
         let slot_len = slots.len();
         let scope = heap.alloc_scope_fast(Scope {
@@ -6629,22 +6930,13 @@ extern "sysv64" fn helper_tail_call(
                 let max_pushes = code.max_pushes as usize;
                 let max_scope_depth = code.max_scope_depth;
                 let initial_stack = if code.simple_params {
-                    if count_usize > 0 {
-                        let copy_count = count_usize.min(code.param_slots.len());
-                        for (position, slot) in code.param_slots.iter().take(copy_count).enumerate()
-                        {
-                            let arg_ptr = stack_ptr.add(arg_start + position);
-                            if let Some(slot) = slot {
-                                let arg = std::ptr::read(arg_ptr);
-                                std::ptr::write(slots.as_mut_ptr().add(*slot as usize), arg);
-                            } else {
-                                drop_slot_fast(arg_ptr);
-                            }
-                        }
-                        for i in (arg_start + copy_count)..(arg_start + count_usize) {
-                            drop_slot_fast(stack_ptr.add(i));
-                        }
-                    }
+                    fill_scoped_params(
+                        heap,
+                        &code,
+                        &mut slots,
+                        stack_ptr.add(arg_start),
+                        count_usize,
+                    );
                     std::ptr::write(stack_ptr.add(saved_return_base), callee_val);
                     let cap_slots = (ctx.stack_end as usize - ctx.stack_ptr as usize)
                         / std::mem::size_of::<Value>();
@@ -9927,6 +10219,21 @@ impl<'a> Compiler<'a> {
                 self.asm.mov_rr(RDX, R_SP);
                 self.asm.call_abs(helper_array_push as *const () as usize);
             }
+            Op::ArraySpread(_) | Op::ArgumentSpread(_) => {
+                let slow = self.defer_step_op(op_pc, false, next_label);
+                self.asm.cmp_m8_imm(R_SP, -VAL_SIZE, VALUE_TAG_ARRAY);
+                self.asm.jcc(CC_NE, slow);
+                self.asm.mov_rr(RDI, R_RT);
+                self.asm.mov_rr(RSI, R_HEAP);
+                self.asm.lea_mem(RDX, R_SP, -2 * VAL_SIZE);
+                self.asm.lea_mem(RCX, R_SP, -VAL_SIZE);
+                self.asm
+                    .call_abs(helper_array_spread_leaf as *const () as usize);
+                self.asm.test_r32(RAX, RAX);
+                self.asm.jcc(CC_E, slow);
+                // src is Copy Value::Array on fast path
+                self.asm.sub_ri(R_SP, VAL_SIZE);
+            }
             Op::DefineField(name) => {
                 self.asm.sub_ri(R_SP, VAL_SIZE);
                 self.asm.mov_rr(RDI, R_HEAP);
@@ -9935,6 +10242,42 @@ impl<'a> Compiler<'a> {
                 self.asm.lea_mem(RCX, R_SP, -VAL_SIZE);
                 self.asm.mov_rr(R8, R_SP);
                 self.asm.call_abs(helper_define_field as *const () as usize);
+            }
+            Op::DefineAccessor {
+                getter,
+                computed: false,
+                name,
+            } => {
+                let slow = self.defer_step_op(op_pc, false, next_label);
+                self.asm.mov_rr(RDI, R_HEAP);
+                self.asm.mov_ri64(RSI, code_ptr);
+                self.asm.mov_ri32(RDX, name);
+                self.asm.mov_ri32(RCX, u32::from(getter));
+                self.asm.lea_mem(R8, R_SP, -2 * VAL_SIZE);
+                self.asm.lea_mem(R9, R_SP, -VAL_SIZE);
+                self.asm
+                    .call_abs(helper_define_accessor_leaf as *const () as usize);
+                self.asm.test_r32(RAX, RAX);
+                self.asm.jcc(CC_E, slow);
+                // function is Copy Value::Object on fast path
+                self.asm.sub_ri(R_SP, VAL_SIZE);
+            }
+            Op::DefineLiteralMethod {
+                computed: false,
+                name,
+            } => {
+                let slow = self.defer_step_op(op_pc, false, next_label);
+                self.asm.mov_rr(RDI, R_HEAP);
+                self.asm.mov_ri64(RSI, code_ptr);
+                self.asm.mov_ri32(RDX, name);
+                self.asm.lea_mem(RCX, R_SP, -2 * VAL_SIZE);
+                self.asm.lea_mem(R8, R_SP, -VAL_SIZE);
+                self.asm
+                    .call_abs(helper_define_literal_method_leaf as *const () as usize);
+                self.asm.test_r32(RAX, RAX);
+                self.asm.jcc(CC_E, slow);
+                // function is Copy Value::Object on fast path
+                self.asm.sub_ri(R_SP, VAL_SIZE);
             }
             Op::Closure(index) => {
                 self.asm.mov_rr(RDI, R_CTX);
@@ -10485,9 +10828,10 @@ impl<'a> Compiler<'a> {
                     self.asm.jcc(CC_E, slow);
                     self.asm.sub_ri(RAX, 1);
                     self.asm.mov_m8_r(RSP, SCRATCH_TMP, RAX);
+                    self.asm.movzx_r_m8(RAX, R_SP, -VAL_SIZE);
+                    self.emit_drop_value(R_SP, -VAL_SIZE);
                     self.asm.movzx_r_m8(RAX, R_SP, -2 * VAL_SIZE);
                     self.emit_drop_value(R_SP, -2 * VAL_SIZE);
-                    // right is Copy Value::Object on fast path
                     self.asm.sub_ri(R_SP, VAL_SIZE);
                     self.asm.mov_m8_imm(R_SP, -VAL_SIZE, VALUE_TAG_BOOL);
                     self.asm.movzx_r_m8(RAX, RSP, SCRATCH_TMP);
@@ -13683,5 +14027,244 @@ mod tests {
         // fin_sum: sum_{i=0..30}(i+1) - 16 = 449
         // iter_sum: sum_{i=0..34}(4*i+2) + 8 = 2320
         assert_eq!(out, "126020|3280|30|449|1|2320|29|60");
+    }
+
+    #[test]
+    fn jit_wave13_fast_params_rest_leaves_regex_and_dom() {
+        // verify compiler classification for rest params, safe non-const defaults, and uses_home
+        let cls_src = r#"
+            var outerVal = 5;
+            function fastRest(a, ...rest) { return a + rest.length; }
+            function safeDef(a, b = outerVal + a) { return a + b; }
+            function badShadow(a = outerVal) { var outerVal = 99; return a + outerVal; }
+            function badTdz(a = b, b = 1) { return a + b; }
+            function badClosure(a = () => 1) { return a(); }
+            const lit = { m() { return 1; }, get g() { return 2; }, s() { return super.x; } };
+        "#;
+        let parsed = super::super::parser::parse_script(cls_src).expect("parse cls");
+        let compiled = super::super::compiler::Compiler::new(cls_src)
+            .compile_script(&parsed)
+            .expect("compile cls");
+        let by_name = |name: &str| {
+            compiled
+                .children
+                .iter()
+                .find(|c| c.name.as_str() == name)
+                .unwrap_or_else(|| panic!("missing compiled fn {name}"))
+        };
+        let fast_rest = by_name("fastRest");
+        assert_eq!(fast_rest.fast_call, 2);
+        assert_eq!(fast_rest.rest_slot, Some(1));
+        assert_eq!(by_name("safeDef").fast_call, 1);
+        assert_eq!(by_name("badShadow").fast_call, 3);
+        assert_eq!(by_name("badTdz").fast_call, 3);
+        assert_eq!(by_name("badClosure").fast_call, 3);
+        assert!(!by_name("m").uses_home);
+        assert!(!by_name("get g").uses_home);
+        assert!(by_name("s").uses_home);
+
+        let out = run_js(
+            r##"
+            "use strict";
+            let outerBase = 10;
+            function restAcc(a, b = outerBase + a, ...rest) {
+                let s = a + b;
+                for (let i = 0; i < rest.length; i++) s += rest[i];
+                return s;
+            }
+            function tailToRest(a, b, c) {
+                return restAcc(a, b, c, c + 1);
+            }
+            const boundRest = restAcc.bind(null, 5);
+            function captureRest(...xs) {
+                return () => xs.length + (xs[0] ?? 0);
+            }
+            let restSum = 0;
+            for (let i = 0; i < 35; i++) {
+                restSum += restAcc(i) + restAcc(i, 1) + restAcc(i, 2, 3, 4);
+                restSum += tailToRest(i, 1, 2) + boundRest(undefined, 1);
+                restSum += captureRest(i, i + 1)();
+            }
+
+            // slow-path parameter scope isolation checks
+            var shadowed = 7;
+            function checkShadow(a = shadowed) {
+                var shadowed = 100;
+                return a * 1000 + shadowed;
+            }
+            function checkTdz(a = b, b = 1) { return a + b; }
+            let tdzCaught = "";
+            try { checkTdz(); } catch (e) { tdzCaught = e.name; }
+            const shadowRes = checkShadow();
+
+            // symbol in, element in, symbol index get/set, proxy fallback
+            const symOwn = Symbol("own");
+            const symProto = Symbol("proto");
+            const symMiss = Symbol("miss");
+            const proto = { [symProto]: 40 };
+            const bag = Object.create(proto);
+            bag[symOwn] = 1;
+            const outEl = document.getElementById("out");
+            outEl.expandoTag = 5;
+            let proxyHas = 0;
+            const px = new Proxy(bag, {
+                has(t, k) {
+                    proxyHas++;
+                    return Reflect.has(t, k);
+                },
+            });
+            let symSum = 0;
+            for (let i = 0; i < 35; i++) {
+                bag[symOwn] = i;
+                symSum += bag[symOwn] + bag[symProto];
+                if (symOwn in bag) symSum += 1;
+                if (symProto in bag) symSum += 2;
+                if (!(symMiss in bag)) symSum += 4;
+                if ("expandoTag" in outEl) symSum += 8;
+                if (symOwn in px) symSum += 16;
+            }
+
+            // define property leaf and fallbacks
+            let defSum = 0;
+            let defErrs = 0;
+            for (let i = 0; i < 35; i++) {
+                const o = {};
+                Object.defineProperty(o, "a", { value: i, writable: true, configurable: true });
+                Object.defineProperty(o, "a", { get() { return i * 2; }, configurable: true });
+                defSum += o.a;
+                Object.defineProperty(o, "a", { value: i + 3, writable: false, configurable: false });
+                defSum += o.a;
+                if (i === 34) {
+                    try { Object.defineProperty(o, "a", { value: 999 }); } catch (e) { if (e instanceof TypeError) defErrs++; }
+                    try { Object.defineProperty(o, "b", { value: 1, get() {} }); } catch (e) { if (e instanceof TypeError) defErrs++; }
+                    const getterDesc = {};
+                    Object.defineProperty(getterDesc, "value", { get() { return 77; } });
+                    Object.defineProperty(o, "c", getterDesc);
+                    defSum += o.c;
+                }
+            }
+
+            // literal accessors, methods, names, super home, and spread leaves
+            const superProto = { base: 50 };
+            let litSum = 0;
+            let litNames = "";
+            for (let i = 0; i < 35; i++) {
+                const o = {
+                    _v: i,
+                    get v() { return this._v; },
+                    set v(x) { this._v = x * 2; },
+                    bump(n) { return this._v + n; },
+                    fromSuper() { return super.base + this._v; },
+                };
+                Object.setPrototypeOf(o, superProto);
+                o.v = i + 1;
+                litSum += o.v + o.bump(3) + o.fromSuper();
+                if (i === 34) {
+                    const d = Object.getOwnPropertyDescriptor(o, "v");
+                    litNames = [d.get.name, d.set.name, o.bump.name].join(",");
+                }
+            }
+            function spreadTake(a, b, c, d) { return (a ?? 0) + (b ?? 0) + (c ?? 0) + (d ?? 0); }
+            let spreadSum = 0;
+            for (let i = 0; i < 35; i++) {
+                const src = i === 34 ? [1, , 3] : [i, i + 1];
+                const joined = [0, ...src, 2];
+                spreadSum += joined.length + (joined[2] ?? 0) + spreadTake(...src, 1, 2);
+            }
+            const customArr = [1, 2];
+            customArr[Symbol.iterator] = function* () { yield 10; yield 20; };
+            const customSpread = [...customArr].join(",");
+
+            // string trim/toUpperCase/charAt/indexOf/includes + ascii regexp replace
+            const rxGlobal = /[a-z]+/g;
+            const rxUni = /[0-9]+/gu;
+            const rxCap = /([a-z]+)-(\d+)/g;
+            let strScore = 0;
+            for (let i = 0; i < 35; i++) {
+                const s = "  ab-12 cd-34  ";
+                if (s.trim() === "ab-12 cd-34") strScore += 1;
+                if ("hello!".toUpperCase() === "HELLO!") strScore += 1;
+                if ("cafe\u00e9".toUpperCase() === "CAFE\u00c9") strScore += 1;
+                if ("abcd".charAt(2) === "c" && "abcd".charAt(9) === "") strScore += 1;
+                if ("abcde".indexOf("d") === 3 && "abcde".includes("c", 2)) strScore += 1;
+                rxGlobal.lastIndex = 5;
+                if ("a1b2".replace(rxGlobal, "X") === "X1X2" && rxGlobal.lastIndex === 0) strScore += 1;
+                if ("a12b34".replace(rxUni, "#") === "a#b#") strScore += 1;
+                if ("ab-12 cd-34".replace(rxCap, "$2:$1") === "12:ab 34:cd") strScore += 1;
+            }
+
+            // leaf_call_dom: cloneNode, importNode, appendChild, insertBefore, removeChild + fallbacks
+            const host = document.createElement("div");
+            const tpl = document.createElement("span");
+            tpl.setAttribute("data-k", "v");
+            tpl.appendChild(document.createTextNode("hi"));
+            let domScore = 0;
+            for (let i = 0; i < 35; i++) {
+                const a = tpl.cloneNode(true);
+                const b = document.importNode(tpl, false);
+                host.appendChild(a);
+                host.insertBefore(b, a);
+                if (host.childNodes.length === 2 && host.firstChild === b && a.firstChild.data === "hi") {
+                    domScore += 1;
+                }
+                host.removeChild(b);
+                host.removeChild(a);
+            }
+            let hierErr = "";
+            try { host.appendChild(host); } catch (e) { hierErr = e.name; }
+            globalThis.__scriptRan = 0;
+            const sc = document.createElement("script");
+            sc.textContent = "globalThis.__scriptRan = 42;";
+            document.body.appendChild(sc);
+
+            outEl.textContent = [
+                restSum,
+                shadowRes,
+                tdzCaught,
+                proxyHas,
+                symSum,
+                defSum,
+                defErrs,
+                litSum,
+                litNames,
+                spreadSum,
+                customSpread,
+                strScore,
+                domScore,
+                hierErr,
+                globalThis.__scriptRan,
+            ].join("|");
+            "##,
+        )
+        .expect("wave 13 jit optimizations");
+
+        let mut rest_sum = 0i64;
+        let mut sym_sum = 0i64;
+        let mut def_sum = 77i64;
+        let mut lit_sum = 0i64;
+        let mut spread_sum = 0i64;
+        for i in 0..35i64 {
+            // restAcc(i)=2i+10, restAcc(i,1)=i+1, restAcc(i,2,3,4)=i+9
+            // tailToRest(i,1,2)=i+1+2+3=i+6, boundRest(undefined,1)=5+15+1=21
+            // captureRest(i,i+1)()=2+i
+            rest_sum += (2 * i + 10) + (i + 1) + (i + 9) + (i + 6) + 21 + (2 + i);
+            sym_sum += i + 40 + 1 + 2 + 4 + 8 + 16;
+            def_sum += (i * 2) + (i + 3);
+            let v = (i + 1) * 2;
+            lit_sum += v + (v + 3) + (50 + v);
+            if i == 34 {
+                // joined=[0,1,undefined,3,2] len=5, joined[2]??0=0, spreadTake(1,undefined,3,1)=5
+                spread_sum += 5 + 5;
+            } else {
+                // joined=[0,i,i+1,2] len=4, joined[2]=i+1, spreadTake(i,i+1,1,2)=2i+4
+                spread_sum += 4 + (i + 1) + (2 * i + 4);
+            }
+        }
+        assert_eq!(
+            out,
+            format!(
+                "{rest_sum}|7100|ReferenceError|35|{sym_sum}|{def_sum}|2|{lit_sum}|get v,set v,bump|{spread_sum}|10,20|280|35|HierarchyRequestError|42"
+            )
+        );
     }
 }

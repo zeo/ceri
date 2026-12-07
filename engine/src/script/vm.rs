@@ -1074,6 +1074,20 @@ impl ScriptRuntime {
                     old.fast_drop();
                 }
             }
+            if let Some(rest_slot) = code.rest_slot {
+                let start = code.param_slots.len();
+                let rest = if args.len() > start {
+                    args[start..].to_vec()
+                } else {
+                    Vec::new()
+                };
+                let rest_arr = heap.alloc_array_fast(ArrayData::from(rest));
+                let old = std::mem::replace(
+                    unsafe { slots.get_unchecked_mut(rest_slot as usize) },
+                    Value::Array(rest_arr),
+                );
+                old.fast_drop();
+            }
             let scope = heap.alloc_scope_fast(Scope {
                 slots,
                 parent: closure.scope.clone(),
@@ -1264,14 +1278,18 @@ impl ScriptRuntime {
         if let Value::Object(object) = &callee {
             enum CallKind {
                 Function(Rc<Closure>),
-                Bound(Box<super::object::BoundFunction>),
+                Bound(Value, Value, Vec<Value>),
                 Native(Rc<Native>),
                 Proxy(Rc<super::reflect::ProxyData>),
                 NotCallable,
             }
             let kind = match &object.borrow().class {
                 ObjectClass::Function(closure) => CallKind::Function(closure.clone()),
-                ObjectClass::Bound(bound) => CallKind::Bound(bound.clone()),
+                ObjectClass::Bound(bound) => CallKind::Bound(
+                    bound.target.clone(),
+                    bound.this.clone(),
+                    bound.arguments.clone(),
+                ),
                 ObjectClass::Native(native) => CallKind::Native(native.clone()),
                 ObjectClass::Proxy(proxy) => CallKind::Proxy(proxy.clone()),
                 _ => CallKind::NotCallable,
@@ -1355,13 +1373,7 @@ impl ScriptRuntime {
                     );
                     return Ok(Prepared::Frame(frame));
                 }
-                CallKind::Bound(bound) => {
-                    let super::object::BoundFunction {
-                        target,
-                        this,
-                        arguments: bound,
-                    } = *bound;
-                    let mut all = bound;
+                CallKind::Bound(target, this, mut all) => {
                     all.extend(arguments);
                     return self.prepare_call(target, this, all, None);
                 }
@@ -1749,34 +1761,13 @@ impl ScriptRuntime {
         setter: Option<Value>,
         enumerable: bool,
     ) -> Result<(), ScriptError> {
-        let mut obj = object.borrow_mut();
-        let (mut get, mut set) = if let Some(existing) = obj.property(key) {
-            if !existing.configurable {
-                drop(obj);
-                return Err(self.type_error(format!("Cannot redefine property: {key}")));
-            }
-            match existing.slot {
-                Slot::Accessor(accessors) => (accessors.get.clone(), accessors.set.clone()),
-                Slot::Data(_) => (None, None),
-            }
-        } else {
-            (None, None)
-        };
-        if getter.is_some() {
-            get = getter;
+        let ok = object
+            .borrow_mut()
+            .merge_accessor_fast(key, getter, setter, enumerable)
+            .is_ok();
+        if !ok {
+            return Err(self.type_error(format!("Cannot redefine property: {key}")));
         }
-        if setter.is_some() {
-            set = setter;
-        }
-        obj.define_key(
-            key,
-            Property {
-                slot: Slot::accessor(get, set),
-                enumerable,
-                writable: false,
-                configurable: true,
-            },
-        );
         Ok(())
     }
 
@@ -1850,6 +1841,19 @@ impl ScriptRuntime {
                         None => Value::Undefined,
                     };
                 }
+            }
+            if let Some(rest_slot) = code.rest_slot {
+                let start = code.param_slots.len();
+                let rest = if args.len() > start {
+                    if moves {
+                        args.split_off(start)
+                    } else {
+                        args[start..].to_vec()
+                    }
+                } else {
+                    Vec::new()
+                };
+                scope.slots[rest_slot as usize] = Self::new_array(rest);
             }
         } else {
             {
@@ -2777,6 +2781,20 @@ impl ScriptRuntime {
                     old.fast_drop();
                 }
             }
+            if let Some(rest_slot) = code.rest_slot {
+                let start = code.param_slots.len();
+                let rest = if count > start {
+                    self.vm_stack.split_off(arg_start + start)
+                } else {
+                    Vec::new()
+                };
+                let rest_arr = heap.alloc_array_fast(ArrayData::from(rest));
+                let old = std::mem::replace(
+                    unsafe { slots.get_unchecked_mut(rest_slot as usize) },
+                    Value::Array(rest_arr),
+                );
+                old.fast_drop();
+            }
             truncate_stack(&mut self.vm_stack, arg_start);
             reserve_headroom(&mut self.vm_stack, code.max_pushes as usize);
         } else {
@@ -3549,7 +3567,7 @@ impl ScriptRuntime {
                 }
                 Some(value.clone())
             }
-            (Value::Object(obj), Value::String(key)) => {
+            (Value::Object(obj), Value::String(key) | Value::Symbol(key)) => {
                 let data = unsafe { heap.object_ref(obj)? };
                 data.own_data_or_missing(heap, key)
             }
@@ -3609,7 +3627,7 @@ impl ScriptRuntime {
                 }
                 Err(value)
             }
-            (Value::Object(obj), Value::String(key)) => {
+            (Value::Object(obj), Value::String(key) | Value::Symbol(key)) => {
                 let Some(data) = (unsafe { heap.object_mut(obj) }) else {
                     return Err(value);
                 };
@@ -5976,7 +5994,7 @@ impl ScriptRuntime {
             frame.mark_scopes_escaped();
             frame.scope.clone()
         };
-        let home = if child.kind == FunctionKind::Arrow {
+        let home = if child.kind == FunctionKind::Arrow && child.uses_home {
             frame.closure.as_ref().and_then(|closure| closure.home())
         } else {
             None
@@ -6469,7 +6487,7 @@ impl ScriptRuntime {
                 }
                 Err(value)
             }
-            (Value::Object(obj), Value::String(key)) => {
+            (Value::Object(obj), Value::String(key) | Value::Symbol(key)) => {
                 let Some(data) = (unsafe { heap.object_mut(obj) }) else {
                     return Err(value);
                 };
@@ -6519,15 +6537,15 @@ impl ScriptRuntime {
             })
             .clone();
         let count = shape.len();
-        let mut slots = Vec::with_capacity(count);
-        for i in 0..count {
-            slots.push(Slot::Data(unsafe { std::ptr::read(src.add(i)) }));
-        }
-        let object = heap.alloc_object_fast(JsObject::from_shape(
-            shape,
-            slots,
-            Some(self.intrinsics.object_prototype.clone()),
-        ));
+        let object = heap.alloc_object_fast(unsafe {
+            JsObject::from_shape_raw_values(
+                heap,
+                shape,
+                src,
+                count,
+                Some(self.intrinsics.object_prototype.clone()),
+            )
+        });
         Value::Object(object)
     }
 
@@ -6692,7 +6710,7 @@ impl ScriptRuntime {
             frame.mark_scopes_escaped();
             frame.scope.clone()
         };
-        let home = if child.kind == FunctionKind::Arrow {
+        let home = if child.kind == FunctionKind::Arrow && child.uses_home {
             frame.closure.as_ref().and_then(|closure| closure.home())
         } else {
             None
@@ -7851,7 +7869,7 @@ impl ScriptRuntime {
                     frame.mark_scopes_escaped();
                     frame.scope.clone()
                 };
-                let home = if child.kind == FunctionKind::Arrow {
+                let home = if child.kind == FunctionKind::Arrow && child.uses_home {
                     frame.closure.as_ref().and_then(|closure| closure.home())
                 } else {
                     None
@@ -9273,7 +9291,7 @@ impl ScriptRuntime {
                     .map(|extra| extra.arguments.clone())
                     .unwrap_or_default();
                 let code = self.frames[top].code.clone();
-                let is_mapped = !code.strict && code.simple_params;
+                let is_mapped = !code.strict && code.simple_params && code.rest_slot.is_none();
                 let callee = is_mapped.then(|| self.frames[top].function_value(&self.vm_stack));
                 let scope = Self::scope_at(&self.frames[top], 0);
                 let mapped = if is_mapped && !code.param_slots.is_empty() && !arguments.is_empty() {
@@ -9404,20 +9422,31 @@ impl ScriptRuntime {
                 name,
             } => {
                 let function = self.pop();
-                let key = if computed {
-                    self.pop().property_key()
+                let owned_str;
+                let static_name;
+                let key: &str = if computed {
+                    owned_str = self.pop().property_key();
+                    &owned_str
                 } else {
-                    self.frames[top].code.names[name as usize].to_string()
+                    static_name = self.frames[top].code.names[name as usize].clone();
+                    &static_name
                 };
                 let Some(Value::Object(object)) = self.vm_stack.last().cloned() else {
                     return Err(runtime_error("accessor target is not an object"));
                 };
                 Self::set_home(&function, &object);
-                Self::set_function_name(&function, &key, Some(if getter { "get" } else { "set" }));
+                if computed || super::object::is_symbol_key(key) || key.starts_with(PRIVATE_PREFIX)
+                {
+                    Self::set_function_name(
+                        &function,
+                        key,
+                        Some(if getter { "get" } else { "set" }),
+                    );
+                }
                 if getter {
-                    self.merge_accessor(&object, &key, Some(function), None, true)?;
+                    self.merge_accessor(&object, key, Some(function), None, true)?;
                 } else {
-                    self.merge_accessor(&object, &key, None, Some(function), true)?;
+                    self.merge_accessor(&object, key, None, Some(function), true)?;
                 }
             }
             Op::ObjectSpread => {
@@ -9720,6 +9749,7 @@ impl ScriptRuntime {
                 // arrows and nested methods keep the home object of where they were made
                 if let Some(closure) = Self::closure_of(&function) {
                     if code.kind == FunctionKind::Arrow
+                        && code.uses_home
                         && let Some(home) = home
                     {
                         closure.set_home_object(home);
@@ -9771,17 +9801,24 @@ impl ScriptRuntime {
             }
             Op::DefineLiteralMethod { computed, name } => {
                 let function = self.pop();
-                let key = if computed {
-                    self.pop().property_key()
+                let owned_key;
+                let key: &str = if computed {
+                    owned_key = self.pop().property_key();
+                    &owned_key
                 } else {
-                    self.frames[top].code.names[name as usize].to_string()
+                    &self.frames[top].code.names[name as usize]
                 };
                 let Some(Value::Object(object)) = self.vm_stack.last().cloned() else {
                     return Err(runtime_error("method target is not an object"));
                 };
                 Self::set_home(&function, &object);
-                Self::set_function_name(&function, &key, None);
-                object.borrow_mut().define(key, Property::data(function));
+                if computed || super::object::is_symbol_key(key) || key.starts_with(PRIVATE_PREFIX)
+                {
+                    Self::set_function_name(&function, key, None);
+                }
+                object
+                    .borrow_mut()
+                    .define_key(key, Property::data(function));
             }
             Op::AddField {
                 is_static,
@@ -10710,7 +10747,9 @@ impl ScriptRuntime {
     }
 
     fn set_home(function: &Value, home: &ObjectHandle) {
-        if let Some(closure) = Self::closure_of(function) {
+        if let Some(closure) = Self::closure_of(function)
+            && closure.code.uses_home
+        {
             closure.set_home_object(home.clone());
         }
     }
@@ -10872,7 +10911,9 @@ impl ScriptRuntime {
                 configurable: false,
             },
         );
-        if let Some(closure) = Self::closure_of(&constructor) {
+        if let Some(closure) = Self::closure_of(&constructor)
+            && closure.code.uses_home
+        {
             closure.set_home_object(prototype.clone());
         }
         Ok((constructor, Value::Object(prototype)))

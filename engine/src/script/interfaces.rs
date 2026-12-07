@@ -1282,6 +1282,133 @@ impl ScriptRuntime {
         result
     }
 
+    // infallible, non-reentrant leaf path for hot DOM calls used directly by JIT leaf_call_dom;
+    // returns None without mutating state whenever validation or JS reentrancy may be needed
+    pub(super) fn call_dom_leaf_hot(
+        &mut self,
+        member: DomMember,
+        this: &Value,
+        arguments: &[Value],
+    ) -> Option<Value> {
+        if member.is_leaf_hot() {
+            if !matches!(this, Value::Element(_)) {
+                return None;
+            }
+            return match self.call_dom_hot(member, this, arguments) {
+                Ok(Some(value)) => Some(value),
+                _ => unreachable!("is_leaf_hot DOM members are infallible on Value::Element"),
+            };
+        }
+        let name = member.name();
+        match (this, name, member.access) {
+            (Value::Element(handle), "cloneNode", Access::Call) => {
+                let deep = arguments.first().is_some_and(Value::truthy);
+                let copy = self.document.borrow_mut().clone_node(handle.id, deep)?;
+                self.load_images_in(copy);
+                Some(self.node_value(copy))
+            }
+            (Value::Document, "importNode", Access::Call) => {
+                let Some(Value::Element(handle)) = arguments.first().map(Value::resolve) else {
+                    return None;
+                };
+                if self.document.borrow().shadow_host(handle.id).is_some() {
+                    return None;
+                }
+                let deep = arguments.get(1).is_some_and(Value::truthy);
+                let copy = self.document.borrow_mut().clone_node(handle.id, deep)?;
+                self.load_images_in(copy);
+                Some(self.node_value(copy))
+            }
+            (Value::Element(parent), "removeChild", Access::Call) => {
+                if self.composition.is_some() || self.focused_element.is_some() {
+                    return None;
+                }
+                let Some(Value::Element(child)) = arguments.first().map(Value::resolve) else {
+                    return None;
+                };
+                if self.document.borrow().parent(child.id) != Some(parent.id) {
+                    return None;
+                }
+                if self.document.borrow_mut().remove(child.id).is_some() {
+                    self.refresh_select_state_after_remove(parent.id);
+                }
+                Some(self.node_value(child.id))
+            }
+            (Value::Element(parent), "appendChild" | "insertBefore", Access::Call) => {
+                let Some(Value::Element(child)) = arguments.first().map(Value::resolve) else {
+                    return None;
+                };
+                let reference = if name == "appendChild" {
+                    None
+                } else {
+                    match arguments.get(1).map(Value::resolve) {
+                        None | Some(Value::Null) | Some(Value::Undefined) => None,
+                        Some(Value::Element(r)) => Some(r.id),
+                        Some(_) => return None,
+                    }
+                };
+                let (old_parent, has_select, parent_in_select) = {
+                    let doc = self.document.borrow();
+                    if doc
+                        .validate_insertion(parent.id, child.id, reference)
+                        .is_err()
+                    {
+                        return None;
+                    }
+                    let old_parent = doc.parent(child.id);
+                    let connected = doc.is_connected(parent.id);
+                    let mut found_select = false;
+                    if let Some(el) = doc.element(child.id) {
+                        if connected && el.name == "script" {
+                            return None;
+                        }
+                        if el.name == "select" {
+                            found_select = true;
+                        }
+                    }
+                    let kids = doc.children(child.id);
+                    if !kids.is_empty() && (connected || (old_parent.is_none() && !found_select)) {
+                        let mut stack = Vec::from(kids);
+                        while let Some(cand) = stack.pop() {
+                            if let Some(el) = doc.element(cand) {
+                                if connected && el.name == "script" {
+                                    return None;
+                                }
+                                if el.name == "select" {
+                                    found_select = true;
+                                }
+                            }
+                            let sub = doc.children(cand);
+                            if !sub.is_empty() {
+                                stack.extend_from_slice(sub);
+                            }
+                        }
+                    }
+                    let in_select = old_parent.is_none()
+                        && (doc.element(parent.id).is_some_and(|el| el.name == "select")
+                            || doc.select_ancestor(parent.id).is_some());
+                    (old_parent, found_select, in_select)
+                };
+                let inserted = self
+                    .document
+                    .borrow_mut()
+                    .insert_before(parent.id, child.id, reference)
+                    .ok()?;
+                match old_parent {
+                    Some(old_parent) => self.refresh_select_state_after_move(old_parent, child.id),
+                    None if has_select || parent_in_select => {
+                        for &node in &inserted {
+                            self.refresh_select_state_after_append(parent.id, node);
+                        }
+                    }
+                    None => {}
+                }
+                Some(self.node_value(child.id))
+            }
+            _ => None,
+        }
+    }
+
     // direct fast path for the hottest DOM methods and getters, bypassing member() and call_builtin()
     pub(super) fn call_dom_hot(
         &mut self,

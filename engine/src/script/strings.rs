@@ -484,6 +484,12 @@ impl ScriptRuntime {
         } && self.plain_regexp_data(heap, pattern).is_some()
             && self.regexp_proto_slot_intact(heap, slot_idx, rx_method)
         {
+            if matches!(rx_method, super::regexp::RegExpMethod::Replace) {
+                let repl = arguments.get(1).unwrap_or(&Value::Undefined);
+                return self
+                    .call_regexp_replace_slice(pattern, this, repl)
+                    .map(Some);
+            }
             let mut forwarded = Vec::with_capacity(arguments.len());
             forwarded.push(this.clone());
             forwarded.extend(arguments.iter().skip(1).cloned());
