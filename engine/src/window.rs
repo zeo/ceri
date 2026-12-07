@@ -355,6 +355,53 @@ impl Output {
         }
     }
 
+    #[allow(dead_code)]
+    fn present_canvas_surface(
+        &mut self,
+        surface: &mut crate::host::gpu::GpuCanvasSurface,
+        background: [u8; 3],
+        width: NonZeroU32,
+        height: NonZeroU32,
+    ) -> Result<u64, String> {
+        match self {
+            #[cfg(target_os = "windows")]
+            Self::Composition(presenter) => {
+                presenter.set_edge(background);
+                presenter.present_canvas_surface(surface)?;
+                Ok(surface.frame_revision())
+            }
+            #[cfg(target_os = "windows")]
+            Self::Layered(layered) => layered.present_canvas_surface(surface, width, height),
+            Self::Software(soft_surface, state, _) => {
+                let size = (width.get(), height.get());
+                let next_rev = surface.frame_revision().wrapping_add(1).max(1);
+                if state.surface_size != Some(size) {
+                    if let Err(error) = soft_surface.resize(width, height) {
+                        state.invalidate_all();
+                        return Err(format!("window surface resize failed: {error}"));
+                    }
+                    state.surface_size = Some(size);
+                    state.invalidate_history();
+                }
+                let mut buffer = match soft_surface.buffer_mut() {
+                    Ok(buffer) => buffer,
+                    Err(error) => {
+                        state.invalidate_all();
+                        return Err(format!("window surface buffer failed: {error}"));
+                    }
+                };
+                state.invalidate_history();
+                let presented_rev =
+                    present_canvas_surface_to_xrgb(surface, size, background, &mut buffer)?;
+                buffer
+                    .present()
+                    .map_err(|error| format!("window surface present failed: {error}"))?;
+                state.record(next_rev, size, vec![[0, 0, size.0, size.1]]);
+                Ok(presented_rev)
+            }
+        }
+    }
+
     // presents a host-gpu texture via d3d11 shared srv, layered bgra, or software xrgb blit
     #[allow(dead_code)]
     fn present_gpu_texture(
@@ -916,6 +963,21 @@ impl LayeredSurface {
         self.resize(size.0, size.1)?;
         blit_gpu_texture_to_premultiplied_bgra(device, texture, size, self.pixels_mut())?;
         self.commit(None)
+    }
+
+    #[allow(dead_code)]
+    fn present_canvas_surface(
+        &mut self,
+        surface: &mut crate::host::gpu::GpuCanvasSurface,
+        width: NonZeroU32,
+        height: NonZeroU32,
+    ) -> Result<u64, String> {
+        let size = (width.get(), height.get());
+        self.shown = None;
+        self.resize(size.0, size.1)?;
+        let rev = present_canvas_surface_to_premultiplied_bgra(surface, size, self.pixels_mut())?;
+        self.commit(None)?;
+        Ok(rev)
     }
 }
 
@@ -3949,6 +4011,87 @@ pub fn blit_gpu_texture_to_premultiplied_bgra(
     Ok(())
 }
 
+// presents a webgpu canvas surface into a software xrgb framebuffer and rotates its swapchain
+pub fn present_canvas_surface_to_xrgb(
+    surface: &mut crate::host::gpu::GpuCanvasSurface,
+    dst_size: (u32, u32),
+    background: [u8; 3],
+    dst: &mut [u32],
+) -> Result<u64, String> {
+    let texture = surface.present_texture()?;
+    blit_gpu_texture_to_xrgb(surface.device(), texture, dst_size, background, dst)?;
+    Ok(surface.mark_presented())
+}
+
+// presents a webgpu canvas surface into a premultiplied bgra buffer honoring its alpha mode
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub fn present_canvas_surface_to_premultiplied_bgra(
+    surface: &mut crate::host::gpu::GpuCanvasSurface,
+    dst_size: (u32, u32),
+    dst: &mut [u8],
+) -> Result<u64, String> {
+    let texture = surface.present_texture()?;
+    let is_bgra = match texture.format() {
+        crate::host::GpuTextureFormat::Rgba8Unorm => false,
+        crate::host::GpuTextureFormat::Bgra8Unorm => true,
+        other => {
+            return Err(format!(
+                "present_canvas_surface_to_premultiplied_bgra requires Rgba8Unorm or Bgra8Unorm, got {other:?}"
+            ));
+        }
+    };
+    let dst_w = dst_size.0 as usize;
+    let dst_h = dst_size.1 as usize;
+    let expected = dst_w
+        .checked_mul(dst_h)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "destination layered dimensions overflow".to_string())?;
+    if dst.len() < expected {
+        return Err(format!(
+            "destination layered buffer len {} < {expected}",
+            dst.len()
+        ));
+    }
+    let pixels = surface.device().read_texture(texture)?;
+    let opaque = surface.alpha_mode() == crate::host::gpu::GpuCanvasAlphaMode::Opaque;
+    let src_w = texture.width() as usize;
+    let src_h = texture.height() as usize;
+    let copy_w = src_w.min(dst_w);
+    let copy_h = src_h.min(dst_h);
+    let src_stride = src_w * 4;
+    let dst_stride = dst_w * 4;
+    for y in 0..dst_h {
+        let row_dst = &mut dst[y * dst_stride..(y + 1) * dst_stride];
+        if y < copy_h {
+            let row_src = &pixels[y * src_stride..y * src_stride + copy_w * 4];
+            for (src, out) in row_src
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(row_dst[..copy_w * 4].as_chunks_mut::<4>().0.iter_mut())
+            {
+                let (r, g, b, a) = if is_bgra {
+                    (src[2], src[1], src[0], src[3])
+                } else {
+                    (src[0], src[1], src[2], src[3])
+                };
+                if opaque {
+                    *out = [b, g, r, 255];
+                } else {
+                    // clamp channels to alpha for win32 layered premultiplied compositing safety
+                    *out = [b.min(a), g.min(a), r.min(a), a];
+                }
+            }
+            if copy_w < dst_w {
+                row_dst[copy_w * 4..].fill(0);
+            }
+        } else {
+            row_dst.fill(0);
+        }
+    }
+    Ok(surface.mark_presented())
+}
+
 // copies the left, top, right and bottom box of the canvas into a surface buffer
 fn present_frame(
     frame: &Frame,
@@ -4246,9 +4389,99 @@ fn resolve_cursor(
     (icon, page != Cursor::None)
 }
 
-// ignores empty paths and deduplicates repeated entries within one compositor drop burst
+fn decode_file_uri(uri: &str) -> Option<PathBuf> {
+    let (scheme, rest) = uri.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("file") {
+        return None;
+    }
+    let slash = rest.find('/')?;
+    let host = &rest[..slash];
+    if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
+        return None;
+    }
+    let raw_path = &rest[slash..];
+    let clean_path = raw_path.split(['?', '#']).next().unwrap_or(raw_path);
+    let mut decoded = Vec::with_capacity(clean_path.len());
+    let bytes = clean_path.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            decoded.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    if decoded.is_empty() || decoded.contains(&0) {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        Some(PathBuf::from(std::ffi::OsString::from_vec(decoded)))
+    }
+    #[cfg(not(unix))]
+    {
+        let text = String::from_utf8(decoded).ok()?;
+        let normalized = if text.len() >= 3
+            && text.as_bytes()[0] == b'/'
+            && text.as_bytes()[1].is_ascii_alphabetic()
+            && text.as_bytes()[2] == b':'
+        {
+            &text[1..]
+        } else {
+            text.as_str()
+        };
+        Some(PathBuf::from(normalized))
+    }
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+// parses rfc 2483 text/uri-list payloads from wayland or x11 drag-and-drop transfers
+#[cfg_attr(not(test), allow(dead_code))]
+fn parse_uri_list(raw: &str) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for line in raw.split('\n') {
+        let line = line.trim_end_matches('\r').trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(path) = decode_file_uri(line) {
+            record_dropped_path(&mut paths, path);
+        }
+    }
+    paths
+}
+
+// ignores empty paths, normalizes file uris, and deduplicates repeated entries within one drop burst
 fn record_dropped_path(dropped: &mut Vec<PathBuf>, path: PathBuf) {
-    if path.as_os_str().is_empty() || dropped.iter().any(|existing| existing == &path) {
+    if path.as_os_str().is_empty() {
+        return;
+    }
+    let path = if let Some(text) = path.to_str()
+        && text.len() > 7
+        && text[..7].eq_ignore_ascii_case("file://")
+    {
+        let Some(decoded) = decode_file_uri(text) else {
+            return;
+        };
+        decoded
+    } else {
+        path
+    };
+    if dropped.iter().any(|existing| existing == &path) {
         return;
     }
     dropped.push(path);
@@ -5722,5 +5955,100 @@ mod geometry_tests {
                 std::path::PathBuf::from("/tmp/b.png"),
             ]
         );
+
+        // rfc 2483 text/uri-list parsing skips comments, remote hosts, nul bytes, and duplicates
+        let uri_list = "# drag comment\r\nfile:///tmp/my%20file.txt\r\nFILE://localhost/tmp/second.png?v=1#top\nhttps://example.com/ignored\nfile://remote.example/share/x\nfile:///tmp/bad%00.txt\nfile:///tmp/my%20file.txt\n";
+        assert_eq!(
+            super::parse_uri_list(uri_list),
+            vec![
+                std::path::PathBuf::from("/tmp/my file.txt"),
+                std::path::PathBuf::from("/tmp/second.png"),
+            ]
+        );
+        let mut uri_dropped = Vec::new();
+        super::record_dropped_path(
+            &mut uri_dropped,
+            std::path::PathBuf::from("file:///tmp/clip%201.mp4"),
+        );
+        super::record_dropped_path(
+            &mut uri_dropped,
+            std::path::PathBuf::from("/tmp/clip 1.mp4"),
+        );
+        super::record_dropped_path(
+            &mut uri_dropped,
+            std::path::PathBuf::from("file:///tmp/bad%00.mp4"),
+        );
+        assert_eq!(
+            uri_dropped,
+            vec![std::path::PathBuf::from("/tmp/clip 1.mp4")]
+        );
+    }
+
+    #[test]
+    fn gpu_canvas_surface_window_bridge_honors_opaque_and_premultiplied_alpha_modes() {
+        use crate::host::gpu::{GpuCanvasAlphaMode, GpuCanvasConfiguration};
+        use crate::host::{GpuAdapterOptions, GpuTextureFormat, GpuTextureUsage, HostGpu};
+
+        let adapter =
+            HostGpu::request_adapter(&GpuAdapterOptions::software()).expect("software adapter");
+        let (device, queue) = adapter.request_device().expect("software device");
+        let mut surface = device.create_canvas_surface(Some("alpha-bridge"));
+        let usage = GpuTextureUsage::RENDER_ATTACHMENT
+            | GpuTextureUsage::COPY_DST
+            | GpuTextureUsage::COPY_SRC;
+
+        // opaque mode forces alpha to 255 in premultiplied bgra even when texture alpha is 0
+        surface
+            .configure(GpuCanvasConfiguration {
+                width: 2,
+                height: 2,
+                format: GpuTextureFormat::Rgba8Unorm,
+                usage,
+                alpha_mode: GpuCanvasAlphaMode::Opaque,
+            })
+            .expect("configure opaque");
+        let t0 = surface.get_current_texture().expect("opaque tex");
+        let rgba_zero_alpha = [80u8, 120, 160, 0].repeat(4);
+        queue
+            .write_texture(t0, &rgba_zero_alpha, 8)
+            .expect("write opaque");
+        let mut bgra = vec![0u8; 3 * 2 * 4];
+        let rev1 =
+            super::present_canvas_surface_to_premultiplied_bgra(&mut surface, (3, 2), &mut bgra)
+                .expect("present opaque bgra");
+        assert_eq!(rev1, 1);
+        assert_eq!(&bgra[0..4], &[160, 120, 80, 255]);
+        assert_eq!(&bgra[8..12], &[0, 0, 0, 0]);
+
+        // premultiplied mode keeps premultiplied alpha and clamps overflowing color channels
+        surface
+            .configure(GpuCanvasConfiguration {
+                width: 2,
+                height: 2,
+                format: GpuTextureFormat::Bgra8Unorm,
+                usage,
+                alpha_mode: GpuCanvasAlphaMode::Premultiplied,
+            })
+            .expect("configure premul");
+        let t1 = surface.get_current_texture().expect("premul tex");
+        let bgra_in = [60u8, 200, 40, 128].repeat(4);
+        queue.write_texture(t1, &bgra_in, 8).expect("write premul");
+        let mut bgra2 = vec![0u8; 2 * 2 * 4];
+        let rev2 =
+            super::present_canvas_surface_to_premultiplied_bgra(&mut surface, (2, 2), &mut bgra2)
+                .expect("present premul bgra");
+        assert_eq!(rev2, 2);
+        assert_eq!(&bgra2[0..4], &[60, 128, 40, 128]);
+
+        // xrgb software bridge pads outside canvas bounds with background color
+        let t2 = surface.get_current_texture().expect("xrgb tex");
+        queue.write_texture(t2, &bgra_in, 8).expect("write xrgb");
+        let mut xrgb = vec![0u32; 3 * 2];
+        let rev3 =
+            super::present_canvas_surface_to_xrgb(&mut surface, (3, 2), [10, 20, 30], &mut xrgb)
+                .expect("present xrgb");
+        assert_eq!(rev3, 3);
+        assert_eq!(xrgb[0], (40 << 16) | (200 << 8) | 60);
+        assert_eq!(xrgb[2], (10 << 16) | (20 << 8) | 30);
     }
 }

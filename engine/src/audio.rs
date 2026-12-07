@@ -896,6 +896,20 @@ fn fft_radix2(re: &mut [f64], im: &mut [f64]) {
     }
 }
 
+fn ifft_radix2(re: &mut [f64], im: &mut [f64]) {
+    let n = re.len();
+    debug_assert!(n.is_power_of_two() && im.len() == n);
+    for v in im.iter_mut() {
+        *v = -*v;
+    }
+    fft_radix2(re, im);
+    let inv = 1.0 / n as f64;
+    for (r, i) in re.iter_mut().zip(im.iter_mut()) {
+        *r *= inv;
+        *i = -*i * inv;
+    }
+}
+
 pub const RENDER_QUANTUM_FRAMES: usize = 128;
 const MAX_DELAY_LIMIT_SECS: f32 = 180.0;
 
@@ -1674,6 +1688,709 @@ impl AudioWorkletMixer {
     }
 }
 
+const CONVOLVER_BLOCK_SIZE: usize = RENDER_QUANTUM_FRAMES;
+const CONVOLVER_FFT_SIZE: usize = CONVOLVER_BLOCK_SIZE * 2;
+const CONVOLVER_GAIN_CALIBRATION: f64 = 0.00125;
+const CONVOLVER_GAIN_CALIBRATION_SAMPLE_RATE: f64 = 44_100.0;
+const CONVOLVER_MIN_POWER: f64 = 0.000125;
+
+#[derive(Clone, Debug)]
+struct PartitionedConvolverChannel {
+    ir_time0: Vec<f64>,
+    ir_parts_re: Vec<f64>,
+    ir_parts_im: Vec<f64>,
+    num_parts: usize,
+    fdl_re: Vec<f64>,
+    fdl_im: Vec<f64>,
+    fdl_head: usize,
+    overlap: Vec<f64>,
+    past_tail: Vec<f64>,
+    in_buf: Vec<f64>,
+    in_fill: usize,
+    fft_re: Vec<f64>,
+    fft_im: Vec<f64>,
+    acc_re: Vec<f64>,
+    acc_im: Vec<f64>,
+}
+
+impl PartitionedConvolverChannel {
+    fn from_ir(ir: &[f32], scale: f64) -> Self {
+        let num_parts = ir.len().div_ceil(CONVOLVER_BLOCK_SIZE);
+        let ir_time0: Vec<f64> = ir
+            .iter()
+            .take(CONVOLVER_BLOCK_SIZE)
+            .map(|&s| {
+                if s.is_finite() {
+                    f64::from(s) * scale
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let mut ir_parts_re = vec![0.0f64; num_parts * CONVOLVER_FFT_SIZE];
+        let mut ir_parts_im = vec![0.0f64; num_parts * CONVOLVER_FFT_SIZE];
+        let mut tmp_re = vec![0.0f64; CONVOLVER_FFT_SIZE];
+        let mut tmp_im = vec![0.0f64; CONVOLVER_FFT_SIZE];
+        for p in 0..num_parts {
+            tmp_re.fill(0.0);
+            tmp_im.fill(0.0);
+            let start = p * CONVOLVER_BLOCK_SIZE;
+            let end = (start + CONVOLVER_BLOCK_SIZE).min(ir.len());
+            for (dst, &s) in tmp_re.iter_mut().zip(&ir[start..end]) {
+                *dst = if s.is_finite() {
+                    f64::from(s) * scale
+                } else {
+                    0.0
+                };
+            }
+            fft_radix2(&mut tmp_re, &mut tmp_im);
+            let base = p * CONVOLVER_FFT_SIZE;
+            ir_parts_re[base..base + CONVOLVER_FFT_SIZE].copy_from_slice(&tmp_re);
+            ir_parts_im[base..base + CONVOLVER_FFT_SIZE].copy_from_slice(&tmp_im);
+        }
+        Self {
+            ir_time0,
+            ir_parts_re,
+            ir_parts_im,
+            num_parts,
+            fdl_re: vec![0.0; num_parts * CONVOLVER_FFT_SIZE],
+            fdl_im: vec![0.0; num_parts * CONVOLVER_FFT_SIZE],
+            fdl_head: 0,
+            overlap: vec![0.0; CONVOLVER_BLOCK_SIZE],
+            past_tail: vec![0.0; CONVOLVER_BLOCK_SIZE],
+            in_buf: vec![0.0; CONVOLVER_BLOCK_SIZE],
+            in_fill: 0,
+            fft_re: vec![0.0; CONVOLVER_FFT_SIZE],
+            fft_im: vec![0.0; CONVOLVER_FFT_SIZE],
+            acc_re: vec![0.0; CONVOLVER_FFT_SIZE],
+            acc_im: vec![0.0; CONVOLVER_FFT_SIZE],
+        }
+    }
+
+    fn reset(&mut self) {
+        self.fdl_re.fill(0.0);
+        self.fdl_im.fill(0.0);
+        self.fdl_head = 0;
+        self.overlap.fill(0.0);
+        self.past_tail.fill(0.0);
+        self.in_buf.fill(0.0);
+        self.in_fill = 0;
+    }
+
+    fn accumulate_partitions(&mut self, start_part: usize) {
+        self.acc_re.fill(0.0);
+        self.acc_im.fill(0.0);
+        for p in start_part..self.num_parts {
+            let slot = (self.fdl_head + self.num_parts - p) % self.num_parts;
+            let f_base = slot * CONVOLVER_FFT_SIZE;
+            let h_base = p * CONVOLVER_FFT_SIZE;
+            let xr = &self.fdl_re[f_base..f_base + CONVOLVER_FFT_SIZE];
+            let xi = &self.fdl_im[f_base..f_base + CONVOLVER_FFT_SIZE];
+            let hr = &self.ir_parts_re[h_base..h_base + CONVOLVER_FFT_SIZE];
+            let hi = &self.ir_parts_im[h_base..h_base + CONVOLVER_FFT_SIZE];
+            for k in 0..CONVOLVER_FFT_SIZE {
+                self.acc_re[k] += xr[k] * hr[k] - xi[k] * hi[k];
+                self.acc_im[k] += xr[k] * hi[k] + xi[k] * hr[k];
+            }
+        }
+        ifft_radix2(&mut self.acc_re, &mut self.acc_im);
+    }
+
+    fn commit_input_block_and_fft(&mut self) {
+        self.fft_re[..CONVOLVER_BLOCK_SIZE].copy_from_slice(&self.in_buf);
+        self.fft_re[CONVOLVER_BLOCK_SIZE..].fill(0.0);
+        self.fft_im.fill(0.0);
+        fft_radix2(&mut self.fft_re, &mut self.fft_im);
+        let dst_base = self.fdl_head * CONVOLVER_FFT_SIZE;
+        self.fdl_re[dst_base..dst_base + CONVOLVER_FFT_SIZE].copy_from_slice(&self.fft_re);
+        self.fdl_im[dst_base..dst_base + CONVOLVER_FFT_SIZE].copy_from_slice(&self.fft_im);
+        self.accumulate_partitions(0);
+        self.overlap
+            .copy_from_slice(&self.acc_re[CONVOLVER_BLOCK_SIZE..CONVOLVER_FFT_SIZE]);
+        self.fdl_head = (self.fdl_head + 1) % self.num_parts;
+        self.in_fill = 0;
+    }
+
+    fn process_block(&mut self, input: &[f32], output: &mut [f32], accumulate: bool) {
+        let len = input.len().min(output.len());
+        if self.num_parts == 0 {
+            if !accumulate {
+                output[..len].fill(0.0);
+            }
+            return;
+        }
+        let mut pos = 0usize;
+        while pos < len {
+            let rem = len - pos;
+            if self.in_fill == 0 && rem >= CONVOLVER_BLOCK_SIZE {
+                // aligned quantum fast path runs one forward fft, partition mac, and one inverse fft
+                for i in 0..CONVOLVER_BLOCK_SIZE {
+                    let s = input[pos + i];
+                    self.fft_re[i] = if s.is_finite() { f64::from(s) } else { 0.0 };
+                }
+                self.fft_re[CONVOLVER_BLOCK_SIZE..].fill(0.0);
+                self.fft_im.fill(0.0);
+                fft_radix2(&mut self.fft_re, &mut self.fft_im);
+                let dst_base = self.fdl_head * CONVOLVER_FFT_SIZE;
+                self.fdl_re[dst_base..dst_base + CONVOLVER_FFT_SIZE].copy_from_slice(&self.fft_re);
+                self.fdl_im[dst_base..dst_base + CONVOLVER_FFT_SIZE].copy_from_slice(&self.fft_im);
+                self.accumulate_partitions(0);
+                for i in 0..CONVOLVER_BLOCK_SIZE {
+                    let y = (self.acc_re[i] + self.overlap[i]) as f32;
+                    if accumulate {
+                        output[pos + i] += y;
+                    } else {
+                        output[pos + i] = y;
+                    }
+                    self.overlap[i] = self.acc_re[CONVOLVER_BLOCK_SIZE + i];
+                }
+                self.fdl_head = (self.fdl_head + 1) % self.num_parts;
+                pos += CONVOLVER_BLOCK_SIZE;
+                continue;
+            }
+            if self.in_fill == 0 {
+                if self.num_parts > 1 {
+                    self.accumulate_partitions(1);
+                    for i in 0..CONVOLVER_BLOCK_SIZE {
+                        self.past_tail[i] = self.overlap[i] + self.acc_re[i];
+                    }
+                } else {
+                    self.past_tail.copy_from_slice(&self.overlap);
+                }
+            }
+            let take = rem.min(CONVOLVER_BLOCK_SIZE - self.in_fill);
+            let h0_len = self.ir_time0.len();
+            for step in 0..take {
+                let k = self.in_fill;
+                let s = input[pos + step];
+                self.in_buf[k] = if s.is_finite() { f64::from(s) } else { 0.0 };
+                let taps = (k + 1).min(h0_len);
+                let mut direct = 0.0f64;
+                for r in 0..taps {
+                    direct += self.in_buf[k - r] * self.ir_time0[r];
+                }
+                let y = (self.past_tail[k] + direct) as f32;
+                if accumulate {
+                    output[pos + step] += y;
+                } else {
+                    output[pos + step] = y;
+                }
+                self.in_fill += 1;
+            }
+            pos += take;
+            if self.in_fill == CONVOLVER_BLOCK_SIZE {
+                self.commit_input_block_and_fft();
+            }
+        }
+    }
+}
+
+fn convolver_normalization_scale(channels: &[Vec<f32>], sample_rate: u32) -> f64 {
+    let num_channels = channels.len();
+    let length = channels.first().map_or(0, Vec::len);
+    if num_channels == 0 || length == 0 {
+        return 1.0;
+    }
+    let mut power = 0.0f64;
+    for ch in channels {
+        let mut ch_power = 0.0f64;
+        for &s in ch {
+            let v = f64::from(s);
+            ch_power += v * v;
+        }
+        power += ch_power;
+    }
+    let mut rms = (power / (num_channels * length) as f64).sqrt();
+    if !rms.is_finite() || rms < CONVOLVER_MIN_POWER {
+        rms = CONVOLVER_MIN_POWER;
+    }
+    let mut scale = (1.0 / rms) * CONVOLVER_GAIN_CALIBRATION;
+    if sample_rate > 0 {
+        scale *= CONVOLVER_GAIN_CALIBRATION_SAMPLE_RATE / f64::from(sample_rate);
+    }
+    if num_channels == 4 {
+        scale *= 0.5;
+    }
+    scale
+}
+
+#[derive(Clone, Debug)]
+pub struct ConvolverNode {
+    normalize: bool,
+    ir_channels: Vec<Vec<f32>>,
+    ir_sample_rate: u32,
+    scale: f64,
+    convolvers: Vec<PartitionedConvolverChannel>,
+    scratch_in_l: Vec<f32>,
+    scratch_in_r: Vec<f32>,
+    scratch_out_l: Vec<f32>,
+    scratch_out_r: Vec<f32>,
+}
+
+impl Default for ConvolverNode {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ConvolverNode {
+    pub fn new() -> Self {
+        Self {
+            normalize: true,
+            ir_channels: Vec::new(),
+            ir_sample_rate: 48_000,
+            scale: 1.0,
+            convolvers: Vec::new(),
+            scratch_in_l: Vec::new(),
+            scratch_in_r: Vec::new(),
+            scratch_out_l: Vec::new(),
+            scratch_out_r: Vec::new(),
+        }
+    }
+
+    pub fn set_impulse_response(
+        &mut self,
+        channels: Vec<Vec<f32>>,
+        sample_rate: u32,
+    ) -> Result<(), String> {
+        if !matches!(channels.len(), 1 | 2 | 4) {
+            return Err(format!(
+                "convolver impulse response must have 1, 2, or 4 channels, got {}",
+                channels.len()
+            ));
+        }
+        if sample_rate == 0 {
+            return Err("convolver impulse response sample_rate must be non-zero".to_string());
+        }
+        let len = channels[0].len();
+        if len == 0 || channels.iter().any(|c| c.len() != len) {
+            return Err(
+                "convolver impulse response channels must have equal non-zero length".into(),
+            );
+        }
+        self.ir_channels = channels;
+        self.ir_sample_rate = sample_rate;
+        self.rebuild_convolvers();
+        Ok(())
+    }
+
+    pub fn clear_impulse_response(&mut self) {
+        self.ir_channels.clear();
+        self.convolvers.clear();
+        self.scale = 1.0;
+    }
+
+    pub fn set_normalize(&mut self, normalize: bool) {
+        if self.normalize != normalize {
+            self.normalize = normalize;
+            if !self.ir_channels.is_empty() {
+                self.rebuild_convolvers();
+            }
+        }
+    }
+
+    pub fn normalize(&self) -> bool {
+        self.normalize
+    }
+
+    pub fn normalization_scale(&self) -> f32 {
+        self.scale as f32
+    }
+
+    pub fn ir_channel_count(&self) -> usize {
+        self.ir_channels.len()
+    }
+
+    pub fn reset(&mut self) {
+        for conv in &mut self.convolvers {
+            conv.reset();
+        }
+    }
+
+    fn rebuild_convolvers(&mut self) {
+        self.scale = if self.normalize {
+            convolver_normalization_scale(&self.ir_channels, self.ir_sample_rate)
+        } else {
+            1.0
+        };
+        self.convolvers.clear();
+        match self.ir_channels.len() {
+            1 => {
+                // duplicate mono kernel state so stereo l/r inputs never share delay history
+                self.convolvers.push(PartitionedConvolverChannel::from_ir(
+                    &self.ir_channels[0],
+                    self.scale,
+                ));
+                self.convolvers.push(PartitionedConvolverChannel::from_ir(
+                    &self.ir_channels[0],
+                    self.scale,
+                ));
+            }
+            2 => {
+                self.convolvers.push(PartitionedConvolverChannel::from_ir(
+                    &self.ir_channels[0],
+                    self.scale,
+                ));
+                self.convolvers.push(PartitionedConvolverChannel::from_ir(
+                    &self.ir_channels[1],
+                    self.scale,
+                ));
+            }
+            4 => {
+                for ch in &self.ir_channels {
+                    self.convolvers
+                        .push(PartitionedConvolverChannel::from_ir(ch, self.scale));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn process_interleaved(&mut self, buffer: &mut [f32], channels: usize) {
+        if channels == 0 || buffer.is_empty() {
+            return;
+        }
+        let frames = buffer.len() / channels;
+        if frames == 0 {
+            return;
+        }
+        if self.convolvers.is_empty() {
+            buffer.fill(0.0);
+            return;
+        }
+        self.scratch_in_l.resize(frames, 0.0);
+        self.scratch_out_l.resize(frames, 0.0);
+        if channels == 1 {
+            self.scratch_in_l.copy_from_slice(&buffer[..frames]);
+            match self.ir_channels.len() {
+                1 | 2 => {
+                    self.convolvers[0].process_block(
+                        &self.scratch_in_l,
+                        &mut self.scratch_out_l,
+                        false,
+                    );
+                    buffer[..frames].copy_from_slice(&self.scratch_out_l);
+                }
+                4 => {
+                    // 4-channel true-stereo matrix on mono input sums l->l and r->l paths equally
+                    self.scratch_out_r.resize(frames, 0.0);
+                    self.convolvers[0].process_block(
+                        &self.scratch_in_l,
+                        &mut self.scratch_out_l,
+                        false,
+                    );
+                    self.convolvers[2].process_block(
+                        &self.scratch_in_l,
+                        &mut self.scratch_out_l,
+                        true,
+                    );
+                    self.convolvers[1].process_block(
+                        &self.scratch_in_l,
+                        &mut self.scratch_out_r,
+                        false,
+                    );
+                    self.convolvers[3].process_block(
+                        &self.scratch_in_l,
+                        &mut self.scratch_out_r,
+                        true,
+                    );
+                    for (dst, (&l, &r)) in buffer
+                        .iter_mut()
+                        .take(frames)
+                        .zip(self.scratch_out_l.iter().zip(&self.scratch_out_r))
+                    {
+                        *dst = 0.5 * (l + r);
+                    }
+                }
+                _ => buffer.fill(0.0),
+            }
+            return;
+        }
+
+        self.scratch_in_r.resize(frames, 0.0);
+        self.scratch_out_r.resize(frames, 0.0);
+        for f in 0..frames {
+            self.scratch_in_l[f] = buffer[f * channels];
+            self.scratch_in_r[f] = buffer[f * channels + 1];
+        }
+        match self.ir_channels.len() {
+            1 | 2 => {
+                self.convolvers[0].process_block(
+                    &self.scratch_in_l,
+                    &mut self.scratch_out_l,
+                    false,
+                );
+                self.convolvers[1].process_block(
+                    &self.scratch_in_r,
+                    &mut self.scratch_out_r,
+                    false,
+                );
+            }
+            4 => {
+                // true-stereo 2x2 matrix: out_l = in_l*ir0 + in_r*ir2, out_r = in_l*ir1 + in_r*ir3
+                self.convolvers[0].process_block(
+                    &self.scratch_in_l,
+                    &mut self.scratch_out_l,
+                    false,
+                );
+                self.convolvers[2].process_block(&self.scratch_in_r, &mut self.scratch_out_l, true);
+                self.convolvers[1].process_block(
+                    &self.scratch_in_l,
+                    &mut self.scratch_out_r,
+                    false,
+                );
+                self.convolvers[3].process_block(&self.scratch_in_r, &mut self.scratch_out_r, true);
+            }
+            _ => {
+                self.scratch_out_l.fill(0.0);
+                self.scratch_out_r.fill(0.0);
+            }
+        }
+        for f in 0..frames {
+            let base = f * channels;
+            buffer[base] = self.scratch_out_l[f];
+            buffer[base + 1] = self.scratch_out_r[f];
+            for ch in 2..channels {
+                buffer[base + ch] = 0.0;
+            }
+        }
+    }
+}
+
+const HALF_BAND_TAPS: usize = 63;
+const HALF_BAND_CENTER: usize = HALF_BAND_TAPS / 2;
+
+fn half_band_taps() -> &'static [f64; HALF_BAND_TAPS] {
+    static TAPS: std::sync::OnceLock<[f64; HALF_BAND_TAPS]> = std::sync::OnceLock::new();
+    TAPS.get_or_init(|| {
+        let mut h = [0.0f64; HALF_BAND_TAPS];
+        let denom = (HALF_BAND_TAPS - 1) as f64;
+        let mut odd_n_sum = 0.0f64;
+        for (k, tap) in h.iter_mut().enumerate() {
+            let n = k as isize - HALF_BAND_CENTER as isize;
+            if n == 0 {
+                *tap = 0.5;
+            } else if n % 2 != 0 {
+                let nf = n as f64;
+                let sinc = (std::f64::consts::FRAC_PI_2 * nf).sin() / (std::f64::consts::PI * nf);
+                let phase = std::f64::consts::TAU * (k as f64) / denom;
+                let win = 0.42 - 0.5 * phase.cos() + 0.08 * (2.0 * phase).cos();
+                *tap = sinc * win;
+                odd_n_sum += *tap;
+            }
+        }
+        // normalize odd-n branch to 0.5 so both 2x polyphase subfilters hold exact unity dc gain
+        let fix = 0.5 / odd_n_sum;
+        for (k, tap) in h.iter_mut().enumerate() {
+            let n = k as isize - HALF_BAND_CENTER as isize;
+            if n != 0 && n % 2 != 0 {
+                *tap *= fix;
+            }
+        }
+        h
+    })
+}
+
+#[derive(Clone, Debug)]
+struct HalfBandFir {
+    ring: [f64; 64],
+    pos: usize,
+}
+
+impl Default for HalfBandFir {
+    fn default() -> Self {
+        Self {
+            ring: [0.0; 64],
+            pos: 0,
+        }
+    }
+}
+
+impl HalfBandFir {
+    fn reset(&mut self) {
+        self.ring.fill(0.0);
+        self.pos = 0;
+    }
+
+    fn push(&mut self, sample: f64) {
+        self.ring[self.pos] = sample;
+        self.pos = (self.pos + 1) & 63;
+    }
+
+    fn convolve(&self, taps: &[f64; HALF_BAND_TAPS]) -> f64 {
+        let mut sum = 0.0f64;
+        for (k, &tap) in taps.iter().enumerate() {
+            if tap != 0.0 {
+                let idx = self.pos.wrapping_sub(1 + k) & 63;
+                sum += tap * self.ring[idx];
+            }
+        }
+        sum
+    }
+
+    fn upsample_2x(&mut self, x: f64, taps: &[f64; HALF_BAND_TAPS]) -> [f64; 2] {
+        self.push(2.0 * x);
+        let y0 = self.convolve(taps);
+        self.push(0.0);
+        let y1 = self.convolve(taps);
+        [y0, y1]
+    }
+
+    fn downsample_2x(&mut self, pair: [f64; 2], taps: &[f64; HALF_BAND_TAPS]) -> f64 {
+        self.push(pair[0]);
+        self.push(pair[1]);
+        self.convolve(taps)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct WaveShaperChannelState {
+    up1: HalfBandFir,
+    up2: HalfBandFir,
+    down2: HalfBandFir,
+    down1: HalfBandFir,
+}
+
+impl WaveShaperChannelState {
+    fn reset(&mut self) {
+        self.up1.reset();
+        self.up2.reset();
+        self.down2.reset();
+        self.down1.reset();
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WaveShaperOversample {
+    #[default]
+    None,
+    X2,
+    X4,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct WaveShaperNode {
+    curve: Option<Vec<f32>>,
+    oversample: WaveShaperOversample,
+    states: Vec<WaveShaperChannelState>,
+}
+
+impl WaveShaperNode {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set_curve(&mut self, curve: Option<Vec<f32>>) -> Result<(), String> {
+        if let Some(ref c) = curve
+            && c.len() < 2
+        {
+            return Err("waveshaper curve must have at least 2 entries".to_string());
+        }
+        self.curve = curve;
+        Ok(())
+    }
+
+    pub fn curve(&self) -> Option<&[f32]> {
+        self.curve.as_deref()
+    }
+
+    pub fn set_oversample(&mut self, oversample: WaveShaperOversample) {
+        if self.oversample != oversample {
+            self.oversample = oversample;
+            self.reset();
+        }
+    }
+
+    pub fn oversample(&self) -> WaveShaperOversample {
+        self.oversample
+    }
+
+    pub fn reset(&mut self) {
+        for state in &mut self.states {
+            state.reset();
+        }
+    }
+
+    fn eval_curve(curve: &[f32], x: f64) -> f64 {
+        let last = (curve.len() - 1) as f64;
+        let x = if x.is_finite() { x } else { 0.0 };
+        let v = last * 0.5 * (x + 1.0);
+        if v <= 0.0 {
+            f64::from(curve[0])
+        } else if v >= last {
+            f64::from(curve[curve.len() - 1])
+        } else {
+            let k = v.floor() as usize;
+            let frac = v - k as f64;
+            let a = f64::from(curve[k]);
+            let b = f64::from(curve[k + 1]);
+            a + (b - a) * frac
+        }
+    }
+
+    pub fn process_interleaved(&mut self, buffer: &mut [f32], channels: usize) {
+        let Some(ref curve) = self.curve else {
+            return;
+        };
+        if channels == 0 || buffer.is_empty() {
+            return;
+        }
+        let frames = buffer.len() / channels;
+        if self.oversample == WaveShaperOversample::None {
+            for sample in &mut buffer[..frames * channels] {
+                *sample = Self::eval_curve(curve, f64::from(*sample)) as f32;
+            }
+            return;
+        }
+        if self.states.len() < channels {
+            self.states
+                .resize_with(channels, WaveShaperChannelState::default);
+        }
+        let taps = half_band_taps();
+        match self.oversample {
+            WaveShaperOversample::None => {}
+            WaveShaperOversample::X2 => {
+                for f in 0..frames {
+                    let base = f * channels;
+                    for ch in 0..channels {
+                        let st = &mut self.states[ch];
+                        let x = f64::from(buffer[base + ch]);
+                        let up = st.up1.upsample_2x(x, taps);
+                        let shaped = [
+                            Self::eval_curve(curve, up[0]),
+                            Self::eval_curve(curve, up[1]),
+                        ];
+                        buffer[base + ch] = st.down1.downsample_2x(shaped, taps) as f32;
+                    }
+                }
+            }
+            WaveShaperOversample::X4 => {
+                for f in 0..frames {
+                    let base = f * channels;
+                    for ch in 0..channels {
+                        let st = &mut self.states[ch];
+                        let x = f64::from(buffer[base + ch]);
+                        let u2 = st.up1.upsample_2x(x, taps);
+                        let u4a = st.up2.upsample_2x(u2[0], taps);
+                        let s4a = [
+                            Self::eval_curve(curve, u4a[0]),
+                            Self::eval_curve(curve, u4a[1]),
+                        ];
+                        let d2a = st.down2.downsample_2x(s4a, taps);
+                        let u4b = st.up2.upsample_2x(u2[1], taps);
+                        let s4b = [
+                            Self::eval_curve(curve, u4b[0]),
+                            Self::eval_curve(curve, u4b[1]),
+                        ];
+                        let d2b = st.down2.downsample_2x(s4b, taps);
+                        buffer[base + ch] = st.down1.downsample_2x([d2a, d2b], taps) as f32;
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub enum AudioGraphNode {
     Gain(GainStage),
     Biquad(BiquadFilter),
@@ -1681,6 +2398,8 @@ pub enum AudioGraphNode {
     Delay(DelayNode),
     StereoPanner(StereoPannerNode),
     DynamicsCompressor(DynamicsCompressorNode),
+    Convolver(ConvolverNode),
+    WaveShaper(WaveShaperNode),
     Worklet(AudioWorkletNode),
     WorkletMixer(AudioWorkletMixer),
 }
@@ -1737,6 +2456,18 @@ impl AudioGraph {
         idx
     }
 
+    pub fn push_convolver(&mut self, convolver: ConvolverNode) -> usize {
+        let idx = self.nodes.len();
+        self.nodes.push(AudioGraphNode::Convolver(convolver));
+        idx
+    }
+
+    pub fn push_wave_shaper(&mut self, shaper: WaveShaperNode) -> usize {
+        let idx = self.nodes.len();
+        self.nodes.push(AudioGraphNode::WaveShaper(shaper));
+        idx
+    }
+
     pub fn push_worklet(&mut self, worklet: AudioWorkletNode) -> usize {
         let idx = self.nodes.len();
         self.nodes.push(AudioGraphNode::Worklet(worklet));
@@ -1789,6 +2520,8 @@ impl AudioGraph {
                 AudioGraphNode::DynamicsCompressor(comp) => {
                     comp.process_interleaved(buffer, channels, sample_rate)
                 }
+                AudioGraphNode::Convolver(conv) => conv.process_interleaved(buffer, channels),
+                AudioGraphNode::WaveShaper(shaper) => shaper.process_interleaved(buffer, channels),
                 AudioGraphNode::Worklet(worklet) => {
                     worklet.process_interleaved(buffer, channels, sample_rate)
                 }
@@ -2468,5 +3201,174 @@ mod tests {
             panic!("expected compressor node");
         };
         assert!(comp.reduction_db() < -3.0, "got {}", comp.reduction_db());
+    }
+
+    fn direct_fir_convolve(x: &[f32], h: &[f32]) -> Vec<f32> {
+        let mut out = vec![0.0f32; x.len()];
+        for n in 0..x.len() {
+            let mut acc = 0.0f64;
+            let taps = (n + 1).min(h.len());
+            for k in 0..taps {
+                acc += f64::from(x[n - k]) * f64::from(h[k]);
+            }
+            out[n] = acc as f32;
+        }
+        out
+    }
+
+    #[test]
+    fn convolver_partitioned_fft_matches_direct_fir_and_supports_w3c_normalization_and_true_stereo()
+    {
+        // multi-partition impulse response (400 samples > 3 * 128)
+        let ir: Vec<f32> = (0..400)
+            .map(|k| (-0.015 * k as f32).exp() * (k as f32 * 0.27).cos())
+            .collect();
+        let input: Vec<f32> = (0..700)
+            .map(|n| (n as f32 * 0.13).sin() * 0.7 + (n as f32 * 0.41).cos() * 0.3)
+            .collect();
+        let expected = direct_fir_convolve(&input, &ir);
+
+        // test both aligned quantum processing and odd-sized streaming chunks (37 samples)
+        for chunk in [128usize, 37, 1, 255] {
+            let mut conv = ConvolverNode::new();
+            conv.set_normalize(false);
+            conv.set_impulse_response(vec![ir.clone()], 48_000)
+                .expect("mono ir");
+            let mut out = input.clone();
+            for slice in out.chunks_mut(chunk) {
+                conv.process_interleaved(slice, 1);
+            }
+            let max_err = out
+                .iter()
+                .zip(&expected)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_err < 1e-4,
+                "convolver chunk={chunk} max_err={max_err} exceeded 1e-4"
+            );
+        }
+
+        // w3c normalization scale matches formula and clamps silent irs via min power
+        let mut norm_conv = ConvolverNode::new();
+        assert!(norm_conv.normalize());
+        norm_conv
+            .set_impulse_response(vec![vec![0.5; 441]], 44_100)
+            .expect("const ir");
+        // rms = 0.5 => scale = (1 / 0.5) * 0.00125 = 0.0025
+        assert!((norm_conv.normalization_scale() - 0.0025).abs() < 1e-6);
+        norm_conv
+            .set_impulse_response(vec![vec![0.0; 128]], 44_100)
+            .expect("silent ir");
+        // clamped rms = 0.000125 => scale = 0.00125 / 0.000125 = 10.0
+        assert!((norm_conv.normalization_scale() - 10.0).abs() < 1e-5);
+        assert!(
+            norm_conv
+                .set_impulse_response(vec![vec![1.0]; 3], 48_000)
+                .is_err()
+        );
+
+        // 4-channel true-stereo matrix: out_l = in_l*ir0 + in_r*ir2, out_r = in_l*ir1 + in_r*ir3
+        let mut quad = ConvolverNode::new();
+        quad.set_normalize(false);
+        let ir0 = vec![1.0, 0.0, 0.0, 0.0];
+        let ir1 = vec![0.0, 0.5, 0.0, 0.0];
+        let ir2 = vec![0.0, 0.0, 0.25, 0.0];
+        let ir3 = vec![0.0, 0.0, 0.0, 0.75];
+        quad.set_impulse_response(vec![ir0, ir1, ir2, ir3], 48_000)
+            .expect("4ch ir");
+        let mut stereo = vec![
+            1.0, 2.0, // frame 0
+            0.0, 0.0, // frame 1
+            0.0, 0.0, // frame 2
+            0.0, 0.0, // frame 3
+        ];
+        quad.process_interleaved(&mut stereo, 2);
+        // frame 0: l = 1*1 = 1, r = 0
+        // frame 1: l = 0, r = 1*0.5 = 0.5
+        // frame 2: l = 2*0.25 = 0.5, r = 0
+        // frame 3: l = 0, r = 2*0.75 = 1.5
+        let want = [1.0f32, 0.0, 0.0, 0.5, 0.5, 0.0, 0.0, 1.5];
+        for (i, (&got, &exp)) in stereo.iter().zip(&want).enumerate() {
+            assert!(
+                (got - exp).abs() < 1e-5,
+                "4ch true-stereo idx={i} got={got} want={exp}"
+            );
+        }
+    }
+
+    #[test]
+    fn wave_shaper_curve_interpolation_and_oversampling_suppress_aliasing_in_audio_graph() {
+        let mut shaper = WaveShaperNode::new();
+        assert!(shaper.set_curve(Some(vec![0.0])).is_err());
+        shaper
+            .set_curve(Some(vec![-1.0, 0.0, 1.0]))
+            .expect("linear curve");
+        let mut test_pts = vec![-1.5f32, -1.0, -0.5, 0.0, 0.5, 1.0, 1.5];
+        shaper.process_interleaved(&mut test_pts, 1);
+        let want_pts = [-1.0f32, -1.0, -0.5, 0.0, 0.5, 1.0, 1.0];
+        for (got, want) in test_pts.iter().zip(&want_pts) {
+            assert!((got - want).abs() < 1e-6, "got={got} want={want}");
+        }
+
+        // cubic shaper on 10 khz sine at 48 khz produces 30 khz harmonic that aliases to 18 khz
+        // without oversampling; 2x and 4x half-band oversampling filter it before decimation
+        let rate = 48_000u32;
+        let frames = 2048usize;
+        let curve_len = 2049usize;
+        let cubic_curve: Vec<f32> = (0..curve_len)
+            .map(|i| {
+                let x = 2.0 * (i as f32 / (curve_len - 1) as f32) - 1.0;
+                x * x * x
+            })
+            .collect();
+
+        let alias_mag_at_18khz = |mode: WaveShaperOversample| -> f64 {
+            let mut graph = AudioGraph::new();
+            let mut ws = WaveShaperNode::new();
+            ws.set_curve(Some(cubic_curve.clone())).expect("cubic");
+            ws.set_oversample(mode);
+            graph.push_wave_shaper(ws);
+            let mut sig = sine_interleaved(10_000.0, rate, frames, 1);
+            graph.process(&mut sig, 1, rate);
+            // measure discrete fourier component at 18 khz over settled second half
+            let slice = &sig[512..];
+            let mut re = 0.0f64;
+            let mut im = 0.0f64;
+            for (n, &s) in slice.iter().enumerate() {
+                let angle = std::f64::consts::TAU * 18_000.0 * n as f64 / f64::from(rate);
+                re += f64::from(s) * angle.cos();
+                im -= f64::from(s) * angle.sin();
+            }
+            (re * re + im * im).sqrt() / slice.len() as f64
+        };
+
+        let mag_none = alias_mag_at_18khz(WaveShaperOversample::None);
+        let mag_2x = alias_mag_at_18khz(WaveShaperOversample::X2);
+        let mag_4x = alias_mag_at_18khz(WaveShaperOversample::X4);
+        assert!(
+            mag_none > 0.1,
+            "expected strong 18 khz alias without oversampling, got {mag_none}"
+        );
+        assert!(
+            mag_2x < mag_none * 0.01 && mag_4x < mag_none * 0.01,
+            "expected >40 db alias suppression, got none={mag_none} x2={mag_2x} x4={mag_4x}"
+        );
+
+        // unity dc preservation across 2x and 4x half-band filters
+        for mode in [WaveShaperOversample::X2, WaveShaperOversample::X4] {
+            let mut dc_shaper = WaveShaperNode::new();
+            dc_shaper
+                .set_curve(Some(vec![-1.0, 0.0, 1.0]))
+                .expect("identity");
+            dc_shaper.set_oversample(mode);
+            let mut dc = vec![0.75f32; 256];
+            dc_shaper.process_interleaved(&mut dc, 1);
+            assert!(
+                (dc[255] - 0.75).abs() < 1e-4,
+                "mode={mode:?} dc settled to {}",
+                dc[255]
+            );
+        }
     }
 }

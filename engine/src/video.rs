@@ -3155,6 +3155,3202 @@ fn to_image(width: u32, height: u32, bgra: &[u8]) -> Option<Image> {
     })
 }
 
+const MP4_VIDEO_TIMESCALE: u32 = 90_000;
+const MP4_MOVIE_TIMESCALE: u32 = 1_000;
+const MAX_DEMUX_SAMPLES: usize = 500_000;
+const MAX_DEMUX_BOX_DEPTH: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContainerKind {
+    Mp4,
+    Webm,
+    Wav,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MediaRecorderState {
+    Inactive,
+    Recording,
+    Paused,
+    Stopped,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WavSampleFormat {
+    Pcm16,
+    Float32,
+}
+
+pub struct DemuxedMedia {
+    pub container: ContainerKind,
+    pub mime_type: String,
+    pub duration_us: u64,
+    pub video_config: Option<VideoDecoderConfig>,
+    pub video_chunks: Vec<EncodedVideoChunk>,
+    pub audio_config: Option<AudioDecoderConfig>,
+    pub audio_chunks: Vec<EncodedAudioChunk>,
+    pub pcm_audio: Option<DecodedAudioData>,
+}
+
+impl MediaSource {
+    pub fn mp4_muxer() -> Mp4Muxer {
+        Mp4Muxer::new()
+    }
+
+    pub fn webm_muxer() -> WebmMuxer {
+        WebmMuxer::new()
+    }
+
+    pub fn wav_muxer(sample_rate: u32, channels: u16, float32: bool) -> Result<WavMuxer, String> {
+        let format = if float32 {
+            WavSampleFormat::Float32
+        } else {
+            WavSampleFormat::Pcm16
+        };
+        WavMuxer::new(sample_rate, channels, format)
+    }
+
+    pub fn media_recorder(mime_type: &str) -> Result<MediaRecorderHost, String> {
+        MediaRecorderHost::new(mime_type)
+    }
+
+    pub fn demux_bytes(bytes: &[u8]) -> Result<DemuxedMedia, String> {
+        ContainerDemuxer::demux(bytes)
+    }
+}
+
+fn is_annex_b(data: &[u8]) -> bool {
+    data.starts_with(&[0, 0, 0, 1]) || data.starts_with(&[0, 0, 1])
+}
+
+fn split_annex_b_nalus(data: &[u8]) -> Vec<&[u8]> {
+    let mut nalus = Vec::new();
+    let len = data.len();
+    let mut i = 0usize;
+    let mut current_start: Option<usize> = None;
+    while i < len {
+        let start_code_len = if i + 3 < len
+            && data[i] == 0
+            && data[i + 1] == 0
+            && data[i + 2] == 0
+            && data[i + 3] == 1
+        {
+            4
+        } else if i + 2 < len && data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+            3
+        } else {
+            0
+        };
+        if start_code_len > 0 {
+            if let Some(start) = current_start {
+                let mut end = i;
+                while end > start && data[end - 1] == 0 {
+                    end -= 1;
+                }
+                if end > start {
+                    nalus.push(&data[start..end]);
+                }
+            }
+            i += start_code_len;
+            current_start = Some(i);
+        } else {
+            i += 1;
+        }
+    }
+    if let Some(start) = current_start {
+        let mut end = len;
+        while end > start && data[end - 1] == 0 {
+            end -= 1;
+        }
+        if end > start {
+            nalus.push(&data[start..end]);
+        }
+    }
+    nalus
+}
+
+fn build_avcc_from_params(sps_list: &[Vec<u8>], pps_list: &[Vec<u8>]) -> Option<Vec<u8>> {
+    let first_sps = sps_list.first()?;
+    if first_sps.len() < 4 || pps_list.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(16 + first_sps.len());
+    out.push(1);
+    out.push(first_sps[1]);
+    out.push(first_sps[2]);
+    out.push(first_sps[3]);
+    // 4-byte length prefix field size
+    out.push(0xFF);
+    let sps_count = sps_list.len().min(31);
+    out.push(0xE0 | sps_count as u8);
+    for sps in sps_list.iter().take(sps_count) {
+        if let Ok(len) = u16::try_from(sps.len()) {
+            out.extend_from_slice(&len.to_be_bytes());
+            out.extend_from_slice(sps);
+        }
+    }
+    let pps_count = pps_list.len().min(255);
+    out.push(pps_count as u8);
+    for pps in pps_list.iter().take(pps_count) {
+        if let Ok(len) = u16::try_from(pps.len()) {
+            out.extend_from_slice(&len.to_be_bytes());
+            out.extend_from_slice(pps);
+        }
+    }
+    Some(out)
+}
+
+fn build_hvcc_from_params(
+    vps_list: &[Vec<u8>],
+    sps_list: &[Vec<u8>],
+    pps_list: &[Vec<u8>],
+) -> Option<Vec<u8>> {
+    if sps_list.is_empty() && pps_list.is_empty() {
+        return None;
+    }
+    let mut arrays: Vec<(u8, &[Vec<u8>])> = Vec::new();
+    if !vps_list.is_empty() {
+        arrays.push((32, vps_list));
+    }
+    if !sps_list.is_empty() {
+        arrays.push((33, sps_list));
+    }
+    if !pps_list.is_empty() {
+        arrays.push((34, pps_list));
+    }
+    let mut out = Vec::with_capacity(48);
+    out.push(1);
+    // general profile space/tier/idc, compatibility flags, constraint flags, level idc
+    out.extend_from_slice(&[
+        0x01, 0x60, 0x00, 0x00, 0x00, 0x90, 0x00, 0x00, 0x00, 0x00, 0x00, 93,
+    ]);
+    out.extend_from_slice(&0xF000u16.to_be_bytes());
+    out.push(0xFC);
+    out.push(0xFD);
+    out.push(0xF8);
+    out.push(0xF8);
+    out.extend_from_slice(&0u16.to_be_bytes());
+    // 4-byte length prefix
+    out.push(0x0F);
+    out.push(arrays.len() as u8);
+    for (nal_type, list) in arrays {
+        out.push(0x80 | (nal_type & 0x3F));
+        let count = list.len().min(u16::MAX as usize) as u16;
+        out.extend_from_slice(&count.to_be_bytes());
+        for nalu in list.iter().take(count as usize) {
+            if let Ok(len) = u16::try_from(nalu.len()) {
+                out.extend_from_slice(&len.to_be_bytes());
+                out.extend_from_slice(nalu);
+            }
+        }
+    }
+    Some(out)
+}
+
+fn convert_h264_sample_for_mp4(
+    data: &[u8],
+    sps_out: &mut Vec<Vec<u8>>,
+    pps_out: &mut Vec<Vec<u8>>,
+) -> Result<Vec<u8>, String> {
+    if !is_annex_b(data) {
+        return Ok(data.to_vec());
+    }
+    let nalus = split_annex_b_nalus(data);
+    let mut sample = Vec::with_capacity(data.len() + nalus.len() * 4);
+    let mut fallback = Vec::with_capacity(data.len() + nalus.len() * 4);
+    for nalu in nalus {
+        let Some(&hdr) = nalu.first() else {
+            continue;
+        };
+        let nal_type = hdr & 0x1F;
+        let len_u32 = u32::try_from(nalu.len())
+            .map_err(|_| "h264 nalu exceeds u32 byte length".to_string())?;
+        fallback.extend_from_slice(&len_u32.to_be_bytes());
+        fallback.extend_from_slice(nalu);
+        match nal_type {
+            7 => {
+                if !sps_out.iter().any(|existing| existing.as_slice() == nalu) {
+                    sps_out.push(nalu.to_vec());
+                }
+            }
+            8 => {
+                if !pps_out.iter().any(|existing| existing.as_slice() == nalu) {
+                    pps_out.push(nalu.to_vec());
+                }
+            }
+            9 => {}
+            _ => {
+                sample.extend_from_slice(&len_u32.to_be_bytes());
+                sample.extend_from_slice(nalu);
+            }
+        }
+    }
+    if sample.is_empty() {
+        Ok(fallback)
+    } else {
+        Ok(sample)
+    }
+}
+
+fn convert_hevc_sample_for_mp4(
+    data: &[u8],
+    vps_out: &mut Vec<Vec<u8>>,
+    sps_out: &mut Vec<Vec<u8>>,
+    pps_out: &mut Vec<Vec<u8>>,
+) -> Result<Vec<u8>, String> {
+    if !is_annex_b(data) {
+        return Ok(data.to_vec());
+    }
+    let nalus = split_annex_b_nalus(data);
+    let mut sample = Vec::with_capacity(data.len() + nalus.len() * 4);
+    let mut fallback = Vec::with_capacity(data.len() + nalus.len() * 4);
+    for nalu in nalus {
+        let Some(&hdr) = nalu.first() else {
+            continue;
+        };
+        let nal_type = (hdr >> 1) & 0x3F;
+        let len_u32 = u32::try_from(nalu.len())
+            .map_err(|_| "hevc nalu exceeds u32 byte length".to_string())?;
+        fallback.extend_from_slice(&len_u32.to_be_bytes());
+        fallback.extend_from_slice(nalu);
+        match nal_type {
+            32 => {
+                if !vps_out.iter().any(|existing| existing.as_slice() == nalu) {
+                    vps_out.push(nalu.to_vec());
+                }
+            }
+            33 => {
+                if !sps_out.iter().any(|existing| existing.as_slice() == nalu) {
+                    sps_out.push(nalu.to_vec());
+                }
+            }
+            34 => {
+                if !pps_out.iter().any(|existing| existing.as_slice() == nalu) {
+                    pps_out.push(nalu.to_vec());
+                }
+            }
+            35 => {}
+            _ => {
+                sample.extend_from_slice(&len_u32.to_be_bytes());
+                sample.extend_from_slice(nalu);
+            }
+        }
+    }
+    if sample.is_empty() {
+        Ok(fallback)
+    } else {
+        Ok(sample)
+    }
+}
+
+const AAC_SAMPLE_RATES: [u32; 13] = [
+    96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025, 8_000,
+    7_350,
+];
+
+fn synthesize_aac_specific_config(sample_rate: u32, channels: u32) -> Vec<u8> {
+    let object_type: u8 = 2;
+    let ch = channels.clamp(1, 7) as u8;
+    if let Some(freq_idx) = AAC_SAMPLE_RATES.iter().position(|&r| r == sample_rate) {
+        let idx = freq_idx as u8;
+        vec![
+            (object_type << 3) | (idx >> 1),
+            ((idx & 1) << 7) | (ch << 3),
+        ]
+    } else {
+        let freq_idx = 0x0Fu8;
+        let r = sample_rate & 0x00FF_FFFF;
+        vec![
+            (object_type << 3) | (freq_idx >> 1),
+            ((freq_idx & 1) << 7) | ((r >> 17) as u8 & 0x7F),
+            ((r >> 9) as u8),
+            ((r >> 1) as u8),
+            (((r & 1) as u8) << 7) | (ch << 3),
+        ]
+    }
+}
+
+fn strip_aac_adts_if_present(data: &[u8]) -> (&[u8], Option<Vec<u8>>) {
+    if data.len() >= 7 && data[0] == 0xFF && (data[1] & 0xF0) == 0xF0 {
+        let protection_absent = (data[1] & 0x01) != 0;
+        let header_len = if protection_absent { 7usize } else { 9usize };
+        let frame_len = ((usize::from(data[3] & 0x03)) << 11)
+            | (usize::from(data[4]) << 3)
+            | (usize::from(data[5]) >> 5);
+        if data.len() >= header_len && frame_len >= header_len && frame_len <= data.len() {
+            let object_type = ((data[2] >> 6) & 0x03) + 1;
+            let freq_idx = (data[2] >> 2) & 0x0F;
+            let ch = ((data[2] & 0x01) << 2) | ((data[3] >> 6) & 0x03);
+            let asc = vec![
+                (object_type << 3) | (freq_idx >> 1),
+                ((freq_idx & 1) << 7) | (ch << 3),
+            ];
+            return (&data[header_len..frame_len], Some(asc));
+        }
+    }
+    (data, None)
+}
+
+fn synthesize_opus_head(sample_rate: u32, channels: u32, existing: Option<&[u8]>) -> Vec<u8> {
+    if let Some(raw) = existing
+        && raw.len() >= 19
+        && raw.starts_with(b"OpusHead")
+    {
+        return raw.to_vec();
+    }
+    let mut head = Vec::with_capacity(19);
+    head.extend_from_slice(b"OpusHead");
+    head.push(1);
+    head.push(channels.clamp(1, 255) as u8);
+    // standard 312-sample (6.5 ms at 48 khz) encoder pre-skip
+    head.extend_from_slice(&312u16.to_le_bytes());
+    head.extend_from_slice(&sample_rate.to_le_bytes());
+    head.extend_from_slice(&0i16.to_le_bytes());
+    head.push(0);
+    head
+}
+
+fn opus_head_to_dops(opus_head: &[u8]) -> Vec<u8> {
+    let channels = opus_head.get(9).copied().unwrap_or(2);
+    let pre_skip = opus_head
+        .get(10..12)
+        .and_then(|s| s.try_into().ok())
+        .map(u16::from_le_bytes)
+        .unwrap_or(312);
+    let input_rate = opus_head
+        .get(12..16)
+        .and_then(|s| s.try_into().ok())
+        .map(u32::from_le_bytes)
+        .unwrap_or(48_000);
+    let gain = opus_head
+        .get(16..18)
+        .and_then(|s| s.try_into().ok())
+        .map(i16::from_le_bytes)
+        .unwrap_or(0);
+    let mapping = opus_head.get(18).copied().unwrap_or(0);
+    let mut dops = Vec::with_capacity(11 + opus_head.len().saturating_sub(19));
+    dops.push(0);
+    dops.push(channels);
+    dops.extend_from_slice(&pre_skip.to_be_bytes());
+    dops.extend_from_slice(&input_rate.to_be_bytes());
+    dops.extend_from_slice(&gain.to_be_bytes());
+    dops.push(mapping);
+    if mapping > 0 && opus_head.len() > 19 {
+        dops.extend_from_slice(&opus_head[19..]);
+    }
+    dops
+}
+
+fn dops_to_opus_head(dops: &[u8], fallback_rate: u32, fallback_channels: u32) -> Vec<u8> {
+    if dops.len() < 11 {
+        return synthesize_opus_head(fallback_rate, fallback_channels, None);
+    }
+    let channels = dops[1];
+    let pre_skip = u16::from_be_bytes([dops[2], dops[3]]);
+    let input_rate = u32::from_be_bytes([dops[4], dops[5], dops[6], dops[7]]);
+    let gain = i16::from_be_bytes([dops[8], dops[9]]);
+    let mapping = dops[10];
+    let mut head = Vec::with_capacity(19 + dops.len().saturating_sub(11));
+    head.extend_from_slice(b"OpusHead");
+    head.push(1);
+    head.push(channels);
+    head.extend_from_slice(&pre_skip.to_le_bytes());
+    head.extend_from_slice(&input_rate.to_le_bytes());
+    head.extend_from_slice(&gain.to_le_bytes());
+    head.push(mapping);
+    if mapping > 0 && dops.len() > 11 {
+        head.extend_from_slice(&dops[11..]);
+    }
+    head
+}
+
+fn write_mp4_box(out: &mut Vec<u8>, tag: &[u8; 4], body: &[u8]) {
+    let total = 8u32.saturating_add(body.len() as u32);
+    out.extend_from_slice(&total.to_be_bytes());
+    out.extend_from_slice(tag);
+    out.extend_from_slice(body);
+}
+
+fn write_mp4_fullbox(out: &mut Vec<u8>, tag: &[u8; 4], version: u8, flags: u32, body: &[u8]) {
+    let total = 12u32.saturating_add(body.len() as u32);
+    out.extend_from_slice(&total.to_be_bytes());
+    out.extend_from_slice(tag);
+    let vf = (u32::from(version) << 24) | (flags & 0x00FF_FFFF);
+    out.extend_from_slice(&vf.to_be_bytes());
+    out.extend_from_slice(body);
+}
+
+fn write_mp4_descr_len(out: &mut Vec<u8>, len: usize) {
+    let len = len as u32;
+    if len >= (1 << 21) {
+        out.push(((len >> 21) as u8 & 0x7F) | 0x80);
+    }
+    if len >= (1 << 14) {
+        out.push(((len >> 14) as u8 & 0x7F) | 0x80);
+    }
+    if len >= (1 << 7) {
+        out.push(((len >> 7) as u8 & 0x7F) | 0x80);
+    }
+    out.push((len & 0x7F) as u8);
+}
+
+fn build_esds_body(track_id: u16, asc: &[u8]) -> Vec<u8> {
+    let mut dec_spec = Vec::with_capacity(2 + asc.len());
+    dec_spec.push(0x05);
+    write_mp4_descr_len(&mut dec_spec, asc.len());
+    dec_spec.extend_from_slice(asc);
+
+    let mut dec_cfg_body = Vec::with_capacity(13 + dec_spec.len());
+    dec_cfg_body.push(0x40);
+    dec_cfg_body.push(0x15);
+    dec_cfg_body.extend_from_slice(&[0, 0, 0]);
+    dec_cfg_body.extend_from_slice(&128_000u32.to_be_bytes());
+    dec_cfg_body.extend_from_slice(&128_000u32.to_be_bytes());
+    dec_cfg_body.extend_from_slice(&dec_spec);
+
+    let mut dec_cfg = Vec::with_capacity(2 + dec_cfg_body.len());
+    dec_cfg.push(0x04);
+    write_mp4_descr_len(&mut dec_cfg, dec_cfg_body.len());
+    dec_cfg.extend_from_slice(&dec_cfg_body);
+
+    let sl_cfg = [0x06u8, 0x01, 0x02];
+    let mut es_body = Vec::with_capacity(3 + dec_cfg.len() + sl_cfg.len());
+    es_body.extend_from_slice(&track_id.to_be_bytes());
+    es_body.push(0x00);
+    es_body.extend_from_slice(&dec_cfg);
+    es_body.extend_from_slice(&sl_cfg);
+
+    let mut out = Vec::with_capacity(2 + es_body.len());
+    out.push(0x03);
+    write_mp4_descr_len(&mut out, es_body.len());
+    out.extend_from_slice(&es_body);
+    out
+}
+
+fn us_to_ticks(us: i64, timescale: u32) -> i64 {
+    let num = i128::from(us) * i128::from(timescale);
+    let rounded = if num >= 0 {
+        (num + 500_000) / 1_000_000
+    } else {
+        (num - 500_000) / 1_000_000
+    };
+    rounded.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+}
+
+fn ticks_to_us(ticks: i64, timescale: u32) -> i64 {
+    if timescale == 0 {
+        return 0;
+    }
+    let den = i128::from(timescale);
+    let num = i128::from(ticks) * 1_000_000;
+    let rounded = if num >= 0 {
+        (num + den / 2) / den
+    } else {
+        (num - den / 2) / den
+    };
+    rounded.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+}
+
+struct Mp4Sample {
+    pts_us: i64,
+    duration_us: Option<u64>,
+    is_key: bool,
+    data: Vec<u8>,
+}
+
+struct Mp4VideoTrack {
+    codec: MediaCodec,
+    width: u32,
+    height: u32,
+    timescale: u32,
+    description: Option<Vec<u8>>,
+    vps: Vec<Vec<u8>>,
+    sps: Vec<Vec<u8>>,
+    pps: Vec<Vec<u8>>,
+    samples: Vec<Mp4Sample>,
+}
+
+struct Mp4AudioTrack {
+    codec: MediaCodec,
+    sample_rate: u32,
+    channels: u32,
+    timescale: u32,
+    description: Option<Vec<u8>>,
+    samples: Vec<Mp4Sample>,
+}
+
+struct Mp4TrackTiming {
+    dts: Vec<u64>,
+    durations: Vec<u32>,
+    cts_offsets: Vec<i32>,
+    has_ctts: bool,
+    ctts_signed: bool,
+    total_duration: u64,
+}
+
+fn compute_mp4_track_timing(
+    samples: &[Mp4Sample],
+    timescale: u32,
+    default_delta: u32,
+) -> Mp4TrackTiming {
+    if samples.is_empty() {
+        return Mp4TrackTiming {
+            dts: Vec::new(),
+            durations: Vec::new(),
+            cts_offsets: Vec::new(),
+            has_ctts: false,
+            ctts_signed: false,
+            total_duration: 0,
+        };
+    }
+    let min_pts = samples.iter().map(|s| s.pts_us).min().unwrap_or(0);
+    let pts_ticks: Vec<i64> = samples
+        .iter()
+        .map(|s| us_to_ticks(s.pts_us.saturating_sub(min_pts), timescale))
+        .collect();
+    let monotonic = pts_ticks.windows(2).all(|w| w[1] >= w[0]);
+
+    let mut dts = Vec::with_capacity(samples.len());
+    let mut durations = Vec::with_capacity(samples.len());
+    let mut cts_offsets = Vec::with_capacity(samples.len());
+    let mut has_ctts = false;
+    let mut ctts_signed = false;
+
+    if monotonic {
+        let mut cursor = 0u64;
+        for i in 0..samples.len() {
+            let target = pts_ticks[i].max(0) as u64;
+            let sample_dts = if i == 0 {
+                0
+            } else {
+                target.max(cursor.saturating_add(1))
+            };
+            if i > 0 {
+                let prev_delta = sample_dts
+                    .saturating_sub(dts[i - 1])
+                    .clamp(1, u64::from(u32::MAX)) as u32;
+                durations.push(prev_delta);
+            }
+            dts.push(sample_dts);
+            let cts = (pts_ticks[i] - sample_dts as i64)
+                .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+            if cts != 0 {
+                has_ctts = true;
+                if cts < 0 {
+                    ctts_signed = true;
+                }
+            }
+            cts_offsets.push(cts);
+            cursor = sample_dts;
+        }
+        let last_dur = samples
+            .last()
+            .and_then(|s| s.duration_us)
+            .map(|d| us_to_ticks(d as i64, timescale).max(1) as u32)
+            .or_else(|| durations.last().copied())
+            .unwrap_or(default_delta.max(1));
+        durations.push(last_dur);
+    } else {
+        let mut cursor = 0u64;
+        for sample in samples {
+            let delta = sample
+                .duration_us
+                .map(|d| us_to_ticks(d as i64, timescale).clamp(1, i64::from(u32::MAX)) as u32)
+                .unwrap_or(default_delta.max(1));
+            dts.push(cursor);
+            durations.push(delta);
+            cursor = cursor.saturating_add(u64::from(delta));
+        }
+        for i in 0..samples.len() {
+            let cts = (pts_ticks[i] - dts[i] as i64).clamp(i64::from(i32::MIN), i64::from(i32::MAX))
+                as i32;
+            if cts != 0 {
+                has_ctts = true;
+                if cts < 0 {
+                    ctts_signed = true;
+                }
+            }
+            cts_offsets.push(cts);
+        }
+    }
+
+    let total_duration = dts
+        .last()
+        .copied()
+        .unwrap_or(0)
+        .saturating_add(u64::from(durations.last().copied().unwrap_or(0)));
+    Mp4TrackTiming {
+        dts,
+        durations,
+        cts_offsets,
+        has_ctts,
+        ctts_signed,
+        total_duration,
+    }
+}
+
+struct Mp4ChunkRun {
+    sample_count: u32,
+    mdat_relative_offset: u64,
+}
+
+// pure-rust iso bmff (mp4) fast-start muxer supporting h264, hevc, vp9, av1, aac, and opus
+pub struct Mp4Muxer {
+    video: Option<Mp4VideoTrack>,
+    audio: Option<Mp4AudioTrack>,
+}
+
+impl Default for Mp4Muxer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Mp4Muxer {
+    pub fn new() -> Self {
+        Self {
+            video: None,
+            audio: None,
+        }
+    }
+
+    pub fn add_video_track(
+        &mut self,
+        codec: MediaCodec,
+        width: u32,
+        height: u32,
+        description: Option<&[u8]>,
+    ) -> Result<(), String> {
+        if !codec.is_video() {
+            return Err(format!("{codec:?} is not a video codec"));
+        }
+        if width == 0 || height == 0 || width > MAX_WEBCODECS_DIM || height > MAX_WEBCODECS_DIM {
+            return Err(format!("invalid mp4 video dimensions {width}x{height}"));
+        }
+        let mut vps = Vec::new();
+        let mut sps = Vec::new();
+        let mut pps = Vec::new();
+        let parsed_desc = match (codec, description) {
+            (MediaCodec::H264, Some(desc)) if is_annex_b(desc) => {
+                let _ = convert_h264_sample_for_mp4(desc, &mut sps, &mut pps)?;
+                build_avcc_from_params(&sps, &pps)
+            }
+            (MediaCodec::Hevc, Some(desc)) if is_annex_b(desc) => {
+                let _ = convert_hevc_sample_for_mp4(desc, &mut vps, &mut sps, &mut pps)?;
+                build_hvcc_from_params(&vps, &sps, &pps)
+            }
+            (_, Some(desc)) if !desc.is_empty() => Some(desc.to_vec()),
+            _ => None,
+        };
+        self.video = Some(Mp4VideoTrack {
+            codec,
+            width,
+            height,
+            timescale: MP4_VIDEO_TIMESCALE,
+            description: parsed_desc,
+            vps,
+            sps,
+            pps,
+            samples: Vec::new(),
+        });
+        Ok(())
+    }
+
+    pub fn add_audio_track(
+        &mut self,
+        codec: MediaCodec,
+        sample_rate: u32,
+        channels: u32,
+        description: Option<&[u8]>,
+    ) -> Result<(), String> {
+        if !codec.is_audio() {
+            return Err(format!("{codec:?} is not an audio codec"));
+        }
+        if !(MIN_WEBCODECS_AUDIO_RATE..=MAX_WEBCODECS_AUDIO_RATE).contains(&sample_rate)
+            || !(1..=MAX_WEBCODECS_AUDIO_CHANNELS).contains(&channels)
+        {
+            return Err(format!(
+                "invalid mp4 audio format {sample_rate} hz / {channels} ch"
+            ));
+        }
+        let timescale = match codec {
+            MediaCodec::Opus => 48_000,
+            MediaCodec::Aac => sample_rate,
+            _ => unreachable!(),
+        };
+        self.audio = Some(Mp4AudioTrack {
+            codec,
+            sample_rate,
+            channels,
+            timescale,
+            description: description.filter(|d| !d.is_empty()).map(|d| d.to_vec()),
+            samples: Vec::new(),
+        });
+        Ok(())
+    }
+
+    pub fn write_video_packet(&mut self, packet: &EncodedVideoPacket) -> Result<(), String> {
+        if self.video.is_none() {
+            let cfg = packet
+                .decoder_config
+                .as_ref()
+                .ok_or_else(|| "mp4 video track not configured before first packet".to_string())?;
+            let codec = MediaCodec::from_rfc6381(&cfg.codec)
+                .filter(|c| c.is_video())
+                .ok_or_else(|| format!("unsupported mp4 video codec: {}", cfg.codec))?;
+            let width = cfg
+                .coded_width
+                .ok_or_else(|| "mp4 video config missing coded_width".to_string())?;
+            let height = cfg
+                .coded_height
+                .ok_or_else(|| "mp4 video config missing coded_height".to_string())?;
+            self.add_video_track(codec, width, height, cfg.description.as_deref())?;
+        }
+        let track = self.video.as_mut().expect("video track initialized");
+        if track.description.is_none()
+            && let Some(desc) = packet
+                .decoder_config
+                .as_ref()
+                .and_then(|c| c.description.as_deref())
+            && !desc.is_empty()
+        {
+            track.description = Some(desc.to_vec());
+        }
+        if packet.chunk.data.is_empty() {
+            return Err("mp4 video packet payload must not be empty".to_string());
+        }
+        let payload = match track.codec {
+            MediaCodec::H264 => {
+                convert_h264_sample_for_mp4(&packet.chunk.data, &mut track.sps, &mut track.pps)?
+            }
+            MediaCodec::Hevc => convert_hevc_sample_for_mp4(
+                &packet.chunk.data,
+                &mut track.vps,
+                &mut track.sps,
+                &mut track.pps,
+            )?,
+            MediaCodec::Vp9 | MediaCodec::Av1 => packet.chunk.data.to_vec(),
+            MediaCodec::Opus | MediaCodec::Aac => unreachable!(),
+        };
+        track.samples.push(Mp4Sample {
+            pts_us: packet.chunk.timestamp_us,
+            duration_us: packet.chunk.duration_us,
+            is_key: packet.chunk.kind == EncodedChunkKind::Key,
+            data: payload,
+        });
+        Ok(())
+    }
+
+    pub fn write_audio_packet(&mut self, packet: &EncodedAudioPacket) -> Result<(), String> {
+        if self.audio.is_none() {
+            let cfg = packet
+                .decoder_config
+                .as_ref()
+                .ok_or_else(|| "mp4 audio track not configured before first packet".to_string())?;
+            let codec = MediaCodec::from_rfc6381(&cfg.codec)
+                .filter(|c| c.is_audio())
+                .ok_or_else(|| format!("unsupported mp4 audio codec: {}", cfg.codec))?;
+            self.add_audio_track(
+                codec,
+                cfg.sample_rate,
+                cfg.number_of_channels,
+                cfg.description.as_deref(),
+            )?;
+        }
+        let track = self.audio.as_mut().expect("audio track initialized");
+        if track.description.is_none()
+            && let Some(desc) = packet
+                .decoder_config
+                .as_ref()
+                .and_then(|c| c.description.as_deref())
+            && !desc.is_empty()
+        {
+            track.description = Some(desc.to_vec());
+        }
+        if packet.chunk.data.is_empty() {
+            return Err("mp4 audio packet payload must not be empty".to_string());
+        }
+        let payload = match track.codec {
+            MediaCodec::Aac => {
+                let (raw, adts_asc) = strip_aac_adts_if_present(&packet.chunk.data);
+                if track.description.is_none()
+                    && let Some(asc) = adts_asc
+                {
+                    track.description = Some(asc);
+                }
+                raw.to_vec()
+            }
+            MediaCodec::Opus => packet.chunk.data.to_vec(),
+            _ => unreachable!(),
+        };
+        track.samples.push(Mp4Sample {
+            pts_us: packet.chunk.timestamp_us,
+            duration_us: packet.chunk.duration_us,
+            is_key: true,
+            data: payload,
+        });
+        Ok(())
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub fn finish(self) -> Result<Vec<u8>, String> {
+        let has_video = self.video.as_ref().is_some_and(|v| !v.samples.is_empty());
+        let has_audio = self.audio.as_ref().is_some_and(|a| !a.samples.is_empty());
+        if !has_video && !has_audio {
+            return Err("mp4 muxer requires at least one video or audio sample".to_string());
+        }
+
+        let video_timing = self
+            .video
+            .as_ref()
+            .filter(|v| !v.samples.is_empty())
+            .map(|v| compute_mp4_track_timing(&v.samples, v.timescale, v.timescale / 30));
+        let audio_timing = self
+            .audio
+            .as_ref()
+            .filter(|a| !a.samples.is_empty())
+            .map(|a| {
+                let def = match a.codec {
+                    MediaCodec::Opus => 960,
+                    MediaCodec::Aac => 1024,
+                    _ => 1024,
+                };
+                compute_mp4_track_timing(&a.samples, a.timescale, def)
+            });
+
+        // interleave video and audio payloads into mdat in dts order, merging contiguous track runs
+        let mut order: Vec<(u64, u8, usize)> = Vec::new();
+        if let (Some(v), Some(vt)) = (&self.video, &video_timing) {
+            for (idx, &dts) in vt.dts.iter().enumerate() {
+                let dts_us = ticks_to_us(dts as i64, v.timescale).max(0) as u64;
+                order.push((dts_us, 0, idx));
+            }
+        }
+        if let (Some(a), Some(at)) = (&self.audio, &audio_timing) {
+            for (idx, &dts) in at.dts.iter().enumerate() {
+                let dts_us = ticks_to_us(dts as i64, a.timescale).max(0) as u64;
+                order.push((dts_us, 1, idx));
+            }
+        }
+        order.sort_by_key(|&(dts_us, kind, idx)| (dts_us, kind, idx));
+
+        let mut mdat_body = Vec::new();
+        let mut video_runs: Vec<Mp4ChunkRun> = Vec::new();
+        let mut audio_runs: Vec<Mp4ChunkRun> = Vec::new();
+        let mut prev_kind: Option<u8> = None;
+        for (_, kind, idx) in order {
+            let bytes = if kind == 0 {
+                &self.video.as_ref().unwrap().samples[idx].data
+            } else {
+                &self.audio.as_ref().unwrap().samples[idx].data
+            };
+            let rel_offset = mdat_body.len() as u64;
+            mdat_body.extend_from_slice(bytes);
+            let runs = if kind == 0 {
+                &mut video_runs
+            } else {
+                &mut audio_runs
+            };
+            if prev_kind == Some(kind)
+                && let Some(last) = runs.last_mut()
+            {
+                last.sample_count = last.sample_count.saturating_add(1);
+            } else {
+                runs.push(Mp4ChunkRun {
+                    sample_count: 1,
+                    mdat_relative_offset: rel_offset,
+                });
+            }
+            prev_kind = Some(kind);
+        }
+
+        let mut ftyp_body = Vec::with_capacity(24);
+        ftyp_body.extend_from_slice(b"isom");
+        ftyp_body.extend_from_slice(&0x0000_0200u32.to_be_bytes());
+        ftyp_body.extend_from_slice(b"isom");
+        ftyp_body.extend_from_slice(b"iso2");
+        if let Some(v) = &self.video {
+            let brand = match v.codec {
+                MediaCodec::H264 => b"avc1",
+                MediaCodec::Hevc => b"hvc1",
+                MediaCodec::Vp9 => b"vp09",
+                MediaCodec::Av1 => b"av01",
+                _ => b"mp41",
+            };
+            ftyp_body.extend_from_slice(brand);
+        }
+        ftyp_body.extend_from_slice(b"mp41");
+        let mut ftyp = Vec::with_capacity(8 + ftyp_body.len());
+        write_mp4_box(&mut ftyp, b"ftyp", &ftyp_body);
+
+        // two-pass fast-start layout places moov before mdat with exact absolute chunk offsets
+        let moov_pass1 = build_mp4_moov(
+            self.video.as_ref().filter(|v| !v.samples.is_empty()),
+            video_timing.as_ref(),
+            &video_runs,
+            self.audio.as_ref().filter(|a| !a.samples.is_empty()),
+            audio_timing.as_ref(),
+            &audio_runs,
+            0,
+            false,
+        )?;
+        let mdat_header_len = if mdat_body.len() as u64 + 8 > u64::from(u32::MAX) {
+            16u64
+        } else {
+            8u64
+        };
+        let tentative_base = ftyp.len() as u64 + moov_pass1.len() as u64 + mdat_header_len;
+        let use_co64 = tentative_base + mdat_body.len() as u64 > u64::from(u32::MAX);
+        let moov_size = if use_co64 {
+            build_mp4_moov(
+                self.video.as_ref().filter(|v| !v.samples.is_empty()),
+                video_timing.as_ref(),
+                &video_runs,
+                self.audio.as_ref().filter(|a| !a.samples.is_empty()),
+                audio_timing.as_ref(),
+                &audio_runs,
+                0,
+                true,
+            )?
+            .len() as u64
+        } else {
+            moov_pass1.len() as u64
+        };
+        let mdat_data_offset = ftyp.len() as u64 + moov_size + mdat_header_len;
+        let moov = build_mp4_moov(
+            self.video.as_ref().filter(|v| !v.samples.is_empty()),
+            video_timing.as_ref(),
+            &video_runs,
+            self.audio.as_ref().filter(|a| !a.samples.is_empty()),
+            audio_timing.as_ref(),
+            &audio_runs,
+            mdat_data_offset,
+            use_co64,
+        )?;
+        debug_assert_eq!(moov.len() as u64, moov_size);
+
+        let mut out = Vec::with_capacity(
+            ftyp.len() + moov.len() + mdat_header_len as usize + mdat_body.len(),
+        );
+        out.extend_from_slice(&ftyp);
+        out.extend_from_slice(&moov);
+        if mdat_header_len == 16 {
+            out.extend_from_slice(&1u32.to_be_bytes());
+            out.extend_from_slice(b"mdat");
+            out.extend_from_slice(&(16u64 + mdat_body.len() as u64).to_be_bytes());
+        } else {
+            let total = (8 + mdat_body.len()) as u32;
+            out.extend_from_slice(&total.to_be_bytes());
+            out.extend_from_slice(b"mdat");
+        }
+        out.extend_from_slice(&mdat_body);
+        Ok(out)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(debug_assertions, inline(never))]
+fn build_mp4_moov(
+    video: Option<&Mp4VideoTrack>,
+    video_timing: Option<&Mp4TrackTiming>,
+    video_runs: &[Mp4ChunkRun],
+    audio: Option<&Mp4AudioTrack>,
+    audio_timing: Option<&Mp4TrackTiming>,
+    audio_runs: &[Mp4ChunkRun],
+    mdat_data_offset: u64,
+    use_co64: bool,
+) -> Result<Vec<u8>, String> {
+    let video_dur_ms = match (video, video_timing) {
+        (Some(v), Some(t)) => {
+            ((u128::from(t.total_duration) * u128::from(MP4_MOVIE_TIMESCALE)
+                + u128::from(v.timescale) / 2)
+                / u128::from(v.timescale.max(1))) as u64
+        }
+        _ => 0,
+    };
+    let audio_dur_ms = match (audio, audio_timing) {
+        (Some(a), Some(t)) => {
+            ((u128::from(t.total_duration) * u128::from(MP4_MOVIE_TIMESCALE)
+                + u128::from(a.timescale) / 2)
+                / u128::from(a.timescale.max(1))) as u64
+        }
+        _ => 0,
+    };
+    let movie_dur_ms = video_dur_ms.max(audio_dur_ms);
+    let track_count = u32::from(video.is_some()) + u32::from(audio.is_some());
+
+    let mut moov_body = Vec::new();
+    let mut mvhd_body = Vec::with_capacity(96);
+    mvhd_body.extend_from_slice(&0u32.to_be_bytes());
+    mvhd_body.extend_from_slice(&0u32.to_be_bytes());
+    mvhd_body.extend_from_slice(&MP4_MOVIE_TIMESCALE.to_be_bytes());
+    mvhd_body.extend_from_slice(&(movie_dur_ms.min(u64::from(u32::MAX)) as u32).to_be_bytes());
+    mvhd_body.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+    mvhd_body.extend_from_slice(&0x0100u16.to_be_bytes());
+    mvhd_body.extend_from_slice(&[0u8; 10]);
+    for &entry in &[0x0001_0000u32, 0, 0, 0, 0x0001_0000, 0, 0, 0, 0x4000_0000] {
+        mvhd_body.extend_from_slice(&entry.to_be_bytes());
+    }
+    mvhd_body.extend_from_slice(&[0u8; 24]);
+    mvhd_body.extend_from_slice(&(track_count + 1).to_be_bytes());
+    write_mp4_fullbox(&mut moov_body, b"mvhd", 0, 0, &mvhd_body);
+
+    let mut next_track_id = 1u32;
+    if let (Some(v), Some(t)) = (video, video_timing) {
+        let trak = build_mp4_video_trak(
+            next_track_id,
+            v,
+            t,
+            video_runs,
+            video_dur_ms,
+            mdat_data_offset,
+            use_co64,
+        )?;
+        moov_body.extend_from_slice(&trak);
+        next_track_id += 1;
+    }
+    if let (Some(a), Some(t)) = (audio, audio_timing) {
+        let trak = build_mp4_audio_trak(
+            next_track_id,
+            a,
+            t,
+            audio_runs,
+            audio_dur_ms,
+            mdat_data_offset,
+            use_co64,
+        )?;
+        moov_body.extend_from_slice(&trak);
+    }
+
+    let mut moov = Vec::with_capacity(8 + moov_body.len());
+    write_mp4_box(&mut moov, b"moov", &moov_body);
+    Ok(moov)
+}
+
+fn build_mp4_tkhd(
+    track_id: u32,
+    duration_ms: u64,
+    width: u32,
+    height: u32,
+    is_audio: bool,
+) -> Vec<u8> {
+    let mut body = Vec::with_capacity(80);
+    body.extend_from_slice(&0u32.to_be_bytes());
+    body.extend_from_slice(&0u32.to_be_bytes());
+    body.extend_from_slice(&track_id.to_be_bytes());
+    body.extend_from_slice(&0u32.to_be_bytes());
+    body.extend_from_slice(&(duration_ms.min(u64::from(u32::MAX)) as u32).to_be_bytes());
+    body.extend_from_slice(&[0u8; 8]);
+    body.extend_from_slice(&0u16.to_be_bytes());
+    body.extend_from_slice(&0u16.to_be_bytes());
+    body.extend_from_slice(&(if is_audio { 0x0100u16 } else { 0u16 }).to_be_bytes());
+    body.extend_from_slice(&0u16.to_be_bytes());
+    for &entry in &[0x0001_0000u32, 0, 0, 0, 0x0001_0000, 0, 0, 0, 0x4000_0000] {
+        body.extend_from_slice(&entry.to_be_bytes());
+    }
+    body.extend_from_slice(&(width.min(0xFFFF) << 16).to_be_bytes());
+    body.extend_from_slice(&(height.min(0xFFFF) << 16).to_be_bytes());
+    let mut out = Vec::with_capacity(12 + body.len());
+    write_mp4_fullbox(&mut out, b"tkhd", 0, 0x000003, &body);
+    out
+}
+
+fn build_mp4_stbl_common(
+    stsd_box: &[u8],
+    samples: &[Mp4Sample],
+    timing: &Mp4TrackTiming,
+    runs: &[Mp4ChunkRun],
+    mdat_data_offset: u64,
+    use_co64: bool,
+    emit_stss: bool,
+) -> Vec<u8> {
+    let mut stbl_body = Vec::new();
+    stbl_body.extend_from_slice(stsd_box);
+
+    // stts: run-length encode consecutive equal sample deltas
+    let mut stts_entries: Vec<(u32, u32)> = Vec::new();
+    for &delta in &timing.durations {
+        if let Some(last) = stts_entries.last_mut()
+            && last.1 == delta
+        {
+            last.0 = last.0.saturating_add(1);
+        } else {
+            stts_entries.push((1, delta));
+        }
+    }
+    let mut stts_body = Vec::with_capacity(4 + stts_entries.len() * 8);
+    stts_body.extend_from_slice(&(stts_entries.len() as u32).to_be_bytes());
+    for (count, delta) in stts_entries {
+        stts_body.extend_from_slice(&count.to_be_bytes());
+        stts_body.extend_from_slice(&delta.to_be_bytes());
+    }
+    write_mp4_fullbox(&mut stbl_body, b"stts", 0, 0, &stts_body);
+
+    if timing.has_ctts {
+        let mut ctts_entries: Vec<(u32, i32)> = Vec::new();
+        for &offset in &timing.cts_offsets {
+            if let Some(last) = ctts_entries.last_mut()
+                && last.1 == offset
+            {
+                last.0 = last.0.saturating_add(1);
+            } else {
+                ctts_entries.push((1, offset));
+            }
+        }
+        let mut ctts_body = Vec::with_capacity(4 + ctts_entries.len() * 8);
+        ctts_body.extend_from_slice(&(ctts_entries.len() as u32).to_be_bytes());
+        for (count, offset) in ctts_entries {
+            ctts_body.extend_from_slice(&count.to_be_bytes());
+            ctts_body.extend_from_slice(&offset.to_be_bytes());
+        }
+        let version = u8::from(timing.ctts_signed);
+        write_mp4_fullbox(&mut stbl_body, b"ctts", version, 0, &ctts_body);
+    }
+
+    if emit_stss {
+        let sync: Vec<u32> = samples
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| s.is_key.then_some((i + 1) as u32))
+            .collect();
+        if !sync.is_empty() && sync.len() < samples.len() {
+            let mut stss_body = Vec::with_capacity(4 + sync.len() * 4);
+            stss_body.extend_from_slice(&(sync.len() as u32).to_be_bytes());
+            for idx in sync {
+                stss_body.extend_from_slice(&idx.to_be_bytes());
+            }
+            write_mp4_fullbox(&mut stbl_body, b"stss", 0, 0, &stss_body);
+        }
+    }
+
+    // stsc: compact consecutive chunks that share identical sample_count
+    let mut stsc_entries: Vec<(u32, u32, u32)> = Vec::new();
+    for (idx, run) in runs.iter().enumerate() {
+        let first_chunk = (idx + 1) as u32;
+        if stsc_entries
+            .last()
+            .is_none_or(|&(_, count, _)| count != run.sample_count)
+        {
+            stsc_entries.push((first_chunk, run.sample_count, 1));
+        }
+    }
+    let mut stsc_body = Vec::with_capacity(4 + stsc_entries.len() * 12);
+    stsc_body.extend_from_slice(&(stsc_entries.len() as u32).to_be_bytes());
+    for (first_chunk, samples_per_chunk, desc_idx) in stsc_entries {
+        stsc_body.extend_from_slice(&first_chunk.to_be_bytes());
+        stsc_body.extend_from_slice(&samples_per_chunk.to_be_bytes());
+        stsc_body.extend_from_slice(&desc_idx.to_be_bytes());
+    }
+    write_mp4_fullbox(&mut stbl_body, b"stsc", 0, 0, &stsc_body);
+
+    let mut stsz_body = Vec::with_capacity(8 + samples.len() * 4);
+    stsz_body.extend_from_slice(&0u32.to_be_bytes());
+    stsz_body.extend_from_slice(&(samples.len() as u32).to_be_bytes());
+    for s in samples {
+        stsz_body.extend_from_slice(&(s.data.len() as u32).to_be_bytes());
+    }
+    write_mp4_fullbox(&mut stbl_body, b"stsz", 0, 0, &stsz_body);
+
+    if use_co64 {
+        let mut co64_body = Vec::with_capacity(4 + runs.len() * 8);
+        co64_body.extend_from_slice(&(runs.len() as u32).to_be_bytes());
+        for run in runs {
+            let abs = mdat_data_offset.saturating_add(run.mdat_relative_offset);
+            co64_body.extend_from_slice(&abs.to_be_bytes());
+        }
+        write_mp4_fullbox(&mut stbl_body, b"co64", 0, 0, &co64_body);
+    } else {
+        let mut stco_body = Vec::with_capacity(4 + runs.len() * 4);
+        stco_body.extend_from_slice(&(runs.len() as u32).to_be_bytes());
+        for run in runs {
+            let abs = mdat_data_offset.saturating_add(run.mdat_relative_offset) as u32;
+            stco_body.extend_from_slice(&abs.to_be_bytes());
+        }
+        write_mp4_fullbox(&mut stbl_body, b"stco", 0, 0, &stco_body);
+    }
+
+    let mut stbl = Vec::with_capacity(8 + stbl_body.len());
+    write_mp4_box(&mut stbl, b"stbl", &stbl_body);
+    stbl
+}
+
+fn build_mp4_dinf() -> Vec<u8> {
+    let mut url_box = Vec::with_capacity(12);
+    write_mp4_fullbox(&mut url_box, b"url ", 0, 1, &[]);
+    let mut dref_body = Vec::with_capacity(4 + url_box.len());
+    dref_body.extend_from_slice(&1u32.to_be_bytes());
+    dref_body.extend_from_slice(&url_box);
+    let mut dref = Vec::with_capacity(12 + dref_body.len());
+    write_mp4_fullbox(&mut dref, b"dref", 0, 0, &dref_body);
+    let mut dinf = Vec::with_capacity(8 + dref.len());
+    write_mp4_box(&mut dinf, b"dinf", &dref);
+    dinf
+}
+
+fn build_mp4_mdia(
+    timescale: u32,
+    duration: u64,
+    handler: &[u8; 4],
+    handler_name: &[u8],
+    is_video: bool,
+    stbl: &[u8],
+) -> Vec<u8> {
+    let mut mdia_body = Vec::new();
+    let mut mdhd_body = Vec::with_capacity(20);
+    mdhd_body.extend_from_slice(&0u32.to_be_bytes());
+    mdhd_body.extend_from_slice(&0u32.to_be_bytes());
+    mdhd_body.extend_from_slice(&timescale.to_be_bytes());
+    mdhd_body.extend_from_slice(&(duration.min(u64::from(u32::MAX)) as u32).to_be_bytes());
+    mdhd_body.extend_from_slice(&0x55C4u16.to_be_bytes());
+    mdhd_body.extend_from_slice(&0u16.to_be_bytes());
+    write_mp4_fullbox(&mut mdia_body, b"mdhd", 0, 0, &mdhd_body);
+
+    let mut hdlr_body = Vec::with_capacity(20 + handler_name.len() + 1);
+    hdlr_body.extend_from_slice(&0u32.to_be_bytes());
+    hdlr_body.extend_from_slice(handler);
+    hdlr_body.extend_from_slice(&[0u8; 12]);
+    hdlr_body.extend_from_slice(handler_name);
+    hdlr_body.push(0);
+    write_mp4_fullbox(&mut mdia_body, b"hdlr", 0, 0, &hdlr_body);
+
+    let mut minf_body = Vec::new();
+    if is_video {
+        write_mp4_fullbox(&mut minf_body, b"vmhd", 0, 1, &[0u8; 8]);
+    } else {
+        write_mp4_fullbox(&mut minf_body, b"smhd", 0, 0, &[0u8; 4]);
+    }
+    minf_body.extend_from_slice(&build_mp4_dinf());
+    minf_body.extend_from_slice(stbl);
+    write_mp4_box(&mut mdia_body, b"minf", &minf_body);
+
+    let mut mdia = Vec::with_capacity(8 + mdia_body.len());
+    write_mp4_box(&mut mdia, b"mdia", &mdia_body);
+    mdia
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn build_mp4_video_trak(
+    track_id: u32,
+    video: &Mp4VideoTrack,
+    timing: &Mp4TrackTiming,
+    runs: &[Mp4ChunkRun],
+    duration_ms: u64,
+    mdat_data_offset: u64,
+    use_co64: bool,
+) -> Result<Vec<u8>, String> {
+    let (sample_tag, config_box) = match video.codec {
+        MediaCodec::H264 => {
+            let avcc = video
+                .description
+                .clone()
+                .or_else(|| build_avcc_from_params(&video.sps, &video.pps))
+                .ok_or_else(|| {
+                    "mp4 h264 track missing avcC description or annex-b sps/pps".to_string()
+                })?;
+            let mut box_bytes = Vec::with_capacity(8 + avcc.len());
+            write_mp4_box(&mut box_bytes, b"avcC", &avcc);
+            (b"avc1", box_bytes)
+        }
+        MediaCodec::Hevc => {
+            let hvcc = video
+                .description
+                .clone()
+                .or_else(|| build_hvcc_from_params(&video.vps, &video.sps, &video.pps))
+                .ok_or_else(|| {
+                    "mp4 hevc track missing hvcC description or annex-b parameter sets".to_string()
+                })?;
+            let mut box_bytes = Vec::with_capacity(8 + hvcc.len());
+            write_mp4_box(&mut box_bytes, b"hvcC", &hvcc);
+            (b"hvc1", box_bytes)
+        }
+        MediaCodec::Vp9 => {
+            let vpcc = video
+                .description
+                .clone()
+                .filter(|d| d.len() >= 8)
+                .unwrap_or_else(|| vec![0, 10, 0x82, 1, 1, 1, 0, 0]);
+            let mut box_bytes = Vec::with_capacity(12 + vpcc.len());
+            write_mp4_fullbox(&mut box_bytes, b"vpcC", 1, 0, &vpcc);
+            (b"vp09", box_bytes)
+        }
+        MediaCodec::Av1 => {
+            let av1c = video
+                .description
+                .clone()
+                .filter(|d| d.len() >= 4 && d[0] == 0x81)
+                .unwrap_or_else(|| vec![0x81, 0x04, 0x0C, 0x00]);
+            let mut box_bytes = Vec::with_capacity(8 + av1c.len());
+            write_mp4_box(&mut box_bytes, b"av1C", &av1c);
+            (b"av01", box_bytes)
+        }
+        _ => unreachable!(),
+    };
+
+    let mut entry_body = Vec::with_capacity(78 + config_box.len());
+    entry_body.extend_from_slice(&[0u8; 6]);
+    entry_body.extend_from_slice(&1u16.to_be_bytes());
+    entry_body.extend_from_slice(&[0u8; 16]);
+    entry_body.extend_from_slice(&(video.width as u16).to_be_bytes());
+    entry_body.extend_from_slice(&(video.height as u16).to_be_bytes());
+    entry_body.extend_from_slice(&0x0048_0000u32.to_be_bytes());
+    entry_body.extend_from_slice(&0x0048_0000u32.to_be_bytes());
+    entry_body.extend_from_slice(&0u32.to_be_bytes());
+    entry_body.extend_from_slice(&1u16.to_be_bytes());
+    entry_body.extend_from_slice(&[0u8; 32]);
+    entry_body.extend_from_slice(&0x0018u16.to_be_bytes());
+    entry_body.extend_from_slice(&(-1i16).to_be_bytes());
+    entry_body.extend_from_slice(&config_box);
+
+    let mut sample_entry = Vec::with_capacity(8 + entry_body.len());
+    write_mp4_box(&mut sample_entry, sample_tag, &entry_body);
+    let mut stsd_body = Vec::with_capacity(4 + sample_entry.len());
+    stsd_body.extend_from_slice(&1u32.to_be_bytes());
+    stsd_body.extend_from_slice(&sample_entry);
+    let mut stsd = Vec::with_capacity(12 + stsd_body.len());
+    write_mp4_fullbox(&mut stsd, b"stsd", 0, 0, &stsd_body);
+
+    let stbl = build_mp4_stbl_common(
+        &stsd,
+        &video.samples,
+        timing,
+        runs,
+        mdat_data_offset,
+        use_co64,
+        true,
+    );
+    let mut trak_body = build_mp4_tkhd(track_id, duration_ms, video.width, video.height, false);
+    trak_body.extend_from_slice(&build_mp4_mdia(
+        video.timescale,
+        timing.total_duration,
+        b"vide",
+        b"VideoHandler",
+        true,
+        &stbl,
+    ));
+    let mut trak = Vec::with_capacity(8 + trak_body.len());
+    write_mp4_box(&mut trak, b"trak", &trak_body);
+    Ok(trak)
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn build_mp4_audio_trak(
+    track_id: u32,
+    audio: &Mp4AudioTrack,
+    timing: &Mp4TrackTiming,
+    runs: &[Mp4ChunkRun],
+    duration_ms: u64,
+    mdat_data_offset: u64,
+    use_co64: bool,
+) -> Result<Vec<u8>, String> {
+    let (sample_tag, config_box, entry_rate) = match audio.codec {
+        MediaCodec::Aac => {
+            let asc = audio
+                .description
+                .clone()
+                .filter(|d| !d.is_empty())
+                .unwrap_or_else(|| {
+                    synthesize_aac_specific_config(audio.sample_rate, audio.channels)
+                });
+            let esds_body = build_esds_body(track_id as u16, &asc);
+            let mut box_bytes = Vec::with_capacity(12 + esds_body.len());
+            write_mp4_fullbox(&mut box_bytes, b"esds", 0, 0, &esds_body);
+            (b"mp4a", box_bytes, audio.sample_rate)
+        }
+        MediaCodec::Opus => {
+            let head = synthesize_opus_head(
+                audio.sample_rate,
+                audio.channels,
+                audio.description.as_deref(),
+            );
+            let dops = opus_head_to_dops(&head);
+            let mut box_bytes = Vec::with_capacity(8 + dops.len());
+            write_mp4_box(&mut box_bytes, b"dOps", &dops);
+            (b"Opus", box_bytes, 48_000)
+        }
+        _ => unreachable!(),
+    };
+
+    let mut entry_body = Vec::with_capacity(28 + config_box.len());
+    entry_body.extend_from_slice(&[0u8; 6]);
+    entry_body.extend_from_slice(&1u16.to_be_bytes());
+    entry_body.extend_from_slice(&[0u8; 8]);
+    entry_body.extend_from_slice(&(audio.channels as u16).to_be_bytes());
+    entry_body.extend_from_slice(&16u16.to_be_bytes());
+    entry_body.extend_from_slice(&0u16.to_be_bytes());
+    entry_body.extend_from_slice(&0u16.to_be_bytes());
+    entry_body.extend_from_slice(&(entry_rate.min(0xFFFF) << 16).to_be_bytes());
+    entry_body.extend_from_slice(&config_box);
+
+    let mut sample_entry = Vec::with_capacity(8 + entry_body.len());
+    write_mp4_box(&mut sample_entry, sample_tag, &entry_body);
+    let mut stsd_body = Vec::with_capacity(4 + sample_entry.len());
+    stsd_body.extend_from_slice(&1u32.to_be_bytes());
+    stsd_body.extend_from_slice(&sample_entry);
+    let mut stsd = Vec::with_capacity(12 + stsd_body.len());
+    write_mp4_fullbox(&mut stsd, b"stsd", 0, 0, &stsd_body);
+
+    let stbl = build_mp4_stbl_common(
+        &stsd,
+        &audio.samples,
+        timing,
+        runs,
+        mdat_data_offset,
+        use_co64,
+        false,
+    );
+    let mut trak_body = build_mp4_tkhd(track_id, duration_ms, 0, 0, true);
+    trak_body.extend_from_slice(&build_mp4_mdia(
+        audio.timescale,
+        timing.total_duration,
+        b"soun",
+        b"SoundHandler",
+        false,
+        &stbl,
+    ));
+    let mut trak = Vec::with_capacity(8 + trak_body.len());
+    write_mp4_box(&mut trak, b"trak", &trak_body);
+    Ok(trak)
+}
+
+fn write_ebml_id(out: &mut Vec<u8>, id: u32) {
+    if id > 0x00FF_FFFF {
+        out.extend_from_slice(&id.to_be_bytes());
+    } else if id > 0xFFFF {
+        out.extend_from_slice(&id.to_be_bytes()[1..]);
+    } else if id > 0xFF {
+        out.extend_from_slice(&id.to_be_bytes()[2..]);
+    } else {
+        out.push(id as u8);
+    }
+}
+
+fn write_ebml_vint_size(out: &mut Vec<u8>, value: u64) -> Result<(), String> {
+    for width in 1..=8u32 {
+        let max_val = (1u64 << (7 * width)) - 2;
+        if value <= max_val {
+            let encoded = (1u64 << (7 * width)) | value;
+            let bytes = encoded.to_be_bytes();
+            out.extend_from_slice(&bytes[(8 - width as usize)..]);
+            return Ok(());
+        }
+    }
+    Err("ebml element size exceeds 56-bit vint limit".to_string())
+}
+
+fn write_ebml_elem(out: &mut Vec<u8>, id: u32, payload: &[u8]) -> Result<(), String> {
+    write_ebml_id(out, id);
+    write_ebml_vint_size(out, payload.len() as u64)?;
+    out.extend_from_slice(payload);
+    Ok(())
+}
+
+fn write_ebml_uint(out: &mut Vec<u8>, id: u32, val: u64) -> Result<(), String> {
+    let bytes = val.to_be_bytes();
+    let start = bytes.iter().position(|&b| b != 0).unwrap_or(7);
+    write_ebml_elem(out, id, &bytes[start..])
+}
+
+fn write_ebml_f64(out: &mut Vec<u8>, id: u32, val: f64) -> Result<(), String> {
+    write_ebml_elem(out, id, &val.to_be_bytes())
+}
+
+fn write_ebml_str(out: &mut Vec<u8>, id: u32, val: &str) -> Result<(), String> {
+    write_ebml_elem(out, id, val.as_bytes())
+}
+
+struct WebmVideoTrack {
+    track_number: u64,
+    codec: MediaCodec,
+    width: u32,
+    height: u32,
+    codec_private: Option<Vec<u8>>,
+}
+
+struct WebmAudioTrack {
+    track_number: u64,
+    channels: u32,
+    codec_private: Vec<u8>,
+    pre_skip_samples: u16,
+}
+
+struct WebmPacket {
+    track_number: u64,
+    is_video: bool,
+    timestamp_us: i64,
+    duration_us: Option<u64>,
+    is_key: bool,
+    data: Vec<u8>,
+}
+
+// pure-rust ebml/webm muxer supporting vp9, av1, and opus with automatic cluster splitting
+pub struct WebmMuxer {
+    video: Option<WebmVideoTrack>,
+    audio: Option<WebmAudioTrack>,
+    packets: Vec<WebmPacket>,
+    next_track_number: u64,
+}
+
+impl Default for WebmMuxer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WebmMuxer {
+    pub fn new() -> Self {
+        Self {
+            video: None,
+            audio: None,
+            packets: Vec::new(),
+            next_track_number: 1,
+        }
+    }
+
+    pub fn add_video_track(
+        &mut self,
+        codec: MediaCodec,
+        width: u32,
+        height: u32,
+        description: Option<&[u8]>,
+    ) -> Result<(), String> {
+        if !matches!(codec, MediaCodec::Vp9 | MediaCodec::Av1) {
+            return Err(format!(
+                "webm video track only supports vp9 or av1, got {codec:?}"
+            ));
+        }
+        if width == 0 || height == 0 || width > MAX_WEBCODECS_DIM || height > MAX_WEBCODECS_DIM {
+            return Err(format!("invalid webm video dimensions {width}x{height}"));
+        }
+        let track_number = self.next_track_number;
+        self.next_track_number += 1;
+        self.video = Some(WebmVideoTrack {
+            track_number,
+            codec,
+            width,
+            height,
+            codec_private: description.filter(|d| !d.is_empty()).map(|d| d.to_vec()),
+        });
+        Ok(())
+    }
+
+    pub fn add_audio_track(
+        &mut self,
+        codec: MediaCodec,
+        sample_rate: u32,
+        channels: u32,
+        description: Option<&[u8]>,
+    ) -> Result<(), String> {
+        if codec != MediaCodec::Opus {
+            return Err(format!(
+                "webm audio track only supports opus, got {codec:?}"
+            ));
+        }
+        if !(MIN_WEBCODECS_AUDIO_RATE..=MAX_WEBCODECS_AUDIO_RATE).contains(&sample_rate)
+            || !(1..=MAX_WEBCODECS_AUDIO_CHANNELS).contains(&channels)
+        {
+            return Err(format!(
+                "invalid webm audio format {sample_rate} hz / {channels} ch"
+            ));
+        }
+        let opus_head = synthesize_opus_head(sample_rate, channels, description);
+        let pre_skip_samples = opus_head
+            .get(10..12)
+            .and_then(|s| s.try_into().ok())
+            .map(u16::from_le_bytes)
+            .unwrap_or(312);
+        let track_number = self.next_track_number;
+        self.next_track_number += 1;
+        self.audio = Some(WebmAudioTrack {
+            track_number,
+            channels,
+            codec_private: opus_head,
+            pre_skip_samples,
+        });
+        Ok(())
+    }
+
+    pub fn write_video_packet(&mut self, packet: &EncodedVideoPacket) -> Result<(), String> {
+        if self.video.is_none() {
+            let cfg = packet
+                .decoder_config
+                .as_ref()
+                .ok_or_else(|| "webm video track not configured before first packet".to_string())?;
+            let codec = MediaCodec::from_rfc6381(&cfg.codec)
+                .ok_or_else(|| format!("unsupported webm video codec: {}", cfg.codec))?;
+            let width = cfg
+                .coded_width
+                .ok_or_else(|| "webm video config missing coded_width".to_string())?;
+            let height = cfg
+                .coded_height
+                .ok_or_else(|| "webm video config missing coded_height".to_string())?;
+            self.add_video_track(codec, width, height, cfg.description.as_deref())?;
+        }
+        if packet.chunk.data.is_empty() {
+            return Err("webm video packet payload must not be empty".to_string());
+        }
+        let track_number = self
+            .video
+            .as_ref()
+            .expect("video track present")
+            .track_number;
+        self.packets.push(WebmPacket {
+            track_number,
+            is_video: true,
+            timestamp_us: packet.chunk.timestamp_us,
+            duration_us: packet.chunk.duration_us,
+            is_key: packet.chunk.kind == EncodedChunkKind::Key,
+            data: packet.chunk.data.to_vec(),
+        });
+        Ok(())
+    }
+
+    pub fn write_audio_packet(&mut self, packet: &EncodedAudioPacket) -> Result<(), String> {
+        if self.audio.is_none() {
+            let cfg = packet
+                .decoder_config
+                .as_ref()
+                .ok_or_else(|| "webm audio track not configured before first packet".to_string())?;
+            let codec = MediaCodec::from_rfc6381(&cfg.codec)
+                .ok_or_else(|| format!("unsupported webm audio codec: {}", cfg.codec))?;
+            self.add_audio_track(
+                codec,
+                cfg.sample_rate,
+                cfg.number_of_channels,
+                cfg.description.as_deref(),
+            )?;
+        }
+        if packet.chunk.data.is_empty() {
+            return Err("webm audio packet payload must not be empty".to_string());
+        }
+        let track_number = self
+            .audio
+            .as_ref()
+            .expect("audio track present")
+            .track_number;
+        self.packets.push(WebmPacket {
+            track_number,
+            is_video: false,
+            timestamp_us: packet.chunk.timestamp_us,
+            duration_us: packet.chunk.duration_us,
+            is_key: true,
+            data: packet.chunk.data.to_vec(),
+        });
+        Ok(())
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub fn finish(mut self) -> Result<Vec<u8>, String> {
+        if self.packets.is_empty() {
+            return Err("webm muxer requires at least one video or audio packet".to_string());
+        }
+        self.packets
+            .sort_by_key(|p| (p.timestamp_us, p.track_number));
+        let base_ts_us = self.packets.first().map_or(0, |p| p.timestamp_us);
+        let max_end_us = self
+            .packets
+            .iter()
+            .map(|p| {
+                let rel = p.timestamp_us.saturating_sub(base_ts_us).max(0) as u64;
+                rel.saturating_add(p.duration_us.unwrap_or(20_000))
+            })
+            .max()
+            .unwrap_or(0);
+        let duration_ms = (max_end_us as f64) / 1_000.0;
+
+        let mut header_body = Vec::with_capacity(48);
+        write_ebml_uint(&mut header_body, 0x4286, 1)?;
+        write_ebml_uint(&mut header_body, 0x42F7, 1)?;
+        write_ebml_uint(&mut header_body, 0x42F2, 4)?;
+        write_ebml_uint(&mut header_body, 0x42F3, 8)?;
+        write_ebml_str(&mut header_body, 0x4282, "webm")?;
+        write_ebml_uint(&mut header_body, 0x4287, 4)?;
+        write_ebml_uint(&mut header_body, 0x4285, 2)?;
+
+        let mut info_body = Vec::with_capacity(64);
+        write_ebml_uint(&mut info_body, 0x2AD7B1, 1_000_000)?;
+        write_ebml_str(&mut info_body, 0x4D80, "ceri")?;
+        write_ebml_str(&mut info_body, 0x5741, "ceri")?;
+        write_ebml_f64(&mut info_body, 0x4489, duration_ms.max(1.0))?;
+
+        let mut tracks_body = Vec::new();
+        if let Some(v) = &self.video {
+            let mut video_el = Vec::with_capacity(16);
+            write_ebml_uint(&mut video_el, 0xB0, u64::from(v.width))?;
+            write_ebml_uint(&mut video_el, 0xBA, u64::from(v.height))?;
+            let mut entry = Vec::with_capacity(64);
+            write_ebml_uint(&mut entry, 0xD7, v.track_number)?;
+            write_ebml_uint(&mut entry, 0x73C5, v.track_number)?;
+            write_ebml_uint(&mut entry, 0x83, 1)?;
+            let codec_id = match v.codec {
+                MediaCodec::Vp9 => "V_VP9",
+                MediaCodec::Av1 => "V_AV1",
+                _ => unreachable!(),
+            };
+            write_ebml_str(&mut entry, 0x86, codec_id)?;
+            if let Some(priv_bytes) = &v.codec_private {
+                write_ebml_elem(&mut entry, 0x63A2, priv_bytes)?;
+            }
+            write_ebml_elem(&mut entry, 0xE0, &video_el)?;
+            write_ebml_elem(&mut tracks_body, 0xAE, &entry)?;
+        }
+        if let Some(a) = &self.audio {
+            let mut audio_el = Vec::with_capacity(24);
+            // webm opus tracks carry 48 khz nominal sampling frequency per matroska spec
+            write_ebml_f64(&mut audio_el, 0xB5, 48_000.0)?;
+            write_ebml_uint(&mut audio_el, 0x9F, u64::from(a.channels))?;
+            let mut entry = Vec::with_capacity(96);
+            write_ebml_uint(&mut entry, 0xD7, a.track_number)?;
+            write_ebml_uint(&mut entry, 0x73C5, a.track_number)?;
+            write_ebml_uint(&mut entry, 0x83, 2)?;
+            write_ebml_str(&mut entry, 0x86, "A_OPUS")?;
+            write_ebml_elem(&mut entry, 0x63A2, &a.codec_private)?;
+            let codec_delay_ns = u64::from(a.pre_skip_samples) * 1_000_000_000 / 48_000;
+            write_ebml_uint(&mut entry, 0x56AA, codec_delay_ns)?;
+            write_ebml_uint(&mut entry, 0x56BB, 80_000_000)?;
+            write_ebml_elem(&mut entry, 0xE1, &audio_el)?;
+            write_ebml_elem(&mut tracks_body, 0xAE, &entry)?;
+        }
+
+        let mut segment_body = Vec::new();
+        write_ebml_elem(&mut segment_body, 0x1549A966, &info_body)?;
+        write_ebml_elem(&mut segment_body, 0x1654AE6B, &tracks_body)?;
+
+        let mut cluster_start_ms: Option<u64> = None;
+        let mut cluster_body = Vec::new();
+        for pkt in &self.packets {
+            let pkt_ms =
+                ((pkt.timestamp_us.saturating_sub(base_ts_us).max(0) as u64) + 500) / 1_000;
+            let start_new = match cluster_start_ms {
+                None => true,
+                Some(base) => {
+                    let span = pkt_ms.saturating_sub(base);
+                    span > 30_000 || (pkt.is_video && pkt.is_key && span >= 5_000)
+                }
+            };
+            if start_new {
+                if !cluster_body.is_empty() {
+                    write_ebml_elem(&mut segment_body, 0x1F43B675, &cluster_body)?;
+                    cluster_body.clear();
+                }
+                cluster_start_ms = Some(pkt_ms);
+                write_ebml_uint(&mut cluster_body, 0xE7, pkt_ms)?;
+            }
+            let rel_ms = (pkt_ms as i64 - cluster_start_ms.unwrap_or(0) as i64)
+                .clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16;
+            let mut block = Vec::with_capacity(4 + pkt.data.len());
+            write_ebml_vint_size(&mut block, pkt.track_number)?;
+            block.extend_from_slice(&rel_ms.to_be_bytes());
+            block.push(if pkt.is_key { 0x80 } else { 0x00 });
+            block.extend_from_slice(&pkt.data);
+            write_ebml_elem(&mut cluster_body, 0xA3, &block)?;
+        }
+        if !cluster_body.is_empty() {
+            write_ebml_elem(&mut segment_body, 0x1F43B675, &cluster_body)?;
+        }
+
+        let mut out = Vec::with_capacity(header_body.len() + segment_body.len() + 32);
+        write_ebml_elem(&mut out, 0x1A45DFA3, &header_body)?;
+        write_ebml_elem(&mut out, 0x18538067, &segment_body)?;
+        Ok(out)
+    }
+}
+
+// pure-rust riff wave muxer supporting 16-bit integer pcm and 32-bit ieee float pcm
+pub struct WavMuxer {
+    sample_rate: u32,
+    channels: u16,
+    format: WavSampleFormat,
+    data: Vec<u8>,
+}
+
+impl WavMuxer {
+    pub fn new(sample_rate: u32, channels: u16, format: WavSampleFormat) -> Result<Self, String> {
+        if !(MIN_WEBCODECS_AUDIO_RATE..=MAX_WEBCODECS_AUDIO_RATE).contains(&sample_rate)
+            || channels == 0
+            || u32::from(channels) > MAX_WEBCODECS_AUDIO_CHANNELS
+        {
+            return Err(format!(
+                "invalid wav format {sample_rate} hz / {channels} ch"
+            ));
+        }
+        Ok(Self {
+            sample_rate,
+            channels,
+            format,
+            data: Vec::new(),
+        })
+    }
+
+    pub fn write_interleaved_f32(&mut self, samples: &[f32]) -> Result<(), String> {
+        let ch = usize::from(self.channels);
+        if !samples.len().is_multiple_of(ch) {
+            return Err(format!(
+                "wav interleaved sample count {} is not a multiple of {ch} channels",
+                samples.len()
+            ));
+        }
+        match self.format {
+            WavSampleFormat::Pcm16 => {
+                self.data.reserve(samples.len() * 2);
+                for &s in samples {
+                    let clamped = if s.is_finite() {
+                        s.clamp(-1.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let scaled = (clamped * 32_767.0).round() as i16;
+                    self.data.extend_from_slice(&scaled.to_le_bytes());
+                }
+            }
+            WavSampleFormat::Float32 => {
+                self.data.reserve(samples.len() * 4);
+                for &s in samples {
+                    let clean = if s.is_finite() { s } else { 0.0 };
+                    self.data.extend_from_slice(&clean.to_le_bytes());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn write_interleaved_i16(&mut self, samples: &[i16]) -> Result<(), String> {
+        let ch = usize::from(self.channels);
+        if !samples.len().is_multiple_of(ch) {
+            return Err(format!(
+                "wav i16 sample count {} is not a multiple of {ch} channels",
+                samples.len()
+            ));
+        }
+        match self.format {
+            WavSampleFormat::Pcm16 => {
+                self.data.reserve(samples.len() * 2);
+                for &s in samples {
+                    self.data.extend_from_slice(&s.to_le_bytes());
+                }
+            }
+            WavSampleFormat::Float32 => {
+                self.data.reserve(samples.len() * 4);
+                for &s in samples {
+                    let f = f32::from(s) / 32_768.0;
+                    self.data.extend_from_slice(&f.to_le_bytes());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn write_audio_data(&mut self, audio: &DecodedAudioData) -> Result<(), String> {
+        if audio.sample_rate != self.sample_rate
+            || audio.number_of_channels != u32::from(self.channels)
+        {
+            return Err(format!(
+                "wav audio data {} hz / {} ch does not match muxer {} hz / {} ch",
+                audio.sample_rate, audio.number_of_channels, self.sample_rate, self.channels
+            ));
+        }
+        let chunk = audio.to_audio_chunk();
+        self.write_interleaved_f32(&chunk.samples)
+    }
+
+    pub fn finish(self) -> Result<Vec<u8>, String> {
+        let data_len = u32::try_from(self.data.len())
+            .map_err(|_| "wav payload exceeds 4 GiB riff limit".to_string())?;
+        let pad = usize::from(!data_len.is_multiple_of(2));
+        let riff_size = 36u32
+            .checked_add(data_len)
+            .and_then(|v| v.checked_add(pad as u32))
+            .ok_or_else(|| "wav riff chunk size overflowed".to_string())?;
+        let (tag, bits_per_sample): (u16, u16) = match self.format {
+            WavSampleFormat::Pcm16 => (1, 16),
+            WavSampleFormat::Float32 => (3, 32),
+        };
+        let block_align = self.channels * (bits_per_sample / 8);
+        let byte_rate = self.sample_rate.saturating_mul(u32::from(block_align));
+        let mut out = Vec::with_capacity(44 + self.data.len() + pad);
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&riff_size.to_le_bytes());
+        out.extend_from_slice(b"WAVE");
+        out.extend_from_slice(b"fmt ");
+        out.extend_from_slice(&16u32.to_le_bytes());
+        out.extend_from_slice(&tag.to_le_bytes());
+        out.extend_from_slice(&self.channels.to_le_bytes());
+        out.extend_from_slice(&self.sample_rate.to_le_bytes());
+        out.extend_from_slice(&byte_rate.to_le_bytes());
+        out.extend_from_slice(&block_align.to_le_bytes());
+        out.extend_from_slice(&bits_per_sample.to_le_bytes());
+        out.extend_from_slice(b"data");
+        out.extend_from_slice(&data_len.to_le_bytes());
+        out.extend_from_slice(&self.data);
+        if pad > 0 {
+            out.push(0);
+        }
+        Ok(out)
+    }
+}
+
+enum RecorderMuxer {
+    Mp4(Mp4Muxer),
+    Webm(WebmMuxer),
+    Wav(Option<WavMuxer>, WavSampleFormat),
+}
+
+// w3c mediarecorder-aligned host recorder wrapping mp4, webm, and wav muxers
+pub struct MediaRecorderHost {
+    mime_type: String,
+    container: ContainerKind,
+    state: MediaRecorderState,
+    muxer: Option<RecorderMuxer>,
+    video_packets: usize,
+    audio_packets: usize,
+    pause_started_us: Option<i64>,
+    paused_offset_us: i64,
+    last_end_us: Option<i64>,
+}
+
+impl MediaRecorderHost {
+    pub fn new(mime_type: &str) -> Result<Self, String> {
+        let trimmed = mime_type.trim();
+        let essence = trimmed
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let (container, muxer) = match essence.as_str() {
+            "video/mp4" | "audio/mp4" | "video/quicktime" => {
+                (ContainerKind::Mp4, RecorderMuxer::Mp4(Mp4Muxer::new()))
+            }
+            "video/webm" | "audio/webm" => {
+                (ContainerKind::Webm, RecorderMuxer::Webm(WebmMuxer::new()))
+            }
+            "audio/wav" | "audio/wave" | "audio/x-wav" => (
+                ContainerKind::Wav,
+                RecorderMuxer::Wav(None, WavSampleFormat::Pcm16),
+            ),
+            _ => {
+                return Err(format!("unsupported media recorder mime type: {mime_type}"));
+            }
+        };
+        Ok(Self {
+            mime_type: trimmed.to_string(),
+            container,
+            state: MediaRecorderState::Inactive,
+            muxer: Some(muxer),
+            video_packets: 0,
+            audio_packets: 0,
+            pause_started_us: None,
+            paused_offset_us: 0,
+            last_end_us: None,
+        })
+    }
+
+    pub fn state(&self) -> MediaRecorderState {
+        self.state
+    }
+
+    pub fn mime_type(&self) -> &str {
+        &self.mime_type
+    }
+
+    pub fn container(&self) -> ContainerKind {
+        self.container
+    }
+
+    pub fn video_packet_count(&self) -> usize {
+        self.video_packets
+    }
+
+    pub fn audio_packet_count(&self) -> usize {
+        self.audio_packets
+    }
+
+    pub fn start(&mut self) -> Result<(), String> {
+        if self.state != MediaRecorderState::Inactive {
+            return Err(format!(
+                "cannot start media recorder from {:?} state",
+                self.state
+            ));
+        }
+        self.state = MediaRecorderState::Recording;
+        Ok(())
+    }
+
+    pub fn pause(&mut self) -> Result<(), String> {
+        if self.state != MediaRecorderState::Recording {
+            return Err(format!(
+                "cannot pause media recorder from {:?} state",
+                self.state
+            ));
+        }
+        self.state = MediaRecorderState::Paused;
+        self.pause_started_us = self.last_end_us;
+        Ok(())
+    }
+
+    pub fn resume(&mut self) -> Result<(), String> {
+        if self.state != MediaRecorderState::Paused {
+            return Err(format!(
+                "cannot resume media recorder from {:?} state",
+                self.state
+            ));
+        }
+        self.state = MediaRecorderState::Recording;
+        Ok(())
+    }
+
+    pub fn configure_video(&mut self, config: &VideoDecoderConfig) -> Result<(), String> {
+        let codec = MediaCodec::from_rfc6381(&config.codec)
+            .filter(|c| c.is_video())
+            .ok_or_else(|| format!("unsupported video codec: {}", config.codec))?;
+        let width = config
+            .coded_width
+            .ok_or_else(|| "video config missing coded_width".to_string())?;
+        let height = config
+            .coded_height
+            .ok_or_else(|| "video config missing coded_height".to_string())?;
+        match self.muxer.as_mut() {
+            Some(RecorderMuxer::Mp4(m)) => {
+                m.add_video_track(codec, width, height, config.description.as_deref())
+            }
+            Some(RecorderMuxer::Webm(m)) => {
+                m.add_video_track(codec, width, height, config.description.as_deref())
+            }
+            Some(RecorderMuxer::Wav(..)) => {
+                Err("wav media recorder does not support video tracks".to_string())
+            }
+            None => Err("media recorder is already stopped".to_string()),
+        }
+    }
+
+    pub fn configure_audio(&mut self, config: &AudioDecoderConfig) -> Result<(), String> {
+        let codec = MediaCodec::from_rfc6381(&config.codec)
+            .filter(|c| c.is_audio())
+            .ok_or_else(|| format!("unsupported audio codec: {}", config.codec))?;
+        match self.muxer.as_mut() {
+            Some(RecorderMuxer::Mp4(m)) => m.add_audio_track(
+                codec,
+                config.sample_rate,
+                config.number_of_channels,
+                config.description.as_deref(),
+            ),
+            Some(RecorderMuxer::Webm(m)) => m.add_audio_track(
+                codec,
+                config.sample_rate,
+                config.number_of_channels,
+                config.description.as_deref(),
+            ),
+            Some(RecorderMuxer::Wav(..)) => {
+                Err("wav media recorder accepts pcm audio via push_pcm_audio".to_string())
+            }
+            None => Err("media recorder is already stopped".to_string()),
+        }
+    }
+
+    fn rebase_timestamp(&mut self, ts_us: i64, duration_us: Option<u64>) -> i64 {
+        if let Some(paused_at) = self.pause_started_us.take() {
+            let gap = ts_us.saturating_sub(paused_at).max(0);
+            self.paused_offset_us = self.paused_offset_us.saturating_add(gap);
+        }
+        let end_us = ts_us.saturating_add(duration_us.unwrap_or(0) as i64);
+        self.last_end_us = Some(self.last_end_us.map_or(end_us, |prev| prev.max(end_us)));
+        ts_us.saturating_sub(self.paused_offset_us)
+    }
+
+    pub fn push_video_packet(&mut self, packet: &EncodedVideoPacket) -> Result<(), String> {
+        match self.state {
+            MediaRecorderState::Paused => return Ok(()),
+            MediaRecorderState::Recording => {}
+            other => {
+                return Err(format!(
+                    "cannot push video packet while media recorder is {other:?}"
+                ));
+            }
+        }
+        let mut adjusted = packet.clone();
+        adjusted.chunk.timestamp_us =
+            self.rebase_timestamp(packet.chunk.timestamp_us, packet.chunk.duration_us);
+        match self.muxer.as_mut() {
+            Some(RecorderMuxer::Mp4(m)) => m.write_video_packet(&adjusted)?,
+            Some(RecorderMuxer::Webm(m)) => m.write_video_packet(&adjusted)?,
+            Some(RecorderMuxer::Wav(..)) => {
+                return Err("wav media recorder does not accept video packets".to_string());
+            }
+            None => return Err("media recorder is already stopped".to_string()),
+        }
+        self.video_packets += 1;
+        Ok(())
+    }
+
+    pub fn push_audio_packet(&mut self, packet: &EncodedAudioPacket) -> Result<(), String> {
+        match self.state {
+            MediaRecorderState::Paused => return Ok(()),
+            MediaRecorderState::Recording => {}
+            other => {
+                return Err(format!(
+                    "cannot push audio packet while media recorder is {other:?}"
+                ));
+            }
+        }
+        let mut adjusted = packet.clone();
+        adjusted.chunk.timestamp_us =
+            self.rebase_timestamp(packet.chunk.timestamp_us, packet.chunk.duration_us);
+        match self.muxer.as_mut() {
+            Some(RecorderMuxer::Mp4(m)) => m.write_audio_packet(&adjusted)?,
+            Some(RecorderMuxer::Webm(m)) => m.write_audio_packet(&adjusted)?,
+            Some(RecorderMuxer::Wav(..)) => {
+                return Err("wav media recorder accepts pcm audio via push_pcm_audio".to_string());
+            }
+            None => return Err("media recorder is already stopped".to_string()),
+        }
+        self.audio_packets += 1;
+        Ok(())
+    }
+
+    pub fn push_pcm_audio(&mut self, audio: &DecodedAudioData) -> Result<(), String> {
+        match self.state {
+            MediaRecorderState::Paused => return Ok(()),
+            MediaRecorderState::Recording => {}
+            other => {
+                return Err(format!(
+                    "cannot push pcm audio while media recorder is {other:?}"
+                ));
+            }
+        }
+        match self.muxer.as_mut() {
+            Some(RecorderMuxer::Wav(slot, format)) => {
+                if slot.is_none() {
+                    *slot = Some(WavMuxer::new(
+                        audio.sample_rate,
+                        audio.number_of_channels as u16,
+                        *format,
+                    )?);
+                }
+                slot.as_mut().unwrap().write_audio_data(audio)?;
+                self.audio_packets += 1;
+                Ok(())
+            }
+            Some(_) => Err("push_pcm_audio is only supported for wav media recorders".to_string()),
+            None => Err("media recorder is already stopped".to_string()),
+        }
+    }
+
+    pub fn stop(&mut self) -> Result<Vec<u8>, String> {
+        if !matches!(
+            self.state,
+            MediaRecorderState::Recording | MediaRecorderState::Paused
+        ) {
+            return Err(format!(
+                "cannot stop media recorder from {:?} state",
+                self.state
+            ));
+        }
+        self.state = MediaRecorderState::Stopped;
+        match self.muxer.take() {
+            Some(RecorderMuxer::Mp4(m)) => m.finish(),
+            Some(RecorderMuxer::Webm(m)) => m.finish(),
+            Some(RecorderMuxer::Wav(Some(m), _)) => m.finish(),
+            Some(RecorderMuxer::Wav(None, _)) => {
+                Err("wav media recorder received no audio samples".to_string())
+            }
+            None => Err("media recorder is already stopped".to_string()),
+        }
+    }
+}
+
+pub struct ContainerDemuxer;
+
+impl ContainerDemuxer {
+    pub fn detect(bytes: &[u8]) -> Option<ContainerKind> {
+        if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+            return Some(ContainerKind::Wav);
+        }
+        if bytes.len() >= 4 && bytes[0..4] == [0x1A, 0x45, 0xDF, 0xA3] {
+            return Some(ContainerKind::Webm);
+        }
+        if bytes.len() >= 8
+            && matches!(
+                &bytes[4..8],
+                b"ftyp" | b"moov" | b"mdat" | b"free" | b"skip"
+            )
+        {
+            return Some(ContainerKind::Mp4);
+        }
+        None
+    }
+
+    pub fn demux(bytes: &[u8]) -> Result<DemuxedMedia, String> {
+        match Self::detect(bytes) {
+            Some(ContainerKind::Mp4) => demux_mp4(bytes),
+            Some(ContainerKind::Webm) => demux_webm(bytes),
+            Some(ContainerKind::Wav) => demux_wav(bytes),
+            None => Err("unrecognized media container header".to_string()),
+        }
+    }
+}
+
+fn read_be_u16(slice: &[u8], off: usize) -> Result<u16, String> {
+    let chunk: [u8; 2] = slice
+        .get(off..off + 2)
+        .ok_or_else(|| "truncated mp4 u16 field".to_string())?
+        .try_into()
+        .unwrap();
+    Ok(u16::from_be_bytes(chunk))
+}
+
+fn read_be_u32(slice: &[u8], off: usize) -> Result<u32, String> {
+    let chunk: [u8; 4] = slice
+        .get(off..off + 4)
+        .ok_or_else(|| "truncated mp4 u32 field".to_string())?
+        .try_into()
+        .unwrap();
+    Ok(u32::from_be_bytes(chunk))
+}
+
+fn read_be_u64(slice: &[u8], off: usize) -> Result<u64, String> {
+    let chunk: [u8; 8] = slice
+        .get(off..off + 8)
+        .ok_or_else(|| "truncated mp4 u64 field".to_string())?
+        .try_into()
+        .unwrap();
+    Ok(u64::from_be_bytes(chunk))
+}
+
+struct Mp4BoxView<'a> {
+    tag: [u8; 4],
+    body: &'a [u8],
+}
+
+fn iter_mp4_boxes(slice: &[u8]) -> Result<Vec<Mp4BoxView<'_>>, String> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < slice.len() {
+        if pos + 8 > slice.len() {
+            return Err("truncated mp4 box header".to_string());
+        }
+        let size32 = read_be_u32(slice, pos)?;
+        let tag: [u8; 4] = slice[pos + 4..pos + 8].try_into().unwrap();
+        let (header_len, total_len) = match size32 {
+            0 => (8usize, slice.len() - pos),
+            1 => {
+                let large = read_be_u64(slice, pos + 8)?;
+                if large < 16 {
+                    return Err("invalid mp4 largesize box header".to_string());
+                }
+                let total = usize::try_from(large)
+                    .map_err(|_| "mp4 box size exceeds address space".to_string())?;
+                (16usize, total)
+            }
+            n if n < 8 => return Err(format!("invalid mp4 box size {n}")),
+            n => (8usize, n as usize),
+        };
+        let end = pos
+            .checked_add(total_len)
+            .filter(|&end| end <= slice.len())
+            .ok_or_else(|| "mp4 box extends past end of buffer".to_string())?;
+        out.push(Mp4BoxView {
+            tag,
+            body: &slice[pos + header_len..end],
+        });
+        pos = end;
+    }
+    Ok(out)
+}
+
+fn read_mp4_descr_len(slice: &[u8], pos: &mut usize) -> Result<usize, String> {
+    let mut value = 0usize;
+    for _ in 0..4 {
+        let byte = *slice
+            .get(*pos)
+            .ok_or_else(|| "truncated esds descriptor length".to_string())?;
+        *pos += 1;
+        value = (value << 7) | usize::from(byte & 0x7F);
+        if (byte & 0x80) == 0 {
+            return Ok(value);
+        }
+    }
+    Ok(value)
+}
+
+fn parse_esds_asc(fullbox_body: &[u8]) -> Option<Vec<u8>> {
+    if fullbox_body.len() < 4 {
+        return None;
+    }
+    let data = &fullbox_body[4..];
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let tag = data[pos];
+        pos += 1;
+        let len = read_mp4_descr_len(data, &mut pos).ok()?;
+        let end = pos.checked_add(len)?;
+        if end > data.len() {
+            return None;
+        }
+        match tag {
+            0x03 => {
+                // skip es_id (2) and flags (1) plus optional stream dependence/url/ocr fields
+                if pos + 3 > end {
+                    return None;
+                }
+                let flags = data[pos + 2];
+                pos += 3;
+                if (flags & 0x80) != 0 {
+                    pos = pos.checked_add(2)?;
+                }
+                if (flags & 0x40) != 0 {
+                    let url_len = usize::from(*data.get(pos)?);
+                    pos = pos.checked_add(1 + url_len)?;
+                }
+                if (flags & 0x20) != 0 {
+                    pos = pos.checked_add(2)?;
+                }
+            }
+            0x04 => {
+                if pos + 13 > end {
+                    return None;
+                }
+                pos += 13;
+            }
+            0x05 => {
+                return Some(data[pos..end].to_vec());
+            }
+            _ => {
+                pos = end;
+            }
+        }
+    }
+    None
+}
+
+struct ParsedMp4Track {
+    is_video: bool,
+    timescale: u32,
+    duration: u64,
+    video_config: Option<VideoDecoderConfig>,
+    audio_config: Option<AudioDecoderConfig>,
+    video_chunks: Vec<EncodedVideoChunk>,
+    audio_chunks: Vec<EncodedAudioChunk>,
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn parse_mp4_trak(
+    trak_body: &[u8],
+    full_file: &[u8],
+    depth: usize,
+) -> Result<Option<ParsedMp4Track>, String> {
+    if depth > MAX_DEMUX_BOX_DEPTH {
+        return Err("mp4 box nesting exceeded depth limit".to_string());
+    }
+    let boxes = iter_mp4_boxes(trak_body)?;
+    let Some(mdia) = boxes.iter().find(|b| &b.tag == b"mdia") else {
+        return Ok(None);
+    };
+    let mdia_boxes = iter_mp4_boxes(mdia.body)?;
+    let mut timescale = 0u32;
+    let mut duration = 0u64;
+    let mut handler = [0u8; 4];
+    let mut stbl_body: Option<&[u8]> = None;
+
+    for b in &mdia_boxes {
+        match &b.tag {
+            b"mdhd" => {
+                if b.body.len() < 4 {
+                    return Err("truncated mdhd box".to_string());
+                }
+                let version = b.body[0];
+                if version == 0 {
+                    timescale = read_be_u32(b.body, 12)?;
+                    duration = u64::from(read_be_u32(b.body, 16)?);
+                } else if version == 1 {
+                    timescale = read_be_u32(b.body, 20)?;
+                    duration = read_be_u64(b.body, 24)?;
+                }
+            }
+            b"hdlr" => {
+                if b.body.len() >= 12 {
+                    handler.copy_from_slice(&b.body[8..12]);
+                }
+            }
+            b"minf" => {
+                for mb in iter_mp4_boxes(b.body)? {
+                    if &mb.tag == b"stbl" {
+                        stbl_body = Some(mb.body);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let is_video = match &handler {
+        b"vide" => true,
+        b"soun" => false,
+        _ => return Ok(None),
+    };
+    if timescale == 0 {
+        return Err("mp4 track has zero timescale".to_string());
+    }
+    let stbl_body = stbl_body.ok_or_else(|| "mp4 track missing stbl box".to_string())?;
+    let stbl_boxes = iter_mp4_boxes(stbl_body)?;
+
+    let mut video_cfg: Option<VideoDecoderConfig> = None;
+    let mut audio_cfg: Option<AudioDecoderConfig> = None;
+    let mut stts: Vec<(u32, u32)> = Vec::new();
+    let mut ctts: Vec<(u32, i32)> = Vec::new();
+    let mut sync_samples: Option<Vec<u32>> = None;
+    let mut stsc: Vec<(u32, u32)> = Vec::new();
+    let mut sample_sizes: Vec<u32> = Vec::new();
+    let mut chunk_offsets: Vec<u64> = Vec::new();
+
+    for b in &stbl_boxes {
+        match &b.tag {
+            b"stsd" => {
+                if b.body.len() < 8 {
+                    return Err("truncated stsd box".to_string());
+                }
+                let entries = iter_mp4_boxes(&b.body[8..])?;
+                let Some(entry) = entries.first() else {
+                    return Err("stsd box has no sample entries".to_string());
+                };
+                if is_video {
+                    if entry.body.len() < 78 {
+                        return Err("truncated video sample entry".to_string());
+                    }
+                    let width = u32::from(read_be_u16(entry.body, 24)?);
+                    let height = u32::from(read_be_u16(entry.body, 26)?);
+                    let children = iter_mp4_boxes(&entry.body[78..])?;
+                    let (codec_str, desc) = match &entry.tag {
+                        b"avc1" | b"avc3" => {
+                            let avcc = children
+                                .iter()
+                                .find(|c| &c.tag == b"avcC")
+                                .map(|c| c.body.to_vec());
+                            let codec = match avcc.as_deref() {
+                                Some(d) if d.len() >= 4 => {
+                                    format!("avc1.{:02x}{:02x}{:02x}", d[1], d[2], d[3])
+                                }
+                                _ => "avc1.42e01e".to_string(),
+                            };
+                            (codec, avcc)
+                        }
+                        b"hvc1" | b"hev1" => {
+                            let hvcc = children
+                                .iter()
+                                .find(|c| &c.tag == b"hvcC")
+                                .map(|c| c.body.to_vec());
+                            ("hvc1.1.6.L93.B0".to_string(), hvcc)
+                        }
+                        b"vp09" => {
+                            let vpcc = children
+                                .iter()
+                                .find(|c| &c.tag == b"vpcC")
+                                .and_then(|c| c.body.get(4..))
+                                .map(|s| s.to_vec());
+                            ("vp09.00.10.08".to_string(), vpcc)
+                        }
+                        b"av01" => {
+                            let av1c = children
+                                .iter()
+                                .find(|c| &c.tag == b"av1C")
+                                .map(|c| c.body.to_vec());
+                            ("av01.0.04M.08".to_string(), av1c)
+                        }
+                        other => {
+                            return Err(format!(
+                                "unsupported mp4 video sample entry: {}",
+                                String::from_utf8_lossy(other)
+                            ));
+                        }
+                    };
+                    let mut cfg = VideoDecoderConfig::new(codec_str);
+                    cfg.coded_width = (width > 0).then_some(width);
+                    cfg.coded_height = (height > 0).then_some(height);
+                    cfg.description = desc.map(MediaBytes::from);
+                    video_cfg = Some(cfg);
+                } else {
+                    if entry.body.len() < 28 {
+                        return Err("truncated audio sample entry".to_string());
+                    }
+                    let channels = u32::from(read_be_u16(entry.body, 16)?).max(1);
+                    let entry_rate = read_be_u32(entry.body, 24)? >> 16;
+                    let sample_rate = if entry_rate > 0 {
+                        entry_rate
+                    } else {
+                        timescale
+                    };
+                    let children = iter_mp4_boxes(&entry.body[28..])?;
+                    let (codec_str, real_rate, real_ch, desc) = match &entry.tag {
+                        b"mp4a" => {
+                            let asc = children
+                                .iter()
+                                .find(|c| &c.tag == b"esds")
+                                .and_then(|c| parse_esds_asc(c.body));
+                            ("mp4a.40.2".to_string(), sample_rate, channels, asc)
+                        }
+                        b"Opus" => {
+                            let dops = children.iter().find(|c| &c.tag == b"dOps");
+                            let head = dops
+                                .map(|c| dops_to_opus_head(c.body, sample_rate, channels))
+                                .unwrap_or_else(|| {
+                                    synthesize_opus_head(sample_rate, channels, None)
+                                });
+                            let ch = head.get(9).copied().map(u32::from).unwrap_or(channels);
+                            let rate = head
+                                .get(12..16)
+                                .and_then(|s| s.try_into().ok())
+                                .map(u32::from_le_bytes)
+                                .filter(|&r| r > 0)
+                                .unwrap_or(48_000);
+                            ("opus".to_string(), rate, ch, Some(head))
+                        }
+                        other => {
+                            return Err(format!(
+                                "unsupported mp4 audio sample entry: {}",
+                                String::from_utf8_lossy(other)
+                            ));
+                        }
+                    };
+                    let mut cfg = AudioDecoderConfig::new(codec_str, real_rate, real_ch);
+                    cfg.description = desc.map(MediaBytes::from);
+                    audio_cfg = Some(cfg);
+                }
+            }
+            b"stts" => {
+                let count = read_be_u32(b.body, 4)? as usize;
+                if count > MAX_DEMUX_SAMPLES || 8 + count * 8 > b.body.len() {
+                    return Err("invalid mp4 stts table".to_string());
+                }
+                for i in 0..count {
+                    stts.push((
+                        read_be_u32(b.body, 8 + i * 8)?,
+                        read_be_u32(b.body, 12 + i * 8)?,
+                    ));
+                }
+            }
+            b"ctts" => {
+                let version = *b.body.first().ok_or_else(|| "truncated ctts".to_string())?;
+                let count = read_be_u32(b.body, 4)? as usize;
+                if count > MAX_DEMUX_SAMPLES || 8 + count * 8 > b.body.len() {
+                    return Err("invalid mp4 ctts table".to_string());
+                }
+                for i in 0..count {
+                    let sample_count = read_be_u32(b.body, 8 + i * 8)?;
+                    let raw = read_be_u32(b.body, 12 + i * 8)?;
+                    let offset = if version == 1 {
+                        raw as i32
+                    } else {
+                        raw.min(i32::MAX as u32) as i32
+                    };
+                    ctts.push((sample_count, offset));
+                }
+            }
+            b"stss" => {
+                let count = read_be_u32(b.body, 4)? as usize;
+                if count > MAX_DEMUX_SAMPLES || 8 + count * 4 > b.body.len() {
+                    return Err("invalid mp4 stss table".to_string());
+                }
+                let mut keys = Vec::with_capacity(count);
+                for i in 0..count {
+                    keys.push(read_be_u32(b.body, 8 + i * 4)?);
+                }
+                sync_samples = Some(keys);
+            }
+            b"stsc" => {
+                let count = read_be_u32(b.body, 4)? as usize;
+                if count > MAX_DEMUX_SAMPLES || 8 + count * 12 > b.body.len() {
+                    return Err("invalid mp4 stsc table".to_string());
+                }
+                for i in 0..count {
+                    stsc.push((
+                        read_be_u32(b.body, 8 + i * 12)?,
+                        read_be_u32(b.body, 12 + i * 12)?,
+                    ));
+                }
+            }
+            b"stsz" => {
+                let uniform = read_be_u32(b.body, 4)?;
+                let count = read_be_u32(b.body, 8)? as usize;
+                if count > MAX_DEMUX_SAMPLES {
+                    return Err("mp4 sample count exceeds demux limit".to_string());
+                }
+                if uniform > 0 {
+                    sample_sizes = vec![uniform; count];
+                } else {
+                    if 12 + count * 4 > b.body.len() {
+                        return Err("truncated mp4 stsz table".to_string());
+                    }
+                    sample_sizes.reserve(count);
+                    for i in 0..count {
+                        sample_sizes.push(read_be_u32(b.body, 12 + i * 4)?);
+                    }
+                }
+            }
+            b"stco" => {
+                let count = read_be_u32(b.body, 4)? as usize;
+                if count > MAX_DEMUX_SAMPLES || 8 + count * 4 > b.body.len() {
+                    return Err("invalid mp4 stco table".to_string());
+                }
+                chunk_offsets.reserve(count);
+                for i in 0..count {
+                    chunk_offsets.push(u64::from(read_be_u32(b.body, 8 + i * 4)?));
+                }
+            }
+            b"co64" => {
+                let count = read_be_u32(b.body, 4)? as usize;
+                if count > MAX_DEMUX_SAMPLES || 8 + count * 8 > b.body.len() {
+                    return Err("invalid mp4 co64 table".to_string());
+                }
+                chunk_offsets.reserve(count);
+                for i in 0..count {
+                    chunk_offsets.push(read_be_u64(b.body, 8 + i * 8)?);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let sample_count = sample_sizes.len();
+    let mut deltas = Vec::with_capacity(sample_count);
+    for (run_count, delta) in stts {
+        let take = (run_count as usize).min(sample_count.saturating_sub(deltas.len()));
+        deltas.extend(std::iter::repeat_n(delta, take));
+    }
+    while deltas.len() < sample_count {
+        deltas.push(deltas.last().copied().unwrap_or(1));
+    }
+
+    let mut ctts_flat = Vec::with_capacity(sample_count);
+    for (run_count, offset) in ctts {
+        let take = (run_count as usize).min(sample_count.saturating_sub(ctts_flat.len()));
+        ctts_flat.extend(std::iter::repeat_n(offset, take));
+    }
+
+    // expand chunk offsets and stsc into per-sample file byte offsets
+    let mut sample_offsets = Vec::with_capacity(sample_count);
+    for (chunk_idx, &chunk_off) in chunk_offsets.iter().enumerate() {
+        let one_based = (chunk_idx + 1) as u32;
+        let samples_in_chunk = stsc
+            .iter()
+            .rev()
+            .find(|&&(first, _)| first <= one_based)
+            .map_or(1, |&(_, spc)| spc as usize);
+        let mut cursor = chunk_off;
+        for _ in 0..samples_in_chunk {
+            let s_idx = sample_offsets.len();
+            if s_idx >= sample_count {
+                break;
+            }
+            sample_offsets.push(cursor);
+            cursor = cursor.saturating_add(u64::from(sample_sizes[s_idx]));
+        }
+    }
+    if sample_offsets.len() != sample_count {
+        return Err(format!(
+            "mp4 stsc/stco mapped {} samples, expected {sample_count}",
+            sample_offsets.len()
+        ));
+    }
+
+    let mut dts_ticks = 0i64;
+    let mut video_chunks = Vec::new();
+    let mut audio_chunks = Vec::new();
+    for i in 0..sample_count {
+        let start = usize::try_from(sample_offsets[i])
+            .map_err(|_| "mp4 sample offset overflows usize".to_string())?;
+        let size = sample_sizes[i] as usize;
+        let end = start
+            .checked_add(size)
+            .filter(|&e| e <= full_file.len())
+            .ok_or_else(|| "mp4 sample range extends past end of file".to_string())?;
+        let cts = i64::from(ctts_flat.get(i).copied().unwrap_or(0));
+        let pts_us = ticks_to_us(dts_ticks.saturating_add(cts), timescale);
+        let dur_us = ticks_to_us(i64::from(deltas[i]), timescale).max(0) as u64;
+        dts_ticks = dts_ticks.saturating_add(i64::from(deltas[i]));
+        let kind = match &sync_samples {
+            None => EncodedChunkKind::Key,
+            Some(keys) => {
+                if keys.binary_search(&((i + 1) as u32)).is_ok() {
+                    EncodedChunkKind::Key
+                } else {
+                    EncodedChunkKind::Delta
+                }
+            }
+        };
+        let data = MediaBytes::from(full_file[start..end].to_vec());
+        if is_video {
+            video_chunks.push(EncodedVideoChunk {
+                kind,
+                timestamp_us: pts_us,
+                duration_us: Some(dur_us),
+                data,
+            });
+        } else {
+            audio_chunks.push(EncodedAudioChunk {
+                kind: EncodedChunkKind::Key,
+                timestamp_us: pts_us,
+                duration_us: Some(dur_us),
+                data,
+            });
+        }
+    }
+
+    Ok(Some(ParsedMp4Track {
+        is_video,
+        timescale,
+        duration,
+        video_config: video_cfg,
+        audio_config: audio_cfg,
+        video_chunks,
+        audio_chunks,
+    }))
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn demux_mp4(bytes: &[u8]) -> Result<DemuxedMedia, String> {
+    let top = iter_mp4_boxes(bytes)?;
+    let moov = top
+        .iter()
+        .find(|b| &b.tag == b"moov")
+        .ok_or_else(|| "mp4 container missing moov box".to_string())?;
+    let moov_boxes = iter_mp4_boxes(moov.body)?;
+    let mut movie_duration_us = 0u64;
+    let mut video_config = None;
+    let mut video_chunks = Vec::new();
+    let mut audio_config = None;
+    let mut audio_chunks = Vec::new();
+
+    for b in &moov_boxes {
+        match &b.tag {
+            b"mvhd" => {
+                if b.body.len() >= 20 {
+                    let version = b.body[0];
+                    let (scale, dur) = if version == 0 {
+                        (
+                            read_be_u32(b.body, 12)?,
+                            u64::from(read_be_u32(b.body, 16)?),
+                        )
+                    } else if version == 1 && b.body.len() >= 32 {
+                        (read_be_u32(b.body, 20)?, read_be_u64(b.body, 24)?)
+                    } else {
+                        (0, 0)
+                    };
+                    if scale > 0 {
+                        movie_duration_us = ticks_to_us(dur as i64, scale).max(0) as u64;
+                    }
+                }
+            }
+            b"trak" => {
+                if let Some(track) = parse_mp4_trak(b.body, bytes, 1)? {
+                    let track_us =
+                        ticks_to_us(track.duration as i64, track.timescale).max(0) as u64;
+                    movie_duration_us = movie_duration_us.max(track_us);
+                    if track.is_video && video_config.is_none() {
+                        video_config = track.video_config;
+                        video_chunks = track.video_chunks;
+                    } else if !track.is_video && audio_config.is_none() {
+                        audio_config = track.audio_config;
+                        audio_chunks = track.audio_chunks;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if video_config.is_none() && audio_config.is_none() {
+        return Err("mp4 container contains no supported video or audio tracks".to_string());
+    }
+    let mime_type = if video_config.is_some() {
+        "video/mp4".to_string()
+    } else {
+        "audio/mp4".to_string()
+    };
+    Ok(DemuxedMedia {
+        container: ContainerKind::Mp4,
+        mime_type,
+        duration_us: movie_duration_us,
+        video_config,
+        video_chunks,
+        audio_config,
+        audio_chunks,
+        pcm_audio: None,
+    })
+}
+
+fn read_ebml_id(slice: &[u8], pos: &mut usize) -> Result<u32, String> {
+    let first = *slice
+        .get(*pos)
+        .ok_or_else(|| "truncated ebml element id".to_string())?;
+    if first == 0 {
+        return Err("invalid zero ebml element id".to_string());
+    }
+    let width = first.leading_zeros() as usize + 1;
+    if width > 4 || *pos + width > slice.len() {
+        return Err("invalid or truncated ebml element id".to_string());
+    }
+    let mut id = 0u32;
+    for &b in &slice[*pos..*pos + width] {
+        id = (id << 8) | u32::from(b);
+    }
+    *pos += width;
+    Ok(id)
+}
+
+fn read_ebml_vint(slice: &[u8], pos: &mut usize) -> Result<(u64, bool), String> {
+    let first = *slice
+        .get(*pos)
+        .ok_or_else(|| "truncated ebml vint".to_string())?;
+    if first == 0 {
+        return Err("invalid zero ebml vint".to_string());
+    }
+    let width = first.leading_zeros() as usize + 1;
+    if width > 8 || *pos + width > slice.len() {
+        return Err("invalid or truncated ebml vint".to_string());
+    }
+    let mask = (1u8 << (8 - width)) - 1;
+    let mut value = u64::from(first & mask);
+    for &b in &slice[*pos + 1..*pos + width] {
+        value = (value << 8) | u64::from(b);
+    }
+    *pos += width;
+    let all_ones = (1u64 << (7 * width)) - 1;
+    Ok((value, value == all_ones))
+}
+
+fn read_ebml_uint_val(body: &[u8]) -> Result<u64, String> {
+    if body.len() > 8 {
+        return Err("ebml uint exceeds 8 bytes".to_string());
+    }
+    let mut val = 0u64;
+    for &b in body {
+        val = (val << 8) | u64::from(b);
+    }
+    Ok(val)
+}
+
+fn read_ebml_float_val(body: &[u8]) -> Result<f64, String> {
+    match body.len() {
+        0 => Ok(0.0),
+        4 => Ok(f64::from(f32::from_be_bytes(body.try_into().unwrap()))),
+        8 => Ok(f64::from_be_bytes(body.try_into().unwrap())),
+        _ => Err(format!("invalid ebml float length {}", body.len())),
+    }
+}
+
+struct EbmlElement<'a> {
+    id: u32,
+    body: &'a [u8],
+}
+
+fn iter_ebml_elements(slice: &[u8]) -> Result<Vec<EbmlElement<'_>>, String> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < slice.len() {
+        let id = read_ebml_id(slice, &mut pos)?;
+        let (size, unknown) = read_ebml_vint(slice, &mut pos)?;
+        let end = if unknown {
+            slice.len()
+        } else {
+            let len =
+                usize::try_from(size).map_err(|_| "ebml element size exceeds usize".to_string())?;
+            pos.checked_add(len)
+                .filter(|&e| e <= slice.len())
+                .ok_or_else(|| "ebml element extends past end of buffer".to_string())?
+        };
+        out.push(EbmlElement {
+            id,
+            body: &slice[pos..end],
+        });
+        pos = end;
+        if out.len() > MAX_DEMUX_SAMPLES * 2 {
+            return Err("ebml element count exceeds demux limit".to_string());
+        }
+    }
+    Ok(out)
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn demux_webm(bytes: &[u8]) -> Result<DemuxedMedia, String> {
+    let top = iter_ebml_elements(bytes)?;
+    let ebml_hdr = top
+        .iter()
+        .find(|e| e.id == 0x1A45DFA3)
+        .ok_or_else(|| "webm missing ebml header".to_string())?;
+    let mut doctype = String::new();
+    for el in iter_ebml_elements(ebml_hdr.body)? {
+        if el.id == 0x4282 {
+            doctype = String::from_utf8_lossy(el.body).into_owned();
+        }
+    }
+    if !doctype.is_empty() && doctype != "webm" && doctype != "matroska" {
+        return Err(format!("unsupported ebml doctype: {doctype}"));
+    }
+    let segment = top
+        .iter()
+        .find(|e| e.id == 0x18538067)
+        .ok_or_else(|| "webm missing segment element".to_string())?;
+
+    let mut ts_scale_ns = 1_000_000u64;
+    let mut info_duration_ticks = 0.0f64;
+    let mut video_track_num: Option<u64> = None;
+    let mut audio_track_num: Option<u64> = None;
+    let mut video_config: Option<VideoDecoderConfig> = None;
+    let mut audio_config: Option<AudioDecoderConfig> = None;
+    let mut video_chunks = Vec::new();
+    let mut audio_chunks = Vec::new();
+
+    for el in iter_ebml_elements(segment.body)? {
+        match el.id {
+            0x1549A966 => {
+                for sub in iter_ebml_elements(el.body)? {
+                    match sub.id {
+                        0x2AD7B1 => ts_scale_ns = read_ebml_uint_val(sub.body)?.max(1),
+                        0x4489 => info_duration_ticks = read_ebml_float_val(sub.body)?,
+                        _ => {}
+                    }
+                }
+            }
+            0x1654AE6B => {
+                for track_el in iter_ebml_elements(el.body)? {
+                    if track_el.id != 0xAE {
+                        continue;
+                    }
+                    let mut track_num = 0u64;
+                    let mut track_type = 0u64;
+                    let mut codec_id = String::new();
+                    let mut codec_priv: Option<Vec<u8>> = None;
+                    let mut width = 0u32;
+                    let mut height = 0u32;
+                    let mut sample_rate = 48_000u32;
+                    let mut channels = 2u32;
+                    for field in iter_ebml_elements(track_el.body)? {
+                        match field.id {
+                            0xD7 => track_num = read_ebml_uint_val(field.body)?,
+                            0x83 => track_type = read_ebml_uint_val(field.body)?,
+                            0x86 => codec_id = String::from_utf8_lossy(field.body).into_owned(),
+                            0x63A2 => codec_priv = Some(field.body.to_vec()),
+                            0xE0 => {
+                                for vf in iter_ebml_elements(field.body)? {
+                                    if vf.id == 0xB0 {
+                                        width = read_ebml_uint_val(vf.body)? as u32;
+                                    } else if vf.id == 0xBA {
+                                        height = read_ebml_uint_val(vf.body)? as u32;
+                                    }
+                                }
+                            }
+                            0xE1 => {
+                                for af in iter_ebml_elements(field.body)? {
+                                    if af.id == 0xB5 {
+                                        let sr = read_ebml_float_val(af.body)?;
+                                        if sr.is_finite() && sr >= 1.0 {
+                                            sample_rate = sr.round() as u32;
+                                        }
+                                    } else if af.id == 0x9F {
+                                        channels = (read_ebml_uint_val(af.body)? as u32).max(1);
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if track_type == 1 && video_config.is_none() {
+                        let codec_str = match codec_id.as_str() {
+                            "V_VP9" => Some("vp09.00.10.08"),
+                            "V_AV1" => Some("av01.0.04M.08"),
+                            _ => None,
+                        };
+                        if let Some(codec_str) = codec_str {
+                            let mut cfg = VideoDecoderConfig::new(codec_str);
+                            cfg.coded_width = (width > 0).then_some(width);
+                            cfg.coded_height = (height > 0).then_some(height);
+                            cfg.description = codec_priv.map(MediaBytes::from);
+                            video_config = Some(cfg);
+                            video_track_num = Some(track_num);
+                        }
+                    } else if track_type == 2 && audio_config.is_none() && codec_id == "A_OPUS" {
+                        let mut cfg = AudioDecoderConfig::new("opus", sample_rate, channels);
+                        cfg.description = codec_priv.map(MediaBytes::from);
+                        audio_config = Some(cfg);
+                        audio_track_num = Some(track_num);
+                    }
+                }
+            }
+            0x1F43B675 => {
+                let mut cluster_ts = 0i64;
+                for sub in iter_ebml_elements(el.body)? {
+                    match sub.id {
+                        0xE7 => cluster_ts = read_ebml_uint_val(sub.body)? as i64,
+                        0xA3 => {
+                            let mut pos = 0usize;
+                            let (trk, _) = read_ebml_vint(sub.body, &mut pos)?;
+                            if pos + 3 > sub.body.len() {
+                                return Err("truncated webm simple block".to_string());
+                            }
+                            let rel_ts = i16::from_be_bytes([sub.body[pos], sub.body[pos + 1]]);
+                            let flags = sub.body[pos + 2];
+                            pos += 3;
+                            let payload = &sub.body[pos..];
+                            let ts_ticks = cluster_ts.saturating_add(i64::from(rel_ts));
+                            let ts_us =
+                                ((i128::from(ts_ticks) * i128::from(ts_scale_ns)) / 1_000) as i64;
+                            let kind = if (flags & 0x80) != 0 {
+                                EncodedChunkKind::Key
+                            } else {
+                                EncodedChunkKind::Delta
+                            };
+                            if Some(trk) == video_track_num {
+                                video_chunks.push(EncodedVideoChunk {
+                                    kind,
+                                    timestamp_us: ts_us,
+                                    duration_us: None,
+                                    data: MediaBytes::from(payload.to_vec()),
+                                });
+                            } else if Some(trk) == audio_track_num {
+                                audio_chunks.push(EncodedAudioChunk {
+                                    kind: EncodedChunkKind::Key,
+                                    timestamp_us: ts_us,
+                                    duration_us: None,
+                                    data: MediaBytes::from(payload.to_vec()),
+                                });
+                            }
+                        }
+                        0xA0 => {
+                            let mut block_bytes: Option<&[u8]> = None;
+                            let mut dur_ticks: Option<u64> = None;
+                            let mut has_ref = false;
+                            for gf in iter_ebml_elements(sub.body)? {
+                                match gf.id {
+                                    0xA1 => block_bytes = Some(gf.body),
+                                    0x9B => dur_ticks = Some(read_ebml_uint_val(gf.body)?),
+                                    0xFB => has_ref = true,
+                                    _ => {}
+                                }
+                            }
+                            if let Some(block) = block_bytes {
+                                let mut pos = 0usize;
+                                let (trk, _) = read_ebml_vint(block, &mut pos)?;
+                                if pos + 3 <= block.len() {
+                                    let rel_ts = i16::from_be_bytes([block[pos], block[pos + 1]]);
+                                    pos += 3;
+                                    let payload = &block[pos..];
+                                    let ts_ticks = cluster_ts.saturating_add(i64::from(rel_ts));
+                                    let ts_us = ((i128::from(ts_ticks) * i128::from(ts_scale_ns))
+                                        / 1_000)
+                                        as i64;
+                                    let dur_us = dur_ticks.map(|d| {
+                                        (u128::from(d) * u128::from(ts_scale_ns) / 1_000) as u64
+                                    });
+                                    let kind = if has_ref {
+                                        EncodedChunkKind::Delta
+                                    } else {
+                                        EncodedChunkKind::Key
+                                    };
+                                    if Some(trk) == video_track_num {
+                                        video_chunks.push(EncodedVideoChunk {
+                                            kind,
+                                            timestamp_us: ts_us,
+                                            duration_us: dur_us,
+                                            data: MediaBytes::from(payload.to_vec()),
+                                        });
+                                    } else if Some(trk) == audio_track_num {
+                                        audio_chunks.push(EncodedAudioChunk {
+                                            kind: EncodedChunkKind::Key,
+                                            timestamp_us: ts_us,
+                                            duration_us: dur_us,
+                                            data: MediaBytes::from(payload.to_vec()),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if video_config.is_none() && audio_config.is_none() {
+        return Err("webm container contains no supported video or audio tracks".to_string());
+    }
+    let duration_us = if info_duration_ticks.is_finite() && info_duration_ticks > 0.0 {
+        (info_duration_ticks * (ts_scale_ns as f64) / 1_000.0).round() as u64
+    } else {
+        0
+    };
+    let mime_type = if video_config.is_some() {
+        "video/webm".to_string()
+    } else {
+        "audio/webm".to_string()
+    };
+    Ok(DemuxedMedia {
+        container: ContainerKind::Webm,
+        mime_type,
+        duration_us,
+        video_config,
+        video_chunks,
+        audio_config,
+        audio_chunks,
+        pcm_audio: None,
+    })
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn demux_wav(bytes: &[u8]) -> Result<DemuxedMedia, String> {
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err("invalid wav riff header".to_string());
+    }
+    let mut chunks = &bytes[12..];
+    let mut fmt_body: Option<&[u8]> = None;
+    let mut data_body: Option<&[u8]> = None;
+    while chunks.len() >= 8 {
+        let id = &chunks[0..4];
+        let size = u32::from_le_bytes(chunks[4..8].try_into().unwrap()) as usize;
+        let rest = &chunks[8..];
+        if size > rest.len() {
+            return Err("truncated wav chunk payload".to_string());
+        }
+        let body = &rest[..size];
+        match id {
+            b"fmt " => fmt_body = Some(body),
+            b"data" => data_body = Some(body),
+            _ => {}
+        }
+        let step = size.saturating_add(size & 1);
+        chunks = rest.get(step..).unwrap_or_default();
+    }
+    let fmt = fmt_body.ok_or_else(|| "wav missing fmt chunk".to_string())?;
+    let data = data_body.ok_or_else(|| "wav missing data chunk".to_string())?;
+    let format = crate::audio::wave_format(fmt)
+        .ok_or_else(|| "unsupported wav fmt specification".to_string())?;
+    let frame_bytes = format
+        .width
+        .checked_mul(format.channels)
+        .filter(|&v| v > 0)
+        .ok_or_else(|| "invalid wav frame byte width".to_string())?;
+    let frames = data.len() / frame_bytes;
+    if frames > MAX_WEBCODECS_AUDIO_FRAMES {
+        return Err(format!("wav frame count {frames} exceeds limit"));
+    }
+    let mut samples = Vec::with_capacity(frames * format.channels);
+    for frame in data.chunks_exact(frame_bytes) {
+        for slot in frame.chunks_exact(format.width) {
+            samples.push((format.sample)(slot));
+        }
+    }
+    let decoded =
+        DecodedAudioData::from_interleaved(0, format.rate, format.channels as u32, samples);
+    let duration_us = decoded.duration_us;
+    Ok(DemuxedMedia {
+        container: ContainerKind::Wav,
+        mime_type: "audio/wav".to_string(),
+        duration_us,
+        video_config: None,
+        video_chunks: Vec::new(),
+        audio_config: None,
+        audio_chunks: Vec::new(),
+        pcm_audio: Some(decoded),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4207,5 +7403,358 @@ mod tests {
         );
         assert_eq!(failing.state(), EncoderQueueState::Closed);
         assert!(failing.take_error().is_some_and(|e| e.contains("failure")));
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_mp4_h264_aac_and_bframe_ctts_roundtrip() {
+        // annex-b h264 sps (profile 0x42, compat 0xe0, level 0x1e) + pps + idr slice
+        let sps = vec![0x67, 0x42, 0xE0, 0x1E, 0x8D, 0x68, 0x05, 0x00];
+        let pps = vec![0x68, 0xCE, 0x3C, 0x80];
+        let idr = vec![0x65, 0x88, 0x84, 0x21, 0xA0];
+        let p_slice = vec![0x41, 0x9A, 0x22, 0x33];
+        let b_slice = vec![0x01, 0x9E, 0x44, 0x55];
+
+        let mut key_annexb = Vec::new();
+        for nalu in [&sps, &pps, &idr] {
+            key_annexb.extend_from_slice(&[0, 0, 0, 1]);
+            key_annexb.extend_from_slice(nalu);
+        }
+        let mut p_annexb = vec![0, 0, 1];
+        p_annexb.extend_from_slice(&p_slice);
+        let mut b_annexb = vec![0, 0, 0, 1];
+        b_annexb.extend_from_slice(&b_slice);
+
+        // 7-byte adts header for aac-lc 48 khz stereo wrapping a 6-byte raw aac access unit
+        let raw_aac = [0x21u8, 0x10, 0x04, 0x60, 0x8C, 0x1C];
+        let frame_len = 7 + raw_aac.len();
+        let mut adts_pkt = vec![
+            0xFF,
+            0xF1,
+            0x4C, // profile=1 (aac-lc), freq_idx=3 (48khz), ch_msb=0
+            0x80 | ((frame_len >> 11) as u8 & 0x03), // ch=2
+            ((frame_len >> 3) & 0xFF) as u8,
+            (((frame_len & 0x07) as u8) << 5) | 0x1F,
+            0xFC,
+        ];
+        adts_pkt.extend_from_slice(&raw_aac);
+
+        let mut mux = MediaSource::mp4_muxer();
+        let mut vcfg = VideoDecoderConfig::new("avc1.42e01e");
+        vcfg.coded_width = Some(320);
+        vcfg.coded_height = Some(180);
+        // decode order: i(pts=0), p(pts=66667), b(pts=33333) to exercise signed and unsigned ctts
+        mux.write_video_packet(&EncodedVideoPacket {
+            chunk: EncodedVideoChunk {
+                kind: EncodedChunkKind::Key,
+                timestamp_us: 0,
+                duration_us: Some(33_333),
+                data: MediaBytes::from(key_annexb),
+            },
+            decoder_config: Some(vcfg),
+        })
+        .expect("write h264 key");
+        mux.write_video_packet(&EncodedVideoPacket {
+            chunk: EncodedVideoChunk {
+                kind: EncodedChunkKind::Delta,
+                timestamp_us: 66_667,
+                duration_us: Some(33_333),
+                data: MediaBytes::from(p_annexb),
+            },
+            decoder_config: None,
+        })
+        .expect("write h264 p");
+        mux.write_video_packet(&EncodedVideoPacket {
+            chunk: EncodedVideoChunk {
+                kind: EncodedChunkKind::Delta,
+                timestamp_us: 33_333,
+                duration_us: Some(33_333),
+                data: MediaBytes::from(b_annexb),
+            },
+            decoder_config: None,
+        })
+        .expect("write h264 b");
+
+        let acfg = AudioDecoderConfig::new("mp4a.40.2", 48_000, 2);
+        for i in 0..4i64 {
+            mux.write_audio_packet(&EncodedAudioPacket {
+                chunk: EncodedAudioChunk {
+                    kind: EncodedChunkKind::Key,
+                    timestamp_us: i * 21_333,
+                    duration_us: Some(21_333),
+                    data: MediaBytes::from(adts_pkt.clone()),
+                },
+                decoder_config: (i == 0).then(|| acfg.clone()),
+            })
+            .expect("write aac packet");
+        }
+
+        let mp4 = mux.finish().expect("finish mp4");
+        // fast-start places ftyp, moov, mdat in order
+        let boxes = iter_mp4_boxes(&mp4).expect("top boxes");
+        assert_eq!(boxes.len(), 3);
+        assert_eq!(&boxes[0].tag, b"ftyp");
+        assert_eq!(&boxes[1].tag, b"moov");
+        assert_eq!(&boxes[2].tag, b"mdat");
+
+        let demuxed = MediaSource::demux_bytes(&mp4).expect("demux mp4");
+        assert_eq!(demuxed.container, ContainerKind::Mp4);
+        assert_eq!(demuxed.mime_type, "video/mp4");
+        let dv = demuxed.video_config.expect("video config");
+        assert_eq!(dv.codec, "avc1.42e01e");
+        assert_eq!((dv.coded_width, dv.coded_height), (Some(320), Some(180)));
+        let avcc = dv.description.expect("avcc extracted from annex-b");
+        assert_eq!(avcc[0], 1);
+        assert_eq!(&avcc[1..4], &[0x42, 0xE0, 0x1E]);
+
+        assert_eq!(demuxed.video_chunks.len(), 3);
+        assert_eq!(demuxed.video_chunks[0].kind, EncodedChunkKind::Key);
+        assert_eq!(demuxed.video_chunks[1].kind, EncodedChunkKind::Delta);
+        assert_eq!(demuxed.video_chunks[2].kind, EncodedChunkKind::Delta);
+        assert_eq!(demuxed.video_chunks[0].timestamp_us, 0);
+        assert!((demuxed.video_chunks[1].timestamp_us - 66_667).abs() <= 50);
+        assert!((demuxed.video_chunks[2].timestamp_us - 33_333).abs() <= 50);
+        // idr nalu converted to 4-byte length-prefixed avcc payload
+        let expected_idr: Vec<u8> = (idr.len() as u32)
+            .to_be_bytes()
+            .into_iter()
+            .chain(idr.iter().copied())
+            .collect();
+        assert_eq!(&*demuxed.video_chunks[0].data, expected_idr.as_slice());
+
+        let da = demuxed.audio_config.expect("audio config");
+        assert_eq!(da.codec, "mp4a.40.2");
+        assert_eq!((da.sample_rate, da.number_of_channels), (48_000, 2));
+        assert_eq!(da.description.as_deref(), Some(&[0x11u8, 0x90][..]));
+        assert_eq!(demuxed.audio_chunks.len(), 4);
+        // adts header stripped so sample holds raw aac payload
+        assert_eq!(&*demuxed.audio_chunks[0].data, &raw_aac);
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_mp4_hevc_and_opus_roundtrip() {
+        let mut mux = MediaSource::mp4_muxer();
+        let vps = vec![0x40, 0x01, 0x0C, 0x01];
+        let sps = vec![0x42, 0x01, 0x01, 0x01];
+        let pps = vec![0x44, 0x01, 0xC1, 0x73];
+        let idr = vec![0x26, 0x01, 0xAF, 0x11];
+        let mut hevc_key = Vec::new();
+        for nalu in [&vps, &sps, &pps, &idr] {
+            hevc_key.extend_from_slice(&[0, 0, 0, 1]);
+            hevc_key.extend_from_slice(nalu);
+        }
+        let mut vcfg = VideoDecoderConfig::new("hvc1.1.6.L93.B0");
+        vcfg.coded_width = Some(128);
+        vcfg.coded_height = Some(72);
+        mux.write_video_packet(&EncodedVideoPacket {
+            chunk: EncodedVideoChunk {
+                kind: EncodedChunkKind::Key,
+                timestamp_us: 0,
+                duration_us: Some(40_000),
+                data: MediaBytes::from(hevc_key),
+            },
+            decoder_config: Some(vcfg),
+        })
+        .expect("write hevc");
+        mux.write_audio_packet(&EncodedAudioPacket {
+            chunk: EncodedAudioChunk {
+                kind: EncodedChunkKind::Key,
+                timestamp_us: 0,
+                duration_us: Some(20_000),
+                data: MediaBytes::from(vec![0xF8, 0xFF, 0xFE]),
+            },
+            decoder_config: Some(AudioDecoderConfig::new("opus", 48_000, 2)),
+        })
+        .expect("write opus");
+
+        let bytes = mux.finish().expect("finish hevc+opus mp4");
+        let demuxed = MediaSource::demux_bytes(&bytes).expect("demux hevc+opus mp4");
+        let dv = demuxed.video_config.expect("hevc cfg");
+        assert_eq!(MediaCodec::from_rfc6381(&dv.codec), Some(MediaCodec::Hevc));
+        assert!(
+            dv.description
+                .as_deref()
+                .is_some_and(|d| d.len() >= 23 && d[0] == 1)
+        );
+        let da = demuxed.audio_config.expect("opus cfg");
+        assert_eq!(da.codec, "opus");
+        assert!(
+            da.description
+                .as_deref()
+                .is_some_and(|d| d.len() >= 19 && d.starts_with(b"OpusHead"))
+        );
+        assert_eq!(&*demuxed.audio_chunks[0].data, &[0xF8, 0xFF, 0xFE]);
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_webm_multicluster_and_wav_roundtrip() {
+        // webm vp9 + opus spanning 40 seconds to force multi-cluster splitting
+        let mut webm = MediaSource::webm_muxer();
+        let mut vcfg = VideoDecoderConfig::new("vp09.00.10.08");
+        vcfg.coded_width = Some(160);
+        vcfg.coded_height = Some(90);
+        webm.write_video_packet(&EncodedVideoPacket {
+            chunk: EncodedVideoChunk {
+                kind: EncodedChunkKind::Key,
+                timestamp_us: 0,
+                duration_us: Some(33_000),
+                data: MediaBytes::from(vec![0x82, 0x49, 0x83, 0x42]),
+            },
+            decoder_config: Some(vcfg),
+        })
+        .expect("vp9 key 0");
+        webm.write_video_packet(&EncodedVideoPacket {
+            chunk: EncodedVideoChunk {
+                kind: EncodedChunkKind::Delta,
+                timestamp_us: 33_000,
+                duration_us: Some(33_000),
+                data: MediaBytes::from(vec![0x86, 0x01, 0x02]),
+            },
+            decoder_config: None,
+        })
+        .expect("vp9 delta");
+        webm.write_video_packet(&EncodedVideoPacket {
+            chunk: EncodedVideoChunk {
+                kind: EncodedChunkKind::Key,
+                timestamp_us: 40_000_000,
+                duration_us: Some(33_000),
+                data: MediaBytes::from(vec![0x82, 0x49, 0x83, 0x43]),
+            },
+            decoder_config: None,
+        })
+        .expect("vp9 key at 40s");
+        webm.write_audio_packet(&EncodedAudioPacket {
+            chunk: EncodedAudioChunk {
+                kind: EncodedChunkKind::Key,
+                timestamp_us: 20_000,
+                duration_us: Some(20_000),
+                data: MediaBytes::from(vec![0xFC, 0xAA, 0xBB]),
+            },
+            decoder_config: Some(AudioDecoderConfig::new("opus", 48_000, 2)),
+        })
+        .expect("opus pkt");
+
+        let bytes = webm.finish().expect("finish webm");
+        let demuxed = MediaSource::demux_bytes(&bytes).expect("demux webm");
+        assert_eq!(demuxed.container, ContainerKind::Webm);
+        let dv = demuxed.video_config.expect("vp9 cfg");
+        assert_eq!(MediaCodec::from_rfc6381(&dv.codec), Some(MediaCodec::Vp9));
+        assert_eq!((dv.coded_width, dv.coded_height), (Some(160), Some(90)));
+        assert_eq!(demuxed.video_chunks.len(), 3);
+        assert_eq!(demuxed.video_chunks[0].kind, EncodedChunkKind::Key);
+        assert_eq!(demuxed.video_chunks[1].kind, EncodedChunkKind::Delta);
+        assert_eq!(demuxed.video_chunks[2].timestamp_us, 40_000_000);
+        assert_eq!(&*demuxed.video_chunks[2].data, &[0x82, 0x49, 0x83, 0x43]);
+        let da = demuxed.audio_config.expect("opus cfg");
+        assert_eq!(da.codec, "opus");
+        assert!(
+            da.description
+                .as_deref()
+                .is_some_and(|d| d.starts_with(b"OpusHead"))
+        );
+        assert_eq!(demuxed.audio_chunks.len(), 1);
+        assert_eq!(demuxed.audio_chunks[0].timestamp_us, 20_000);
+
+        // wav pcm16 and float32 round-trip through both container demuxer and audio decode
+        let stereo = vec![0.0f32, 0.5, -0.5, 0.25, 0.75, -0.25];
+        let mut wav16 = MediaSource::wav_muxer(48_000, 2, false).expect("wav16");
+        wav16.write_interleaved_f32(&stereo).expect("write wav16");
+        let w16_bytes = wav16.finish().expect("finish wav16");
+        let d16 = MediaSource::demux_bytes(&w16_bytes).expect("demux wav16");
+        assert_eq!(d16.container, ContainerKind::Wav);
+        let pcm16 = d16.pcm_audio.expect("wav16 pcm");
+        assert_eq!(
+            (
+                pcm16.sample_rate,
+                pcm16.number_of_channels,
+                pcm16.number_of_frames
+            ),
+            (48_000, 2, 3)
+        );
+        for (&a, &b) in stereo.iter().zip(&pcm16.samples) {
+            assert!((a - b).abs() < 0.001, "pcm16 mismatch {a} vs {b}");
+        }
+
+        let mut wav32 = MediaSource::wav_muxer(48_000, 2, true).expect("wav32");
+        wav32.write_interleaved_f32(&stereo).expect("write wav32");
+        let w32_bytes = wav32.finish().expect("finish wav32");
+        let d32 = MediaSource::demux_bytes(&w32_bytes).expect("demux wav32");
+        assert_eq!(d32.pcm_audio.expect("wav32 pcm").samples, stereo);
+        let decoded_audio = crate::audio::decode(&w32_bytes, 48_000).expect("audio::decode wav32");
+        assert_eq!(decoded_audio.len(), 2);
+        assert_eq!(decoded_audio[0], vec![0.0, -0.5, 0.75]);
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_media_recorder_state_machine_and_fuzz_safety() {
+        assert!(MediaSource::media_recorder("application/octet-stream").is_err());
+
+        let mut rec = MediaSource::media_recorder("video/webm; codecs=\"vp09.00.10.08, opus\"")
+            .expect("webm recorder");
+        assert_eq!(rec.state(), MediaRecorderState::Inactive);
+        assert!(rec.pause().is_err());
+        assert!(rec.stop().is_err());
+
+        let mut vcfg = VideoDecoderConfig::new("vp09.00.10.08");
+        vcfg.coded_width = Some(64);
+        vcfg.coded_height = Some(64);
+        let pkt = |ts: i64, key: bool, first: bool| EncodedVideoPacket {
+            chunk: EncodedVideoChunk {
+                kind: if key {
+                    EncodedChunkKind::Key
+                } else {
+                    EncodedChunkKind::Delta
+                },
+                timestamp_us: ts,
+                duration_us: Some(33_000),
+                data: MediaBytes::from(vec![0x82, 0x01, (ts / 1_000) as u8]),
+            },
+            decoder_config: first.then(|| vcfg.clone()),
+        };
+        assert!(rec.push_video_packet(&pkt(0, true, true)).is_err());
+
+        rec.start().expect("start recorder");
+        assert!(rec.start().is_err());
+        rec.push_video_packet(&pkt(0, true, true)).expect("pkt 0");
+        rec.push_video_packet(&pkt(33_000, false, false))
+            .expect("pkt 1");
+        rec.pause().expect("pause");
+        assert_eq!(rec.state(), MediaRecorderState::Paused);
+        // packets pushed while paused are ignored without advancing recorded count
+        rec.push_video_packet(&pkt(500_000, false, false))
+            .expect("ignored while paused");
+        assert_eq!(rec.video_packet_count(), 2);
+        rec.resume().expect("resume");
+        // timestamp after 1s pause is rebased smoothly onto timeline
+        rec.push_video_packet(&pkt(1_066_000, true, false))
+            .expect("pkt 2 after resume");
+        assert_eq!(rec.video_packet_count(), 3);
+        let recorded = rec.stop().expect("stop recorder");
+        assert_eq!(rec.state(), MediaRecorderState::Stopped);
+        assert!(rec.stop().is_err());
+
+        let demuxed = MediaSource::demux_bytes(&recorded).expect("demux recorded webm");
+        assert_eq!(demuxed.video_chunks.len(), 3);
+        assert_eq!(demuxed.video_chunks[0].timestamp_us, 0);
+        assert_eq!(demuxed.video_chunks[1].timestamp_us, 33_000);
+        assert_eq!(demuxed.video_chunks[2].timestamp_us, 66_000);
+
+        // malformed and truncated container inputs fail cleanly without panicking
+        for bad in [
+            &b""[..],
+            b"RIFF\x10\0\0\0WAVEfmt \x10\0\0\0",
+            b"\x1A\x45\xDF\xA3\x01\xFF\xFF",
+            b"\x00\x00\x00\x04ftyp",
+            b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isom\xFF\xFF\xFF\xFFmoov",
+        ] {
+            assert!(MediaSource::demux_bytes(bad).is_err());
+        }
+    }
+
+    #[test]
+    fn media_recorder_mp4_webm_wav_mux_demux_and_fuzz_safety() {
+        assert_mp4_h264_aac_and_bframe_ctts_roundtrip();
+        assert_mp4_hevc_and_opus_roundtrip();
+        assert_webm_multicluster_and_wav_roundtrip();
+        assert_media_recorder_state_machine_and_fuzz_safety();
     }
 }

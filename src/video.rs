@@ -12542,4 +12542,364 @@ mod tests {
         assert!(b3[0] >= 250, "100% hlg peak expected ~255, got {b3:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn encode_test_h264_packets(
+        platform: std::sync::Arc<DesktopVideo>,
+    ) -> Vec<ceri_engine::EncodedVideoPacket> {
+        use ceri_engine::{VideoEncodeOptions, VideoEncoderConfig, VideoEncoderHost, VideoFrame};
+        use std::time::Duration;
+
+        let encoder = VideoEncoderHost::new(platform, None);
+        encoder
+            .configure(VideoEncoderConfig::new("avc1.42e01e", 64, 64))
+            .expect("configure h264 encoder");
+        let colors = [
+            (20u8, 20u8, 230u8),
+            (20, 20, 230),
+            (20, 220, 20),
+            (20, 220, 20),
+            (230, 30, 20),
+            (230, 30, 20),
+        ];
+        for (idx, &(b, g, r)) in colors.iter().enumerate() {
+            let mut bgra = Vec::with_capacity(64 * 64 * 4);
+            for _ in 0..(64 * 64) {
+                bgra.extend_from_slice(&[b, g, r, 255]);
+            }
+            encoder
+                .encode(
+                    VideoFrame {
+                        time: 0.0,
+                        width: 64,
+                        height: 64,
+                        bgra,
+                        surface: None,
+                    },
+                    idx as i64 * 33_333,
+                    Some(33_333),
+                    VideoEncodeOptions {
+                        key_frame: idx == 0 || idx == 3,
+                    },
+                )
+                .expect("enqueue h264 frame");
+        }
+        let ftok = encoder.flush().expect("flush h264");
+        encoder
+            .wait_flush(ftok, Duration::from_secs(10))
+            .expect("wait h264 flush");
+        encoder.drain_packets()
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn encode_test_audio_packets(
+        platform: std::sync::Arc<DesktopVideo>,
+        codec: &str,
+    ) -> Vec<ceri_engine::EncodedAudioPacket> {
+        use ceri_engine::{AudioEncoderConfig, AudioEncoderHost, DecodedAudioData};
+        use std::time::Duration;
+
+        let sample_rate = 48_000u32;
+        let channels = 2u32;
+        let encoder = AudioEncoderHost::new(platform, None);
+        encoder
+            .configure(AudioEncoderConfig::new(codec, sample_rate, channels))
+            .expect("configure audio encoder");
+        let chunk_frames = 2_400usize;
+        for block in 0..10usize {
+            let mut pcm = Vec::with_capacity(chunk_frames * channels as usize);
+            let base = block * chunk_frames;
+            for i in 0..chunk_frames {
+                let t = (base + i) as f64 / f64::from(sample_rate);
+                let sample = (std::f64::consts::TAU * 440.0 * t).sin() as f32 * 0.5;
+                pcm.push(sample);
+                pcm.push(sample);
+            }
+            let ts_us = (base as i64 * 1_000_000) / i64::from(sample_rate);
+            let data = DecodedAudioData::from_interleaved(ts_us, sample_rate, channels, pcm);
+            encoder.encode(data).expect("enqueue audio block");
+        }
+        let ftok = encoder.flush().expect("flush audio");
+        encoder
+            .wait_flush(ftok, Duration::from_secs(10))
+            .expect("wait audio flush");
+        encoder.drain_packets()
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_440hz_tone_samples(samples: &[f32], sample_rate: u32, label: &str) {
+        assert!(
+            samples.len() >= 12_000,
+            "{label}: expected >= 12k samples, got {}",
+            samples.len()
+        );
+        let start = samples.len().min(3_000);
+        let end = samples.len().min(start + 10_000);
+        let mid = &samples[start..end];
+        let rms = (mid
+            .iter()
+            .map(|&s| f64::from(s) * f64::from(s))
+            .sum::<f64>()
+            / mid.len() as f64)
+            .sqrt();
+        assert!(
+            (rms - 0.354).abs() < 0.14,
+            "{label}: expected ~0.354 rms sine wave, got {rms}"
+        );
+        let goertzel = |freq_hz: f64| -> f64 {
+            let coeff = 2.0 * (std::f64::consts::TAU * freq_hz / f64::from(sample_rate)).cos();
+            let (mut s1, mut s2) = (0.0f64, 0.0f64);
+            for &sample in mid {
+                let s0 = f64::from(sample) + coeff * s1 - s2;
+                s2 = s1;
+                s1 = s0;
+            }
+            (s1 * s1 + s2 * s2 - coeff * s1 * s2).max(0.0).sqrt()
+        };
+        let tone_440 = goertzel(440.0);
+        let tone_1000 = goertzel(1_000.0);
+        assert!(
+            tone_440 > tone_1000 * 6.0,
+            "{label}: expected 440 hz energy ({tone_440}) >> 1000 hz ({tone_1000})"
+        );
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_red_to_blue_frames(frames: &[ceri_engine::VideoFrame], label: &str) {
+        assert!(
+            frames.len() >= 4,
+            "{label}: expected >= 4 decoded frames, got {}",
+            frames.len()
+        );
+        let avg_bgr = |frame: &ceri_engine::VideoFrame| -> (f64, f64, f64) {
+            let owned;
+            let bgra: &[u8] = if !frame.bgra.is_empty() {
+                &frame.bgra
+            } else {
+                owned = frame
+                    .surface
+                    .as_ref()
+                    .expect("video frame must carry bgra or gpu surface")
+                    .read()
+                    .expect("gpu surface readback");
+                &owned
+            };
+            let mut sum = (0.0f64, 0.0f64, 0.0f64);
+            let n = (bgra.len() / 4).max(1) as f64;
+            for px in bgra.as_chunks::<4>().0 {
+                sum.0 += f64::from(px[0]);
+                sum.1 += f64::from(px[1]);
+                sum.2 += f64::from(px[2]);
+            }
+            (sum.0 / n, sum.1 / n, sum.2 / n)
+        };
+        assert_eq!((frames[0].width, frames[0].height), (64, 64));
+        let first = avg_bgr(&frames[0]);
+        let last = avg_bgr(frames.last().expect("last frame"));
+        assert!(
+            first.2 > first.0 + 100.0 && first.2 > first.1 + 100.0,
+            "{label}: first frame expected red, got bgr={first:?}"
+        );
+        assert!(
+            last.0 > last.2 + 100.0 && last.0 > last.1 + 100.0,
+            "{label}: last frame expected blue, got bgr={last:?}"
+        );
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn verify_mp4_container_with_platform_readers(mp4: &[u8]) {
+        use ceri_engine::MediaDecoder;
+
+        let source = MediaSource::Bytes {
+            body: mp4.to_vec().into(),
+            mime_type: "video/mp4".to_string(),
+        };
+        let mut vreader = DesktopVideo
+            .open(&source)
+            .expect("platform DesktopVideo must open muxed mp4 video");
+        let info = vreader.info();
+        assert_eq!((info.width, info.height), (64, 64));
+        let mut frames = Vec::new();
+        while let Some(frame) = vreader.read().expect("read muxed mp4 video frame") {
+            frames.push(frame);
+        }
+        assert_red_to_blue_frames(&frames, "platform mp4 reader");
+
+        let mut areader = DesktopVideo
+            .open_audio(&source)
+            .expect("platform DesktopVideo must open muxed mp4 audio");
+        let ainfo = areader.info();
+        assert_eq!(ainfo.rate, 48_000);
+        assert_eq!(ainfo.channels, 2);
+        let mut left = Vec::new();
+        while let Some(chunk) = areader.read().expect("read muxed mp4 audio chunk") {
+            for frame in chunk.samples.as_chunks::<2>().0 {
+                left.push(frame[0]);
+            }
+        }
+        assert_440hz_tone_samples(&left, 48_000, "platform mp4 audio reader");
+    }
+
+    #[test]
+    fn media_recorder_mp4_encode_mux_demux_decode_roundtrip() {
+        use ceri_engine::{AudioDecoderQueue, MediaEncoder, VideoDecoderQueue};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let platform = Arc::new(DesktopVideo);
+        let matrix = platform.encoder_capability_matrix();
+        assert!(
+            matrix.h264.available() && matrix.aac.available(),
+            "platform must expose h264 and aac encoders: {matrix:?}"
+        );
+
+        let video_packets = encode_test_h264_packets(platform.clone());
+        let audio_packets = encode_test_audio_packets(platform.clone(), "mp4a.40.2");
+        assert!(video_packets.len() >= 4);
+        assert!(audio_packets.len() >= 10);
+
+        let mut recorder =
+            MediaSource::media_recorder("video/mp4; codecs=\"avc1.42e01e, mp4a.40.2\"")
+                .expect("mp4 recorder");
+        recorder.start().expect("start mp4 recorder");
+        for pkt in &video_packets {
+            recorder.push_video_packet(pkt).expect("push video");
+        }
+        for pkt in &audio_packets {
+            recorder.push_audio_packet(pkt).expect("push audio");
+        }
+        let mp4 = recorder.stop().expect("finalize mp4");
+
+        // round-trip 1: pure-rust demuxer into webcodecs video and audio decoder queues
+        let demuxed = MediaSource::demux_bytes(&mp4).expect("demux mp4");
+        let vcfg = demuxed.video_config.expect("demuxed video config");
+        let acfg = demuxed.audio_config.expect("demuxed audio config");
+        assert!(vcfg.description.is_some(), "avcc extradata populated");
+        assert!(acfg.description.is_some(), "esds asc extradata populated");
+
+        let vdec = VideoDecoderQueue::new(platform.clone(), None);
+        vdec.configure(vcfg).expect("configure video decoder");
+        for chunk in demuxed.video_chunks {
+            vdec.decode(chunk).expect("decode demuxed h264 chunk");
+        }
+        let vtok = vdec.flush().expect("flush vdec");
+        vdec.wait_flush(vtok, Duration::from_secs(10))
+            .expect("wait vdec");
+        let decoded_video: Vec<_> = vdec.drain_frames().into_iter().map(|d| d.frame).collect();
+        assert_red_to_blue_frames(&decoded_video, "demuxed mp4 video queue");
+
+        let adec = AudioDecoderQueue::new(platform, None);
+        adec.configure(acfg).expect("configure audio decoder");
+        for chunk in demuxed.audio_chunks {
+            adec.decode(chunk).expect("decode demuxed aac chunk");
+        }
+        let atok = adec.flush().expect("flush adec");
+        adec.wait_flush(atok, Duration::from_secs(10))
+            .expect("wait adec");
+        let mut left = Vec::new();
+        for block in adec.drain_data() {
+            let mut ch0 = vec![0.0f32; block.number_of_frames as usize];
+            block.copy_to_channel(0, &mut ch0).expect("copy ch0");
+            left.extend_from_slice(&ch0);
+        }
+        assert_440hz_tone_samples(&left, 48_000, "demuxed mp4 audio queue");
+
+        // round-trip 2: real platform container reader (windows mf / linux ffmpeg)
+        verify_mp4_container_with_platform_readers(&mp4);
+    }
+
+    #[test]
+    fn media_recorder_webm_opus_and_wav_roundtrip() {
+        use ceri_engine::{AudioDecoderQueue, DecodedAudioData, MediaDecoder, MediaEncoder};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let sample_rate = 48_000u32;
+        let frames = 24_000usize;
+        let mut pcm = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let t = i as f64 / f64::from(sample_rate);
+            let s = (std::f64::consts::TAU * 440.0 * t).sin() as f32 * 0.5;
+            pcm.push(s);
+            pcm.push(s);
+        }
+
+        // wav recorder into pure-rust demuxer and platform desktop audio reader
+        let mut wav_rec = MediaSource::media_recorder("audio/wav").expect("wav recorder");
+        wav_rec.start().expect("start wav");
+        wav_rec
+            .push_pcm_audio(&DecodedAudioData::from_interleaved(0, sample_rate, 2, pcm))
+            .expect("push wav pcm");
+        let wav_bytes = wav_rec.stop().expect("stop wav");
+
+        let demuxed_wav = MediaSource::demux_bytes(&wav_bytes).expect("demux wav");
+        let decoded_pcm = demuxed_wav.pcm_audio.expect("wav pcm");
+        let mut wav_left = vec![0.0f32; decoded_pcm.number_of_frames as usize];
+        decoded_pcm
+            .copy_to_channel(0, &mut wav_left)
+            .expect("copy wav ch0");
+        assert_440hz_tone_samples(&wav_left, sample_rate, "demuxed wav");
+
+        let wav_source = MediaSource::Bytes {
+            body: wav_bytes.into(),
+            mime_type: "audio/wav".to_string(),
+        };
+        let mut wav_reader = DesktopVideo
+            .open_audio(&wav_source)
+            .expect("platform open wav");
+        let mut os_wav_left = Vec::new();
+        while let Some(chunk) = wav_reader.read().expect("read wav chunk") {
+            for frame in chunk.samples.as_chunks::<2>().0 {
+                os_wav_left.push(frame[0]);
+            }
+        }
+        assert_440hz_tone_samples(&os_wav_left, sample_rate, "platform wav reader");
+
+        // opus webm recorder into demuxer, audio decoder queue, and platform reader when available
+        let platform = Arc::new(DesktopVideo);
+        if platform.encoder_capability_matrix().opus.available() {
+            let packets = encode_test_audio_packets(platform.clone(), "opus");
+            assert!(packets.len() >= 10);
+            let mut webm_rec =
+                MediaSource::media_recorder("audio/webm; codecs=opus").expect("webm recorder");
+            webm_rec.start().expect("start webm");
+            for pkt in &packets {
+                webm_rec.push_audio_packet(pkt).expect("push opus");
+            }
+            let webm_bytes = webm_rec.stop().expect("stop webm");
+
+            let demuxed = MediaSource::demux_bytes(&webm_bytes).expect("demux webm");
+            let acfg = demuxed.audio_config.expect("demuxed opus config");
+            let adec = AudioDecoderQueue::new(platform, None);
+            adec.configure(acfg).expect("configure opus decoder");
+            for chunk in demuxed.audio_chunks {
+                adec.decode(chunk).expect("decode demuxed opus");
+            }
+            let tok = adec.flush().expect("flush opus");
+            adec.wait_flush(tok, Duration::from_secs(10))
+                .expect("wait opus");
+            let mut left = Vec::new();
+            for block in adec.drain_data() {
+                let mut ch0 = vec![0.0f32; block.number_of_frames as usize];
+                block.copy_to_channel(0, &mut ch0).expect("copy opus ch0");
+                left.extend_from_slice(&ch0);
+            }
+            assert_440hz_tone_samples(&left, sample_rate, "demuxed webm opus queue");
+
+            let webm_source = MediaSource::Bytes {
+                body: webm_bytes.into(),
+                mime_type: "audio/webm".to_string(),
+            };
+            let mut webm_reader = DesktopVideo
+                .open_audio(&webm_source)
+                .expect("platform open muxed webm");
+            let mut os_opus_left = Vec::new();
+            while let Some(chunk) = webm_reader.read().expect("read webm audio") {
+                for frame in chunk.samples.as_chunks::<2>().0 {
+                    os_opus_left.push(frame[0]);
+                }
+            }
+            assert_440hz_tone_samples(&os_opus_left, sample_rate, "platform webm opus reader");
+        }
+    }
 }

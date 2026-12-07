@@ -75,6 +75,7 @@ const RESOURCE_ERROR: u8 = 2;
 pub enum IpcError {
     Disconnected(String),
     Protocol(String),
+    Timeout(String),
     Io(String),
 }
 
@@ -83,6 +84,7 @@ impl fmt::Display for IpcError {
         match self {
             Self::Disconnected(detail) => write!(f, "renderer ipc disconnected: {detail}"),
             Self::Protocol(detail) => write!(f, "renderer ipc protocol error: {detail}"),
+            Self::Timeout(detail) => write!(f, "renderer ipc timeout: {detail}"),
             Self::Io(detail) => write!(f, "renderer ipc io error: {detail}"),
         }
     }
@@ -1447,6 +1449,10 @@ enum HostMessage {
         status: u16,
         detail: String,
     },
+    MemoryPressure {
+        request_id: u64,
+        critical: bool,
+    },
     #[serde(skip)]
     Service(Box<ServiceFrame>),
     Shutdown,
@@ -1508,6 +1514,10 @@ enum WorkerMessage {
         request_id: u64,
         status: u16,
         title: Option<String>,
+    },
+    MemoryPressureAck {
+        request_id: u64,
+        reclaimed_bytes: usize,
     },
     Error {
         request_id: u64,
@@ -2762,6 +2772,34 @@ fn worker_handle_service(
 }
 
 #[inline(never)]
+fn worker_handle_memory_pressure(
+    host: &mut Option<Box<EngineHost>>,
+    last_sent: &mut Option<(u64, u32, u32)>,
+    encode_buf: &mut Vec<u8>,
+    rx_buf: &mut Vec<u8>,
+    channel: &SharedChannel,
+    request_id: u64,
+    critical: bool,
+) -> Result<(), String> {
+    let before = encode_buf.capacity().saturating_add(rx_buf.capacity());
+    *encode_buf = Vec::new();
+    *rx_buf = Vec::new();
+    if critical {
+        *last_sent = None;
+    }
+    if let Some(engine) = host.as_deref_mut() {
+        engine.trim_memory();
+    }
+    let after = encode_buf.capacity().saturating_add(rx_buf.capacity());
+    channel
+        .send_json(&WorkerMessage::MemoryPressureAck {
+            request_id,
+            reclaimed_bytes: before.saturating_sub(after),
+        })
+        .map_err(|error| error.to_string())
+}
+
+#[inline(never)]
 fn worker_handle_recovery(
     host: &mut Option<Box<EngineHost>>,
     channel: &SharedChannel,
@@ -2795,14 +2833,23 @@ fn worker_loop(
             sandboxed,
         })
         .map_err(|error| error.to_string())?;
+    worker_loop_with_initial(channel, None)
+}
 
+fn worker_loop_with_initial(
+    channel: Rc<SharedChannel>,
+    mut pending: Option<HostMessage>,
+) -> Result<(), String> {
     let mut host: Option<Box<EngineHost>> = None;
     let mut worker_epoch: u64 = 0;
     let mut last_sent: Option<(u64, u32, u32)> = None;
     let mut encode_buf: Vec<u8> = Vec::new();
     let mut rx_buf: Vec<u8> = Vec::new();
 
-    while let Some(message) = recv_host_message(&channel, &mut rx_buf)? {
+    while let Some(message) = match pending.take() {
+        Some(msg) => Some(msg),
+        None => recv_host_message(&channel, &mut rx_buf)?,
+    } {
         match message {
             HostMessage::Init {
                 epoch,
@@ -2883,6 +2930,20 @@ fn worker_loop(
                 last_sent = None;
                 worker_handle_recovery(&mut host, &channel, request_id, status, &detail)?;
             }
+            HostMessage::MemoryPressure {
+                request_id,
+                critical,
+            } => {
+                worker_handle_memory_pressure(
+                    &mut host,
+                    &mut last_sent,
+                    &mut encode_buf,
+                    &mut rx_buf,
+                    &channel,
+                    request_id,
+                    critical,
+                )?;
+            }
             HostMessage::Service(frame) => {
                 worker_handle_service(&mut host, worker_epoch, &mut encode_buf, &channel, *frame)?;
             }
@@ -2914,6 +2975,8 @@ pub struct RendererConfig {
     pub max_restarts: u8,
     pub allow_jit: bool,
     pub block_non_microsoft_binaries: bool,
+    pub request_timeout: Duration,
+    pub memory_limit_bytes: Option<usize>,
 }
 
 impl RendererConfig {
@@ -2938,6 +3001,8 @@ impl RendererConfig {
             max_restarts: 1,
             allow_jit: true,
             block_non_microsoft_binaries: false,
+            request_timeout: COMMAND_TIMEOUT,
+            memory_limit_bytes: None,
         })
     }
 }
@@ -3003,13 +3068,81 @@ pub struct InputOutcome {
     pub in_recovery_page: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemoryPressureOutcome {
+    pub epoch: u64,
+    pub reclaimed_bytes: usize,
+    pub recovered_from_crash: bool,
+    pub in_recovery_page: bool,
+}
+
+// reads framed worker responses on a dedicated thread so windows and unix pipes both support
+// bounded watchdog timeouts without blocking host recovery
+struct IpcFrameReader {
+    rx: mpsc::Receiver<Result<(u8, Vec<u8>), IpcError>>,
+    recycle_tx: mpsc::SyncSender<Vec<u8>>,
+}
+
+impl IpcFrameReader {
+    fn spawn(read_pipe: File) -> Result<Self, String> {
+        let (frame_tx, frame_rx) = mpsc::sync_channel::<Result<(u8, Vec<u8>), IpcError>>(4);
+        let (recycle_tx, recycle_rx) = mpsc::sync_channel::<Vec<u8>>(1);
+        std::thread::Builder::new()
+            .name("ceri-ipc-rx".to_string())
+            .spawn(move || {
+                let mut reader = BufReader::with_capacity(IPC_PIPE_BUF_SIZE, read_pipe);
+                loop {
+                    let mut buf = recycle_rx.try_recv().unwrap_or_default();
+                    match read_frame_into(&mut reader, &mut buf) {
+                        Ok(tag) => {
+                            if frame_tx.send(Ok((tag, buf))).is_err() {
+                                break;
+                            }
+                        }
+                        Err(err) => {
+                            let _ = frame_tx.send(Err(err));
+                            break;
+                        }
+                    }
+                }
+            })
+            .map_err(|error| format!("could not start ipc reader thread: {error}"))?;
+        Ok(Self {
+            rx: frame_rx,
+            recycle_tx,
+        })
+    }
+
+    fn recv_into(&self, dst: &mut Vec<u8>, deadline: std::time::Instant) -> Result<u8, IpcError> {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        match self.rx.recv_timeout(remaining) {
+            Ok(Ok((tag, buf))) => {
+                let mut old = std::mem::replace(dst, buf);
+                old.clear();
+                shrink_buffer_if_oversized(&mut old, MIN_STAGING_KEEP_BYTES);
+                if old.capacity() > 0 {
+                    let _ = self.recycle_tx.try_send(old);
+                }
+                Ok(tag)
+            }
+            Ok(Err(err)) => Err(err),
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(IpcError::Timeout(
+                "renderer worker did not respond before watchdog deadline".into(),
+            )),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err(IpcError::Disconnected("renderer ipc reader closed".into()))
+            }
+        }
+    }
+}
+
 pub struct SandboxedRenderer {
     config: RendererConfig,
     broker: Arc<dyn HostResourceBroker>,
     command_bridge: Option<Arc<dyn HostCommandBridge>>,
     dialog_bridge: Option<Arc<dyn HostDialogBridge>>,
     child: Option<SandboxedChild>,
-    reader: Option<BufReader<File>>,
+    reader: Option<IpcFrameReader>,
     writer: Option<BufWriter<File>>,
     worker_sandboxed: bool,
     focused: bool,
@@ -3933,6 +4066,71 @@ impl SandboxedRenderer {
         })
     }
 
+    pub fn notify_memory_pressure(
+        &mut self,
+        critical: bool,
+    ) -> Result<MemoryPressureOutcome, String> {
+        let mut host_reclaimed = self.rx_buf.capacity();
+        self.rx_buf = Vec::new();
+        if critical && let Some(frame) = self.last_frame.take() {
+            host_reclaimed = host_reclaimed.saturating_add(frame.rgba.capacity());
+        }
+        if self.recovery.is_some() {
+            return Ok(MemoryPressureOutcome {
+                epoch: self.epoch,
+                reclaimed_bytes: host_reclaimed,
+                recovered_from_crash: false,
+                in_recovery_page: true,
+            });
+        }
+        let mut recovered = false;
+        loop {
+            let request_id = self.next_id();
+            match self.send_and_recv_json(&HostMessage::MemoryPressure {
+                request_id,
+                critical,
+            }) {
+                Ok(WorkerMessage::MemoryPressureAck {
+                    request_id: reply_id,
+                    reclaimed_bytes,
+                }) if reply_id == request_id => {
+                    self.rx_buf = Vec::new();
+                    return Ok(MemoryPressureOutcome {
+                        epoch: self.epoch,
+                        reclaimed_bytes: host_reclaimed.saturating_add(reclaimed_bytes),
+                        recovered_from_crash: recovered,
+                        in_recovery_page: false,
+                    });
+                }
+                Ok(other) => {
+                    let detail = format!("unexpected reply during memory pressure: {other:?}");
+                    if self.handle_crash(detail) {
+                        recovered = true;
+                        continue;
+                    }
+                    return Ok(MemoryPressureOutcome {
+                        epoch: self.epoch,
+                        reclaimed_bytes: host_reclaimed,
+                        recovered_from_crash: false,
+                        in_recovery_page: true,
+                    });
+                }
+                Err(error) => {
+                    if self.handle_crash(error.to_string()) {
+                        recovered = true;
+                        continue;
+                    }
+                    return Ok(MemoryPressureOutcome {
+                        epoch: self.epoch,
+                        reclaimed_bytes: host_reclaimed,
+                        recovered_from_crash: false,
+                        in_recovery_page: true,
+                    });
+                }
+            }
+        }
+    }
+
     pub fn shutdown(&mut self) {
         let already_exited = self
             .child
@@ -3974,8 +4172,13 @@ impl SandboxedRenderer {
         cmd.ipc_pipes(true);
         #[cfg(target_os = "windows")]
         {
+            let mut job = crate::sandbox::JobLimits::renderer_default();
+            if let Some(limit) = self.config.memory_limit_bytes {
+                job.process_memory_limit = Some(limit);
+                job.job_memory_limit = Some(limit);
+            }
             cmd.restricted_token(crate::sandbox::RestrictedTokenConfig::worker_initial_token())
-                .job_limits(crate::sandbox::JobLimits::renderer_default())
+                .job_limits(job)
                 .mitigations(crate::sandbox::MitigationPolicy {
                     block_non_microsoft_binaries: self.config.block_non_microsoft_binaries,
                     ..crate::sandbox::MitigationPolicy::renderer_default(self.config.allow_jit)
@@ -3989,7 +4192,7 @@ impl SandboxedRenderer {
                 .resource_limits(crate::sandbox::ResourceLimits {
                     core_bytes: Some(0),
                     max_open_files: Some(256),
-                    address_space_bytes: None,
+                    address_space_bytes: self.config.memory_limit_bytes.map(|n| n as u64),
                     max_processes: None,
                 });
         }
@@ -4018,10 +4221,16 @@ impl SandboxedRenderer {
             .expect("child present")
             .take_ipc()
             .ok_or_else(|| "sandboxed child did not expose ipc pipes".to_string())?;
-        let mut reader = BufReader::with_capacity(IPC_PIPE_BUF_SIZE, read_pipe);
+        let reader = IpcFrameReader::spawn(read_pipe)?;
         let mut writer = BufWriter::with_capacity(IPC_PIPE_BUF_SIZE, write_pipe);
 
-        let (tag, payload) = read_frame(&mut reader).map_err(|error| error.to_string())?;
+        // allow enough startup headroom for cold process launch even with tight request timeouts
+        let handshake_deadline =
+            std::time::Instant::now() + self.config.request_timeout.max(Duration::from_secs(5));
+        let mut payload = Vec::new();
+        let tag = reader
+            .recv_into(&mut payload, handshake_deadline)
+            .map_err(|error| error.to_string())?;
         if tag != FRAME_JSON {
             return Err(format!("expected worker Ready frame, got tag {tag}"));
         }
@@ -4068,9 +4277,10 @@ impl SandboxedRenderer {
             .as_mut()
             .ok_or_else(|| IpcError::Disconnected("no active renderer pipe".into()))?;
         write_json(writer, msg)?;
+        let mut deadline = std::time::Instant::now() + self.config.request_timeout;
         let mut callbacks = 0usize;
         loop {
-            let tag = self.read_next_frame_into_buf()?;
+            let tag = self.read_next_frame_into_buf(deadline)?;
             match tag {
                 FRAME_COMMAND => {
                     callbacks += 1;
@@ -4107,6 +4317,7 @@ impl SandboxedRenderer {
                                 ));
                             }
                             self.answer_dialog(id, kind)?;
+                            deadline = std::time::Instant::now() + self.config.request_timeout;
                             continue;
                         }
                         WorkerMessage::PageEvent { name, payload, .. } => {
@@ -4137,9 +4348,10 @@ impl SandboxedRenderer {
             .as_mut()
             .ok_or_else(|| IpcError::Disconnected("no active renderer pipe".into()))?;
         write_frame(writer, FRAME_RENDER_REQ, &request_id.to_le_bytes())?;
+        let mut deadline = std::time::Instant::now() + self.config.request_timeout;
         let mut callbacks = 0usize;
         loop {
-            let tag = self.read_next_frame_into_buf()?;
+            let tag = self.read_next_frame_into_buf(deadline)?;
             match tag {
                 FRAME_COMMAND => {
                     callbacks += 1;
@@ -4207,6 +4419,7 @@ impl SandboxedRenderer {
                                 ));
                             }
                             self.answer_dialog(id, kind)?;
+                            deadline = std::time::Instant::now() + self.config.request_timeout;
                         }
                         WorkerMessage::PageEvent { name, payload, .. } => {
                             callbacks += 1;
@@ -4335,9 +4548,10 @@ impl SandboxedRenderer {
             .ok_or_else(|| IpcError::Disconnected("no active renderer pipe".into()))?;
         write_frame_parts(writer, FRAME_SERVICE_REQ, &head, blob)?;
 
+        let mut deadline = std::time::Instant::now() + self.config.request_timeout;
         let mut callbacks = 0usize;
         loop {
-            let tag = self.read_next_frame_into_buf()?;
+            let tag = self.read_next_frame_into_buf(deadline)?;
             match tag {
                 FRAME_SERVICE_RESP => {
                     let resp = decode_service_frame(&self.rx_buf, true)?;
@@ -4395,6 +4609,7 @@ impl SandboxedRenderer {
                                 ));
                             }
                             self.answer_dialog(id, kind)?;
+                            deadline = std::time::Instant::now() + self.config.request_timeout;
                         }
                         WorkerMessage::PageEvent { name, payload, .. } => {
                             callbacks += 1;
@@ -4424,12 +4639,12 @@ impl SandboxedRenderer {
         }
     }
 
-    fn read_next_frame_into_buf(&mut self) -> Result<u8, IpcError> {
+    fn read_next_frame_into_buf(&mut self, deadline: std::time::Instant) -> Result<u8, IpcError> {
         let reader = self
             .reader
-            .as_mut()
+            .as_ref()
             .ok_or_else(|| IpcError::Disconnected("no active renderer pipe".into()))?;
-        read_frame_into(reader, &mut self.rx_buf)
+        reader.recv_into(&mut self.rx_buf, deadline)
     }
 
     fn answer_dialog(&mut self, id: u64, kind: WireDialogKind) -> Result<(), IpcError> {
@@ -5051,6 +5266,28 @@ impl SandboxedRendererPool {
         window.perform_accessibility_action_at_epoch(expected_epoch, action)
     }
 
+    pub fn notify_memory_pressure(
+        &mut self,
+        label: &str,
+        critical: bool,
+    ) -> Result<MemoryPressureOutcome, String> {
+        let window = self
+            .windows
+            .get_mut(label)
+            .ok_or_else(|| format!("unknown window '{label}'"))?;
+        window.notify_memory_pressure(critical)
+    }
+
+    pub fn notify_memory_pressure_all(
+        &mut self,
+        critical: bool,
+    ) -> Vec<(String, Result<MemoryPressureOutcome, String>)> {
+        self.windows
+            .iter_mut()
+            .map(|(label, window)| (label.clone(), window.notify_memory_pressure(critical)))
+            .collect()
+    }
+
     pub fn check_all_alive(&mut self) -> Vec<(String, CrashReport)> {
         let mut crashed = Vec::new();
         for (label, window) in &mut self.windows {
@@ -5175,8 +5412,20 @@ mod tests {
 
     const TEST_WORKER_ENV: &str = "CERI_TEST_RENDERER_WORKER";
     const TEST_WORKER_HANG_ENV: &str = "CERI_TEST_RENDERER_HANG";
+    const TEST_WORKER_OOM_EXIT_ENV: &str = "CERI_TEST_RENDERER_OOM_EXIT";
     const TEST_WORKER_BAD_HANDSHAKE_ENV: &str = "CERI_TEST_RENDERER_BAD_HANDSHAKE";
     const TEST_WORKER_BAD_EPOCH_ENV: &str = "CERI_TEST_RENDERER_BAD_EPOCH";
+
+    fn oom_exit_code() -> i32 {
+        #[cfg(target_os = "windows")]
+        {
+            0xC000_0017u32 as i32
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            137
+        }
+    }
 
     fn test_worker_config(viewport: Size) -> RendererConfig {
         let exe = std::env::current_exe().expect("test executable");
@@ -5203,6 +5452,8 @@ mod tests {
             max_restarts: 1,
             allow_jit: true,
             block_non_microsoft_binaries: false,
+            request_timeout: COMMAND_TIMEOUT,
+            memory_limit_bytes: None,
         }
     }
 
@@ -5222,10 +5473,9 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_secs(30));
             return;
         }
-        if std::env::var_os(TEST_WORKER_HANG_ENV).is_some() {
-            // complete Ready + Init handshake, then ignore Shutdown to simulate a hung page loop
-            let mut r = BufReader::new(reader);
-            let mut w = BufWriter::new(writer);
+        if let Some(mode) = std::env::var_os(TEST_WORKER_HANG_ENV) {
+            let mut r = BufReader::with_capacity(IPC_PIPE_BUF_SIZE, reader);
+            let mut w = BufWriter::with_capacity(IPC_PIPE_BUF_SIZE, writer);
             let _ = write_json(
                 &mut w,
                 &WorkerMessage::Ready {
@@ -5233,8 +5483,45 @@ mod tests {
                     sandboxed: true,
                 },
             );
-            let _ = read_frame(&mut r);
-            std::thread::sleep(std::time::Duration::from_secs(30));
+            let init_msg = read_frame(&mut r)
+                .ok()
+                .and_then(|(_, payload)| serde_json::from_slice::<HostMessage>(&payload).ok());
+            let should_hang = match (&mode.to_string_lossy()[..], &init_msg) {
+                ("epoch1", Some(HostMessage::Init { epoch, .. })) => *epoch == 1,
+                _ => true,
+            };
+            if should_hang {
+                std::thread::sleep(std::time::Duration::from_secs(30));
+                return;
+            }
+            let channel = Rc::new(SharedChannel::new(r, w));
+            let _ = worker_loop_with_initial(channel, init_msg);
+            return;
+        }
+        if let Some(mode) = std::env::var_os(TEST_WORKER_OOM_EXIT_ENV) {
+            let mut r = BufReader::with_capacity(IPC_PIPE_BUF_SIZE, reader);
+            let mut w = BufWriter::with_capacity(IPC_PIPE_BUF_SIZE, writer);
+            let _ = write_json(
+                &mut w,
+                &WorkerMessage::Ready {
+                    pid: std::process::id(),
+                    sandboxed: true,
+                },
+            );
+            let init_msg = read_frame(&mut r)
+                .ok()
+                .and_then(|(_, payload)| serde_json::from_slice::<HostMessage>(&payload).ok());
+            let should_oom = match (&mode.to_string_lossy()[..], &init_msg) {
+                ("epoch1", Some(HostMessage::Init { epoch, .. })) => *epoch == 1,
+                _ => true,
+            };
+            if should_oom {
+                // wait for the first request then terminate immediately with oom status
+                let _ = read_frame(&mut r);
+                std::process::exit(oom_exit_code());
+            }
+            let channel = Rc::new(SharedChannel::new(r, w));
+            let _ = worker_loop_with_initial(channel, init_msg);
             return;
         }
         if std::env::var_os(TEST_WORKER_BAD_EPOCH_ENV).is_some() {
@@ -7502,5 +7789,278 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         assert_eq!(video_after.epoch, 1);
 
         pool.shutdown_all();
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_watchdog_persistent_hang_enters_recovery() {
+        let broker: Arc<dyn HostResourceBroker> = Arc::new(MapBroker::new().insert(
+            "/index.html",
+            "text/html; charset=utf-8",
+            b"<title>Stuck</title><h1>Stuck</h1>".to_vec(),
+        ));
+        let mut cfg = test_worker_config(Size {
+            width: 200.0,
+            height: 120.0,
+        });
+        cfg.window_label = "stuck".into();
+        cfg.max_restarts = 0;
+        cfg.request_timeout = Duration::from_millis(350);
+        cfg.envs
+            .push((OsString::from(TEST_WORKER_HANG_ENV), OsString::from("1")));
+        let mut renderer = SandboxedRenderer::spawn(cfg, broker).expect("spawn stuck");
+        let start = std::time::Instant::now();
+        let nav = renderer
+            .navigate("https://app.ceri.invalid/")
+            .expect("watchdog must resolve to recovery page");
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "watchdog took too long: {:?}",
+            start.elapsed()
+        );
+        assert!(nav.in_recovery_page);
+        assert!(renderer.is_in_recovery());
+        assert_eq!(renderer.crashes().len(), 1);
+        assert!(
+            renderer.crashes()[0].reason.contains("timeout"),
+            "expected timeout crash reason, got {:?}",
+            renderer.crashes()[0]
+        );
+        renderer.shutdown();
+    }
+
+    #[test]
+    fn sandboxed_renderer_pool_watchdog_kills_hung_worker_and_recovers_without_affecting_siblings()
+    {
+        let healthy_broker: Arc<dyn HostResourceBroker> = Arc::new(MapBroker::new().insert(
+            "/index.html",
+            "text/html; charset=utf-8",
+            b"<title>Healthy</title><h1>Healthy</h1>".to_vec(),
+        ));
+        let hung_broker: Arc<dyn HostResourceBroker> = Arc::new(MapBroker::new().insert(
+            "/index.html",
+            "text/html; charset=utf-8",
+            b"<title>Recovered</title><h1>Recovered</h1>".to_vec(),
+        ));
+
+        let mut pool = SandboxedRendererPool::with_max_windows(2);
+
+        let mut healthy_cfg = test_worker_config(Size {
+            width: 200.0,
+            height: 120.0,
+        });
+        healthy_cfg.window_label = "healthy".into();
+        pool.open_window(healthy_cfg, healthy_broker, RendererBridges::default())
+            .expect("open healthy");
+        assert!(
+            pool.window_mut("healthy")
+                .unwrap()
+                .navigate("https://app.ceri.invalid/")
+                .expect("nav healthy")
+                .ok
+        );
+
+        let mut hung_cfg = test_worker_config(Size {
+            width: 200.0,
+            height: 120.0,
+        });
+        hung_cfg.window_label = "hung".into();
+        hung_cfg.max_restarts = 1;
+        hung_cfg.request_timeout = Duration::from_millis(350);
+        hung_cfg.envs.push((
+            OsString::from(TEST_WORKER_HANG_ENV),
+            OsString::from("epoch1"),
+        ));
+        pool.open_window(hung_cfg, hung_broker, RendererBridges::default())
+            .expect("open hung");
+
+        let start = std::time::Instant::now();
+        let nav = pool
+            .window_mut("hung")
+            .unwrap()
+            .navigate("https://app.ceri.invalid/")
+            .expect("hung window recovers via watchdog restart");
+        assert!(
+            start.elapsed() < Duration::from_secs(6),
+            "watchdog recovery exceeded bound: {:?}",
+            start.elapsed()
+        );
+        assert!(nav.ok);
+        assert!(nav.recovered_from_crash);
+        assert!(!nav.in_recovery_page);
+        assert_eq!(nav.title.as_deref(), Some("Recovered"));
+        assert_eq!(pool.window_epoch("hung"), Some(2));
+        assert_eq!(pool.window_epoch("healthy"), Some(1));
+        assert!(
+            pool.window("hung").unwrap().crashes()[0]
+                .reason
+                .contains("timeout")
+        );
+
+        // sibling window stays alive at epoch 1 and still renders cleanly
+        let healthy_frame = pool
+            .window_mut("healthy")
+            .unwrap()
+            .render()
+            .expect("render healthy")
+            .expect("healthy frame");
+        assert_eq!(healthy_frame.title.as_deref(), Some("Healthy"));
+        assert_eq!(pool.window_epoch("healthy"), Some(1));
+
+        pool.shutdown_all();
+        assert_watchdog_persistent_hang_enters_recovery();
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_memory_limit_config_spawns_live_worker() {
+        let broker: Arc<dyn HostResourceBroker> = Arc::new(MapBroker::new().insert(
+            "/index.html",
+            "text/html; charset=utf-8",
+            b"<title>Capped</title><h1>Capped</h1>".to_vec(),
+        ));
+        let mut cfg = test_worker_config(Size {
+            width: 160.0,
+            height: 100.0,
+        });
+        cfg.window_label = "capped".into();
+        // generous cap so test binaries fit while verifying os memory limit wiring
+        #[cfg(target_os = "windows")]
+        let cap = 1024 * 1024 * 1024usize;
+        #[cfg(not(target_os = "windows"))]
+        let cap = 4usize * 1024 * 1024 * 1024;
+        cfg.memory_limit_bytes = Some(cap);
+        let mut renderer = SandboxedRenderer::spawn(cfg, broker).expect("spawn capped");
+        #[cfg(target_os = "windows")]
+        {
+            let limits = renderer
+                .child()
+                .expect("child")
+                .job()
+                .expect("job")
+                .query_limits()
+                .expect("query limits");
+            assert_eq!(limits.process_memory_limit, Some(cap));
+            assert_eq!(limits.job_memory_limit, Some(cap));
+        }
+        let nav = renderer
+            .navigate("https://app.ceri.invalid/")
+            .expect("nav capped");
+        assert!(nav.ok);
+        assert_eq!(nav.title.as_deref(), Some("Capped"));
+        renderer.shutdown();
+    }
+
+    #[test]
+    fn sandboxed_renderer_pool_handles_oom_exit_and_memory_pressure_trimming() {
+        let stable_broker: Arc<dyn HostResourceBroker> = Arc::new(
+            MapBroker::new().insert(
+                "/index.html",
+                "text/html; charset=utf-8",
+                b"<title>Stable</title><body style='background:#224466'><h1>Stable</h1></body>"
+                    .to_vec(),
+            ),
+        );
+        let oom_broker: Arc<dyn HostResourceBroker> = Arc::new(MapBroker::new().insert(
+            "/index.html",
+            "text/html; charset=utf-8",
+            b"<title>OomRecovered</title><h1>OomRecovered</h1>".to_vec(),
+        ));
+
+        let mut pool = SandboxedRendererPool::with_max_windows(2);
+
+        let mut stable_cfg = test_worker_config(Size {
+            width: 320.0,
+            height: 200.0,
+        });
+        stable_cfg.window_label = "stable".into();
+        pool.open_window(stable_cfg, stable_broker, RendererBridges::default())
+            .expect("open stable");
+        assert!(
+            pool.window_mut("stable")
+                .unwrap()
+                .navigate("https://app.ceri.invalid/")
+                .expect("nav stable")
+                .ok
+        );
+        let first_frame = pool
+            .window_mut("stable")
+            .unwrap()
+            .render()
+            .expect("render stable")
+            .expect("stable frame");
+        assert_eq!((first_frame.width, first_frame.height), (320, 200));
+
+        // open a second window whose epoch-1 worker simulates sudden oom termination on navigate
+        let mut oom_cfg = test_worker_config(Size {
+            width: 200.0,
+            height: 120.0,
+        });
+        oom_cfg.window_label = "oom".into();
+        oom_cfg.max_restarts = 1;
+        oom_cfg.envs.push((
+            OsString::from(TEST_WORKER_OOM_EXIT_ENV),
+            OsString::from("epoch1"),
+        ));
+        pool.open_window(oom_cfg, oom_broker, RendererBridges::default())
+            .expect("open oom");
+
+        let oom_nav = pool
+            .window_mut("oom")
+            .unwrap()
+            .navigate("https://app.ceri.invalid/")
+            .expect("oom window recovers on epoch 2");
+        assert!(oom_nav.ok);
+        assert!(oom_nav.recovered_from_crash);
+        assert!(!oom_nav.in_recovery_page);
+        assert_eq!(oom_nav.title.as_deref(), Some("OomRecovered"));
+        assert_eq!(pool.window_epoch("oom"), Some(2));
+        assert_eq!(pool.window_epoch("stable"), Some(1));
+        assert_eq!(
+            pool.window("oom").unwrap().crashes()[0].exit_code,
+            Some(oom_exit_code())
+        );
+
+        // broadcast moderate then critical memory pressure across the entire pool
+        let moderate = pool.notify_memory_pressure_all(false);
+        assert_eq!(moderate.len(), 2);
+        for (label, res) in moderate {
+            let outcome = res.unwrap_or_else(|e| panic!("moderate pressure {label}: {e}"));
+            assert!(!outcome.in_recovery_page);
+        }
+
+        let critical = pool.notify_memory_pressure_all(true);
+        assert_eq!(critical.len(), 2);
+        for (label, res) in critical {
+            let outcome = res.unwrap_or_else(|e| panic!("critical pressure {label}: {e}"));
+            assert!(!outcome.in_recovery_page);
+            if label == "stable" {
+                assert!(
+                    outcome.reclaimed_bytes >= 320 * 200 * 4,
+                    "critical pressure should drop cached frame on host, got {}",
+                    outcome.reclaimed_bytes
+                );
+            }
+        }
+        assert_eq!(pool.window("stable").unwrap().rx_buffer_capacity(), 0);
+        assert!(pool.window("stable").unwrap().last_frame().is_none());
+
+        // rendering after critical pressure produces a clean full frame without crash
+        assert!(
+            pool.window_mut("stable")
+                .unwrap()
+                .navigate("https://app.ceri.invalid/")
+                .expect("renav stable")
+                .ok
+        );
+        let refreshed = pool
+            .window_mut("stable")
+            .unwrap()
+            .render()
+            .expect("render after pressure")
+            .expect("refreshed frame");
+        assert!(refreshed.full_frame);
+        assert_eq!(pool.window_epoch("stable"), Some(1));
+
+        pool.shutdown_all();
+        assert_memory_limit_config_spawns_live_worker();
     }
 }

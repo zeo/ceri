@@ -1135,6 +1135,19 @@ impl Presenter {
         Ok(GpuPresentPath::CpuFallback)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub(crate) fn present_canvas_surface(
+        &mut self,
+        surface: &mut crate::host::gpu::GpuCanvasSurface,
+    ) -> Result<GpuPresentPath, String> {
+        let texture = surface.present_texture()?;
+        let next_rev = surface.frame_revision().wrapping_add(1).max(1);
+        let path = self.present_gpu_texture(surface.device(), texture, Some(next_rev))?;
+        surface.mark_presented();
+        Ok(path)
+    }
+
     pub(crate) fn extend(&mut self, surface: (u32, u32)) -> Result<(), String> {
         self.extend_scaled(surface, 1.0)
     }
@@ -5024,6 +5037,13 @@ impl HeadlessD3d11Presenter {
         self.0.present_gpu_texture(device, texture, revision_id)
     }
 
+    pub fn present_canvas_surface(
+        &mut self,
+        surface: &mut crate::host::gpu::GpuCanvasSurface,
+    ) -> Result<GpuPresentPath, String> {
+        self.0.present_canvas_surface(surface)
+    }
+
     pub fn zero_copy_gpu_presents(&self) -> u64 {
         self.0.zero_copy_gpu_presents
     }
@@ -6689,5 +6709,108 @@ mod tests {
                 .present_gpu_texture(&sw_dev, depth_rt, None)
                 .is_err()
         );
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn render_solid_canvas_frame(
+        surface: &mut crate::host::gpu::GpuCanvasSurface,
+        queue: &crate::host::GpuQueue,
+        rgba: [f32; 4],
+    ) -> crate::host::GpuTexture {
+        let tex = surface.get_current_texture().expect("current texture");
+        let device = surface.device();
+        let sh = device
+            .create_shader_module(crate::host::GpuShaderSource::Render(
+                crate::host::GpuRenderProgram::FullscreenSolid(rgba),
+            ))
+            .expect("solid shader");
+        let pipe = device
+            .create_render_pipeline(&crate::host::GpuRenderPipelineDescriptor {
+                label: None,
+                module: sh,
+                vertex_entry: "vs_main".to_string(),
+                fragment_entry: "ps_main".to_string(),
+                target_format: tex.format(),
+                topology: crate::host::GpuPrimitiveTopology::TriangleList,
+                blend: crate::host::GpuBlendState::Replace,
+                depth_stencil: None,
+                sample_count: 1,
+            })
+            .expect("solid pipeline");
+        let mut enc = device.create_command_encoder();
+        {
+            let mut pass = enc.begin_render_pass(crate::host::GpuRenderPassColorAttachment {
+                texture: tex,
+                resolve_target: None,
+                load_op: crate::host::GpuLoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
+                store_op: crate::host::GpuStoreOp::Store,
+            });
+            pass.set_pipeline(pipe);
+            pass.draw(3, 0);
+        }
+        queue.submit(&[enc.finish()]).expect("submit canvas frame");
+        tex
+    }
+
+    #[test]
+    fn headless_d3d11_presenter_presents_gpu_canvas_surface_across_zero_copy_and_fallback() {
+        use crate::host::{GpuAdapterOptions, GpuTextureFormat, HostGpu};
+
+        let mut presenter = HeadlessD3d11Presenter::new(16, 16).expect("warp presenter");
+
+        // d3d11 warp canvas surface presents via zero-copy shared srv and rotates slots
+        let warp_adapter =
+            HostGpu::request_adapter(&GpuAdapterOptions::warp()).expect("warp adapter");
+        let (warp_dev, warp_q) = warp_adapter.request_device().expect("warp device");
+        let mut warp_surface = warp_dev.create_canvas_surface(Some("warp-canvas"));
+        warp_surface
+            .configure_default(16, 16)
+            .expect("configure warp surface");
+        assert_eq!(
+            warp_surface.configuration().unwrap().format,
+            GpuTextureFormat::Bgra8Unorm
+        );
+        // presenting before acquiring a frame fails without incrementing revision
+        assert!(presenter.present_canvas_surface(&mut warp_surface).is_err());
+        assert_eq!(warp_surface.frame_revision(), 0);
+
+        let slot0 = render_solid_canvas_frame(&mut warp_surface, &warp_q, [0.9, 0.3, 0.1, 1.0]);
+        let path0 = presenter
+            .present_canvas_surface(&mut warp_surface)
+            .expect("present warp slot 0");
+        assert_eq!(path0, GpuPresentPath::D3d11ZeroCopySrv);
+        assert_eq!(warp_surface.frame_revision(), 1);
+        let bgra0 = presenter.readback_frame_bgra().expect("readback slot 0");
+        let px0 = &bgra0[(8 * 16 + 8) * 4..(8 * 16 + 8) * 4 + 4];
+        assert!(px0[0].abs_diff(26) <= 2 && px0[1].abs_diff(77) <= 2 && px0[2].abs_diff(230) <= 2);
+
+        let slot1 = render_solid_canvas_frame(&mut warp_surface, &warp_q, [0.1, 0.7, 0.9, 1.0]);
+        assert_ne!(slot0.id(), slot1.id());
+        let path1 = presenter
+            .present_canvas_surface(&mut warp_surface)
+            .expect("present warp slot 1");
+        assert_eq!(path1, GpuPresentPath::D3d11ZeroCopySrv);
+        assert_eq!(warp_surface.frame_revision(), 2);
+        let bgra1 = presenter.readback_frame_bgra().expect("readback slot 1");
+        let px1 = &bgra1[(8 * 16 + 8) * 4..(8 * 16 + 8) * 4 + 4];
+        assert!(px1[0].abs_diff(230) <= 2 && px1[1].abs_diff(179) <= 2 && px1[2].abs_diff(26) <= 2);
+
+        // software canvas surface uses cpu fallback cleanly
+        let sw_adapter =
+            HostGpu::request_adapter(&GpuAdapterOptions::software()).expect("sw adapter");
+        let (sw_dev, sw_q) = sw_adapter.request_device().expect("sw device");
+        let mut sw_surface = sw_dev.create_canvas_surface(Some("sw-canvas"));
+        sw_surface
+            .configure_default(12, 12)
+            .expect("configure sw surface");
+        let _ = render_solid_canvas_frame(&mut sw_surface, &sw_q, [0.2, 0.8, 0.4, 1.0]);
+        let sw_path = presenter
+            .present_canvas_surface(&mut sw_surface)
+            .expect("present sw surface");
+        assert_eq!(sw_path, GpuPresentPath::CpuFallback);
+        assert_eq!(sw_surface.frame_revision(), 1);
+        let sw_bgra = presenter.readback_frame_bgra().expect("sw readback");
+        let spx = &sw_bgra[(6 * 12 + 6) * 4..(6 * 12 + 6) * 4 + 4];
+        assert!(spx[0].abs_diff(102) <= 2 && spx[1].abs_diff(204) <= 2 && spx[2].abs_diff(51) <= 2);
     }
 }

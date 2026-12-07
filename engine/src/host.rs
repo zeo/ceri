@@ -1436,6 +1436,12 @@ impl EngineHost {
         &mut self.browser
     }
 
+    // releases idle layout/paint caches and prompts the allocator to return unused pages
+    pub fn trim_memory(&mut self) {
+        self.browser.rest();
+        crate::release_memory();
+    }
+
     pub fn viewport(&self) -> Size {
         self.viewport
     }

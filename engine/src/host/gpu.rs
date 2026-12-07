@@ -450,6 +450,193 @@ impl GpuTexture {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum GpuCanvasAlphaMode {
+    #[default]
+    Opaque,
+    Premultiplied,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GpuCanvasConfiguration {
+    pub width: u32,
+    pub height: u32,
+    pub format: GpuTextureFormat,
+    pub usage: GpuTextureUsage,
+    pub alpha_mode: GpuCanvasAlphaMode,
+}
+
+impl GpuCanvasConfiguration {
+    pub const fn new(width: u32, height: u32, format: GpuTextureFormat) -> Self {
+        Self {
+            width,
+            height,
+            format,
+            usage: GpuTextureUsage::from_bits(
+                GpuTextureUsage::RENDER_ATTACHMENT.bits() | GpuTextureUsage::COPY_SRC.bits(),
+            ),
+            alpha_mode: GpuCanvasAlphaMode::Opaque,
+        }
+    }
+}
+
+pub struct GpuCanvasSurface {
+    device: GpuDevice,
+    label: Option<String>,
+    config: Option<GpuCanvasConfiguration>,
+    textures: Vec<GpuTexture>,
+    current_slot: usize,
+    acquired: bool,
+    frame_revision: u64,
+}
+
+impl GpuCanvasSurface {
+    const SWAPCHAIN_SLOTS: usize = 2;
+
+    fn new(device: GpuDevice, label: Option<&str>) -> Self {
+        Self {
+            device,
+            label: label.map(ToOwned::to_owned),
+            config: None,
+            textures: Vec::new(),
+            current_slot: 0,
+            acquired: false,
+            frame_revision: 0,
+        }
+    }
+
+    pub fn configure(&mut self, config: GpuCanvasConfiguration) -> Result<(), String> {
+        if !matches!(
+            config.format,
+            GpuTextureFormat::Rgba8Unorm | GpuTextureFormat::Bgra8Unorm
+        ) {
+            return Err(format!(
+                "gpu canvas surface format must be Rgba8Unorm or Bgra8Unorm, got {:?}",
+                config.format
+            ));
+        }
+        if config.usage.is_empty() {
+            return Err("gpu canvas surface usage must not be empty".to_string());
+        }
+        let max_dim = self.device.limits().max_texture_dimension_2d;
+        if config.width == 0
+            || config.height == 0
+            || config.width > max_dim
+            || config.height > max_dim
+        {
+            return Err(format!(
+                "gpu canvas surface dimensions {}x{} outside 1..={max_dim}",
+                config.width, config.height
+            ));
+        }
+        let mut allocated = Vec::with_capacity(Self::SWAPCHAIN_SLOTS);
+        for slot in 0..Self::SWAPCHAIN_SLOTS {
+            let slot_label = match &self.label {
+                Some(base) => format!("{base}[{slot}]"),
+                None => format!("gpu-canvas[{slot}]"),
+            };
+            let desc = GpuTextureDescriptor {
+                label: Some(slot_label),
+                width: config.width,
+                height: config.height,
+                format: config.format,
+                usage: config.usage,
+                dimension: GpuTextureDimension::D2,
+                sample_count: 1,
+            };
+            match self.device.create_texture(&desc) {
+                Ok(tex) => allocated.push(tex),
+                Err(err) => {
+                    for tex in allocated {
+                        self.device.destroy_texture(tex);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        self.unconfigure();
+        self.textures = allocated;
+        self.config = Some(config);
+        self.current_slot = 0;
+        self.acquired = false;
+        Ok(())
+    }
+
+    pub fn configure_default(&mut self, width: u32, height: u32) -> Result<(), String> {
+        let format = self.device.preferred_canvas_format();
+        self.configure(GpuCanvasConfiguration::new(width, height, format))
+    }
+
+    pub fn unconfigure(&mut self) {
+        for tex in self.textures.drain(..) {
+            self.device.destroy_texture(tex);
+        }
+        self.config = None;
+        self.current_slot = 0;
+        self.acquired = false;
+    }
+
+    pub fn is_configured(&self) -> bool {
+        self.config.is_some() && !self.textures.is_empty()
+    }
+
+    pub fn configuration(&self) -> Option<&GpuCanvasConfiguration> {
+        self.config.as_ref()
+    }
+
+    pub fn alpha_mode(&self) -> GpuCanvasAlphaMode {
+        self.config
+            .as_ref()
+            .map_or(GpuCanvasAlphaMode::Opaque, |cfg| cfg.alpha_mode)
+    }
+
+    pub fn device(&self) -> &GpuDevice {
+        &self.device
+    }
+
+    pub fn frame_revision(&self) -> u64 {
+        self.frame_revision
+    }
+
+    pub fn has_acquired_frame(&self) -> bool {
+        self.acquired && !self.textures.is_empty()
+    }
+
+    pub fn get_current_texture(&mut self) -> Result<GpuTexture, String> {
+        let tex = *self
+            .textures
+            .get(self.current_slot)
+            .ok_or_else(|| "gpu canvas surface is not configured".to_string())?;
+        self.acquired = true;
+        Ok(tex)
+    }
+
+    pub fn present_texture(&self) -> Result<GpuTexture, String> {
+        if self.textures.is_empty() {
+            return Err("gpu canvas surface is not configured".to_string());
+        }
+        if !self.acquired {
+            return Err("gpu canvas surface has no acquired frame to present".to_string());
+        }
+        Ok(self.textures[self.current_slot])
+    }
+
+    pub fn mark_presented(&mut self) -> u64 {
+        self.frame_revision = self.frame_revision.wrapping_add(1).max(1);
+        self.acquired = false;
+        if !self.textures.is_empty() {
+            self.current_slot = (self.current_slot + 1) % self.textures.len();
+        }
+        self.frame_revision
+    }
+}
+
+impl Drop for GpuCanvasSurface {
+    fn drop(&mut self) {
+        self.unconfigure();
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum GpuRenderProgram {
     FullscreenSolid([f32; 4]),
@@ -8924,6 +9111,19 @@ impl GpuDevice {
         self.lock().limits
     }
 
+    pub fn preferred_canvas_format(&self) -> GpuTextureFormat {
+        match self.lock().info.backend {
+            GpuBackendKind::D3d11Hardware | GpuBackendKind::D3d11Warp => {
+                GpuTextureFormat::Bgra8Unorm
+            }
+            GpuBackendKind::Software => GpuTextureFormat::Rgba8Unorm,
+        }
+    }
+
+    pub fn create_canvas_surface(&self, label: Option<&str>) -> GpuCanvasSurface {
+        GpuCanvasSurface::new(self.clone(), label)
+    }
+
     pub fn create_buffer(&self, desc: &GpuBufferDescriptor) -> Result<GpuBuffer, String> {
         let mut state = self.lock();
         if desc.size == 0 || desc.size > state.limits.max_buffer_size {
@@ -11458,5 +11658,134 @@ mod tests {
         assert!(full_caps.supports_wayland_egl());
         assert!(full_caps.supports_x11_egl());
         assert!(full_caps.supports_vulkan_present());
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_canvas_surface_lifecycle(options: GpuAdapterOptions, expected_fmt: GpuTextureFormat) {
+        let adapter = HostGpu::request_adapter(&options).expect("adapter");
+        let (device, queue) = adapter.request_device().expect("device");
+        assert_eq!(device.preferred_canvas_format(), expected_fmt);
+
+        let mut surface = device.create_canvas_surface(Some("main-canvas"));
+        assert!(!surface.is_configured());
+        assert!(surface.get_current_texture().is_err());
+        assert!(surface.present_texture().is_err());
+
+        // reject depth format, zero dimensions, and empty usage without mutating state
+        assert!(
+            surface
+                .configure(GpuCanvasConfiguration::new(
+                    8,
+                    8,
+                    GpuTextureFormat::Depth24Plus
+                ))
+                .is_err()
+        );
+        assert!(surface.configure_default(0, 8).is_err());
+        assert!(
+            surface
+                .configure(GpuCanvasConfiguration {
+                    width: 8,
+                    height: 8,
+                    format: expected_fmt,
+                    usage: GpuTextureUsage::default(),
+                    alpha_mode: GpuCanvasAlphaMode::Opaque,
+                })
+                .is_err()
+        );
+        assert!(!surface.is_configured());
+
+        surface
+            .configure_default(8, 8)
+            .expect("configure default surface");
+        assert!(surface.is_configured());
+        assert_eq!(surface.alpha_mode(), GpuCanvasAlphaMode::Opaque);
+        assert!(surface.present_texture().is_err());
+
+        // repeated get_current_texture within the same frame is idempotent
+        let t0a = surface.get_current_texture().expect("slot 0");
+        let t0b = surface.get_current_texture().expect("slot 0 repeat");
+        assert_eq!(t0a.id(), t0b.id());
+        assert_eq!(t0a.format(), expected_fmt);
+        assert_eq!(
+            surface.present_texture().expect("present slot 0").id(),
+            t0a.id()
+        );
+
+        // render solid color into slot 0 and present to rotate swapchain
+        let sh = device
+            .create_shader_module(GpuShaderSource::Render(GpuRenderProgram::FullscreenSolid(
+                [0.2, 0.4, 0.8, 0.5],
+            )))
+            .expect("shader");
+        let pipe = device
+            .create_render_pipeline(&GpuRenderPipelineDescriptor {
+                label: None,
+                module: sh,
+                vertex_entry: "vs_main".to_string(),
+                fragment_entry: "ps_main".to_string(),
+                target_format: expected_fmt,
+                topology: GpuPrimitiveTopology::TriangleList,
+                blend: GpuBlendState::Replace,
+                depth_stencil: None,
+                sample_count: 1,
+            })
+            .expect("pipeline");
+        let mut enc = device.create_command_encoder();
+        {
+            let mut pass = enc.begin_render_pass(GpuRenderPassColorAttachment {
+                texture: t0a,
+                resolve_target: None,
+                load_op: GpuLoadOp::Clear([0.0, 0.0, 0.0, 0.0]),
+                store_op: GpuStoreOp::Store,
+            });
+            pass.set_pipeline(pipe);
+            pass.draw(3, 0);
+        }
+        queue.submit(&[enc.finish()]).expect("submit slot 0");
+        let pixels = device.read_texture(t0a).expect("read slot 0");
+        assert_eq!(pixels.len(), 8 * 8 * 4);
+        assert!(pixels[3].abs_diff(128) <= 2, "{:?}", &pixels[..4]);
+
+        let rev1 = surface.mark_presented();
+        assert_eq!(rev1, 1);
+        assert!(!surface.has_acquired_frame());
+
+        let t1 = surface.get_current_texture().expect("slot 1");
+        assert_ne!(t1.id(), t0a.id());
+        let rev2 = surface.mark_presented();
+        assert_eq!(rev2, 2);
+        let t2 = surface.get_current_texture().expect("slot 0 wrap");
+        assert_eq!(t2.id(), t0a.id());
+
+        // reconfigure allocates fresh backing textures and updates alpha mode
+        surface
+            .configure(GpuCanvasConfiguration {
+                width: 12,
+                height: 10,
+                format: GpuTextureFormat::Rgba8Unorm,
+                usage: GpuTextureUsage::RENDER_ATTACHMENT | GpuTextureUsage::COPY_SRC,
+                alpha_mode: GpuCanvasAlphaMode::Premultiplied,
+            })
+            .expect("reconfigure");
+        assert_eq!(surface.alpha_mode(), GpuCanvasAlphaMode::Premultiplied);
+        let t_new = surface.get_current_texture().expect("reconfigured slot");
+        assert_eq!((t_new.width(), t_new.height()), (12, 10));
+        assert_ne!(t_new.id(), t0a.id());
+        assert_ne!(t_new.id(), t1.id());
+
+        surface.unconfigure();
+        assert!(!surface.is_configured());
+        assert!(surface.get_current_texture().is_err());
+    }
+
+    #[test]
+    fn gpu_canvas_surface_configures_rotates_swapchain_and_unconfigures_cleanly() {
+        assert_canvas_surface_lifecycle(
+            GpuAdapterOptions::software(),
+            GpuTextureFormat::Rgba8Unorm,
+        );
+        #[cfg(target_os = "windows")]
+        assert_canvas_surface_lifecycle(GpuAdapterOptions::warp(), GpuTextureFormat::Bgra8Unorm);
     }
 }

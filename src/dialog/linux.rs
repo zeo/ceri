@@ -44,11 +44,15 @@ fn parent(owner: Option<NativeHandle>) -> String {
 }
 
 // portal globs match case-sensitively, so each letter takes both cases
-fn glob(extension: &str) -> String {
-    if extension == "*" {
-        return "*".to_string();
+fn glob_opt(extension: &str) -> Option<String> {
+    let trimmed = extension.trim().trim_start_matches('.');
+    if trimmed.is_empty() {
+        return None;
     }
-    let letters: String = extension
+    if trimmed == "*" {
+        return Some("*".to_string());
+    }
+    let letters: String = trimmed
         .chars()
         .map(|letter| match letter.is_alphabetic() {
             true => format!(
@@ -59,7 +63,12 @@ fn glob(extension: &str) -> String {
             false => letter.to_string(),
         })
         .collect();
-    format!("*.{letters}")
+    Some(format!("*.{letters}"))
+}
+
+#[cfg(test)]
+fn glob(extension: &str) -> String {
+    glob_opt(extension).unwrap_or_else(|| "*".to_string())
 }
 
 fn options(dialog: &FileDialog, pick: Pick, token: &str) -> Vec<(&'static str, Value)> {
@@ -81,24 +90,30 @@ fn options(dialog: &FileDialog, pick: Pick, token: &str) -> Vec<(&'static str, V
         }
     }
     if pick != Pick::Folders && !dialog.filters.is_empty() {
-        let filters = dialog
+        let filters: Vec<Value> = dialog
             .filters
             .iter()
-            .map(|filter| {
-                let globs = filter
+            .filter_map(|filter| {
+                let globs: Vec<Value> = filter
                     .extensions
                     .iter()
-                    .map(|extension| {
-                        Value::Struct(vec![Value::Uint32(0), Value::str(glob(extension))])
+                    .filter_map(|extension| {
+                        glob_opt(extension).map(|pattern| {
+                            Value::Struct(vec![Value::Uint32(0), Value::str(pattern)])
+                        })
                     })
                     .collect();
-                Value::Struct(vec![
-                    Value::str(&filter.name),
-                    Value::Array("(us)".into(), globs),
-                ])
+                (!globs.is_empty()).then(|| {
+                    Value::Struct(vec![
+                        Value::str(&filter.name),
+                        Value::Array("(us)".into(), globs),
+                    ])
+                })
             })
             .collect();
-        options.push(("filters", Value::Array("(sa(us))".into(), filters)));
+        if !filters.is_empty() {
+            options.push(("filters", Value::Array("(sa(us))".into(), filters)));
+        }
     }
     if let Some(folder) = folder {
         let mut bytes = folder.as_os_str().as_bytes().to_vec();
@@ -200,9 +215,7 @@ fn ask_portal(
                 let response = signal.body.first().and_then(Value::as_i64);
                 let uris = signal.body.get(1).and_then(|results| results.get("uris"));
                 return Ok(match (response, uris) {
-                    (Some(0), Some(uris)) => {
-                        Some(uris.items().iter().filter_map(file_path).collect())
-                    }
+                    (Some(0), Some(uris)) => decode_portal_uris(uris),
                     _ => None,
                 });
             }
@@ -221,9 +234,32 @@ fn ask_portal(
 }
 
 fn file_path(uri: &Value) -> Option<PathBuf> {
-    let rest = uri.as_str()?.strip_prefix("file://")?;
+    let raw = uri.as_str()?;
+    let (scheme, rest) = raw.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("file") {
+        return None;
+    }
     let path = &rest[rest.find('/')?..];
-    Some(PathBuf::from(OsString::from_vec(unescape(path))))
+    // strip optional query or fragment suffix before percent-decoding
+    let path = path.split(['?', '#']).next().unwrap_or(path);
+    let bytes = unescape(path);
+    if bytes.is_empty() || bytes.contains(&0) {
+        return None;
+    }
+    Some(PathBuf::from(OsString::from_vec(bytes)))
+}
+
+fn decode_portal_uris(uris: &Value) -> Option<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    for item in uris.items() {
+        let Some(path) = file_path(item) else {
+            continue;
+        };
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    (!paths.is_empty()).then_some(paths)
 }
 
 fn helper(dialog: &FileDialog, pick: Pick) -> Result<Option<Vec<PathBuf>>, String> {
@@ -263,19 +299,36 @@ fn helper(dialog: &FileDialog, pick: Pick) -> Result<Option<Vec<PathBuf>>, Strin
     if pick != Pick::Folders && !dialog.filters.is_empty() {
         let mut qt = Vec::new();
         for filter in &dialog.filters {
-            let globs: Vec<_> = filter.extensions.iter().map(|e| glob(e)).collect();
+            let globs: Vec<_> = filter
+                .extensions
+                .iter()
+                .filter_map(|e| glob_opt(e))
+                .collect();
+            if globs.is_empty() {
+                continue;
+            }
             zenity.push(format!("--file-filter={} | {}", filter.name, globs.join(" ")).into());
             let patterns: Vec<_> = filter
                 .extensions
                 .iter()
-                .map(|extension| match extension.as_str() {
-                    "*" => "*".to_string(),
-                    extension => format!("*.{extension}"),
+                .filter_map(|extension| {
+                    let trimmed = extension.trim().trim_start_matches('.');
+                    if trimmed.is_empty() {
+                        None
+                    } else if trimmed == "*" {
+                        Some("*".to_string())
+                    } else {
+                        Some(format!("*.{trimmed}"))
+                    }
                 })
                 .collect();
-            qt.push(format!("{} ({})", filter.name, patterns.join(" ")));
+            if !patterns.is_empty() {
+                qt.push(format!("{} ({})", filter.name, patterns.join(" ")));
+            }
         }
-        action.push(qt.join("\n").into());
+        if !qt.is_empty() {
+            action.push(qt.join("\n").into());
+        }
     }
     if dialog.multiple && pick != Pick::Save {
         zenity.extend(["--multiple".into(), "--separator=\n".into()]);
@@ -421,6 +474,48 @@ mod tests {
         );
         assert_eq!(file_path(&Value::str("https://example.com/a")), None);
         assert_eq!(parent(Some(NativeHandle::Xlib { window: 0x2a })), "x11:2a");
+
+        // leading dots, empty extensions, uppercase file schemes, query/fragment, nul rejection, dedup
+        assert_eq!(glob_opt(".png"), Some("*.[pP][nN][gG]".into()));
+        assert_eq!(glob_opt("..Mp4"), Some("*.[mM][pP]4".into()));
+        assert_eq!(glob_opt(""), None);
+        assert_eq!(glob_opt("..."), None);
+        let empty_filter_dialog = FileDialog {
+            filters: vec![FileFilter {
+                name: "Blank".into(),
+                extensions: vec!["".into(), "...".into()],
+            }],
+            ..FileDialog::default()
+        };
+        let empty_opts = Value::dict(options(&empty_filter_dialog, Pick::Files, "t2"));
+        assert_eq!(empty_opts.get("filters"), None);
+
+        assert_eq!(
+            file_path(&Value::str("FILE:///tmp/doc%201.pdf?v=1#top")),
+            Some(PathBuf::from("/tmp/doc 1.pdf"))
+        );
+        assert_eq!(file_path(&Value::str("file:///tmp/bad%00name.txt")), None);
+        let dup_uris = Value::Array(
+            "s".into(),
+            vec![
+                Value::str("file:///tmp/a.png"),
+                Value::str("https://ignored.example/x"),
+                Value::str("file:///tmp/b%201.png#frag"),
+                Value::str("file:///tmp/a.png?dup=1"),
+                Value::str("file:///tmp/nul%00.png"),
+            ],
+        );
+        assert_eq!(
+            decode_portal_uris(&dup_uris),
+            Some(vec![
+                PathBuf::from("/tmp/a.png"),
+                PathBuf::from("/tmp/b 1.png"),
+            ])
+        );
+        assert_eq!(
+            decode_portal_uris(&Value::Array("s".into(), vec![Value::str("https://bad")])),
+            None
+        );
     }
 
     #[test]
