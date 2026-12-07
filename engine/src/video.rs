@@ -3217,6 +3217,47 @@ pub struct DemuxedMedia {
     pub pcm_audio: Option<DecodedAudioData>,
 }
 
+impl DemuxedMedia {
+    // locates the latest video keyframe in decode order whose pts is <= target_pts_us,
+    // handling b-frame reordered timestamps without assuming monotonic chunk pts
+    pub fn seek_video_keyframe_index(&self, target_pts_us: i64) -> Option<usize> {
+        if self.video_chunks.is_empty() {
+            return None;
+        }
+        let mut best: Option<(i64, usize)> = None;
+        let mut first_key: Option<usize> = None;
+        for (idx, chunk) in self.video_chunks.iter().enumerate() {
+            if chunk.kind != EncodedChunkKind::Key {
+                continue;
+            }
+            if first_key.is_none() {
+                first_key = Some(idx);
+            }
+            if chunk.timestamp_us <= target_pts_us
+                && best.is_none_or(|(best_pts, _)| chunk.timestamp_us >= best_pts)
+            {
+                best = Some((chunk.timestamp_us, idx));
+            }
+        }
+        best.map(|(_, idx)| idx).or(first_key).or(Some(0))
+    }
+
+    pub fn seek_audio_chunk_index(&self, target_pts_us: i64) -> Option<usize> {
+        if self.audio_chunks.is_empty() {
+            return None;
+        }
+        let mut best: Option<(i64, usize)> = None;
+        for (idx, chunk) in self.audio_chunks.iter().enumerate() {
+            if chunk.timestamp_us <= target_pts_us
+                && best.is_none_or(|(best_pts, _)| chunk.timestamp_us >= best_pts)
+            {
+                best = Some((chunk.timestamp_us, idx));
+            }
+        }
+        best.map(|(_, idx)| idx).or(Some(0))
+    }
+}
+
 impl MediaSource {
     pub fn mp4_muxer() -> Mp4Muxer {
         Mp4Muxer::new()
@@ -5395,7 +5436,7 @@ impl ContainerDemuxer {
         if bytes.len() >= 8
             && matches!(
                 &bytes[4..8],
-                b"ftyp" | b"moov" | b"mdat" | b"free" | b"skip"
+                b"ftyp" | b"styp" | b"sidx" | b"moov" | b"moof" | b"mdat" | b"free" | b"skip"
             )
         {
             return Some(ContainerKind::Mp4);
@@ -5442,6 +5483,7 @@ fn read_be_u64(slice: &[u8], off: usize) -> Result<u64, String> {
 
 struct Mp4BoxView<'a> {
     tag: [u8; 4],
+    offset: usize,
     body: &'a [u8],
 }
 
@@ -5474,9 +5516,13 @@ fn iter_mp4_boxes(slice: &[u8]) -> Result<Vec<Mp4BoxView<'_>>, String> {
             .ok_or_else(|| "mp4 box extends past end of buffer".to_string())?;
         out.push(Mp4BoxView {
             tag,
+            offset: pos,
             body: &slice[pos + header_len..end],
         });
         pos = end;
+        if out.len() > MAX_DEMUX_SAMPLES * 2 {
+            return Err("mp4 box count exceeds demux limit".to_string());
+        }
     }
     Ok(out)
 }
@@ -5547,13 +5593,29 @@ fn parse_esds_asc(fullbox_body: &[u8]) -> Option<Vec<u8>> {
 }
 
 struct ParsedMp4Track {
+    track_id: u32,
     is_video: bool,
     timescale: u32,
     duration: u64,
+    next_dts_ticks: i64,
     video_config: Option<VideoDecoderConfig>,
     audio_config: Option<AudioDecoderConfig>,
     video_chunks: Vec<EncodedVideoChunk>,
     audio_chunks: Vec<EncodedAudioChunk>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Mp4TrackExtDefaults {
+    default_sample_duration: u32,
+    default_sample_size: u32,
+    default_sample_flags: u32,
+}
+
+struct Mp4FragmentTrackState {
+    is_video: bool,
+    timescale: u32,
+    dts_ticks: i64,
+    defaults: Mp4TrackExtDefaults,
 }
 
 #[cfg_attr(debug_assertions, inline(never))]
@@ -5680,6 +5742,16 @@ fn parse_mp4_trak(
         return Err("mp4 box nesting exceeded depth limit".to_string());
     }
     let boxes = iter_mp4_boxes(trak_body)?;
+    let mut track_id = 1u32;
+    if let Some(tkhd) = boxes.iter().find(|b| &b.tag == b"tkhd")
+        && let Some(&version) = tkhd.body.first()
+    {
+        if version == 0 && tkhd.body.len() >= 16 {
+            track_id = read_be_u32(tkhd.body, 12)?;
+        } else if version == 1 && tkhd.body.len() >= 24 {
+            track_id = read_be_u32(tkhd.body, 20)?;
+        }
+    }
     let Some(mdia) = boxes.iter().find(|b| &b.tag == b"mdia") else {
         return Ok(None);
     };
@@ -5733,7 +5805,7 @@ fn parse_mp4_trak(
     let mut video_cfg: Option<VideoDecoderConfig> = None;
     let mut audio_cfg: Option<AudioDecoderConfig> = None;
     let mut stts: Vec<(u32, u32)> = Vec::new();
-    let mut ctts: Vec<(u32, i32)> = Vec::new();
+    let mut ctts: Vec<(u32, i64)> = Vec::new();
     let mut sync_samples: Option<Vec<u32>> = None;
     let mut stsc: Vec<(u32, u32)> = Vec::new();
     let mut sample_sizes: Vec<u32> = Vec::new();
@@ -5772,9 +5844,9 @@ fn parse_mp4_trak(
                     let sample_count = read_be_u32(b.body, 8 + i * 8)?;
                     let raw = read_be_u32(b.body, 12 + i * 8)?;
                     let offset = if version == 1 {
-                        raw as i32
+                        i64::from(raw as i32)
                     } else {
-                        raw.min(i32::MAX as u32) as i32
+                        i64::from(raw)
                     };
                     ctts.push((sample_count, offset));
                 }
@@ -5787,6 +5859,9 @@ fn parse_mp4_trak(
                 let mut keys = Vec::with_capacity(count);
                 for i in 0..count {
                     keys.push(read_be_u32(b.body, 8 + i * 4)?);
+                }
+                if keys.windows(2).any(|w| w[0] > w[1]) {
+                    keys.sort_unstable();
                 }
                 sync_samples = Some(keys);
             }
@@ -5906,7 +5981,7 @@ fn parse_mp4_trak(
             .checked_add(size)
             .filter(|&e| e <= full_file.len())
             .ok_or_else(|| "mp4 sample range extends past end of file".to_string())?;
-        let cts = i64::from(ctts_flat.get(i).copied().unwrap_or(0));
+        let cts = ctts_flat.get(i).copied().unwrap_or(0);
         let pts_us = ticks_to_us(dts_ticks.saturating_add(cts), timescale);
         let dur_us = ticks_to_us(i64::from(deltas[i]), timescale).max(0) as u64;
         dts_ticks = dts_ticks.saturating_add(i64::from(deltas[i]));
@@ -5939,14 +6014,233 @@ fn parse_mp4_trak(
     }
 
     Ok(Some(ParsedMp4Track {
+        track_id,
         is_video,
         timescale,
         duration,
+        next_dts_ticks: dts_ticks,
         video_config: video_cfg,
         audio_config: audio_cfg,
         video_chunks,
         audio_chunks,
     }))
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn parse_mp4_moof(
+    moof_offset: usize,
+    moof_body: &[u8],
+    full_file: &[u8],
+    tracks: &mut std::collections::HashMap<u32, Mp4FragmentTrackState>,
+    video_chunks: &mut Vec<EncodedVideoChunk>,
+    audio_chunks: &mut Vec<EncodedAudioChunk>,
+    movie_duration_us: &mut u64,
+) -> Result<(), String> {
+    let moof_boxes = iter_mp4_boxes(moof_body)?;
+    let mut implicit_data_offset = moof_offset as u64;
+    for traf in moof_boxes.iter().filter(|b| &b.tag == b"traf") {
+        let traf_boxes = iter_mp4_boxes(traf.body)?;
+        let tfhd = traf_boxes
+            .iter()
+            .find(|b| &b.tag == b"tfhd")
+            .ok_or_else(|| "mp4 traf box missing tfhd".to_string())?;
+        if tfhd.body.len() < 8 {
+            return Err("truncated mp4 tfhd box".to_string());
+        }
+        let tf_flags = (u32::from(tfhd.body[1]) << 16)
+            | (u32::from(tfhd.body[2]) << 8)
+            | u32::from(tfhd.body[3]);
+        let track_id = read_be_u32(tfhd.body, 4)?;
+        let mut off = 8usize;
+        let explicit_base = if (tf_flags & 0x00_0001) != 0 {
+            let v = read_be_u64(tfhd.body, off)?;
+            off += 8;
+            Some(v)
+        } else {
+            None
+        };
+        if (tf_flags & 0x00_0002) != 0 {
+            let _ = read_be_u32(tfhd.body, off)?;
+            off += 4;
+        }
+        let tf_dur = if (tf_flags & 0x00_0008) != 0 {
+            let v = read_be_u32(tfhd.body, off)?;
+            off += 4;
+            Some(v)
+        } else {
+            None
+        };
+        let tf_size = if (tf_flags & 0x00_0010) != 0 {
+            let v = read_be_u32(tfhd.body, off)?;
+            off += 4;
+            Some(v)
+        } else {
+            None
+        };
+        let tf_sample_flags = if (tf_flags & 0x00_0020) != 0 {
+            let v = read_be_u32(tfhd.body, off)?;
+            Some(v)
+        } else {
+            None
+        };
+        let default_base_is_moof = (tf_flags & 0x02_0000) != 0;
+        let base_data_offset = if let Some(b) = explicit_base {
+            b
+        } else if default_base_is_moof {
+            moof_offset as u64
+        } else {
+            implicit_data_offset
+        };
+
+        let Some(track) = tracks.get_mut(&track_id) else {
+            continue;
+        };
+        let default_dur = tf_dur.unwrap_or(track.defaults.default_sample_duration);
+        let default_size = tf_size.unwrap_or(track.defaults.default_sample_size);
+        let default_flags = tf_sample_flags.unwrap_or(track.defaults.default_sample_flags);
+
+        if let Some(tfdt) = traf_boxes.iter().find(|b| &b.tag == b"tfdt") {
+            let ver = *tfdt
+                .body
+                .first()
+                .ok_or_else(|| "truncated mp4 tfdt box".to_string())?;
+            let base_dts = if ver == 1 {
+                read_be_u64(tfdt.body, 4)?
+            } else {
+                u64::from(read_be_u32(tfdt.body, 4)?)
+            };
+            track.dts_ticks = base_dts.min(i64::MAX as u64) as i64;
+        }
+
+        let mut running_offset = base_data_offset;
+        for trun in traf_boxes.iter().filter(|b| &b.tag == b"trun") {
+            if trun.body.len() < 8 {
+                return Err("truncated mp4 trun box".to_string());
+            }
+            let ver = trun.body[0];
+            let tr_flags = (u32::from(trun.body[1]) << 16)
+                | (u32::from(trun.body[2]) << 8)
+                | u32::from(trun.body[3]);
+            let sample_count = read_be_u32(trun.body, 4)? as usize;
+            let total_so_far = video_chunks.len().saturating_add(audio_chunks.len());
+            if sample_count > MAX_DEMUX_SAMPLES
+                || total_so_far.saturating_add(sample_count) > MAX_DEMUX_SAMPLES
+            {
+                return Err("mp4 fragment sample count exceeds demux limit".to_string());
+            }
+            let mut pos = 8usize;
+            let data_offset = if (tr_flags & 0x00_0001) != 0 {
+                let v = read_be_u32(trun.body, pos)? as i32;
+                pos += 4;
+                Some(v)
+            } else {
+                None
+            };
+            let first_sample_flags = if (tr_flags & 0x00_0004) != 0 {
+                let v = read_be_u32(trun.body, pos)?;
+                pos += 4;
+                Some(v)
+            } else {
+                None
+            };
+            let has_dur = (tr_flags & 0x00_0100) != 0;
+            let has_size = (tr_flags & 0x00_0200) != 0;
+            let has_flags = (tr_flags & 0x00_0400) != 0;
+            let has_cts = (tr_flags & 0x00_0800) != 0;
+            let per_entry = usize::from(has_dur) * 4
+                + usize::from(has_size) * 4
+                + usize::from(has_flags) * 4
+                + usize::from(has_cts) * 4;
+            let table_bytes = sample_count
+                .checked_mul(per_entry)
+                .and_then(|n| pos.checked_add(n))
+                .ok_or_else(|| "mp4 trun table size overflow".to_string())?;
+            if table_bytes > trun.body.len() {
+                return Err("truncated mp4 trun sample table".to_string());
+            }
+            let mut cursor = match data_offset {
+                Some(delta) => base_data_offset
+                    .checked_add_signed(i64::from(delta))
+                    .ok_or_else(|| "mp4 trun data offset underflow/overflow".to_string())?,
+                None => running_offset,
+            };
+            for i in 0..sample_count {
+                let dur = if has_dur {
+                    let v = read_be_u32(trun.body, pos)?;
+                    pos += 4;
+                    v
+                } else {
+                    default_dur
+                };
+                let size = if has_size {
+                    let v = read_be_u32(trun.body, pos)?;
+                    pos += 4;
+                    v
+                } else {
+                    default_size
+                };
+                let sflags = if has_flags {
+                    let v = read_be_u32(trun.body, pos)?;
+                    pos += 4;
+                    v
+                } else if i == 0 {
+                    first_sample_flags.unwrap_or(default_flags)
+                } else {
+                    default_flags
+                };
+                let cts = if has_cts {
+                    let raw = read_be_u32(trun.body, pos)?;
+                    pos += 4;
+                    if ver == 0 {
+                        i64::from(raw)
+                    } else {
+                        i64::from(raw as i32)
+                    }
+                } else {
+                    0
+                };
+                let start = usize::try_from(cursor)
+                    .map_err(|_| "mp4 fragment sample offset overflows usize".to_string())?;
+                let end = start
+                    .checked_add(size as usize)
+                    .filter(|&e| e <= full_file.len())
+                    .ok_or_else(|| "mp4 fragment sample extends past end of file".to_string())?;
+                let pts_us = ticks_to_us(track.dts_ticks.saturating_add(cts), track.timescale);
+                let dur_us = ticks_to_us(i64::from(dur), track.timescale).max(0) as u64;
+                track.dts_ticks = track.dts_ticks.saturating_add(i64::from(dur));
+                cursor = cursor
+                    .checked_add(u64::from(size))
+                    .ok_or_else(|| "mp4 fragment data cursor overflow".to_string())?;
+                *movie_duration_us =
+                    (*movie_duration_us).max((pts_us.max(0) as u64).saturating_add(dur_us));
+                let data = MediaBytes::from(full_file[start..end].to_vec());
+                if track.is_video {
+                    // iso 14496-12 sample_flags: bit 16 is non-sync, bits 24..25 == 1 means depends-on-others
+                    let is_key = (sflags & 0x0001_0000) == 0 && ((sflags >> 24) & 0x03) != 1;
+                    video_chunks.push(EncodedVideoChunk {
+                        kind: if is_key {
+                            EncodedChunkKind::Key
+                        } else {
+                            EncodedChunkKind::Delta
+                        },
+                        timestamp_us: pts_us,
+                        duration_us: Some(dur_us),
+                        data,
+                    });
+                } else {
+                    audio_chunks.push(EncodedAudioChunk {
+                        kind: EncodedChunkKind::Key,
+                        timestamp_us: pts_us,
+                        duration_us: Some(dur_us),
+                        data,
+                    });
+                }
+            }
+            running_offset = cursor;
+        }
+        implicit_data_offset = running_offset;
+    }
+    Ok(())
 }
 
 #[cfg_attr(debug_assertions, inline(never))]
@@ -5962,6 +6256,10 @@ fn demux_mp4(bytes: &[u8]) -> Result<DemuxedMedia, String> {
     let mut video_chunks = Vec::new();
     let mut audio_config = None;
     let mut audio_chunks = Vec::new();
+    let mut trex_defaults: std::collections::HashMap<u32, Mp4TrackExtDefaults> =
+        std::collections::HashMap::new();
+    let mut frag_tracks: std::collections::HashMap<u32, Mp4FragmentTrackState> =
+        std::collections::HashMap::new();
 
     for b in &moov_boxes {
         match &b.tag {
@@ -5979,26 +6277,73 @@ fn demux_mp4(bytes: &[u8]) -> Result<DemuxedMedia, String> {
                         (0, 0)
                     };
                     if scale > 0 {
-                        movie_duration_us = ticks_to_us(dur as i64, scale).max(0) as u64;
+                        movie_duration_us =
+                            ticks_to_us(dur.min(i64::MAX as u64) as i64, scale).max(0) as u64;
+                    }
+                }
+            }
+            b"mvex" => {
+                for mb in iter_mp4_boxes(b.body)? {
+                    if &mb.tag == b"trex" && mb.body.len() >= 24 {
+                        let tid = read_be_u32(mb.body, 4)?;
+                        trex_defaults.insert(
+                            tid,
+                            Mp4TrackExtDefaults {
+                                default_sample_duration: read_be_u32(mb.body, 12)?,
+                                default_sample_size: read_be_u32(mb.body, 16)?,
+                                default_sample_flags: read_be_u32(mb.body, 20)?,
+                            },
+                        );
                     }
                 }
             }
             b"trak" => {
                 if let Some(track) = parse_mp4_trak(b.body, bytes, 1)? {
                     let track_us =
-                        ticks_to_us(track.duration as i64, track.timescale).max(0) as u64;
+                        ticks_to_us(track.duration.min(i64::MAX as u64) as i64, track.timescale)
+                            .max(0) as u64;
                     movie_duration_us = movie_duration_us.max(track_us);
+                    let mut accepted = false;
                     if track.is_video && video_config.is_none() {
                         video_config = track.video_config;
                         video_chunks = track.video_chunks;
+                        accepted = video_config.is_some();
                     } else if !track.is_video && audio_config.is_none() {
                         audio_config = track.audio_config;
                         audio_chunks = track.audio_chunks;
+                        accepted = audio_config.is_some();
+                    }
+                    if accepted {
+                        frag_tracks.insert(
+                            track.track_id,
+                            Mp4FragmentTrackState {
+                                is_video: track.is_video,
+                                timescale: track.timescale,
+                                dts_ticks: track.next_dts_ticks,
+                                defaults: Mp4TrackExtDefaults::default(),
+                            },
+                        );
                     }
                 }
             }
             _ => {}
         }
+    }
+    for (tid, state) in &mut frag_tracks {
+        if let Some(&defaults) = trex_defaults.get(tid) {
+            state.defaults = defaults;
+        }
+    }
+    for moof in top.iter().filter(|b| &b.tag == b"moof") {
+        parse_mp4_moof(
+            moof.offset,
+            moof.body,
+            bytes,
+            &mut frag_tracks,
+            &mut video_chunks,
+            &mut audio_chunks,
+            &mut movie_duration_us,
+        )?;
     }
     if video_config.is_none() && audio_config.is_none() {
         return Err("mp4 container contains no supported video or audio tracks".to_string());
@@ -6234,13 +6579,19 @@ fn demux_webm(bytes: &[u8]) -> Result<DemuxedMedia, String> {
                             pos += 3;
                             let payload = &sub.body[pos..];
                             let ts_ticks = cluster_ts.saturating_add(i64::from(rel_ts));
-                            let ts_us =
-                                ((i128::from(ts_ticks) * i128::from(ts_scale_ns)) / 1_000) as i64;
+                            let ts_us = ((i128::from(ts_ticks) * i128::from(ts_scale_ns)) / 1_000)
+                                .clamp(i128::from(i64::MIN), i128::from(i64::MAX))
+                                as i64;
                             let kind = if (flags & 0x80) != 0 {
                                 EncodedChunkKind::Key
                             } else {
                                 EncodedChunkKind::Delta
                             };
+                            if video_chunks.len().saturating_add(audio_chunks.len())
+                                >= MAX_DEMUX_SAMPLES
+                            {
+                                return Err("webm sample count exceeds demux limit".to_string());
+                            }
                             if Some(trk) == video_track_num {
                                 video_chunks.push(EncodedVideoChunk {
                                     kind,
@@ -6273,15 +6624,25 @@ fn demux_webm(bytes: &[u8]) -> Result<DemuxedMedia, String> {
                                 let mut pos = 0usize;
                                 let (trk, _) = read_ebml_vint(block, &mut pos)?;
                                 if pos + 3 <= block.len() {
+                                    if video_chunks.len().saturating_add(audio_chunks.len())
+                                        >= MAX_DEMUX_SAMPLES
+                                    {
+                                        return Err(
+                                            "webm sample count exceeds demux limit".to_string()
+                                        );
+                                    }
                                     let rel_ts = i16::from_be_bytes([block[pos], block[pos + 1]]);
                                     pos += 3;
                                     let payload = &block[pos..];
                                     let ts_ticks = cluster_ts.saturating_add(i64::from(rel_ts));
                                     let ts_us = ((i128::from(ts_ticks) * i128::from(ts_scale_ns))
                                         / 1_000)
+                                        .clamp(i128::from(i64::MIN), i128::from(i64::MAX))
                                         as i64;
                                     let dur_us = dur_ticks.map(|d| {
-                                        (u128::from(d) * u128::from(ts_scale_ns) / 1_000) as u64
+                                        ((u128::from(d) * u128::from(ts_scale_ns)) / 1_000)
+                                            .min(u128::from(u64::MAX))
+                                            as u64
                                     });
                                     let kind = if has_ref {
                                         EncodedChunkKind::Delta
@@ -7859,6 +8220,410 @@ mod tests {
         assert!(parsed.video_chunks.is_empty());
     }
 
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn build_synthetic_fmp4_two_fragments() -> Vec<u8> {
+        let make_box = |tag: &[u8; 4], body: &[u8]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(8 + body.len());
+            out.extend_from_slice(&((8 + body.len()) as u32).to_be_bytes());
+            out.extend_from_slice(tag);
+            out.extend_from_slice(body);
+            out
+        };
+        let make_full = |tag: &[u8; 4], ver: u8, flags: u32, payload: &[u8]| -> Vec<u8> {
+            let mut body = Vec::with_capacity(4 + payload.len());
+            body.push(ver);
+            body.push(((flags >> 16) & 0xFF) as u8);
+            body.push(((flags >> 8) & 0xFF) as u8);
+            body.push((flags & 0xFF) as u8);
+            body.extend_from_slice(payload);
+            make_box(tag, &body)
+        };
+
+        let ftyp = make_box(b"ftyp", b"iso5\0\0\x02\0iso5iso6mp41");
+
+        // mvhd (timescale 1000, duration 0 because fragments supply real duration)
+        let mut mvhd_payload = vec![0u8; 96];
+        mvhd_payload[8..12].copy_from_slice(&1000u32.to_be_bytes());
+        let mvhd = make_full(b"mvhd", 0, 0, &mvhd_payload);
+
+        // video init trak (track_id = 1, 90 khz, avc1 64x48, empty stbl)
+        let mut v_tkhd_p = vec![0u8; 80];
+        v_tkhd_p[8..12].copy_from_slice(&1u32.to_be_bytes());
+        let v_tkhd = make_full(b"tkhd", 0, 3, &v_tkhd_p);
+        let mut v_mdhd_p = vec![0u8; 20];
+        v_mdhd_p[8..12].copy_from_slice(&90_000u32.to_be_bytes());
+        let v_mdhd = make_full(b"mdhd", 0, 0, &v_mdhd_p);
+        let mut v_hdlr_p = vec![0u8; 20];
+        v_hdlr_p[4..8].copy_from_slice(b"vide");
+        let v_hdlr = make_full(b"hdlr", 0, 0, &v_hdlr_p);
+        let mut avc1_body = vec![0u8; 78];
+        avc1_body[24..26].copy_from_slice(&64u16.to_be_bytes());
+        avc1_body[26..28].copy_from_slice(&48u16.to_be_bytes());
+        let avcc = make_box(b"avcC", &[1, 0x64, 0x00, 0x1F, 0xFF, 0xE0, 0x00]);
+        avc1_body.extend_from_slice(&avcc);
+        let avc1 = make_box(b"avc1", &avc1_body);
+        let mut v_stsd_p = Vec::new();
+        v_stsd_p.extend_from_slice(&1u32.to_be_bytes());
+        v_stsd_p.extend_from_slice(&avc1);
+        let mut v_stbl_body = Vec::new();
+        v_stbl_body.extend_from_slice(&make_full(b"stsd", 0, 0, &v_stsd_p));
+        v_stbl_body.extend_from_slice(&make_full(b"stts", 0, 0, &0u32.to_be_bytes()));
+        v_stbl_body.extend_from_slice(&make_full(b"stsc", 0, 0, &0u32.to_be_bytes()));
+        v_stbl_body.extend_from_slice(&make_full(b"stsz", 0, 0, &[0u8; 8]));
+        v_stbl_body.extend_from_slice(&make_full(b"stco", 0, 0, &0u32.to_be_bytes()));
+        let mut v_mdia_body = Vec::new();
+        v_mdia_body.extend_from_slice(&v_mdhd);
+        v_mdia_body.extend_from_slice(&v_hdlr);
+        v_mdia_body.extend_from_slice(&make_box(b"minf", &make_box(b"stbl", &v_stbl_body)));
+        let mut v_trak_body = v_tkhd;
+        v_trak_body.extend_from_slice(&make_box(b"mdia", &v_mdia_body));
+        let v_trak = make_box(b"trak", &v_trak_body);
+
+        // audio init trak (track_id = 2, 48 khz, mp4a stereo, empty stbl)
+        let mut a_tkhd_p = vec![0u8; 80];
+        a_tkhd_p[8..12].copy_from_slice(&2u32.to_be_bytes());
+        let a_tkhd = make_full(b"tkhd", 0, 3, &a_tkhd_p);
+        let mut a_mdhd_p = vec![0u8; 20];
+        a_mdhd_p[8..12].copy_from_slice(&48_000u32.to_be_bytes());
+        let a_mdhd = make_full(b"mdhd", 0, 0, &a_mdhd_p);
+        let mut a_hdlr_p = vec![0u8; 20];
+        a_hdlr_p[4..8].copy_from_slice(b"soun");
+        let a_hdlr = make_full(b"hdlr", 0, 0, &a_hdlr_p);
+        let mut mp4a_body = vec![0u8; 28];
+        mp4a_body[16..18].copy_from_slice(&2u16.to_be_bytes());
+        mp4a_body[24..28].copy_from_slice(&(48_000u32 << 16).to_be_bytes());
+        let mp4a = make_box(b"mp4a", &mp4a_body);
+        let mut a_stsd_p = Vec::new();
+        a_stsd_p.extend_from_slice(&1u32.to_be_bytes());
+        a_stsd_p.extend_from_slice(&mp4a);
+        let mut a_stbl_body = Vec::new();
+        a_stbl_body.extend_from_slice(&make_full(b"stsd", 0, 0, &a_stsd_p));
+        a_stbl_body.extend_from_slice(&make_full(b"stts", 0, 0, &0u32.to_be_bytes()));
+        a_stbl_body.extend_from_slice(&make_full(b"stsc", 0, 0, &0u32.to_be_bytes()));
+        a_stbl_body.extend_from_slice(&make_full(b"stsz", 0, 0, &[0u8; 8]));
+        a_stbl_body.extend_from_slice(&make_full(b"stco", 0, 0, &0u32.to_be_bytes()));
+        let mut a_mdia_body = Vec::new();
+        a_mdia_body.extend_from_slice(&a_mdhd);
+        a_mdia_body.extend_from_slice(&a_hdlr);
+        a_mdia_body.extend_from_slice(&make_box(b"minf", &make_box(b"stbl", &a_stbl_body)));
+        let mut a_trak_body = a_tkhd;
+        a_trak_body.extend_from_slice(&make_box(b"mdia", &a_mdia_body));
+        let a_trak = make_box(b"trak", &a_trak_body);
+
+        // mvex with trex defaults for video (track 1) and audio (track 2)
+        let mut trex1_p = Vec::new();
+        trex1_p.extend_from_slice(&1u32.to_be_bytes());
+        trex1_p.extend_from_slice(&1u32.to_be_bytes());
+        trex1_p.extend_from_slice(&3000u32.to_be_bytes());
+        trex1_p.extend_from_slice(&0u32.to_be_bytes());
+        trex1_p.extend_from_slice(&0x0101_0000u32.to_be_bytes());
+        let mut trex2_p = Vec::new();
+        trex2_p.extend_from_slice(&2u32.to_be_bytes());
+        trex2_p.extend_from_slice(&1u32.to_be_bytes());
+        trex2_p.extend_from_slice(&1024u32.to_be_bytes());
+        trex2_p.extend_from_slice(&4u32.to_be_bytes());
+        trex2_p.extend_from_slice(&0x0200_0000u32.to_be_bytes());
+        let mut mvex_body = make_full(b"trex", 0, 0, &trex1_p);
+        mvex_body.extend_from_slice(&make_full(b"trex", 0, 0, &trex2_p));
+        let mvex = make_box(b"mvex", &mvex_body);
+
+        let mut moov_body = mvhd;
+        moov_body.extend_from_slice(&v_trak);
+        moov_body.extend_from_slice(&a_trak);
+        moov_body.extend_from_slice(&mvex);
+        let moov = make_box(b"moov", &moov_body);
+
+        let mut out = Vec::new();
+        out.extend_from_slice(&ftyp);
+        out.extend_from_slice(&moov);
+
+        // fragment 1: default-base-is-moof, tfdt v1 = 0, trun v1 with signed b-frame cts offsets
+        // gop 1 decode order: i(dts=0,cts=0->pts=0), p(dts=3000,cts=+6000->pts=9000),
+        // b1(dts=6000,cts=-3000->pts=3000), b2(dts=9000,cts=-3000->pts=6000)
+        let f1_v_payloads: [&[u8]; 4] = [b"I1_KEY", b"P1_REF", b"B1_NEG", b"B2_NEG"];
+        let f1_a_payloads: [&[u8]; 2] = [b"AUD0", b"AUD1"];
+        let mut f1_mdat_body = Vec::new();
+        for p in f1_v_payloads {
+            f1_mdat_body.extend_from_slice(p);
+        }
+        let f1_audio_rel = f1_mdat_body.len() as i32;
+        for p in f1_a_payloads {
+            f1_mdat_body.extend_from_slice(p);
+        }
+
+        let build_f1_moof = |v_data_off: i32, a_data_off: i32| -> Vec<u8> {
+            let mfhd = make_full(b"mfhd", 0, 0, &1u32.to_be_bytes());
+            // video traf: default-base-is-moof (0x020000)
+            let v_tfhd = make_full(b"tfhd", 0, 0x02_0000, &1u32.to_be_bytes());
+            let v_tfdt = make_full(b"tfdt", 1, 0, &0u64.to_be_bytes());
+            // trun v1: data_offset(0x1) | first_sample_flags(0x4) | size(0x200) | cts(0x800)
+            let mut v_trun_p = Vec::new();
+            v_trun_p.extend_from_slice(&4u32.to_be_bytes());
+            v_trun_p.extend_from_slice(&v_data_off.to_be_bytes());
+            v_trun_p.extend_from_slice(&0x0200_0000u32.to_be_bytes());
+            let cts_vals: [i32; 4] = [0, 6000, -3000, -3000];
+            for (p, &cts) in f1_v_payloads.iter().zip(&cts_vals) {
+                v_trun_p.extend_from_slice(&(p.len() as u32).to_be_bytes());
+                v_trun_p.extend_from_slice(&cts.to_be_bytes());
+            }
+            let v_trun = make_full(b"trun", 1, 0x00_0A05, &v_trun_p);
+            let mut v_traf_body = v_tfhd;
+            v_traf_body.extend_from_slice(&v_tfdt);
+            v_traf_body.extend_from_slice(&v_trun);
+            let v_traf = make_box(b"traf", &v_traf_body);
+
+            // audio traf: inherits default dur=1024 and size=4 from trex
+            let a_tfhd = make_full(b"tfhd", 0, 0x02_0000, &2u32.to_be_bytes());
+            let a_tfdt = make_full(b"tfdt", 0, 0, &0u32.to_be_bytes());
+            let mut a_trun_p = Vec::new();
+            a_trun_p.extend_from_slice(&2u32.to_be_bytes());
+            a_trun_p.extend_from_slice(&a_data_off.to_be_bytes());
+            let a_trun = make_full(b"trun", 0, 0x00_0001, &a_trun_p);
+            let mut a_traf_body = a_tfhd;
+            a_traf_body.extend_from_slice(&a_tfdt);
+            a_traf_body.extend_from_slice(&a_trun);
+            let a_traf = make_box(b"traf", &a_traf_body);
+
+            let mut moof_body = mfhd;
+            moof_body.extend_from_slice(&v_traf);
+            moof_body.extend_from_slice(&a_traf);
+            make_box(b"moof", &moof_body)
+        };
+        let f1_moof_len = build_f1_moof(0, 0).len() as i32;
+        let f1_moof = build_f1_moof(f1_moof_len + 8, f1_moof_len + 8 + f1_audio_rel);
+        out.extend_from_slice(&f1_moof);
+        out.extend_from_slice(&make_box(b"mdat", &f1_mdat_body));
+
+        // fragment 2: explicit base-data-offset (0x01) pointing directly at mdat payload,
+        // tfdt v0 = 12000 ticks, trun v0 with unsigned positive cts offsets and per-sample flags
+        let f2_v_payloads: [&[u8]; 3] = [b"I2_KEY", b"P2_REF", b"B3_POS"];
+        let mut f2_mdat_body = Vec::new();
+        for p in f2_v_payloads {
+            f2_mdat_body.extend_from_slice(p);
+        }
+        let build_f2_moof = |base_off: u64| -> Vec<u8> {
+            let mfhd = make_full(b"mfhd", 0, 0, &2u32.to_be_bytes());
+            // tfhd: base-data-offset (0x01) + default-sample-duration (0x08)
+            let mut tfhd_p = Vec::new();
+            tfhd_p.extend_from_slice(&1u32.to_be_bytes());
+            tfhd_p.extend_from_slice(&base_off.to_be_bytes());
+            tfhd_p.extend_from_slice(&3000u32.to_be_bytes());
+            let tfhd = make_full(b"tfhd", 0, 0x00_0009, &tfhd_p);
+            let tfdt = make_full(b"tfdt", 0, 0, &12_000u32.to_be_bytes());
+            // trun v0: size(0x200) | flags(0x400) | cts(0x800)
+            let mut trun_p = Vec::new();
+            trun_p.extend_from_slice(&3u32.to_be_bytes());
+            let specs: [(&[u8], u32, u32); 3] = [
+                (f2_v_payloads[0], 0x0200_0000, 0),
+                (f2_v_payloads[1], 0x0101_0000, 3000),
+                (f2_v_payloads[2], 0x0101_0000, 0),
+            ];
+            for &(p, fl, cts) in &specs {
+                trun_p.extend_from_slice(&(p.len() as u32).to_be_bytes());
+                trun_p.extend_from_slice(&fl.to_be_bytes());
+                trun_p.extend_from_slice(&cts.to_be_bytes());
+            }
+            let trun = make_full(b"trun", 0, 0x00_0E00, &trun_p);
+            let mut traf_body = tfhd;
+            traf_body.extend_from_slice(&tfdt);
+            traf_body.extend_from_slice(&trun);
+            let mut moof_body = mfhd;
+            moof_body.extend_from_slice(&make_box(b"traf", &traf_body));
+            make_box(b"moof", &moof_body)
+        };
+        let f2_start = out.len() as u64;
+        let f2_moof_len = build_f2_moof(0).len() as u64;
+        let f2_moof = build_f2_moof(f2_start + f2_moof_len + 8);
+        out.extend_from_slice(&f2_moof);
+        out.extend_from_slice(&make_box(b"mdat", &f2_mdat_body));
+        out
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_fmp4_multi_fragment_bframe_ctts_and_keyframe_seek() {
+        let fmp4 = build_synthetic_fmp4_two_fragments();
+        let demuxed = ContainerDemuxer::demux(&fmp4).expect("demux fragmented fmp4");
+        assert_eq!(demuxed.container, ContainerKind::Mp4);
+        assert_eq!(demuxed.video_chunks.len(), 7);
+        assert_eq!(demuxed.audio_chunks.len(), 2);
+
+        // verify gop 1 signed negative cts b-frames and gop 2 unsigned cts offsets
+        let expected_pts = [
+            0i64,    // i1: dts 0 + 0
+            100_000, // p1: dts 3000 + 6000 = 9000 ticks @ 90 khz = 100 ms
+            33_333,  // b1: dts 6000 - 3000 = 3000 ticks = 33.333 ms
+            66_667,  // b2: dts 9000 - 3000 = 6000 ticks = 66.667 ms
+            133_333, // i2: dts 12000 + 0
+            200_000, // p2: dts 15000 + 3000 = 18000 ticks = 200 ms
+            200_000, // b3: dts 18000 + 0
+        ];
+        let expected_keys = [true, false, false, false, true, false, false];
+        for (i, chunk) in demuxed.video_chunks.iter().enumerate() {
+            assert_eq!(chunk.timestamp_us, expected_pts[i], "video pts[{i}]");
+            assert_eq!(
+                chunk.kind == EncodedChunkKind::Key,
+                expected_keys[i],
+                "video key[{i}]"
+            );
+        }
+        assert_eq!(&*demuxed.video_chunks[0].data, b"I1_KEY");
+        assert_eq!(&*demuxed.video_chunks[2].data, b"B1_NEG");
+        assert_eq!(&*demuxed.video_chunks[4].data, b"I2_KEY");
+        assert_eq!(&*demuxed.audio_chunks[0].data, b"AUD0");
+        assert_eq!(&*demuxed.audio_chunks[1].data, b"AUD1");
+        assert_eq!(demuxed.audio_chunks[0].timestamp_us, 0);
+        assert_eq!(demuxed.audio_chunks[1].timestamp_us, 21_333);
+
+        // keyframe seek accuracy across b-frame reordered timestamps
+        assert_eq!(demuxed.seek_video_keyframe_index(-50_000), Some(0));
+        assert_eq!(demuxed.seek_video_keyframe_index(0), Some(0));
+        assert_eq!(demuxed.seek_video_keyframe_index(33_333), Some(0));
+        assert_eq!(demuxed.seek_video_keyframe_index(133_332), Some(0));
+        assert_eq!(demuxed.seek_video_keyframe_index(133_333), Some(4));
+        assert_eq!(demuxed.seek_video_keyframe_index(199_999), Some(4));
+        assert_eq!(demuxed.seek_video_keyframe_index(500_000), Some(4));
+        assert_eq!(demuxed.seek_audio_chunk_index(0), Some(0));
+        assert_eq!(demuxed.seek_audio_chunk_index(21_333), Some(1));
+        assert_eq!(demuxed.seek_audio_chunk_index(100_000), Some(1));
+
+        // also verify muxed mp4 with signed ctts v1 b-frame reordering seeks accurately
+        let mut mux = MediaSource::mp4_muxer();
+        mux.add_video_track(MediaCodec::H264, 32, 32, None).unwrap();
+        let b_gop = [
+            (
+                0i64,
+                true,
+                b"\x00\x00\x00\x01\x67\x42\xe0\x1e\x00\x00\x00\x01\x68\xce\x3c\x80\x00\x00\x00\x01\x65key0".as_slice(),
+            ),
+            (100_000, false, b"\x00\x00\x00\x01\x41p100"),
+            (33_333, false, b"\x00\x00\x00\x01\x41b033"),
+            (66_666, false, b"\x00\x00\x00\x01\x41b066"),
+            (133_333, true, b"\x00\x00\x00\x01\x65key1"),
+            (166_666, false, b"\x00\x00\x00\x01\x41p166"),
+        ];
+        for &(ts, key, nal) in &b_gop {
+            mux.write_video_packet(&EncodedVideoPacket {
+                chunk: EncodedVideoChunk {
+                    kind: if key {
+                        EncodedChunkKind::Key
+                    } else {
+                        EncodedChunkKind::Delta
+                    },
+                    timestamp_us: ts,
+                    duration_us: Some(33_333),
+                    data: MediaBytes::from(nal.to_vec()),
+                },
+                decoder_config: None,
+            })
+            .unwrap();
+        }
+        let mp4_bytes = mux.finish().unwrap();
+        let parsed = ContainerDemuxer::demux(&mp4_bytes).expect("demux ctts v1 mp4");
+        assert_eq!(parsed.video_chunks.len(), 6);
+        assert_eq!(parsed.seek_video_keyframe_index(66_666), Some(0));
+        assert_eq!(parsed.seek_video_keyframe_index(133_333), Some(4));
+        assert_eq!(parsed.seek_video_keyframe_index(200_000), Some(4));
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_mp4_fmp4_and_ebml_truncation_and_corrupt_fuzz_resilience() {
+        let valid_fmp4 = build_synthetic_fmp4_two_fragments();
+        let mut webm = MediaSource::webm_muxer();
+        webm.add_video_track(MediaCodec::Vp9, 32, 32, None).unwrap();
+        webm.add_audio_track(MediaCodec::Opus, 48_000, 2, None)
+            .unwrap();
+        webm.write_video_packet(&EncodedVideoPacket {
+            chunk: EncodedVideoChunk {
+                kind: EncodedChunkKind::Key,
+                timestamp_us: 0,
+                duration_us: Some(33_000),
+                data: MediaBytes::from(vec![0x82, 0x49, 0x83, 0x42, 0x00]),
+            },
+            decoder_config: None,
+        })
+        .unwrap();
+        webm.write_audio_packet(&EncodedAudioPacket {
+            chunk: EncodedAudioChunk {
+                kind: EncodedChunkKind::Key,
+                timestamp_us: 0,
+                duration_us: Some(20_000),
+                data: MediaBytes::from(vec![0xF8, 0xFF, 0xFE]),
+            },
+            decoder_config: None,
+        })
+        .unwrap();
+        let valid_webm = webm.finish().unwrap();
+
+        // systematic prefix truncation across both valid fmp4 and valid webm must never panic
+        for seed_buf in [&valid_fmp4, &valid_webm] {
+            let mut cut = 0usize;
+            while cut < seed_buf.len() {
+                let _ = ContainerDemuxer::demux(&seed_buf[..cut]);
+                cut += if cut < 64 { 1 } else { 7 };
+            }
+        }
+
+        // deterministic xorshift64 byte-flip and splice mutations on fmp4 and webm
+        let mut rng = 0xD1B5_4A32_D192_ED03u64;
+        let mut next_u64 = || -> u64 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        for seed_buf in [&valid_fmp4, &valid_webm] {
+            for _ in 0..160 {
+                let mut mutated = seed_buf.clone();
+                let flips = (next_u64() % 6) as usize + 1;
+                for _ in 0..flips {
+                    let idx = (next_u64() as usize) % mutated.len();
+                    mutated[idx] ^= ((next_u64() & 0xFF) as u8).max(1);
+                }
+                let _ = ContainerDemuxer::demux(&mutated);
+            }
+        }
+
+        // adversarial edge payloads: huge trun sample count, negative trun data_offset underflow,
+        // huge ebml vint, zero ebml vint, and unknown-size truncated ebml cluster
+        let adversarial: [&[u8]; 7] = [
+            // zero ebml id / zero vint
+            b"\x1A\x45\xDF\xA3\x00\x00\x00\x00",
+            // 8-byte unknown-size ebml segment with truncated simpleblock
+            b"\x1A\x45\xDF\xA3\x84\x42\x82\x80\x18\x53\x80\x67\x01\xFF\xFF\xFF\xFF\xFF\xFF\xFF\x1F\x43\xB6\x75\x84\xA3\x82\x81\x00",
+            // ebml 8-byte vint claiming exabytes
+            b"\x1A\x45\xDF\xA3\x01\x7F\xFF\xFF\xFF\xFF\xFF\xFF",
+            // mp4 largesize box claiming max u64 length
+            b"\x00\x00\x00\x01moov\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF",
+            // mp4 box size < 8
+            b"\x00\x00\x00\x07moov\x00\x00\x00\x00",
+            // fmp4 with moof before moov and no moov at all
+            b"\x00\x00\x00\x10moof\x00\x00\x00\x08traf",
+            // wav claiming giant chunk size
+            b"RIFF\xFF\xFF\xFF\xFFWAVEfmt \xFF\xFF\xFF\x7F",
+        ];
+        for payload in adversarial {
+            assert!(
+                ContainerDemuxer::demux(payload).is_err(),
+                "adversarial payload must fail cleanly"
+            );
+        }
+
+        // craft an fmp4 whose trun claims max u32 samples to guarantee oom-free rejection
+        let mut huge_trun_fmp4 = valid_fmp4.clone();
+        if let Some(pos) = huge_trun_fmp4.windows(4).position(|w| w == b"trun") {
+            let count_at = pos + 8;
+            huge_trun_fmp4[count_at..count_at + 4].copy_from_slice(&0xFFFF_FFFFu32.to_be_bytes());
+            assert!(ContainerDemuxer::demux(&huge_trun_fmp4).is_err());
+        }
+        // craft an fmp4 whose trun data_offset underflows base_data_offset
+        let mut neg_off_fmp4 = valid_fmp4;
+        if let Some(pos) = neg_off_fmp4.windows(4).position(|w| w == b"trun") {
+            let off_at = pos + 12;
+            neg_off_fmp4[off_at..off_at + 4].copy_from_slice(&i32::MIN.to_be_bytes());
+            assert!(ContainerDemuxer::demux(&neg_off_fmp4).is_err());
+        }
+    }
+
     #[test]
     fn media_recorder_mp4_webm_wav_mux_demux_and_fuzz_safety() {
         assert_mp4_h264_aac_and_bframe_ctts_roundtrip();
@@ -7866,5 +8631,7 @@ mod tests {
         assert_webm_multicluster_and_wav_roundtrip();
         assert_media_recorder_state_machine_and_fuzz_safety();
         assert_crafted_mp4_many_chunk_stsc_is_linear_time();
+        assert_fmp4_multi_fragment_bframe_ctts_and_keyframe_seek();
+        assert_mp4_fmp4_and_ebml_truncation_and_corrupt_fuzz_resilience();
     }
 }

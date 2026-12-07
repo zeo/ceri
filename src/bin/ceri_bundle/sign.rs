@@ -3,14 +3,21 @@
 use super::{app_files, read_regular_file_bounded};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 pub(super) const MANIFEST_FILENAME: &str = "ceri-manifest.json";
 pub(super) const SIGNATURE_FILENAME: &str = "ceri-manifest.sig";
+pub(super) const DETACHED_SIG_VERSION: u32 = 1;
+pub(super) const DETACHED_SIG_DOMAIN: &str = "ceri-detached-sig-v1";
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(super) const DEB_EMBEDDED_SIG_MEMBER: &str = "_ceri.sig";
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(super) const MACOS_EMBEDDED_SIG_PATH: &str = "Contents/_CodeSignature/ceri-bundle.sig";
 const MAX_KEY_FILE_BYTES: u64 = 4096;
 const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_SIGNATURE_BYTES: u64 = 4096;
+const MAX_ARTIFACT_BYTES: u64 = super::MAX_BUNDLE_TOTAL_BYTES + 64 * 1024 * 1024;
 
 const SHA512_INIT: [u64; 8] = [
     0x6a09e667f3bcc908,
@@ -995,9 +1002,455 @@ pub(super) fn verify_manifest_signature(
     verify_manifest_signature_entries(&entries, expected_public_key)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DetachedSignatureEnvelope {
+    pub(super) version: u32,
+    pub(super) algorithm: String,
+    pub(super) artifact: String,
+    pub(super) identifier: String,
+    pub(super) app_version: String,
+    pub(super) target_os: String,
+    pub(super) target_arch: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) source_date_epoch: Option<u64>,
+    pub(super) size: u64,
+    pub(super) sha512: String,
+    pub(super) public_key: String,
+    pub(super) signature: String,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct VerifiedDetachedSignature {
+    pub(super) envelope: DetachedSignatureEnvelope,
+    pub(super) public_key: [u8; 32],
+    pub(super) signature: [u8; 64],
+}
+
+pub(super) fn parse_source_date_epoch(raw: Option<&str>) -> Result<Option<u64>, String> {
+    let Some(value) = raw else {
+        return Ok(None);
+    };
+    let parsed = value
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| format!("invalid SOURCE_DATE_EPOCH value {value:?}"))?;
+    Ok(Some(parsed))
+}
+
+pub(super) fn detached_signature_path(artifact: &Path) -> PathBuf {
+    let mut name = artifact.as_os_str().to_os_string();
+    name.push(".sig");
+    PathBuf::from(name)
+}
+
+fn check_detached_field(label: &str, value: &str, reject_path_sep: bool) -> Result<(), String> {
+    if value.is_empty() || value.len() > 256 {
+        return Err(format!(
+            "detached signature {label} length {} outside 1..=256",
+            value.len()
+        ));
+    }
+    if value.chars().any(char::is_control) {
+        return Err(format!(
+            "detached signature {label} contains control characters"
+        ));
+    }
+    if reject_path_sep
+        && (value.contains('/') || value.contains('\\') || value == "." || value == "..")
+    {
+        return Err(format!(
+            "detached signature {label} {value:?} must be a plain basename"
+        ));
+    }
+    Ok(())
+}
+
+// builds a domain-separated canonical byte payload covering every metadata field and artifact digest
+#[allow(clippy::too_many_arguments)]
+fn detached_signing_payload(
+    artifact: &str,
+    identifier: &str,
+    app_version: &str,
+    target_os: &str,
+    target_arch: &str,
+    source_date_epoch: Option<u64>,
+    size: u64,
+    sha512_hex: &str,
+) -> Result<Vec<u8>, String> {
+    check_detached_field("artifact", artifact, true)?;
+    check_detached_field("identifier", identifier, true)?;
+    check_detached_field("app_version", app_version, false)?;
+    check_detached_field("target_os", target_os, true)?;
+    check_detached_field("target_arch", target_arch, true)?;
+    let epoch = source_date_epoch.map_or_else(|| "none".to_string(), |v| v.to_string());
+    Ok(format!(
+        "{DETACHED_SIG_DOMAIN}\nartifact={artifact}\nidentifier={identifier}\n\
+         app_version={app_version}\ntarget_os={target_os}\ntarget_arch={target_arch}\n\
+         source_date_epoch={epoch}\nsize={size}\nsha512={sha512_hex}\n"
+    )
+    .into_bytes())
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cfg_attr(debug_assertions, inline(never))]
+pub(super) fn sign_artifact_bytes_with_meta(
+    artifact_name: &str,
+    artifact_bytes: &[u8],
+    identifier: &str,
+    app_version: &str,
+    target_os: &str,
+    target_arch: &str,
+    source_date_epoch: Option<u64>,
+    seed: &[u8; 32],
+) -> Result<(DetachedSignatureEnvelope, Vec<u8>), String> {
+    let sha512_hex = hex_encode(&sha512(artifact_bytes));
+    let size = artifact_bytes.len() as u64;
+    let payload = detached_signing_payload(
+        artifact_name,
+        identifier,
+        app_version,
+        target_os,
+        target_arch,
+        source_date_epoch,
+        size,
+        &sha512_hex,
+    )?;
+    let public_key = ed25519_public_key(seed);
+    let signature = ed25519_sign(seed, &payload);
+    let envelope = DetachedSignatureEnvelope {
+        version: DETACHED_SIG_VERSION,
+        algorithm: "ed25519".to_string(),
+        artifact: artifact_name.to_string(),
+        identifier: identifier.to_string(),
+        app_version: app_version.to_string(),
+        target_os: target_os.to_string(),
+        target_arch: target_arch.to_string(),
+        source_date_epoch,
+        size,
+        sha512: sha512_hex,
+        public_key: hex_encode(&public_key),
+        signature: hex_encode(&signature),
+    };
+    let mut json = serde_json::to_vec_pretty(&envelope)
+        .map_err(|e| format!("failed to serialize detached signature: {e}"))?;
+    json.push(b'\n');
+    Ok((envelope, json))
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+pub(super) fn sign_artifact_detached(
+    artifact_path: &Path,
+    identifier: &str,
+    app_version: &str,
+    source_date_epoch: Option<u64>,
+    seed: &[u8; 32],
+) -> Result<(PathBuf, DetachedSignatureEnvelope), String> {
+    let bytes = read_regular_file_bounded(artifact_path, MAX_ARTIFACT_BYTES, "bundle artifact")?;
+    let artifact_name = artifact_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| {
+            format!(
+                "artifact path {} must end in a valid utf-8 filename",
+                artifact_path.display()
+            )
+        })?;
+    let (envelope, json) = sign_artifact_bytes_with_meta(
+        artifact_name,
+        &bytes,
+        identifier,
+        app_version,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        source_date_epoch,
+        seed,
+    )?;
+    let sig_path = detached_signature_path(artifact_path);
+    std::fs::write(&sig_path, &json).map_err(|e| {
+        format!(
+            "cannot write detached signature {}: {e}",
+            sig_path.display()
+        )
+    })?;
+    Ok((sig_path, envelope))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+#[cfg_attr(debug_assertions, inline(never))]
+pub(super) fn verify_detached_envelope(
+    expected_artifact_name: Option<&str>,
+    artifact_bytes: &[u8],
+    envelope: DetachedSignatureEnvelope,
+    expected_public_key: &[u8; 32],
+) -> Result<VerifiedDetachedSignature, String> {
+    if envelope.version != DETACHED_SIG_VERSION {
+        return Err(format!(
+            "unsupported detached signature version {}",
+            envelope.version
+        ));
+    }
+    if envelope.algorithm != "ed25519" {
+        return Err(format!(
+            "unsupported detached signature algorithm {:?}",
+            envelope.algorithm
+        ));
+    }
+    if let Some(expected_name) = expected_artifact_name
+        && envelope.artifact != expected_name
+    {
+        return Err(format!(
+            "detached signature artifact {:?} does not match {:?}",
+            envelope.artifact, expected_name
+        ));
+    }
+    let embedded_pk = hex_decode::<32>(&envelope.public_key)?;
+    if &embedded_pk != expected_public_key {
+        return Err("detached signature public key does not match trusted key".to_string());
+    }
+    if envelope.size != artifact_bytes.len() as u64 {
+        return Err(format!(
+            "detached signature size {} does not match artifact length {}",
+            envelope.size,
+            artifact_bytes.len()
+        ));
+    }
+    let actual_sha512 = hex_encode(&sha512(artifact_bytes));
+    if envelope.sha512 != actual_sha512 {
+        return Err("detached signature sha-512 digest mismatch".to_string());
+    }
+    let payload = detached_signing_payload(
+        &envelope.artifact,
+        &envelope.identifier,
+        &envelope.app_version,
+        &envelope.target_os,
+        &envelope.target_arch,
+        envelope.source_date_epoch,
+        envelope.size,
+        &envelope.sha512,
+    )?;
+    let signature = hex_decode::<64>(&envelope.signature)?;
+    ed25519_verify(expected_public_key, &payload, &signature)?;
+    Ok(VerifiedDetachedSignature {
+        envelope,
+        public_key: *expected_public_key,
+        signature,
+    })
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+#[cfg_attr(debug_assertions, inline(never))]
+pub(super) fn verify_artifact_signature_bytes(
+    expected_artifact_name: Option<&str>,
+    artifact_bytes: &[u8],
+    sig_bytes: &[u8],
+    expected_public_key: &[u8; 32],
+) -> Result<VerifiedDetachedSignature, String> {
+    if sig_bytes.len() as u64 > MAX_SIGNATURE_BYTES {
+        return Err("detached signature envelope exceeds size limit".to_string());
+    }
+    let envelope: DetachedSignatureEnvelope = serde_json::from_slice(sig_bytes)
+        .map_err(|e| format!("invalid detached signature json: {e}"))?;
+    verify_detached_envelope(
+        expected_artifact_name,
+        artifact_bytes,
+        envelope,
+        expected_public_key,
+    )
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+#[cfg_attr(debug_assertions, inline(never))]
+pub(super) fn verify_artifact_signature(
+    artifact_path: &Path,
+    sig_path: &Path,
+    expected_public_key: &[u8; 32],
+) -> Result<VerifiedDetachedSignature, String> {
+    let artifact_bytes =
+        read_regular_file_bounded(artifact_path, MAX_ARTIFACT_BYTES, "bundle artifact")?;
+    let sig_bytes = read_regular_file_bounded(sig_path, MAX_SIGNATURE_BYTES, "detached signature")?;
+    let artifact_name = artifact_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| {
+            format!(
+                "artifact path {} must end in a valid utf-8 filename",
+                artifact_path.display()
+            )
+        })?;
+    verify_artifact_signature_bytes(
+        Some(artifact_name),
+        &artifact_bytes,
+        &sig_bytes,
+        expected_public_key,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_detached_sig_tamper_matrix(
+        payload: &[u8],
+        sig_json: &[u8],
+        envelope: &DetachedSignatureEnvelope,
+        pub_key: &[u8; 32],
+    ) {
+        // single bit flip or length change in artifact fails
+        let mut flipped_body = payload.to_vec();
+        flipped_body[0] ^= 0x01;
+        assert!(
+            verify_artifact_signature_bytes(
+                Some("demo_1.0.0.bin"),
+                &flipped_body,
+                sig_json,
+                pub_key
+            )
+            .is_err()
+        );
+        let mut extended = payload.to_vec();
+        extended.push(0);
+        assert!(
+            verify_artifact_signature_bytes(Some("demo_1.0.0.bin"), &extended, sig_json, pub_key)
+                .is_err()
+        );
+
+        // mismatched expected artifact filename fails
+        assert!(
+            verify_artifact_signature_bytes(Some("other.bin"), payload, sig_json, pub_key).is_err()
+        );
+
+        // wrong trusted public key fails
+        let wrong_pk = ed25519_public_key(&[0xab; 32]);
+        assert!(
+            verify_artifact_signature_bytes(Some("demo_1.0.0.bin"), payload, sig_json, &wrong_pk)
+                .is_err()
+        );
+
+        // altering any bound metadata field inside the envelope fails
+        let mut bad_ver = envelope.clone();
+        bad_ver.app_version = "9.9.9".into();
+        assert!(verify_detached_envelope(None, payload, bad_ver, pub_key).is_err());
+
+        let mut bad_id = envelope.clone();
+        bad_id.identifier = "dev.evil.app".into();
+        assert!(verify_detached_envelope(None, payload, bad_id, pub_key).is_err());
+
+        let mut bad_epoch = envelope.clone();
+        bad_epoch.source_date_epoch = Some(1_700_000_001);
+        assert!(verify_detached_envelope(None, payload, bad_epoch, pub_key).is_err());
+
+        let mut bad_os = envelope.clone();
+        bad_os.target_os = "freebsd".into();
+        assert!(verify_detached_envelope(None, payload, bad_os, pub_key).is_err());
+
+        let mut bad_arch = envelope.clone();
+        bad_arch.target_arch = "riscv64".into();
+        assert!(verify_detached_envelope(None, payload, bad_arch, pub_key).is_err());
+
+        // unknown injected json field and oversized signature envelope fail
+        let injected =
+            String::from_utf8(sig_json.to_vec())
+                .unwrap()
+                .replacen('{', "{\"extra\":1,", 1);
+        assert!(
+            verify_artifact_signature_bytes(
+                Some("demo_1.0.0.bin"),
+                payload,
+                injected.as_bytes(),
+                pub_key
+            )
+            .is_err()
+        );
+        let huge = vec![b' '; (MAX_SIGNATURE_BYTES as usize) + 1];
+        assert!(verify_artifact_signature_bytes(None, payload, &huge, pub_key).is_err());
+    }
+
+    #[test]
+    fn detached_artifact_signatures_are_deterministic_and_reject_metadata_or_body_tampering() {
+        let seed = [0x33u8; 32];
+        let pub_key = ed25519_public_key(&seed);
+        let payload = b"CERI_DETACHED_ARTIFACT_PAYLOAD_V1";
+        let (env1, json1) = sign_artifact_bytes_with_meta(
+            "demo_1.0.0.bin",
+            payload,
+            "dev.ceri.demo",
+            "1.0.0",
+            "linux",
+            "x86_64",
+            Some(1_700_000_000),
+            &seed,
+        )
+        .expect("sign detached 1");
+        let (env2, json2) = sign_artifact_bytes_with_meta(
+            "demo_1.0.0.bin",
+            payload,
+            "dev.ceri.demo",
+            "1.0.0",
+            "linux",
+            "x86_64",
+            Some(1_700_000_000),
+            &seed,
+        )
+        .expect("sign detached 2");
+        assert_eq!(env1, env2);
+        assert_eq!(json1, json2);
+
+        let verified =
+            verify_artifact_signature_bytes(Some("demo_1.0.0.bin"), payload, &json1, &pub_key)
+                .expect("detached sig verifies");
+        assert_eq!(verified.envelope, env1);
+        assert_detached_sig_tamper_matrix(payload, &json1, &env1, &pub_key);
+
+        // reject path separators or control characters in artifact metadata
+        assert!(
+            sign_artifact_bytes_with_meta(
+                "../escape.bin",
+                payload,
+                "dev.ceri.demo",
+                "1.0.0",
+                "linux",
+                "x86_64",
+                None,
+                &seed,
+            )
+            .is_err()
+        );
+        assert_eq!(parse_source_date_epoch(None).unwrap(), None);
+        assert_eq!(
+            parse_source_date_epoch(Some(" 1700000000 ")).unwrap(),
+            Some(1_700_000_000)
+        );
+        assert!(parse_source_date_epoch(Some("bad")).is_err());
+
+        // on-disk detached .sig roundtrip and tamper rejection
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("ceri-detached-sig-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let artifact = dir.join("demo_1.0.0.bin");
+        std::fs::write(&artifact, payload).unwrap();
+        let (sig_path, _) = sign_artifact_detached(
+            &artifact,
+            "dev.ceri.demo",
+            "1.0.0",
+            Some(1_700_000_000),
+            &seed,
+        )
+        .expect("write detached .sig");
+        assert_eq!(sig_path, detached_signature_path(&artifact));
+        assert!(verify_artifact_signature(&artifact, &sig_path, &pub_key).is_ok());
+
+        std::fs::write(&artifact, b"CERI_DETACHED_ARTIFACT_PAYLOAD_V2").unwrap();
+        assert!(verify_artifact_signature(&artifact, &sig_path, &pub_key).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn sha512_and_ed25519_match_official_rfc8032_section_7_1_test_vectors() {

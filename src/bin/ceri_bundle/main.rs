@@ -28,7 +28,7 @@ app's Cargo.toml and its ceri.json.\n\
 Options:\n\
   -p, --project PATH   App project, defaults to the current directory\n\
   -o, --output PATH    Bundle destination, defaults to ./dist\n\
-      --sign-key PATH  Ed25519 32-byte raw or 64-hex seed to sign ceri-manifest.json\n\
+      --sign-key PATH  Ed25519 32-byte raw or 64-hex seed for manifest, embedded, and detached .sig\n\
       --debug          Build the debug profile instead of release\n\
   -h, --help           Show this help\n";
 
@@ -161,23 +161,69 @@ fn run() -> Result<(), Box<dyn Error>> {
     }
     project.sign(&executable)?;
     verify_bundle_manifest(&app, &executable_name(&project.binary))?;
-    if let Some(key_path) = &options.sign_key {
-        let seed = sign::load_signing_seed(key_path)?;
-        sign::sign_app_manifest(
-            &app,
-            &project.identifier,
-            &project.version,
-            &executable_name(&project.binary),
-            &seed,
-        )?;
-    }
+    let source_date_epoch =
+        sign::parse_source_date_epoch(env::var("SOURCE_DATE_EPOCH").ok().as_deref())?;
+    let sign_seed = match &options.sign_key {
+        Some(key_path) => {
+            let seed = sign::load_signing_seed(key_path)?;
+            sign::sign_app_manifest(
+                &app,
+                &project.identifier,
+                &project.version,
+                &executable_name(&project.binary),
+                &seed,
+            )?;
+            Some(seed)
+        }
+        None => None,
+    };
     println!("{}", executable.display());
     #[cfg(target_os = "windows")]
-    println!("{}", setup::write(&project, &app, &output)?.display());
+    {
+        let artifact = setup::write(&project, &app, &output, sign_seed.as_ref())?;
+        println!("{}", artifact.display());
+        if let Some(seed) = &sign_seed {
+            let (sig_path, _) = sign::sign_artifact_detached(
+                &artifact,
+                &project.identifier,
+                &project.version,
+                source_date_epoch,
+                seed,
+            )?;
+            println!("{}", sig_path.display());
+        }
+    }
     #[cfg(target_os = "linux")]
-    println!("{}", deb::write(&project, &app, &output)?.display());
+    {
+        let artifact = deb::write(&project, &app, &output, sign_seed.as_ref())?;
+        println!("{}", artifact.display());
+        if let Some(seed) = &sign_seed {
+            let (sig_path, _) = sign::sign_artifact_detached(
+                &artifact,
+                &project.identifier,
+                &project.version,
+                source_date_epoch,
+                seed,
+            )?;
+            println!("{}", sig_path.display());
+        }
+    }
     #[cfg(target_os = "macos")]
-    println!("{}", macos::write(&project, &app, &output)?.display());
+    {
+        let app_dir = macos::write(&project, &app, &output, sign_seed.as_ref())?;
+        println!("{}", app_dir.display());
+        if let Some(seed) = &sign_seed {
+            let archive = macos::archive_path(&project, &output);
+            let (sig_path, _) = sign::sign_artifact_detached(
+                &archive,
+                &project.identifier,
+                &project.version,
+                source_date_epoch,
+                seed,
+            )?;
+            println!("{}", sig_path.display());
+        }
+    }
     Ok(())
 }
 

@@ -3095,17 +3095,20 @@ pub struct MemoryPressureOutcome {
 }
 
 // reads framed worker responses on a dedicated thread so windows and unix pipes both support
+const MAX_CRASH_REPORTS: usize = 64;
+
 // bounded watchdog timeouts without blocking host recovery
 struct IpcFrameReader {
     rx: mpsc::Receiver<Result<(u8, Vec<u8>), IpcError>>,
     recycle_tx: mpsc::SyncSender<Vec<u8>>,
+    join: Option<std::thread::JoinHandle<()>>,
 }
 
 impl IpcFrameReader {
     fn spawn(read_pipe: File) -> Result<Self, String> {
         let (frame_tx, frame_rx) = mpsc::sync_channel::<Result<(u8, Vec<u8>), IpcError>>(4);
         let (recycle_tx, recycle_rx) = mpsc::sync_channel::<Vec<u8>>(1);
-        std::thread::Builder::new()
+        let join = std::thread::Builder::new()
             .name("ceri-ipc-rx".to_string())
             .spawn(move || {
                 let mut reader = BufReader::with_capacity(IPC_PIPE_BUF_SIZE, read_pipe);
@@ -3128,7 +3131,17 @@ impl IpcFrameReader {
         Ok(Self {
             rx: frame_rx,
             recycle_tx,
+            join: Some(join),
         })
+    }
+
+    // must be called after the worker child has exited so read_pipe returns eof promptly
+    fn close_and_join(mut self) {
+        let join = self.join.take();
+        drop(self);
+        if let Some(handle) = join {
+            let _ = handle.join();
+        }
     }
 
     fn recv_into(&self, dst: &mut Vec<u8>, deadline: std::time::Instant) -> Result<u8, IpcError> {
@@ -3304,6 +3317,7 @@ impl SandboxedRenderer {
     pub fn recycle_process_for_origin_swap(&mut self) -> Result<u64, String> {
         self.shutdown();
         self.last_frame = None;
+        self.rx_buf = Vec::new();
         self.page_events.clear();
         self.recovery = None;
         self.start_worker()?;
@@ -3408,16 +3422,20 @@ impl SandboxedRenderer {
         }
     }
 
-    fn force_recovery_with_report(&mut self, report: CrashReport) {
-        self.writer = None;
-        self.reader = None;
-        self.last_frame = None;
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+    fn record_crash(&mut self, report: CrashReport) {
+        if self.crashes.len() >= MAX_CRASH_REPORTS {
+            self.crashes.remove(0);
         }
-        let detail = report.reason.clone();
         self.crashes.push(report);
+    }
+
+    fn force_recovery_with_report(&mut self, report: CrashReport) {
+        self.teardown_worker(false);
+        self.last_frame = None;
+        self.rx_buf = Vec::new();
+        self.page_events.clear();
+        let detail = report.reason.clone();
+        self.record_crash(report);
         self.enter_recovery(&detail);
     }
 
@@ -4189,31 +4207,45 @@ impl SandboxedRenderer {
         }
     }
 
-    pub fn shutdown(&mut self) {
+    fn teardown_worker(&mut self, graceful: bool) {
         let already_exited = self
             .child
             .as_mut()
             .is_some_and(|child| matches!(child.try_wait(), Ok(Some(_))));
-        if !already_exited && let Some(writer) = self.writer.as_mut() {
+        if graceful
+            && !already_exited
+            && let Some(writer) = self.writer.as_mut()
+        {
             let _ = write_json(writer, &HostMessage::Shutdown);
         }
-        // drop pipes immediately so a hung worker never blocks host shutdown or Drop
+        // drop write pipe first so worker sees stdin eof, reap child, then join reader thread
         self.writer = None;
-        self.reader = None;
-        if let Some(mut child) = self.child.take() {
-            if already_exited {
-                return;
-            }
-            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(150);
-            while std::time::Instant::now() < deadline {
-                if matches!(child.try_wait(), Ok(Some(_))) {
-                    return;
+        if let Some(mut child) = self.child.take()
+            && !already_exited
+        {
+            let mut reaped = false;
+            if graceful {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(150);
+                while std::time::Instant::now() < deadline {
+                    if matches!(child.try_wait(), Ok(Some(_))) {
+                        reaped = true;
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
                 }
-                std::thread::sleep(std::time::Duration::from_millis(5));
             }
-            let _ = child.kill();
-            let _ = child.wait();
+            if !reaped {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
         }
+        if let Some(reader) = self.reader.take() {
+            reader.close_and_join();
+        }
+    }
+
+    pub fn shutdown(&mut self) {
+        self.teardown_worker(true);
     }
 
     fn next_id(&mut self) -> u64 {
@@ -4258,35 +4290,47 @@ impl SandboxedRenderer {
     }
 
     fn start_worker(&mut self) -> Result<(), String> {
-        // reaps child automatically if any early handshake step returns an error
-        struct ChildGuard(Option<SandboxedChild>);
-        impl Drop for ChildGuard {
+        // reaps child and joins reader thread automatically if any early handshake step fails
+        struct SpawnGuard {
+            child: Option<SandboxedChild>,
+            reader: Option<IpcFrameReader>,
+        }
+        impl Drop for SpawnGuard {
             fn drop(&mut self) {
-                if let Some(mut child) = self.0.take()
+                if let Some(mut child) = self.child.take()
                     && !matches!(child.try_wait(), Ok(Some(_)))
                 {
                     let _ = child.kill();
                     let _ = child.wait();
                 }
+                if let Some(reader) = self.reader.take() {
+                    reader.close_and_join();
+                }
             }
         }
 
         let cmd = self.build_command();
-        let mut guard = ChildGuard(Some(cmd.spawn().map_err(|error| error.to_string())?));
+        let mut guard = SpawnGuard {
+            child: Some(cmd.spawn().map_err(|error| error.to_string())?),
+            reader: None,
+        };
         let (read_pipe, write_pipe) = guard
-            .0
+            .child
             .as_mut()
             .expect("child present")
             .take_ipc()
             .ok_or_else(|| "sandboxed child did not expose ipc pipes".to_string())?;
-        let reader = IpcFrameReader::spawn(read_pipe)?;
+        guard.reader = Some(IpcFrameReader::spawn(read_pipe)?);
         let mut writer = BufWriter::with_capacity(IPC_PIPE_BUF_SIZE, write_pipe);
 
         // allow enough startup headroom for cold process launch even with tight request timeouts
         let handshake_deadline =
             std::time::Instant::now() + self.config.request_timeout.max(Duration::from_secs(5));
         let mut payload = Vec::new();
-        let tag = reader
+        let tag = guard
+            .reader
+            .as_ref()
+            .expect("reader present")
             .recv_into(&mut payload, handshake_deadline)
             .map_err(|error| error.to_string())?;
         if tag != FRAME_JSON {
@@ -4320,8 +4364,8 @@ impl SandboxedRenderer {
         )
         .map_err(|error| error.to_string())?;
 
-        self.child = guard.0.take();
-        self.reader = Some(reader);
+        self.child = guard.child.take();
+        self.reader = guard.reader.take();
         self.writer = Some(writer);
         self.worker_sandboxed = sandboxed;
         self.epoch = next_epoch;
@@ -4852,15 +4896,12 @@ impl SandboxedRenderer {
     }
 
     fn reap_and_handle(&mut self, report: CrashReport) -> bool {
-        self.writer = None;
-        self.reader = None;
+        self.teardown_worker(false);
         self.last_frame = None;
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        self.rx_buf = Vec::new();
+        self.page_events.clear();
         let detail = report.reason.clone();
-        self.crashes.push(report);
+        self.record_crash(report);
         if self.restarts < self.config.max_restarts {
             self.restarts = self.restarts.saturating_add(1);
             if self.start_worker().is_ok() {
@@ -4885,7 +4926,7 @@ impl SandboxedRenderer {
                             } else {
                                 (0, None)
                             };
-                        self.crashes.push(CrashReport {
+                        self.record_crash(CrashReport {
                             pid: restarted_pid,
                             exit_code: restarted_code,
                             reason: nav_reason.clone(),
@@ -4902,13 +4943,10 @@ impl SandboxedRenderer {
     }
 
     fn enter_recovery(&mut self, detail: &str) {
-        self.writer = None;
-        self.reader = None;
+        self.teardown_worker(false);
         self.last_frame = None;
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        self.rx_buf = Vec::new();
+        self.page_events.clear();
         let url = self
             .current_url
             .clone()
@@ -5127,6 +5165,13 @@ impl SandboxedRendererPool {
 
     pub fn len(&self) -> usize {
         self.windows.len()
+    }
+
+    pub fn active_worker_count(&self) -> usize {
+        self.windows
+            .values()
+            .filter(|window| window.pid().is_some())
+            .count()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -8797,5 +8842,260 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     fn sandboxed_renderer_pool_enforces_site_isolation_and_crash_loop_backoff() {
         assert_pool_site_isolation_boundaries();
         assert_pool_crash_loop_backoff_and_telemetry();
+    }
+
+    fn current_process_handle_or_fd_count() -> Option<usize> {
+        #[cfg(target_os = "linux")]
+        {
+            std::fs::read_dir("/proc/self/fd").ok().map(|it| it.count())
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
+            let mut count = 0u32;
+            // safety: queries current process handle count into stack u32
+            unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut count).ok()? };
+            Some(count as usize)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        {
+            None
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_pool_50_cycle_swap_and_crash_storm_leak_bounds() {
+        let policy = CrashBackoffPolicy {
+            base_delay_ms: 0,
+            max_delay_ms: 0,
+            window_ms: 60_000,
+            max_restarts_in_window: 100,
+        };
+        struct StormBroker;
+        impl HostResourceBroker for StormBroker {
+            fn resolve(&self, url: &str) -> ResourceReply {
+                if url.ends_with("/steady") {
+                    ResourceReply::Ok {
+                        mime_type: "text/html; charset=utf-8".into(),
+                        body: b"<!doctype html><html><head><title>steady</title></head><body><p>isolated</p></body></html>".to_vec(),
+                    }
+                } else if url.starts_with("https://app.ceri.invalid/")
+                    || url.starts_with("https://files.ceri.invalid/")
+                {
+                    ResourceReply::Ok {
+                        mime_type: "text/html; charset=utf-8".into(),
+                        body: b"<!doctype html><html><head><title>storm</title></head><body><p>cycle</p></body></html>".to_vec(),
+                    }
+                } else {
+                    ResourceReply::NotFound
+                }
+            }
+        }
+        let broker: Arc<dyn HostResourceBroker> = Arc::new(StormBroker);
+        let mut pool = SandboxedRendererPool::with_max_windows(3)
+            .with_site_isolation(true)
+            .with_backoff_policy(policy);
+        let mut storm_cfg = test_worker_config(Size {
+            width: 128.0,
+            height: 96.0,
+        });
+        storm_cfg.window_label = "storm".into();
+        storm_cfg.max_restarts = 200;
+        let mut steady_cfg = test_worker_config(Size {
+            width: 128.0,
+            height: 96.0,
+        });
+        steady_cfg.window_label = "steady".into();
+        steady_cfg.focused = false;
+        pool.open_window(storm_cfg, broker.clone(), RendererBridges::default())
+            .expect("open storm");
+        pool.open_window(steady_cfg, broker, RendererBridges::default())
+            .expect("open steady");
+        assert!(
+            pool.navigate_window("steady", "https://app.ceri.invalid/steady")
+                .expect("nav steady")
+                .ok
+        );
+        assert!(
+            pool.navigate_window("storm", "https://app.ceri.invalid/warmup0")
+                .expect("nav warmup 0")
+                .ok
+        );
+        // warmup cross-origin swap before sampling handle/fd baseline
+        let warmup_pid = pool.window("storm").unwrap().pid().expect("warmup pid");
+        let _ = pool
+            .navigate_window("storm", "https://files.ceri.invalid/warmup1")
+            .expect("nav warmup 1");
+        assert_ne!(
+            pool.window("storm").unwrap().pid(),
+            Some(warmup_pid),
+            "warmup cross-origin nav must swap process"
+        );
+        assert_eq!(
+            pool.window_origin("storm").as_deref(),
+            Some("https://files.ceri.invalid")
+        );
+        let steady_pid = pool.window("steady").unwrap().pid().expect("steady pid");
+        let steady_epoch = pool.window_epoch("steady").expect("steady epoch");
+        let baseline_handles = current_process_handle_or_fd_count();
+        let initial_swaps = pool.telemetry().site_isolation_swaps;
+        assert_eq!(initial_swaps, 1);
+
+        let mut prev_epoch = pool.window_epoch("storm").expect("storm epoch");
+        let mut injected_crashes = 0u64;
+        for cycle in 0..50u32 {
+            let is_app_origin = cycle % 2 == 0;
+            let origin = if is_app_origin {
+                "https://app.ceri.invalid"
+            } else {
+                "https://files.ceri.invalid"
+            };
+            let pre_swap_pid = pool.window("storm").unwrap().pid().expect("pre swap pid");
+            let url = format!("{origin}/cycle-{cycle}");
+            let nav = pool
+                .navigate_window("storm", &url)
+                .expect("cross-origin cycle nav");
+            if is_app_origin {
+                assert!(nav.ok, "cycle {cycle} app-origin navigation failed");
+            } else {
+                assert!(
+                    !nav.ok,
+                    "cycle {cycle} non-app origin must still enforce origin guard after swap"
+                );
+            }
+            assert_eq!(pool.window_origin("storm").as_deref(), Some(origin));
+            assert_ne!(
+                pool.window("storm").unwrap().pid(),
+                Some(pre_swap_pid),
+                "cycle {cycle} cross-origin nav must spawn fresh worker"
+            );
+            let cur_epoch = pool.window_epoch("storm").expect("cycle epoch");
+            assert!(cur_epoch > prev_epoch, "cycle {cycle} must advance epoch");
+            prev_epoch = cur_epoch;
+
+            if (cycle + 1) % 5 == 0 {
+                let pre_crash_pid = pool.window("storm").unwrap().pid().expect("pre crash pid");
+                pool.window_mut("storm")
+                    .unwrap()
+                    .terminate_child()
+                    .expect("inject crash storm");
+                let deadline = std::time::Instant::now() + Duration::from_secs(4);
+                let mut recovered = false;
+                while std::time::Instant::now() < deadline {
+                    let crashed = pool.check_all_alive();
+                    if crashed.iter().any(|(label, _)| label == "storm") {
+                        recovered = true;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                assert!(recovered, "crash storm recovery timed out on cycle {cycle}");
+                let post_crash_pid = pool.window("storm").unwrap().pid().expect("post crash pid");
+                assert_ne!(pre_crash_pid, post_crash_pid);
+                assert!(!pool.window("storm").unwrap().is_in_recovery());
+                prev_epoch = pool.window_epoch("storm").expect("post crash epoch");
+                injected_crashes += 1;
+            }
+
+            assert_eq!(pool.len(), 2);
+            assert_eq!(pool.active_worker_count(), 2);
+            assert_eq!(pool.window("steady").unwrap().pid(), Some(steady_pid));
+            assert_eq!(pool.window_epoch("steady"), Some(steady_epoch));
+            let storm = pool.window("storm").unwrap();
+            assert!(
+                storm.rx_buffer_capacity() <= 512 * 1024,
+                "rx buffer grew unbounded on cycle {cycle}: {}",
+                storm.rx_buffer_capacity()
+            );
+            assert!(storm.crashes().len() <= MAX_CRASH_REPORTS);
+        }
+
+        let tel = pool.telemetry();
+        assert_eq!(tel.site_isolation_swaps, initial_swaps + 50);
+        assert_eq!(tel.total_crashes, injected_crashes);
+        assert_eq!(tel.total_recoveries, injected_crashes);
+        assert_eq!(tel.crash_loops_tripped, 0);
+
+        // live render recovery check on both windows after 50 swaps and 10 crashes
+        assert!(
+            pool.navigate_window("storm", "https://app.ceri.invalid/final")
+                .expect("nav storm final")
+                .ok
+        );
+        let storm_frame = pool
+            .window_mut("storm")
+            .unwrap()
+            .render()
+            .expect("render storm")
+            .expect("storm frame");
+        assert_eq!(storm_frame.title.as_deref(), Some("storm"));
+        let steady_frame = pool
+            .window_mut("steady")
+            .unwrap()
+            .render()
+            .expect("render steady")
+            .expect("steady frame");
+        assert_eq!(steady_frame.title.as_deref(), Some("steady"));
+
+        // verify handles/fds stayed bounded while both windows are still alive after 60+ respawns
+        if let (Some(before), Some(during)) =
+            (baseline_handles, current_process_handle_or_fd_count())
+        {
+            #[cfg(target_os = "linux")]
+            assert!(
+                during <= before + 4,
+                "linux fd leak across 50 swaps + 10 crashes: before={before} during={during}"
+            );
+            #[cfg(target_os = "windows")]
+            assert!(
+                during <= before + 16,
+                "windows handle leak across 50 swaps + 10 crashes: before={before} during={during}"
+            );
+        }
+
+        pool.shutdown_all();
+        assert_eq!(pool.active_worker_count(), 0);
+        assert!(pool.is_empty());
+        if let (Some(before), Some(after)) =
+            (baseline_handles, current_process_handle_or_fd_count())
+        {
+            #[cfg(target_os = "linux")]
+            assert!(
+                after <= before + 4,
+                "linux fd leak after shutdown: before={before} after={after}"
+            );
+            #[cfg(target_os = "windows")]
+            assert!(
+                after <= before + 16,
+                "windows handle leak after shutdown: before={before} after={after}"
+            );
+        }
+    }
+
+    #[test]
+    fn sandboxed_renderer_pool_50_cycle_swap_and_crash_storm_bounds_handles_and_memory() {
+        // run inside a dedicated single-thread subprocess so sibling tests do not perturb
+        // process-wide fd and handle counts while enforcing tight leak bounds
+        if std::env::var_os("CERI_STORM_ISOLATED").as_deref() == Some(std::ffi::OsStr::new("1")) {
+            assert_pool_50_cycle_swap_and_crash_storm_leak_bounds();
+            return;
+        }
+        let exe = std::env::current_exe().expect("test executable");
+        let output = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "renderer::tests::sandboxed_renderer_pool_50_cycle_swap_and_crash_storm_bounds_handles_and_memory",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env("CERI_STORM_ISOLATED", "1")
+            .output()
+            .expect("spawn isolated 50-cycle storm test");
+        assert!(
+            output.status.success(),
+            "isolated 50-cycle storm test failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }

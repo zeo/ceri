@@ -35,16 +35,29 @@ pub(super) fn write(
     project: &Project,
     app: &Path,
     output: &Path,
+    sign_seed: Option<&[u8; 32]>,
 ) -> Result<PathBuf, Box<dyn Error>> {
     let mtime = resolve_mtime(std::env::var("SOURCE_DATE_EPOCH").ok().as_deref())?;
-    write_with_mtime(project, app, output, mtime)
+    write_with_mtime_and_seed(project, app, output, mtime, sign_seed)
 }
 
+#[cfg(test)]
 fn write_with_mtime(
     project: &Project,
     app: &Path,
     output: &Path,
     mtime: u64,
+) -> Result<PathBuf, Box<dyn Error>> {
+    write_with_mtime_and_seed(project, app, output, mtime, None)
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn write_with_mtime_and_seed(
+    project: &Project,
+    app: &Path,
+    output: &Path,
+    mtime: u64,
+    sign_seed: Option<&[u8; 32]>,
 ) -> Result<PathBuf, Box<dyn Error>> {
     let mtime = mtime.min(MAX_USTAR_MTIME);
     let package = package_name(&project.binary)?;
@@ -197,8 +210,28 @@ fn write_with_mtime(
         ("control.tar.gz", gzip(&tar(&control_tree, mtime)?)),
         ("data.tar.gz", gzip(&tar(&data, mtime)?)),
     ];
-    let deb = output.join(format!("{package}_{version}_{architecture}.deb"));
-    std::fs::write(&deb, ar(&members, mtime)?)?;
+    let deb_name = format!("{package}_{version}_{architecture}.deb");
+    let mut archive = ar(&members, mtime)?;
+    if let Some(seed) = sign_seed {
+        let (_, sig_bytes) = super::sign::sign_artifact_bytes_with_meta(
+            &deb_name,
+            &archive,
+            &project.identifier,
+            &project.version,
+            "linux",
+            std::env::consts::ARCH,
+            Some(mtime),
+            seed,
+        )?;
+        push_ar_member(
+            &mut archive,
+            super::sign::DEB_EMBEDDED_SIG_MEMBER,
+            &sig_bytes,
+            mtime,
+        )?;
+    }
+    let deb = output.join(deb_name);
+    std::fs::write(&deb, archive)?;
     Ok(deb)
 }
 
@@ -444,34 +477,112 @@ fn octal(field: &mut [u8], value: u64) {
     field[..text.len()].copy_from_slice(text.as_bytes());
 }
 
-fn ar(members: &[(&str, Vec<u8>)], mtime: u64) -> Result<Vec<u8>, String> {
+fn push_ar_member(
+    archive: &mut Vec<u8>,
+    name: &str,
+    data: &[u8],
+    mtime: u64,
+) -> Result<(), String> {
     if mtime > 999_999_999_999 {
         return Err(format!("ar mtime {mtime} exceeds 12 decimal digits"));
     }
+    if name.is_empty() || name.len() > 16 || name.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(format!("invalid ar member name {name:?}"));
+    }
+    if data.len() > MAX_AR_SIZE {
+        return Err(format!(
+            "ar member {name} size {} exceeds limit {MAX_AR_SIZE}",
+            data.len()
+        ));
+    }
+    archive.extend(
+        format!(
+            "{name:<16}{mtime:<12}0     0     100644  {:<10}`\n",
+            data.len()
+        )
+        .bytes(),
+    );
+    archive.extend_from_slice(data);
+    if data.len() % 2 == 1 {
+        archive.push(b'\n');
+    }
+    Ok(())
+}
+
+fn ar(members: &[(&str, Vec<u8>)], mtime: u64) -> Result<Vec<u8>, String> {
     let mut archive = b"!<arch>\n".to_vec();
     for (name, data) in members {
-        if name.is_empty() || name.len() > 16 || name.bytes().any(|b| b < 0x20 || b == 0x7f) {
-            return Err(format!("invalid ar member name {name:?}"));
-        }
-        if data.len() > MAX_AR_SIZE {
-            return Err(format!(
-                "ar member {name} size {} exceeds limit {MAX_AR_SIZE}",
-                data.len()
-            ));
-        }
-        archive.extend(
-            format!(
-                "{name:<16}{mtime:<12}0     0     100644  {:<10}`\n",
-                data.len()
-            )
-            .bytes(),
-        );
-        archive.extend_from_slice(data);
-        if data.len() % 2 == 1 {
-            archive.push(b'\n');
-        }
+        push_ar_member(&mut archive, name, data, mtime)?;
     }
     Ok(archive)
+}
+
+// verifies the embedded _ceri.sig ar member appended after data.tar.gz per deb(5)
+#[cfg_attr(not(test), allow(dead_code))]
+#[cfg_attr(debug_assertions, inline(never))]
+pub(super) fn verify_embedded_signature(
+    deb_bytes: &[u8],
+    expected_public_key: &[u8; 32],
+) -> Result<super::sign::VerifiedDetachedSignature, String> {
+    if !deb_bytes.starts_with(b"!<arch>\n") {
+        return Err("deb archive missing ar magic header".to_string());
+    }
+    let mut cursor = 8usize;
+    let mut member_names = Vec::new();
+    let mut sig_slice: Option<(usize, &[u8])> = None;
+    while cursor < deb_bytes.len() {
+        let hdr = deb_bytes
+            .get(cursor..cursor + 60)
+            .ok_or_else(|| "truncated ar member header in deb".to_string())?;
+        if &hdr[58..60] != b"`\n" {
+            return Err("corrupt ar member header trailer in deb".to_string());
+        }
+        let name = std::str::from_utf8(&hdr[0..16])
+            .map_err(|_| "non-utf8 ar member name in deb".to_string())?
+            .trim_end();
+        let size: usize = std::str::from_utf8(&hdr[48..58])
+            .map_err(|_| "non-utf8 ar member size in deb".to_string())?
+            .trim()
+            .parse()
+            .map_err(|_| "invalid ar member size in deb".to_string())?;
+        let data_start = cursor + 60;
+        let data_end = data_start
+            .checked_add(size)
+            .filter(|&end| end <= deb_bytes.len())
+            .ok_or_else(|| format!("truncated ar member {name:?} in deb"))?;
+        let next = data_end + (size % 2);
+        if next > deb_bytes.len() {
+            return Err(format!("truncated ar padding for member {name:?}"));
+        }
+        if name == super::sign::DEB_EMBEDDED_SIG_MEMBER {
+            if sig_slice.is_some() {
+                return Err("duplicate embedded signature member in deb".to_string());
+            }
+            if next != deb_bytes.len() {
+                return Err("unexpected trailing data after embedded deb signature".to_string());
+            }
+            sig_slice = Some((cursor, &deb_bytes[data_start..data_end]));
+        } else {
+            if sig_slice.is_some() {
+                return Err("unexpected ar member after embedded deb signature".to_string());
+            }
+            member_names.push(name);
+        }
+        cursor = next;
+    }
+    if member_names.as_slice() != ["debian-binary", "control.tar.gz", "data.tar.gz"] {
+        return Err(format!(
+            "unexpected deb member order {member_names:?} before embedded signature"
+        ));
+    }
+    let (sig_offset, sig_bytes) =
+        sig_slice.ok_or_else(|| "deb archive is missing embedded _ceri.sig member".to_string())?;
+    super::sign::verify_artifact_signature_bytes(
+        None,
+        &deb_bytes[..sig_offset],
+        sig_bytes,
+        expected_public_key,
+    )
 }
 
 #[cfg(test)]
@@ -958,6 +1069,164 @@ mod tests {
         assert!(
             super::super::sign::verify_manifest_signature_entries(&tampered, &pub_key).is_err()
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_deb_signature_tamper_rejection(
+        deb_bytes: &[u8],
+        deb_path: &Path,
+        sig_path: &Path,
+        pub_key: &[u8; 32],
+    ) {
+        let wrong_pk = super::super::sign::ed25519_public_key(&[0x19u8; 32]);
+        assert!(verify_embedded_signature(deb_bytes, &wrong_pk).is_err());
+        assert!(
+            super::super::sign::verify_artifact_signature(deb_path, sig_path, &wrong_pk).is_err()
+        );
+
+        // flipping a byte inside the core deb stream invalidates the embedded signature
+        let mut tampered_core = deb_bytes.to_vec();
+        tampered_core[68] ^= 0x01;
+        assert!(verify_embedded_signature(&tampered_core, pub_key).is_err());
+
+        // flipping a byte inside the embedded _ceri.sig payload fails verification
+        let mut tampered_sig = deb_bytes.to_vec();
+        let last = tampered_sig.len() - 4;
+        tampered_sig[last] ^= 0x04;
+        assert!(verify_embedded_signature(&tampered_sig, pub_key).is_err());
+
+        // trailing garbage after _ceri.sig is rejected
+        let mut trailing = deb_bytes.to_vec();
+        trailing.extend_from_slice(b"EXTRA");
+        assert!(verify_embedded_signature(&trailing, pub_key).is_err());
+
+        // tampered detached .deb.sig metadata fails offline verification
+        let orig_sig = std::fs::read(sig_path).unwrap();
+        let mutated_sig = String::from_utf8(orig_sig.clone())
+            .unwrap()
+            .replace("3.1.0", "3.1.1");
+        std::fs::write(sig_path, mutated_sig).unwrap();
+        assert!(
+            super::super::sign::verify_artifact_signature(deb_path, sig_path, pub_key).is_err()
+        );
+        std::fs::write(sig_path, orig_sig).unwrap();
+        assert!(super::super::sign::verify_artifact_signature(deb_path, sig_path, pub_key).is_ok());
+    }
+
+    #[test]
+    fn deb_embedded_and_detached_signatures_are_deterministic_and_reject_tampering() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("ceri-deb-detached-{}-{nonce}", std::process::id()));
+        let app = root.join("app");
+        let out1 = root.join("out1");
+        let out2 = root.join("out2");
+        std::fs::create_dir_all(app.join("assets")).unwrap();
+        std::fs::create_dir_all(&out1).unwrap();
+        std::fs::create_dir_all(&out2).unwrap();
+
+        let project = Project {
+            manifest: root.join("Cargo.toml"),
+            target_directory: root.join("target"),
+            identifier: "dev.ceri.debdetached".into(),
+            name: "DebDetached".into(),
+            version: "3.1.0".into(),
+            description: Some("Deterministic signed deb".into()),
+            authors: vec!["Ada <ada@example.test>".into()],
+            publisher: None,
+            binary: "deb_detached".into(),
+            icons: Vec::new(),
+            resources: Vec::new(),
+            sign_command: Vec::new(),
+            mime_types: vec!["text/plain".into()],
+            categories: vec!["Utility".into()],
+        };
+        std::fs::write(app.join("deb_detached"), b"\x7fELF_DEB_DETACHED").unwrap();
+        std::fs::write(app.join("assets/info.txt"), b"deterministic-deb").unwrap();
+
+        let seed = [0x61u8; 32];
+        let pub_key = super::super::sign::ed25519_public_key(&seed);
+        let mtime = 1_700_000_000u64;
+        super::super::sign::sign_app_manifest(
+            &app,
+            &project.identifier,
+            &project.version,
+            &project.binary,
+            &seed,
+        )
+        .expect("sign deb manifest");
+
+        let deb1 = write_with_mtime_and_seed(&project, &app, &out1, mtime, Some(&seed))
+            .expect("write signed deb 1");
+        let deb2 = write_with_mtime_and_seed(&project, &app, &out2, mtime, Some(&seed))
+            .expect("write signed deb 2");
+        let bytes1 = std::fs::read(&deb1).unwrap();
+        let bytes2 = std::fs::read(&deb2).unwrap();
+        assert_eq!(
+            bytes1, bytes2,
+            "signed deb with embedded .sig must be reproducible"
+        );
+
+        let (sig1_path, env1) = super::super::sign::sign_artifact_detached(
+            &deb1,
+            &project.identifier,
+            &project.version,
+            Some(mtime),
+            &seed,
+        )
+        .expect("write detached deb sig 1");
+        let (sig2_path, env2) = super::super::sign::sign_artifact_detached(
+            &deb2,
+            &project.identifier,
+            &project.version,
+            Some(mtime),
+            &seed,
+        )
+        .expect("write detached deb sig 2");
+        assert_eq!(env1, env2);
+        assert_eq!(
+            std::fs::read(&sig1_path).unwrap(),
+            std::fs::read(&sig2_path).unwrap(),
+            "detached deb .sig must be byte-exact reproducible"
+        );
+
+        let embedded =
+            verify_embedded_signature(&bytes1, &pub_key).expect("embedded deb _ceri.sig verifies");
+        assert_eq!(embedded.envelope.source_date_epoch, Some(mtime));
+        assert_eq!(embedded.envelope.identifier, project.identifier);
+        assert_eq!(embedded.envelope.app_version, project.version);
+
+        let detached = super::super::sign::verify_artifact_signature(&deb1, &sig1_path, &pub_key)
+            .expect("detached deb .sig verifies");
+        assert_eq!(detached.envelope.size, bytes1.len() as u64);
+
+        // unsigned deb must fail embedded signature check
+        let out_unsigned = root.join("unsigned");
+        std::fs::create_dir_all(&out_unsigned).unwrap();
+        let unsigned_deb = write_with_mtime(&project, &app, &out_unsigned, mtime).unwrap();
+        assert!(
+            verify_embedded_signature(&std::fs::read(&unsigned_deb).unwrap(), &pub_key).is_err()
+        );
+
+        // confirm dpkg-deb accepts the extra _ceri.sig member cleanly when installed
+        if let Ok(output) = std::process::Command::new("dpkg-deb")
+            .args(["--info"])
+            .arg(&deb1)
+            .output()
+        {
+            assert!(
+                output.status.success(),
+                "dpkg-deb --info rejected signed deb: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        assert_deb_signature_tamper_rejection(&bytes1, &deb1, &sig1_path, &pub_key);
 
         let _ = std::fs::remove_dir_all(&root);
     }

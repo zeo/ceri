@@ -709,7 +709,7 @@ pub enum GpuCompareFunction {
     Always,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct GpuDepthStencilState {
     pub format: GpuTextureFormat,
     pub depth_write_enabled: bool,
@@ -1656,13 +1656,13 @@ impl GpuComputePipeline {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum GpuPrimitiveTopology {
     #[default]
     TriangleList,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum GpuBlendState {
     #[default]
     Replace,
@@ -1710,6 +1710,14 @@ impl GpuRenderPipeline {
     pub const fn id(self) -> u64 {
         self.0
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GpuPipelineCacheStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub entries: usize,
+    pub invalidations: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -2364,6 +2372,7 @@ mod wgsl {
     pub(super) const MAX_UAV_SLOTS: u32 = 8;
     pub(super) const MAX_CB_SLOTS: u32 = 14;
     pub(super) const MAX_SRV_SLOTS: u32 = 16;
+    pub(super) const MAX_SAMPLER_SLOTS: u32 = 16;
     const MAX_STRUCT_FIELDS: usize = 64;
     const MAX_WGSL_LOOP_STEPS: usize = 1_000_000;
     const MAX_WORKGROUP_STORAGE_BYTES: usize = 16 * 1024;
@@ -2383,6 +2392,8 @@ mod wgsl {
         UVec2,
         Vec3,
         Vec4,
+        #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+        AtomicCompareResult,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2405,10 +2416,12 @@ mod wgsl {
     pub(super) enum BindingKind {
         StorageRead(ScalarType),
         StorageReadWrite(ScalarType),
+        StorageAtomicU32,
         UniformVec4(ScalarType),
         UniformStruct(StructDef),
         Texture2dF32,
         StorageTexture2dRgba8Write,
+        Sampler,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2416,6 +2429,55 @@ mod wgsl {
         pub(super) name: String,
         pub(super) elem: ScalarType,
         pub(super) len: u32,
+        pub(super) atomic: bool,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum AtomicOp {
+        Store,
+        Add,
+        Sub,
+        Min,
+        Max,
+        And,
+        Or,
+        Xor,
+        Exchange,
+        CompareExchangeWeak,
+    }
+
+    impl AtomicOp {
+        fn parse(name: &str) -> Option<Self> {
+            Some(match name {
+                "atomicStore" => Self::Store,
+                "atomicAdd" => Self::Add,
+                "atomicSub" => Self::Sub,
+                "atomicMin" => Self::Min,
+                "atomicMax" => Self::Max,
+                "atomicAnd" => Self::And,
+                "atomicOr" => Self::Or,
+                "atomicXor" => Self::Xor,
+                "atomicExchange" => Self::Exchange,
+                "atomicCompareExchangeWeak" => Self::CompareExchangeWeak,
+                _ => return None,
+            })
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq)]
+    pub(super) struct AtomicTarget {
+        pub(super) base: String,
+        pub(super) index: Option<Box<Expr>>,
+    }
+
+    #[derive(Clone, Debug, PartialEq)]
+    pub(super) struct AtomicStmt {
+        pub(super) op: AtomicOp,
+        pub(super) target: AtomicTarget,
+        pub(super) arg0: Expr,
+        pub(super) arg1: Option<Expr>,
+        pub(super) bind_let: Option<String>,
+        pub(super) assign_var: Option<String>,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2543,12 +2605,22 @@ mod wgsl {
             index: Box<Expr>,
         },
         ArrayLength(String),
-        TextureDimensions(String),
+        TextureDimensions {
+            texture: String,
+            level: Option<Box<Expr>>,
+        },
         TextureLoad {
             texture: String,
             coords: Box<Expr>,
             level: Box<Expr>,
         },
+        TextureSampleLevel {
+            texture: String,
+            sampler: String,
+            coords: Box<Expr>,
+            level: Box<Expr>,
+        },
+        AtomicLoad(AtomicTarget),
         Cast {
             ty: ScalarType,
             expr: Box<Expr>,
@@ -2616,7 +2688,9 @@ mod wgsl {
         },
         StoreIndex(Box<StoreIndexStmt>),
         TextureStore(Box<TextureStoreStmt>),
+        Atomic(Box<AtomicStmt>),
         WorkgroupBarrier,
+        StorageBarrier,
         If(Box<IfStmt>),
         While(Box<WhileStmt>),
         For(Box<ForStmt>),
@@ -2646,6 +2720,9 @@ mod wgsl {
             fragment_entry: String,
             color: [f32; 4],
             uniform_binding: Option<(u32, u32)>,
+            pos_param: Option<String>,
+            bindings: Vec<BindingDecl>,
+            stmts: Vec<Stmt>,
         },
     }
 
@@ -2947,6 +3024,8 @@ mod wgsl {
         entry: String,
         color: [f32; 4],
         uniform_color_binding: Option<(u32, u32)>,
+        pos_param: Option<String>,
+        stmts: Vec<Stmt>,
     }
 
     struct Parser {
@@ -2983,6 +3062,21 @@ mod wgsl {
             match self.next() {
                 Some(tok) if &tok == expected => Ok(()),
                 other => Err(format!("wgsl expected {expected:?}, got {other:?}")),
+            }
+        }
+
+        fn expect_rangle(&mut self) -> Result<(), String> {
+            match self.peek() {
+                Some(Token::RAngle) => {
+                    self.next();
+                    Ok(())
+                }
+                Some(Token::Shr) => {
+                    // split `>>` in nested template types like array<atomic<u32>>
+                    self.tokens[self.pos] = Token::RAngle;
+                    Ok(())
+                }
+                other => Err(format!("wgsl expected RAngle, got {other:?}")),
             }
         }
 
@@ -3119,16 +3213,38 @@ mod wgsl {
                 self.expect(&Token::Colon)?;
                 if space == "workgroup" {
                     let container = self.expect_ident()?;
-                    if container != "array" {
+                    let (elem, len, atomic) = if container == "array" {
+                        self.expect(&Token::LAngle)?;
+                        let (elem, atomic) = if matches!(self.peek(), Some(Token::Ident(s)) if s == "atomic")
+                        {
+                            self.next();
+                            self.expect(&Token::LAngle)?;
+                            let inner = self.parse_scalar()?;
+                            self.expect(&Token::RAngle)?;
+                            if inner != ScalarType::U32 {
+                                return Err("wgsl atomic supports u32 only".to_string());
+                            }
+                            (ScalarType::U32, true)
+                        } else {
+                            (self.parse_scalar()?, false)
+                        };
+                        self.expect(&Token::Comma)?;
+                        let len = self.expect_u32()?;
+                        self.expect(&Token::RAngle)?;
+                        (elem, len, atomic)
+                    } else if container == "atomic" {
+                        self.expect(&Token::LAngle)?;
+                        let inner = self.parse_scalar()?;
+                        self.expect(&Token::RAngle)?;
+                        if inner != ScalarType::U32 {
+                            return Err("wgsl atomic supports u32 only".to_string());
+                        }
+                        (ScalarType::U32, 1, true)
+                    } else {
                         return Err(format!(
                             "unsupported wgsl var<workgroup> container '{container}'"
                         ));
-                    }
-                    self.expect(&Token::LAngle)?;
-                    let elem = self.parse_scalar()?;
-                    self.expect(&Token::Comma)?;
-                    let len = self.expect_u32()?;
-                    self.expect(&Token::RAngle)?;
+                    };
                     self.expect(&Token::Semi)?;
                     if len == 0 {
                         return Err(format!("wgsl workgroup array '{name}' length must be >= 1"));
@@ -3148,7 +3264,12 @@ mod wgsl {
                             "wgsl workgroup storage {used_bytes} bytes exceeds {MAX_WORKGROUP_STORAGE_BYTES} byte limit"
                         ));
                     }
-                    workgroup_vars.push(WorkgroupVar { name, elem, len });
+                    workgroup_vars.push(WorkgroupVar {
+                        name,
+                        elem,
+                        len,
+                        atomic,
+                    });
                     return Ok(());
                 }
                 let g = group.ok_or("wgsl binding missing @group")?;
@@ -3162,12 +3283,39 @@ mod wgsl {
                 let container = self.expect_ident()?;
                 let kind = if matches!(self.peek(), Some(Token::LAngle)) {
                     self.next();
-                    let elem = self.parse_scalar()?;
-                    self.expect(&Token::RAngle)?;
-                    match (space.as_str(), container.as_str(), read_write) {
-                        ("storage", "array", false) => BindingKind::StorageRead(elem),
-                        ("storage", "array", true) => BindingKind::StorageReadWrite(elem),
-                        ("uniform", "vec4", _) => BindingKind::UniformVec4(elem),
+                    let is_atomic_elem =
+                        matches!(self.peek(), Some(Token::Ident(s)) if s == "atomic");
+                    let elem = if is_atomic_elem {
+                        self.next();
+                        self.expect(&Token::LAngle)?;
+                        let inner = self.parse_scalar()?;
+                        self.expect_rangle()?;
+                        if inner != ScalarType::U32 {
+                            return Err("wgsl atomic supports u32 only".to_string());
+                        }
+                        ScalarType::U32
+                    } else {
+                        self.parse_scalar()?
+                    };
+                    self.expect_rangle()?;
+                    match (
+                        space.as_str(),
+                        container.as_str(),
+                        read_write,
+                        is_atomic_elem,
+                    ) {
+                        ("storage", "array", true, true) => BindingKind::StorageAtomicU32,
+                        ("storage", "atomic", true, false) if elem == ScalarType::U32 => {
+                            BindingKind::StorageAtomicU32
+                        }
+                        ("storage", "array" | "atomic", false, true)
+                        | ("storage", "atomic", false, false) => {
+                            return Err("wgsl atomic storage binding requires read_write access"
+                                .to_string());
+                        }
+                        ("storage", "array", false, false) => BindingKind::StorageRead(elem),
+                        ("storage", "array", true, false) => BindingKind::StorageReadWrite(elem),
+                        ("uniform", "vec4", _, false) => BindingKind::UniformVec4(elem),
                         _ => {
                             return Err(format!(
                                 "unsupported wgsl binding var<{space}> : {container}"
@@ -3188,7 +3336,9 @@ mod wgsl {
                 };
                 self.expect(&Token::Semi)?;
                 match &kind {
-                    BindingKind::StorageReadWrite(_) if b >= MAX_UAV_SLOTS => {
+                    BindingKind::StorageReadWrite(_) | BindingKind::StorageAtomicU32
+                        if b >= MAX_UAV_SLOTS =>
+                    {
                         return Err(format!(
                             "wgsl read_write storage binding {b} exceeds limit {MAX_UAV_SLOTS}"
                         ));
@@ -3211,7 +3361,7 @@ mod wgsl {
                 return Ok(());
             }
 
-            // handle-space texture bindings: `var name: texture_2d<f32>;` / `texture_storage_2d<rgba8unorm, write>;`
+            // handle-space texture and sampler bindings
             let g = group.ok_or("wgsl texture binding missing @group")?;
             let b = binding.ok_or("wgsl texture binding missing @binding")?;
             if g >= 4 {
@@ -3252,6 +3402,14 @@ mod wgsl {
                         ));
                     }
                     BindingKind::StorageTexture2dRgba8Write
+                }
+                "sampler" => {
+                    if b >= MAX_SAMPLER_SLOTS {
+                        return Err(format!(
+                            "wgsl sampler binding {b} exceeds limit {MAX_SAMPLER_SLOTS}"
+                        ));
+                    }
+                    BindingKind::Sampler
                 }
                 other => {
                     return Err(format!("unsupported wgsl handle binding type '{other}'"));
@@ -3333,8 +3491,41 @@ mod wgsl {
             bindings: &[BindingDecl],
         ) -> Result<ParsedFragmentFn, String> {
             let entry = self.expect_ident()?;
+            let mut pos_param = None;
             if matches!(self.peek(), Some(Token::LParen)) {
-                self.skip_balanced(Token::LParen, Token::RParen)?;
+                self.next();
+                while !matches!(self.peek(), Some(Token::RParen) | None) {
+                    let mut is_pos = false;
+                    while matches!(self.peek(), Some(Token::At)) {
+                        self.next();
+                        let attr = self.expect_ident()?;
+                        if attr == "builtin" && matches!(self.peek(), Some(Token::LParen)) {
+                            self.next();
+                            if self.expect_ident()? == "position" {
+                                is_pos = true;
+                            }
+                            self.expect(&Token::RParen)?;
+                        } else if matches!(self.peek(), Some(Token::LParen)) {
+                            self.skip_balanced(Token::LParen, Token::RParen)?;
+                        }
+                    }
+                    if matches!(self.peek(), Some(Token::RParen)) {
+                        break;
+                    }
+                    let param = self.expect_ident()?;
+                    self.expect(&Token::Colon)?;
+                    let _ty = self.expect_ident()?;
+                    if matches!(self.peek(), Some(Token::LAngle)) {
+                        self.skip_balanced(Token::LAngle, Token::RAngle)?;
+                    }
+                    if is_pos {
+                        pos_param = Some(param);
+                    }
+                    if matches!(self.peek(), Some(Token::Comma)) {
+                        self.next();
+                    }
+                }
+                self.expect(&Token::RParen)?;
             }
             while !matches!(self.peek(), Some(Token::LBrace) | None) {
                 self.next();
@@ -3342,6 +3533,7 @@ mod wgsl {
             self.expect(&Token::LBrace)?;
             let mut color = [1.0f32, 1.0, 1.0, 1.0];
             let mut uniform_color_binding = None;
+            let mut stmts = Vec::new();
             while !matches!(self.peek(), Some(Token::RBrace) | None) {
                 if matches!(self.peek(), Some(Token::Ident(s)) if s == "return") {
                     self.next();
@@ -3370,7 +3562,7 @@ mod wgsl {
                         self.next();
                     }
                 } else {
-                    self.next();
+                    stmts.push(self.parse_stmt()?);
                 }
             }
             self.expect(&Token::RBrace)?;
@@ -3378,6 +3570,8 @@ mod wgsl {
                 entry,
                 color,
                 uniform_color_binding,
+                pos_param,
+                stmts,
             })
         }
 
@@ -3390,6 +3584,8 @@ mod wgsl {
             let mut fragment_entry: Option<String> = None;
             let mut solid_color: Option<[f32; 4]> = None;
             let mut uniform_color_binding: Option<(u32, u32)> = None;
+            let mut frag_pos_param: Option<String> = None;
+            let mut frag_stmts: Vec<Stmt> = Vec::new();
 
             while self.peek().is_some() {
                 let mut group = None;
@@ -3476,6 +3672,8 @@ mod wgsl {
                         if parsed.uniform_color_binding.is_some() {
                             uniform_color_binding = parsed.uniform_color_binding;
                         }
+                        frag_pos_param = parsed.pos_param;
+                        frag_stmts = parsed.stmts;
                     }
                     other => {
                         return Err(format!("unsupported top-level wgsl declaration '{other}'"));
@@ -3492,6 +3690,9 @@ mod wgsl {
                     fragment_entry: fs,
                     color: solid_color.unwrap_or([1.0, 1.0, 1.0, 1.0]),
                     uniform_binding: uniform_color_binding,
+                    pos_param: frag_pos_param,
+                    bindings,
+                    stmts: frag_stmts,
                 });
             }
             Err(
@@ -3530,6 +3731,58 @@ mod wgsl {
         }
 
         #[cfg_attr(debug_assertions, inline(never))]
+        fn parse_atomic_target(&mut self) -> Result<AtomicTarget, String> {
+            if matches!(self.peek(), Some(Token::Amp)) {
+                self.next();
+            }
+            let base = self.expect_ident()?;
+            let index = if matches!(self.peek(), Some(Token::LBracket)) {
+                self.next();
+                let idx = self.parse_expr()?;
+                self.expect(&Token::RBracket)?;
+                Some(Box::new(idx))
+            } else {
+                None
+            };
+            Ok(AtomicTarget { base, index })
+        }
+
+        #[cfg_attr(debug_assertions, inline(never))]
+        fn parse_atomic_stmt(
+            &mut self,
+            op: AtomicOp,
+            bind_let: Option<String>,
+            assign_var: Option<String>,
+            expect_semi: bool,
+        ) -> Result<Stmt, String> {
+            self.expect(&Token::LParen)?;
+            let target = self.parse_atomic_target()?;
+            self.expect(&Token::Comma)?;
+            let arg0 = self.parse_expr()?;
+            let arg1 = if op == AtomicOp::CompareExchangeWeak {
+                self.expect(&Token::Comma)?;
+                Some(self.parse_expr()?)
+            } else {
+                None
+            };
+            self.expect(&Token::RParen)?;
+            if expect_semi {
+                self.expect(&Token::Semi)?;
+            }
+            if op == AtomicOp::Store && (bind_let.is_some() || assign_var.is_some()) {
+                return Err("wgsl atomicStore does not return a value".to_string());
+            }
+            Ok(Stmt::Atomic(Box::new(AtomicStmt {
+                op,
+                target,
+                arg0,
+                arg1,
+                bind_let,
+                assign_var,
+            })))
+        }
+
+        #[cfg_attr(debug_assertions, inline(never))]
         fn parse_let_stmt(&mut self, expect_semi: bool) -> Result<Stmt, String> {
             self.next();
             let name = self.expect_ident()?;
@@ -3540,6 +3793,13 @@ mod wgsl {
                 None
             };
             self.expect(&Token::Eq)?;
+            if let Some(Token::Ident(fn_name)) = self.peek().cloned()
+                && let Some(op) = AtomicOp::parse(&fn_name)
+                && matches!(self.tokens.get(self.pos + 1), Some(Token::LParen))
+            {
+                self.next();
+                return self.parse_atomic_stmt(op, Some(name), None, expect_semi);
+            }
             let value = self.parse_expr()?;
             if expect_semi {
                 self.expect(&Token::Semi)?;
@@ -3708,6 +3968,14 @@ mod wgsl {
                     rhs: Box::new(Expr::U32(1)),
                 },
                 other => {
+                    if matches!(other, Some(Token::Eq))
+                        && let Some(Token::Ident(fn_name)) = self.peek().cloned()
+                        && let Some(op) = AtomicOp::parse(&fn_name)
+                        && matches!(self.tokens.get(self.pos + 1), Some(Token::LParen))
+                    {
+                        self.next();
+                        return self.parse_atomic_stmt(op, None, Some(name), expect_semi);
+                    }
                     let rhs = self.parse_expr()?;
                     match other {
                         Some(Token::Eq) => rhs,
@@ -3770,6 +4038,18 @@ mod wgsl {
                     self.expect(&Token::RParen)?;
                     self.expect(&Token::Semi)?;
                     Ok(Stmt::WorkgroupBarrier)
+                }
+                Some(Token::Ident(ref kw)) if kw == "storageBarrier" => {
+                    self.next();
+                    self.expect(&Token::LParen)?;
+                    self.expect(&Token::RParen)?;
+                    self.expect(&Token::Semi)?;
+                    Ok(Stmt::StorageBarrier)
+                }
+                Some(Token::Ident(ref kw)) if AtomicOp::parse(kw).is_some() => {
+                    let op = AtomicOp::parse(kw).unwrap();
+                    self.next();
+                    self.parse_atomic_stmt(op, None, None, true)
                 }
                 Some(Token::Ident(ref kw)) if kw == "textureStore" => {
                     self.next();
@@ -4027,12 +4307,17 @@ mod wgsl {
                     {
                         self.next();
                         let target = self.expect_ident()?;
-                        if matches!(self.peek(), Some(Token::Comma)) {
+                        let level = if matches!(self.peek(), Some(Token::Comma)) {
                             self.next();
-                            let _ = self.parse_expr()?;
-                        }
+                            Some(Box::new(self.parse_expr()?))
+                        } else {
+                            None
+                        };
                         self.expect(&Token::RParen)?;
-                        Expr::TextureDimensions(target)
+                        Expr::TextureDimensions {
+                            texture: target,
+                            level,
+                        }
                     } else if name == "textureLoad" && matches!(self.peek(), Some(Token::LParen)) {
                         self.next();
                         let texture = self.expect_ident()?;
@@ -4050,6 +4335,29 @@ mod wgsl {
                             coords: Box::new(coords),
                             level: Box::new(level),
                         }
+                    } else if name == "textureSampleLevel"
+                        && matches!(self.peek(), Some(Token::LParen))
+                    {
+                        self.next();
+                        let texture = self.expect_ident()?;
+                        self.expect(&Token::Comma)?;
+                        let sampler = self.expect_ident()?;
+                        self.expect(&Token::Comma)?;
+                        let coords = self.parse_expr()?;
+                        self.expect(&Token::Comma)?;
+                        let level = self.parse_expr()?;
+                        self.expect(&Token::RParen)?;
+                        Expr::TextureSampleLevel {
+                            texture,
+                            sampler,
+                            coords: Box::new(coords),
+                            level: Box::new(level),
+                        }
+                    } else if name == "atomicLoad" && matches!(self.peek(), Some(Token::LParen)) {
+                        self.next();
+                        let target = self.parse_atomic_target()?;
+                        self.expect(&Token::RParen)?;
+                        Expr::AtomicLoad(target)
                     } else if (name == "u32" || name == "f32" || name == "i32")
                         && matches!(self.peek(), Some(Token::LParen))
                     {
@@ -4147,6 +4455,7 @@ mod wgsl {
     pub(super) fn lower_compute_to_hlsl(kernel: &ComputeKernel) -> Result<String, String> {
         use std::fmt::Write;
         let mut out = String::new();
+        out.push_str("struct _w_atomic_cas_u32 { uint old_value; bool exchanged; };\n");
         let mut emitted_structs: Vec<&str> = Vec::new();
         for decl in &kernel.bindings {
             if let BindingKind::UniformStruct(def) = &decl.kind
@@ -4194,7 +4503,7 @@ mod wgsl {
                         decl.binding
                     );
                 }
-                BindingKind::StorageReadWrite(_) => {
+                BindingKind::StorageReadWrite(_) | BindingKind::StorageAtomicU32 => {
                     if decl.binding >= MAX_UAV_SLOTS {
                         return Err(format!(
                             "storage read_write binding {} exceeds d3d11 uav slot limit {MAX_UAV_SLOTS}",
@@ -4274,6 +4583,15 @@ mod wgsl {
                         decl.binding
                     );
                 }
+                BindingKind::Sampler => {
+                    if decl.binding >= MAX_SAMPLER_SLOTS {
+                        return Err(format!(
+                            "sampler binding {} exceeds d3d11 sampler slot limit {MAX_SAMPLER_SLOTS}",
+                            decl.binding
+                        ));
+                    }
+                    let _ = writeln!(out, "SamplerState {ident} : register(s{});", decl.binding);
+                }
             }
         }
         let mut sig_params: Vec<String> = Vec::new();
@@ -4285,6 +4603,8 @@ mod wgsl {
         }
         if let Some(p) = &kernel.lidx_param {
             sig_params.push(format!("uint {} : SV_GroupIndex", hlsl_ident(p)));
+        } else if !kernel.workgroup_vars.is_empty() {
+            sig_params.push("uint _wg_lidx : SV_GroupIndex".to_string());
         }
         if let Some(p) = &kernel.wid_param {
             sig_params.push(format!("uint3 {} : SV_GroupID", hlsl_ident(p)));
@@ -4300,10 +4620,38 @@ mod wgsl {
             kernel.entry_point,
             sig_params.join(", ")
         );
+        if !kernel.workgroup_vars.is_empty() {
+            let lidx_ident = kernel
+                .lidx_param
+                .as_deref()
+                .map(hlsl_ident)
+                .unwrap_or_else(|| "_wg_lidx".to_string());
+            let wg_threads = kernel.workgroup_size[0]
+                .saturating_mul(kernel.workgroup_size[1])
+                .saturating_mul(kernel.workgroup_size[2])
+                .max(1);
+            // zero-initialize groupshared storage to match wgsl var<workgroup> semantics and fxc analysis
+            for wvar in &kernel.workgroup_vars {
+                let ident = hlsl_ident(&wvar.name);
+                let zero = if wvar.elem == ScalarType::F32 {
+                    "0.0f"
+                } else {
+                    "0u"
+                };
+                let _ = writeln!(
+                    out,
+                    "    for (uint _zi = {lidx_ident}; _zi < {}u; _zi += {wg_threads}u) {{ {ident}[_zi] = {zero}; }}",
+                    wvar.len
+                );
+            }
+            out.push_str("    GroupMemoryBarrierWithGroupSync();\n");
+        }
         for decl in &kernel.bindings {
             let ident = hlsl_ident(&decl.name);
             match decl.kind {
-                BindingKind::StorageRead(_) | BindingKind::StorageReadWrite(_) => {
+                BindingKind::StorageRead(_)
+                | BindingKind::StorageReadWrite(_)
+                | BindingKind::StorageAtomicU32 => {
                     let _ = writeln!(
                         out,
                         "    uint _len_{}; {ident}.GetDimensions(_len_{}); _len_{} /= 4u;",
@@ -4336,6 +4684,85 @@ mod wgsl {
     }
 
     #[cfg(target_os = "windows")]
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub(super) fn lower_fragment_to_hlsl(
+        color: [f32; 4],
+        uniform_binding: Option<(u32, u32)>,
+        pos_param: Option<&str>,
+        bindings: &[BindingDecl],
+        stmts: &[Stmt],
+    ) -> Result<(String, Vec<(u32, u32)>), String> {
+        use std::fmt::Write;
+        let mut out = String::new();
+        out.push_str("struct _w_atomic_cas_u32 { uint old_value; bool exchanged; };\n");
+        let mut uav_bindings: Vec<(u32, u32)> = Vec::new();
+        let mut next_uav_slot = 1u32;
+        for decl in bindings {
+            if matches!(
+                decl.kind,
+                BindingKind::StorageAtomicU32 | BindingKind::StorageReadWrite(_)
+            ) {
+                // d3d11 pixel shader uavs share output slots with rtv0 so uavs start at u1
+                if next_uav_slot >= MAX_UAV_SLOTS {
+                    return Err(format!(
+                        "fragment shader uav count exceeds d3d11 limit {}",
+                        MAX_UAV_SLOTS - 1
+                    ));
+                }
+                let _ = writeln!(
+                    out,
+                    "RWByteAddressBuffer {} : register(u{next_uav_slot});",
+                    hlsl_ident(&decl.name)
+                );
+                uav_bindings.push((decl.group, decl.binding));
+                next_uav_slot += 1;
+            }
+        }
+        if let Some((_, bind)) = uniform_binding {
+            if bind >= MAX_CB_SLOTS {
+                return Err(format!(
+                    "render uniform binding {bind} exceeds d3d11 cb slot limit {MAX_CB_SLOTS}"
+                ));
+            }
+            let _ = writeln!(out, "cbuffer _u : register(b{bind}) {{ float4 u_color; }};");
+        }
+        out.push_str("struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\n");
+        out.push_str("[earlydepthstencil]\n");
+        out.push_str("float4 ps_main(VSOut i) : SV_Target0 {\n");
+        let mut locals = std::collections::HashMap::new();
+        if let Some(pos) = pos_param {
+            let _ = writeln!(out, "    float4 {} = i.pos;", hlsl_ident(pos));
+            locals.insert(pos.to_string(), LocalType::Vec4);
+        }
+        for decl in bindings {
+            if matches!(
+                decl.kind,
+                BindingKind::StorageAtomicU32 | BindingKind::StorageReadWrite(_)
+            ) {
+                let ident = hlsl_ident(&decl.name);
+                let _ = writeln!(
+                    out,
+                    "    uint _len_{}; {ident}.GetDimensions(_len_{}); _len_{} /= 4u;",
+                    decl.name, decl.name, decl.name
+                );
+            }
+        }
+        for stmt in stmts {
+            emit_stmt(stmt, bindings, &[], &mut locals, &mut out, 1)?;
+        }
+        if uniform_binding.is_some() {
+            out.push_str("    return u_color;\n}\n");
+        } else {
+            let _ = writeln!(
+                out,
+                "    return float4({:.7}f, {:.7}f, {:.7}f, {:.7}f);\n}}",
+                color[0], color[1], color[2], color[3]
+            );
+        }
+        Ok((out, uav_bindings))
+    }
+
+    #[cfg(target_os = "windows")]
     fn binding_scalar(bindings: &[BindingDecl], name: &str) -> Option<ScalarType> {
         bindings
             .iter()
@@ -4344,9 +4771,11 @@ mod wgsl {
                 BindingKind::StorageRead(t)
                 | BindingKind::StorageReadWrite(t)
                 | BindingKind::UniformVec4(t) => Some(*t),
+                BindingKind::StorageAtomicU32 => Some(ScalarType::U32),
                 BindingKind::UniformStruct(_)
                 | BindingKind::Texture2dF32
-                | BindingKind::StorageTexture2dRgba8Write => None,
+                | BindingKind::StorageTexture2dRgba8Write
+                | BindingKind::Sampler => None,
             })
     }
 
@@ -4380,9 +4809,9 @@ mod wgsl {
     ) -> LocalType {
         match expr {
             Expr::F32(_) => LocalType::F32,
-            Expr::U32(_) | Expr::ArrayLength(_) => LocalType::U32,
-            Expr::TextureDimensions(_) => LocalType::UVec2,
-            Expr::TextureLoad { .. } => LocalType::Vec4,
+            Expr::U32(_) | Expr::ArrayLength(_) | Expr::AtomicLoad(_) => LocalType::U32,
+            Expr::TextureDimensions { .. } => LocalType::UVec2,
+            Expr::TextureLoad { .. } | Expr::TextureSampleLevel { .. } => LocalType::Vec4,
             Expr::Bool(_) => LocalType::Bool,
             Expr::Ident(n) => locals.get(n).copied().unwrap_or(LocalType::U32),
             Expr::Field { base, field } => {
@@ -4398,6 +4827,13 @@ mod wgsl {
                         return match local_ty {
                             LocalType::Vec2 | LocalType::Vec3 | LocalType::Vec4 => LocalType::F32,
                             LocalType::UVec2 => LocalType::U32,
+                            LocalType::AtomicCompareResult => {
+                                if field == "exchanged" {
+                                    LocalType::Bool
+                                } else {
+                                    LocalType::U32
+                                }
+                            }
                             other => *other,
                         };
                     }
@@ -4405,6 +4841,13 @@ mod wgsl {
                 } else {
                     match infer_expr_type(base, bindings, workgroup_vars, locals) {
                         LocalType::UVec2 => LocalType::U32,
+                        LocalType::AtomicCompareResult => {
+                            if field == "exchanged" {
+                                LocalType::Bool
+                            } else {
+                                LocalType::U32
+                            }
+                        }
                         _ => LocalType::F32,
                     }
                 }
@@ -4493,6 +4936,7 @@ mod wgsl {
             LocalType::UVec2 => "uint2",
             LocalType::Vec3 => "float3",
             LocalType::Vec4 => "float4",
+            LocalType::AtomicCompareResult => "_w_atomic_cas_u32",
         }
     }
 
@@ -4528,7 +4972,15 @@ mod wgsl {
                 other => format!("({}).{field}", emit_expr(other, bindings, workgroup_vars)?),
             },
             Expr::ArrayLength(name) => format!("_len_{name}"),
-            Expr::TextureDimensions(name) => format!("_dim_{name}"),
+            Expr::TextureDimensions { texture, level } => match level {
+                None => format!("_dim_{texture}"),
+                Some(lvl) => {
+                    let l = emit_expr(lvl, bindings, workgroup_vars)?;
+                    format!(
+                        "uint2(max(1u, _dim_{texture}.x >> (uint)({l})), max(1u, _dim_{texture}.y >> (uint)({l})))"
+                    )
+                }
+            },
             Expr::TextureLoad {
                 texture,
                 coords,
@@ -4538,6 +4990,35 @@ mod wgsl {
                 let l = emit_expr(level, bindings, workgroup_vars)?;
                 let ident = hlsl_ident(texture);
                 format!("{ident}.Load(int3((int)(({c}).x), (int)(({c}).y), (int)({l})))")
+            }
+            Expr::TextureSampleLevel {
+                texture,
+                sampler,
+                coords,
+                level,
+            } => {
+                let c = emit_expr(coords, bindings, workgroup_vars)?;
+                let l = emit_expr(level, bindings, workgroup_vars)?;
+                let tex_id = hlsl_ident(texture);
+                let samp_id = hlsl_ident(sampler);
+                format!(
+                    "{tex_id}.SampleLevel({samp_id}, float2((float)(({c}).x), (float)(({c}).y)), (float)({l}))"
+                )
+            }
+            Expr::AtomicLoad(target) => {
+                let idx = match &target.index {
+                    Some(e) => emit_expr(e, bindings, workgroup_vars)?,
+                    None => "0u".to_string(),
+                };
+                let ident = hlsl_ident(&target.base);
+                if let Some(wv) = workgroup_var(workgroup_vars, &target.base) {
+                    format!(
+                        "(((uint)({idx}) < {}u) ? {ident}[(uint)({idx})] : 0u)",
+                        wv.len
+                    )
+                } else {
+                    format!("{ident}.Load((uint)({idx}) * 4u)")
+                }
             }
             Expr::Index { array, index } => {
                 let idx = emit_expr(index, bindings, workgroup_vars)?;
@@ -4663,6 +5144,120 @@ mod wgsl {
     }
 
     #[cfg(target_os = "windows")]
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn emit_atomic_stmt(
+        astmt: &AtomicStmt,
+        bindings: &[BindingDecl],
+        workgroup_vars: &[WorkgroupVar],
+        locals: &mut std::collections::HashMap<String, LocalType>,
+        out: &mut String,
+        indent: usize,
+    ) -> Result<(), String> {
+        use std::fmt::Write;
+        let pad = "    ".repeat(indent);
+        let idx = match &astmt.target.index {
+            Some(e) => emit_expr(e, bindings, workgroup_vars)?,
+            None => "0u".to_string(),
+        };
+        let a0 = emit_expr(&astmt.arg0, bindings, workgroup_vars)?;
+        let a1 = match &astmt.arg1 {
+            Some(e) => Some(emit_expr(e, bindings, workgroup_vars)?),
+            None => None,
+        };
+        let ident = hlsl_ident(&astmt.target.base);
+        let wg_len = workgroup_var(workgroup_vars, &astmt.target.base).map(|w| w.len);
+        if wg_len.is_none()
+            && !bindings.iter().any(|b| {
+                b.name == astmt.target.base
+                    && matches!(
+                        b.kind,
+                        BindingKind::StorageAtomicU32
+                            | BindingKind::StorageReadWrite(ScalarType::U32)
+                    )
+            })
+        {
+            return Err(format!(
+                "wgsl atomic target '{}' must be an atomic storage or workgroup variable",
+                astmt.target.base
+            ));
+        }
+        let result_ty = if astmt.op == AtomicOp::CompareExchangeWeak {
+            LocalType::AtomicCompareResult
+        } else {
+            LocalType::U32
+        };
+        if let Some(name) = &astmt.bind_let {
+            locals.insert(name.clone(), result_ty);
+            let hlsl_ty = hlsl_type_name(result_ty);
+            let _ = writeln!(out, "{pad}{hlsl_ty} {};", hlsl_ident(name));
+        }
+        let target_lhs = astmt
+            .bind_let
+            .as_deref()
+            .or(astmt.assign_var.as_deref())
+            .map(hlsl_ident);
+        let _ = writeln!(out, "{pad}{{");
+        let ip = "    ".repeat(indent + 1);
+        let _ = writeln!(out, "{ip}uint _a_idx = (uint)({idx});");
+        let _ = writeln!(out, "{ip}uint _a_v0 = (uint)({a0});");
+        let _ = writeln!(out, "{ip}uint _a_old = 0u;");
+        if astmt.op == AtomicOp::CompareExchangeWeak {
+            let v1 = a1.as_deref().unwrap_or("0u");
+            let _ = writeln!(out, "{ip}uint _a_v1 = (uint)({v1});");
+            if let Some(len) = wg_len {
+                let _ = writeln!(
+                    out,
+                    "{ip}if (_a_idx < {len}u) {{ InterlockedCompareExchange({ident}[_a_idx], _a_v0, _a_v1, _a_old); }}"
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "{ip}{ident}.InterlockedCompareExchange(_a_idx * 4u, _a_v0, _a_v1, _a_old);"
+                );
+            }
+            if let Some(lhs) = target_lhs {
+                let _ = writeln!(out, "{ip}{lhs}.old_value = _a_old;");
+                let _ = writeln!(out, "{ip}{lhs}.exchanged = (_a_old == _a_v0);");
+            }
+        } else {
+            let (fn_name, rhs_arg) = match astmt.op {
+                AtomicOp::Store | AtomicOp::Exchange => ("InterlockedExchange", "_a_v0"),
+                AtomicOp::Add => ("InterlockedAdd", "_a_v0"),
+                AtomicOp::Sub => ("InterlockedAdd", "(0u - _a_v0)"),
+                AtomicOp::Min => ("InterlockedMin", "_a_v0"),
+                AtomicOp::Max => ("InterlockedMax", "_a_v0"),
+                AtomicOp::And => ("InterlockedAnd", "_a_v0"),
+                AtomicOp::Or => ("InterlockedOr", "_a_v0"),
+                AtomicOp::Xor => ("InterlockedXor", "_a_v0"),
+                AtomicOp::CompareExchangeWeak => unreachable!(),
+            };
+            if let Some(len) = wg_len {
+                if astmt.op == AtomicOp::Store {
+                    let _ = writeln!(
+                        out,
+                        "{ip}if (_a_idx < {len}u) {{ {ident}[_a_idx] = _a_v0; }}"
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "{ip}if (_a_idx < {len}u) {{ {fn_name}({ident}[_a_idx], {rhs_arg}, _a_old); }}"
+                    );
+                }
+            } else {
+                let _ = writeln!(
+                    out,
+                    "{ip}{ident}.{fn_name}(_a_idx * 4u, {rhs_arg}, _a_old);"
+                );
+            }
+            if let Some(lhs) = target_lhs {
+                let _ = writeln!(out, "{ip}{lhs} = _a_old;");
+            }
+        }
+        let _ = writeln!(out, "{pad}}}");
+        Ok(())
+    }
+
+    #[cfg(target_os = "windows")]
     fn emit_stmt(
         stmt: &Stmt,
         bindings: &[BindingDecl],
@@ -4725,8 +5320,14 @@ mod wgsl {
                     "{pad}{ident}[uint2((uint)(({c}).x), (uint)(({c}).y))] = ({val});"
                 );
             }
+            Stmt::Atomic(astmt) => {
+                emit_atomic_stmt(astmt, bindings, workgroup_vars, locals, out, indent)?;
+            }
             Stmt::WorkgroupBarrier => {
                 let _ = writeln!(out, "{pad}GroupMemoryBarrierWithGroupSync();");
+            }
+            Stmt::StorageBarrier => {
+                let _ = writeln!(out, "{pad}AllMemoryBarrierWithGroupSync();");
             }
             Stmt::If(if_stmt) => {
                 let c = emit_expr(&if_stmt.cond, bindings, workgroup_vars)?;
@@ -4835,6 +5436,7 @@ mod wgsl {
         UVec2([u32; 2]),
         Vec3([f32; 3]),
         Vec4([f32; 4]),
+        AtomicCas { old_value: u32, exchanged: bool },
     }
 
     impl Value {
@@ -4847,6 +5449,7 @@ mod wgsl {
                 Self::UVec2(v) => v[0],
                 Self::Vec3(v) => v[0] as u32,
                 Self::Vec4(v) => v[0] as u32,
+                Self::AtomicCas { old_value, .. } => old_value,
             }
         }
 
@@ -4859,6 +5462,7 @@ mod wgsl {
                 Self::UVec2(v) => v[0] as f32,
                 Self::Vec3(v) => v[0],
                 Self::Vec4(v) => v[0],
+                Self::AtomicCas { old_value, .. } => old_value as f32,
             }
         }
 
@@ -4871,6 +5475,7 @@ mod wgsl {
                 Self::UVec2(v) => v[0] != 0,
                 Self::Vec3(v) => v[0] != 0.0,
                 Self::Vec4(v) => v[0] != 0.0,
+                Self::AtomicCas { exchanged, .. } => exchanged,
             }
         }
 
@@ -4879,6 +5484,14 @@ mod wgsl {
                 Self::UVec2(v) => Ok(v),
                 Self::Vec2(v) => Ok([v[0] as u32, v[1] as u32]),
                 _ => Err("expected vec2 texture coordinates in wgsl".to_string()),
+            }
+        }
+
+        fn as_vec2(self) -> Result<[f32; 2], String> {
+            match self {
+                Self::Vec2(v) => Ok(v),
+                Self::UVec2(v) => Ok([v[0] as f32, v[1] as f32]),
+                _ => Err("expected vec2<f32> uv coordinates in wgsl".to_string()),
             }
         }
 
@@ -5002,9 +5615,18 @@ mod wgsl {
     pub(super) struct BoundTextureSlice<'a> {
         pub(super) width: u32,
         pub(super) height: u32,
+        pub(super) mip_level_count: u32,
         pub(super) format: super::GpuTextureFormat,
         pub(super) writable: bool,
-        pub(super) pixels: &'a mut [u8],
+        pub(super) subresources: &'a mut [Vec<u8>],
+    }
+
+    impl BoundTextureSlice<'_> {
+        fn mip_dims(&self, mip: u32) -> (u32, u32) {
+            let w = self.width.checked_shr(mip).unwrap_or(0).max(1);
+            let h = self.height.checked_shr(mip).unwrap_or(0).max(1);
+            (w, h)
+        }
     }
 
     struct InvocationIds {
@@ -5048,6 +5670,7 @@ mod wgsl {
         wid: [u32; 3],
         buffers: &mut std::collections::HashMap<String, BoundBufferSlice<'_>>,
         textures: &mut std::collections::HashMap<String, BoundTextureSlice<'_>>,
+        samplers: &std::collections::HashMap<String, super::GpuSamplerDescriptor>,
     ) -> Result<(), String> {
         let [wx, wy, wz] = kernel.workgroup_size;
         let inv_count = (wx as usize)
@@ -5088,7 +5711,7 @@ mod wgsl {
             let mut barriers = 0usize;
             let mut dones = 0usize;
             for inv in &mut states {
-                match step_invocation(kernel, inv, buffers, textures, &mut wg_mem)? {
+                match step_invocation(kernel, inv, buffers, textures, samplers, &mut wg_mem)? {
                     StepStop::Barrier => barriers += 1,
                     StepStop::Done => dones += 1,
                 }
@@ -5104,12 +5727,185 @@ mod wgsl {
         }
     }
 
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub(super) fn eval_fragment_stmts(
+        pos_param: Option<&str>,
+        pos: [f32; 4],
+        bindings: &[BindingDecl],
+        stmts: &[Stmt],
+        buffers: &mut std::collections::HashMap<String, BoundBufferSlice<'_>>,
+    ) -> Result<(), String> {
+        let kernel = ComputeKernel {
+            entry_point: String::new(),
+            workgroup_size: [1, 1, 1],
+            gid_param: None,
+            lid_param: None,
+            lidx_param: None,
+            wid_param: None,
+            workgroup_vars: Vec::new(),
+            bindings: bindings.to_vec(),
+            body: Vec::new(),
+        };
+        let mut locals = std::collections::HashMap::new();
+        if let Some(name) = pos_param {
+            locals.insert(name.to_string(), Value::Vec4(pos));
+        }
+        let mut inv = InvState {
+            ids: InvocationIds {
+                gid: [0, 0, 0],
+                lid: [0, 0, 0],
+                lidx: 0,
+                wid: [0, 0, 0],
+            },
+            locals,
+            frames: vec![ExecFrame::Block { stmts, pc: 0 }],
+            steps: 0,
+        };
+        let mut textures = std::collections::HashMap::new();
+        let samplers = std::collections::HashMap::new();
+        let mut wg_mem = std::collections::HashMap::new();
+        match step_invocation(
+            &kernel,
+            &mut inv,
+            buffers,
+            &mut textures,
+            &samplers,
+            &mut wg_mem,
+        )? {
+            StepStop::Done => Ok(()),
+            StepStop::Barrier => Err("barriers are not valid in fragment shaders".to_string()),
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn exec_atomic_stmt(
+        astmt: &AtomicStmt,
+        kernel: &ComputeKernel,
+        inv: &mut InvState<'_>,
+        buffers: &mut std::collections::HashMap<String, BoundBufferSlice<'_>>,
+        textures: &std::collections::HashMap<String, BoundTextureSlice<'_>>,
+        samplers: &std::collections::HashMap<String, super::GpuSamplerDescriptor>,
+        wg_mem: &mut WorkgroupMem,
+    ) -> Result<(), String> {
+        let idx = match &astmt.target.index {
+            Some(e) => eval_expr(
+                e,
+                kernel,
+                &inv.ids,
+                buffers,
+                textures,
+                samplers,
+                wg_mem,
+                &inv.locals,
+            )?
+            .as_u32() as usize,
+            None => 0usize,
+        };
+        let v0 = eval_expr(
+            &astmt.arg0,
+            kernel,
+            &inv.ids,
+            buffers,
+            textures,
+            samplers,
+            wg_mem,
+            &inv.locals,
+        )?
+        .as_u32();
+        let v1 = match &astmt.arg1 {
+            Some(e) => eval_expr(
+                e,
+                kernel,
+                &inv.ids,
+                buffers,
+                textures,
+                samplers,
+                wg_mem,
+                &inv.locals,
+            )?
+            .as_u32(),
+            None => 0u32,
+        };
+        let apply = |old: u32| -> (u32, Value) {
+            match astmt.op {
+                AtomicOp::Store | AtomicOp::Exchange => (v0, Value::U32(old)),
+                AtomicOp::Add => (old.wrapping_add(v0), Value::U32(old)),
+                AtomicOp::Sub => (old.wrapping_sub(v0), Value::U32(old)),
+                AtomicOp::Min => (old.min(v0), Value::U32(old)),
+                AtomicOp::Max => (old.max(v0), Value::U32(old)),
+                AtomicOp::And => (old & v0, Value::U32(old)),
+                AtomicOp::Or => (old | v0, Value::U32(old)),
+                AtomicOp::Xor => (old ^ v0, Value::U32(old)),
+                AtomicOp::CompareExchangeWeak => {
+                    let exchanged = old == v0;
+                    let next = if exchanged { v1 } else { old };
+                    (
+                        next,
+                        Value::AtomicCas {
+                            old_value: old,
+                            exchanged,
+                        },
+                    )
+                }
+            }
+        };
+        let result = if let Some((_, words)) = wg_mem.get_mut(&astmt.target.base) {
+            if let Some(slot) = words.get_mut(idx) {
+                let (next, res) = apply(*slot);
+                *slot = next;
+                res
+            } else if astmt.op == AtomicOp::CompareExchangeWeak {
+                Value::AtomicCas {
+                    old_value: 0,
+                    exchanged: v0 == 0,
+                }
+            } else {
+                Value::U32(0)
+            }
+        } else {
+            let buf = buffers
+                .get_mut(&astmt.target.base)
+                .ok_or_else(|| format!("unknown wgsl atomic target '{}'", astmt.target.base))?;
+            if !matches!(
+                buf.kind,
+                BindingKind::StorageAtomicU32 | BindingKind::StorageReadWrite(ScalarType::U32)
+            ) {
+                return Err(format!(
+                    "wgsl buffer '{}' is not an atomic u32 read_write buffer",
+                    astmt.target.base
+                ));
+            }
+            let in_bounds = idx
+                .checked_mul(4)
+                .and_then(|off| off.checked_add(4))
+                .is_some_and(|end| end <= buf.bytes.len());
+            if in_bounds {
+                let old = read_word(buf.bytes, idx);
+                let (next, res) = apply(old);
+                write_word(buf.bytes, idx, next);
+                res
+            } else if astmt.op == AtomicOp::CompareExchangeWeak {
+                Value::AtomicCas {
+                    old_value: 0,
+                    exchanged: v0 == 0,
+                }
+            } else {
+                Value::U32(0)
+            }
+        };
+        if let Some(name) = astmt.bind_let.as_ref().or(astmt.assign_var.as_ref()) {
+            inv.locals.insert(name.clone(), result);
+        }
+        Ok(())
+    }
+
     fn exec_simple_stmt(
         stmt: &Stmt,
         kernel: &ComputeKernel,
         inv: &mut InvState<'_>,
         buffers: &mut std::collections::HashMap<String, BoundBufferSlice<'_>>,
         textures: &mut std::collections::HashMap<String, BoundTextureSlice<'_>>,
+        samplers: &std::collections::HashMap<String, super::GpuSamplerDescriptor>,
         wg_mem: &mut WorkgroupMem,
     ) -> Result<(), String> {
         match stmt {
@@ -5120,6 +5916,7 @@ mod wgsl {
                     &inv.ids,
                     buffers,
                     textures,
+                    samplers,
                     wg_mem,
                     &inv.locals,
                 )?;
@@ -5140,6 +5937,7 @@ mod wgsl {
                     &inv.ids,
                     buffers,
                     textures,
+                    samplers,
                     wg_mem,
                     &inv.locals,
                 )?;
@@ -5153,6 +5951,7 @@ mod wgsl {
                     &inv.ids,
                     buffers,
                     textures,
+                    samplers,
                     wg_mem,
                     &inv.locals,
                 )?
@@ -5163,6 +5962,7 @@ mod wgsl {
                     &inv.ids,
                     buffers,
                     textures,
+                    samplers,
                     wg_mem,
                     &inv.locals,
                 )?;
@@ -5193,6 +5993,7 @@ mod wgsl {
                     &inv.ids,
                     buffers,
                     textures,
+                    samplers,
                     wg_mem,
                     &inv.locals,
                 )?
@@ -5203,6 +6004,7 @@ mod wgsl {
                     &inv.ids,
                     buffers,
                     textures,
+                    samplers,
                     wg_mem,
                     &inv.locals,
                 )?
@@ -5213,11 +6015,14 @@ mod wgsl {
                 if !tex.writable {
                     return Err(format!("wgsl texture '{}' is not writable", store.texture));
                 }
-                if coords[0] < tex.width && coords[1] < tex.height {
+                if coords[0] < tex.width
+                    && coords[1] < tex.height
+                    && let Some(level0) = tex.subresources.first_mut()
+                {
                     let at = ((coords[1] as usize) * (tex.width as usize) + coords[0] as usize) * 4;
-                    if at + 4 <= tex.pixels.len() {
+                    if at + 4 <= level0.len() {
                         let q = |c: f32| (c.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                        tex.pixels[at..at + 4].copy_from_slice(&[
+                        level0[at..at + 4].copy_from_slice(&[
                             q(rgba[0]),
                             q(rgba[1]),
                             q(rgba[2]),
@@ -5226,6 +6031,9 @@ mod wgsl {
                     }
                 }
                 Ok(())
+            }
+            Stmt::Atomic(astmt) => {
+                exec_atomic_stmt(astmt, kernel, inv, buffers, textures, samplers, wg_mem)
             }
             _ => Err("unexpected compound statement in wgsl simple context".to_string()),
         }
@@ -5237,6 +6045,7 @@ mod wgsl {
         inv: &mut InvState<'a>,
         buffers: &mut std::collections::HashMap<String, BoundBufferSlice<'_>>,
         textures: &mut std::collections::HashMap<String, BoundTextureSlice<'_>>,
+        samplers: &std::collections::HashMap<String, super::GpuSamplerDescriptor>,
         wg_mem: &mut WorkgroupMem,
     ) -> Result<StepStop, String> {
         loop {
@@ -5255,10 +6064,15 @@ mod wgsl {
                         Stmt::Let { .. }
                         | Stmt::AssignVar { .. }
                         | Stmt::StoreIndex(_)
-                        | Stmt::TextureStore(_) => {
-                            exec_simple_stmt(stmt, kernel, inv, buffers, textures, wg_mem)?;
+                        | Stmt::TextureStore(_)
+                        | Stmt::Atomic(_) => {
+                            exec_simple_stmt(
+                                stmt, kernel, inv, buffers, textures, samplers, wg_mem,
+                            )?;
                         }
-                        Stmt::WorkgroupBarrier => return Ok(StepStop::Barrier),
+                        Stmt::WorkgroupBarrier | Stmt::StorageBarrier => {
+                            return Ok(StepStop::Barrier);
+                        }
                         Stmt::If(if_stmt) => {
                             let cond = eval_expr(
                                 &if_stmt.cond,
@@ -5266,6 +6080,7 @@ mod wgsl {
                                 &inv.ids,
                                 buffers,
                                 textures,
+                                samplers,
                                 wg_mem,
                                 &inv.locals,
                             )?
@@ -5320,6 +6135,7 @@ mod wgsl {
                         &inv.ids,
                         buffers,
                         textures,
+                        samplers,
                         wg_mem,
                         &inv.locals,
                     )?
@@ -5344,7 +6160,9 @@ mod wgsl {
                         ForPhase::Init => {
                             *phase = ForPhase::Cond;
                             if let Some(init) = &stmt.init {
-                                exec_simple_stmt(init, kernel, inv, buffers, textures, wg_mem)?;
+                                exec_simple_stmt(
+                                    init, kernel, inv, buffers, textures, samplers, wg_mem,
+                                )?;
                             }
                         }
                         ForPhase::Cond => {
@@ -5355,6 +6173,7 @@ mod wgsl {
                                     &inv.ids,
                                     buffers,
                                     textures,
+                                    samplers,
                                     wg_mem,
                                     &inv.locals,
                                 )?
@@ -5378,7 +6197,9 @@ mod wgsl {
                         ForPhase::Update => {
                             *phase = ForPhase::Cond;
                             if let Some(update) = &stmt.update {
-                                exec_simple_stmt(update, kernel, inv, buffers, textures, wg_mem)?;
+                                exec_simple_stmt(
+                                    update, kernel, inv, buffers, textures, samplers, wg_mem,
+                                )?;
                             }
                         }
                     }
@@ -5409,6 +6230,19 @@ mod wgsl {
     }
 
     fn vec_lane(v: Value, field: &str) -> Result<Value, String> {
+        if let Value::AtomicCas {
+            old_value,
+            exchanged,
+        } = v
+        {
+            return match field {
+                "old_value" => Ok(Value::U32(old_value)),
+                "exchanged" => Ok(Value::Bool(exchanged)),
+                _ => Err(format!(
+                    "unsupported wgsl atomic compare-exchange field '.{field}'"
+                )),
+            };
+        }
         let idx = match field {
             "x" | "r" => 0usize,
             "y" | "g" => 1,
@@ -5560,12 +6394,90 @@ mod wgsl {
         }
     }
 
+    fn sample_bound_texture_level(
+        tex: &BoundTextureSlice<'_>,
+        mip: u32,
+        sampler: &super::GpuSamplerDescriptor,
+        u: f32,
+        v: f32,
+    ) -> [f32; 4] {
+        let clamped_mip = mip.min(tex.mip_level_count.saturating_sub(1));
+        let Some(data) = tex.subresources.get(clamped_mip as usize) else {
+            return [0.0; 4];
+        };
+        let (w, h) = tex.mip_dims(clamped_mip);
+        let bpp = tex.format.bytes_per_pixel() as usize;
+        let wrap = |i: i32, dim: u32, mode: super::GpuAddressMode| -> u32 {
+            let d = dim as i32;
+            if d <= 1 {
+                return 0;
+            }
+            match mode {
+                super::GpuAddressMode::ClampToEdge => i.clamp(0, d - 1) as u32,
+                super::GpuAddressMode::Repeat => i.rem_euclid(d) as u32,
+                super::GpuAddressMode::MirrorRepeat => {
+                    let period = d * 2;
+                    let m = i.rem_euclid(period);
+                    if m < d {
+                        m as u32
+                    } else {
+                        (period - 1 - m) as u32
+                    }
+                }
+            }
+        };
+        let fetch = |x: u32, y: u32| -> [f32; 4] {
+            let at = (y as usize * w as usize + x as usize) * bpp;
+            if at + bpp <= data.len() {
+                super::decode_pixel_slice(tex.format, &data[at..at + bpp])
+            } else {
+                [0.0; 4]
+            }
+        };
+        let linear = sampler.mag_filter == super::GpuFilterMode::Linear
+            || sampler.min_filter == super::GpuFilterMode::Linear;
+        if !linear {
+            let fx = (u * w as f32).floor() as i32;
+            let fy = (v * h as f32).floor() as i32;
+            return fetch(
+                wrap(fx, w, sampler.address_mode_u),
+                wrap(fy, h, sampler.address_mode_v),
+            );
+        }
+        let fx = u * w as f32 - 0.5;
+        let fy = v * h as f32 - 0.5;
+        let x0i = fx.floor() as i32;
+        let y0i = fy.floor() as i32;
+        let tx = fx - x0i as f32;
+        let ty = fy - y0i as f32;
+        let x0 = wrap(x0i, w, sampler.address_mode_u);
+        let x1 = wrap(x0i + 1, w, sampler.address_mode_u);
+        let y0 = wrap(y0i, h, sampler.address_mode_v);
+        let y1 = wrap(y0i + 1, h, sampler.address_mode_v);
+        let c00 = fetch(x0, y0);
+        let c10 = fetch(x1, y0);
+        let c01 = fetch(x0, y1);
+        let c11 = fetch(x1, y1);
+        let w00 = (1.0 - tx) * (1.0 - ty);
+        let w10 = tx * (1.0 - ty);
+        let w01 = (1.0 - tx) * ty;
+        let w11 = tx * ty;
+        [
+            c00[0] * w00 + c10[0] * w10 + c01[0] * w01 + c11[0] * w11,
+            c00[1] * w00 + c10[1] * w10 + c01[1] * w01 + c11[1] * w11,
+            c00[2] * w00 + c10[2] * w10 + c01[2] * w01 + c11[2] * w11,
+            c00[3] * w00 + c10[3] * w10 + c01[3] * w01 + c11[3] * w11,
+        ]
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn eval_expr(
         expr: &Expr,
         kernel: &ComputeKernel,
         ids: &InvocationIds,
         buffers: &std::collections::HashMap<String, BoundBufferSlice<'_>>,
         textures: &std::collections::HashMap<String, BoundTextureSlice<'_>>,
+        samplers: &std::collections::HashMap<String, super::GpuSamplerDescriptor>,
         wg_mem: &WorkgroupMem,
         locals: &std::collections::HashMap<String, Value>,
     ) -> Result<Value, String> {
@@ -5640,7 +6552,9 @@ mod wgsl {
                         };
                     }
                 }
-                let v = eval_expr(base, kernel, ids, buffers, textures, wg_mem, locals)?;
+                let v = eval_expr(
+                    base, kernel, ids, buffers, textures, samplers, wg_mem, locals,
+                )?;
                 vec_lane(v, field)?
             }
             Expr::ArrayLength(name) => {
@@ -5650,38 +6564,104 @@ mod wgsl {
                     .ok_or_else(|| format!("unknown wgsl buffer '{name}'"))?;
                 Value::U32(len)
             }
-            Expr::TextureDimensions(name) => {
+            Expr::TextureDimensions { texture, level } => {
+                let lvl = match level {
+                    Some(l) => {
+                        eval_expr(l, kernel, ids, buffers, textures, samplers, wg_mem, locals)?
+                            .as_u32()
+                    }
+                    None => 0,
+                };
                 let tex = textures
-                    .get(name)
-                    .ok_or_else(|| format!("unknown wgsl texture '{name}'"))?;
-                Value::UVec2([tex.width, tex.height])
+                    .get(texture)
+                    .ok_or_else(|| format!("unknown wgsl texture '{texture}'"))?;
+                let (mw, mh) = tex.mip_dims(lvl);
+                Value::UVec2([mw, mh])
             }
             Expr::TextureLoad {
                 texture,
                 coords,
                 level,
             } => {
-                let c = eval_expr(coords, kernel, ids, buffers, textures, wg_mem, locals)?
-                    .as_uvec2()?;
-                let lvl =
-                    eval_expr(level, kernel, ids, buffers, textures, wg_mem, locals)?.as_u32();
+                let c = eval_expr(
+                    coords, kernel, ids, buffers, textures, samplers, wg_mem, locals,
+                )?
+                .as_uvec2()?;
+                let lvl = eval_expr(
+                    level, kernel, ids, buffers, textures, samplers, wg_mem, locals,
+                )?
+                .as_u32();
                 let tex = textures
                     .get(texture)
                     .ok_or_else(|| format!("unknown wgsl texture '{texture}'"))?;
-                if lvl != 0 || c[0] >= tex.width || c[1] >= tex.height {
+                if lvl >= tex.mip_level_count {
                     return Ok(Value::Vec4([0.0, 0.0, 0.0, 0.0]));
                 }
+                let (mw, mh) = tex.mip_dims(lvl);
+                if c[0] >= mw || c[1] >= mh {
+                    return Ok(Value::Vec4([0.0, 0.0, 0.0, 0.0]));
+                }
+                let Some(sub) = tex.subresources.get(lvl as usize) else {
+                    return Ok(Value::Vec4([0.0, 0.0, 0.0, 0.0]));
+                };
                 let bpp = tex.format.bytes_per_pixel() as usize;
-                let at = ((c[1] as usize) * (tex.width as usize) + c[0] as usize) * bpp;
-                if at + bpp > tex.pixels.len() {
+                let at = ((c[1] as usize) * (mw as usize) + c[0] as usize) * bpp;
+                if at + bpp > sub.len() {
                     return Ok(Value::Vec4([0.0, 0.0, 0.0, 0.0]));
                 }
-                let rgba = super::decode_pixel_slice(tex.format, &tex.pixels[at..at + bpp]);
+                let rgba = super::decode_pixel_slice(tex.format, &sub[at..at + bpp]);
                 Value::Vec4(rgba)
             }
+            Expr::TextureSampleLevel {
+                texture,
+                sampler,
+                coords,
+                level,
+            } => {
+                let uv = eval_expr(
+                    coords, kernel, ids, buffers, textures, samplers, wg_mem, locals,
+                )?
+                .as_vec2()?;
+                let lvl_f = eval_expr(
+                    level, kernel, ids, buffers, textures, samplers, wg_mem, locals,
+                )?
+                .as_f32();
+                let tex = textures
+                    .get(texture)
+                    .ok_or_else(|| format!("unknown wgsl texture '{texture}'"))?;
+                let samp = samplers
+                    .get(sampler)
+                    .ok_or_else(|| format!("unknown wgsl sampler '{sampler}'"))?;
+                let max_mip = tex.mip_level_count.saturating_sub(1);
+                let mip = if lvl_f.is_finite() {
+                    (lvl_f.max(0.0).floor() + if lvl_f.fract() >= 0.5 { 1.0 } else { 0.0 })
+                        .min(max_mip as f32) as u32
+                } else {
+                    0
+                };
+                Value::Vec4(sample_bound_texture_level(tex, mip, samp, uv[0], uv[1]))
+            }
+            Expr::AtomicLoad(target) => {
+                let idx = match &target.index {
+                    Some(e) => {
+                        eval_expr(e, kernel, ids, buffers, textures, samplers, wg_mem, locals)?
+                            .as_u32() as usize
+                    }
+                    None => 0usize,
+                };
+                if let Some((_, words)) = wg_mem.get(&target.base) {
+                    return Ok(Value::U32(words.get(idx).copied().unwrap_or(0)));
+                }
+                let buf = buffers
+                    .get(&target.base)
+                    .ok_or_else(|| format!("unknown wgsl atomic target '{}'", target.base))?;
+                Value::U32(read_word(buf.bytes, idx))
+            }
             Expr::Index { array, index } => {
-                let idx = eval_expr(index, kernel, ids, buffers, textures, wg_mem, locals)?.as_u32()
-                    as usize;
+                let idx = eval_expr(
+                    index, kernel, ids, buffers, textures, samplers, wg_mem, locals,
+                )?
+                .as_u32() as usize;
                 if let Some((elem, words)) = wg_mem.get(array) {
                     let raw = words.get(idx).copied().unwrap_or(0);
                     return Ok(match elem {
@@ -5702,7 +6682,9 @@ mod wgsl {
                 }
             }
             Expr::Cast { ty, expr } => {
-                let v = eval_expr(expr, kernel, ids, buffers, textures, wg_mem, locals)?;
+                let v = eval_expr(
+                    expr, kernel, ids, buffers, textures, samplers, wg_mem, locals,
+                )?;
                 match ty {
                     ScalarType::U32 => Value::U32(v.as_u32()),
                     ScalarType::F32 => Value::F32(v.as_f32()),
@@ -5712,13 +6694,15 @@ mod wgsl {
                 let mut vals = Vec::with_capacity(args.len());
                 for a in args {
                     vals.push(eval_expr(
-                        a, kernel, ids, buffers, textures, wg_mem, locals,
+                        a, kernel, ids, buffers, textures, samplers, wg_mem, locals,
                     )?);
                 }
                 eval_builtin(*func, &vals)?
             }
             Expr::Unary { op, expr } => {
-                let v = eval_expr(expr, kernel, ids, buffers, textures, wg_mem, locals)?;
+                let v = eval_expr(
+                    expr, kernel, ids, buffers, textures, samplers, wg_mem, locals,
+                )?;
                 match op {
                     UnaryOp::Neg => match v {
                         Value::F32(f) => Value::F32(-f),
@@ -5730,8 +6714,12 @@ mod wgsl {
                 }
             }
             Expr::Binary { op, lhs, rhs } => {
-                let l = eval_expr(lhs, kernel, ids, buffers, textures, wg_mem, locals)?;
-                let r = eval_expr(rhs, kernel, ids, buffers, textures, wg_mem, locals)?;
+                let l = eval_expr(
+                    lhs, kernel, ids, buffers, textures, samplers, wg_mem, locals,
+                )?;
+                let r = eval_expr(
+                    rhs, kernel, ids, buffers, textures, samplers, wg_mem, locals,
+                )?;
                 if l.is_vec() || r.is_vec() {
                     return match op {
                         BinaryOp::Add => Value::zip2_f32(l, r, |a, b| a + b),
@@ -5838,6 +6826,7 @@ trait GpuBackend: Send {
 
     fn create_query_set(&mut self, id: u64, desc: &GpuQuerySetDescriptor) -> Result<(), String>;
     fn destroy_query_set(&mut self, id: u64);
+    fn timestamp_period_ns(&mut self) -> Result<f64, String>;
 
     fn create_sampler(&mut self, id: u64, desc: &GpuSamplerDescriptor) -> Result<(), String>;
     fn destroy_sampler(&mut self, id: u64);
@@ -5919,10 +6908,14 @@ mod software {
         kernel: wgsl::ComputeKernel,
     }
 
+    #[derive(Clone)]
     enum SwRenderKind {
         Solid {
             color: [f32; 4],
             uniform_binding: Option<(u32, u32)>,
+            pos_param: Option<String>,
+            frag_bindings: Vec<wgsl::BindingDecl>,
+            frag_stmts: Vec<wgsl::Stmt>,
         },
         Gradient {
             top_left: [f32; 4],
@@ -5941,6 +6934,7 @@ mod software {
         },
     }
 
+    #[derive(Clone)]
     struct SwRenderPipeline {
         kind: SwRenderKind,
         blend: GpuBlendState,
@@ -6419,6 +7413,10 @@ mod software {
             self.query_sets.remove(&id);
         }
 
+        fn timestamp_period_ns(&mut self) -> Result<f64, String> {
+            Ok(1.0)
+        }
+
         fn create_sampler(&mut self, id: u64, desc: &GpuSamplerDescriptor) -> Result<(), String> {
             self.samplers.insert(id, desc.clone());
             Ok(())
@@ -6465,6 +7463,9 @@ mod software {
                     SwRenderKind::Solid {
                         color: *c,
                         uniform_binding: None,
+                        pos_param: None,
+                        frag_bindings: Vec::new(),
+                        frag_stmts: Vec::new(),
                     }
                 }
                 ShaderArtifact::RenderProgram(GpuRenderProgram::FullscreenGradient {
@@ -6521,6 +7522,9 @@ mod software {
                     fragment_entry,
                     color,
                     uniform_binding,
+                    pos_param,
+                    bindings,
+                    stmts,
                 }) => {
                     if vertex_entry != &desc.vertex_entry || fragment_entry != &desc.fragment_entry
                     {
@@ -6529,6 +7533,9 @@ mod software {
                     SwRenderKind::Solid {
                         color: *color,
                         uniform_binding: *uniform_binding,
+                        pos_param: pos_param.clone(),
+                        frag_bindings: bindings.clone(),
+                        frag_stmts: stmts.clone(),
                     }
                 }
                 _ => {
@@ -6806,13 +7813,15 @@ mod software {
                 tex_id: u64,
                 width: u32,
                 height: u32,
+                mip_level_count: u32,
                 format: GpuTextureFormat,
                 writable: bool,
-                pixels: Vec<u8>,
+                subresources: Vec<Vec<u8>>,
             }
             let mut owned_slices: Vec<(String, u64, usize, usize, wgsl::BindingKind, Vec<u8>)> =
                 Vec::new();
             let mut owned_textures: Vec<OwnedComputeTex> = Vec::new();
+            let mut owned_samplers: HashMap<String, GpuSamplerDescriptor> = HashMap::new();
             for decl in &kernel.bindings {
                 let group_id = bound
                     .iter()
@@ -6848,14 +7857,16 @@ mod software {
                                     .to_string(),
                             );
                         }
+                        let mip_count = tex.mip_level_count as usize;
                         owned_textures.push(OwnedComputeTex {
                             name: decl.name.clone(),
                             tex_id: tex_handle.id(),
                             width: tex.width,
                             height: tex.height,
+                            mip_level_count: tex.mip_level_count,
                             format: tex.format,
                             writable: false,
-                            pixels: tex.level0().to_vec(),
+                            subresources: tex.subresources[..mip_count].to_vec(),
                         });
                     }
                     wgsl::BindingKind::StorageTexture2dRgba8Write => {
@@ -6882,10 +7893,24 @@ mod software {
                             tex_id: tex_handle.id(),
                             width: tex.width,
                             height: tex.height,
+                            mip_level_count: 1,
                             format: tex.format,
                             writable: true,
-                            pixels: tex.level0().to_vec(),
+                            subresources: vec![tex.level0().to_vec()],
                         });
+                    }
+                    wgsl::BindingKind::Sampler => {
+                        let GpuBindingResource::Sampler(samp_handle) = entry.resource else {
+                            return Err(
+                                "compute sampler binding expects Sampler resource".to_string()
+                            );
+                        };
+                        let samp = self
+                            .samplers
+                            .get(&samp_handle.id())
+                            .cloned()
+                            .ok_or_else(|| format!("unknown bound sampler {}", samp_handle.id()))?;
+                        owned_samplers.insert(decl.name.clone(), samp);
                     }
                     _ => {
                         let GpuBindingResource::Buffer {
@@ -6959,9 +7984,10 @@ mod software {
                         wgsl::BoundTextureSlice {
                             width: owned.width,
                             height: owned.height,
+                            mip_level_count: owned.mip_level_count,
                             format: owned.format,
                             writable: owned.writable,
-                            pixels: owned.pixels.as_mut_slice(),
+                            subresources: owned.subresources.as_mut_slice(),
                         },
                     );
                 }
@@ -6973,14 +7999,17 @@ mod software {
                                 [wx, wy, wz],
                                 &mut map,
                                 &mut tex_map,
+                                &owned_samplers,
                             )?;
                         }
                     }
                 }
             }
             for (_, buf_id, start, end, kind, data) in owned_slices {
-                if matches!(kind, wgsl::BindingKind::StorageReadWrite(_))
-                    && let Some(buf) = self.buffers.get_mut(&buf_id)
+                if matches!(
+                    kind,
+                    wgsl::BindingKind::StorageReadWrite(_) | wgsl::BindingKind::StorageAtomicU32
+                ) && let Some(buf) = self.buffers.get_mut(&buf_id)
                 {
                     buf.data[start..end].copy_from_slice(&data);
                 }
@@ -6988,8 +8017,9 @@ mod software {
             for owned in owned_textures {
                 if owned.writable
                     && let Some(tex) = self.textures.get_mut(&owned.tex_id)
+                    && let Some(level0) = owned.subresources.first()
                 {
-                    tex.level0_mut().copy_from_slice(&owned.pixels);
+                    tex.level0_mut().copy_from_slice(level0);
                 }
             }
             Ok(())
@@ -7613,6 +8643,16 @@ mod software {
                     );
                 }
                 if let GpuDepthLoadOp::Clear(clear_z) = ds_att.depth_load_op {
+                    if !clear_z.is_finite() || !(0.0..=1.0).contains(&clear_z) {
+                        self.textures.insert(target_id, target);
+                        if let Some((r_id, rtex)) = resolve_slot {
+                            self.textures.insert(r_id, rtex);
+                        }
+                        self.textures.insert(d_id, dtex);
+                        return Err(format!(
+                            "depth clear value {clear_z} must be finite and within 0.0..=1.0"
+                        ));
+                    }
                     let q = quantize_depth(dtex.format, clear_z).to_le_bytes();
                     for px in dtex.level0_mut().as_chunks_mut::<4>().0 {
                         *px = q;
@@ -7645,8 +8685,20 @@ mod software {
                         *slot = slot.saturating_add(samples);
                     }
                 }
+                // resolve msaa color before applying color or depth store discard
                 if let Some((_, ref mut rtex)) = resolve_slot {
                     resolve_msaa_texture(&target, rtex);
+                }
+                if attachment.store_op == GpuStoreOp::Discard {
+                    target.level0_mut().fill(0);
+                }
+                if let (Some(ds_att), Some((_, dtex))) = (depth_stencil, depth_slot.as_mut())
+                    && ds_att.depth_store_op == GpuStoreOp::Discard
+                {
+                    let q = quantize_depth(dtex.format, 1.0).to_le_bytes();
+                    for px in dtex.level0_mut().as_chunks_mut::<4>().0 {
+                        *px = q;
+                    }
                 }
             }
             self.textures.insert(target_id, target);
@@ -7661,7 +8713,7 @@ mod software {
 
         #[cfg_attr(debug_assertions, inline(never))]
         fn execute_render_ops(
-            &self,
+            &mut self,
             target: &mut SwTexture,
             mut depth_tex: Option<&mut SwTexture>,
             ops: &[RenderDrawOp],
@@ -7673,6 +8725,7 @@ mod software {
                 let pipe = self
                     .render_pipelines
                     .get(&op.pipeline.id())
+                    .cloned()
                     .ok_or_else(|| format!("unknown render pipeline {}", op.pipeline.id()))?;
                 if pipe.sample_count != target.sample_count {
                     return Err(format!(
@@ -7709,6 +8762,9 @@ mod software {
                     SwRenderKind::Solid {
                         color,
                         uniform_binding,
+                        pos_param,
+                        frag_bindings,
+                        frag_stmts,
                     } => {
                         let skip = match op.draw {
                             RenderDrawKind::Indirect { buffer, offset } => {
@@ -7730,27 +8786,19 @@ mod software {
                         } else {
                             *color
                         };
-                        let x0 = (vx.max(0.0).floor() as u32).max(min_x).min(max_x);
-                        let y0 = (vy.max(0.0).floor() as u32).max(min_y).min(max_y);
-                        let x1 = ((vx + vw).ceil().max(0.0) as u32).min(max_x);
-                        let y1 = ((vy + vh).ceil().max(0.0) as u32).min(max_y);
-                        for y in y0..y1 {
-                            for x in x0..x1 {
-                                for s in 0..target.sample_count {
-                                    if test_and_write_depth_sample(
-                                        depth_tex.as_deref_mut(),
-                                        pipe.depth_stencil,
-                                        x,
-                                        y,
-                                        s,
-                                        0.0,
-                                    ) {
-                                        write_texel_sample(target, x, y, s, resolved, pipe.blend);
-                                        passed += 1;
-                                    }
-                                }
-                            }
-                        }
+                        passed = self.draw_solid_with_atomics(
+                            target,
+                            depth_tex.as_deref_mut(),
+                            op,
+                            &pipe,
+                            resolved,
+                            pos_param.as_deref(),
+                            frag_bindings,
+                            frag_stmts,
+                            bind_groups,
+                            viewport,
+                            bounds,
+                        )?;
                     }
                     SwRenderKind::Gradient {
                         top_left,
@@ -7815,7 +8863,7 @@ mod software {
                             target,
                             depth_tex.as_deref_mut(),
                             op,
-                            pipe,
+                            &pipe,
                             viewport,
                             bounds,
                             false,
@@ -7826,7 +8874,7 @@ mod software {
                             target,
                             depth_tex.as_deref_mut(),
                             op,
-                            pipe,
+                            &pipe,
                             viewport,
                             bounds,
                             true,
@@ -7840,7 +8888,7 @@ mod software {
                             target,
                             depth_tex.as_deref_mut(),
                             op,
-                            pipe,
+                            &pipe,
                             bind_groups,
                             viewport,
                             bounds,
@@ -7857,7 +8905,7 @@ mod software {
                             target,
                             depth_tex.as_deref_mut(),
                             op,
-                            pipe,
+                            &pipe,
                             bind_groups,
                             viewport,
                             bounds,
@@ -7872,6 +8920,145 @@ mod software {
                 }
             }
             Ok(())
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        #[cfg_attr(debug_assertions, inline(never))]
+        fn draw_solid_with_atomics(
+            &mut self,
+            target: &mut SwTexture,
+            mut depth_tex: Option<&mut SwTexture>,
+            op: &RenderDrawOp,
+            pipe: &SwRenderPipeline,
+            resolved: [f32; 4],
+            pos_param: Option<&str>,
+            frag_bindings: &[wgsl::BindingDecl],
+            frag_stmts: &[wgsl::Stmt],
+            bind_groups: &HashMap<u64, Vec<GpuBindGroupEntry>>,
+            viewport: [f32; 4],
+            bounds: [u32; 4],
+        ) -> Result<u64, String> {
+            let [vx, vy, vw, vh] = viewport;
+            let [min_x, min_y, max_x, max_y] = bounds;
+            let mut frag_slices: Vec<(String, u64, usize, usize, wgsl::BindingKind, Vec<u8>)> =
+                Vec::new();
+            if !frag_stmts.is_empty() {
+                for decl in frag_bindings {
+                    if !matches!(
+                        decl.kind,
+                        wgsl::BindingKind::StorageAtomicU32
+                            | wgsl::BindingKind::StorageReadWrite(_)
+                    ) {
+                        continue;
+                    }
+                    let group_id = op
+                        .bind_groups
+                        .iter()
+                        .find(|(g, _)| *g == decl.group)
+                        .map(|(_, id)| id.id())
+                        .ok_or_else(|| format!("missing fragment bind group {}", decl.group))?;
+                    let entries = bind_groups
+                        .get(&group_id)
+                        .ok_or_else(|| format!("unknown fragment bind group {group_id}"))?;
+                    let entry = entries
+                        .iter()
+                        .find(|e| e.binding == decl.binding)
+                        .ok_or_else(|| {
+                            format!(
+                                "missing fragment binding {} in group {}",
+                                decl.binding, decl.group
+                            )
+                        })?;
+                    let GpuBindingResource::Buffer {
+                        buffer,
+                        offset,
+                        size,
+                    } = entry.resource
+                    else {
+                        return Err("fragment storage binding expects buffer resource".to_string());
+                    };
+                    let buf = self.buffers.get(&buffer.id()).ok_or_else(|| {
+                        format!("unknown fragment storage buffer {}", buffer.id())
+                    })?;
+                    let start = usize::try_from(offset)
+                        .map_err(|_| "fragment buffer binding offset overflow".to_string())?;
+                    if start > buf.data.len() {
+                        return Err(
+                            "fragment buffer binding offset exceeds buffer size".to_string()
+                        );
+                    }
+                    let len = match size {
+                        Some(s) => usize::try_from(s)
+                            .map_err(|_| "fragment buffer binding size overflow".to_string())?,
+                        None => buf.data.len() - start,
+                    };
+                    let end = start
+                        .checked_add(len)
+                        .filter(|&e| e <= buf.data.len())
+                        .ok_or_else(|| {
+                            "fragment buffer binding range exceeds buffer size".to_string()
+                        })?;
+                    frag_slices.push((
+                        decl.name.clone(),
+                        buffer.id(),
+                        start,
+                        end,
+                        decl.kind.clone(),
+                        buf.data[start..end].to_vec(),
+                    ));
+                }
+            }
+            let x0 = (vx.max(0.0).floor() as u32).max(min_x).min(max_x);
+            let y0 = (vy.max(0.0).floor() as u32).max(min_y).min(max_y);
+            let x1 = ((vx + vw).ceil().max(0.0) as u32).min(max_x);
+            let y1 = ((vy + vh).ceil().max(0.0) as u32).min(max_y);
+            let mut passed = 0u64;
+            {
+                let mut frag_map: HashMap<String, wgsl::BoundBufferSlice<'_>> = HashMap::new();
+                for (name, _, _, _, kind, slice) in &mut frag_slices {
+                    frag_map.insert(
+                        name.clone(),
+                        wgsl::BoundBufferSlice {
+                            bytes: slice.as_mut_slice(),
+                            kind: kind.clone(),
+                        },
+                    );
+                }
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        let mut pixel_passed = false;
+                        for s in 0..target.sample_count {
+                            if test_and_write_depth_sample(
+                                depth_tex.as_deref_mut(),
+                                pipe.depth_stencil,
+                                x,
+                                y,
+                                s,
+                                0.0,
+                            ) {
+                                write_texel_sample(target, x, y, s, resolved, pipe.blend);
+                                passed += 1;
+                                pixel_passed = true;
+                            }
+                        }
+                        if pixel_passed && !frag_stmts.is_empty() {
+                            wgsl::eval_fragment_stmts(
+                                pos_param,
+                                [x as f32 + 0.5, y as f32 + 0.5, 0.0, 1.0],
+                                frag_bindings,
+                                frag_stmts,
+                                &mut frag_map,
+                            )?;
+                        }
+                    }
+                }
+            }
+            for (_, buf_id, start, end, _, data) in frag_slices {
+                if let Some(buf) = self.buffers.get_mut(&buf_id) {
+                    buf.data[start..end].copy_from_slice(&data);
+                }
+            }
+            Ok(passed)
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -8693,6 +9880,7 @@ mod d3d11 {
         depth_format: Option<GpuTextureFormat>,
         sample_count: u32,
         uniform_binding: Option<(u32, u32)>,
+        ps_uav_bindings: Vec<(u32, u32)>,
         uses_texture: bool,
         expected_texture_dim: Option<GpuTextureViewDimension>,
     }
@@ -8711,6 +9899,7 @@ mod d3d11 {
         render_pipelines: HashMap<u64, D3dRenderPipeline>,
         clock_origin: std::time::Instant,
         last_timestamp_ns: u64,
+        cached_timestamp_period_ns: Option<f64>,
     }
 
     // safety: gpu device serializes all backend access behind a single mutex
@@ -8776,6 +9965,7 @@ mod d3d11 {
                 render_pipelines: HashMap::new(),
                 clock_origin: std::time::Instant::now(),
                 last_timestamp_ns: 0,
+                cached_timestamp_period_ns: None,
             })
         }
 
@@ -8852,8 +10042,18 @@ mod d3d11 {
             let null_srvs: [Option<ID3D11ShaderResourceView>; MAX_SRV_SLOTS] = Default::default();
             let null_cbs: [Option<ID3D11Buffer>; MAX_CB_SLOTS] = Default::default();
             let null_samps: [Option<ID3D11SamplerState>; MAX_SAMPLER_SLOTS] = Default::default();
-            // safety: detaches render targets, depth-stencil, index buffer, and all shader slots
+            let null_uavs: [Option<ID3D11UnorderedAccessView>; MAX_UAV_SLOTS - 1] =
+                Default::default();
+            // safety: detaches render targets, ps uavs, depth-stencil, index buffer, and shader slots
             unsafe {
+                self.context.OMSetRenderTargetsAndUnorderedAccessViews(
+                    Some(&[None]),
+                    None,
+                    1,
+                    (MAX_UAV_SLOTS - 1) as u32,
+                    Some(null_uavs.as_ptr()),
+                    None,
+                );
                 self.context.OMSetRenderTargets(None, None);
                 self.context.OMSetDepthStencilState(None, 0);
                 self.context.PSSetShaderResources(0, Some(&null_srvs));
@@ -9846,6 +11046,32 @@ mod d3d11 {
             self.query_sets.remove(&id);
         }
 
+        #[cfg_attr(debug_assertions, inline(never))]
+        fn timestamp_period_ns(&mut self) -> Result<f64, String> {
+            if let Some(period) = self.cached_timestamp_period_ns {
+                return Ok(period);
+            }
+            let disjoint = self.create_d3d_query(D3D11_QUERY_TIMESTAMP_DISJOINT)?;
+            let ts = self.create_d3d_query(D3D11_QUERY_TIMESTAMP)?;
+            // safety: runs a bracketed disjoint query to calibrate hardware timestamp frequency
+            unsafe {
+                self.context.Begin(&disjoint);
+                self.context.End(&ts);
+                self.context.End(&disjoint);
+                self.context.Flush();
+            }
+            let disj: D3D11_QUERY_DATA_TIMESTAMP_DISJOINT = self.poll_query_data(&disjoint)?;
+            let _ticks: u64 = self.poll_query_data(&ts)?;
+            let period = if !disj.Disjoint.as_bool() && disj.Frequency > 0 {
+                let p = 1_000_000_000.0 / (disj.Frequency as f64);
+                if p.is_finite() && p > 0.0 { p } else { 1.0 }
+            } else {
+                1.0
+            };
+            self.cached_timestamp_period_ns = Some(period);
+            Ok(period)
+        }
+
         #[cfg(feature = "windowed")]
         #[cfg_attr(debug_assertions, inline(never))]
         fn export_shared_texture(
@@ -10054,6 +11280,7 @@ struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
 float4 ps_main(VSOut i) : SV_Target0 { return src_tex.Sample(src_samp, i.uv); }
 "#;
 
+            let mut ps_uav_bindings: Vec<(u32, u32)> = Vec::new();
             let (vs_bc, ps_bc, vertex_stride, uniform_binding, uses_texture, expected_texture_dim) =
                 match artifact {
                     ShaderArtifact::RenderProgram(GpuRenderProgram::FullscreenSolid(c)) => {
@@ -10161,13 +11388,26 @@ float4 ps_main(VSOut i) : SV_Target0 { return src_tex.Sample(src_samp, i.uv); }
                         fragment_entry,
                         color,
                         uniform_binding,
+                        pos_param,
+                        bindings,
+                        stmts,
                     }) => {
                         if vertex_entry != &desc.vertex_entry
                             || fragment_entry != &desc.fragment_entry
                         {
                             return Err("render entry point mismatch in wgsl module".to_string());
                         }
-                        let ps_src = if let Some((_, bind)) = uniform_binding {
+                        let ps_src = if !stmts.is_empty() {
+                            let (src, uavs) = wgsl::lower_fragment_to_hlsl(
+                                *color,
+                                *uniform_binding,
+                                pos_param.as_deref(),
+                                bindings,
+                                stmts,
+                            )?;
+                            ps_uav_bindings = uavs;
+                            src
+                        } else if let Some((_, bind)) = uniform_binding {
                             if *bind >= wgsl::MAX_CB_SLOTS {
                                 return Err(format!(
                                     "render uniform binding {bind} exceeds d3d11 cb slot limit {}",
@@ -10270,6 +11510,7 @@ float4 ps_main(VSOut i) : SV_Target0 { return src_tex.Sample(src_samp, i.uv); }
                     depth_format: desc.depth_stencil.map(|ds| ds.format),
                     sample_count: desc.sample_count,
                     uniform_binding,
+                    ps_uav_bindings,
                     uses_texture,
                     expected_texture_dim,
                 },
@@ -11114,6 +12355,7 @@ float4 ps_main(VSOut i) : SV_Target0 { return src_tex.Sample(src_samp, i.uv); }
             let mut uavs: Vec<(u32, Option<ID3D11UnorderedAccessView>)> = Vec::new();
             let mut srvs: Vec<(u32, Option<ID3D11ShaderResourceView>)> = Vec::new();
             let mut cbs: Vec<(u32, Option<ID3D11Buffer>)> = Vec::new();
+            let mut samps: Vec<(u32, Option<ID3D11SamplerState>)> = Vec::new();
 
             if decls.is_empty() {
                 // raw hlsl compute shader: bind all group-0 resources by slot and usage
@@ -11193,7 +12435,20 @@ float4 ps_main(VSOut i) : SV_Target0 { return src_tex.Sample(src_samp, i.uv); }
                                     })?;
                                 uavs.push((entry.binding, Some(uav)));
                             }
-                            GpuBindingResource::Sampler(_) => {}
+                            GpuBindingResource::Sampler(samp) => {
+                                if entry.binding >= wgsl::MAX_SAMPLER_SLOTS {
+                                    return Err(format!(
+                                        "compute sampler slot {} exceeds d3d11 limit {}",
+                                        entry.binding,
+                                        wgsl::MAX_SAMPLER_SLOTS
+                                    ));
+                                }
+                                let state =
+                                    self.samplers.get(&samp.id()).cloned().ok_or_else(|| {
+                                        format!("unknown bound sampler {}", samp.id())
+                                    })?;
+                                samps.push((entry.binding, Some(state)));
+                            }
                         }
                     }
                 }
@@ -11267,6 +12522,28 @@ float4 ps_main(VSOut i) : SV_Target0 { return src_tex.Sample(src_samp, i.uv); }
                             })?;
                             uavs.push((decl.binding, Some(uav)));
                         }
+                        wgsl::BindingKind::Sampler => {
+                            if decl.binding >= wgsl::MAX_SAMPLER_SLOTS {
+                                return Err(format!(
+                                    "compute sampler slot {} exceeds d3d11 limit {}",
+                                    decl.binding,
+                                    wgsl::MAX_SAMPLER_SLOTS
+                                ));
+                            }
+                            let GpuBindingResource::Sampler(samp_handle) = entry.resource else {
+                                return Err(
+                                    "compute sampler binding expects Sampler resource".to_string()
+                                );
+                            };
+                            let state =
+                                self.samplers
+                                    .get(&samp_handle.id())
+                                    .cloned()
+                                    .ok_or_else(|| {
+                                        format!("unknown bound sampler {}", samp_handle.id())
+                                    })?;
+                            samps.push((decl.binding, Some(state)));
+                        }
                         _ => {
                             let GpuBindingResource::Buffer {
                                 buffer,
@@ -11292,7 +12569,8 @@ float4 ps_main(VSOut i) : SV_Target0 { return src_tex.Sample(src_samp, i.uv); }
                                         .ok_or_else(|| "storage buffer missing srv".to_string())?;
                                     srvs.push((decl.binding, Some(srv)));
                                 }
-                                wgsl::BindingKind::StorageReadWrite(_) => {
+                                wgsl::BindingKind::StorageReadWrite(_)
+                                | wgsl::BindingKind::StorageAtomicU32 => {
                                     if decl.binding >= wgsl::MAX_UAV_SLOTS {
                                         return Err(format!(
                                             "compute uav slot {} exceeds d3d11 limit {}",
@@ -11344,6 +12622,10 @@ float4 ps_main(VSOut i) : SV_Target0 { return src_tex.Sample(src_samp, i.uv); }
                 for (slot, cb) in &cbs {
                     self.context
                         .CSSetConstantBuffers(*slot, Some(std::slice::from_ref(cb)));
+                }
+                for (slot, samp) in &samps {
+                    self.context
+                        .CSSetSamplers(*slot, Some(std::slice::from_ref(samp)));
                 }
                 match (dispatch, &indirect) {
                     (ComputeDispatch::Direct(wg), _) => {
@@ -11530,15 +12812,27 @@ float4 ps_main(VSOut i) : SV_Target0 { return src_tex.Sample(src_samp, i.uv); }
                             .to_string(),
                     );
                 }
+                if let GpuDepthLoadOp::Clear(clear_z) = ds_att.depth_load_op
+                    && (!clear_z.is_finite() || !(0.0..=1.0).contains(&clear_z))
+                {
+                    return Err(format!(
+                        "depth clear value {clear_z} must be finite and within 0.0..=1.0"
+                    ));
+                }
                 let dsv = dtex
                     .dsv
                     .clone()
                     .ok_or_else(|| "depth texture missing depth-stencil view".to_string())?;
-                Some((dsv, dtex.format, ds_att.depth_load_op))
+                Some((
+                    dsv,
+                    dtex.format,
+                    ds_att.depth_load_op,
+                    ds_att.depth_store_op,
+                ))
             } else {
                 None
             };
-            let dsv_ref = dsv_info.as_ref().map(|(dsv, _, _)| dsv);
+            let dsv_ref = dsv_info.as_ref().map(|(dsv, _, _, _)| dsv);
             let rs = if target_sc > 1 {
                 &self.rasterizer_msaa
             } else {
@@ -11552,16 +12846,13 @@ float4 ps_main(VSOut i) : SV_Target0 { return src_tex.Sample(src_samp, i.uv); }
                 if let GpuLoadOp::Clear(rgba) = attachment.load_op {
                     self.context.ClearRenderTargetView(&rtv, &rgba);
                 }
-                if let Some((dsv, _, GpuDepthLoadOp::Clear(clear_z))) = &dsv_info {
-                    self.context.ClearDepthStencilView(
-                        dsv,
-                        D3D11_CLEAR_DEPTH.0,
-                        clear_z.clamp(0.0, 1.0),
-                        0,
-                    );
+                if let Some((dsv, _, GpuDepthLoadOp::Clear(clear_z), _)) = &dsv_info {
+                    self.context
+                        .ClearDepthStencilView(dsv, D3D11_CLEAR_DEPTH.0, *clear_z, 0);
                 }
             }
             let draw_res = (|| -> Result<(), String> {
+                let mut had_ps_uavs = false;
                 for op in ops {
                     let (
                         vs,
@@ -11573,6 +12864,7 @@ float4 ps_main(VSOut i) : SV_Target0 { return src_tex.Sample(src_samp, i.uv); }
                         ds_fmt,
                         pipe_sc,
                         uniform_binding,
+                        ps_uav_bindings,
                         uses_texture,
                         expected_texture_dim,
                     ) = {
@@ -11590,6 +12882,7 @@ float4 ps_main(VSOut i) : SV_Target0 { return src_tex.Sample(src_samp, i.uv); }
                             p.depth_format,
                             p.sample_count,
                             p.uniform_binding,
+                            p.ps_uav_bindings.clone(),
                             p.uses_texture,
                             p.expected_texture_dim,
                         )
@@ -11600,7 +12893,7 @@ float4 ps_main(VSOut i) : SV_Target0 { return src_tex.Sample(src_samp, i.uv); }
                         ));
                     }
                     if let Some(expected_fmt) = ds_fmt {
-                        let Some((_, actual_fmt, _)) = &dsv_info else {
+                        let Some((_, actual_fmt, _, _)) = &dsv_info else {
                             return Err(
                                 "render pipeline requires a depth attachment on the render pass"
                                     .to_string(),
@@ -11801,8 +13094,54 @@ float4 ps_main(VSOut i) : SV_Target0 { return src_tex.Sample(src_samp, i.uv); }
                         None
                     };
 
+                    let mut ps_uavs: Vec<Option<ID3D11UnorderedAccessView>> = Vec::new();
+                    for &(grp, bind) in &ps_uav_bindings {
+                        let gid = op
+                            .bind_groups
+                            .iter()
+                            .find(|(g, _)| *g == grp)
+                            .map(|(_, id)| id.id())
+                            .ok_or_else(|| format!("missing fragment uav bind group {grp}"))?;
+                        let entries = bind_groups
+                            .get(&gid)
+                            .ok_or_else(|| format!("unknown fragment bind group {gid}"))?;
+                        let GpuBindingResource::Buffer { buffer, .. } = entries
+                            .iter()
+                            .find(|e| e.binding == bind)
+                            .map(|e| &e.resource)
+                            .ok_or_else(|| {
+                                format!("missing fragment uav binding {bind} in group {grp}")
+                            })?
+                        else {
+                            return Err(
+                                "fragment uav binding requires storage buffer resource".to_string()
+                            );
+                        };
+                        let uav = self
+                            .buffers
+                            .get(&buffer.id())
+                            .and_then(|b| b.uav.clone())
+                            .ok_or_else(|| "fragment storage buffer missing uav".to_string())?;
+                        ps_uavs.push(Some(uav));
+                    }
+
                     // safety: binds validated render pipeline state and issues draw
                     unsafe {
+                        if !ps_uavs.is_empty() {
+                            self.context.OMSetRenderTargetsAndUnorderedAccessViews(
+                                Some(&[Some(rtv.clone())]),
+                                dsv_ref,
+                                1,
+                                ps_uavs.len() as u32,
+                                Some(ps_uavs.as_ptr()),
+                                None,
+                            );
+                            had_ps_uavs = true;
+                        } else if had_ps_uavs {
+                            self.context
+                                .OMSetRenderTargets(Some(&[Some(rtv.clone())]), dsv_ref);
+                            had_ps_uavs = false;
+                        }
                         self.context.RSSetViewports(Some(&[vp]));
                         self.context.RSSetScissorRects(Some(&[scissor]));
                         self.context.OMSetBlendState(&blend, None, u32::MAX);
@@ -11881,18 +13220,33 @@ float4 ps_main(VSOut i) : SV_Target0 { return src_tex.Sample(src_samp, i.uv); }
                 Ok(())
             })();
             self.unbind_render();
-            if draw_res.is_ok()
-                && let Some(dst_res) = resolve_res
-            {
-                // safety: color_res and dst_res are validated matching msaa src and 1x dst textures
-                unsafe {
-                    self.context.ResolveSubresource(
-                        &dst_res,
-                        0,
-                        &color_res,
-                        0,
-                        dxgi_format(target_fmt),
-                    );
+            if draw_res.is_ok() {
+                // resolve msaa color before applying color or depth store discard
+                if let Some(dst_res) = resolve_res {
+                    // safety: color_res and dst_res are validated matching msaa src and 1x dst textures
+                    unsafe {
+                        self.context.ResolveSubresource(
+                            &dst_res,
+                            0,
+                            &color_res,
+                            0,
+                            dxgi_format(target_fmt),
+                        );
+                    }
+                }
+                if attachment.store_op == GpuStoreOp::Discard {
+                    // safety: clears discarded color target deterministically after msaa resolve
+                    unsafe {
+                        self.context
+                            .ClearRenderTargetView(&rtv, &[0.0f32, 0.0, 0.0, 0.0]);
+                    }
+                }
+                if let Some((dsv, _, _, GpuStoreOp::Discard)) = &dsv_info {
+                    // safety: clears discarded depth target deterministically after pass end
+                    unsafe {
+                        self.context
+                            .ClearDepthStencilView(dsv, D3D11_CLEAR_DEPTH.0, 1.0, 0);
+                    }
                 }
             }
             draw_res
@@ -11912,11 +13266,90 @@ struct BufferMapEntry {
     staging: Vec<u8>,
 }
 
+const MAX_PIPELINE_CACHE_ENTRIES: usize = 256;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum RenderProgramCacheKey {
+    FullscreenSolid([u32; 4]),
+    FullscreenGradient([u32; 4], [u32; 4]),
+    VertexColoredTriangles,
+    VertexColoredTriangles3d,
+    TexturedQuad,
+    TexturedQuadUv([u32; 2], [u32; 2]),
+    SampleTextureMip(u32),
+    SampleTextureArray(u32, u32),
+    SampleTextureCube(u32, u32),
+}
+
+impl RenderProgramCacheKey {
+    fn from_program(prog: &GpuRenderProgram) -> Self {
+        match prog {
+            GpuRenderProgram::FullscreenSolid(c) => Self::FullscreenSolid(c.map(f32::to_bits)),
+            GpuRenderProgram::FullscreenGradient {
+                top_left,
+                bottom_right,
+            } => {
+                Self::FullscreenGradient(top_left.map(f32::to_bits), bottom_right.map(f32::to_bits))
+            }
+            GpuRenderProgram::VertexColoredTriangles => Self::VertexColoredTriangles,
+            GpuRenderProgram::VertexColoredTriangles3d => Self::VertexColoredTriangles3d,
+            GpuRenderProgram::TexturedQuad => Self::TexturedQuad,
+            GpuRenderProgram::TexturedQuadUv {
+                uv_scale,
+                uv_offset,
+            } => Self::TexturedQuadUv(uv_scale.map(f32::to_bits), uv_offset.map(f32::to_bits)),
+            GpuRenderProgram::SampleTextureMip { mip_level } => {
+                Self::SampleTextureMip(mip_level.to_bits())
+            }
+            GpuRenderProgram::SampleTextureArray {
+                array_layer,
+                mip_level,
+            } => Self::SampleTextureArray(*array_layer, mip_level.to_bits()),
+            GpuRenderProgram::SampleTextureCube { face, mip_level } => {
+                Self::SampleTextureCube(*face, mip_level.to_bits())
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum ShaderCacheKey {
+    Wgsl(String),
+    Hlsl {
+        source: String,
+        entry_point: String,
+        target: String,
+    },
+    RenderProgram(RenderProgramCacheKey),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ComputePipelineCacheKey {
+    shader: ShaderCacheKey,
+    entry_point: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct RenderPipelineCacheKey {
+    shader: ShaderCacheKey,
+    vertex_entry: String,
+    fragment_entry: String,
+    target_format: GpuTextureFormat,
+    topology: GpuPrimitiveTopology,
+    blend: GpuBlendState,
+    depth_stencil: Option<GpuDepthStencilState>,
+    sample_count: u32,
+}
+
 struct DeviceState {
     info: GpuAdapterInfo,
     limits: GpuLimits,
     next_id: u64,
     shaders: HashMap<u64, ShaderArtifact>,
+    shader_keys: HashMap<u64, ShaderCacheKey>,
+    compute_pipeline_cache: HashMap<ComputePipelineCacheKey, GpuComputePipeline>,
+    render_pipeline_cache: HashMap<RenderPipelineCacheKey, GpuRenderPipeline>,
+    pipeline_cache_stats: GpuPipelineCacheStats,
     bind_groups: HashMap<u64, Vec<GpuBindGroupEntry>>,
     buffer_maps: HashMap<u64, BufferMapEntry>,
     backend: Box<dyn GpuBackend>,
@@ -12123,6 +13556,10 @@ impl GpuAdapter {
             limits: self.limits,
             next_id: 1,
             shaders: HashMap::new(),
+            shader_keys: HashMap::new(),
+            compute_pipeline_cache: HashMap::new(),
+            render_pipeline_cache: HashMap::new(),
+            pipeline_cache_stats: GpuPipelineCacheStats::default(),
             bind_groups: HashMap::new(),
             buffer_maps: HashMap::new(),
             backend,
@@ -12147,6 +13584,26 @@ impl GpuDevice {
 
     pub fn limits(&self) -> GpuLimits {
         self.lock().limits
+    }
+
+    pub fn get_timestamp_period_ns(&self) -> Result<f64, String> {
+        self.lock().backend.timestamp_period_ns()
+    }
+
+    pub fn pipeline_cache_stats(&self) -> GpuPipelineCacheStats {
+        let state = self.lock();
+        let mut stats = state.pipeline_cache_stats;
+        stats.entries = state.compute_pipeline_cache.len() + state.render_pipeline_cache.len();
+        stats
+    }
+
+    pub fn invalidate_pipeline_cache(&self) {
+        let mut state = self.lock();
+        state.compute_pipeline_cache.clear();
+        state.render_pipeline_cache.clear();
+        state.pipeline_cache_stats.entries = 0;
+        state.pipeline_cache_stats.invalidations =
+            state.pipeline_cache_stats.invalidations.saturating_add(1);
     }
 
     pub fn preferred_canvas_format(&self) -> GpuTextureFormat {
@@ -12728,25 +14185,53 @@ impl GpuDevice {
     }
 
     pub fn create_shader_module(&self, source: GpuShaderSource) -> Result<GpuShaderModule, String> {
-        let artifact = match source {
-            GpuShaderSource::Wgsl(code) => ShaderArtifact::Wgsl(wgsl::parse(&code)?),
-            GpuShaderSource::Render(prog) => ShaderArtifact::RenderProgram(prog),
+        let (artifact, cache_key) = match source {
+            GpuShaderSource::Wgsl(code) => {
+                let parsed = wgsl::parse(&code)?;
+                (ShaderArtifact::Wgsl(parsed), ShaderCacheKey::Wgsl(code))
+            }
+            GpuShaderSource::Render(prog) => {
+                let key = ShaderCacheKey::RenderProgram(RenderProgramCacheKey::from_program(&prog));
+                (ShaderArtifact::RenderProgram(prog), key)
+            }
             #[cfg(target_os = "windows")]
             GpuShaderSource::Hlsl {
                 source,
                 entry_point,
                 target,
-            } => ShaderArtifact::RawHlsl {
+            } => {
+                let key = ShaderCacheKey::Hlsl {
+                    source: source.clone(),
+                    entry_point: entry_point.clone(),
+                    target: target.clone(),
+                };
+                (
+                    ShaderArtifact::RawHlsl {
+                        source,
+                        entry_point,
+                        target,
+                    },
+                    key,
+                )
+            }
+            #[cfg(not(target_os = "windows"))]
+            GpuShaderSource::Hlsl {
                 source,
                 entry_point,
                 target,
-            },
-            #[cfg(not(target_os = "windows"))]
-            GpuShaderSource::Hlsl { .. } => ShaderArtifact::RawHlslUnsupported,
+            } => (
+                ShaderArtifact::RawHlslUnsupported,
+                ShaderCacheKey::Hlsl {
+                    source,
+                    entry_point,
+                    target,
+                },
+            ),
         };
         let mut state = self.lock();
         let id = state.alloc_id();
         state.shaders.insert(id, artifact);
+        state.shader_keys.insert(id, cache_key);
         Ok(GpuShaderModule(id))
     }
 
@@ -12824,6 +14309,7 @@ impl GpuDevice {
         Ok(GpuBindGroup(id))
     }
 
+    #[cfg_attr(debug_assertions, inline(never))]
     pub fn create_compute_pipeline(
         &self,
         desc: &GpuComputePipelineDescriptor,
@@ -12834,13 +14320,40 @@ impl GpuDevice {
             .get(&desc.module.id())
             .cloned()
             .ok_or_else(|| format!("unknown shader module {}", desc.module.id()))?;
+        let cache_key =
+            state
+                .shader_keys
+                .get(&desc.module.id())
+                .map(|shader| ComputePipelineCacheKey {
+                    shader: shader.clone(),
+                    entry_point: desc.entry_point.clone(),
+                });
+        if let Some(key) = &cache_key
+            && let Some(&cached) = state.compute_pipeline_cache.get(key)
+        {
+            state.pipeline_cache_stats.hits = state.pipeline_cache_stats.hits.saturating_add(1);
+            return Ok(cached);
+        }
         let id = state.alloc_id();
         state
             .backend
             .create_compute_pipeline(id, &artifact, &desc.entry_point)?;
-        Ok(GpuComputePipeline(id))
+        let pipeline = GpuComputePipeline(id);
+        state.pipeline_cache_stats.misses = state.pipeline_cache_stats.misses.saturating_add(1);
+        if let Some(key) = cache_key {
+            let total = state.compute_pipeline_cache.len() + state.render_pipeline_cache.len();
+            if total >= MAX_PIPELINE_CACHE_ENTRIES {
+                state.compute_pipeline_cache.clear();
+                state.render_pipeline_cache.clear();
+            }
+            state.compute_pipeline_cache.insert(key, pipeline);
+            state.pipeline_cache_stats.entries =
+                state.compute_pipeline_cache.len() + state.render_pipeline_cache.len();
+        }
+        Ok(pipeline)
     }
 
+    #[cfg_attr(debug_assertions, inline(never))]
     pub fn create_render_pipeline(
         &self,
         desc: &GpuRenderPipelineDescriptor,
@@ -12868,9 +14381,41 @@ impl GpuDevice {
             .get(&desc.module.id())
             .cloned()
             .ok_or_else(|| format!("unknown shader module {}", desc.module.id()))?;
+        let cache_key =
+            state
+                .shader_keys
+                .get(&desc.module.id())
+                .map(|shader| RenderPipelineCacheKey {
+                    shader: shader.clone(),
+                    vertex_entry: desc.vertex_entry.clone(),
+                    fragment_entry: desc.fragment_entry.clone(),
+                    target_format: desc.target_format,
+                    topology: desc.topology,
+                    blend: desc.blend,
+                    depth_stencil: desc.depth_stencil,
+                    sample_count: desc.sample_count,
+                });
+        if let Some(key) = &cache_key
+            && let Some(&cached) = state.render_pipeline_cache.get(key)
+        {
+            state.pipeline_cache_stats.hits = state.pipeline_cache_stats.hits.saturating_add(1);
+            return Ok(cached);
+        }
         let id = state.alloc_id();
         state.backend.create_render_pipeline(id, &artifact, desc)?;
-        Ok(GpuRenderPipeline(id))
+        let pipeline = GpuRenderPipeline(id);
+        state.pipeline_cache_stats.misses = state.pipeline_cache_stats.misses.saturating_add(1);
+        if let Some(key) = cache_key {
+            let total = state.compute_pipeline_cache.len() + state.render_pipeline_cache.len();
+            if total >= MAX_PIPELINE_CACHE_ENTRIES {
+                state.compute_pipeline_cache.clear();
+                state.render_pipeline_cache.clear();
+            }
+            state.render_pipeline_cache.insert(key, pipeline);
+            state.pipeline_cache_stats.entries =
+                state.compute_pipeline_cache.len() + state.render_pipeline_cache.len();
+        }
+        Ok(pipeline)
     }
 
     pub fn create_command_encoder(&self) -> GpuCommandEncoder {
@@ -16984,6 +18529,829 @@ mod tests {
             assert_eq!(sw_bun, warp_bun, "render bundle reuse sw vs warp");
             let warp_map = assert_async_buffer_map_lifecycle(GpuAdapterOptions::warp());
             assert_eq!(sw_map, warp_map, "async buffer map sw vs warp");
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_compute_and_fragment_atomics_and_barriers(
+        opts: GpuAdapterOptions,
+    ) -> (Vec<u32>, Vec<u32>, Vec<u8>) {
+        let adapter = HostGpu::request_adapter(&opts).expect("adapter");
+        let (device, queue) = adapter.request_device().expect("device");
+
+        // compute atomics: add, min, max, compare-exchange, workgroup atomic and barriers
+        let cs_wgsl = r#"
+            @group(0) @binding(0) var<storage, read_write> stats: array<atomic<u32>>;
+            var<workgroup> wg_sum: atomic<u32>;
+            var<workgroup> wg_ext: array<atomic<u32>, 2>;
+
+            @compute @workgroup_size(8)
+            fn main(
+                @builtin(global_invocation_id) gid: vec3<u32>,
+                @builtin(local_invocation_id) lid: vec3<u32>,
+                @builtin(workgroup_id) wid: vec3<u32>
+            ) {
+                if (lid.x == 0u) {
+                    atomicStore(&wg_sum, 0u);
+                    atomicStore(&wg_ext[0u], 9999u);
+                    atomicStore(&wg_ext[1u], 0u);
+                }
+                workgroupBarrier();
+
+                atomicAdd(&stats[0u], lid.x + 1u);
+                atomicMin(&stats[1u], 100u - gid.x * 2u);
+                atomicMax(&stats[2u], gid.x * 5u + 7u);
+                let cas = atomicCompareExchangeWeak(&stats[3u], 42u, 777u);
+                if (cas.exchanged && cas.old_value == 42u) {
+                    atomicAdd(&stats[4u], 1u);
+                }
+
+                atomicAdd(&wg_sum, 1u);
+                atomicMin(&wg_ext[0u], gid.x + 10u);
+                atomicMax(&wg_ext[1u], gid.x + 10u);
+                workgroupBarrier();
+
+                if (lid.x == 0u) {
+                    let group_total = atomicLoad(&wg_sum);
+                    atomicAdd(&stats[5u], group_total);
+                    atomicStore(&stats[6u + wid.x], atomicLoad(&wg_ext[0u]));
+                    atomicStore(&stats[10u + wid.x], atomicLoad(&wg_ext[1u]));
+                }
+                storageBarrier();
+            }
+        "#;
+        let cs_mod = device
+            .create_shader_module(GpuShaderSource::Wgsl(cs_wgsl.to_string()))
+            .expect("atomic compute shader");
+        let cs_pipe = device
+            .create_compute_pipeline(&GpuComputePipelineDescriptor {
+                label: Some("atomic-cs".into()),
+                module: cs_mod,
+                entry_point: "main".into(),
+            })
+            .expect("atomic compute pipeline");
+
+        let mut init_words = [0u32; 16];
+        init_words[1] = u32::MAX;
+        init_words[3] = 42;
+        let init_bytes: Vec<u8> = init_words.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let cs_buf = device
+            .create_buffer(&GpuBufferDescriptor {
+                label: Some("atomic-cs-buf".into()),
+                size: init_bytes.len() as u64,
+                usage: GpuBufferUsage::STORAGE
+                    | GpuBufferUsage::COPY_DST
+                    | GpuBufferUsage::MAP_READ,
+                mapped_at_creation: false,
+            })
+            .expect("cs buf");
+        queue.write_buffer(cs_buf, 0, &init_bytes).expect("init cs");
+        let cs_bg = device
+            .create_bind_group(&GpuBindGroupDescriptor {
+                label: Some("atomic-cs-bg".into()),
+                entries: vec![GpuBindGroupEntry {
+                    binding: 0,
+                    resource: GpuBindingResource::Buffer {
+                        buffer: cs_buf,
+                        offset: 0,
+                        size: None,
+                    },
+                }],
+            })
+            .expect("cs bg");
+        let mut enc = device.create_command_encoder();
+        {
+            let mut pass = enc.begin_compute_pass();
+            pass.set_pipeline(cs_pipe);
+            pass.set_bind_group(0, cs_bg);
+            pass.dispatch_workgroups(4, 1, 1);
+        }
+        queue.submit(&[enc.finish()]).expect("submit atomic cs");
+        let cs_raw = device
+            .read_buffer(cs_buf, 0, init_bytes.len() as u64)
+            .expect("read cs");
+        let cs_words: Vec<u32> = cs_raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        assert_eq!(cs_words[0], 144, "atomicAdd sum across 4x8 threads");
+        assert_eq!(cs_words[1], 38, "atomicMin across 32 threads");
+        assert_eq!(cs_words[2], 162, "atomicMax across 32 threads");
+        assert_eq!(cs_words[3], 777, "atomicCompareExchangeWeak updated slot");
+        assert_eq!(cs_words[4], 1, "exactly one thread won cas exchange");
+        assert_eq!(
+            cs_words[5], 32,
+            "workgroup atomic sum reduced across 4 groups"
+        );
+        assert_eq!(&cs_words[6..10], &[10, 18, 26, 34]);
+        assert_eq!(&cs_words[10..14], &[17, 25, 33, 41]);
+
+        // fragment atomics with scissor clipping and early-depth rejection
+        let fs_wgsl = r#"
+            @group(0) @binding(0) var<storage, read_write> fstats: array<atomic<u32>>;
+            @vertex fn vs_main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+                return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+            }
+            @fragment fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+                atomicAdd(&fstats[0u], 1u);
+                atomicMin(&fstats[1u], u32(pos.x));
+                atomicMax(&fstats[2u], u32(pos.x));
+                let cas = atomicCompareExchangeWeak(&fstats[3u], 5u, 99u);
+                if (cas.exchanged) {
+                    atomicAdd(&fstats[4u], 1u);
+                }
+                return vec4<f32>(0.25, 0.5, 0.75, 1.0);
+            }
+        "#;
+        let fs_mod = device
+            .create_shader_module(GpuShaderSource::Wgsl(fs_wgsl.to_string()))
+            .expect("atomic fragment shader");
+        let fs_pipe = device
+            .create_render_pipeline(&GpuRenderPipelineDescriptor {
+                label: Some("atomic-fs".into()),
+                module: fs_mod,
+                vertex_entry: "vs_main".into(),
+                fragment_entry: "fs_main".into(),
+                target_format: GpuTextureFormat::Rgba8Unorm,
+                topology: GpuPrimitiveTopology::TriangleList,
+                blend: GpuBlendState::Replace,
+                depth_stencil: Some(GpuDepthStencilState {
+                    format: GpuTextureFormat::Depth32Float,
+                    depth_write_enabled: true,
+                    depth_compare: GpuCompareFunction::Less,
+                }),
+                sample_count: 1,
+            })
+            .expect("atomic fragment pipeline");
+        let f_init = [0u32, 999, 0, 5, 0, 0, 0, 0];
+        let f_init_bytes: Vec<u8> = f_init.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let fs_buf = device
+            .create_buffer(&GpuBufferDescriptor {
+                label: Some("atomic-fs-buf".into()),
+                size: f_init_bytes.len() as u64,
+                usage: GpuBufferUsage::STORAGE
+                    | GpuBufferUsage::COPY_DST
+                    | GpuBufferUsage::MAP_READ,
+                mapped_at_creation: false,
+            })
+            .expect("fs buf");
+        queue
+            .write_buffer(fs_buf, 0, &f_init_bytes)
+            .expect("init fs");
+        let fs_bg = device
+            .create_bind_group(&GpuBindGroupDescriptor {
+                label: Some("atomic-fs-bg".into()),
+                entries: vec![GpuBindGroupEntry {
+                    binding: 0,
+                    resource: GpuBindingResource::Buffer {
+                        buffer: fs_buf,
+                        offset: 0,
+                        size: None,
+                    },
+                }],
+            })
+            .expect("fs bg");
+        let rt = device
+            .create_texture(&GpuTextureDescriptor {
+                label: Some("atomic-rt".into()),
+                width: 8,
+                height: 8,
+                format: GpuTextureFormat::Rgba8Unorm,
+                usage: GpuTextureUsage::RENDER_ATTACHMENT | GpuTextureUsage::COPY_SRC,
+                dimension: GpuTextureDimension::D2,
+                sample_count: 1,
+            })
+            .expect("rt");
+        let depth = device
+            .create_texture(&GpuTextureDescriptor {
+                label: Some("atomic-depth".into()),
+                width: 8,
+                height: 8,
+                format: GpuTextureFormat::Depth32Float,
+                usage: GpuTextureUsage::RENDER_ATTACHMENT,
+                dimension: GpuTextureDimension::D2,
+                sample_count: 1,
+            })
+            .expect("depth");
+
+        let mut enc2 = device.create_command_encoder();
+        {
+            // pass 1: depth clear 1.0 -> all 12 scissored fragments pass and run atomics
+            let mut pass = enc2.begin_render_pass_with_depth(
+                GpuRenderPassColorAttachment {
+                    texture: rt,
+                    resolve_target: None,
+                    load_op: GpuLoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
+                    store_op: GpuStoreOp::Store,
+                },
+                Some(GpuRenderPassDepthStencilAttachment {
+                    texture: depth,
+                    depth_load_op: GpuDepthLoadOp::Clear(1.0),
+                    depth_store_op: GpuStoreOp::Store,
+                }),
+            );
+            pass.set_pipeline(fs_pipe);
+            pass.set_bind_group(0, fs_bg);
+            pass.set_scissor_rect(2, 1, 4, 3);
+            pass.draw(3, 0);
+        }
+        {
+            // pass 2: depth clear 0.0 with less compare rejects z=0.0 fragments before uav writes
+            let mut pass = enc2.begin_render_pass_with_depth(
+                GpuRenderPassColorAttachment {
+                    texture: rt,
+                    resolve_target: None,
+                    load_op: GpuLoadOp::Load,
+                    store_op: GpuStoreOp::Store,
+                },
+                Some(GpuRenderPassDepthStencilAttachment {
+                    texture: depth,
+                    depth_load_op: GpuDepthLoadOp::Clear(0.0),
+                    depth_store_op: GpuStoreOp::Store,
+                }),
+            );
+            pass.set_pipeline(fs_pipe);
+            pass.set_bind_group(0, fs_bg);
+            pass.set_scissor_rect(0, 0, 8, 8);
+            pass.draw(3, 0);
+        }
+        queue.submit(&[enc2.finish()]).expect("submit atomic fs");
+
+        let fs_raw = device
+            .read_buffer(fs_buf, 0, f_init_bytes.len() as u64)
+            .expect("read fs");
+        let fs_words: Vec<u32> = fs_raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        assert_eq!(fs_words[0], 12, "exact 4x3 scissored pixel count");
+        assert_eq!(fs_words[1], 2, "min scissored x");
+        assert_eq!(fs_words[2], 5, "max scissored x");
+        assert_eq!(fs_words[3], 99, "fragment cas updated slot");
+        assert_eq!(fs_words[4], 1, "exactly one fragment won cas");
+        let pixels = device.read_texture(rt).expect("read atomic rt");
+        (cs_words, fs_words, pixels)
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_compute_mip_load_sample_level_and_store(
+        opts: GpuAdapterOptions,
+    ) -> (Vec<u32>, Vec<u8>) {
+        let adapter = HostGpu::request_adapter(&opts).expect("adapter");
+        let (device, queue) = adapter.request_device().expect("device");
+
+        let src = device
+            .create_texture_ex(&GpuTextureExDescriptor {
+                label: Some("mip-src".into()),
+                width: 8,
+                height: 8,
+                mip_level_count: 4,
+                depth_or_array_layers: 1,
+                view_dimension: GpuTextureViewDimension::D2,
+                format: GpuTextureFormat::Rgba8Unorm,
+                usage: GpuTextureUsage::TEXTURE_BINDING | GpuTextureUsage::COPY_DST,
+                sample_count: 1,
+            })
+            .expect("mip src");
+        // mip 0 (8x8): pure red
+        let mip0: Vec<u8> = [240u8, 16, 32, 255].repeat(64);
+        queue
+            .write_texture_subresource(src, 0, 0, &mip0, 8 * 4)
+            .expect("write mip0");
+        // mip 1 (4x4): distinct per-texel green/blue ramp
+        let mut mip1 = Vec::with_capacity(16 * 4);
+        for y in 0..4u8 {
+            for x in 0..4u8 {
+                mip1.extend_from_slice(&[x * 40, y * 60 + 20, 128, 255]);
+            }
+        }
+        queue
+            .write_texture_subresource(src, 1, 0, &mip1, 4 * 4)
+            .expect("write mip1");
+        // mip 2 (2x2): 4 distinct quadrant colors
+        let mip2: Vec<u8> = vec![
+            10, 20, 220, 255, // (0,0) blue
+            220, 200, 10, 255, // (1,0) yellow
+            20, 220, 180, 255, // (0,1) cyan
+            200, 40, 200, 255, // (1,1) purple
+        ];
+        queue
+            .write_texture_subresource(src, 2, 0, &mip2, 2 * 4)
+            .expect("write mip2");
+        // mip 3 (1x1): solid magenta
+        queue
+            .write_texture_subresource(src, 3, 0, &[255, 0, 255, 255], 4)
+            .expect("write mip3");
+
+        let dst = device
+            .create_texture(&GpuTextureDescriptor {
+                label: Some("mip-dst".into()),
+                width: 4,
+                height: 4,
+                format: GpuTextureFormat::Rgba8Unorm,
+                usage: GpuTextureUsage::STORAGE_BINDING | GpuTextureUsage::COPY_SRC,
+                dimension: GpuTextureDimension::D2,
+                sample_count: 1,
+            })
+            .expect("mip dst");
+        let meta_buf = device
+            .create_buffer(&GpuBufferDescriptor {
+                label: Some("mip-meta".into()),
+                size: 12 * 4,
+                usage: GpuBufferUsage::STORAGE | GpuBufferUsage::MAP_READ,
+                mapped_at_creation: false,
+            })
+            .expect("meta buf");
+        let samp_nearest = device
+            .create_sampler(&GpuSamplerDescriptor {
+                label: None,
+                min_filter: GpuFilterMode::Nearest,
+                mag_filter: GpuFilterMode::Nearest,
+                address_mode_u: GpuAddressMode::ClampToEdge,
+                address_mode_v: GpuAddressMode::ClampToEdge,
+            })
+            .expect("nearest sampler");
+        let samp_linear = device
+            .create_sampler(&GpuSamplerDescriptor {
+                label: None,
+                min_filter: GpuFilterMode::Linear,
+                mag_filter: GpuFilterMode::Linear,
+                address_mode_u: GpuAddressMode::Repeat,
+                address_mode_v: GpuAddressMode::Repeat,
+            })
+            .expect("linear sampler");
+
+        let wgsl = r#"
+            @group(0) @binding(0) var src_tex: texture_2d<f32>;
+            @group(0) @binding(1) var s_near: sampler;
+            @group(0) @binding(2) var s_lin: sampler;
+            @group(0) @binding(3) var dst_tex: texture_storage_2d<rgba8unorm, write>;
+            @group(0) @binding(4) var<storage, read_write> meta: array<u32>;
+
+            @compute @workgroup_size(4, 4, 1)
+            fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+                let x = gid.x;
+                let y = gid.y;
+                if (x == 0u && y == 0u) {
+                    let d0 = textureDimensions(src_tex, 0u);
+                    let d1 = textureDimensions(src_tex, 1u);
+                    let d2 = textureDimensions(src_tex, 2u);
+                    let d3 = textureDimensions(src_tex, 3u);
+                    meta[0u] = d0.x;
+                    meta[1u] = d0.y;
+                    meta[2u] = d1.x;
+                    meta[3u] = d1.y;
+                    meta[4u] = d2.x;
+                    meta[5u] = d2.y;
+                    meta[6u] = d3.x;
+                    meta[7u] = d3.y;
+                    let oob = textureLoad(src_tex, vec2<u32>(99u, 99u), 2u);
+                    meta[8u] = u32(oob.r * 255.0);
+                    meta[9u] = u32(oob.a * 255.0);
+                    let m3 = textureLoad(src_tex, vec2<u32>(0u, 0u), 3u);
+                    meta[10u] = u32(m3.r * 255.0);
+                    meta[11u] = u32(m3.b * 255.0);
+                }
+                var out_c = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+                if (y == 0u) {
+                    out_c = textureLoad(src_tex, vec2<u32>(x, 0u), 0u);
+                } else if (y == 1u) {
+                    out_c = textureLoad(src_tex, vec2<u32>(x, 2u), 1u);
+                } else if (y == 2u) {
+                    let u = (f32(x) + 0.5) / 4.0;
+                    out_c = textureSampleLevel(src_tex, s_near, vec2<f32>(u, 0.75), 2.0);
+                } else {
+                    let u = (f32(x) + 0.5) / 4.0;
+                    out_c = textureSampleLevel(src_tex, s_lin, vec2<f32>(u + 1.0, 0.5), 1.0);
+                }
+                textureStore(dst_tex, vec2<u32>(x, y), out_c);
+            }
+        "#;
+        let sm = device
+            .create_shader_module(GpuShaderSource::Wgsl(wgsl.to_string()))
+            .expect("mip wgsl");
+        let pipe = device
+            .create_compute_pipeline(&GpuComputePipelineDescriptor {
+                label: Some("mip-cs".into()),
+                module: sm,
+                entry_point: "main".into(),
+            })
+            .expect("mip pipe");
+        let bg = device
+            .create_bind_group(&GpuBindGroupDescriptor {
+                label: Some("mip-bg".into()),
+                entries: vec![
+                    GpuBindGroupEntry {
+                        binding: 0,
+                        resource: GpuBindingResource::Texture(src),
+                    },
+                    GpuBindGroupEntry {
+                        binding: 1,
+                        resource: GpuBindingResource::Sampler(samp_nearest),
+                    },
+                    GpuBindGroupEntry {
+                        binding: 2,
+                        resource: GpuBindingResource::Sampler(samp_linear),
+                    },
+                    GpuBindGroupEntry {
+                        binding: 3,
+                        resource: GpuBindingResource::StorageTexture(dst),
+                    },
+                    GpuBindGroupEntry {
+                        binding: 4,
+                        resource: GpuBindingResource::Buffer {
+                            buffer: meta_buf,
+                            offset: 0,
+                            size: None,
+                        },
+                    },
+                ],
+            })
+            .expect("mip bg");
+        let mut enc = device.create_command_encoder();
+        {
+            let mut pass = enc.begin_compute_pass();
+            pass.set_pipeline(pipe);
+            pass.set_bind_group(0, bg);
+            pass.dispatch_workgroups(1, 1, 1);
+        }
+        queue.submit(&[enc.finish()]).expect("submit mip cs");
+        let meta_raw = device.read_buffer(meta_buf, 0, 12 * 4).expect("read meta");
+        let meta: Vec<u32> = meta_raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        assert_eq!(meta, vec![8, 8, 4, 4, 2, 2, 1, 1, 0, 0, 255, 255]);
+        let dst_px = device.read_texture(dst).expect("read mip dst");
+        // row 0: mip 0 pure red
+        assert_eq!(&dst_px[0..4], &[240, 16, 32, 255]);
+        // row 1: mip 1 (x=3, y=2) -> r=120, g=140, b=128
+        let r1_x3 = (4 + 3) * 4;
+        assert_eq!(&dst_px[r1_x3..r1_x3 + 4], &[120, 140, 128, 255]);
+        // row 2: mip 2 nearest at v=0.75 -> left cyan (20,220,180), right purple (200,40,200)
+        let r2_x0 = (2 * 4) * 4;
+        let r2_x3 = (2 * 4 + 3) * 4;
+        assert_eq!(&dst_px[r2_x0..r2_x0 + 4], &[20, 220, 180, 255]);
+        assert_eq!(&dst_px[r2_x3..r2_x3 + 4], &[200, 40, 200, 255]);
+        (meta, dst_px)
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_pipeline_cache_timestamps_and_msaa_depth_resolve(
+        opts: GpuAdapterOptions,
+    ) -> (Vec<u8>, Vec<u8>) {
+        let adapter = HostGpu::request_adapter(&opts).expect("adapter");
+        let (device, queue) = adapter.request_device().expect("device");
+
+        // timestamp period calibration must be positive, finite, and deterministic across calls
+        let period_a = device.get_timestamp_period_ns().expect("timestamp period");
+        let period_b = device
+            .get_timestamp_period_ns()
+            .expect("cached timestamp period");
+        assert!(period_a.is_finite() && period_a > 0.0, "period={period_a}");
+        assert_eq!(period_a, period_b);
+
+        // pipeline cache hit, miss, content-key isolation, and invalidation
+        assert_eq!(
+            device.pipeline_cache_stats(),
+            GpuPipelineCacheStats::default()
+        );
+        let src_a = r#"
+            @group(0) @binding(0) var<storage, read_write> out: array<u32>;
+            @compute @workgroup_size(1) fn main() { out[0u] = 11u; }
+        "#;
+        let src_b = r#"
+            @group(0) @binding(0) var<storage, read_write> out: array<u32>;
+            @compute @workgroup_size(1) fn main() { out[0u] = 22u; }
+        "#;
+        let sm_a1 = device
+            .create_shader_module(GpuShaderSource::Wgsl(src_a.to_string()))
+            .expect("sm a1");
+        let sm_a2 = device
+            .create_shader_module(GpuShaderSource::Wgsl(src_a.to_string()))
+            .expect("sm a2");
+        let sm_b = device
+            .create_shader_module(GpuShaderSource::Wgsl(src_b.to_string()))
+            .expect("sm b");
+        let p_a1 = device
+            .create_compute_pipeline(&GpuComputePipelineDescriptor {
+                label: None,
+                module: sm_a1,
+                entry_point: "main".into(),
+            })
+            .expect("p a1");
+        let p_a2 = device
+            .create_compute_pipeline(&GpuComputePipelineDescriptor {
+                label: None,
+                module: sm_a1,
+                entry_point: "main".into(),
+            })
+            .expect("p a2");
+        let p_a3 = device
+            .create_compute_pipeline(&GpuComputePipelineDescriptor {
+                label: None,
+                module: sm_a2,
+                entry_point: "main".into(),
+            })
+            .expect("p a3");
+        assert_eq!(p_a1, p_a2);
+        assert_eq!(p_a1, p_a3);
+        let p_b = device
+            .create_compute_pipeline(&GpuComputePipelineDescriptor {
+                label: None,
+                module: sm_b,
+                entry_point: "main".into(),
+            })
+            .expect("p b");
+        assert_ne!(p_a1, p_b);
+        let st1 = device.pipeline_cache_stats();
+        assert_eq!(st1.hits, 2);
+        assert_eq!(st1.misses, 2);
+        assert_eq!(st1.entries, 2);
+        assert_eq!(st1.invalidations, 0);
+
+        device.invalidate_pipeline_cache();
+        let st2 = device.pipeline_cache_stats();
+        assert_eq!(st2.entries, 0);
+        assert_eq!(st2.invalidations, 1);
+        let p_a4 = device
+            .create_compute_pipeline(&GpuComputePipelineDescriptor {
+                label: None,
+                module: sm_a1,
+                entry_point: "main".into(),
+            })
+            .expect("p a4 after invalidation");
+        assert_ne!(p_a4, p_a1);
+        assert_eq!(device.pipeline_cache_stats().misses, 3);
+
+        // msaa 4x color + msaa 4x depth-stencil resolve edge cases
+        let msaa_color = device
+            .create_texture(&GpuTextureDescriptor {
+                label: Some("msaa4-color".into()),
+                width: 8,
+                height: 8,
+                format: GpuTextureFormat::Rgba8Unorm,
+                usage: GpuTextureUsage::RENDER_ATTACHMENT,
+                dimension: GpuTextureDimension::D2,
+                sample_count: 4,
+            })
+            .expect("msaa color");
+        let msaa_depth = device
+            .create_texture(&GpuTextureDescriptor {
+                label: Some("msaa4-depth".into()),
+                width: 8,
+                height: 8,
+                format: GpuTextureFormat::Depth24Plus,
+                usage: GpuTextureUsage::RENDER_ATTACHMENT,
+                dimension: GpuTextureDimension::D2,
+                sample_count: 4,
+            })
+            .expect("msaa depth");
+        let single_depth = device
+            .create_texture(&GpuTextureDescriptor {
+                label: Some("single-depth".into()),
+                width: 8,
+                height: 8,
+                format: GpuTextureFormat::Depth24Plus,
+                usage: GpuTextureUsage::RENDER_ATTACHMENT,
+                dimension: GpuTextureDimension::D2,
+                sample_count: 1,
+            })
+            .expect("single depth");
+        let resolved_1x = device
+            .create_texture(&GpuTextureDescriptor {
+                label: Some("resolve-1x".into()),
+                width: 8,
+                height: 8,
+                format: GpuTextureFormat::Rgba8Unorm,
+                usage: GpuTextureUsage::RENDER_ATTACHMENT | GpuTextureUsage::COPY_SRC,
+                dimension: GpuTextureDimension::D2,
+                sample_count: 1,
+            })
+            .expect("resolve target");
+
+        // reject out-of-range / nan depth clear and mismatched sample count
+        for bad_z in [f32::NAN, -0.25, 1.5] {
+            let mut bad_enc = device.create_command_encoder();
+            {
+                let _pass = bad_enc.begin_render_pass_with_depth(
+                    GpuRenderPassColorAttachment {
+                        texture: msaa_color,
+                        resolve_target: Some(resolved_1x),
+                        load_op: GpuLoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
+                        store_op: GpuStoreOp::Store,
+                    },
+                    Some(GpuRenderPassDepthStencilAttachment {
+                        texture: msaa_depth,
+                        depth_load_op: GpuDepthLoadOp::Clear(bad_z),
+                        depth_store_op: GpuStoreOp::Store,
+                    }),
+                );
+            }
+            assert!(queue.submit(&[bad_enc.finish()]).is_err());
+        }
+        let mut mismatch_enc = device.create_command_encoder();
+        {
+            let _pass = mismatch_enc.begin_render_pass_with_depth(
+                GpuRenderPassColorAttachment {
+                    texture: msaa_color,
+                    resolve_target: Some(resolved_1x),
+                    load_op: GpuLoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
+                    store_op: GpuStoreOp::Store,
+                },
+                Some(GpuRenderPassDepthStencilAttachment {
+                    texture: single_depth,
+                    depth_load_op: GpuDepthLoadOp::Clear(1.0),
+                    depth_store_op: GpuStoreOp::Store,
+                }),
+            );
+        }
+        assert!(queue.submit(&[mismatch_enc.finish()]).is_err());
+
+        let tri_mod = device
+            .create_shader_module(GpuShaderSource::Render(
+                GpuRenderProgram::VertexColoredTriangles3d,
+            ))
+            .expect("3d tri mod");
+        let depth_write_pipe = device
+            .create_render_pipeline(&GpuRenderPipelineDescriptor {
+                label: Some("msaa-dw".into()),
+                module: tri_mod,
+                vertex_entry: "vs_main".into(),
+                fragment_entry: "ps_main".into(),
+                target_format: GpuTextureFormat::Rgba8Unorm,
+                topology: GpuPrimitiveTopology::TriangleList,
+                blend: GpuBlendState::Replace,
+                depth_stencil: Some(GpuDepthStencilState {
+                    format: GpuTextureFormat::Depth24Plus,
+                    depth_write_enabled: true,
+                    depth_compare: GpuCompareFunction::Less,
+                }),
+                sample_count: 4,
+            })
+            .expect("dw pipe");
+        let depth_ro_pipe = device
+            .create_render_pipeline(&GpuRenderPipelineDescriptor {
+                label: Some("msaa-ro".into()),
+                module: tri_mod,
+                vertex_entry: "vs_main".into(),
+                fragment_entry: "ps_main".into(),
+                target_format: GpuTextureFormat::Rgba8Unorm,
+                topology: GpuPrimitiveTopology::TriangleList,
+                blend: GpuBlendState::Replace,
+                depth_stencil: Some(GpuDepthStencilState {
+                    format: GpuTextureFormat::Depth24Plus,
+                    depth_write_enabled: false,
+                    depth_compare: GpuCompareFunction::Less,
+                }),
+                sample_count: 4,
+            })
+            .expect("ro pipe");
+        assert_ne!(depth_write_pipe, depth_ro_pipe);
+
+        // 3 quads (2 triangles each, 7 f32 per vertex = 28 bytes)
+        // quad 0 (green, right half x in 0..1, z=0.25)
+        // quad 1 (red, fullscreen, z=0.60 -> behind green on right half)
+        // quad 2 (blue, top-right corner x in 0..1, y in 0..1, z=0.10 -> in front of green)
+        let make_quad = |x0: f32, y0: f32, x1: f32, y1: f32, z: f32, c: [f32; 4]| -> Vec<f32> {
+            vec![
+                x0, y0, z, c[0], c[1], c[2], c[3], x1, y0, z, c[0], c[1], c[2], c[3], x1, y1, z,
+                c[0], c[1], c[2], c[3], x0, y0, z, c[0], c[1], c[2], c[3], x1, y1, z, c[0], c[1],
+                c[2], c[3], x0, y1, z, c[0], c[1], c[2], c[3],
+            ]
+        };
+        let mut verts = Vec::new();
+        verts.extend(make_quad(0.0, -1.0, 1.0, 1.0, 0.25, [0.0, 1.0, 0.0, 1.0]));
+        verts.extend(make_quad(-1.0, -1.0, 1.0, 1.0, 0.60, [1.0, 0.0, 0.0, 1.0]));
+        verts.extend(make_quad(0.0, 0.0, 1.0, 1.0, 0.10, [0.0, 0.0, 1.0, 1.0]));
+        let vbytes: Vec<u8> = verts.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let vb = device
+            .create_buffer(&GpuBufferDescriptor {
+                label: Some("msaa-vb".into()),
+                size: vbytes.len() as u64,
+                usage: GpuBufferUsage::VERTEX | GpuBufferUsage::COPY_DST,
+                mapped_at_creation: false,
+            })
+            .expect("vb");
+        queue.write_buffer(vb, 0, &vbytes).expect("write vb");
+
+        // pass 1 writes green right-half + depth 0.25; pass 2 loads depth + color, draws occluded red
+        // and front blue (read-only depth), resolves msaa4 before discarding color and depth
+        let mut enc = device.create_command_encoder();
+        {
+            let mut p1 = enc.begin_render_pass_with_depth(
+                GpuRenderPassColorAttachment {
+                    texture: msaa_color,
+                    resolve_target: None,
+                    load_op: GpuLoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
+                    store_op: GpuStoreOp::Store,
+                },
+                Some(GpuRenderPassDepthStencilAttachment {
+                    texture: msaa_depth,
+                    depth_load_op: GpuDepthLoadOp::Clear(1.0),
+                    depth_store_op: GpuStoreOp::Store,
+                }),
+            );
+            p1.set_pipeline(depth_write_pipe);
+            p1.set_vertex_buffer(vb, 0);
+            p1.draw(6, 0);
+        }
+        {
+            let mut p2 = enc.begin_render_pass_with_depth(
+                GpuRenderPassColorAttachment {
+                    texture: msaa_color,
+                    resolve_target: Some(resolved_1x),
+                    load_op: GpuLoadOp::Load,
+                    store_op: GpuStoreOp::Discard,
+                },
+                Some(GpuRenderPassDepthStencilAttachment {
+                    texture: msaa_depth,
+                    depth_load_op: GpuDepthLoadOp::Load,
+                    depth_store_op: GpuStoreOp::Discard,
+                }),
+            );
+            p2.set_pipeline(depth_write_pipe);
+            p2.set_vertex_buffer(vb, 0);
+            p2.draw(6, 6);
+            p2.set_pipeline(depth_ro_pipe);
+            p2.set_vertex_buffer(vb, 0);
+            p2.draw(6, 12);
+        }
+        queue.submit(&[enc.finish()]).expect("submit msaa resolve");
+        let pass2_px = device.read_texture(resolved_1x).expect("read resolved");
+        let px_at = |buf: &[u8], x: usize, y: usize| -> [u8; 4] {
+            let o = (y * 8 + x) * 4;
+            [buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]
+        };
+        // left half (x=1, y=2): red passed against clear depth 1.0
+        assert_eq!(px_at(&pass2_px, 1, 2), [255, 0, 0, 255]);
+        // bottom-right (x=6, y=6, ndc y < 0): green won depth (0.25 < 0.60)
+        assert_eq!(px_at(&pass2_px, 6, 6), [0, 255, 0, 255]);
+        // top-right (x=6, y=1, ndc y > 0): blue won depth (0.10 < 0.25)
+        assert_eq!(px_at(&pass2_px, 6, 1), [0, 0, 255, 255]);
+
+        // pass 3 loads discarded depth (now 1.0) and draws red at z=0.60 over entire frame
+        let mut enc3 = device.create_command_encoder();
+        {
+            let mut p3 = enc3.begin_render_pass_with_depth(
+                GpuRenderPassColorAttachment {
+                    texture: msaa_color,
+                    resolve_target: Some(resolved_1x),
+                    load_op: GpuLoadOp::Load,
+                    store_op: GpuStoreOp::Store,
+                },
+                Some(GpuRenderPassDepthStencilAttachment {
+                    texture: msaa_depth,
+                    depth_load_op: GpuDepthLoadOp::Load,
+                    depth_store_op: GpuStoreOp::Store,
+                }),
+            );
+            p3.set_pipeline(depth_write_pipe);
+            p3.set_vertex_buffer(vb, 0);
+            p3.draw(6, 6);
+        }
+        queue.submit(&[enc3.finish()]).expect("submit post-discard");
+        let pass3_px = device.read_texture(resolved_1x).expect("read post-discard");
+        assert_eq!(px_at(&pass3_px, 6, 6), [255, 0, 0, 255]);
+        (pass2_px, pass3_px)
+    }
+
+    #[test]
+    fn gpu_atomics_mip_sample_level_pipeline_cache_timestamps_and_depth_resolve_match_across_backends()
+     {
+        let sw_at = assert_compute_and_fragment_atomics_and_barriers(GpuAdapterOptions::software());
+        let sw_mip = assert_compute_mip_load_sample_level_and_store(GpuAdapterOptions::software());
+        let sw_msaa =
+            assert_pipeline_cache_timestamps_and_msaa_depth_resolve(GpuAdapterOptions::software());
+        let _ = (&sw_at, &sw_mip, &sw_msaa);
+        #[cfg(target_os = "windows")]
+        {
+            let warp_at =
+                assert_compute_and_fragment_atomics_and_barriers(GpuAdapterOptions::warp());
+            assert_eq!(sw_at.0, warp_at.0, "compute atomics sw vs warp");
+            assert_eq!(sw_at.1, warp_at.1, "fragment atomics sw vs warp");
+            assert_eq!(sw_at.2, warp_at.2, "fragment atomic rt sw vs warp");
+
+            let warp_mip =
+                assert_compute_mip_load_sample_level_and_store(GpuAdapterOptions::warp());
+            assert_eq!(sw_mip.0, warp_mip.0, "mip dimensions/load meta sw vs warp");
+            for (idx, (&a, &b)) in sw_mip.1.iter().zip(&warp_mip.1).enumerate() {
+                assert!(
+                    a.abs_diff(b) <= 1,
+                    "mip sample/load pixel diff at byte {idx}: sw={a} warp={b}"
+                );
+            }
+
+            let warp_msaa =
+                assert_pipeline_cache_timestamps_and_msaa_depth_resolve(GpuAdapterOptions::warp());
+            assert_eq!(sw_msaa.0, warp_msaa.0, "msaa4 depth resolve sw vs warp");
+            assert_eq!(sw_msaa.1, warp_msaa.1, "msaa4 post-discard sw vs warp");
         }
     }
 }

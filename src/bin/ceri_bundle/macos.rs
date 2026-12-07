@@ -19,29 +19,68 @@ struct BundleEntry {
     executable: bool,
 }
 
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(super) fn archive_path(project: &Project, output: &Path) -> PathBuf {
+    output.join(format!("{}-{}.app.tar.gz", project.binary, project.version))
+}
+
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(super) fn write(
     project: &Project,
     app: &Path,
     output: &Path,
+    sign_seed: Option<&[u8; 32]>,
 ) -> Result<PathBuf, Box<dyn Error>> {
     let mtime = resolve_mtime(std::env::var("SOURCE_DATE_EPOCH").ok().as_deref())?;
-    write_with_mtime(project, app, output, mtime)
+    write_with_mtime_and_seed(project, app, output, mtime, sign_seed)
 }
 
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[cfg(test)]
 fn write_with_mtime(
     project: &Project,
     app: &Path,
     output: &Path,
     mtime: u64,
 ) -> Result<PathBuf, Box<dyn Error>> {
-    let entries = collect_bundle_entries(project, app)?;
+    write_with_mtime_and_seed(project, app, output, mtime, None)
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[cfg_attr(debug_assertions, inline(never))]
+fn write_with_mtime_and_seed(
+    project: &Project,
+    app: &Path,
+    output: &Path,
+    mtime: u64,
+    sign_seed: Option<&[u8; 32]>,
+) -> Result<PathBuf, Box<dyn Error>> {
+    let mut entries = collect_bundle_entries(project, app)?;
     let bundle_root = format!("{}.app", project.name);
+    let archive = archive_path(project, output);
+    if let Some(seed) = sign_seed {
+        let core_tar = build_reproducible_tar(&entries, mtime)?;
+        let archive_name = format!("{}-{}.app.tar.gz", project.binary, project.version);
+        let (_, sig_bytes) = super::sign::sign_artifact_bytes_with_meta(
+            &archive_name,
+            &core_tar,
+            &project.identifier,
+            &project.version,
+            "macos",
+            std::env::consts::ARCH,
+            Some(mtime),
+            seed,
+        )?;
+        entries.insert(
+            format!("{bundle_root}/{}", super::sign::MACOS_EMBEDDED_SIG_PATH),
+            BundleEntry {
+                bytes: sig_bytes,
+                executable: false,
+            },
+        );
+    }
     let app_dir = write_app_dir(&entries, output, &bundle_root)?;
     let archive_bytes = build_reproducible_tar_gz(&entries, mtime)?;
-    let archive_path = output.join(format!("{}-{}.app.tar.gz", project.binary, project.version));
-    std::fs::write(&archive_path, archive_bytes)?;
+    std::fs::write(&archive, archive_bytes)?;
     Ok(app_dir)
 }
 
@@ -520,6 +559,110 @@ fn write_octal(slot: &mut [u8], value: u64) {
     slot[width] = 0;
 }
 
+// verifies the embedded bundle signature against the canonical bundle tar
+#[cfg_attr(not(test), allow(dead_code))]
+#[cfg_attr(debug_assertions, inline(never))]
+pub(super) fn verify_embedded_tar_signature(
+    tar_bytes: &[u8],
+    expected_public_key: &[u8; 32],
+) -> Result<super::sign::VerifiedDetachedSignature, String> {
+    if tar_bytes.len() < 1024 || !tar_bytes.len().is_multiple_of(512) {
+        return Err("macos bundle tar length is not a valid 512-byte multiple".to_string());
+    }
+    let sig_suffix = format!("/{}", super::sign::MACOS_EMBEDDED_SIG_PATH);
+    let mut core_entries: BTreeMap<String, BundleEntry> = BTreeMap::new();
+    let mut sig_bytes: Option<Vec<u8>> = None;
+    let mut uniform_mtime: Option<u64> = None;
+    let mut off = 0usize;
+    while off + 512 <= tar_bytes.len() {
+        let hdr = &tar_bytes[off..off + 512];
+        if hdr.iter().all(|&b| b == 0) {
+            break;
+        }
+        let name = std::str::from_utf8(&hdr[0..100])
+            .map_err(|_| "non-utf8 tar entry name".to_string())?
+            .trim_end_matches('\0');
+        let prefix = std::str::from_utf8(&hdr[345..500])
+            .map_err(|_| "non-utf8 tar entry prefix".to_string())?
+            .trim_end_matches('\0');
+        let path = if prefix.is_empty() {
+            name.to_string()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        let parse_oct = |slice: &[u8], label: &str| -> Result<u64, String> {
+            let text = std::str::from_utf8(slice)
+                .map_err(|_| format!("non-utf8 tar {label}"))?
+                .trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace());
+            u64::from_str_radix(text, 8).map_err(|_| format!("invalid octal tar {label}"))
+        };
+        let mode = parse_oct(&hdr[100..108], "mode")? as u32;
+        let size = parse_oct(&hdr[124..136], "size")? as usize;
+        let entry_mtime = parse_oct(&hdr[136..148], "mtime")?;
+        let stored_sum = parse_oct(&hdr[148..156], "checksum")?;
+        let computed_sum: u64 = hdr
+            .iter()
+            .enumerate()
+            .map(|(i, &b)| {
+                if (148..156).contains(&i) {
+                    u64::from(b' ')
+                } else {
+                    u64::from(b)
+                }
+            })
+            .sum();
+        if stored_sum != computed_sum {
+            return Err(format!("tar header checksum mismatch on {path}"));
+        }
+        if let Some(expected_mtime) = uniform_mtime {
+            if entry_mtime != expected_mtime {
+                return Err(format!(
+                    "non-deterministic tar mtime {entry_mtime} on {path} (expected {expected_mtime})"
+                ));
+            }
+        } else {
+            uniform_mtime = Some(entry_mtime);
+        }
+        let kind = hdr[156];
+        off += 512;
+        let data_end = off
+            .checked_add(size)
+            .filter(|&end| end <= tar_bytes.len())
+            .ok_or_else(|| format!("truncated tar payload for {path}"))?;
+        let data = tar_bytes[off..data_end].to_vec();
+        off += size.next_multiple_of(512);
+        if kind == b'0' {
+            if path.ends_with(&sig_suffix) {
+                if sig_bytes.is_some() {
+                    return Err("duplicate embedded macos bundle signature".to_string());
+                }
+                sig_bytes = Some(data);
+            } else {
+                let executable = mode & 0o111 != 0;
+                if core_entries
+                    .insert(
+                        path.clone(),
+                        BundleEntry {
+                            bytes: data,
+                            executable,
+                        },
+                    )
+                    .is_some()
+                {
+                    return Err(format!("duplicate tar entry {path}"));
+                }
+            }
+        } else if kind != b'5' {
+            return Err(format!("unexpected tar entry kind 0x{kind:02x} for {path}"));
+        }
+    }
+    let sig_bytes = sig_bytes
+        .ok_or_else(|| "macos bundle archive is missing embedded signature".to_string())?;
+    let mtime = uniform_mtime.ok_or_else(|| "macos bundle tar is empty".to_string())?;
+    let core_tar = build_reproducible_tar(&core_entries, mtime).map_err(|e| e.to_string())?;
+    super::sign::verify_artifact_signature_bytes(None, &core_tar, &sig_bytes, expected_public_key)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -908,6 +1051,175 @@ mod tests {
         assert!(
             super::super::sign::verify_manifest_signature_entries(&tampered, &pub_key).is_err()
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_macos_signature_tamper_rejection(
+        entries: &BTreeMap<String, BundleEntry>,
+        mtime: u64,
+        archive: &Path,
+        sig_path: &Path,
+        pub_key: &[u8; 32],
+    ) {
+        let wrong_pk = super::super::sign::ed25519_public_key(&[0x24u8; 32]);
+        let signed_tar = build_reproducible_tar(entries, mtime).unwrap();
+        assert!(verify_embedded_tar_signature(&signed_tar, &wrong_pk).is_err());
+
+        // tampered plist inside .app fails embedded signature verification
+        let mut bad_plist = entries.clone();
+        bad_plist
+            .get_mut("SignedMac.app/Contents/Info.plist")
+            .unwrap()
+            .bytes
+            .push(b' ');
+        let bad_plist_tar = build_reproducible_tar(&bad_plist, mtime).unwrap();
+        assert!(verify_embedded_tar_signature(&bad_plist_tar, pub_key).is_err());
+
+        // flipping executable mode bit on the main binary fails embedded verification
+        let mut bad_mode = entries.clone();
+        bad_mode
+            .get_mut("SignedMac.app/Contents/MacOS/signed_mac")
+            .unwrap()
+            .executable = false;
+        let bad_mode_tar = build_reproducible_tar(&bad_mode, mtime).unwrap();
+        assert!(verify_embedded_tar_signature(&bad_mode_tar, pub_key).is_err());
+
+        // tampering with embedded ceri-bundle.sig metadata fails verification
+        let mut bad_sig = entries.clone();
+        let sig_key = format!("SignedMac.app/{}", crate::sign::MACOS_EMBEDDED_SIG_PATH);
+        let orig = String::from_utf8(bad_sig.get(&sig_key).unwrap().bytes.clone()).unwrap();
+        bad_sig.get_mut(&sig_key).unwrap().bytes = orig.replace("2.2.0", "2.2.1").into_bytes();
+        let bad_sig_tar = build_reproducible_tar(&bad_sig, mtime).unwrap();
+        assert!(verify_embedded_tar_signature(&bad_sig_tar, pub_key).is_err());
+
+        // tampering with detached .app.tar.gz or its .sig fails offline verification
+        let orig_archive = std::fs::read(archive).unwrap();
+        let mut flipped_archive = orig_archive.clone();
+        let idx = flipped_archive.len() - 1;
+        flipped_archive[idx] ^= 0x01;
+        std::fs::write(archive, &flipped_archive).unwrap();
+        assert!(super::super::sign::verify_artifact_signature(archive, sig_path, pub_key).is_err());
+        std::fs::write(archive, &orig_archive).unwrap();
+        assert!(super::super::sign::verify_artifact_signature(archive, sig_path, pub_key).is_ok());
+    }
+
+    #[test]
+    fn macos_embedded_and_detached_signatures_are_deterministic_and_reject_tampering() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "ceri-macos-detached-{}-{nonce}",
+            std::process::id()
+        ));
+        let app = root.join("app");
+        let out1 = root.join("out1");
+        let out2 = root.join("out2");
+        std::fs::create_dir_all(app.join("assets")).unwrap();
+        let project = Project {
+            manifest: root.join("Cargo.toml"),
+            target_directory: root.join("target"),
+            identifier: "dev.ceri.macdetached".into(),
+            name: "SignedMac".into(),
+            version: "2.2.0".into(),
+            description: Some("Deterministic macOS bundle".into()),
+            authors: Vec::new(),
+            publisher: Some("Ceri Labs".into()),
+            binary: "signed_mac".into(),
+            icons: Vec::new(),
+            resources: Vec::new(),
+            sign_command: Vec::new(),
+            mime_types: vec!["text/plain".into()],
+            categories: Vec::new(),
+        };
+        let exec = super::executable_name(&project.binary);
+        std::fs::write(app.join(&exec), b"\xcf\xfa\xed\xfeMAC_DETACHED_BIN").unwrap();
+        std::fs::write(app.join("assets/style.css"), b"body{margin:0}").unwrap();
+
+        let seed = [0x58u8; 32];
+        let pub_key = super::super::sign::ed25519_public_key(&seed);
+        let mtime = 1_700_000_000u64;
+        super::super::sign::sign_app_manifest(
+            &app,
+            &project.identifier,
+            &project.version,
+            &exec,
+            &seed,
+        )
+        .expect("sign macos manifest");
+
+        let app_dir1 = write_with_mtime_and_seed(&project, &app, &out1, mtime, Some(&seed))
+            .expect("write signed macos 1");
+        let app_dir2 = write_with_mtime_and_seed(&project, &app, &out2, mtime, Some(&seed))
+            .expect("write signed macos 2");
+        let archive1 = archive_path(&project, &out1);
+        let archive2 = archive_path(&project, &out2);
+        let gz1 = std::fs::read(&archive1).unwrap();
+        let gz2 = std::fs::read(&archive2).unwrap();
+        assert_eq!(
+            gz1, gz2,
+            "signed .app.tar.gz must be bit-exact reproducible"
+        );
+
+        let embedded_sig_path1 = app_dir1.join(crate::sign::MACOS_EMBEDDED_SIG_PATH);
+        let embedded_sig_path2 = app_dir2.join(crate::sign::MACOS_EMBEDDED_SIG_PATH);
+        let embedded_sig1 = std::fs::read(&embedded_sig_path1).unwrap();
+        assert_eq!(
+            embedded_sig1,
+            std::fs::read(&embedded_sig_path2).unwrap(),
+            "embedded .app signature must be deterministic"
+        );
+
+        let (sig1_path, env1) = super::super::sign::sign_artifact_detached(
+            &archive1,
+            &project.identifier,
+            &project.version,
+            Some(mtime),
+            &seed,
+        )
+        .expect("write detached macos sig 1");
+        let (sig2_path, env2) = super::super::sign::sign_artifact_detached(
+            &archive2,
+            &project.identifier,
+            &project.version,
+            Some(mtime),
+            &seed,
+        )
+        .expect("write detached macos sig 2");
+        assert_eq!(env1, env2);
+        assert_eq!(
+            std::fs::read(&sig1_path).unwrap(),
+            std::fs::read(&sig2_path).unwrap()
+        );
+        let detached =
+            super::super::sign::verify_artifact_signature(&archive1, &sig1_path, &pub_key)
+                .expect("detached .app.tar.gz.sig verifies");
+        assert_eq!(detached.envelope.source_date_epoch, Some(mtime));
+
+        // reconstruct signed tar directly and verify embedded bundle signature
+        let mut entries = collect_bundle_entries(&project, &app).unwrap();
+        entries.insert(
+            format!("SignedMac.app/{}", crate::sign::MACOS_EMBEDDED_SIG_PATH),
+            BundleEntry {
+                bytes: embedded_sig1,
+                executable: false,
+            },
+        );
+        let signed_tar = build_reproducible_tar(&entries, mtime).unwrap();
+        let verified = verify_embedded_tar_signature(&signed_tar, &pub_key)
+            .expect("embedded macos bundle signature verifies");
+        assert_eq!(verified.envelope.identifier, project.identifier);
+        assert_eq!(verified.envelope.source_date_epoch, Some(mtime));
+
+        // unsigned tar fails embedded signature verification
+        let unsigned_entries = collect_bundle_entries(&project, &app).unwrap();
+        let unsigned_tar = build_reproducible_tar(&unsigned_entries, mtime).unwrap();
+        assert!(verify_embedded_tar_signature(&unsigned_tar, &pub_key).is_err());
+
+        assert_macos_signature_tamper_rejection(&entries, mtime, &archive1, &sig1_path, &pub_key);
 
         let _ = std::fs::remove_dir_all(&root);
     }
