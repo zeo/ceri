@@ -844,4 +844,121 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn deb_signed_package_verifies_offline_and_rejects_tampering() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("ceri-deb-sign-{}-{nonce}", std::process::id()));
+        let app = root.join("app");
+        let out = root.join("out");
+        std::fs::create_dir_all(app.join("assets")).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+
+        let project = Project {
+            manifest: root.join("Cargo.toml"),
+            target_directory: root.join("target"),
+            identifier: "dev.ceri.debsigned".into(),
+            name: "DebSigned".into(),
+            version: "3.0.0".into(),
+            description: Some("Signed deb test".into()),
+            authors: vec!["Ada <ada@example.test>".into()],
+            publisher: None,
+            binary: "deb_signed".into(),
+            icons: Vec::new(),
+            resources: Vec::new(),
+            sign_command: Vec::new(),
+            mime_types: Vec::new(),
+            categories: Vec::new(),
+        };
+        std::fs::write(app.join("deb_signed"), b"\x7fELF_SIGNED_PAYLOAD").unwrap();
+        std::fs::write(app.join("assets/data.txt"), b"hello-deb").unwrap();
+
+        let seed = [0x77u8; 32];
+        let pub_key = super::super::sign::ed25519_public_key(&seed);
+        super::super::sign::sign_app_manifest(
+            &app,
+            &project.identifier,
+            &project.version,
+            &project.binary,
+            &seed,
+        )
+        .expect("sign deb manifest");
+
+        let deb_path = write_with_mtime(&project, &app, &out, 1_700_000_000).expect("write deb");
+        let deb_bytes = std::fs::read(&deb_path).unwrap();
+        let mut cursor = 8usize;
+        let mut data_gz = None;
+        while cursor + 60 <= deb_bytes.len() {
+            let name = std::str::from_utf8(&deb_bytes[cursor..cursor + 16])
+                .unwrap()
+                .trim_end();
+            let size: usize = std::str::from_utf8(&deb_bytes[cursor + 48..cursor + 58])
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            cursor += 60;
+            if name == "data.tar.gz" {
+                data_gz = Some(deb_bytes[cursor..cursor + size].to_vec());
+                break;
+            }
+            cursor += size + (size % 2);
+        }
+        let gz = data_gz.expect("data.tar.gz");
+        let mut child = std::process::Command::new("gzip")
+            .args(["-dc"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("gzip binary available on linux");
+        std::io::Write::write_all(&mut child.stdin.take().unwrap(), &gz).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "gzip -dc failed");
+        let tar = output.stdout;
+        let prefix = "./usr/lib/deb-signed/";
+        let mut unpacked = BTreeMap::new();
+        let mut off = 0usize;
+        while off + 512 <= tar.len() {
+            let hdr = &tar[off..off + 512];
+            if hdr.iter().all(|&b| b == 0) {
+                break;
+            }
+            let name = std::str::from_utf8(&hdr[0..100])
+                .unwrap()
+                .trim_end_matches('\0');
+            let size = usize::from_str_radix(
+                std::str::from_utf8(&hdr[124..136])
+                    .unwrap()
+                    .trim_end_matches('\0')
+                    .trim(),
+                8,
+            )
+            .unwrap();
+            let kind = hdr[156];
+            off += 512;
+            let data = tar[off..off + size].to_vec();
+            off += size.next_multiple_of(512);
+            if kind == b'0'
+                && let Some(rel) = name.strip_prefix(prefix)
+            {
+                unpacked.insert(rel.to_string(), data);
+            }
+        }
+        let verified = super::super::sign::verify_manifest_signature_entries(&unpacked, &pub_key)
+            .expect("deb signed manifest verifies");
+        assert_eq!(verified.manifest.files.len(), 2);
+
+        // tampered payload inside deb fails offline verification
+        let mut tampered = unpacked;
+        tampered.get_mut("assets/data.txt").unwrap()[0] ^= 0x01;
+        assert!(
+            super::super::sign::verify_manifest_signature_entries(&tampered, &pub_key).is_err()
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

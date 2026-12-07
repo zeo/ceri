@@ -13,7 +13,33 @@ use std::time::Duration;
 const PORTAL: &str = "org.freedesktop.portal.Desktop";
 const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
 const CHOOSER: &str = "org.freedesktop.portal.FileChooser";
+const SETTINGS: &str = "org.freedesktop.portal.Settings";
 const MISSING: &str = "no dialog is available: install xdg-desktop-portal, zenity or kdialog";
+
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum PortalColorScheme {
+    #[default]
+    Default,
+    PreferDark,
+    PreferLight,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum PortalContrast {
+    #[default]
+    Normal,
+    High,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct PortalAppearance {
+    pub(crate) color_scheme: PortalColorScheme,
+    pub(crate) contrast: PortalContrast,
+    pub(crate) accent_rgb: Option<[f64; 3]>,
+}
 
 static REQUESTS: AtomicU32 = AtomicU32::new(0);
 
@@ -35,12 +61,117 @@ fn bus_call(member: &str, body: Vec<Value>) -> Message {
     )
 }
 
-fn parent(owner: Option<NativeHandle>) -> String {
+// formats x11 or wayland xdg-foreign parent window identifiers per xdg-desktop-portal spec
+fn format_portal_parent(owner: Option<NativeHandle>, wayland_export: Option<&str>) -> String {
     match owner {
         Some(NativeHandle::Xlib { window }) => format!("x11:{window:x}"),
         Some(NativeHandle::Xcb { window }) => format!("x11:{window:x}"),
+        Some(NativeHandle::Wayland { .. }) => match wayland_export {
+            Some(handle)
+                if !handle.is_empty()
+                    && handle.len() <= 256
+                    && handle
+                        .bytes()
+                        .all(|b| b.is_ascii_graphic() && !matches!(b, b':' | b'/')) =>
+            {
+                format!("wayland:{handle}")
+            }
+            _ => String::new(),
+        },
         _ => String::new(),
     }
+}
+
+fn parent(owner: Option<NativeHandle>) -> String {
+    let export = std::env::var("CERI_WAYLAND_FOREIGN_HANDLE").ok();
+    format_portal_parent(owner, export.as_deref())
+}
+
+// predicts the xdg-desktop-portal request object path before issuing the call to avoid response races
+fn expected_portal_request_path(unique_name: &str, token: &str) -> Option<String> {
+    let trimmed = unique_name.strip_prefix(':')?;
+    if trimmed.is_empty() || token.is_empty() {
+        return None;
+    }
+    let sender = trimmed.replace('.', "_");
+    if !sender
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return None;
+    }
+    Some(format!(
+        "/org/freedesktop/portal/desktop/request/{sender}/{token}"
+    ))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn parse_portal_color_scheme(value: &Value) -> PortalColorScheme {
+    match value.as_i64() {
+        Some(1) => PortalColorScheme::PreferDark,
+        Some(2) => PortalColorScheme::PreferLight,
+        _ => PortalColorScheme::Default,
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn parse_portal_contrast(value: &Value) -> PortalContrast {
+    match value.as_i64() {
+        Some(1) => PortalContrast::High,
+        _ => PortalContrast::Normal,
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn parse_portal_accent_color(value: &Value) -> Option<[f64; 3]> {
+    let items = value.items();
+    if items.len() != 3 {
+        return None;
+    }
+    let r = items[0].as_f64()?;
+    let g = items[1].as_f64()?;
+    let b = items[2].as_f64()?;
+    if [r, g, b]
+        .iter()
+        .all(|c| c.is_finite() && (0.0..=1.0).contains(c))
+    {
+        Some([r, g, b])
+    } else {
+        None
+    }
+}
+
+// queries portal settings interface for appearance color-scheme, contrast, and accent
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn read_portal_appearance_at(address: &str) -> Result<PortalAppearance, String> {
+    let bus = Bus::at(address, |_, _| {})?;
+    let reply = bus.call(Message::call(
+        PORTAL,
+        PORTAL_PATH,
+        SETTINGS,
+        "ReadAll",
+        vec![Value::Array(
+            "s".into(),
+            vec![Value::str("org.freedesktop.appearance")],
+        )],
+    ));
+    bus.close();
+    let body = reply?;
+    let mut out = PortalAppearance::default();
+    if let Some(root) = body.first()
+        && let Some(ns) = root.get("org.freedesktop.appearance")
+    {
+        if let Some(scheme) = ns.get("color-scheme") {
+            out.color_scheme = parse_portal_color_scheme(scheme);
+        }
+        if let Some(contrast) = ns.get("contrast") {
+            out.contrast = parse_portal_contrast(contrast);
+        }
+        if let Some(accent) = ns.get("accent-color") {
+            out.accent_rgb = parse_portal_accent_color(accent);
+        }
+    }
+    Ok(out)
 }
 
 // portal globs match case-sensitively, so each letter takes both cases
@@ -176,6 +307,7 @@ fn ask_portal(
         std::process::id(),
         REQUESTS.fetch_add(1, Ordering::Relaxed)
     );
+    let predicted = expected_portal_request_path(bus.unique_name(), &token);
     let method = match pick {
         Pick::Save => "SaveFile",
         _ => "OpenFile",
@@ -197,7 +329,7 @@ fn ask_portal(
         .and_then(Value::as_str)
         .ok_or("the portal answered without a request")?
         .to_string();
-    // responses to other requests, and ones that came before the reply, pass by
+    // responses to other requests pass by; accept either the returned or spec-predicted path
     loop {
         let signal = match received.recv_timeout(Duration::from_secs(30)) {
             Ok(signal) => signal,
@@ -211,7 +343,10 @@ fn ask_portal(
             }
         };
         match signal.member.as_deref() {
-            Some("Response") if signal.path.as_deref() == Some(request.as_str()) => {
+            Some("Response")
+                if signal.path.as_deref() == Some(request.as_str())
+                    || (predicted.is_some() && signal.path.as_deref() == predicted.as_deref()) =>
+            {
                 let response = signal.body.first().and_then(Value::as_i64);
                 let uris = signal.body.get(1).and_then(|results| results.get("uris"));
                 return Ok(match (response, uris) {
@@ -474,6 +609,53 @@ mod tests {
         );
         assert_eq!(file_path(&Value::str("https://example.com/a")), None);
         assert_eq!(parent(Some(NativeHandle::Xlib { window: 0x2a })), "x11:2a");
+        assert_eq!(
+            format_portal_parent(
+                Some(NativeHandle::Wayland { surface: 0x99 }),
+                Some("xdg_foreign_abc-123")
+            ),
+            "wayland:xdg_foreign_abc-123"
+        );
+        assert_eq!(
+            format_portal_parent(
+                Some(NativeHandle::Wayland { surface: 0x99 }),
+                Some("bad:colon")
+            ),
+            ""
+        );
+        assert_eq!(
+            expected_portal_request_path(":1.42", "ceri_7_0"),
+            Some("/org/freedesktop/portal/desktop/request/1_42/ceri_7_0".into())
+        );
+        assert_eq!(expected_portal_request_path("no_colon", "tok"), None);
+        assert_eq!(
+            parse_portal_color_scheme(&Value::Uint32(1)),
+            PortalColorScheme::PreferDark
+        );
+        assert_eq!(
+            parse_portal_color_scheme(&Value::Uint32(2)),
+            PortalColorScheme::PreferLight
+        );
+        assert_eq!(
+            parse_portal_contrast(&Value::Uint32(1)),
+            PortalContrast::High
+        );
+        assert_eq!(
+            parse_portal_accent_color(&Value::Struct(vec![
+                Value::Double(0.2),
+                Value::Double(0.5),
+                Value::Double(0.9),
+            ])),
+            Some([0.2, 0.5, 0.9])
+        );
+        assert_eq!(
+            parse_portal_accent_color(&Value::Struct(vec![
+                Value::Double(1.5),
+                Value::Double(0.0),
+                Value::Double(0.0),
+            ])),
+            None
+        );
 
         // leading dots, empty extensions, uppercase file schemes, query/fragment, nul rejection, dedup
         assert_eq!(glob_opt(".png"), Some("*.[pP][nN][gG]".into()));
@@ -598,6 +780,28 @@ mod tests {
                         ],
                     ));
                 }
+                Some("ReadAll") => {
+                    let appearance = Value::dict([
+                        ("color-scheme", Value::Uint32(1)),
+                        ("contrast", Value::Uint32(1)),
+                        (
+                            "accent-color",
+                            Value::Struct(vec![
+                                Value::Double(0.25),
+                                Value::Double(0.5),
+                                Value::Double(0.75),
+                            ]),
+                        ),
+                    ]);
+                    let outer = Value::Array(
+                        "{sa{sv}}".into(),
+                        vec![Value::Entry(
+                            Box::new(Value::str("org.freedesktop.appearance")),
+                            Box::new(appearance),
+                        )],
+                    );
+                    let _ = bus.send(&msg.reply(vec![outer]));
+                }
                 _ => {}
             }
         })
@@ -608,6 +812,11 @@ mod tests {
                 vec![Value::str(PORTAL), Value::Uint32(4)],
             ))
             .expect("portal claims name");
+
+        let appearance = read_portal_appearance_at(&address).expect("portal settings ok");
+        assert_eq!(appearance.color_scheme, PortalColorScheme::PreferDark);
+        assert_eq!(appearance.contrast, PortalContrast::High);
+        assert_eq!(appearance.accent_rgb, Some([0.25, 0.5, 0.75]));
 
         let opened = portal_at(&address, &FileDialog::default(), Pick::Files).expect("open ok");
         assert_eq!(opened, Some(vec![PathBuf::from("/tmp/my clip.mp4")]));

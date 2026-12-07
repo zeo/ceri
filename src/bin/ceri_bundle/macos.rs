@@ -844,4 +844,71 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn macos_signed_app_bundle_verifies_offline_and_rejects_tampering() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("ceri-macos-sign-{}-{nonce}", std::process::id()));
+        let app = root.join("app");
+        std::fs::create_dir_all(app.join("assets")).unwrap();
+
+        let project = Project {
+            manifest: root.join("Cargo.toml"),
+            target_directory: root.join("target"),
+            identifier: "dev.ceri.macsigned".into(),
+            name: "SignedMac".into(),
+            version: "2.1.0".into(),
+            description: None,
+            authors: Vec::new(),
+            publisher: None,
+            binary: "signed_mac".into(),
+            icons: Vec::new(),
+            resources: Vec::new(),
+            sign_command: Vec::new(),
+            mime_types: Vec::new(),
+            categories: Vec::new(),
+        };
+        let exec = super::executable_name(&project.binary);
+        std::fs::write(app.join(&exec), b"\xcf\xfa\xed\xfeMAC_SIGNED_BIN").unwrap();
+        std::fs::write(app.join("assets/ui.css"), b"body{color:#fff}").unwrap();
+
+        let seed = [0x42u8; 32];
+        let pub_key = super::super::sign::ed25519_public_key(&seed);
+        super::super::sign::sign_app_manifest(
+            &app,
+            &project.identifier,
+            &project.version,
+            &exec,
+            &seed,
+        )
+        .expect("sign macos app");
+
+        let entries = collect_bundle_entries(&project, &app).expect("collect signed app");
+        let mut unpacked = BTreeMap::new();
+        let bundle_prefix = format!("{}.app/", project.name);
+        let bin_key = format!("{bundle_prefix}Contents/MacOS/{}", project.binary);
+        unpacked.insert(exec.clone(), entries.get(&bin_key).unwrap().bytes.clone());
+        let res_prefix = format!("{bundle_prefix}Contents/Resources/");
+        for (path, entry) in &entries {
+            if let Some(rel) = path.strip_prefix(&res_prefix) {
+                unpacked.insert(rel.to_string(), entry.bytes.clone());
+            }
+        }
+        let verified = super::super::sign::verify_manifest_signature_entries(&unpacked, &pub_key)
+            .expect("macos signed manifest verifies");
+        assert_eq!(verified.manifest.files.len(), 2);
+
+        // tamper packed macos binary and confirm offline verification fails
+        let mut tampered = unpacked.clone();
+        tampered.get_mut(&exec).unwrap()[4] ^= 0xff;
+        assert!(
+            super::super::sign::verify_manifest_signature_entries(&tampered, &pub_key).is_err()
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

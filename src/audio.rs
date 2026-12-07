@@ -591,8 +591,7 @@ mod speakers {
         true
     }
 
-    // queries alsa pcm device hints and keeps output-capable playback device names
-    pub(super) fn enumerate_alsa_playback_devices() -> Vec<String> {
+    fn enumerate_alsa_pcm_devices(exclude_ioid: &[u8]) -> Vec<String> {
         let Some(alsa) = alsa() else {
             return Vec::new();
         };
@@ -614,15 +613,15 @@ mod speakers {
             let mut cursor = hints;
             while !(*cursor).is_null() {
                 let ioid_ptr = read_hint(*cursor, c"IOID".as_ptr());
-                let playback_capable = if ioid_ptr.is_null() {
+                let capable = if ioid_ptr.is_null() {
                     true
                 } else {
                     let ioid = std::ffi::CStr::from_ptr(ioid_ptr).to_bytes();
-                    let ok = ioid != b"Input";
+                    let ok = ioid != exclude_ioid;
                     free(ioid_ptr.cast());
                     ok
                 };
-                if playback_capable {
+                if capable {
                     let name_ptr = read_hint(*cursor, c"NAME".as_ptr());
                     if !name_ptr.is_null() {
                         if let Ok(name) = std::ffi::CStr::from_ptr(name_ptr).to_str() {
@@ -643,6 +642,17 @@ mod speakers {
             let _ = free_hints(hints);
         }
         devices
+    }
+
+    // queries alsa pcm device hints and keeps output-capable playback device names
+    pub(super) fn enumerate_alsa_playback_devices() -> Vec<String> {
+        enumerate_alsa_pcm_devices(b"Input")
+    }
+
+    // queries alsa pcm device hints and keeps input-capable capture device names
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn enumerate_alsa_capture_devices() -> Vec<String> {
+        enumerate_alsa_pcm_devices(b"Output")
     }
 
     // prioritizes desktop mixers before enumerated alsa pcms and skips silent/invalid sinks
@@ -915,8 +925,8 @@ mod tests {
     #[test]
     fn alsa_device_enumeration_and_candidate_fallback_selection() {
         use super::speakers::{
-            alsa, enumerate_alsa_playback_devices, open_alsa_from_candidates,
-            select_alsa_candidates,
+            alsa, enumerate_alsa_capture_devices, enumerate_alsa_playback_devices,
+            open_alsa_from_candidates, select_alsa_candidates,
         };
 
         let api = alsa().expect("libasound.so.2 should load on linux");
@@ -924,12 +934,16 @@ mod tests {
         assert!(api.device_name_get_hint.is_some());
         assert!(api.device_name_free_hint.is_some());
 
-        // live hint query must never panic and must omit null/discard/empty entries
-        let live = enumerate_alsa_playback_devices();
-        for name in &live {
-            assert!(!name.is_empty());
-            assert!(!name.eq_ignore_ascii_case("null"));
-            assert!(!name.eq_ignore_ascii_case("discard"));
+        // live hint queries must never panic and must omit null/discard/empty entries
+        for live in [
+            enumerate_alsa_playback_devices(),
+            enumerate_alsa_capture_devices(),
+        ] {
+            for name in &live {
+                assert!(!name.is_empty());
+                assert!(!name.eq_ignore_ascii_case("null"));
+                assert!(!name.eq_ignore_ascii_case("discard"));
+            }
         }
 
         let mock_enum: Vec<String> = vec![

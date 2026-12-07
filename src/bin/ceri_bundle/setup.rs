@@ -965,4 +965,59 @@ mod tests {
         assert_eq!(capped.len(), 255);
         assert!(capped.encode_utf16().count() <= MAX_SHORTCUT_DESC_UTF16);
     }
+
+    #[test]
+    fn setup_signed_payload_verifies_offline_and_rejects_tampering() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("ceri-setup-sign-{}-{nonce}", std::process::id()));
+        let app = root.join("app");
+        std::fs::create_dir_all(app.join("assets")).unwrap();
+        std::fs::write(app.join("clip.exe"), b"MZ_SETUP_BIN").unwrap();
+        std::fs::write(app.join("assets/a.txt"), b"hello-win").unwrap();
+
+        let seed = [0x99u8; 32];
+        let pub_key = crate::sign::ed25519_public_key(&seed);
+        crate::sign::sign_app_manifest(&app, "lt.rot.clip", "1.0.0", "clip.exe", &seed)
+            .expect("sign setup manifest");
+
+        let mut files = Vec::new();
+        let mut body = Vec::new();
+        for (rel, path) in crate::app_files(&app).unwrap() {
+            let data = std::fs::read(path).unwrap();
+            files.push((rel, data.len() as u64));
+            body.extend_from_slice(&data);
+        }
+        files.push((UNINSTALLER.to_string(), 4));
+        body.extend_from_slice(b"UNIN");
+
+        let mut hdr = header(Kind::Setup);
+        hdr.files = files;
+        let mut exe = image();
+        exe.extend(pack(&hdr, &body));
+
+        let (unpacked_hdr, unpacked_body) = unpack(&exe).unwrap().expect("unpack signed setup");
+        let mut entries = std::collections::BTreeMap::new();
+        let mut cursor = 0usize;
+        for (rel, len) in unpacked_hdr.files {
+            let end = cursor + len as usize;
+            if !rel.eq_ignore_ascii_case(UNINSTALLER) {
+                entries.insert(rel, unpacked_body[cursor..end].to_vec());
+            }
+            cursor = end;
+        }
+        let verified = crate::sign::verify_manifest_signature_entries(&entries, &pub_key)
+            .expect("windows setup signed manifest verifies");
+        assert_eq!(verified.manifest.files.len(), 2);
+
+        // flip one byte in packed clip.exe and confirm offline verification rejects it
+        let mut tampered = entries;
+        tampered.get_mut("clip.exe").unwrap()[0] ^= 0x80;
+        assert!(crate::sign::verify_manifest_signature_entries(&tampered, &pub_key).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

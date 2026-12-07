@@ -255,10 +255,172 @@ impl GpuBuffer {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct GpuMapMode(u32);
+
+impl GpuMapMode {
+    pub const READ: Self = Self(1 << 0);
+    pub const WRITE: Self = Self(1 << 1);
+
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    pub const fn from_bits(bits: u32) -> Self {
+        Self(bits)
+    }
+
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
+impl BitOr for GpuMapMode {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self::Output {
+        Self(self.0 | rhs.0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum GpuBufferMapState {
+    #[default]
+    Unmapped,
+    Pending,
+    Mapped,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct GpuMapTicket {
+    buffer_id: u64,
+    generation: u64,
+}
+
+impl GpuMapTicket {
+    pub const fn buffer_id(self) -> u64 {
+        self.buffer_id
+    }
+
+    pub const fn generation(self) -> u64 {
+        self.generation
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GpuDrawIndirectArgs {
+    pub vertex_count: u32,
+    pub instance_count: u32,
+    pub first_vertex: u32,
+    pub first_instance: u32,
+}
+
+impl GpuDrawIndirectArgs {
+    pub const BYTE_SIZE: u64 = 16;
+
+    pub const fn to_bytes(self) -> [u8; 16] {
+        let a = self.vertex_count.to_le_bytes();
+        let b = self.instance_count.to_le_bytes();
+        let c = self.first_vertex.to_le_bytes();
+        let d = self.first_instance.to_le_bytes();
+        [
+            a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3], c[0], c[1], c[2], c[3], d[0], d[1],
+            d[2], d[3],
+        ]
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < Self::BYTE_SIZE as usize {
+            return None;
+        }
+        Some(Self {
+            vertex_count: u32::from_le_bytes(bytes[0..4].try_into().ok()?),
+            instance_count: u32::from_le_bytes(bytes[4..8].try_into().ok()?),
+            first_vertex: u32::from_le_bytes(bytes[8..12].try_into().ok()?),
+            first_instance: u32::from_le_bytes(bytes[12..16].try_into().ok()?),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GpuDrawIndexedIndirectArgs {
+    pub index_count: u32,
+    pub instance_count: u32,
+    pub first_index: u32,
+    pub base_vertex: i32,
+    pub first_instance: u32,
+}
+
+impl GpuDrawIndexedIndirectArgs {
+    pub const BYTE_SIZE: u64 = 20;
+
+    pub const fn to_bytes(self) -> [u8; 20] {
+        let a = self.index_count.to_le_bytes();
+        let b = self.instance_count.to_le_bytes();
+        let c = self.first_index.to_le_bytes();
+        let d = self.base_vertex.to_le_bytes();
+        let e = self.first_instance.to_le_bytes();
+        [
+            a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3], c[0], c[1], c[2], c[3], d[0], d[1],
+            d[2], d[3], e[0], e[1], e[2], e[3],
+        ]
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < Self::BYTE_SIZE as usize {
+            return None;
+        }
+        Some(Self {
+            index_count: u32::from_le_bytes(bytes[0..4].try_into().ok()?),
+            instance_count: u32::from_le_bytes(bytes[4..8].try_into().ok()?),
+            first_index: u32::from_le_bytes(bytes[8..12].try_into().ok()?),
+            base_vertex: i32::from_le_bytes(bytes[12..16].try_into().ok()?),
+            first_instance: u32::from_le_bytes(bytes[16..20].try_into().ok()?),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GpuDispatchIndirectArgs {
+    pub workgroup_count_x: u32,
+    pub workgroup_count_y: u32,
+    pub workgroup_count_z: u32,
+}
+
+impl GpuDispatchIndirectArgs {
+    pub const BYTE_SIZE: u64 = 12;
+
+    pub const fn to_bytes(self) -> [u8; 12] {
+        let a = self.workgroup_count_x.to_le_bytes();
+        let b = self.workgroup_count_y.to_le_bytes();
+        let c = self.workgroup_count_z.to_le_bytes();
+        [
+            a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3], c[0], c[1], c[2], c[3],
+        ]
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < Self::BYTE_SIZE as usize {
+            return None;
+        }
+        Some(Self {
+            workgroup_count_x: u32::from_le_bytes(bytes[0..4].try_into().ok()?),
+            workgroup_count_y: u32::from_le_bytes(bytes[4..8].try_into().ok()?),
+            workgroup_count_z: u32::from_le_bytes(bytes[8..12].try_into().ok()?),
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum GpuTextureFormat {
     Rgba8Unorm,
     Bgra8Unorm,
+    Rgba16Float,
+    Rgb10a2Unorm,
     R32Uint,
     R32Float,
     Depth24Plus,
@@ -267,11 +429,255 @@ pub enum GpuTextureFormat {
 
 impl GpuTextureFormat {
     pub const fn bytes_per_pixel(self) -> u32 {
-        4
+        match self {
+            Self::Rgba16Float => 8,
+            _ => 4,
+        }
+    }
+
+    pub const fn is_hdr(self) -> bool {
+        matches!(self, Self::Rgba16Float | Self::Rgb10a2Unorm)
+    }
+
+    pub const fn is_presentable(self) -> bool {
+        matches!(
+            self,
+            Self::Rgba8Unorm | Self::Bgra8Unorm | Self::Rgba16Float | Self::Rgb10a2Unorm
+        )
     }
 
     pub const fn is_depth(self) -> bool {
         matches!(self, Self::Depth24Plus | Self::Depth32Float)
+    }
+}
+
+// ieee 754 binary16 round-to-nearest-even encoding for scrgb hdr surfaces
+pub fn f32_to_f16(value: f32) -> u16 {
+    let bits = value.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let mant = bits & 0x007f_ffff;
+    if exp == 0xff {
+        if mant == 0 {
+            return sign | 0x7c00;
+        }
+        let nan_payload = ((mant >> 13) as u16).max(1);
+        return sign | 0x7c00 | nan_payload;
+    }
+    let half_exp = exp - 127 + 15;
+    if half_exp >= 0x1f {
+        return sign | 0x7c00;
+    }
+    if half_exp <= 0 {
+        if half_exp < -10 {
+            return sign;
+        }
+        let full_mant = mant | 0x0080_0000;
+        let shift = (14 - half_exp) as u32;
+        let truncated = full_mant >> shift;
+        let remainder = full_mant & ((1u32 << shift) - 1);
+        let half_lsb = 1u32 << (shift - 1);
+        let rounded = if remainder > half_lsb || (remainder == half_lsb && (truncated & 1) != 0) {
+            truncated + 1
+        } else {
+            truncated
+        };
+        return sign | (rounded as u16);
+    }
+    let truncated = mant >> 13;
+    let remainder = mant & 0x1fff;
+    let rounded = if remainder > 0x1000 || (remainder == 0x1000 && (truncated & 1) != 0) {
+        truncated + 1
+    } else {
+        truncated
+    };
+    if rounded == 0x0400 {
+        let next_exp = (half_exp + 1) as u16;
+        if next_exp >= 0x1f {
+            sign | 0x7c00
+        } else {
+            sign | (next_exp << 10)
+        }
+    } else {
+        sign | ((half_exp as u16) << 10) | (rounded as u16)
+    }
+}
+
+pub fn f16_to_f32(bits: u16) -> f32 {
+    let sign = u32::from(bits & 0x8000) << 16;
+    let exp = u32::from((bits >> 10) & 0x1f);
+    let mant = u32::from(bits & 0x03ff);
+    let out = if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            let mut m = mant;
+            let mut e: i32 = -14;
+            while (m & 0x0400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x03ff;
+            let f_exp = ((e + 127) as u32) << 23;
+            sign | f_exp | (m << 13)
+        }
+    } else if exp == 0x1f {
+        if mant == 0 {
+            sign | 0x7f80_0000
+        } else {
+            sign | 0x7fc0_0000 | (mant << 13)
+        }
+    } else {
+        let f_exp = (exp + (127 - 15)) << 23;
+        sign | f_exp | (mant << 13)
+    };
+    f32::from_bits(out)
+}
+
+pub fn pack_rgb10a2_unorm(c: [f32; 4]) -> u32 {
+    let to_u10 = |v: f32| (v.clamp(0.0, 1.0) * 1023.0 + 0.5).floor() as u32;
+    let to_u2 = |v: f32| (v.clamp(0.0, 1.0) * 3.0 + 0.5).floor() as u32;
+    to_u10(c[0]) | (to_u10(c[1]) << 10) | (to_u10(c[2]) << 20) | (to_u2(c[3]) << 30)
+}
+
+pub fn unpack_rgb10a2_unorm(word: u32) -> [f32; 4] {
+    [
+        (word & 0x3ff) as f32 / 1023.0,
+        ((word >> 10) & 0x3ff) as f32 / 1023.0,
+        ((word >> 20) & 0x3ff) as f32 / 1023.0,
+        ((word >> 30) & 0x3) as f32 / 3.0,
+    ]
+}
+
+pub fn srgb_to_linear(v: f32) -> f32 {
+    let c = v.clamp(0.0, 1.0);
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+pub fn linear_to_srgb(v: f32) -> f32 {
+    let c = v.clamp(0.0, 1.0);
+    if c <= 0.003_130_8 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+// smpte st 2084 pq oetf mapping linear luminance normalized to 10000 nits into 0..=1
+pub fn pq_oetf_st2084(linear_norm: f32) -> f32 {
+    const M1: f64 = 2610.0 / 16384.0;
+    const M2: f64 = 2523.0 / 4096.0 * 128.0;
+    const C1: f64 = 3424.0 / 4096.0;
+    const C2: f64 = 2413.0 / 4096.0 * 32.0;
+    const C3: f64 = 2392.0 / 4096.0 * 32.0;
+    let y = f64::from(linear_norm.clamp(0.0, 1.0));
+    let ym1 = y.powf(M1);
+    let num = C1 + C2 * ym1;
+    let den = 1.0 + C3 * ym1;
+    (num / den).powf(M2) as f32
+}
+
+// smpte st 2084 pq eotf mapping pq signal 0..=1 back to linear luminance normalized to 10000 nits
+pub fn pq_eotf_st2084(pq: f32) -> f32 {
+    const M1: f64 = 2610.0 / 16384.0;
+    const M2: f64 = 2523.0 / 4096.0 * 128.0;
+    const C1: f64 = 3424.0 / 4096.0;
+    const C2: f64 = 2413.0 / 4096.0 * 32.0;
+    const C3: f64 = 2392.0 / 4096.0 * 32.0;
+    let n = f64::from(pq.clamp(0.0, 1.0)).powf(1.0 / M2);
+    let num = (n - C1).max(0.0);
+    let den = (C2 - C3 * n).max(1e-12);
+    (num / den).powf(1.0 / M1).clamp(0.0, 1.0) as f32
+}
+
+// itu-r bt.2087 linear bt.709/srgb primaries to bt.2020 primaries
+pub fn bt709_to_bt2020(rgb: [f32; 3]) -> [f32; 3] {
+    [
+        0.627_404 * rgb[0] + 0.329_283 * rgb[1] + 0.043_313 * rgb[2],
+        0.069_097 * rgb[0] + 0.919_540 * rgb[1] + 0.011_362 * rgb[2],
+        0.016_391 * rgb[0] + 0.088_013 * rgb[1] + 0.895_595 * rgb[2],
+    ]
+}
+
+// itu-r bt.2087 linear bt.2020 primaries back to bt.709/srgb primaries
+pub fn bt2020_to_bt709(rgb: [f32; 3]) -> [f32; 3] {
+    [
+        1.660_491 * rgb[0] - 0.587_641 * rgb[1] - 0.072_850 * rgb[2],
+        -0.124_550 * rgb[0] + 1.132_9 * rgb[1] - 0.008_349 * rgb[2],
+        -0.018_151 * rgb[0] - 0.100_579 * rgb[1] + 1.118_73 * rgb[2],
+    ]
+}
+
+pub fn decode_pixel_slice(format: GpuTextureFormat, px: &[u8]) -> [f32; 4] {
+    match format {
+        GpuTextureFormat::Rgba8Unorm => [
+            f32::from(px[0]) / 255.0,
+            f32::from(px[1]) / 255.0,
+            f32::from(px[2]) / 255.0,
+            f32::from(px[3]) / 255.0,
+        ],
+        GpuTextureFormat::Bgra8Unorm => [
+            f32::from(px[2]) / 255.0,
+            f32::from(px[1]) / 255.0,
+            f32::from(px[0]) / 255.0,
+            f32::from(px[3]) / 255.0,
+        ],
+        GpuTextureFormat::Rgba16Float => [
+            f16_to_f32(u16::from_le_bytes([px[0], px[1]])),
+            f16_to_f32(u16::from_le_bytes([px[2], px[3]])),
+            f16_to_f32(u16::from_le_bytes([px[4], px[5]])),
+            f16_to_f32(u16::from_le_bytes([px[6], px[7]])),
+        ],
+        GpuTextureFormat::Rgb10a2Unorm => {
+            unpack_rgb10a2_unorm(u32::from_le_bytes([px[0], px[1], px[2], px[3]]))
+        }
+        GpuTextureFormat::R32Uint => [
+            u32::from_le_bytes([px[0], px[1], px[2], px[3]]) as f32,
+            0.0,
+            0.0,
+            1.0,
+        ],
+        GpuTextureFormat::R32Float
+        | GpuTextureFormat::Depth24Plus
+        | GpuTextureFormat::Depth32Float => [
+            f32::from_le_bytes([px[0], px[1], px[2], px[3]]),
+            0.0,
+            0.0,
+            1.0,
+        ],
+    }
+}
+
+pub fn encode_pixel_slice(format: GpuTextureFormat, c: [f32; 4], dst: &mut [u8]) {
+    let to_u8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5).floor() as u8;
+    match format {
+        GpuTextureFormat::Rgba8Unorm => {
+            dst[..4].copy_from_slice(&[to_u8(c[0]), to_u8(c[1]), to_u8(c[2]), to_u8(c[3])]);
+        }
+        GpuTextureFormat::Bgra8Unorm => {
+            dst[..4].copy_from_slice(&[to_u8(c[2]), to_u8(c[1]), to_u8(c[0]), to_u8(c[3])]);
+        }
+        GpuTextureFormat::Rgba16Float => {
+            dst[0..2].copy_from_slice(&f32_to_f16(c[0]).to_le_bytes());
+            dst[2..4].copy_from_slice(&f32_to_f16(c[1]).to_le_bytes());
+            dst[4..6].copy_from_slice(&f32_to_f16(c[2]).to_le_bytes());
+            dst[6..8].copy_from_slice(&f32_to_f16(c[3]).to_le_bytes());
+        }
+        GpuTextureFormat::Rgb10a2Unorm => {
+            dst[..4].copy_from_slice(&pack_rgb10a2_unorm(c).to_le_bytes());
+        }
+        GpuTextureFormat::R32Uint => {
+            dst[..4].copy_from_slice(&(to_u8(c[0]) as u32).to_le_bytes());
+        }
+        GpuTextureFormat::R32Float
+        | GpuTextureFormat::Depth24Plus
+        | GpuTextureFormat::Depth32Float => {
+            dst[..4].copy_from_slice(&c[0].to_le_bytes());
+        }
     }
 }
 
@@ -694,6 +1100,69 @@ pub enum GpuCanvasAlphaMode {
     Premultiplied,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum GpuColorSpace {
+    #[default]
+    Srgb,
+    ScRgbLinear,
+    Hdr10Pq,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum GpuToneMappingMode {
+    #[default]
+    Standard,
+    Extended,
+    Reinhard,
+    AcesFilmic,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GpuHdrMetadata {
+    pub max_content_light_level_nits: f32,
+    pub max_frame_average_light_level_nits: f32,
+    pub sdr_white_level_nits: f32,
+}
+
+impl Default for GpuHdrMetadata {
+    fn default() -> Self {
+        Self {
+            max_content_light_level_nits: 1000.0,
+            max_frame_average_light_level_nits: 400.0,
+            sdr_white_level_nits: 80.0,
+        }
+    }
+}
+
+pub fn tone_map_rgb(rgb: [f32; 3], mode: GpuToneMappingMode, peak_sdr_ratio: f32) -> [f32; 3] {
+    match mode {
+        GpuToneMappingMode::Standard => [
+            rgb[0].clamp(0.0, 1.0),
+            rgb[1].clamp(0.0, 1.0),
+            rgb[2].clamp(0.0, 1.0),
+        ],
+        GpuToneMappingMode::Extended => rgb,
+        GpuToneMappingMode::Reinhard => {
+            let l_white = peak_sdr_ratio.max(1.0);
+            let l_white_sq = l_white * l_white;
+            let map = |v: f32| {
+                let x = v.max(0.0);
+                ((x * (1.0 + x / l_white_sq)) / (1.0 + x)).clamp(0.0, 1.0)
+            };
+            [map(rgb[0]), map(rgb[1]), map(rgb[2])]
+        }
+        GpuToneMappingMode::AcesFilmic => {
+            let map = |v: f32| {
+                let x = v.max(0.0);
+                let num = x * (2.51 * x + 0.03);
+                let den = x * (2.43 * x + 0.59) + 0.14;
+                (num / den).clamp(0.0, 1.0)
+            };
+            [map(rgb[0]), map(rgb[1]), map(rgb[2])]
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GpuCanvasConfiguration {
     pub width: u32,
@@ -717,10 +1186,53 @@ impl GpuCanvasConfiguration {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct GpuHdrCanvasConfiguration {
+    pub width: u32,
+    pub height: u32,
+    pub format: GpuTextureFormat,
+    pub usage: GpuTextureUsage,
+    pub alpha_mode: GpuCanvasAlphaMode,
+    pub color_space: GpuColorSpace,
+    pub tone_mapping: GpuToneMappingMode,
+    pub hdr_metadata: GpuHdrMetadata,
+}
+
+impl GpuHdrCanvasConfiguration {
+    pub fn scrgb_f16(width: u32, height: u32) -> Self {
+        Self {
+            width,
+            height,
+            format: GpuTextureFormat::Rgba16Float,
+            usage: GpuTextureUsage::RENDER_ATTACHMENT | GpuTextureUsage::COPY_SRC,
+            alpha_mode: GpuCanvasAlphaMode::Opaque,
+            color_space: GpuColorSpace::ScRgbLinear,
+            tone_mapping: GpuToneMappingMode::Extended,
+            hdr_metadata: GpuHdrMetadata::default(),
+        }
+    }
+
+    pub fn hdr10_rgb10a2(width: u32, height: u32) -> Self {
+        Self {
+            width,
+            height,
+            format: GpuTextureFormat::Rgb10a2Unorm,
+            usage: GpuTextureUsage::RENDER_ATTACHMENT | GpuTextureUsage::COPY_SRC,
+            alpha_mode: GpuCanvasAlphaMode::Opaque,
+            color_space: GpuColorSpace::Hdr10Pq,
+            tone_mapping: GpuToneMappingMode::Extended,
+            hdr_metadata: GpuHdrMetadata::default(),
+        }
+    }
+}
+
 pub struct GpuCanvasSurface {
     device: GpuDevice,
     label: Option<String>,
     config: Option<GpuCanvasConfiguration>,
+    color_space: GpuColorSpace,
+    tone_mapping: GpuToneMappingMode,
+    hdr_metadata: GpuHdrMetadata,
     textures: Vec<GpuTexture>,
     current_slot: usize,
     acquired: bool,
@@ -735,6 +1247,9 @@ impl GpuCanvasSurface {
             device,
             label: label.map(ToOwned::to_owned),
             config: None,
+            color_space: GpuColorSpace::Srgb,
+            tone_mapping: GpuToneMappingMode::Standard,
+            hdr_metadata: GpuHdrMetadata::default(),
             textures: Vec::new(),
             current_slot: 0,
             acquired: false,
@@ -743,14 +1258,48 @@ impl GpuCanvasSurface {
     }
 
     pub fn configure(&mut self, config: GpuCanvasConfiguration) -> Result<(), String> {
-        if !matches!(
-            config.format,
-            GpuTextureFormat::Rgba8Unorm | GpuTextureFormat::Bgra8Unorm
-        ) {
+        let color_space = match config.format {
+            GpuTextureFormat::Rgba16Float => GpuColorSpace::ScRgbLinear,
+            GpuTextureFormat::Rgb10a2Unorm => GpuColorSpace::Hdr10Pq,
+            _ => GpuColorSpace::Srgb,
+        };
+        let tone_mapping = if config.format.is_hdr() {
+            GpuToneMappingMode::Extended
+        } else {
+            GpuToneMappingMode::Standard
+        };
+        self.configure_hdr(GpuHdrCanvasConfiguration {
+            width: config.width,
+            height: config.height,
+            format: config.format,
+            usage: config.usage,
+            alpha_mode: config.alpha_mode,
+            color_space,
+            tone_mapping,
+            hdr_metadata: GpuHdrMetadata::default(),
+        })
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub fn configure_hdr(&mut self, config: GpuHdrCanvasConfiguration) -> Result<(), String> {
+        if !config.format.is_presentable() {
             return Err(format!(
-                "gpu canvas surface format must be Rgba8Unorm or Bgra8Unorm, got {:?}",
+                "gpu canvas surface format must be Rgba8Unorm, Bgra8Unorm, Rgba16Float, or Rgb10a2Unorm, got {:?}",
                 config.format
             ));
+        }
+        if config.color_space == GpuColorSpace::Hdr10Pq && !config.format.is_hdr() {
+            return Err(format!(
+                "hdr10 pq color space requires Rgba16Float or Rgb10a2Unorm, got {:?}",
+                config.format
+            ));
+        }
+        if !config.hdr_metadata.sdr_white_level_nits.is_finite()
+            || config.hdr_metadata.sdr_white_level_nits <= 0.0
+            || !config.hdr_metadata.max_content_light_level_nits.is_finite()
+            || config.hdr_metadata.max_content_light_level_nits <= 0.0
+        {
+            return Err("gpu canvas hdr metadata light levels must be finite and positive".into());
         }
         if config.usage.is_empty() {
             return Err("gpu canvas surface usage must not be empty".to_string());
@@ -793,7 +1342,16 @@ impl GpuCanvasSurface {
         }
         self.unconfigure();
         self.textures = allocated;
-        self.config = Some(config);
+        self.config = Some(GpuCanvasConfiguration {
+            width: config.width,
+            height: config.height,
+            format: config.format,
+            usage: config.usage,
+            alpha_mode: config.alpha_mode,
+        });
+        self.color_space = config.color_space;
+        self.tone_mapping = config.tone_mapping;
+        self.hdr_metadata = config.hdr_metadata;
         self.current_slot = 0;
         self.acquired = false;
         Ok(())
@@ -809,6 +1367,9 @@ impl GpuCanvasSurface {
             self.device.destroy_texture(tex);
         }
         self.config = None;
+        self.color_space = GpuColorSpace::Srgb;
+        self.tone_mapping = GpuToneMappingMode::Standard;
+        self.hdr_metadata = GpuHdrMetadata::default();
         self.current_slot = 0;
         self.acquired = false;
     }
@@ -819,6 +1380,24 @@ impl GpuCanvasSurface {
 
     pub fn configuration(&self) -> Option<&GpuCanvasConfiguration> {
         self.config.as_ref()
+    }
+
+    pub fn color_space(&self) -> GpuColorSpace {
+        self.color_space
+    }
+
+    pub fn tone_mapping(&self) -> GpuToneMappingMode {
+        self.tone_mapping
+    }
+
+    pub fn hdr_metadata(&self) -> GpuHdrMetadata {
+        self.hdr_metadata
+    }
+
+    pub fn is_hdr(&self) -> bool {
+        self.config
+            .as_ref()
+            .is_some_and(|cfg| cfg.format.is_hdr() || self.color_space != GpuColorSpace::Srgb)
     }
 
     pub fn alpha_mode(&self) -> GpuCanvasAlphaMode {
@@ -856,6 +1435,106 @@ impl GpuCanvasSurface {
             return Err("gpu canvas surface has no acquired frame to present".to_string());
         }
         Ok(self.textures[self.current_slot])
+    }
+
+    fn decode_acquired_scrgb_linear(&self) -> Result<Vec<[f32; 4]>, String> {
+        let tex = self.present_texture()?;
+        let raw = self.device.read_texture(tex)?;
+        let fmt = tex.format();
+        let bpp = fmt.bytes_per_pixel() as usize;
+        let alpha_opaque = self.alpha_mode() == GpuCanvasAlphaMode::Opaque;
+        let sdr_white = self.hdr_metadata.sdr_white_level_nits.max(1.0);
+        let mut pixels = Vec::with_capacity(raw.len() / bpp);
+        for chunk in raw.chunks_exact(bpp) {
+            let c = decode_pixel_slice(fmt, chunk);
+            let alpha = if alpha_opaque { 1.0 } else { c[3] };
+            let lin = match self.color_space {
+                GpuColorSpace::Srgb => [
+                    srgb_to_linear(c[0]),
+                    srgb_to_linear(c[1]),
+                    srgb_to_linear(c[2]),
+                ],
+                GpuColorSpace::ScRgbLinear => [c[0], c[1], c[2]],
+                GpuColorSpace::Hdr10Pq => {
+                    let scale = 10_000.0 / sdr_white;
+                    let bt2020 = [
+                        pq_eotf_st2084(c[0]) * scale,
+                        pq_eotf_st2084(c[1]) * scale,
+                        pq_eotf_st2084(c[2]) * scale,
+                    ];
+                    bt2020_to_bt709(bt2020)
+                }
+            };
+            pixels.push([lin[0], lin[1], lin[2], alpha]);
+        }
+        Ok(pixels)
+    }
+
+    // reads the acquired swapchain frame and tone-maps into sdr srgb rgba8
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub fn present_rgba8_sdr(&self) -> Result<Vec<u8>, String> {
+        let pixels = self.decode_acquired_scrgb_linear()?;
+        let peak_ratio = (self.hdr_metadata.max_content_light_level_nits
+            / self.hdr_metadata.sdr_white_level_nits.max(1.0))
+        .max(1.0);
+        let mode = match self.tone_mapping {
+            GpuToneMappingMode::Extended => GpuToneMappingMode::Reinhard,
+            other => other,
+        };
+        let mut out = vec![0u8; pixels.len() * 4];
+        for (i, px) in pixels.iter().enumerate() {
+            let mapped = tone_map_rgb([px[0], px[1], px[2]], mode, peak_ratio);
+            let srgb = [
+                linear_to_srgb(mapped[0]),
+                linear_to_srgb(mapped[1]),
+                linear_to_srgb(mapped[2]),
+                px[3].clamp(0.0, 1.0),
+            ];
+            encode_pixel_slice(
+                GpuTextureFormat::Rgba8Unorm,
+                srgb,
+                &mut out[i * 4..i * 4 + 4],
+            );
+        }
+        Ok(out)
+    }
+
+    // reads the acquired swapchain frame and encodes scrgb linear rgba16float
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub fn present_scrgb_f16(&self) -> Result<Vec<u8>, String> {
+        let pixels = self.decode_acquired_scrgb_linear()?;
+        let mut out = vec![0u8; pixels.len() * 8];
+        for (i, &px) in pixels.iter().enumerate() {
+            encode_pixel_slice(
+                GpuTextureFormat::Rgba16Float,
+                px,
+                &mut out[i * 8..i * 8 + 8],
+            );
+        }
+        Ok(out)
+    }
+
+    // reads the acquired swapchain frame and encodes bt.2020 smpte st 2084 pq rgb10a2unorm
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub fn present_hdr10_rgb10a2(&self) -> Result<Vec<u8>, String> {
+        let pixels = self.decode_acquired_scrgb_linear()?;
+        let nits_scale = self.hdr_metadata.sdr_white_level_nits.max(1.0) / 10_000.0;
+        let mut out = vec![0u8; pixels.len() * 4];
+        for (i, px) in pixels.iter().enumerate() {
+            let bt2020 = bt709_to_bt2020([px[0].max(0.0), px[1].max(0.0), px[2].max(0.0)]);
+            let pq = [
+                pq_oetf_st2084(bt2020[0] * nits_scale),
+                pq_oetf_st2084(bt2020[1] * nits_scale),
+                pq_oetf_st2084(bt2020[2] * nits_scale),
+                px[3].clamp(0.0, 1.0),
+            ];
+            encode_pixel_slice(
+                GpuTextureFormat::Rgb10a2Unorm,
+                pq,
+                &mut out[i * 4..i * 4 + 4],
+            );
+        }
+        Ok(out)
     }
 
     pub fn mark_presented(&mut self) -> u64 {
@@ -1137,11 +1816,173 @@ pub struct GpuCommandBuffer {
     commands: Vec<GpuCommand>,
 }
 
+impl GpuCommandBuffer {
+    pub fn command_count(&self) -> usize {
+        self.commands.len()
+    }
+}
+
 pub struct GpuCommandEncoder {
     commands: Vec<GpuCommand>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GpuRenderBundleEncoderDescriptor {
+    pub label: Option<String>,
+    pub color_format: GpuTextureFormat,
+    pub depth_stencil_format: Option<GpuTextureFormat>,
+    pub sample_count: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct GpuRenderBundle {
+    color_format: GpuTextureFormat,
+    depth_stencil_format: Option<GpuTextureFormat>,
+    sample_count: u32,
+    ops: Vec<RenderDrawOp>,
+}
+
+impl GpuRenderBundle {
+    pub fn draw_count(&self) -> usize {
+        self.ops.len()
+    }
+
+    pub const fn color_format(&self) -> GpuTextureFormat {
+        self.color_format
+    }
+
+    pub const fn depth_stencil_format(&self) -> Option<GpuTextureFormat> {
+        self.depth_stencil_format
+    }
+
+    pub const fn sample_count(&self) -> u32 {
+        self.sample_count
+    }
+}
+
+pub struct GpuRenderBundleEncoder {
+    color_format: GpuTextureFormat,
+    depth_stencil_format: Option<GpuTextureFormat>,
+    sample_count: u32,
+    pipeline: Option<GpuRenderPipeline>,
+    bind_groups: Vec<(u32, GpuBindGroup)>,
+    vertex_buffer: Option<(GpuBuffer, u64)>,
+    index_buffer: Option<(GpuBuffer, GpuIndexFormat, u64)>,
+    ops: Vec<RenderDrawOp>,
+}
+
+impl GpuRenderBundleEncoder {
+    pub fn set_pipeline(&mut self, pipeline: GpuRenderPipeline) {
+        self.pipeline = Some(pipeline);
+    }
+
+    pub fn set_bind_group(&mut self, group_index: u32, group: GpuBindGroup) {
+        if let Some((_, existing)) = self
+            .bind_groups
+            .iter_mut()
+            .find(|(idx, _)| *idx == group_index)
+        {
+            *existing = group;
+        } else {
+            self.bind_groups.push((group_index, group));
+        }
+    }
+
+    pub fn set_vertex_buffer(&mut self, buffer: GpuBuffer, offset: u64) {
+        self.vertex_buffer = Some((buffer, offset));
+    }
+
+    pub fn set_index_buffer(&mut self, buffer: GpuBuffer, format: GpuIndexFormat, offset: u64) {
+        self.index_buffer = Some((buffer, format, offset));
+    }
+
+    pub fn draw(&mut self, vertex_count: u32, first_vertex: u32) {
+        if let Some(pipeline) = self.pipeline {
+            self.ops.push(RenderDrawOp {
+                pipeline,
+                bind_groups: self.bind_groups.clone(),
+                vertex_buffer: self.vertex_buffer,
+                index_buffer: None,
+                viewport: None,
+                scissor: None,
+                occlusion_query: None,
+                draw: RenderDrawKind::NonIndexed {
+                    vertex_count,
+                    first_vertex,
+                },
+            });
+        }
+    }
+
+    pub fn draw_indexed(&mut self, index_count: u32, first_index: u32, base_vertex: i32) {
+        if let Some(pipeline) = self.pipeline {
+            self.ops.push(RenderDrawOp {
+                pipeline,
+                bind_groups: self.bind_groups.clone(),
+                vertex_buffer: self.vertex_buffer,
+                index_buffer: self.index_buffer,
+                viewport: None,
+                scissor: None,
+                occlusion_query: None,
+                draw: RenderDrawKind::Indexed {
+                    index_count,
+                    first_index,
+                    base_vertex,
+                },
+            });
+        }
+    }
+
+    pub fn draw_indirect(&mut self, indirect_buffer: GpuBuffer, indirect_offset: u64) {
+        if let Some(pipeline) = self.pipeline {
+            self.ops.push(RenderDrawOp {
+                pipeline,
+                bind_groups: self.bind_groups.clone(),
+                vertex_buffer: self.vertex_buffer,
+                index_buffer: None,
+                viewport: None,
+                scissor: None,
+                occlusion_query: None,
+                draw: RenderDrawKind::Indirect {
+                    buffer: indirect_buffer,
+                    offset: indirect_offset,
+                },
+            });
+        }
+    }
+
+    pub fn draw_indexed_indirect(&mut self, indirect_buffer: GpuBuffer, indirect_offset: u64) {
+        if let Some(pipeline) = self.pipeline {
+            self.ops.push(RenderDrawOp {
+                pipeline,
+                bind_groups: self.bind_groups.clone(),
+                vertex_buffer: self.vertex_buffer,
+                index_buffer: self.index_buffer,
+                viewport: None,
+                scissor: None,
+                occlusion_query: None,
+                draw: RenderDrawKind::IndexedIndirect {
+                    buffer: indirect_buffer,
+                    offset: indirect_offset,
+                },
+            });
+        }
+    }
+
+    pub fn finish(self) -> GpuRenderBundle {
+        GpuRenderBundle {
+            color_format: self.color_format,
+            depth_stencil_format: self.depth_stencil_format,
+            sample_count: self.sample_count,
+            ops: self.ops,
+        }
+    }
+}
+
 impl GpuCommandEncoder {
+    pub fn command_count(&self) -> usize {
+        self.commands.len()
+    }
     pub fn begin_compute_pass(&mut self) -> GpuComputePass<'_> {
         GpuComputePass {
             encoder: self,
@@ -1461,6 +2302,47 @@ impl GpuRenderPass<'_> {
                 },
             });
         }
+    }
+
+    pub fn execute_bundles(&mut self, bundles: &[&GpuRenderBundle]) -> Result<(), String> {
+        let color_fmt = self.attachment.texture.format();
+        let depth_fmt = self.depth_stencil.map(|d| d.texture.format());
+        let sample_count = self.attachment.texture.sample_count();
+        for bundle in bundles {
+            if bundle.color_format != color_fmt {
+                return Err(format!(
+                    "render bundle color format {:?} does not match pass {:?}",
+                    bundle.color_format, color_fmt
+                ));
+            }
+            if bundle.depth_stencil_format != depth_fmt {
+                return Err(format!(
+                    "render bundle depth format {:?} does not match pass {:?}",
+                    bundle.depth_stencil_format, depth_fmt
+                ));
+            }
+            if bundle.sample_count != sample_count {
+                return Err(format!(
+                    "render bundle sample_count {} does not match pass {sample_count}",
+                    bundle.sample_count
+                ));
+            }
+        }
+        for bundle in bundles {
+            for op in &bundle.ops {
+                let mut cloned = op.clone();
+                cloned.viewport = self.viewport;
+                cloned.scissor = self.scissor;
+                cloned.occlusion_query = self.active_occlusion;
+                self.ops.push(cloned);
+            }
+        }
+        // webgpu resets pass pipeline, bind group, and vertex/index bindings after execute_bundles
+        self.pipeline = None;
+        self.bind_groups.clear();
+        self.vertex_buffer = None;
+        self.index_buffer = None;
+        Ok(())
     }
 }
 
@@ -4789,25 +5671,12 @@ mod wgsl {
                 if lvl != 0 || c[0] >= tex.width || c[1] >= tex.height {
                     return Ok(Value::Vec4([0.0, 0.0, 0.0, 0.0]));
                 }
-                let at = ((c[1] as usize) * (tex.width as usize) + c[0] as usize) * 4;
-                if at + 4 > tex.pixels.len() {
+                let bpp = tex.format.bytes_per_pixel() as usize;
+                let at = ((c[1] as usize) * (tex.width as usize) + c[0] as usize) * bpp;
+                if at + bpp > tex.pixels.len() {
                     return Ok(Value::Vec4([0.0, 0.0, 0.0, 0.0]));
                 }
-                let p = &tex.pixels[at..at + 4];
-                let rgba = match tex.format {
-                    super::GpuTextureFormat::Bgra8Unorm => [
-                        f32::from(p[2]) / 255.0,
-                        f32::from(p[1]) / 255.0,
-                        f32::from(p[0]) / 255.0,
-                        f32::from(p[3]) / 255.0,
-                    ],
-                    _ => [
-                        f32::from(p[0]) / 255.0,
-                        f32::from(p[1]) / 255.0,
-                        f32::from(p[2]) / 255.0,
-                        f32::from(p[3]) / 255.0,
-                    ],
-                };
+                let rgba = super::decode_pixel_slice(tex.format, &tex.pixels[at..at + bpp]);
                 Value::Vec4(rgba)
             }
             Expr::Index { array, index } => {
@@ -5091,40 +5960,6 @@ mod software {
         last_timestamp_ns: u64,
     }
 
-    fn encode_rgba_pixel(format: GpuTextureFormat, c: [f32; 4]) -> [u8; 4] {
-        let to_u8 = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5).floor() as u8;
-        let (r, g, b, a) = (to_u8(c[0]), to_u8(c[1]), to_u8(c[2]), to_u8(c[3]));
-        match format {
-            GpuTextureFormat::Rgba8Unorm => [r, g, b, a],
-            GpuTextureFormat::Bgra8Unorm => [b, g, r, a],
-            GpuTextureFormat::R32Uint => (r as u32).to_le_bytes(),
-            GpuTextureFormat::R32Float
-            | GpuTextureFormat::Depth24Plus
-            | GpuTextureFormat::Depth32Float => c[0].to_le_bytes(),
-        }
-    }
-
-    fn decode_rgba_pixel(format: GpuTextureFormat, px: [u8; 4]) -> [f32; 4] {
-        match format {
-            GpuTextureFormat::Rgba8Unorm => [
-                f32::from(px[0]) / 255.0,
-                f32::from(px[1]) / 255.0,
-                f32::from(px[2]) / 255.0,
-                f32::from(px[3]) / 255.0,
-            ],
-            GpuTextureFormat::Bgra8Unorm => [
-                f32::from(px[2]) / 255.0,
-                f32::from(px[1]) / 255.0,
-                f32::from(px[0]) / 255.0,
-                f32::from(px[3]) / 255.0,
-            ],
-            GpuTextureFormat::R32Uint => [u32::from_le_bytes(px) as f32, 0.0, 0.0, 1.0],
-            GpuTextureFormat::R32Float
-            | GpuTextureFormat::Depth24Plus
-            | GpuTextureFormat::Depth32Float => [f32::from_le_bytes(px), 0.0, 0.0, 1.0],
-        }
-    }
-
     fn blend_pixel(dst: [f32; 4], src: [f32; 4], blend: GpuBlendState) -> [f32; 4] {
         match blend {
             GpuBlendState::Replace => src,
@@ -5210,41 +6045,66 @@ mod software {
     ) {
         let sc = tex.sample_count as usize;
         let format = tex.format;
-        let idx = (((y as usize) * (tex.width as usize) + (x as usize)) * sc + sample as usize) * 4;
+        let bpp = format.bytes_per_pixel() as usize;
+        let idx =
+            (((y as usize) * (tex.width as usize) + (x as usize)) * sc + sample as usize) * bpp;
         let data = tex.level0_mut();
-        if idx + 4 > data.len() {
+        if idx + bpp > data.len() {
             return;
         }
         let final_color = match blend {
             GpuBlendState::Replace => src,
             GpuBlendState::AlphaBlending => {
-                let dst_px: [u8; 4] = data[idx..idx + 4].try_into().unwrap();
-                blend_pixel(decode_rgba_pixel(format, dst_px), src, blend)
+                let dst_c = decode_pixel_slice(format, &data[idx..idx + bpp]);
+                blend_pixel(dst_c, src, blend)
             }
         };
-        let encoded = encode_rgba_pixel(format, final_color);
-        data[idx..idx + 4].copy_from_slice(&encoded);
+        encode_pixel_slice(format, final_color, &mut data[idx..idx + bpp]);
     }
 
     fn resolve_msaa_texture(src: &SwTexture, dst: &mut SwTexture) {
         let sc = src.sample_count as usize;
         let pixels = (src.width as usize) * (src.height as usize);
-        let half = sc / 2;
+        let format = src.format;
+        let dst_format = dst.format;
+        let bpp = format.bytes_per_pixel() as usize;
         let src_data = src.level0();
         let dst_data = dst.level0_mut();
-        for px in 0..pixels {
-            let mut sums = [0usize; 4];
-            let base = px * sc * 4;
-            for s in 0..sc {
-                let off = base + s * 4;
-                for (c, sum) in sums.iter_mut().enumerate() {
-                    *sum += src_data[off + c] as usize;
+        if matches!(
+            format,
+            GpuTextureFormat::Rgba8Unorm | GpuTextureFormat::Bgra8Unorm
+        ) {
+            let half = sc / 2;
+            for px in 0..pixels {
+                let mut sums = [0usize; 4];
+                let base = px * sc * 4;
+                for s in 0..sc {
+                    let off = base + s * 4;
+                    for (c, sum) in sums.iter_mut().enumerate() {
+                        *sum += src_data[off + c] as usize;
+                    }
+                }
+                let out_off = px * 4;
+                for (c, &sum) in sums.iter().enumerate() {
+                    dst_data[out_off + c] = ((sum + half) / sc) as u8;
                 }
             }
-            let out_off = px * 4;
-            for (c, &sum) in sums.iter().enumerate() {
-                dst_data[out_off + c] = ((sum + half) / sc) as u8;
+            return;
+        }
+        let inv = 1.0 / (sc as f32);
+        for px in 0..pixels {
+            let mut sums = [0.0f32; 4];
+            let base = px * sc * bpp;
+            for s in 0..sc {
+                let off = base + s * bpp;
+                let sample = decode_pixel_slice(format, &src_data[off..off + bpp]);
+                for c in 0..4 {
+                    sums[c] += sample[c];
+                }
             }
+            let avg = [sums[0] * inv, sums[1] * inv, sums[2] * inv, sums[3] * inv];
+            let out_off = px * bpp;
+            encode_pixel_slice(dst_format, avg, &mut dst_data[out_off..out_off + bpp]);
         }
     }
 
@@ -5275,9 +6135,9 @@ mod software {
         x: u32,
         y: u32,
     ) -> [f32; 4] {
-        let at = ((y * width + x) * 4) as usize;
-        let px: [u8; 4] = data[at..at + 4].try_into().unwrap();
-        decode_rgba_pixel(format, px)
+        let bpp = format.bytes_per_pixel() as usize;
+        let at = (y as usize * width as usize + x as usize) * bpp;
+        decode_pixel_slice(format, &data[at..at + bpp])
     }
 
     fn sample_texture_subresource(
@@ -5831,11 +6691,11 @@ mod software {
     }
 
     impl SoftwareBackend {
-        fn read_indirect_u32<const N: usize>(
+        fn read_indirect_bytes<const N: usize>(
             &self,
             buffer: GpuBuffer,
             offset: u64,
-        ) -> Result<[u32; N], String> {
+        ) -> Result<[u8; N], String> {
             if !buffer.usage().contains(GpuBufferUsage::INDIRECT) {
                 return Err("indirect buffer missing INDIRECT usage".to_string());
             }
@@ -5848,23 +6708,83 @@ mod software {
                 .ok_or_else(|| format!("unknown indirect buffer {}", buffer.id()))?;
             let start = usize::try_from(offset)
                 .map_err(|_| "indirect buffer offset overflow".to_string())?;
-            let byte_len = N * 4;
             let end = start
-                .checked_add(byte_len)
+                .checked_add(N)
                 .filter(|&e| e <= buf.data.len())
                 .ok_or_else(|| {
                     format!(
-                        "indirect buffer range {start}..+{byte_len} exceeds buffer size {}",
+                        "indirect buffer range {start}..+{N} exceeds buffer size {}",
                         buf.data.len()
                     )
                 })?;
-            let mut out = [0u32; N];
-            for (i, slot) in out.iter_mut().enumerate() {
-                let s = start + i * 4;
-                *slot = u32::from_le_bytes(buf.data[s..s + 4].try_into().unwrap());
+            Ok(buf.data[start..end].try_into().unwrap())
+        }
+
+        fn read_dispatch_indirect_args(
+            &self,
+            buffer: GpuBuffer,
+            offset: u64,
+        ) -> Result<GpuDispatchIndirectArgs, String> {
+            let bytes = self.read_indirect_bytes::<12>(buffer, offset)?;
+            GpuDispatchIndirectArgs::from_bytes(&bytes)
+                .ok_or_else(|| "invalid dispatch indirect args".to_string())
+        }
+
+        fn read_draw_indirect_args(
+            &self,
+            buffer: GpuBuffer,
+            offset: u64,
+        ) -> Result<GpuDrawIndirectArgs, String> {
+            let bytes = self.read_indirect_bytes::<16>(buffer, offset)?;
+            GpuDrawIndirectArgs::from_bytes(&bytes)
+                .ok_or_else(|| "invalid draw indirect args".to_string())
+        }
+
+        fn read_draw_indexed_indirect_args(
+            &self,
+            buffer: GpuBuffer,
+            offset: u64,
+        ) -> Result<GpuDrawIndexedIndirectArgs, String> {
+            let bytes = self.read_indirect_bytes::<20>(buffer, offset)?;
+            GpuDrawIndexedIndirectArgs::from_bytes(&bytes)
+                .ok_or_else(|| "invalid draw indexed indirect args".to_string())
+        }
+
+        fn read_indirect_u32<const N: usize>(
+            &self,
+            buffer: GpuBuffer,
+            offset: u64,
+        ) -> Result<[u32; N], String> {
+            match N {
+                3 => {
+                    let a = self.read_dispatch_indirect_args(buffer, offset)?;
+                    let mut out = [0u32; N];
+                    out[0] = a.workgroup_count_x;
+                    out[1] = a.workgroup_count_y;
+                    out[2] = a.workgroup_count_z;
+                    Ok(out)
+                }
+                4 => {
+                    let a = self.read_draw_indirect_args(buffer, offset)?;
+                    let mut out = [0u32; N];
+                    out[0] = a.vertex_count;
+                    out[1] = a.instance_count;
+                    out[2] = a.first_vertex;
+                    out[3] = a.first_instance;
+                    Ok(out)
+                }
+                5 => {
+                    let a = self.read_draw_indexed_indirect_args(buffer, offset)?;
+                    let mut out = [0u32; N];
+                    out[0] = a.index_count;
+                    out[1] = a.instance_count;
+                    out[2] = a.first_index;
+                    out[3] = a.base_vertex as u32;
+                    out[4] = a.first_instance;
+                    Ok(out)
+                }
+                _ => Err("unsupported indirect word count".to_string()),
             }
-            let _ = end;
-            Ok(out)
         }
 
         #[cfg_attr(debug_assertions, inline(never))]
@@ -6701,9 +7621,12 @@ mod software {
                 depth_slot = Some((d_id, dtex));
             }
             if let GpuLoadOp::Clear(rgba) = attachment.load_op {
-                let encoded = encode_rgba_pixel(target.format, rgba);
-                for px in target.level0_mut().as_chunks_mut::<4>().0 {
-                    *px = encoded;
+                let fmt = target.format;
+                let bpp = fmt.bytes_per_pixel() as usize;
+                let mut encoded = [0u8; 8];
+                encode_pixel_slice(fmt, rgba, &mut encoded[..bpp]);
+                for px in target.level0_mut().chunks_exact_mut(bpp) {
+                    px.copy_from_slice(&encoded[..bpp]);
                 }
             }
             let mut occlusion_deltas: Vec<(u64, u32, u64)> = Vec::new();
@@ -7499,10 +8422,10 @@ mod d3d11 {
     };
     use windows::Win32::Graphics::Dxgi::Common::{
         DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_D24_UNORM_S8_UINT,
-        DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16_UINT,
-        DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_UINT,
-        DXGI_FORMAT_R32G32_FLOAT, DXGI_FORMAT_R32G32B32_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT,
-        DXGI_SAMPLE_DESC,
+        DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM,
+        DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_FLOAT,
+        DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32G32_FLOAT,
+        DXGI_FORMAT_R32G32B32_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_SAMPLE_DESC,
     };
     use windows::Win32::Graphics::Dxgi::IDXGIKeyedMutex;
     #[cfg(feature = "windowed")]
@@ -7666,6 +8589,8 @@ mod d3d11 {
         match format {
             GpuTextureFormat::Rgba8Unorm => DXGI_FORMAT_R8G8B8A8_UNORM,
             GpuTextureFormat::Bgra8Unorm => DXGI_FORMAT_B8G8R8A8_UNORM,
+            GpuTextureFormat::Rgba16Float => DXGI_FORMAT_R16G16B16A16_FLOAT,
+            GpuTextureFormat::Rgb10a2Unorm => DXGI_FORMAT_R10G10B10A2_UNORM,
             GpuTextureFormat::R32Uint => DXGI_FORMAT_R32_UINT,
             GpuTextureFormat::R32Float => DXGI_FORMAT_R32_FLOAT,
             GpuTextureFormat::Depth24Plus => DXGI_FORMAT_D24_UNORM_S8_UINT,
@@ -8855,6 +9780,8 @@ mod d3d11 {
             let format = match src_desc.Format {
                 DXGI_FORMAT_B8G8R8A8_UNORM => GpuTextureFormat::Bgra8Unorm,
                 DXGI_FORMAT_R8G8B8A8_UNORM => GpuTextureFormat::Rgba8Unorm,
+                DXGI_FORMAT_R16G16B16A16_FLOAT => GpuTextureFormat::Rgba16Float,
+                DXGI_FORMAT_R10G10B10A2_UNORM => GpuTextureFormat::Rgb10a2Unorm,
                 _ => return Ok(None),
             };
             if src_desc.Width != width
@@ -8932,12 +9859,9 @@ mod d3d11 {
             if tex.sample_count != 1 {
                 return Err("cannot present multisampled texture directly".to_string());
             }
-            if !matches!(
-                tex.format,
-                GpuTextureFormat::Rgba8Unorm | GpuTextureFormat::Bgra8Unorm
-            ) {
+            if !tex.format.is_presentable() {
                 return Err(format!(
-                    "presentable gpu texture requires Rgba8Unorm or Bgra8Unorm, got {:?}",
+                    "presentable gpu texture requires Rgba8Unorm, Bgra8Unorm, Rgba16Float, or Rgb10a2Unorm, got {:?}",
                     tex.format
                 ));
             }
@@ -10174,9 +11098,11 @@ float4 ps_main(VSOut i) : SV_Target0 { return src_tex.Sample(src_samp, i.uv); }
         ) -> Result<(), String> {
             let indirect = match dispatch {
                 ComputeDispatch::Direct(_) => None,
-                ComputeDispatch::Indirect(buf, offset) => {
-                    Some(self.resolve_indirect_buffer(buf, offset, 12)?)
-                }
+                ComputeDispatch::Indirect(buf, offset) => Some(self.resolve_indirect_buffer(
+                    buf,
+                    offset,
+                    GpuDispatchIndirectArgs::BYTE_SIZE,
+                )?),
             };
             let (shader, decls) = {
                 let p = self
@@ -10765,10 +11691,18 @@ float4 ps_main(VSOut i) : SV_Target0 { return src_tex.Sample(src_samp, i.uv); }
                     };
                     let indirect_binding = match op.draw {
                         RenderDrawKind::Indirect { buffer, offset } => {
-                            Some(self.resolve_indirect_buffer(buffer, offset, 16)?)
+                            Some(self.resolve_indirect_buffer(
+                                buffer,
+                                offset,
+                                GpuDrawIndirectArgs::BYTE_SIZE,
+                            )?)
                         }
                         RenderDrawKind::IndexedIndirect { buffer, offset } => {
-                            Some(self.resolve_indirect_buffer(buffer, offset, 20)?)
+                            Some(self.resolve_indirect_buffer(
+                                buffer,
+                                offset,
+                                GpuDrawIndexedIndirectArgs::BYTE_SIZE,
+                            )?)
                         }
                         _ => None,
                     };
@@ -10966,12 +11900,25 @@ float4 ps_main(VSOut i) : SV_Target0 { return src_tex.Sample(src_samp, i.uv); }
     }
 }
 
+struct BufferMapEntry {
+    size: u64,
+    usage: GpuBufferUsage,
+    state: GpuBufferMapState,
+    mode: Option<GpuMapMode>,
+    offset: u64,
+    len: u64,
+    generation: u64,
+    writable: bool,
+    staging: Vec<u8>,
+}
+
 struct DeviceState {
     info: GpuAdapterInfo,
     limits: GpuLimits,
     next_id: u64,
     shaders: HashMap<u64, ShaderArtifact>,
     bind_groups: HashMap<u64, Vec<GpuBindGroupEntry>>,
+    buffer_maps: HashMap<u64, BufferMapEntry>,
     backend: Box<dyn GpuBackend>,
 }
 
@@ -11177,6 +12124,7 @@ impl GpuAdapter {
             next_id: 1,
             shaders: HashMap::new(),
             bind_groups: HashMap::new(),
+            buffer_maps: HashMap::new(),
             backend,
         }));
         Ok((
@@ -11227,6 +12175,22 @@ impl GpuDevice {
         }
         let id = state.alloc_id();
         state.backend.create_buffer(id, desc)?;
+        // callers such as script/webgpu manage their own mapped_at_creation staging; use
+        // create_buffer_mapped when the host device owns the mapped_at_creation lifecycle
+        state.buffer_maps.insert(
+            id,
+            BufferMapEntry {
+                size: desc.size,
+                usage: desc.usage,
+                state: GpuBufferMapState::Unmapped,
+                mode: None,
+                offset: 0,
+                len: 0,
+                generation: 0,
+                writable: false,
+                staging: Vec::new(),
+            },
+        );
         Ok(GpuBuffer {
             id,
             size: desc.size,
@@ -11234,8 +12198,294 @@ impl GpuDevice {
         })
     }
 
+    pub fn create_buffer_mapped(&self, desc: &GpuBufferDescriptor) -> Result<GpuBuffer, String> {
+        if !desc.size.is_multiple_of(4) {
+            return Err(format!(
+                "mapped_at_creation buffer size {} must be 4-byte aligned",
+                desc.size
+            ));
+        }
+        let staging_len = usize::try_from(desc.size)
+            .map_err(|_| "mapped_at_creation buffer size overflow".to_string())?;
+        let mut owned = desc.clone();
+        owned.mapped_at_creation = true;
+        let buffer = self.create_buffer(&owned)?;
+        let mut state = self.lock();
+        if let Some(entry) = state.buffer_maps.get_mut(&buffer.id()) {
+            entry.state = GpuBufferMapState::Mapped;
+            entry.mode = Some(GpuMapMode::WRITE);
+            entry.offset = 0;
+            entry.len = desc.size;
+            entry.generation = 1;
+            entry.writable = true;
+            entry.staging = vec![0u8; staging_len];
+        }
+        Ok(buffer)
+    }
+
     pub fn destroy_buffer(&self, buffer: GpuBuffer) {
-        self.lock().backend.destroy_buffer(buffer.id());
+        let mut state = self.lock();
+        state.buffer_maps.remove(&buffer.id());
+        state.backend.destroy_buffer(buffer.id());
+    }
+
+    pub fn buffer_map_state(&self, buffer: GpuBuffer) -> Result<GpuBufferMapState, String> {
+        let state = self.lock();
+        state
+            .buffer_maps
+            .get(&buffer.id())
+            .map(|entry| entry.state)
+            .ok_or_else(|| format!("unknown gpu buffer {}", buffer.id()))
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub fn map_buffer_async(
+        &self,
+        buffer: GpuBuffer,
+        mode: GpuMapMode,
+        offset: u64,
+        size: Option<u64>,
+    ) -> Result<GpuMapTicket, String> {
+        let is_read = mode == GpuMapMode::READ;
+        let is_write = mode == GpuMapMode::WRITE;
+        if !is_read && !is_write {
+            return Err("map_buffer_async requires exactly one of READ or WRITE mode".to_string());
+        }
+        if !offset.is_multiple_of(8) {
+            return Err(format!(
+                "map_buffer_async offset {offset} must be 8-byte aligned"
+            ));
+        }
+        let mut state = self.lock();
+        let entry = state
+            .buffer_maps
+            .get_mut(&buffer.id())
+            .ok_or_else(|| format!("unknown gpu buffer {}", buffer.id()))?;
+        if entry.state != GpuBufferMapState::Unmapped {
+            return Err(format!(
+                "gpu buffer {} cannot be mapped while in {:?} state",
+                buffer.id(),
+                entry.state
+            ));
+        }
+        if is_read && !entry.usage.contains(GpuBufferUsage::MAP_READ) {
+            return Err("map_buffer_async(READ) requires MAP_READ buffer usage".to_string());
+        }
+        if is_write && !entry.usage.contains(GpuBufferUsage::MAP_WRITE) {
+            return Err("map_buffer_async(WRITE) requires MAP_WRITE buffer usage".to_string());
+        }
+        if offset > entry.size {
+            return Err(format!(
+                "map_buffer_async offset {offset} exceeds buffer size {}",
+                entry.size
+            ));
+        }
+        let len = size.unwrap_or(entry.size - offset);
+        if !len.is_multiple_of(4) {
+            return Err(format!(
+                "map_buffer_async size {len} must be 4-byte aligned"
+            ));
+        }
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| "map_buffer_async range overflow".to_string())?;
+        if end > entry.size {
+            return Err(format!(
+                "map_buffer_async range {offset}..{end} exceeds buffer size {}",
+                entry.size
+            ));
+        }
+        entry.generation = entry.generation.wrapping_add(1).max(1);
+        entry.state = GpuBufferMapState::Pending;
+        entry.mode = Some(mode);
+        entry.offset = offset;
+        entry.len = len;
+        entry.writable = is_write;
+        entry.staging.clear();
+        Ok(GpuMapTicket {
+            buffer_id: buffer.id(),
+            generation: entry.generation,
+        })
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub fn poll_buffer_map(&self, ticket: &GpuMapTicket) -> Result<GpuBufferMapState, String> {
+        let mut state = self.lock();
+        let (state_now, mode, offset, len) = {
+            let entry = state
+                .buffer_maps
+                .get(&ticket.buffer_id)
+                .ok_or_else(|| format!("unknown gpu buffer {}", ticket.buffer_id))?;
+            if entry.generation != ticket.generation {
+                return Err(format!(
+                    "map ticket for buffer {} was cancelled or superseded",
+                    ticket.buffer_id
+                ));
+            }
+            (entry.state, entry.mode, entry.offset, entry.len)
+        };
+        if state_now != GpuBufferMapState::Pending {
+            return Ok(state_now);
+        }
+        let data = match mode {
+            Some(GpuMapMode::READ) => state.backend.read_buffer(ticket.buffer_id, offset, len)?,
+            Some(GpuMapMode::WRITE) => {
+                let cap = usize::try_from(len)
+                    .map_err(|_| "map_buffer_async staging size overflow".to_string())?;
+                vec![0u8; cap]
+            }
+            _ => return Err("pending buffer map has invalid mode".to_string()),
+        };
+        if let Some(entry) = state.buffer_maps.get_mut(&ticket.buffer_id)
+            && entry.generation == ticket.generation
+        {
+            entry.staging = data;
+            entry.state = GpuBufferMapState::Mapped;
+            return Ok(GpuBufferMapState::Mapped);
+        }
+        Err(format!(
+            "map ticket for buffer {} was invalidated",
+            ticket.buffer_id
+        ))
+    }
+
+    pub fn poll_all_maps(&self) -> Result<usize, String> {
+        let tickets: Vec<GpuMapTicket> = {
+            let state = self.lock();
+            state
+                .buffer_maps
+                .iter()
+                .filter(|(_, e)| e.state == GpuBufferMapState::Pending)
+                .map(|(&buffer_id, e)| GpuMapTicket {
+                    buffer_id,
+                    generation: e.generation,
+                })
+                .collect()
+        };
+        for ticket in &tickets {
+            self.poll_buffer_map(ticket)?;
+        }
+        Ok(tickets.len())
+    }
+
+    pub fn with_mapped_range<R>(
+        &self,
+        buffer: GpuBuffer,
+        offset: u64,
+        size: Option<u64>,
+        f: impl FnOnce(&[u8]) -> R,
+    ) -> Result<R, String> {
+        let state = self.lock();
+        let entry = state
+            .buffer_maps
+            .get(&buffer.id())
+            .ok_or_else(|| format!("unknown gpu buffer {}", buffer.id()))?;
+        if entry.state != GpuBufferMapState::Mapped {
+            return Err(format!(
+                "gpu buffer {} is not mapped (state: {:?})",
+                buffer.id(),
+                entry.state
+            ));
+        }
+        let map_end = entry.offset + entry.len;
+        if offset < entry.offset || offset > map_end {
+            return Err(format!(
+                "mapped range offset {offset} outside mapped span {}..{map_end}",
+                entry.offset
+            ));
+        }
+        let len = size.unwrap_or(map_end - offset);
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| "mapped range overflow".to_string())?;
+        if end > map_end {
+            return Err(format!(
+                "mapped range {offset}..{end} exceeds mapped span {}..{map_end}",
+                entry.offset
+            ));
+        }
+        let rel_start = (offset - entry.offset) as usize;
+        let rel_end = rel_start + len as usize;
+        Ok(f(&entry.staging[rel_start..rel_end]))
+    }
+
+    pub fn read_mapped_range(
+        &self,
+        buffer: GpuBuffer,
+        offset: u64,
+        size: Option<u64>,
+    ) -> Result<Vec<u8>, String> {
+        self.with_mapped_range(buffer, offset, size, |slice| slice.to_vec())
+    }
+
+    pub fn write_mapped_range(
+        &self,
+        buffer: GpuBuffer,
+        offset: u64,
+        data: &[u8],
+    ) -> Result<(), String> {
+        let mut state = self.lock();
+        let entry = state
+            .buffer_maps
+            .get_mut(&buffer.id())
+            .ok_or_else(|| format!("unknown gpu buffer {}", buffer.id()))?;
+        if entry.state != GpuBufferMapState::Mapped {
+            return Err(format!(
+                "gpu buffer {} is not mapped (state: {:?})",
+                buffer.id(),
+                entry.state
+            ));
+        }
+        if !entry.writable {
+            return Err(format!(
+                "gpu buffer {} is mapped read-only and cannot be written",
+                buffer.id()
+            ));
+        }
+        let map_end = entry.offset + entry.len;
+        let end = offset
+            .checked_add(data.len() as u64)
+            .ok_or_else(|| "write_mapped_range overflow".to_string())?;
+        if offset < entry.offset || end > map_end {
+            return Err(format!(
+                "write_mapped_range {offset}..{end} outside mapped span {}..{map_end}",
+                entry.offset
+            ));
+        }
+        let rel_start = (offset - entry.offset) as usize;
+        entry.staging[rel_start..rel_start + data.len()].copy_from_slice(data);
+        Ok(())
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub fn unmap_buffer(&self, buffer: GpuBuffer) -> Result<(), String> {
+        let mut state = self.lock();
+        let commit = {
+            let entry = state
+                .buffer_maps
+                .get_mut(&buffer.id())
+                .ok_or_else(|| format!("unknown gpu buffer {}", buffer.id()))?;
+            let prev = entry.state;
+            let write_back = if prev == GpuBufferMapState::Mapped && entry.writable {
+                Some((entry.offset, std::mem::take(&mut entry.staging)))
+            } else {
+                entry.staging.clear();
+                None
+            };
+            if prev != GpuBufferMapState::Unmapped {
+                entry.generation = entry.generation.wrapping_add(1).max(1);
+            }
+            entry.state = GpuBufferMapState::Unmapped;
+            entry.mode = None;
+            entry.offset = 0;
+            entry.len = 0;
+            entry.writable = false;
+            write_back
+        };
+        if let Some((offset, bytes)) = commit {
+            state.backend.write_buffer(buffer.id(), offset, &bytes)?;
+        }
+        Ok(())
     }
 
     pub fn create_texture(&self, desc: &GpuTextureDescriptor) -> Result<GpuTexture, String> {
@@ -11629,6 +12879,38 @@ impl GpuDevice {
         }
     }
 
+    pub fn create_render_bundle_encoder(
+        &self,
+        desc: &GpuRenderBundleEncoderDescriptor,
+    ) -> Result<GpuRenderBundleEncoder, String> {
+        if desc.color_format.is_depth() {
+            return Err("render bundle color_format cannot be a depth format".to_string());
+        }
+        if !matches!(desc.sample_count, 1 | 4) {
+            return Err(format!(
+                "render bundle sample_count {} must be 1 or 4",
+                desc.sample_count
+            ));
+        }
+        if let Some(ds) = desc.depth_stencil_format
+            && !ds.is_depth()
+        {
+            return Err(format!(
+                "render bundle depth_stencil_format {ds:?} is not a depth format"
+            ));
+        }
+        Ok(GpuRenderBundleEncoder {
+            color_format: desc.color_format,
+            depth_stencil_format: desc.depth_stencil_format,
+            sample_count: desc.sample_count,
+            pipeline: None,
+            bind_groups: Vec::new(),
+            vertex_buffer: None,
+            index_buffer: None,
+            ops: Vec::new(),
+        })
+    }
+
     pub fn read_buffer(
         &self,
         buffer: GpuBuffer,
@@ -11683,6 +12965,104 @@ fn enumerate_linux_render_nodes_in(dir: &std::path::Path) -> Vec<String> {
     nodes.into_iter().map(|(_, path)| path).collect()
 }
 
+fn ensure_buffer_unmapped(
+    maps: &HashMap<u64, BufferMapEntry>,
+    buffer_id: u64,
+    context: &str,
+) -> Result<(), String> {
+    if let Some(entry) = maps.get(&buffer_id)
+        && entry.state != GpuBufferMapState::Unmapped
+    {
+        return Err(format!(
+            "gpu buffer {buffer_id} cannot be used in {context} while in {:?} map state",
+            entry.state
+        ));
+    }
+    Ok(())
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn validate_no_mapped_buffers(
+    maps: &HashMap<u64, BufferMapEntry>,
+    command_buffers: &[GpuCommandBuffer],
+    bind_groups: &HashMap<u64, Vec<GpuBindGroupEntry>>,
+) -> Result<(), String> {
+    let check_groups = |groups: &[(u32, GpuBindGroup)], ctx: &str| -> Result<(), String> {
+        for (_, bg) in groups {
+            if let Some(entries) = bind_groups.get(&bg.id()) {
+                for entry in entries {
+                    if let GpuBindingResource::Buffer { buffer, .. } = entry.resource {
+                        ensure_buffer_unmapped(maps, buffer.id(), ctx)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    };
+    for cb in command_buffers {
+        for cmd in &cb.commands {
+            match cmd {
+                GpuCommand::ComputeDispatch {
+                    bind_groups: bg, ..
+                } => {
+                    check_groups(bg, "compute dispatch")?;
+                }
+                GpuCommand::ComputeDispatchIndirect {
+                    bind_groups: bg,
+                    indirect_buffer,
+                    ..
+                } => {
+                    check_groups(bg, "indirect compute dispatch")?;
+                    ensure_buffer_unmapped(
+                        maps,
+                        indirect_buffer.id(),
+                        "indirect compute dispatch",
+                    )?;
+                }
+                GpuCommand::RenderPass { ops, .. } => {
+                    for op in ops {
+                        check_groups(&op.bind_groups, "render pass")?;
+                        if let Some((vb, _)) = op.vertex_buffer {
+                            ensure_buffer_unmapped(maps, vb.id(), "render pass vertex buffer")?;
+                        }
+                        if let Some((ib, _, _)) = op.index_buffer {
+                            ensure_buffer_unmapped(maps, ib.id(), "render pass index buffer")?;
+                        }
+                        match op.draw {
+                            RenderDrawKind::Indirect { buffer, .. }
+                            | RenderDrawKind::IndexedIndirect { buffer, .. } => {
+                                ensure_buffer_unmapped(
+                                    maps,
+                                    buffer.id(),
+                                    "render pass indirect buffer",
+                                )?;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                GpuCommand::CopyBufferToBuffer { src, dst, .. } => {
+                    ensure_buffer_unmapped(maps, src.id(), "copy_buffer_to_buffer")?;
+                    ensure_buffer_unmapped(maps, dst.id(), "copy_buffer_to_buffer")?;
+                }
+                GpuCommand::CopyTextureToBuffer { dst, .. }
+                | GpuCommand::CopyTextureToBufferEx { dst, .. } => {
+                    ensure_buffer_unmapped(maps, dst.id(), "copy_texture_to_buffer")?;
+                }
+                GpuCommand::CopyBufferToTexture { src, .. }
+                | GpuCommand::CopyBufferToTextureEx { src, .. } => {
+                    ensure_buffer_unmapped(maps, src.id(), "copy_buffer_to_texture")?;
+                }
+                GpuCommand::ResolveQuerySet { destination, .. } => {
+                    ensure_buffer_unmapped(maps, destination.id(), "resolve_query_set")?;
+                }
+                GpuCommand::CopyTextureToTexture { .. } | GpuCommand::WriteTimestamp { .. } => {}
+            }
+        }
+    }
+    Ok(())
+}
+
 impl GpuQueue {
     fn lock(&self) -> std::sync::MutexGuard<'_, DeviceState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
@@ -11692,7 +13072,56 @@ impl GpuQueue {
         if !buffer.usage().contains(GpuBufferUsage::COPY_DST) {
             return Err("write_buffer target missing COPY_DST usage".to_string());
         }
-        self.lock().backend.write_buffer(buffer.id(), offset, data)
+        let mut state = self.lock();
+        ensure_buffer_unmapped(&state.buffer_maps, buffer.id(), "queue.write_buffer")?;
+        state.backend.write_buffer(buffer.id(), offset, data)
+    }
+
+    pub fn write_draw_indirect_args(
+        &self,
+        buffer: GpuBuffer,
+        offset: u64,
+        args: GpuDrawIndirectArgs,
+    ) -> Result<(), String> {
+        if !buffer.usage().contains(GpuBufferUsage::INDIRECT) {
+            return Err("write_draw_indirect_args target missing INDIRECT usage".to_string());
+        }
+        if !offset.is_multiple_of(4) {
+            return Err(format!("indirect offset {offset} must be 4-byte aligned"));
+        }
+        self.write_buffer(buffer, offset, &args.to_bytes())
+    }
+
+    pub fn write_draw_indexed_indirect_args(
+        &self,
+        buffer: GpuBuffer,
+        offset: u64,
+        args: GpuDrawIndexedIndirectArgs,
+    ) -> Result<(), String> {
+        if !buffer.usage().contains(GpuBufferUsage::INDIRECT) {
+            return Err(
+                "write_draw_indexed_indirect_args target missing INDIRECT usage".to_string(),
+            );
+        }
+        if !offset.is_multiple_of(4) {
+            return Err(format!("indirect offset {offset} must be 4-byte aligned"));
+        }
+        self.write_buffer(buffer, offset, &args.to_bytes())
+    }
+
+    pub fn write_dispatch_indirect_args(
+        &self,
+        buffer: GpuBuffer,
+        offset: u64,
+        args: GpuDispatchIndirectArgs,
+    ) -> Result<(), String> {
+        if !buffer.usage().contains(GpuBufferUsage::INDIRECT) {
+            return Err("write_dispatch_indirect_args target missing INDIRECT usage".to_string());
+        }
+        if !offset.is_multiple_of(4) {
+            return Err(format!("indirect offset {offset} must be 4-byte aligned"));
+        }
+        self.write_buffer(buffer, offset, &args.to_bytes())
     }
 
     pub fn write_texture(
@@ -11732,6 +13161,7 @@ impl GpuQueue {
     pub fn submit(&self, command_buffers: &[GpuCommandBuffer]) -> Result<(), String> {
         let mut state = self.lock();
         let limits = state.limits;
+        validate_no_mapped_buffers(&state.buffer_maps, command_buffers, &state.bind_groups)?;
         for cb in command_buffers {
             for cmd in &cb.commands {
                 if let GpuCommand::ComputeDispatch { workgroups, .. } = cmd {
@@ -14799,6 +16229,761 @@ mod tests {
             assert_mipmaps_array_cube_and_subresource_copies(GpuAdapterOptions::warp());
             assert_external_video_texture_import(GpuAdapterOptions::warp());
             assert_occlusion_and_timestamp_queries(GpuAdapterOptions::warp());
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_gpu_driven_indirect_draw_and_dispatch(
+        options: GpuAdapterOptions,
+    ) -> (Vec<u32>, Vec<u8>, Vec<u8>) {
+        let adapter = HostGpu::request_adapter(&options).expect("adapter");
+        let (device, queue) = adapter.request_device().expect("device");
+
+        // stage 1 compute shader writes dispatch + draw + indexed-draw indirect descriptors on gpu
+        let prep_wgsl = r#"
+            @group(0) @binding(0) var<storage, read_write> args: array<u32>;
+            @compute @workgroup_size(1, 1, 1)
+            fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+                if (id.x == 0u) {
+                    args[0] = 3u; args[1] = 1u; args[2] = 1u; args[3] = 0u;
+                    args[4] = 6u; args[5] = 1u; args[6] = 1u; args[7] = 0u;
+                    args[8] = 6u; args[9] = 1u; args[10] = 0u; args[11] = 1u; args[12] = 0u;
+                    args[13] = 6u; args[14] = 0u; args[15] = 0u; args[16] = 0u;
+                }
+            }
+        "#;
+        let work_wgsl = r#"
+            @group(0) @binding(0) var<storage, read_write> out_buf: array<u32>;
+            @compute @workgroup_size(4, 1, 1)
+            fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+                if (id.x < arrayLength(&out_buf)) {
+                    out_buf[id.x] = (id.x + 1u) * 11u;
+                }
+            }
+        "#;
+        let prep_mod = device
+            .create_shader_module(GpuShaderSource::Wgsl(prep_wgsl.to_string()))
+            .expect("prep mod");
+        let prep_pipe = device
+            .create_compute_pipeline(&GpuComputePipelineDescriptor {
+                label: Some("prep-indirect".into()),
+                module: prep_mod,
+                entry_point: "main".into(),
+            })
+            .expect("prep pipe");
+        let work_mod = device
+            .create_shader_module(GpuShaderSource::Wgsl(work_wgsl.to_string()))
+            .expect("work mod");
+        let work_pipe = device
+            .create_compute_pipeline(&GpuComputePipelineDescriptor {
+                label: Some("work-indirect".into()),
+                module: work_mod,
+                entry_point: "main".into(),
+            })
+            .expect("work pipe");
+
+        let indirect_buf = device
+            .create_buffer(&GpuBufferDescriptor {
+                label: Some("indirect-args".into()),
+                size: 80,
+                usage: GpuBufferUsage::STORAGE
+                    | GpuBufferUsage::INDIRECT
+                    | GpuBufferUsage::COPY_SRC
+                    | GpuBufferUsage::COPY_DST,
+                mapped_at_creation: false,
+            })
+            .expect("indirect buf");
+        let out_buf = device
+            .create_buffer(&GpuBufferDescriptor {
+                label: Some("compute-out".into()),
+                size: 64,
+                usage: GpuBufferUsage::STORAGE | GpuBufferUsage::COPY_SRC,
+                mapped_at_creation: false,
+            })
+            .expect("out buf");
+        let readback = device
+            .create_buffer(&GpuBufferDescriptor {
+                label: Some("readback".into()),
+                size: 64,
+                usage: GpuBufferUsage::COPY_DST | GpuBufferUsage::MAP_READ,
+                mapped_at_creation: false,
+            })
+            .expect("readback");
+        let non_indirect = device
+            .create_buffer(&GpuBufferDescriptor {
+                label: Some("no-ind".into()),
+                size: 32,
+                usage: GpuBufferUsage::COPY_DST,
+                mapped_at_creation: false,
+            })
+            .expect("no-ind");
+
+        let prep_bg = device
+            .create_bind_group(&GpuBindGroupDescriptor {
+                label: None,
+                entries: vec![GpuBindGroupEntry {
+                    binding: 0,
+                    resource: GpuBindingResource::Buffer {
+                        buffer: indirect_buf,
+                        offset: 0,
+                        size: None,
+                    },
+                }],
+            })
+            .expect("prep bg");
+        let work_bg = device
+            .create_bind_group(&GpuBindGroupDescriptor {
+                label: None,
+                entries: vec![GpuBindGroupEntry {
+                    binding: 0,
+                    resource: GpuBindingResource::Buffer {
+                        buffer: out_buf,
+                        offset: 0,
+                        size: None,
+                    },
+                }],
+            })
+            .expect("work bg");
+
+        // validate indirect argument byte round-trips
+        let d_args = GpuDrawIndirectArgs {
+            vertex_count: 6,
+            instance_count: 1,
+            first_vertex: 1,
+            first_instance: 0,
+        };
+        assert_eq!(
+            GpuDrawIndirectArgs::from_bytes(&d_args.to_bytes()),
+            Some(d_args)
+        );
+        let di_args = GpuDrawIndexedIndirectArgs {
+            index_count: 6,
+            instance_count: 1,
+            first_index: 0,
+            base_vertex: -2,
+            first_instance: 0,
+        };
+        assert_eq!(
+            GpuDrawIndexedIndirectArgs::from_bytes(&di_args.to_bytes()),
+            Some(di_args)
+        );
+        let disp_args = GpuDispatchIndirectArgs {
+            workgroup_count_x: 3,
+            workgroup_count_y: 1,
+            workgroup_count_z: 1,
+        };
+        assert_eq!(
+            GpuDispatchIndirectArgs::from_bytes(&disp_args.to_bytes()),
+            Some(disp_args)
+        );
+
+        // reject missing indirect flag, unaligned offset, and out-of-bounds offset
+        for (buf, off) in [
+            (non_indirect, 0u64),
+            (indirect_buf, 2u64),
+            (indirect_buf, 72u64),
+        ] {
+            let mut bad = device.create_command_encoder();
+            {
+                let mut cp = bad.begin_compute_pass();
+                cp.set_pipeline(work_pipe);
+                cp.set_bind_group(0, work_bg);
+                cp.dispatch_workgroups_indirect(buf, off);
+            }
+            assert!(queue.submit(&[bad.finish()]).is_err());
+        }
+
+        // vertex buffer: 1 dummy vertex followed by a solid green fullscreen quad (6 verts)
+        let mut verts: Vec<f32> = vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let quad: [[f32; 6]; 6] = [
+            [-1.0, -1.0, 0.0, 1.0, 0.25, 1.0],
+            [1.0, -1.0, 0.0, 1.0, 0.25, 1.0],
+            [1.0, 1.0, 0.0, 1.0, 0.25, 1.0],
+            [-1.0, -1.0, 0.0, 1.0, 0.25, 1.0],
+            [1.0, 1.0, 0.0, 1.0, 0.25, 1.0],
+            [-1.0, 1.0, 0.0, 1.0, 0.25, 1.0],
+        ];
+        for v in quad {
+            verts.extend_from_slice(&v);
+        }
+        let vb_bytes: Vec<u8> = verts.iter().flat_map(|f| f.to_le_bytes()).collect();
+        let vb = device
+            .create_buffer(&GpuBufferDescriptor {
+                label: Some("ind-vb".into()),
+                size: vb_bytes.len() as u64,
+                usage: GpuBufferUsage::VERTEX | GpuBufferUsage::COPY_DST,
+                mapped_at_creation: false,
+            })
+            .expect("vb");
+        queue.write_buffer(vb, 0, &vb_bytes).expect("write vb");
+
+        // indices 0..6 shifted by base_vertex=1 select the green quad
+        let idx_bytes: Vec<u8> = [0u16, 1, 2, 3, 4, 5]
+            .iter()
+            .flat_map(|i| i.to_le_bytes())
+            .collect();
+        let ib = device
+            .create_buffer(&GpuBufferDescriptor {
+                label: Some("ind-ib".into()),
+                size: idx_bytes.len() as u64,
+                usage: GpuBufferUsage::INDEX | GpuBufferUsage::COPY_DST,
+                mapped_at_creation: false,
+            })
+            .expect("ib");
+        queue.write_buffer(ib, 0, &idx_bytes).expect("write ib");
+
+        let rmod = device
+            .create_shader_module(GpuShaderSource::Render(
+                GpuRenderProgram::VertexColoredTriangles,
+            ))
+            .expect("rmod");
+        let rpipe = device
+            .create_render_pipeline(&GpuRenderPipelineDescriptor {
+                label: Some("ind-rpipe".into()),
+                module: rmod,
+                vertex_entry: "vs_main".into(),
+                fragment_entry: "ps_main".into(),
+                target_format: GpuTextureFormat::Rgba8Unorm,
+                topology: GpuPrimitiveTopology::TriangleList,
+                blend: GpuBlendState::Replace,
+                depth_stencil: None,
+                sample_count: 1,
+            })
+            .expect("rpipe");
+        let tex_a = device
+            .create_texture(&GpuTextureDescriptor {
+                label: Some("ind-a".into()),
+                width: 4,
+                height: 4,
+                format: GpuTextureFormat::Rgba8Unorm,
+                usage: GpuTextureUsage::RENDER_ATTACHMENT | GpuTextureUsage::COPY_SRC,
+                dimension: GpuTextureDimension::D2,
+                sample_count: 1,
+            })
+            .expect("tex a");
+        let tex_b = device
+            .create_texture(&GpuTextureDescriptor {
+                label: Some("ind-b".into()),
+                width: 4,
+                height: 4,
+                format: GpuTextureFormat::Rgba8Unorm,
+                usage: GpuTextureUsage::RENDER_ATTACHMENT | GpuTextureUsage::COPY_SRC,
+                dimension: GpuTextureDimension::D2,
+                sample_count: 1,
+            })
+            .expect("tex b");
+        let tex_zero = device
+            .create_texture(&GpuTextureDescriptor {
+                label: Some("ind-zero".into()),
+                width: 4,
+                height: 4,
+                format: GpuTextureFormat::Rgba8Unorm,
+                usage: GpuTextureUsage::RENDER_ATTACHMENT | GpuTextureUsage::COPY_SRC,
+                dimension: GpuTextureDimension::D2,
+                sample_count: 1,
+            })
+            .expect("tex zero");
+
+        let mut enc = device.create_command_encoder();
+        {
+            let mut cp = enc.begin_compute_pass();
+            cp.set_pipeline(prep_pipe);
+            cp.set_bind_group(0, prep_bg);
+            cp.dispatch_workgroups(1, 1, 1);
+            cp.set_pipeline(work_pipe);
+            cp.set_bind_group(0, work_bg);
+            cp.dispatch_workgroups_indirect(indirect_buf, 0);
+        }
+        enc.copy_buffer_to_buffer(out_buf, 0, readback, 0, 64);
+        {
+            let mut rp = enc.begin_render_pass(GpuRenderPassColorAttachment {
+                texture: tex_a,
+                resolve_target: None,
+                load_op: GpuLoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
+                store_op: GpuStoreOp::Store,
+            });
+            rp.set_pipeline(rpipe);
+            rp.set_vertex_buffer(vb, 0);
+            rp.draw_indirect(indirect_buf, 16);
+        }
+        {
+            let mut rp = enc.begin_render_pass(GpuRenderPassColorAttachment {
+                texture: tex_b,
+                resolve_target: None,
+                load_op: GpuLoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
+                store_op: GpuStoreOp::Store,
+            });
+            rp.set_pipeline(rpipe);
+            rp.set_vertex_buffer(vb, 0);
+            rp.set_index_buffer(ib, GpuIndexFormat::Uint16, 0);
+            rp.draw_indexed_indirect(indirect_buf, 32);
+        }
+        {
+            // instance_count == 0 must leave the clear color untouched
+            let mut rp = enc.begin_render_pass(GpuRenderPassColorAttachment {
+                texture: tex_zero,
+                resolve_target: None,
+                load_op: GpuLoadOp::Clear([0.5, 0.0, 0.5, 1.0]),
+                store_op: GpuStoreOp::Store,
+            });
+            rp.set_pipeline(rpipe);
+            rp.set_vertex_buffer(vb, 0);
+            rp.draw_indirect(indirect_buf, 52);
+        }
+        queue.submit(&[enc.finish()]).expect("submit indirect");
+
+        let raw_words = device.read_buffer(readback, 0, 64).expect("read out");
+        let words: Vec<u32> = raw_words
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        // 3 workgroups * 4 threads = 12 lanes written, remaining 4 stay 0
+        let expected_words: Vec<u32> = (0..16)
+            .map(|i| if i < 12 { (i + 1) * 11 } else { 0 })
+            .collect();
+        assert_eq!(words, expected_words);
+
+        let px_a = device.read_texture(tex_a).expect("read tex_a");
+        let px_b = device.read_texture(tex_b).expect("read tex_b");
+        let px_z = device.read_texture(tex_zero).expect("read tex_zero");
+        assert_eq!(px_a, px_b);
+        assert_eq!(&px_a[0..4], &[0, 255, 64, 255]);
+        assert_eq!(&px_z[0..4], &[128, 0, 128, 255]);
+        (words, px_a, px_b)
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_hdr_swapchain_and_tonemap_parity(
+        options: GpuAdapterOptions,
+    ) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
+        // verify f16, rgb10a2, st2084 pq, and bt709/bt2020 color math round-trips
+        for &v in &[0.0f32, 1.0, 2.5, -0.25, 12.5, 65504.0, 0.000_061_035_156] {
+            let back = f16_to_f32(f32_to_f16(v));
+            assert!((back - v).abs() < 0.01, "f16 roundtrip {v} -> {back}");
+        }
+        let packed10 = pack_rgb10a2_unorm([0.5, 1.0, 0.25, 1.0]);
+        let unpacked10 = unpack_rgb10a2_unorm(packed10);
+        assert!((unpacked10[0] - 0.5).abs() < 0.002);
+        assert!((unpacked10[1] - 1.0).abs() < 0.001);
+        assert!((unpacked10[2] - 0.25).abs() < 0.002);
+        assert!((unpacked10[3] - 1.0).abs() < 0.001);
+        for &lin in &[0.0f32, 0.008, 0.01, 0.1, 0.5, 1.0] {
+            let pq = pq_oetf_st2084(lin);
+            let back = pq_eotf_st2084(pq);
+            assert!((back - lin).abs() < 1e-4, "pq roundtrip {lin} -> {back}");
+        }
+        let bt20 = bt709_to_bt2020([0.8, 0.4, 0.2]);
+        let bt709 = bt2020_to_bt709(bt20);
+        for i in 0..3 {
+            assert!((bt709[i] - [0.8, 0.4, 0.2][i]).abs() < 1e-3);
+        }
+
+        let adapter = HostGpu::request_adapter(&options).expect("adapter");
+        let (device, queue) = adapter.request_device().expect("device");
+
+        // scrgb rgba16float swapchain preserves hdr values > 1.0 without clamping
+        let mut surface = device.create_canvas_surface(Some("hdr-scrgb"));
+        assert!(
+            surface
+                .configure_hdr(GpuHdrCanvasConfiguration {
+                    format: GpuTextureFormat::Rgba8Unorm,
+                    color_space: GpuColorSpace::Hdr10Pq,
+                    ..GpuHdrCanvasConfiguration::hdr10_rgb10a2(4, 4)
+                })
+                .is_err()
+        );
+        surface
+            .configure_hdr(GpuHdrCanvasConfiguration::scrgb_f16(4, 4))
+            .expect("configure scrgb hdr");
+        assert!(surface.is_hdr());
+        assert_eq!(surface.color_space(), GpuColorSpace::ScRgbLinear);
+        assert_eq!(surface.tone_mapping(), GpuToneMappingMode::Extended);
+
+        let cur = surface.get_current_texture().expect("acquire hdr frame");
+        let mod_hdr = device
+            .create_shader_module(GpuShaderSource::Render(GpuRenderProgram::FullscreenSolid(
+                [3.0, 1.5, 0.25, 1.0],
+            )))
+            .expect("hdr shader");
+        let pipe_hdr = device
+            .create_render_pipeline(&GpuRenderPipelineDescriptor {
+                label: Some("hdr-solid".into()),
+                module: mod_hdr,
+                vertex_entry: "vs_main".into(),
+                fragment_entry: "ps_main".into(),
+                target_format: GpuTextureFormat::Rgba16Float,
+                topology: GpuPrimitiveTopology::TriangleList,
+                blend: GpuBlendState::Replace,
+                depth_stencil: None,
+                sample_count: 1,
+            })
+            .expect("hdr pipe");
+        let mut enc = device.create_command_encoder();
+        {
+            let mut pass = enc.begin_render_pass(GpuRenderPassColorAttachment {
+                texture: cur,
+                resolve_target: None,
+                load_op: GpuLoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
+                store_op: GpuStoreOp::Store,
+            });
+            pass.set_pipeline(pipe_hdr);
+            pass.draw(3, 0);
+        }
+        queue.submit(&[enc.finish()]).expect("submit hdr");
+
+        let scrgb = surface.present_scrgb_f16().expect("present scrgb");
+        assert_eq!(scrgb.len(), 4 * 4 * 8);
+        let px0 = decode_pixel_slice(GpuTextureFormat::Rgba16Float, &scrgb[0..8]);
+        assert!((px0[0] - 3.0).abs() < 0.01 && (px0[1] - 1.5).abs() < 0.01);
+        assert!((px0[2] - 0.25).abs() < 0.01 && (px0[3] - 1.0).abs() < 0.01);
+
+        let sdr = surface.present_rgba8_sdr().expect("present sdr tonemapped");
+        assert_eq!(sdr.len(), 4 * 4 * 4);
+        // reinhard tone-mapping compresses 3.0 > 1.5 > 0.25 while preserving ordering and alpha=255
+        assert!(sdr[0] > sdr[1] && sdr[1] > sdr[2] && sdr[3] == 255);
+        let aces = tone_map_rgb([3.0, 1.5, 0.25], GpuToneMappingMode::AcesFilmic, 12.5);
+        assert!(aces[0] > aces[1] && aces[1] > aces[2] && aces[0] <= 1.0);
+
+        let hdr10 = surface.present_hdr10_rgb10a2().expect("present hdr10");
+        assert_eq!(hdr10.len(), 4 * 4 * 4);
+        let pq_px = decode_pixel_slice(GpuTextureFormat::Rgb10a2Unorm, &hdr10[0..4]);
+        // 3.0 scrgb = 240 nits -> pq signal > 0.58; alpha = 1.0
+        assert!(pq_px[0] > 0.55 && pq_px[0] > pq_px[2] && (pq_px[3] - 1.0).abs() < 0.01);
+        assert_eq!(surface.mark_presented(), 1);
+
+        // direct rgb10a2unorm render target parity
+        let rt10 = device
+            .create_texture(&GpuTextureDescriptor {
+                label: Some("rt-rgb10a2".into()),
+                width: 4,
+                height: 4,
+                format: GpuTextureFormat::Rgb10a2Unorm,
+                usage: GpuTextureUsage::RENDER_ATTACHMENT | GpuTextureUsage::COPY_SRC,
+                dimension: GpuTextureDimension::D2,
+                sample_count: 1,
+            })
+            .expect("rt10");
+        let pipe10 = device
+            .create_render_pipeline(&GpuRenderPipelineDescriptor {
+                label: Some("rt10-pipe".into()),
+                module: device
+                    .create_shader_module(GpuShaderSource::Render(
+                        GpuRenderProgram::FullscreenSolid([0.75, 0.5, 0.25, 1.0]),
+                    ))
+                    .expect("m10"),
+                vertex_entry: "vs_main".into(),
+                fragment_entry: "ps_main".into(),
+                target_format: GpuTextureFormat::Rgb10a2Unorm,
+                topology: GpuPrimitiveTopology::TriangleList,
+                blend: GpuBlendState::Replace,
+                depth_stencil: None,
+                sample_count: 1,
+            })
+            .expect("pipe10");
+        let mut enc10 = device.create_command_encoder();
+        {
+            let mut pass = enc10.begin_render_pass(GpuRenderPassColorAttachment {
+                texture: rt10,
+                resolve_target: None,
+                load_op: GpuLoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
+                store_op: GpuStoreOp::Store,
+            });
+            pass.set_pipeline(pipe10);
+            pass.draw(3, 0);
+        }
+        queue.submit(&[enc10.finish()]).expect("submit rt10");
+        let rt10_bytes = device.read_texture(rt10).expect("read rt10");
+        let dec10 = decode_pixel_slice(GpuTextureFormat::Rgb10a2Unorm, &rt10_bytes[0..4]);
+        assert!(
+            (dec10[0] - 0.75).abs() < 0.01
+                && (dec10[1] - 0.5).abs() < 0.01
+                && (dec10[2] - 0.25).abs() < 0.01
+        );
+
+        (scrgb, sdr, hdr10, rt10_bytes)
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_render_bundle_and_command_buffer_reuse(
+        options: GpuAdapterOptions,
+    ) -> (Vec<u8>, Vec<u8>) {
+        let adapter = HostGpu::request_adapter(&options).expect("adapter");
+        let (device, queue) = adapter.request_device().expect("device");
+
+        let pipe = device
+            .create_render_pipeline(&GpuRenderPipelineDescriptor {
+                label: Some("bundle-pipe".into()),
+                module: device
+                    .create_shader_module(GpuShaderSource::Render(
+                        GpuRenderProgram::FullscreenSolid([0.2, 0.8, 1.0, 1.0]),
+                    ))
+                    .expect("bundle mod"),
+                vertex_entry: "vs_main".into(),
+                fragment_entry: "ps_main".into(),
+                target_format: GpuTextureFormat::Rgba8Unorm,
+                topology: GpuPrimitiveTopology::TriangleList,
+                blend: GpuBlendState::Replace,
+                depth_stencil: None,
+                sample_count: 1,
+            })
+            .expect("bundle pipe");
+
+        let mut b_enc = device
+            .create_render_bundle_encoder(&GpuRenderBundleEncoderDescriptor {
+                label: Some("reusable-quad".into()),
+                color_format: GpuTextureFormat::Rgba8Unorm,
+                depth_stencil_format: None,
+                sample_count: 1,
+            })
+            .expect("bundle enc");
+        b_enc.set_pipeline(pipe);
+        b_enc.draw(3, 0);
+        let bundle = b_enc.finish();
+        assert_eq!(bundle.draw_count(), 1);
+        assert_eq!(bundle.color_format(), GpuTextureFormat::Rgba8Unorm);
+
+        // mismatched format bundle must be rejected cleanly
+        let wrong_bundle = device
+            .create_render_bundle_encoder(&GpuRenderBundleEncoderDescriptor {
+                label: Some("wrong".into()),
+                color_format: GpuTextureFormat::Bgra8Unorm,
+                depth_stencil_format: None,
+                sample_count: 1,
+            })
+            .expect("wrong enc")
+            .finish();
+
+        let make_rt = |name: &str| {
+            device
+                .create_texture(&GpuTextureDescriptor {
+                    label: Some(name.into()),
+                    width: 4,
+                    height: 4,
+                    format: GpuTextureFormat::Rgba8Unorm,
+                    usage: GpuTextureUsage::RENDER_ATTACHMENT | GpuTextureUsage::COPY_SRC,
+                    dimension: GpuTextureDimension::D2,
+                    sample_count: 1,
+                })
+                .expect("rt")
+        };
+        let rt1 = make_rt("rt1");
+        let rt2 = make_rt("rt2");
+
+        let mut enc = device.create_command_encoder();
+        {
+            let mut pass = enc.begin_render_pass(GpuRenderPassColorAttachment {
+                texture: rt1,
+                resolve_target: None,
+                load_op: GpuLoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
+                store_op: GpuStoreOp::Store,
+            });
+            assert!(pass.execute_bundles(&[&wrong_bundle]).is_err());
+            pass.set_scissor_rect(0, 0, 2, 4);
+            pass.execute_bundles(&[&bundle]).expect("exec bundle 1");
+        }
+        {
+            let mut pass = enc.begin_render_pass(GpuRenderPassColorAttachment {
+                texture: rt2,
+                resolve_target: None,
+                load_op: GpuLoadOp::Clear([1.0, 0.0, 0.0, 1.0]),
+                store_op: GpuStoreOp::Store,
+            });
+            pass.set_scissor_rect(2, 0, 2, 4);
+            pass.execute_bundles(&[&bundle]).expect("exec bundle 2");
+        }
+        assert_eq!(enc.command_count(), 2);
+        let cmd_buf = enc.finish();
+        assert_eq!(cmd_buf.command_count(), 2);
+
+        // submit the same command buffer twice to verify reuse safety
+        queue
+            .submit(std::slice::from_ref(&cmd_buf))
+            .expect("submit 1");
+        queue.submit(&[cmd_buf]).expect("submit 2");
+
+        let px1 = device.read_texture(rt1).expect("read rt1");
+        let px2 = device.read_texture(rt2).expect("read rt2");
+        // rt1 left half cyan, right half black; rt2 left half red, right half cyan
+        assert_eq!(&px1[0..4], &[51, 204, 255, 255]);
+        assert_eq!(&px1[8..12], &[0, 0, 0, 255]);
+        assert_eq!(&px2[0..4], &[255, 0, 0, 255]);
+        assert_eq!(&px2[8..12], &[51, 204, 255, 255]);
+        (px1, px2)
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_async_buffer_map_lifecycle(options: GpuAdapterOptions) -> Vec<u32> {
+        let adapter = HostGpu::request_adapter(&options).expect("adapter");
+        let (device, queue) = adapter.request_device().expect("device");
+
+        // create_buffer_mapped starts mapped and blocks gpu submission until unmap
+        let src_buf = device
+            .create_buffer_mapped(&GpuBufferDescriptor {
+                label: Some("mapped-src".into()),
+                size: 32,
+                usage: GpuBufferUsage::STORAGE
+                    | GpuBufferUsage::COPY_SRC
+                    | GpuBufferUsage::COPY_DST
+                    | GpuBufferUsage::MAP_WRITE,
+                mapped_at_creation: true,
+            })
+            .expect("mapped src");
+        assert_eq!(
+            device.buffer_map_state(src_buf).expect("state"),
+            GpuBufferMapState::Mapped
+        );
+        let init_bytes: Vec<u8> = [10u32, 20, 30, 40, 50, 60, 70, 80]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        device
+            .write_mapped_range(src_buf, 0, &init_bytes)
+            .expect("write mapped_at_creation");
+        assert!(queue.write_buffer(src_buf, 0, &[0; 4]).is_err());
+        assert!(
+            device
+                .map_buffer_async(src_buf, GpuMapMode::WRITE, 0, None)
+                .is_err()
+        );
+
+        let dst_buf = device
+            .create_buffer(&GpuBufferDescriptor {
+                label: Some("mapped-dst".into()),
+                size: 32,
+                usage: GpuBufferUsage::COPY_DST | GpuBufferUsage::MAP_READ,
+                mapped_at_creation: false,
+            })
+            .expect("dst");
+
+        let mut blocked = device.create_command_encoder();
+        blocked.copy_buffer_to_buffer(src_buf, 0, dst_buf, 0, 32);
+        let copy_cb = blocked.finish();
+        assert!(
+            queue.submit(std::slice::from_ref(&copy_cb)).is_err(),
+            "submitting while source buffer is mapped must fail"
+        );
+
+        device.unmap_buffer(src_buf).expect("unmap src");
+        assert_eq!(
+            device.buffer_map_state(src_buf).expect("state"),
+            GpuBufferMapState::Unmapped
+        );
+        assert!(device.read_mapped_range(src_buf, 0, None).is_err());
+
+        queue
+            .submit(std::slice::from_ref(&copy_cb))
+            .expect("copy after unmap");
+
+        // map_async -> pending -> cancel via unmap invalidates ticket
+        let stale_ticket = device
+            .map_buffer_async(dst_buf, GpuMapMode::READ, 0, None)
+            .expect("map pending");
+        assert_eq!(
+            device.buffer_map_state(dst_buf).expect("state"),
+            GpuBufferMapState::Pending
+        );
+        assert!(
+            queue.submit(std::slice::from_ref(&copy_cb)).is_err(),
+            "submitting while destination buffer map is pending must fail"
+        );
+        device.unmap_buffer(dst_buf).expect("cancel pending");
+        assert!(device.poll_buffer_map(&stale_ticket).is_err());
+
+        // aligned sub-range readback + read-only write rejection
+        assert!(
+            device
+                .map_buffer_async(dst_buf, GpuMapMode::READ, 4, Some(8))
+                .is_err(),
+            "offset must be 8-byte aligned"
+        );
+        assert!(
+            device
+                .map_buffer_async(dst_buf, GpuMapMode::READ | GpuMapMode::WRITE, 0, None)
+                .is_err()
+        );
+        let ticket = device
+            .map_buffer_async(dst_buf, GpuMapMode::READ, 8, Some(16))
+            .expect("map subrange");
+        assert_eq!(
+            device.poll_buffer_map(&ticket).expect("poll"),
+            GpuBufferMapState::Mapped
+        );
+        assert!(
+            device
+                .write_mapped_range(dst_buf, 8, &[1, 2, 3, 4])
+                .is_err()
+        );
+        let sub = device
+            .read_mapped_range(dst_buf, 8, Some(16))
+            .expect("read mapped");
+        let words: Vec<u32> = sub
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        assert_eq!(words, vec![30, 40, 50, 60]);
+        device.unmap_buffer(dst_buf).expect("unmap dst");
+
+        // map_async write -> poll -> write_mapped_range -> unmap commits new values
+        let w_ticket = device
+            .map_buffer_async(src_buf, GpuMapMode::WRITE, 8, Some(8))
+            .expect("map write");
+        assert_eq!(device.poll_all_maps().expect("poll all"), 1);
+        assert_eq!(
+            device.poll_buffer_map(&w_ticket).expect("idempotent poll"),
+            GpuBufferMapState::Mapped
+        );
+        let patch: Vec<u8> = [999u32, 1001]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        device
+            .write_mapped_range(src_buf, 8, &patch)
+            .expect("write patch");
+        device.unmap_buffer(src_buf).expect("commit write");
+        queue.submit(&[copy_cb]).expect("copy updated");
+
+        let t2 = device
+            .map_buffer_async(dst_buf, GpuMapMode::READ, 8, Some(16))
+            .expect("map updated");
+        device.poll_buffer_map(&t2).expect("poll updated");
+        let updated = device
+            .with_mapped_range(dst_buf, 8, Some(16), |s| {
+                s.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| u32::from_le_bytes(*c))
+                    .collect::<Vec<u32>>()
+            })
+            .expect("with_mapped_range");
+        assert_eq!(updated, vec![999, 1001, 50, 60]);
+        device.unmap_buffer(dst_buf).expect("final unmap");
+        updated
+    }
+
+    #[test]
+    fn gpu_indirect_hdr_render_bundles_and_async_map_match_across_backends() {
+        let sw_ind = assert_gpu_driven_indirect_draw_and_dispatch(GpuAdapterOptions::software());
+        let sw_hdr = assert_hdr_swapchain_and_tonemap_parity(GpuAdapterOptions::software());
+        let sw_bun = assert_render_bundle_and_command_buffer_reuse(GpuAdapterOptions::software());
+        let sw_map = assert_async_buffer_map_lifecycle(GpuAdapterOptions::software());
+        let _ = (&sw_ind, &sw_hdr, &sw_bun, &sw_map);
+        #[cfg(target_os = "windows")]
+        {
+            let warp_ind = assert_gpu_driven_indirect_draw_and_dispatch(GpuAdapterOptions::warp());
+            assert_eq!(sw_ind, warp_ind, "indirect draw/dispatch sw vs warp");
+            let warp_hdr = assert_hdr_swapchain_and_tonemap_parity(GpuAdapterOptions::warp());
+            assert_eq!(sw_hdr.0, warp_hdr.0, "scrgb f16 sw vs warp");
+            assert_eq!(sw_hdr.1, warp_hdr.1, "sdr tonemap sw vs warp");
+            assert_eq!(sw_hdr.2, warp_hdr.2, "hdr10 rgb10a2 sw vs warp");
+            assert_eq!(sw_hdr.3, warp_hdr.3, "direct rgb10a2 rt sw vs warp");
+            let warp_bun = assert_render_bundle_and_command_buffer_reuse(GpuAdapterOptions::warp());
+            assert_eq!(sw_bun, warp_bun, "render bundle reuse sw vs warp");
+            let warp_map = assert_async_buffer_map_lifecycle(GpuAdapterOptions::warp());
+            assert_eq!(sw_map, warp_map, "async buffer map sw vs warp");
         }
     }
 }

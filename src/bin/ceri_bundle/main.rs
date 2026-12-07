@@ -3,6 +3,7 @@ mod deb;
 mod macos;
 #[cfg(target_os = "windows")]
 mod setup;
+mod sign;
 
 use serde::Deserialize;
 use std::{
@@ -18,23 +19,25 @@ use std::{
 const MAX_BUNDLE_FILES: usize = 4096;
 const MAX_BUNDLE_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
 
-const HELP: &str = "Usage: ceri_bundle [--debug] [--project PATH] [--output PATH]\n\
+const HELP: &str = "Usage: ceri_bundle [--debug] [--project PATH] [--output PATH] [--sign-key PATH]\n\
 \n\
 Build a ceri app and package it: an app folder, and beside it a per-user setup\n\
 executable on Windows or a Debian package on Linux. The project folder holds the\n\
 app's Cargo.toml and its ceri.json.\n\
 \n\
 Options:\n\
-  -p, --project PATH  App project, defaults to the current directory\n\
-  -o, --output PATH   Bundle destination, defaults to ./dist\n\
-      --debug         Build the debug profile instead of release\n\
-  -h, --help          Show this help\n";
+  -p, --project PATH   App project, defaults to the current directory\n\
+  -o, --output PATH    Bundle destination, defaults to ./dist\n\
+      --sign-key PATH  Ed25519 32-byte raw or 64-hex seed to sign ceri-manifest.json\n\
+      --debug          Build the debug profile instead of release\n\
+  -h, --help           Show this help\n";
 
 #[derive(Debug, Eq, PartialEq)]
 struct Options {
     output: PathBuf,
     project: PathBuf,
     release: bool,
+    sign_key: Option<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -158,6 +161,16 @@ fn run() -> Result<(), Box<dyn Error>> {
     }
     project.sign(&executable)?;
     verify_bundle_manifest(&app, &executable_name(&project.binary))?;
+    if let Some(key_path) = &options.sign_key {
+        let seed = sign::load_signing_seed(key_path)?;
+        sign::sign_app_manifest(
+            &app,
+            &project.identifier,
+            &project.version,
+            &executable_name(&project.binary),
+            &seed,
+        )?;
+    }
     println!("{}", executable.display());
     #[cfg(target_os = "windows")]
     println!("{}", setup::write(&project, &app, &output)?.display());
@@ -171,6 +184,7 @@ fn run() -> Result<(), Box<dyn Error>> {
 fn parse_args(args: impl IntoIterator<Item = OsString>) -> io::Result<Action> {
     let mut output = None;
     let mut project = None;
+    let mut sign_key = None;
     let mut release = true;
     let mut args = args.into_iter();
 
@@ -183,6 +197,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> io::Result<Action> {
             }
             Some("-o" | "--output") => &mut output,
             Some("-p" | "--project") => &mut project,
+            Some("--sign-key") => &mut sign_key,
             _ => {
                 return Err(invalid_input(format!(
                     "unknown argument {}",
@@ -204,6 +219,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> io::Result<Action> {
         output: output.unwrap_or_else(|| PathBuf::from("dist")),
         project: project.unwrap_or_else(|| PathBuf::from(".")),
         release,
+        sign_key,
     }))
 }
 
@@ -495,6 +511,11 @@ fn validate_resource_entries(
                 "resource destination {normalized_dest} collides with main executable"
             ));
         }
+        if sign::is_signature_metadata_file(&normalized_dest) {
+            return Err(format!(
+                "resource destination {normalized_dest} is reserved for manifest signatures"
+            ));
+        }
         if !seen.insert(lower) {
             return Err(format!(
                 "duplicate case-insensitive resource destination {normalized_dest}"
@@ -742,6 +763,7 @@ mod tests {
                 output: PathBuf::from("dist"),
                 project: PathBuf::from("."),
                 release: true,
+                sign_key: None,
             }
         );
     }
@@ -754,6 +776,8 @@ mod tests {
             OsString::from("../clip"),
             OsString::from("--output"),
             OsString::from("artifacts/ceri"),
+            OsString::from("--sign-key"),
+            OsString::from("keys/release.ed25519"),
         ])
         .unwrap() else {
             panic!("expected bundle options");
@@ -765,6 +789,7 @@ mod tests {
                 output: PathBuf::from("artifacts/ceri"),
                 project: PathBuf::from("../clip"),
                 release: false,
+                sign_key: Some(PathBuf::from("keys/release.ed25519")),
             }
         );
     }
@@ -917,5 +942,72 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ed25519_signed_manifest_verifies_offline_and_rejects_tampered_payloads() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = env::temp_dir().join(format!("ceri-sign-main-{}-{nonce}", std::process::id()));
+        let app = root.join("app");
+        std::fs::create_dir_all(app.join("assets")).unwrap();
+        let exe = executable_name("signed_demo");
+        std::fs::write(app.join(&exe), b"BINARY_PAYLOAD_V1").unwrap();
+        std::fs::write(app.join("assets/config.json"), b"{\"mode\":\"ok\"}").unwrap();
+
+        let seed_hex = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
+        let key_hex_path = root.join("release.key");
+        std::fs::write(&key_hex_path, format!("{seed_hex}\n")).unwrap();
+        let seed = sign::load_signing_seed(&key_hex_path).expect("hex key loads");
+        let raw_key_path = root.join("release.raw");
+        std::fs::write(&raw_key_path, seed).unwrap();
+        assert_eq!(sign::load_signing_seed(&raw_key_path).unwrap(), seed);
+        let pub_key = sign::ed25519_public_key(&seed);
+
+        let env_sig = sign::sign_app_manifest(&app, "dev.ceri.signed", "1.0.0", &exe, &seed)
+            .expect("manifest signs");
+        assert_eq!(env_sig.algorithm, "ed25519");
+
+        // valid offline verification succeeds
+        let verified = sign::verify_manifest_signature(&app, &pub_key).expect("verify ok");
+        assert_eq!(verified.manifest.identifier, "dev.ceri.signed");
+        assert_eq!(verified.manifest.files.len(), 2);
+
+        // wrong trusted public key fails
+        let wrong_pk = sign::ed25519_public_key(&[0x55u8; 32]);
+        assert!(sign::verify_manifest_signature(&app, &wrong_pk).is_err());
+
+        // extra unsigned file fails
+        std::fs::write(app.join("assets/rogue.bin"), b"evil").unwrap();
+        assert!(sign::verify_manifest_signature(&app, &pub_key).is_err());
+        std::fs::remove_file(app.join("assets/rogue.bin")).unwrap();
+
+        // tampered executable payload fails
+        std::fs::write(app.join(&exe), b"BINARY_PAYLOAD_V2").unwrap();
+        assert!(sign::verify_manifest_signature(&app, &pub_key).is_err());
+        std::fs::write(app.join(&exe), b"BINARY_PAYLOAD_V1").unwrap();
+        assert!(sign::verify_manifest_signature(&app, &pub_key).is_ok());
+
+        // tampered manifest json fails signature verification
+        let manifest_path = app.join(sign::MANIFEST_FILENAME);
+        let orig = std::fs::read(&manifest_path).unwrap();
+        let tampered = String::from_utf8(orig.clone())
+            .unwrap()
+            .replace("1.0.0", "1.0.1");
+        std::fs::write(&manifest_path, tampered).unwrap();
+        assert!(sign::verify_manifest_signature(&app, &pub_key).is_err());
+        std::fs::write(&manifest_path, orig).unwrap();
+
+        // resource colliding with signature metadata is rejected
+        let mut collide = BTreeMap::new();
+        collide.insert(
+            PathBuf::from("m.json"),
+            PathBuf::from(sign::MANIFEST_FILENAME),
+        );
+        assert!(validate_resource_entries(Path::new("proj"), "demo", &collide).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
