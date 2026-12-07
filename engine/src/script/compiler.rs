@@ -419,6 +419,70 @@ pub(super) const PRIVATE_SETTER: u8 = 5;
 
 pub(super) type ObjectShapeEntry = (Box<[Name]>, std::cell::OnceCell<Rc<super::object::Shape>>);
 
+#[cfg(all(
+    target_arch = "x86_64",
+    any(target_os = "windows", target_os = "linux")
+))]
+pub(super) struct JitSlot {
+    state: Cell<u8>,
+    code: std::cell::UnsafeCell<Option<Box<super::jit::JitCode>>>,
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    any(target_os = "windows", target_os = "linux")
+))]
+impl std::fmt::Debug for JitSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("JitSlot")
+    }
+}
+
+#[cfg(all(
+    target_arch = "x86_64",
+    any(target_os = "windows", target_os = "linux")
+))]
+impl JitSlot {
+    pub(super) fn new() -> Self {
+        Self {
+            state: Cell::new(0),
+            code: std::cell::UnsafeCell::new(None),
+        }
+    }
+
+    pub(super) fn get(&self) -> Option<&super::jit::JitCode> {
+        if self.state.get() != 2 {
+            return None;
+        }
+        // safety: written once when state transitions to 2 and cleared only between turns
+        unsafe { (*self.code.get()).as_deref() }
+    }
+
+    pub(super) fn get_cached(&self) -> Option<Option<&super::jit::JitCode>> {
+        match self.state.get() {
+            0 => None,
+            1 => Some(None),
+            _ => Some(unsafe { (*self.code.get()).as_deref() }),
+        }
+    }
+
+    pub(super) fn set(&self, compiled: Option<super::jit::JitCode>) {
+        // safety: initialized under single-threaded VM ownership when state == 0
+        unsafe {
+            *self.code.get() = compiled.map(Box::new);
+        }
+        self.state.set(if unsafe { (*self.code.get()).is_some() } { 2 } else { 1 });
+    }
+
+    pub(super) fn clear(&self) {
+        self.state.set(0);
+        // safety: only invoked between turns when no active VM/JIT frame borrows this code
+        unsafe {
+            *self.code.get() = None;
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct Code {
     pub(super) ops: Vec<Op>,
@@ -493,7 +557,7 @@ pub(super) struct Code {
         target_arch = "x86_64",
         any(target_os = "windows", target_os = "linux")
     ))]
-    pub(super) jit_code: std::cell::OnceCell<Option<super::jit::JitCode>>,
+    pub(super) jit_code: JitSlot,
 }
 
 impl Code {
@@ -2076,7 +2140,7 @@ impl Compiler {
                 target_arch = "x86_64",
                 any(target_os = "windows", target_os = "linux")
             ))]
-            jit_code: std::cell::OnceCell::new(),
+            jit_code: JitSlot::new(),
             names: state.names,
             children,
             classes: state.classes,

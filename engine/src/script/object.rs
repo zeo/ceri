@@ -465,6 +465,25 @@ impl Shape {
         self.keys.len()
     }
 
+    pub(super) fn prune_transitions(&self) {
+        if let Ok(mut map) = self.transitions.try_borrow_mut()
+            && !map.is_empty()
+        {
+            map.retain(|_, weak| weak.strong_count() > 0);
+            if map.is_empty() {
+                map.shrink_to_fit();
+            }
+        }
+        if let Ok(mut list) = self.attr_transitions.try_borrow_mut()
+            && !list.is_empty()
+        {
+            list.retain(|(_, _, weak)| weak.strong_count() > 0);
+            if list.is_empty() {
+                list.shrink_to_fit();
+            }
+        }
+    }
+
     #[inline]
     pub(super) fn longest(&self) -> usize {
         self.longest.get()
@@ -868,7 +887,7 @@ pub(super) struct PropIc(UnsafeCell<PropIcInner>);
 #[repr(C)]
 struct PropIcInner {
     mono: MonoIc,
-    entries: [IcEntry; PIC_SIZE],
+    entries: Option<Box<[IcEntry; PIC_SIZE]>>,
     next: u8,
 }
 
@@ -876,7 +895,7 @@ impl Default for PropIc {
     fn default() -> Self {
         Self(UnsafeCell::new(PropIcInner {
             mono: MonoIc::EMPTY,
-            entries: [const { IcEntry::Empty }; PIC_SIZE],
+            entries: None,
             next: 0,
         }))
     }
@@ -958,9 +977,19 @@ enum IcEntry {
 impl PropIc {
     #[inline]
     fn sync_mono(inner: &mut PropIcInner) {
-        for i in 0..MONO_COUNT {
-            inner.mono.entries[i] = MonoEntry::from_ic_entry(&inner.entries[i]);
+        if let Some(entries) = inner.entries.as_deref() {
+            for i in 0..MONO_COUNT {
+                inner.mono.entries[i] = MonoEntry::from_ic_entry(&entries[i]);
+            }
         }
+    }
+
+    pub(super) fn trim(&self) {
+        // safety: only invoked between turns when no VM frame references this cache
+        let inner = unsafe { &mut *self.0.get() };
+        inner.mono = MonoIc::EMPTY;
+        inner.entries = None;
+        inner.next = 0;
     }
 
     #[inline(always)]
@@ -972,7 +1001,10 @@ impl PropIc {
     fn replace_or_insert(&self, matches_existing: impl Fn(&IcEntry) -> bool, entry: IcEntry) {
         // safety: single-threaded VM, never re-entered during mutation
         let inner = unsafe { &mut *self.0.get() };
-        for (i, slot) in inner.entries.iter_mut().enumerate() {
+        let entries = inner
+            .entries
+            .get_or_insert_with(|| Box::new([const { IcEntry::Empty }; PIC_SIZE]));
+        for (i, slot) in entries.iter_mut().enumerate() {
             if matches_existing(slot) {
                 *slot = entry;
                 if i < MONO_COUNT {
@@ -981,7 +1013,7 @@ impl PropIc {
                 return;
             }
         }
-        for (i, slot) in inner.entries.iter_mut().enumerate() {
+        for (i, slot) in entries.iter_mut().enumerate() {
             if matches!(slot, IcEntry::Empty) {
                 *slot = entry;
                 if i < MONO_COUNT {
@@ -995,7 +1027,7 @@ impl PropIc {
         }
         let slot = inner.next as usize % PIC_SIZE;
         inner.next = inner.next.saturating_add(1);
-        inner.entries[slot] = entry;
+        entries[slot] = entry;
         if slot < MONO_COUNT {
             Self::sync_mono(inner);
         }
@@ -1009,8 +1041,8 @@ impl PropIc {
         }
         inner
             .entries
-            .iter()
-            .any(|entry| matches!(entry, IcEntry::ArrayLength))
+            .as_deref()
+            .is_some_and(|entries| entries.iter().any(|entry| matches!(entry, IcEntry::ArrayLength)))
     }
 
     #[inline]
@@ -1019,10 +1051,11 @@ impl PropIc {
         if inner.mono.entries[0].kind == MONO_STRING_LENGTH {
             return true;
         }
-        inner
-            .entries
-            .iter()
-            .any(|entry| matches!(entry, IcEntry::StringLength))
+        inner.entries.as_deref().is_some_and(|entries| {
+            entries
+                .iter()
+                .any(|entry| matches!(entry, IcEntry::StringLength))
+        })
     }
 
     pub(super) fn record_array_length(&self) {
@@ -1291,7 +1324,7 @@ fn class_jit_flags(class: &ObjectClass) -> u8 {
 #[repr(C)]
 #[derive(Clone)]
 pub(super) struct JsObject {
-    shape: Rc<Shape>,
+    pub(super) shape: Rc<Shape>,
     // the values of the shape's keys, in the same order
     pub(super) properties: Properties,
     pub(super) prototype: Option<ObjectHandle>,
@@ -1911,7 +1944,10 @@ impl JsObject {
         let shape_ptr = Rc::as_ptr(&self.shape);
         // safety: single-threaded VM, entries are read without re-entering PropIc
         let inner = unsafe { &*ic.0.get() };
-        for entry in &inner.entries {
+        let Some(entries) = inner.entries.as_deref() else {
+            return None;
+        };
+        for entry in entries {
             match entry {
                 IcEntry::Empty => break,
                 IcEntry::OwnData { shape, index, .. } => {
@@ -2024,7 +2060,10 @@ impl JsObject {
         let shape_ptr = Rc::as_ptr(&self.shape);
         // safety: single-threaded VM, entries are read without re-entering PropIc
         let inner = unsafe { &*ic.0.get() };
-        for entry in &inner.entries {
+        let Some(entries) = inner.entries.as_deref() else {
+            return Err(value);
+        };
+        for entry in entries {
             match entry {
                 IcEntry::Empty => break,
                 IcEntry::OwnData {
@@ -2085,7 +2124,10 @@ impl JsObject {
         ic: &PropIc,
     ) -> Option<Value> {
         let inner = unsafe { &*ic.0.get() };
-        for entry in &inner.entries {
+        let Some(entries) = inner.entries.as_deref() else {
+            return None;
+        };
+        for entry in entries {
             match entry {
                 IcEntry::Empty => break,
                 IcEntry::ProtoData {
@@ -2113,7 +2155,10 @@ impl JsObject {
         ic: &PropIc,
     ) -> Option<Value> {
         let inner = unsafe { &*ic.0.get() };
-        for entry in &inner.entries {
+        let Some(entries) = inner.entries.as_deref() else {
+            return None;
+        };
+        for entry in entries {
             match entry {
                 IcEntry::Empty => break,
                 IcEntry::StringMethod {

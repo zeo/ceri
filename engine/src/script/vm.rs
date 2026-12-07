@@ -4030,15 +4030,15 @@ impl ScriptRuntime {
                 return Ok(None);
             }
             let code_ref = unsafe { &**code };
-            let jit_opt = if let Some(cached) = code_ref.jit_code.get() {
-                cached.as_ref()
+            let jit_opt = if let Some(cached) = code_ref.jit_code.get_cached() {
+                cached
             } else {
                 let hits = code_ref.jit_hits.get().wrapping_add(1);
                 code_ref.jit_hits.set(hits);
                 if hits >= super::jit::JIT_THRESHOLD {
                     let compiled = super::jit::compile(unsafe { &*heap_ptr }, code_ref);
-                    let _ = code_ref.jit_code.set(compiled);
-                    code_ref.jit_code.get().and_then(Option::as_ref)
+                    code_ref.jit_code.set(compiled);
+                    code_ref.jit_code.get()
                 } else {
                     None
                 }

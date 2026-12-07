@@ -2277,7 +2277,7 @@ impl Browser {
                 return Ok(NavigationStatus::ErrorPage { status: 500 });
             }
         };
-        let policies = self.document_policies(&document.borrow());
+        let policies = self.document_policies(&url, &document.borrow());
         document
             .borrow_mut()
             .set_content_security_policy(policies.clone());
@@ -2346,6 +2346,10 @@ impl Browser {
         }
         self.last_script_ms
             .set(script_started.elapsed().as_secs_f64() * 1000.0);
+        // drop script-time layout snapshot and dead initial-load temporaries before returning
+        runtime.clear_measured();
+        let _ = runtime.collect_garbage();
+        crate::release_memory();
         self.persist_storage()?;
 
         let applied_user_stylesheet = RefCell::new(self.user_stylesheet.as_ref().map(|css| {
@@ -4062,8 +4066,9 @@ impl Browser {
     }
 
     // the app's policy over its own documents, then any the document declares itself
-    fn document_policies(&self, document: &Document) -> Rc<Policies> {
+    fn document_policies(&self, url: &AppUrl, document: &Document) -> Rc<Policies> {
         let mut policies = Policies::default();
+        policies.set_self_origin(url.origin());
         if let Some(policy) = &self.content_security_policy {
             let scripts = document.script_elements();
             let stylesheets = document.stylesheet_elements();
@@ -4376,6 +4381,11 @@ impl Browser {
 
     pub(crate) fn trim_runtime(&mut self) {
         self.rest();
+        self.fonts.trim_caches();
+        self.motion_nodes.clear();
+        self.motion_nodes.shrink_to_fit();
+        self.motion_read = None;
+        self.motion_since = 0;
         if let Some(page) = self.page.as_mut() {
             page.runtime.rest();
         }
@@ -5540,8 +5550,21 @@ pub(crate) fn is_javascript(resource: &Resource) -> bool {
             mime.trim().to_ascii_lowercase().as_str(),
             "text/javascript"
                 | "application/javascript"
+                | "application/x-javascript"
+                | "text/x-javascript"
                 | "application/ecmascript"
                 | "text/ecmascript"
+                | "application/x-ecmascript"
+                | "text/x-ecmascript"
+                | "text/jscript"
+                | "text/livescript"
+                | "application/javascript+module"
+                | "text/javascript1.0"
+                | "text/javascript1.1"
+                | "text/javascript1.2"
+                | "text/javascript1.3"
+                | "text/javascript1.4"
+                | "text/javascript1.5"
         )
     })
 }
@@ -14891,10 +14914,26 @@ A</div>
                 let started = std::time::Instant::now();
                 let mut builder = Request::builder().method(request.method()).uri(&target);
                 builder = builder.header("user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
+                let mut has_accept = false;
+                let mut has_accept_lang = false;
                 for (name, value) in request.headers() {
+                    if name.eq_ignore_ascii_case("accept") {
+                        has_accept = true;
+                    } else if name.eq_ignore_ascii_case("accept-language") {
+                        has_accept_lang = true;
+                    }
                     if !name.eq_ignore_ascii_case("user-agent") {
                         builder = builder.header(name, value);
                     }
+                }
+                if !has_accept {
+                    builder = builder.header(
+                        "accept",
+                        "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                    );
+                }
+                if !has_accept_lang {
+                    builder = builder.header("accept-language", "en-US,en;q=0.9");
                 }
                 let req = builder
                     .body(request.body().to_vec())
@@ -14972,6 +15011,9 @@ A</div>
             "https://nextjs.org/",
             "https://linear.app/",
             "https://www.youtube.com/",
+            "https://stackoverflow.com/questions",
+            "https://crates.io/",
+            "https://duckduckgo.com/",
         ] {
             if let Some(ref f) = only
                 && !f.split(',').any(|part| target.contains(part))
@@ -15018,5 +15060,74 @@ A</div>
                 .expect("spawn smoke worker");
             handle.join().expect("smoke worker should finish");
         }
+    }
+
+    #[test]
+    fn wave5_web_mode_csp_self_and_x_javascript_script_and_trim_runtime() {
+        struct Wave5Provider;
+        impl ResourceProvider for Wave5Provider {
+            fn provide(&self, _url: &AppUrl) -> Result<Option<Resource>, NavigationError> {
+                Ok(None)
+            }
+            fn provide_response(
+                &self,
+                request: &ResourceRequest,
+            ) -> Result<Option<ResourceResponse>, NavigationError> {
+                let res = match request.url().path() {
+                    "/" => ResourceResponse::new(
+                        200,
+                        "text/html",
+                        BTreeMap::new(),
+                        br#"<!doctype html><html><head>
+                            <meta http-equiv="Content-Security-Policy" content="style-src 'self'; script-src 'self';">
+                            <link rel="stylesheet" href="/app.css">
+                            <script src="/legacy.js"></script>
+                        </head><body><div id="box">hi</div></body></html>"#.to_vec(),
+                    )?,
+                    "/app.css" => ResourceResponse::new(
+                        200,
+                        "text/css",
+                        BTreeMap::new(),
+                        b"#box { width: 120px; height: 40px; background: #123456; }".to_vec(),
+                    )?,
+                    "/legacy.js" => ResourceResponse::new(
+                        200,
+                        "application/x-javascript",
+                        BTreeMap::new(),
+                        b"window.__ran = 0; function bump(o){ return o.v + 1; } const obj = { v: 41 }; for (let i = 0; i < 64; i++) window.__ran = bump(obj);".to_vec(),
+                    )?,
+                    _ => return Ok(None),
+                };
+                Ok(Some(res))
+            }
+        }
+        let mut browser =
+            Browser::with_resource_provider(ResourceBundle::default(), Rc::new(Wave5Provider))
+                .with_web_mode(true);
+        let viewport = Size {
+            width: 300.0,
+            height: 200.0,
+        };
+        browser.set_viewport(viewport, 1.0);
+        browser
+            .navigate("https://site.test/")
+            .expect("navigate should succeed");
+        let logs = browser.take_console_logs();
+        assert!(!logs.iter().any(|(lvl, _)| lvl == "error"), "logs={logs:?}");
+        assert_eq!(browser.evaluate_script("String(window.__ran)").as_deref(), Ok("42"));
+        let layout_before = browser.layout(viewport).expect("layout before trim");
+        let box_node = browser
+            .document()
+            .unwrap()
+            .borrow()
+            .find_element_by_id("box")
+            .unwrap();
+        let rect = find_node_box(&layout_before.root, box_node).expect("styled box").rect;
+        assert_eq!(rect.width, 120.0);
+        assert_eq!(rect.height, 40.0);
+
+        browser.trim_runtime();
+        assert_eq!(browser.evaluate_script("bump({ v: 99 })").as_deref(), Ok("100"));
+        assert!(browser.paint(viewport).is_ok());
     }
 }

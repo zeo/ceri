@@ -1025,6 +1025,77 @@ pub(super) fn live_count(id: u16) -> usize {
     heap_for(id).map_or(0, |ptr| unsafe { (*ptr).live_count() })
 }
 
+// releases cold inline caches, JIT code slabs, dead shape transitions and scratch pools when idle
+pub(super) fn trim_caches(id: u16) {
+    let Some(ptr) = heap_for(id) else {
+        return;
+    };
+    let heap = unsafe { &*ptr };
+    if heap.active_borrows() != 0 {
+        return;
+    }
+    let pool = unsafe { &mut *heap.slot_pool.get() };
+    pool.clear();
+    pool.shrink_to_fit();
+
+    fn reset_code_tree(code: &super::compiler::Code, seen: &mut crate::hashing::HashSet<usize>) {
+        let code_ptr = code as *const super::compiler::Code as usize;
+        if !seen.insert(code_ptr) {
+            return;
+        }
+        #[cfg(all(
+            target_arch = "x86_64",
+            any(target_os = "windows", target_os = "linux")
+        ))]
+        {
+            code.jit_hits.set(0);
+            code.jit_code.clear();
+        }
+        for ic in &code.ics {
+            ic.trim();
+        }
+        for child in &code.children {
+            reset_code_tree(child, seen);
+        }
+        for class in &code.classes {
+            reset_code_tree(&class.constructor, seen);
+        }
+    }
+
+    let mut seen_code = crate::hashing::HashSet::default();
+    let mut seen_shape = crate::hashing::HashSet::default();
+    unsafe {
+        for &base in &*heap.objects.chunks.get() {
+            if base.is_null() {
+                continue;
+            }
+            for offset in 0..CHUNK_SIZE {
+                let entry = &*base.add(offset);
+                if (entry.meta.get() & META_ALIVE) != 0
+                    && let Some(obj) = &*entry.value.get()
+                {
+                    let sp = Rc::as_ptr(&obj.shape) as usize;
+                    if seen_shape.insert(sp) {
+                        obj.shape.prune_transitions();
+                    }
+                    if let ObjectClass::Function(closure) = &obj.class {
+                        reset_code_tree(&closure.code, &mut seen_code);
+                    }
+                }
+            }
+        }
+        #[cfg(all(
+            target_arch = "x86_64",
+            any(target_os = "windows", target_os = "linux")
+        ))]
+        (*heap.jit_pool.get()).clear_active();
+        (*heap.objects.free_list.get()).shrink_to_fit();
+        (*heap.arrays.free_list.get()).shrink_to_fit();
+        (*heap.scopes.free_list.get()).shrink_to_fit();
+        (*heap.error_stacks.get()).shrink_to_fit();
+    }
+}
+
 #[inline]
 pub(super) fn alloc_object(object: JsObject) -> ObjectHandle {
     let heap = unsafe { &*active_heap() };
@@ -1523,6 +1594,25 @@ impl Tracer {
         if let Some(cb) = &data.on_version_change {
             self.trace_value(cb);
         }
+        if let Some(tx) = &data.upgrade_transaction {
+            self.trace_idb_tx(tx);
+        }
+        for store in data.stores.values() {
+            for record in store.records.values() {
+                self.trace_value(&record.key);
+                self.trace_value(&record.value);
+            }
+        }
+    }
+
+    pub(super) fn trace_storage(&mut self, storage: &StorageHandle) {
+        if !self.visit_rc(storage) {
+            return;
+        }
+        let dbs: Vec<_> = storage.borrow().databases.values().cloned().collect();
+        for db in dbs {
+            self.trace_idb_db(&db);
+        }
     }
 
     #[inline(always)]
@@ -1582,8 +1672,8 @@ impl Tracer {
             | Value::CacheStorage(_)
             | Value::Cache(_)
             | Value::CanvasContext(_)
-            | Value::IndexedDbFactory(_)
             | Value::IndexedDbNameList(_) => {}
+            Value::IndexedDbFactory(storage) => self.trace_storage(storage),
             Value::Object(handle) => self.mark_object(handle.clone()),
             Value::Array(handle) => self.mark_array(handle.clone()),
             Value::ArrayIter(_) => {}
@@ -1716,9 +1806,6 @@ impl Tracer {
             | Builtin::CacheMatch(_)
             | Builtin::CacheDelete(_)
             | Builtin::CacheKeys(_)
-            | Builtin::IndexedDbOpen(_)
-            | Builtin::IndexedDbDeleteDatabase(_)
-            | Builtin::IndexedDbFactoryDatabases(_)
             | Builtin::IndexedDbNameListContains(_)
             | Builtin::IndexedDbNameListItem(_)
             | Builtin::FormDataAppend(_)
@@ -1899,6 +1986,9 @@ impl Tracer {
                     write.borrow().trace(self);
                 }
             }
+            Builtin::IndexedDbOpen(storage)
+            | Builtin::IndexedDbDeleteDatabase(storage)
+            | Builtin::IndexedDbFactoryDatabases(storage) => self.trace_storage(storage),
             Builtin::IndexedDbRequestDispatch(req) => self.trace_idb_request(req),
             Builtin::IndexedDbTransactionComplete(tx)
             | Builtin::IndexedDbTransactionObjectStore(tx)
@@ -2248,7 +2338,7 @@ impl ScriptRuntime {
         self.collect_garbage()
     }
 
-    pub(super) fn collect_garbage(&mut self) -> usize {
+    pub(crate) fn collect_garbage(&mut self) -> usize {
         let Some(heap_ptr) = heap_for(self.heap_id) else {
             return 0;
         };
@@ -2493,5 +2583,24 @@ mod tests {
             document.borrow().element_text_content(out).as_deref(),
             Some("2001")
         );
+    }
+
+    #[test]
+    fn wave5_prop_ic_stays_compact_and_trim_caches_resets_jit() {
+        assert!(std::mem::size_of::<super::object::PropIc>() <= 80);
+        let mut page = test_runtime("<p></p>");
+        page.execute(
+            r#"
+            function hot(o) { return o.x + o.y; }
+            const sample = { x: 2, y: 3 };
+            let sum = 0;
+            for (let i = 0; i < 64; i++) sum += hot(sample);
+            if (sum !== 320) throw new Error("unexpected sum: " + sum);
+            "#,
+        )
+        .expect("hot loop should succeed");
+        page.rest();
+        page.execute("if (hot({ x: 10, y: 20 }) !== 30) throw new Error('re-run failed');")
+            .expect("execution after rest should re-warm cleanly");
     }
 }

@@ -5066,11 +5066,18 @@ impl ScriptRuntime {
         Ok(changed)
     }
 
-    pub(crate) fn rest(&mut self) {
+    pub(crate) fn clear_measured(&mut self) {
         *self.measured.borrow_mut() = None;
         self.computed_styles = None;
         self.computed_style_template = None;
+    }
+
+    pub(crate) fn rest(&mut self) {
+        self.clear_measured();
         let _ = self.collect_garbage();
+        if self.nested_runs == 0 {
+            heap::trim_caches(self.heap_id);
+        }
     }
 
     pub fn document(&self) -> Rc<RefCell<Document>> {

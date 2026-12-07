@@ -282,17 +282,20 @@ fn percent_decode(text: &str) -> Vec<u8> {
 }
 
 impl Source {
-    fn matches_url(&self, target: &Target<'_>) -> bool {
+    fn matches_url(&self, target: &Target<'_>, origin: &SelfOrigin) -> bool {
         match self {
             Self::Star => {
-                matches!(target.scheme.as_str(), "http" | "https") || target.scheme == SELF_SCHEME
+                matches!(target.scheme.as_str(), "http" | "https") || target.scheme == origin.scheme
             }
             Self::Scheme(scheme) => scheme_matches(scheme, &target.scheme),
             Self::Self_ => {
                 target.scheme != "blob"
-                    && target.host.as_deref() == Some(SELF_HOST)
-                    && target.effective_port() == Some(443)
-                    && matches!(target.scheme.as_str(), "https" | "wss")
+                    && target.host.as_deref() == Some(origin.host.as_str())
+                    && target.effective_port() == origin.port
+                    && (target.scheme == origin.scheme
+                        || (origin.scheme == "http"
+                            && matches!(target.scheme.as_str(), "https" | "ws" | "wss"))
+                        || (origin.scheme == "https" && target.scheme == "wss"))
             }
             Self::Host {
                 scheme,
@@ -303,7 +306,10 @@ impl Source {
                 let Some(url_host) = target.host.as_deref() else {
                     return false;
                 };
-                if !scheme_matches(scheme.as_deref().unwrap_or(SELF_SCHEME), &target.scheme) {
+                if !scheme_matches(
+                    scheme.as_deref().unwrap_or(origin.scheme.as_str()),
+                    &target.scheme,
+                ) {
                     return false;
                 }
                 let host_matches = match host.strip_prefix('*') {
@@ -395,10 +401,28 @@ impl Violation {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SelfOrigin {
+    scheme: String,
+    host: String,
+    port: Option<u16>,
+}
+
+impl Default for SelfOrigin {
+    fn default() -> Self {
+        Self {
+            scheme: SELF_SCHEME.to_string(),
+            host: SELF_HOST.to_string(),
+            port: default_port(SELF_SCHEME),
+        }
+    }
+}
+
 // the policies a document enforces; a load must pass every one
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Policies {
     list: Vec<Policy>,
+    self_origin: SelfOrigin,
     // refusals found where no console was at hand, each once, until the page logs them
     refused: RefCell<Vec<String>>,
     seen: RefCell<HashSet<String>>,
@@ -412,6 +436,19 @@ pub(crate) struct Initiator<'a> {
 }
 
 impl Policies {
+    pub(crate) fn set_self_origin(&mut self, origin_url: &str) {
+        if let Some(parsed) = Target::parse(origin_url) {
+            let port = parsed.effective_port();
+            if let Some(host) = parsed.host {
+                self.self_origin = SelfOrigin {
+                    scheme: parsed.scheme,
+                    host,
+                    port,
+                };
+            }
+        }
+    }
+
     // a header value may hold several policies separated by commas
     pub(crate) fn add(&mut self, text: &str) {
         self.list.extend(text.split(',').filter_map(Policy::parse));
@@ -559,7 +596,11 @@ impl Policies {
             }
             target
                 .as_ref()
-                .is_some_and(|target| sources.iter().any(|source| source.matches_url(target)))
+                .is_some_and(|target| {
+                    sources
+                        .iter()
+                        .any(|source| source.matches_url(target, &self.self_origin))
+                })
         })
     }
 
@@ -1130,5 +1171,32 @@ mod tests {
         };
         assert!(csp.allows_url(Directive::ScriptElem, url, inserted).is_ok());
         assert!(csp.allows_url(Directive::Img, url, PAGE).is_ok());
+    }
+
+    #[test]
+    fn self_keyword_matches_custom_origin_in_web_mode() {
+        let mut csp = Policies::default();
+        csp.set_self_origin("https://crates.io");
+        csp.add("style-src 'self'; script-src 'self'");
+        assert!(
+            csp.allows_url(Directive::StyleElem, "https://crates.io/app.css", PAGE)
+                .is_ok()
+        );
+        assert!(
+            csp.allows_url(Directive::ScriptElem, "https://crates.io/app.js", PAGE)
+                .is_ok()
+        );
+        assert!(
+            csp.allows_url(
+                Directive::ScriptElem,
+                "https://app.ceri.invalid/app.js",
+                PAGE
+            )
+            .is_err()
+        );
+        assert!(
+            csp.allows_url(Directive::ScriptElem, "https://evil.example/a.js", PAGE)
+                .is_err()
+        );
     }
 }

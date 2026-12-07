@@ -417,6 +417,11 @@ impl JitPool {
     pub(super) fn slab_count(&self) -> usize {
         self.slab_count
     }
+
+    pub(super) fn clear_active(&mut self) {
+        self.active = None;
+        self.slab_count = 0;
+    }
 }
 
 pub(super) struct JitCode {
@@ -1410,16 +1415,16 @@ unsafe fn try_dispatch_top(run: *mut JitRun, rt: &mut ScriptRuntime) -> u32 {
         let new_top = rt.frames.len() - 1;
         let frame = rt.frames.get_unchecked(new_top);
         let code_ref: &Code = &frame.code;
-        let jit_opt = if let Some(cached) = code_ref.jit_code.get() {
-            cached.as_ref()
+        let jit_opt = if let Some(cached) = code_ref.jit_code.get_cached() {
+            cached
         } else {
             let hits = code_ref.jit_hits.get().wrapping_add(1);
             code_ref.jit_hits.set(hits);
             if hits >= JIT_THRESHOLD {
                 let heap = &*(*run).ctx.heap;
                 let compiled = compile(heap, code_ref);
-                let _ = code_ref.jit_code.set(compiled);
-                code_ref.jit_code.get().and_then(Option::as_ref)
+                code_ref.jit_code.set(compiled);
+                code_ref.jit_code.get()
             } else {
                 None
             }
@@ -3836,12 +3841,7 @@ extern "sysv64" fn helper_call_native(
                         Some(target_obj) => match &target_obj.class {
                             ObjectClass::Function(closure)
                                 if closure.code.fast_call != 0
-                                    && closure
-                                        .code
-                                        .jit_code
-                                        .get()
-                                        .and_then(Option::as_ref)
-                                        .is_some() =>
+                                    && closure.code.jit_code.get().is_some() =>
                             {
                                 FastCallTarget::Js
                             }
@@ -4544,7 +4544,7 @@ unsafe fn helper_call_bound(
                     && let Some(target_obj) = heap.object_ref(target_h)
                     && let ObjectClass::Function(closure) = &target_obj.class
                     && closure.code.fast_call != 0
-                    && let Some(jit) = closure.code.jit_code.get().and_then(Option::as_ref)
+                    && let Some(jit) = closure.code.jit_code.get()
                 {
                     let fast_call = closure.code.fast_call;
                     let entry_target = jit.target(closure.code.entry);
@@ -4777,7 +4777,7 @@ extern "sysv64" fn helper_call(
                             let fast_call = closure.code.fast_call;
                             if fast_call != 0
                                 && let Some(jit) =
-                                    closure.code.jit_code.get().and_then(Option::as_ref)
+                                    closure.code.jit_code.get()
                             {
                                 let entry_target = jit.target(closure.code.entry);
                                 if fast_call == 1 {
@@ -5189,7 +5189,7 @@ unsafe fn try_tail_call_fast_frame(ctx: &mut JitCtx, count_usize: usize) -> Opti
                         ObjectClass::Function(closure)
                             if closure.code.fast_call == 1
                                 && let Some(jit) =
-                                    closure.code.jit_code.get().and_then(Option::as_ref) =>
+                                    closure.code.jit_code.get() =>
                         {
                             let entry_target = jit.target(closure.code.entry);
                             let reg_count = closure.code.registers as usize;
@@ -5248,7 +5248,7 @@ unsafe fn try_tail_call_fast_frame(ctx: &mut JitCtx, count_usize: usize) -> Opti
                                 && let ObjectClass::Function(closure) = &target_obj.class
                                 && closure.code.fast_call == 1
                                 && let Some(jit) =
-                                    closure.code.jit_code.get().and_then(Option::as_ref) =>
+                                    closure.code.jit_code.get() =>
                         {
                             let entry_target = jit.target(closure.code.entry);
                             let reg_count = closure.code.registers as usize;
@@ -5380,7 +5380,7 @@ extern "sysv64" fn helper_tail_call(
                     ObjectClass::Function(closure) => {
                         let fast_call = closure.code.fast_call;
                         if fast_call != 0
-                            && let Some(jit) = closure.code.jit_code.get().and_then(Option::as_ref)
+                            && let Some(jit) = closure.code.jit_code.get()
                         {
                             TailTarget::Js {
                                 fast_call,
@@ -5398,7 +5398,7 @@ extern "sysv64" fn helper_tail_call(
                             && let Some(target_obj) = heap.object_ref(target_h)
                             && let ObjectClass::Function(closure) = &target_obj.class
                             && closure.code.fast_call != 0
-                            && let Some(jit) = closure.code.jit_code.get().and_then(Option::as_ref)
+                            && let Some(jit) = closure.code.jit_code.get()
                         {
                             TailTarget::Js {
                                 fast_call: closure.code.fast_call,
@@ -5982,7 +5982,7 @@ extern "sysv64" fn helper_ic_getter(
         if fast_call == 0 {
             return STATUS_FALLBACK;
         }
-        let Some(jit) = closure.code.jit_code.get().and_then(Option::as_ref) else {
+        let Some(jit) = closure.code.jit_code.get() else {
             return STATUS_FALLBACK;
         };
         let entry_target = jit.target(closure.code.entry);
@@ -9748,16 +9748,16 @@ impl<'a> JitCallbackSession<'a> {
         let here = std::hint::black_box(&marker) as *const u8 as usize;
         let heap_guard = super::heap::enter(rt.heap_id);
         let heap_ptr = super::heap::heap_ptr(rt.heap_id);
-        let jit = if let Some(cached) = code.jit_code.get() {
-            cached.as_ref()?
+        let jit = if let Some(cached) = code.jit_code.get_cached() {
+            cached?
         } else {
             let bump = (expected_calls.min(JIT_THRESHOLD as usize) as u32).max(1);
             let hits = code.jit_hits.get().saturating_add(bump);
             code.jit_hits.set(hits);
             if expected_calls >= 4 || hits >= JIT_THRESHOLD {
                 let compiled = compile(unsafe { &*heap_ptr }, code);
-                let _ = code.jit_code.set(compiled);
-                code.jit_code.get().and_then(Option::as_ref)?
+                code.jit_code.set(compiled);
+                code.jit_code.get()?
             } else {
                 return None;
             }

@@ -1702,6 +1702,30 @@ impl FontSet {
         }
     }
 
+    // releases shape and rasterized glyph caches that regenerate on demand
+    pub(crate) fn trim_caches(&self) {
+        {
+            let mut stacks = self.stacks.borrow_mut();
+            stacks.clear();
+            stacks.shrink_to_fit();
+        }
+        {
+            let mut shaped = self.shaped.borrow_mut();
+            shaped.clear();
+            shaped.shrink_to_fit();
+        }
+        {
+            let mut glyphs = self.glyphs.borrow_mut();
+            glyphs.clear();
+            glyphs.shrink_to_fit();
+        }
+        {
+            let mut cg = self.color_glyphs.borrow_mut();
+            cg.clear();
+            cg.shrink_to_fit();
+        }
+    }
+
     pub fn measure(&self, text: &str, stack: FontStack, size: f32, style: FontStyle) -> f32 {
         if self.is_builtin() {
             return text.chars().count() as f32 * builtin_advance(size);

@@ -2094,6 +2094,22 @@ fn ancestor_bloom(document: &Document, node: NodeId) -> u128 {
     })
 }
 
+type ContextStamp = (u64, u64, u64, u8, Option<NodeId>, u32, u32, ColorScheme);
+
+struct WritingContextCache {
+    stamp: ContextStamp,
+    containers: Shared<BTreeMap<NodeId, crate::media::ContainerSize>>,
+    entries: HashMap<NodeId, (WritingMode, bool)>,
+}
+
+thread_local! {
+    static WRITING_CONTEXTS: RefCell<WritingContextCache> = RefCell::new(WritingContextCache {
+        stamp: (0, 0, 0, 0, None, 0, 0, ColorScheme::Light),
+        containers: Shared::default(),
+        entries: HashMap::default(),
+    });
+}
+
 pub(crate) fn forget_custom_property_passes() {
     CUSTOM_PROPERTY_PASSES.with(|passes| {
         let mut passes = passes.borrow_mut();
@@ -2105,6 +2121,24 @@ pub(crate) fn forget_custom_property_passes() {
         cache.slots.clear();
         cache.slots.shrink_to_fit();
         cache.stamp = 1;
+    });
+    WRITING_CONTEXTS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        cache.entries.clear();
+        cache.entries.shrink_to_fit();
+    });
+    STYLE_MEMO.with(|memo| {
+        let mut memo = memo.borrow_mut();
+        if let Some(map) = memo.as_mut() {
+            *map = StyleMemo::default();
+        }
+    });
+    CONTENT_MEMO.with(|memo| {
+        let mut memo = memo.borrow_mut();
+        if let Some(map) = memo.as_mut() {
+            map.clear();
+            map.shrink_to_fit();
+        }
     });
 }
 
@@ -11373,19 +11407,6 @@ impl Stylesheet {
         state: &StyleState,
         self_cascade: &Cascade,
     ) -> (WritingMode, bool) {
-        type ContextStamp = (u64, u64, u64, u8, Option<NodeId>, u32, u32, ColorScheme);
-        struct WritingContextCache {
-            stamp: ContextStamp,
-            containers: Shared<BTreeMap<NodeId, crate::media::ContainerSize>>,
-            entries: HashMap<NodeId, (WritingMode, bool)>,
-        }
-        thread_local! {
-            static WRITING_CONTEXTS: RefCell<WritingContextCache> = RefCell::new(WritingContextCache {
-                stamp: (0, 0, 0, 0, None, 0, 0, ColorScheme::Light),
-                containers: Shared::default(),
-                entries: HashMap::default(),
-            });
-        }
         fn apply_cascade(
             cascade: &Cascade,
             document: &Document,
@@ -12562,6 +12583,9 @@ impl Stylesheet {
         *self.cascades.borrow_mut() = Cascades::default();
         if self.has_starting_style {
             self.starting_transitions.borrow_mut().last_sync = None;
+        }
+        for sheet in self.shadow_sheets.borrow().values() {
+            sheet.forget_cascades();
         }
     }
 
