@@ -1217,6 +1217,14 @@ pub enum WireInputEvent {
     TextInput {
         text: String,
     },
+    CompositionUpdate {
+        text: String,
+        cursor: Option<(usize, usize)>,
+    },
+    CompositionCommit {
+        text: String,
+    },
+    CompositionCancel,
     Blur,
     ModifiersChanged(WireModifiers),
     AdvanceTime(u64),
@@ -1266,6 +1274,11 @@ impl From<WireInputEvent> for InputEvent {
                 pressed,
             },
             WireInputEvent::TextInput { text } => Self::TextInput { text },
+            WireInputEvent::CompositionUpdate { text, cursor } => {
+                Self::CompositionUpdate { text, cursor }
+            }
+            WireInputEvent::CompositionCommit { text } => Self::CompositionCommit { text },
+            WireInputEvent::CompositionCancel => Self::CompositionCancel,
             WireInputEvent::Blur => Self::Blur,
             WireInputEvent::ModifiersChanged(modifiers) => Self::ModifiersChanged(modifiers.into()),
             WireInputEvent::AdvanceTime(ms) => Self::AdvanceTime(ms),
@@ -8062,5 +8075,214 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
         pool.shutdown_all();
         assert_memory_limit_config_spawns_live_worker();
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_ipc_wire_decoder_fuzz_corpus() {
+        let mut base = RenderedFrame {
+            sequence: 1,
+            revision: 1,
+            base_revision: None,
+            viewport: Size {
+                width: 4.0,
+                height: 4.0,
+            },
+            scale: 1.0,
+            width: 4,
+            height: 4,
+            background: [0, 0, 0],
+            fullscreen: false,
+            title: None,
+            rgba: vec![0u8; 64],
+            dirty_rects: vec![[0, 0, 4, 4]],
+            full_frame: true,
+        };
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        for case in 0..96usize {
+            let len = (case * 17) % 140;
+            let mut payload = vec![0u8; len];
+            for b in &mut payload {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                *b = (seed >> 56) as u8;
+            }
+            let _ = decode_rgba_frame(&payload);
+            let _ = decode_resource_reply(&payload);
+            let _ = decode_service_frame(&payload, false);
+            let _ = decode_service_frame(&payload, true);
+            let _ = decode_command_invoke(&payload);
+            let _ = apply_rgba_delta_from_wire(&mut base, 1, &payload);
+        }
+        // explicit boundary violations fail deterministically
+        let mut bad_service = vec![0u8; SERVICE_HEADER_LEN + 4];
+        bad_service[16] = SERVICE_IMAGE_DECODE;
+        bad_service[17] = 2;
+        assert!(matches!(
+            decode_service_frame(&bad_service, false),
+            Err(IpcError::Protocol(_))
+        ));
+        bad_service[17] = 1;
+        bad_service[18] = 1;
+        assert!(matches!(
+            decode_service_frame(&bad_service, false),
+            Err(IpcError::Protocol(_))
+        ));
+    }
+
+    #[test]
+    fn sandboxed_renderer_pool_ipc_backpressure_slow_consumer_and_frame_fuzzing() {
+        assert_ipc_wire_decoder_fuzz_corpus();
+
+        let burst_broker: Arc<dyn HostResourceBroker> = Arc::new(
+            MapBroker::new().insert(
+                "/index.html",
+                "text/html; charset=utf-8",
+                br#"<title>Burst</title><p id="cnt">0</p><script>
+                let n = 0;
+                window.ceri.listen("flood", (ev) => {
+                    for (let i = 0; i < ev.payload.count; i++) {
+                        window.ceri.emit("flood-item", { seq: i });
+                    }
+                });
+                window.ceri.listen("step", (ev) => {
+                    n = ev.payload.n;
+                    document.getElementById("cnt").textContent = "STEP-" + n;
+                });
+            </script>"#
+                    .to_vec(),
+            ),
+        );
+        let ime_broker: Arc<dyn HostResourceBroker> = Arc::new(MapBroker::new().insert(
+            "/index.html",
+            "text/html; charset=utf-8",
+            br#"<title>ImeWin</title>
+            <input id="ed" style="display:block;width:160px;height:30px" value="a">
+            <p id="out">idle</p><script>
+                const ed = document.getElementById("ed");
+                const out = document.getElementById("out");
+                ed.addEventListener("compositionend", (e) => { out.textContent = "IME:" + ed.value + ":" + e.data; });
+            </script>"#
+                .to_vec(),
+        ));
+
+        let mut pool = SandboxedRendererPool::with_max_windows(2);
+        let mut burst_cfg = test_worker_config(Size {
+            width: 240.0,
+            height: 160.0,
+        });
+        burst_cfg.window_label = "burst".into();
+        let mut ime_cfg = test_worker_config(Size {
+            width: 240.0,
+            height: 160.0,
+        });
+        ime_cfg.window_label = "ime".into();
+
+        struct NoopBridge;
+        impl HostCommandBridge for NoopBridge {
+            fn permits(&self, _w: &str, _o: &str, _c: &str) -> bool {
+                true
+            }
+            fn invoke(&self, _call: CommandCall) -> Result<String, CommandError> {
+                Ok("null".into())
+            }
+        }
+        let bridges = RendererBridges {
+            commands: Some(Arc::new(NoopBridge)),
+            dialogs: None,
+        };
+        pool.open_window(burst_cfg, burst_broker, bridges)
+            .expect("open burst");
+        pool.open_window(ime_cfg, ime_broker, RendererBridges::default())
+            .expect("open ime");
+        assert!(
+            pool.window_mut("burst")
+                .unwrap()
+                .navigate("https://app.ceri.invalid/")
+                .expect("nav burst")
+                .ok
+        );
+        assert!(
+            pool.window_mut("ime")
+                .unwrap()
+                .navigate("https://app.ceri.invalid/")
+                .expect("nav ime")
+                .ok
+        );
+
+        // 300 page events in one burst hit max_queued_page_events backpressure without stalling
+        let flood_ack = pool
+            .window_mut("burst")
+            .unwrap()
+            .emit_event_json("flood", &serde_json::json!({ "count": 300 }))
+            .expect("flood burst");
+        assert!(flood_ack.error.is_none());
+        let drained = pool.window_mut("burst").unwrap().take_page_events();
+        assert_eq!(drained.len(), MAX_QUEUED_PAGE_EVENTS);
+        assert!(drained.last().unwrap().payload.contains("299"));
+
+        // ime composition across ipc clamps mid-utf8-char offsets and commits cleanly
+        let ime_win = pool.window_mut("ime").unwrap();
+        let _ = ime_win
+            .input(WireInputEvent::Click { x: 40.0, y: 15.0 })
+            .expect("focus ime input");
+        assert!(
+            ime_win
+                .input(WireInputEvent::CompositionUpdate {
+                    text: "安😀".into(),
+                    cursor: Some((5, 1)),
+                })
+                .expect("ime preedit")
+                .handled
+        );
+        assert!(
+            ime_win
+                .input(WireInputEvent::CompositionCommit {
+                    text: "安😀".into(),
+                })
+                .expect("ime commit")
+                .handled
+        );
+        let ime_tree = pool
+            .accessibility_tree("ime")
+            .expect("ime a11y")
+            .expect("ime root");
+        assert!(ime_tree.contains_text("IME:a安😀:安😀"));
+
+        // interleaved rapid burst of events, renders, and gpu compute stays bounded at epoch 1
+        for i in 1..=24u32 {
+            let ack = pool
+                .window_mut("burst")
+                .unwrap()
+                .emit_event_json("step", &serde_json::json!({ "n": i }))
+                .expect("step event");
+            assert!(ack.error.is_none());
+            let frame = pool
+                .window_mut("burst")
+                .unwrap()
+                .render_cached()
+                .expect("burst render")
+                .expect("burst frame");
+            assert_eq!((frame.width, frame.height), (240, 160));
+            if i % 6 == 0 {
+                let gpu = pool
+                    .run_gpu_compute_at_epoch(
+                        "burst",
+                        1,
+                        &make_pool_gpu_request(2, i, [1, 2, 3, 4]),
+                    )
+                    .expect("burst gpu");
+                assert_eq!(
+                    decode_u32_words(&gpu.output),
+                    vec![2 + i, 4 + i, 6 + i, 8 + i]
+                );
+            }
+        }
+        assert_eq!(pool.window_epoch("burst"), Some(1));
+        assert_eq!(pool.window_epoch("ime"), Some(1));
+        assert!(
+            pool.window("burst").unwrap().rx_buffer_capacity() <= MIN_STAGING_KEEP_BYTES * 2,
+            "burst rx staging capacity remained oversized: {}",
+            pool.window("burst").unwrap().rx_buffer_capacity()
+        );
+        pool.shutdown_all();
     }
 }

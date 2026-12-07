@@ -11779,13 +11779,116 @@ mod tests {
         assert!(surface.get_current_texture().is_err());
     }
 
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_canvas_surface_resize_and_msaa4_resolve(options: GpuAdapterOptions) {
+        let adapter = HostGpu::request_adapter(&options).expect("adapter");
+        let (device, queue) = adapter.request_device().expect("device");
+        let fmt = device.preferred_canvas_format();
+        let mut surface = device.create_canvas_surface(Some("msaa-stress"));
+        let sizes = [(8u32, 8u32), (32, 16), (64, 48), (12, 24), (16, 16)];
+        let colors = [
+            [0.9f32, 0.1, 0.1, 1.0],
+            [0.1, 0.8, 0.2, 1.0],
+            [0.1, 0.2, 0.9, 1.0],
+            [0.8, 0.7, 0.1, 1.0],
+            [0.6, 0.2, 0.7, 1.0],
+        ];
+        for (&(w, h), &rgba) in sizes.iter().zip(&colors) {
+            surface
+                .configure(GpuCanvasConfiguration {
+                    width: w,
+                    height: h,
+                    format: fmt,
+                    usage: GpuTextureUsage::RENDER_ATTACHMENT | GpuTextureUsage::COPY_SRC,
+                    alpha_mode: GpuCanvasAlphaMode::Opaque,
+                })
+                .expect("reconfigure resize");
+            let msaa = device
+                .create_texture(&GpuTextureDescriptor {
+                    label: Some("msaa4-color".into()),
+                    width: w,
+                    height: h,
+                    format: fmt,
+                    usage: GpuTextureUsage::RENDER_ATTACHMENT,
+                    dimension: GpuTextureDimension::D2,
+                    sample_count: 4,
+                })
+                .expect("msaa4 texture");
+            let sh = device
+                .create_shader_module(GpuShaderSource::Render(GpuRenderProgram::FullscreenSolid(
+                    rgba,
+                )))
+                .expect("solid shader");
+            let pipe = device
+                .create_render_pipeline(&GpuRenderPipelineDescriptor {
+                    label: None,
+                    module: sh,
+                    vertex_entry: "vs_main".into(),
+                    fragment_entry: "ps_main".into(),
+                    target_format: fmt,
+                    topology: GpuPrimitiveTopology::TriangleList,
+                    blend: GpuBlendState::Replace,
+                    depth_stencil: None,
+                    sample_count: 4,
+                })
+                .expect("msaa4 pipeline");
+            // render and resolve across both swapchain slots at this resolution
+            let mut prev_id = None;
+            for _ in 0..2 {
+                let target = surface.get_current_texture().expect("current target");
+                assert_eq!((target.width(), target.height()), (w, h));
+                if let Some(prev) = prev_id {
+                    assert_ne!(prev, target.id());
+                }
+                prev_id = Some(target.id());
+                let mut enc = device.create_command_encoder();
+                {
+                    let mut pass = enc.begin_render_pass(GpuRenderPassColorAttachment {
+                        texture: msaa,
+                        resolve_target: Some(target),
+                        load_op: GpuLoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
+                        store_op: GpuStoreOp::Discard,
+                    });
+                    pass.set_pipeline(pipe);
+                    pass.draw(3, 0);
+                }
+                queue.submit(&[enc.finish()]).expect("submit msaa4 resolve");
+                let px = device.read_texture(target).expect("read resolved slot");
+                assert_eq!(px.len(), (w * h * 4) as usize);
+                let center = ((h as usize / 2) * w as usize + (w as usize / 2)) * 4;
+                let (r, g, b, a) = if fmt == GpuTextureFormat::Bgra8Unorm {
+                    (px[center + 2], px[center + 1], px[center], px[center + 3])
+                } else {
+                    (px[center], px[center + 1], px[center + 2], px[center + 3])
+                };
+                assert!(
+                    r.abs_diff((rgba[0] * 255.0).round() as u8) <= 3
+                        && g.abs_diff((rgba[1] * 255.0).round() as u8) <= 3
+                        && b.abs_diff((rgba[2] * 255.0).round() as u8) <= 3
+                        && a == 255,
+                    "msaa4 resolve {w}x{h} mismatch: got ({r},{g},{b},{a}) expected {rgba:?}"
+                );
+                let _ = surface.mark_presented();
+            }
+            device.destroy_texture(msaa);
+        }
+        surface.unconfigure();
+    }
+
     #[test]
     fn gpu_canvas_surface_configures_rotates_swapchain_and_unconfigures_cleanly() {
         assert_canvas_surface_lifecycle(
             GpuAdapterOptions::software(),
             GpuTextureFormat::Rgba8Unorm,
         );
+        assert_canvas_surface_resize_and_msaa4_resolve(GpuAdapterOptions::software());
         #[cfg(target_os = "windows")]
-        assert_canvas_surface_lifecycle(GpuAdapterOptions::warp(), GpuTextureFormat::Bgra8Unorm);
+        {
+            assert_canvas_surface_lifecycle(
+                GpuAdapterOptions::warp(),
+                GpuTextureFormat::Bgra8Unorm,
+            );
+            assert_canvas_surface_resize_and_msaa4_resolve(GpuAdapterOptions::warp());
+        }
     }
 }

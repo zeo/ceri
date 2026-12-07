@@ -163,7 +163,8 @@ impl SharedAccessibility {
             .unwrap_or_else(PoisonError::into_inner)
             .try_send(EngineWorkerCommand::AccessibilitySnapshot { reply: reply_tx })
             .is_ok();
-        if sent && let Ok(snapshot) = reply_rx.recv_timeout(Duration::from_millis(250)) {
+        // tolerate heavy cpu contention before falling back to a stale snapshot
+        if sent && let Ok(snapshot) = reply_rx.recv_timeout(Duration::from_millis(1500)) {
             self.publish(snapshot.clone());
             return snapshot;
         }

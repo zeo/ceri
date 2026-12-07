@@ -1018,6 +1018,18 @@ impl Presenter {
         texture: crate::host::GpuTexture,
         revision_id: Option<u64>,
     ) -> Result<GpuPresentPath, String> {
+        self.present_gpu_texture_with_alpha(device, texture, revision_id, false)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn present_gpu_texture_with_alpha(
+        &mut self,
+        device: &crate::host::GpuDevice,
+        texture: crate::host::GpuTexture,
+        revision_id: Option<u64>,
+        force_opaque: bool,
+    ) -> Result<GpuPresentPath, String> {
         if texture.sample_count() != 1 {
             return Err("present_gpu_texture requires a single-sampled texture".to_string());
         }
@@ -1083,13 +1095,14 @@ impl Presenter {
                 let blitted = self
                     .bgra_blit
                     .get_or_insert_with(|| Box::new(BgraBlitPipeline::default()))
-                    .blit(
+                    .blit_with_alpha(
                         &self.device,
                         &self.context,
                         &shared_tex,
                         &frame,
                         surface,
                         (1.0, 1.0),
+                        force_opaque,
                     );
                 // safety: always release key 0 before propagating any blit error
                 unsafe {
@@ -1128,6 +1141,13 @@ impl Presenter {
         if texture.format() == crate::host::GpuTextureFormat::Bgra8Unorm {
             for px in pixels.as_chunks_mut::<4>().0 {
                 px.swap(0, 2);
+                if force_opaque {
+                    px[3] = 255;
+                }
+            }
+        } else if force_opaque {
+            for px in pixels.as_chunks_mut::<4>().0 {
+                px[3] = 255;
             }
         }
         let size = (texture.width(), texture.height());
@@ -1143,7 +1163,13 @@ impl Presenter {
     ) -> Result<GpuPresentPath, String> {
         let texture = surface.present_texture()?;
         let next_rev = surface.frame_revision().wrapping_add(1).max(1);
-        let path = self.present_gpu_texture(surface.device(), texture, Some(next_rev))?;
+        let force_opaque = surface.alpha_mode() == crate::host::gpu::GpuCanvasAlphaMode::Opaque;
+        let path = self.present_gpu_texture_with_alpha(
+            surface.device(),
+            texture,
+            Some(next_rev),
+            force_opaque,
+        )?;
         surface.mark_presented();
         Ok(path)
     }
@@ -1928,7 +1954,8 @@ VsOut vs_blit(uint id : SV_VertexID) {
     return o;
 }
 float4 ps_blit(VsOut i) : SV_Target {
-    return src_tex.Sample(linear_samp, i.uv);
+    float4 c = src_tex.Sample(linear_samp, i.uv);
+    return float4(c.rgb, lerp(c.a, 1.0, uv_scale.z));
 }
 ";
 
@@ -2007,6 +2034,20 @@ impl BgraBlitPipeline {
         dst_size: (u32, u32),
         uv_max: (f32, f32),
     ) -> Result<(), String> {
+        self.blit_with_alpha(device, context, src, dst, dst_size, uv_max, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn blit_with_alpha(
+        &mut self,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        src: &ID3D11Texture2D,
+        dst: &ID3D11Texture2D,
+        dst_size: (u32, u32),
+        uv_max: (f32, f32),
+        force_opaque: bool,
+    ) -> Result<(), String> {
         self.ensure(device)?;
         let (Some(vs), Some(ps), Some(sampler), Some(cbuffer)) =
             (&self.vs, &self.ps, &self.sampler, &self.cbuffer)
@@ -2015,7 +2056,12 @@ impl BgraBlitPipeline {
         };
         let mut srv = None;
         let mut rtv = None;
-        let params: [f32; 4] = [uv_max.0, uv_max.1, 0.0, 0.0];
+        let params: [f32; 4] = [
+            uv_max.0,
+            uv_max.1,
+            if force_opaque { 1.0 } else { 0.0 },
+            0.0,
+        ];
         let viewport = D3D11_VIEWPORT {
             TopLeftX: 0.0,
             TopLeftY: 0.0,
@@ -2038,6 +2084,7 @@ impl BgraBlitPipeline {
             context.VSSetShader(vs, None);
             context.VSSetConstantBuffers(0, Some(&[Some(cbuffer.clone())]));
             context.PSSetShader(ps, None);
+            context.PSSetConstantBuffers(0, Some(&[Some(cbuffer.clone())]));
             context.PSSetShaderResources(0, Some(&[srv]));
             context.PSSetSamplers(0, Some(&[Some(sampler.clone())]));
             context.OMSetBlendState(None, None, 0xffff_ffff);
@@ -6812,5 +6859,64 @@ mod tests {
         let sw_bgra = presenter.readback_frame_bgra().expect("sw readback");
         let spx = &sw_bgra[(6 * 12 + 6) * 4..(6 * 12 + 6) * 4 + 4];
         assert!(spx[0].abs_diff(102) <= 2 && spx[1].abs_diff(204) <= 2 && spx[2].abs_diff(51) <= 2);
+
+        // opaque alpha mode forces readback alpha to 255 on both d3d11 zero-copy and cpu fallback
+        // while premultiplied preserves source alpha
+        let usage = crate::host::GpuTextureUsage::RENDER_ATTACHMENT
+            | crate::host::GpuTextureUsage::COPY_SRC;
+        for (surf, q, fmt, expect_path) in [
+            (
+                &mut warp_surface,
+                &warp_q,
+                GpuTextureFormat::Bgra8Unorm,
+                GpuPresentPath::D3d11ZeroCopySrv,
+            ),
+            (
+                &mut sw_surface,
+                &sw_q,
+                GpuTextureFormat::Rgba8Unorm,
+                GpuPresentPath::CpuFallback,
+            ),
+        ] {
+            surf.configure(crate::host::gpu::GpuCanvasConfiguration {
+                width: 8,
+                height: 8,
+                format: fmt,
+                usage,
+                alpha_mode: crate::host::gpu::GpuCanvasAlphaMode::Opaque,
+            })
+            .expect("configure opaque");
+            let _ = render_solid_canvas_frame(surf, q, [0.4, 0.2, 0.8, 0.25]);
+            assert_eq!(
+                presenter
+                    .present_canvas_surface(surf)
+                    .expect("opaque present"),
+                expect_path
+            );
+            let op_bgra = presenter.readback_frame_bgra().expect("opaque readback");
+            assert_eq!(op_bgra[(4 * 8 + 4) * 4 + 3], 255);
+
+            surf.configure(crate::host::gpu::GpuCanvasConfiguration {
+                width: 8,
+                height: 8,
+                format: fmt,
+                usage,
+                alpha_mode: crate::host::gpu::GpuCanvasAlphaMode::Premultiplied,
+            })
+            .expect("configure premul");
+            let _ = render_solid_canvas_frame(surf, q, [0.2, 0.1, 0.2, 0.25]);
+            assert_eq!(
+                presenter
+                    .present_canvas_surface(surf)
+                    .expect("premul present"),
+                expect_path
+            );
+            let pm_bgra = presenter.readback_frame_bgra().expect("premul readback");
+            assert!(
+                pm_bgra[(4 * 8 + 4) * 4 + 3].abs_diff(64) <= 2,
+                "expected premultiplied alpha ~64, got {}",
+                pm_bgra[(4 * 8 + 4) * 4 + 3]
+            );
+        }
     }
 }

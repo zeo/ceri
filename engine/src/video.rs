@@ -1114,9 +1114,9 @@ fn run_video_decoder_worker(
                     Ok(packet_decoder) => active = Some(packet_decoder),
                     Err(error) => {
                         fail_decoder_queue(&mut inner, error);
-                        shared.changed.notify_all();
                         drop(inner);
                         wake();
+                        shared.changed.notify_all();
                         return;
                     }
                 }
@@ -1146,17 +1146,17 @@ fn run_video_decoder_worker(
                         let produced = frames.len() as u64;
                         inner.decoded_frames = inner.decoded_frames.saturating_add(produced);
                         inner.outputs.extend(frames);
-                        shared.changed.notify_all();
                         drop(inner);
                         if produced > 0 {
                             wake();
                         }
+                        shared.changed.notify_all();
                     }
                     Err(error) => {
                         fail_decoder_queue(&mut inner, error);
-                        shared.changed.notify_all();
                         drop(inner);
                         wake();
+                        shared.changed.notify_all();
                         return;
                     }
                 }
@@ -1185,16 +1185,23 @@ fn run_video_decoder_worker(
                         inner.decoded_frames =
                             inner.decoded_frames.saturating_add(frames.len() as u64);
                         inner.outputs.extend(frames);
-                        inner.completed_flush = inner.completed_flush.max(token);
-                        shared.changed.notify_all();
                         drop(inner);
+                        // run waker before publishing completed_flush so wait_flush callers see prior wakes
                         wake();
+                        let mut inner = shared.lock();
+                        if inner.closed {
+                            return;
+                        }
+                        if inner.epoch == epoch {
+                            inner.completed_flush = inner.completed_flush.max(token);
+                            shared.changed.notify_all();
+                        }
                     }
                     Err(error) => {
                         fail_decoder_queue(&mut inner, error);
-                        shared.changed.notify_all();
                         drop(inner);
                         wake();
+                        shared.changed.notify_all();
                         return;
                     }
                 }
@@ -1549,9 +1556,9 @@ fn run_audio_decoder_worker(
                     Ok(packet_decoder) => active = Some(packet_decoder),
                     Err(error) => {
                         fail_audio_decoder_queue(&mut inner, error);
-                        shared.changed.notify_all();
                         drop(inner);
                         wake();
+                        shared.changed.notify_all();
                         return;
                     }
                 }
@@ -1581,17 +1588,17 @@ fn run_audio_decoder_worker(
                         let produced = frames.len() as u64;
                         inner.decoded_frames = inner.decoded_frames.saturating_add(produced);
                         inner.outputs.extend(frames);
-                        shared.changed.notify_all();
                         drop(inner);
                         if produced > 0 {
                             wake();
                         }
+                        shared.changed.notify_all();
                     }
                     Err(error) => {
                         fail_audio_decoder_queue(&mut inner, error);
-                        shared.changed.notify_all();
                         drop(inner);
                         wake();
+                        shared.changed.notify_all();
                         return;
                     }
                 }
@@ -1620,16 +1627,22 @@ fn run_audio_decoder_worker(
                         inner.decoded_frames =
                             inner.decoded_frames.saturating_add(frames.len() as u64);
                         inner.outputs.extend(frames);
-                        inner.completed_flush = inner.completed_flush.max(token);
-                        shared.changed.notify_all();
                         drop(inner);
                         wake();
+                        let mut inner = shared.lock();
+                        if inner.closed {
+                            return;
+                        }
+                        if inner.epoch == epoch {
+                            inner.completed_flush = inner.completed_flush.max(token);
+                            shared.changed.notify_all();
+                        }
                     }
                     Err(error) => {
                         fail_audio_decoder_queue(&mut inner, error);
-                        shared.changed.notify_all();
                         drop(inner);
                         wake();
+                        shared.changed.notify_all();
                         return;
                     }
                 }
@@ -2239,9 +2252,9 @@ fn run_video_encoder_worker(
                     Ok(packet_encoder) => active = Some(packet_encoder),
                     Err(error) => {
                         fail_video_encoder_queue(&mut inner, error);
-                        shared.changed.notify_all();
                         drop(inner);
                         wake();
+                        shared.changed.notify_all();
                         return;
                     }
                 }
@@ -2279,17 +2292,17 @@ fn run_video_encoder_worker(
                         let produced = packets.len() as u64;
                         inner.encoded_chunks = inner.encoded_chunks.saturating_add(produced);
                         inner.outputs.extend(packets);
-                        shared.changed.notify_all();
                         drop(inner);
                         if produced > 0 {
                             wake();
                         }
+                        shared.changed.notify_all();
                     }
                     Err(error) => {
                         fail_video_encoder_queue(&mut inner, error);
-                        shared.changed.notify_all();
                         drop(inner);
                         wake();
+                        shared.changed.notify_all();
                         return;
                     }
                 }
@@ -2318,16 +2331,22 @@ fn run_video_encoder_worker(
                         inner.encoded_chunks =
                             inner.encoded_chunks.saturating_add(packets.len() as u64);
                         inner.outputs.extend(packets);
-                        inner.completed_flush = inner.completed_flush.max(token);
-                        shared.changed.notify_all();
                         drop(inner);
                         wake();
+                        let mut inner = shared.lock();
+                        if inner.closed {
+                            return;
+                        }
+                        if inner.epoch == epoch {
+                            inner.completed_flush = inner.completed_flush.max(token);
+                            shared.changed.notify_all();
+                        }
                     }
                     Err(error) => {
                         fail_video_encoder_queue(&mut inner, error);
-                        shared.changed.notify_all();
                         drop(inner);
                         wake();
+                        shared.changed.notify_all();
                         return;
                     }
                 }
@@ -2691,9 +2710,9 @@ fn run_audio_encoder_worker(
                     Ok(packet_encoder) => active = Some(packet_encoder),
                     Err(error) => {
                         fail_audio_encoder_queue(&mut inner, error);
-                        shared.changed.notify_all();
                         drop(inner);
                         wake();
+                        shared.changed.notify_all();
                         return;
                     }
                 }
@@ -2723,17 +2742,17 @@ fn run_audio_encoder_worker(
                         let produced = packets.len() as u64;
                         inner.encoded_chunks = inner.encoded_chunks.saturating_add(produced);
                         inner.outputs.extend(packets);
-                        shared.changed.notify_all();
                         drop(inner);
                         if produced > 0 {
                             wake();
                         }
+                        shared.changed.notify_all();
                     }
                     Err(error) => {
                         fail_audio_encoder_queue(&mut inner, error);
-                        shared.changed.notify_all();
                         drop(inner);
                         wake();
+                        shared.changed.notify_all();
                         return;
                     }
                 }
@@ -2762,16 +2781,22 @@ fn run_audio_encoder_worker(
                         inner.encoded_chunks =
                             inner.encoded_chunks.saturating_add(packets.len() as u64);
                         inner.outputs.extend(packets);
-                        inner.completed_flush = inner.completed_flush.max(token);
-                        shared.changed.notify_all();
                         drop(inner);
                         wake();
+                        let mut inner = shared.lock();
+                        if inner.closed {
+                            return;
+                        }
+                        if inner.epoch == epoch {
+                            inner.completed_flush = inner.completed_flush.max(token);
+                            shared.changed.notify_all();
+                        }
                     }
                     Err(error) => {
                         fail_audio_encoder_queue(&mut inner, error);
-                        shared.changed.notify_all();
                         drop(inner);
                         wake();
+                        shared.changed.notify_all();
                         return;
                     }
                 }
@@ -5532,6 +5557,120 @@ struct ParsedMp4Track {
 }
 
 #[cfg_attr(debug_assertions, inline(never))]
+fn parse_mp4_stsd(
+    stsd_body: &[u8],
+    is_video: bool,
+    timescale: u32,
+) -> Result<(Option<VideoDecoderConfig>, Option<AudioDecoderConfig>), String> {
+    if stsd_body.len() < 8 {
+        return Err("truncated stsd box".to_string());
+    }
+    let entries = iter_mp4_boxes(&stsd_body[8..])?;
+    let Some(entry) = entries.first() else {
+        return Err("stsd box has no sample entries".to_string());
+    };
+    if is_video {
+        if entry.body.len() < 78 {
+            return Err("truncated video sample entry".to_string());
+        }
+        let width = u32::from(read_be_u16(entry.body, 24)?);
+        let height = u32::from(read_be_u16(entry.body, 26)?);
+        let children = iter_mp4_boxes(&entry.body[78..])?;
+        let (codec_str, desc) = match &entry.tag {
+            b"avc1" | b"avc3" => {
+                let avcc = children
+                    .iter()
+                    .find(|c| &c.tag == b"avcC")
+                    .map(|c| c.body.to_vec());
+                let codec = match avcc.as_deref() {
+                    Some(d) if d.len() >= 4 => {
+                        format!("avc1.{:02x}{:02x}{:02x}", d[1], d[2], d[3])
+                    }
+                    _ => "avc1.42e01e".to_string(),
+                };
+                (codec, avcc)
+            }
+            b"hvc1" | b"hev1" => {
+                let hvcc = children
+                    .iter()
+                    .find(|c| &c.tag == b"hvcC")
+                    .map(|c| c.body.to_vec());
+                ("hvc1.1.6.L93.B0".to_string(), hvcc)
+            }
+            b"vp09" => {
+                let vpcc = children
+                    .iter()
+                    .find(|c| &c.tag == b"vpcC")
+                    .and_then(|c| c.body.get(4..))
+                    .map(|s| s.to_vec());
+                ("vp09.00.10.08".to_string(), vpcc)
+            }
+            b"av01" => {
+                let av1c = children
+                    .iter()
+                    .find(|c| &c.tag == b"av1C")
+                    .map(|c| c.body.to_vec());
+                ("av01.0.04M.08".to_string(), av1c)
+            }
+            other => {
+                return Err(format!(
+                    "unsupported mp4 video sample entry: {}",
+                    String::from_utf8_lossy(other)
+                ));
+            }
+        };
+        let mut cfg = VideoDecoderConfig::new(codec_str);
+        cfg.coded_width = (width > 0).then_some(width);
+        cfg.coded_height = (height > 0).then_some(height);
+        cfg.description = desc.map(MediaBytes::from);
+        return Ok((Some(cfg), None));
+    }
+    if entry.body.len() < 28 {
+        return Err("truncated audio sample entry".to_string());
+    }
+    let channels = u32::from(read_be_u16(entry.body, 16)?).max(1);
+    let entry_rate = read_be_u32(entry.body, 24)? >> 16;
+    let sample_rate = if entry_rate > 0 {
+        entry_rate
+    } else {
+        timescale
+    };
+    let children = iter_mp4_boxes(&entry.body[28..])?;
+    let (codec_str, real_rate, real_ch, desc) = match &entry.tag {
+        b"mp4a" => {
+            let asc = children
+                .iter()
+                .find(|c| &c.tag == b"esds")
+                .and_then(|c| parse_esds_asc(c.body));
+            ("mp4a.40.2".to_string(), sample_rate, channels, asc)
+        }
+        b"Opus" => {
+            let dops = children.iter().find(|c| &c.tag == b"dOps");
+            let head = dops
+                .map(|c| dops_to_opus_head(c.body, sample_rate, channels))
+                .unwrap_or_else(|| synthesize_opus_head(sample_rate, channels, None));
+            let ch = head.get(9).copied().map(u32::from).unwrap_or(channels);
+            let rate = head
+                .get(12..16)
+                .and_then(|s| s.try_into().ok())
+                .map(u32::from_le_bytes)
+                .filter(|&r| r > 0)
+                .unwrap_or(48_000);
+            ("opus".to_string(), rate, ch, Some(head))
+        }
+        other => {
+            return Err(format!(
+                "unsupported mp4 audio sample entry: {}",
+                String::from_utf8_lossy(other)
+            ));
+        }
+    };
+    let mut cfg = AudioDecoderConfig::new(codec_str, real_rate, real_ch);
+    cfg.description = desc.map(MediaBytes::from);
+    Ok((None, Some(cfg)))
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
 fn parse_mp4_trak(
     trak_body: &[u8],
     full_file: &[u8],
@@ -5603,114 +5742,12 @@ fn parse_mp4_trak(
     for b in &stbl_boxes {
         match &b.tag {
             b"stsd" => {
-                if b.body.len() < 8 {
-                    return Err("truncated stsd box".to_string());
+                let (v, a) = parse_mp4_stsd(b.body, is_video, timescale)?;
+                if v.is_some() {
+                    video_cfg = v;
                 }
-                let entries = iter_mp4_boxes(&b.body[8..])?;
-                let Some(entry) = entries.first() else {
-                    return Err("stsd box has no sample entries".to_string());
-                };
-                if is_video {
-                    if entry.body.len() < 78 {
-                        return Err("truncated video sample entry".to_string());
-                    }
-                    let width = u32::from(read_be_u16(entry.body, 24)?);
-                    let height = u32::from(read_be_u16(entry.body, 26)?);
-                    let children = iter_mp4_boxes(&entry.body[78..])?;
-                    let (codec_str, desc) = match &entry.tag {
-                        b"avc1" | b"avc3" => {
-                            let avcc = children
-                                .iter()
-                                .find(|c| &c.tag == b"avcC")
-                                .map(|c| c.body.to_vec());
-                            let codec = match avcc.as_deref() {
-                                Some(d) if d.len() >= 4 => {
-                                    format!("avc1.{:02x}{:02x}{:02x}", d[1], d[2], d[3])
-                                }
-                                _ => "avc1.42e01e".to_string(),
-                            };
-                            (codec, avcc)
-                        }
-                        b"hvc1" | b"hev1" => {
-                            let hvcc = children
-                                .iter()
-                                .find(|c| &c.tag == b"hvcC")
-                                .map(|c| c.body.to_vec());
-                            ("hvc1.1.6.L93.B0".to_string(), hvcc)
-                        }
-                        b"vp09" => {
-                            let vpcc = children
-                                .iter()
-                                .find(|c| &c.tag == b"vpcC")
-                                .and_then(|c| c.body.get(4..))
-                                .map(|s| s.to_vec());
-                            ("vp09.00.10.08".to_string(), vpcc)
-                        }
-                        b"av01" => {
-                            let av1c = children
-                                .iter()
-                                .find(|c| &c.tag == b"av1C")
-                                .map(|c| c.body.to_vec());
-                            ("av01.0.04M.08".to_string(), av1c)
-                        }
-                        other => {
-                            return Err(format!(
-                                "unsupported mp4 video sample entry: {}",
-                                String::from_utf8_lossy(other)
-                            ));
-                        }
-                    };
-                    let mut cfg = VideoDecoderConfig::new(codec_str);
-                    cfg.coded_width = (width > 0).then_some(width);
-                    cfg.coded_height = (height > 0).then_some(height);
-                    cfg.description = desc.map(MediaBytes::from);
-                    video_cfg = Some(cfg);
-                } else {
-                    if entry.body.len() < 28 {
-                        return Err("truncated audio sample entry".to_string());
-                    }
-                    let channels = u32::from(read_be_u16(entry.body, 16)?).max(1);
-                    let entry_rate = read_be_u32(entry.body, 24)? >> 16;
-                    let sample_rate = if entry_rate > 0 {
-                        entry_rate
-                    } else {
-                        timescale
-                    };
-                    let children = iter_mp4_boxes(&entry.body[28..])?;
-                    let (codec_str, real_rate, real_ch, desc) = match &entry.tag {
-                        b"mp4a" => {
-                            let asc = children
-                                .iter()
-                                .find(|c| &c.tag == b"esds")
-                                .and_then(|c| parse_esds_asc(c.body));
-                            ("mp4a.40.2".to_string(), sample_rate, channels, asc)
-                        }
-                        b"Opus" => {
-                            let dops = children.iter().find(|c| &c.tag == b"dOps");
-                            let head = dops
-                                .map(|c| dops_to_opus_head(c.body, sample_rate, channels))
-                                .unwrap_or_else(|| {
-                                    synthesize_opus_head(sample_rate, channels, None)
-                                });
-                            let ch = head.get(9).copied().map(u32::from).unwrap_or(channels);
-                            let rate = head
-                                .get(12..16)
-                                .and_then(|s| s.try_into().ok())
-                                .map(u32::from_le_bytes)
-                                .filter(|&r| r > 0)
-                                .unwrap_or(48_000);
-                            ("opus".to_string(), rate, ch, Some(head))
-                        }
-                        other => {
-                            return Err(format!(
-                                "unsupported mp4 audio sample entry: {}",
-                                String::from_utf8_lossy(other)
-                            ));
-                        }
-                    };
-                    let mut cfg = AudioDecoderConfig::new(codec_str, real_rate, real_ch);
-                    cfg.description = desc.map(MediaBytes::from);
-                    audio_cfg = Some(cfg);
+                if a.is_some() {
+                    audio_cfg = a;
                 }
             }
             b"stts" => {
@@ -5823,15 +5860,24 @@ fn parse_mp4_trak(
         ctts_flat.extend(std::iter::repeat_n(offset, take));
     }
 
-    // expand chunk offsets and stsc into per-sample file byte offsets
+    // expand chunk offsets and stsc linearly using a monotonic cursor with early exit
+    if stsc.windows(2).any(|w| w[0].0 > w[1].0) {
+        stsc.sort_by_key(|&(first, _)| first);
+    }
     let mut sample_offsets = Vec::with_capacity(sample_count);
+    let mut stsc_idx = 0usize;
     for (chunk_idx, &chunk_off) in chunk_offsets.iter().enumerate() {
+        if sample_offsets.len() >= sample_count {
+            break;
+        }
         let one_based = (chunk_idx + 1) as u32;
-        let samples_in_chunk = stsc
-            .iter()
-            .rev()
-            .find(|&&(first, _)| first <= one_based)
-            .map_or(1, |&(_, spc)| spc as usize);
+        while stsc_idx + 1 < stsc.len() && stsc[stsc_idx + 1].0 <= one_based {
+            stsc_idx += 1;
+        }
+        let samples_in_chunk = match stsc.get(stsc_idx) {
+            Some(&(first, spc)) if first <= one_based => spc as usize,
+            _ => 1,
+        };
         let mut cursor = chunk_off;
         for _ in 0..samples_in_chunk {
             let s_idx = sample_offsets.len();
@@ -7750,11 +7796,75 @@ mod tests {
         }
     }
 
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_crafted_mp4_many_chunk_stsc_is_linear_time() {
+        // craft an mp4 with 60k stco chunks, 60k stsc runs, and stsz count 0 (and another with
+        // unsorted stsc) to verify linear stsc/stco parsing and early exit without cpu blowup
+        let make_box = |tag: &[u8; 4], body: &[u8]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(8 + body.len());
+            out.extend_from_slice(&((8 + body.len()) as u32).to_be_bytes());
+            out.extend_from_slice(tag);
+            out.extend_from_slice(body);
+            out
+        };
+        let mut mdhd = vec![0u8; 24];
+        mdhd[12..16].copy_from_slice(&90_000u32.to_be_bytes());
+        let mut hdlr = vec![0u8; 24];
+        hdlr[8..12].copy_from_slice(b"vide");
+        let stsd_entry = vec![0u8; 78];
+        let avc1 = make_box(b"avc1", &stsd_entry);
+        let mut stsd_body = vec![0u8; 8];
+        stsd_body[4..8].copy_from_slice(&1u32.to_be_bytes());
+        stsd_body.extend_from_slice(&avc1);
+
+        let n = 60_000u32;
+        let mut stsc_body = Vec::with_capacity(8 + n as usize * 12);
+        stsc_body.extend_from_slice(&0u32.to_be_bytes());
+        stsc_body.extend_from_slice(&n.to_be_bytes());
+        for i in 1..=n {
+            stsc_body.extend_from_slice(&i.to_be_bytes());
+            stsc_body.extend_from_slice(&1u32.to_be_bytes());
+            stsc_body.extend_from_slice(&1u32.to_be_bytes());
+        }
+        let mut stco_body = Vec::with_capacity(8 + n as usize * 4);
+        stco_body.extend_from_slice(&0u32.to_be_bytes());
+        stco_body.extend_from_slice(&n.to_be_bytes());
+        for _ in 0..n {
+            stco_body.extend_from_slice(&0u32.to_be_bytes());
+        }
+        let stsz_zero = vec![0u8; 12];
+
+        let mut stbl_body = Vec::new();
+        stbl_body.extend_from_slice(&make_box(b"stsd", &stsd_body));
+        stbl_body.extend_from_slice(&make_box(b"stsc", &stsc_body));
+        stbl_body.extend_from_slice(&make_box(b"stco", &stco_body));
+        stbl_body.extend_from_slice(&make_box(b"stsz", &stsz_zero));
+        let minf = make_box(b"minf", &make_box(b"stbl", &stbl_body));
+        let mut mdia_body = Vec::new();
+        mdia_body.extend_from_slice(&make_box(b"mdhd", &mdhd));
+        mdia_body.extend_from_slice(&make_box(b"hdlr", &hdlr));
+        mdia_body.extend_from_slice(&minf);
+        let trak = make_box(b"trak", &make_box(b"mdia", &mdia_body));
+        let moov = make_box(b"moov", &trak);
+        let mut mp4 = make_box(b"ftyp", b"isom\0\0\x02\0isom");
+        mp4.extend_from_slice(&moov);
+
+        let started = std::time::Instant::now();
+        let parsed = MediaSource::demux_bytes(&mp4).expect("crafted zero-sample mp4 parses");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "mp4 stsc/stco demux took {:?} (expected linear time)",
+            started.elapsed()
+        );
+        assert!(parsed.video_chunks.is_empty());
+    }
+
     #[test]
     fn media_recorder_mp4_webm_wav_mux_demux_and_fuzz_safety() {
         assert_mp4_h264_aac_and_bframe_ctts_roundtrip();
         assert_mp4_hevc_and_opus_roundtrip();
         assert_webm_multicluster_and_wav_roundtrip();
         assert_media_recorder_state_machine_and_fuzz_safety();
+        assert_crafted_mp4_many_chunk_stsc_is_linear_time();
     }
 }

@@ -1602,6 +1602,8 @@ struct AppWindow {
     // files are being held over the window, and the ones let go since the page last heard
     hovering: bool,
     dropped: Vec<PathBuf>,
+    ime_composing: bool,
+    applied_ime_area: Option<([i32; 2], [u32; 2])>,
     published: Arc<Mutex<Published>>,
     closing: bool,
     intercept_close: bool,
@@ -1716,6 +1718,8 @@ where
             preferences: UserPreferences::default(),
             hovering: false,
             dropped: Vec::new(),
+            ime_composing: false,
+            applied_ime_area: None,
             published: self.control.published.clone(),
             closing: false,
             intercept_close: false,
@@ -2224,6 +2228,11 @@ impl AppWindow {
                     for button in held {
                         self.submit(InputEvent::PointerUp { x, y, button });
                     }
+                    if self.ime_composing {
+                        self.ime_composing = false;
+                        self.submit(InputEvent::CompositionCancel);
+                    }
+                    self.applied_ime_area = None;
                     self.submit(InputEvent::Blur);
                 }
                 self.publish();
@@ -2445,18 +2454,30 @@ impl AppWindow {
                     pressed: event.state == ElementState::Pressed,
                 });
             }
+            WindowEvent::Ime(Ime::Enabled) => {}
             WindowEvent::Ime(Ime::Preedit(text, cursor)) => {
-                self.submit(InputEvent::CompositionUpdate {
-                    text: text.to_string(),
-                    cursor,
-                });
+                let cursor = Browser::sanitize_ime_cursor_utf8(&text, cursor);
+                if text.is_empty() {
+                    if self.ime_composing {
+                        self.ime_composing = false;
+                        self.submit(InputEvent::CompositionCancel);
+                    }
+                } else {
+                    self.ime_composing = true;
+                    self.submit(InputEvent::CompositionUpdate {
+                        text: text.to_string(),
+                        cursor,
+                    });
+                }
             }
             WindowEvent::Ime(Ime::Commit(text)) => {
+                self.ime_composing = false;
                 self.submit(InputEvent::CompositionCommit {
                     text: text.to_string(),
                 });
             }
             WindowEvent::Ime(Ime::Disabled) => {
+                self.ime_composing = false;
                 self.submit(InputEvent::CompositionCancel);
             }
             WindowEvent::RedrawRequested => self.redraw(),
@@ -2633,6 +2654,9 @@ impl AppWindow {
                         if let Some(region) = result.region {
                             self.answer_region(region);
                         }
+                        if let Some(area) = result.ime_cursor_area {
+                            self.apply_ime_cursor_area(area);
+                        }
                         request_redraw = true;
                     }
                     Err(error) => return self.recover(&error.to_string()),
@@ -2678,6 +2702,29 @@ impl AppWindow {
         }
         self.applied_cursor = Some(cursor);
         self.show_cursor();
+    }
+
+    fn apply_ime_cursor_area(&mut self, css_rect: [i32; 4]) {
+        let Some(window) = &self.window else {
+            return;
+        };
+        let size = window.inner_size();
+        let rect = [
+            css_rect[0] as f32,
+            css_rect[1] as f32,
+            css_rect[2] as f32,
+            css_rect[3] as f32,
+        ];
+        let Some(clamped) = clamp_ime_cursor_area(rect, self.scale, (size.width, size.height))
+        else {
+            return;
+        };
+        if self.applied_ime_area == Some(clamped) {
+            return;
+        }
+        self.applied_ime_area = Some(clamped);
+        let ([x, y], [w, h]) = clamped;
+        window.set_ime_cursor_area(PhysicalPosition::new(x, y), PhysicalSize::new(w, h));
     }
 
     // a resize edge's arrows win over the page's cursor; leaving the window restores visibility
@@ -4019,7 +4066,78 @@ pub fn present_canvas_surface_to_xrgb(
     dst: &mut [u32],
 ) -> Result<u64, String> {
     let texture = surface.present_texture()?;
-    blit_gpu_texture_to_xrgb(surface.device(), texture, dst_size, background, dst)?;
+    if surface.alpha_mode() == crate::host::gpu::GpuCanvasAlphaMode::Opaque {
+        blit_gpu_texture_to_xrgb(surface.device(), texture, dst_size, background, dst)?;
+        return Ok(surface.mark_presented());
+    }
+    let is_bgra = match texture.format() {
+        crate::host::GpuTextureFormat::Rgba8Unorm => false,
+        crate::host::GpuTextureFormat::Bgra8Unorm => true,
+        other => {
+            return Err(format!(
+                "present_canvas_surface_to_xrgb requires Rgba8Unorm or Bgra8Unorm, got {other:?}"
+            ));
+        }
+    };
+    let dst_w = dst_size.0 as usize;
+    let dst_h = dst_size.1 as usize;
+    let expected = dst_w
+        .checked_mul(dst_h)
+        .ok_or_else(|| "destination xrgb dimensions overflow".to_string())?;
+    if dst.len() < expected {
+        return Err(format!(
+            "destination xrgb buffer len {} < {expected}",
+            dst.len()
+        ));
+    }
+    let pixels = surface.device().read_texture(texture)?;
+    let src_w = texture.width() as usize;
+    let src_h = texture.height() as usize;
+    let copy_w = src_w.min(dst_w);
+    let copy_h = src_h.min(dst_h);
+    let src_stride = src_w * 4;
+    let [bg_r, bg_g, bg_b] = background;
+    let fill = u32::from(bg_r) << 16 | u32::from(bg_g) << 8 | u32::from(bg_b);
+    for y in 0..dst_h {
+        let row_dst = &mut dst[y * dst_w..(y + 1) * dst_w];
+        if y < copy_h {
+            let row_src = &pixels[y * src_stride..y * src_stride + copy_w * 4];
+            for (src, out) in row_src
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(row_dst[..copy_w].iter_mut())
+            {
+                let (r, g, b, a) = if is_bgra {
+                    (src[2], src[1], src[0], src[3])
+                } else {
+                    (src[0], src[1], src[2], src[3])
+                };
+                if a == 255 {
+                    *out = u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b);
+                } else if a == 0 {
+                    // premultiplied zero alpha composites as background plus any emissive rgb
+                    let cr = r.saturating_add(bg_r);
+                    let cg = g.saturating_add(bg_g);
+                    let cb = b.saturating_add(bg_b);
+                    *out = u32::from(cr) << 16 | u32::from(cg) << 8 | u32::from(cb);
+                } else {
+                    let inv = u16::from(255 - a);
+                    let blend = |fg: u8, bg: u8| -> u8 {
+                        fg.saturating_add(((u16::from(bg) * inv + 127) / 255) as u8)
+                    };
+                    *out = u32::from(blend(r, bg_r)) << 16
+                        | u32::from(blend(g, bg_g)) << 8
+                        | u32::from(blend(b, bg_b));
+                }
+            }
+            if copy_w < dst_w {
+                row_dst[copy_w..].fill(fill);
+            }
+        } else {
+            row_dst.fill(fill);
+        }
+    }
     Ok(surface.mark_presented())
 }
 
@@ -4463,6 +4581,35 @@ fn parse_uri_list(raw: &str) -> Vec<PathBuf> {
         }
     }
     paths
+}
+
+// scales and clamps a css ime candidate rect into physical window bounds so os popups stay visible
+fn clamp_ime_cursor_area(
+    css_rect: [f32; 4],
+    scale: f32,
+    surface_size: (u32, u32),
+) -> Option<([i32; 2], [u32; 2])> {
+    let (surf_w, surf_h) = surface_size;
+    if surf_w == 0 || surf_h == 0 || !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    if css_rect.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+    let max_x = surf_w.saturating_sub(1) as f64;
+    let max_y = surf_h.saturating_sub(1) as f64;
+    let s = f64::from(scale);
+    let x = (f64::from(css_rect[0]) * s).round().clamp(0.0, max_x) as i32;
+    let y = (f64::from(css_rect[1]) * s).round().clamp(0.0, max_y) as i32;
+    let avail_w = surf_w.saturating_sub(x as u32).max(1);
+    let avail_h = surf_h.saturating_sub(y as u32).max(1);
+    let w = (f64::from(css_rect[2].max(1.0)) * s)
+        .round()
+        .clamp(1.0, f64::from(avail_w)) as u32;
+    let h = (f64::from(css_rect[3].max(1.0)) * s)
+        .round()
+        .clamp(1.0, f64::from(avail_h)) as u32;
+    Some(([x, y], [w, h]))
 }
 
 // ignores empty paths, normalizes file uris, and deduplicates repeated entries within one drop burst
@@ -5982,6 +6129,24 @@ mod geometry_tests {
             uri_dropped,
             vec![std::path::PathBuf::from("/tmp/clip 1.mp4")]
         );
+
+        // ime candidate exclusion rects clamp cleanly across hidpi scales and out-of-bounds inputs
+        assert_eq!(
+            super::clamp_ime_cursor_area([20.0, 40.0, 120.0, 24.0], 1.5, (800, 600)),
+            Some(([30, 60], [180, 36]))
+        );
+        assert_eq!(
+            super::clamp_ime_cursor_area([-50.0, 500.0, 2000.0, 300.0], 1.0, (400, 300)),
+            Some(([0, 299], [400, 1]))
+        );
+        assert_eq!(
+            super::clamp_ime_cursor_area([f32::NAN, 0.0, 10.0, 10.0], 1.0, (400, 300)),
+            None
+        );
+        assert_eq!(
+            super::clamp_ime_cursor_area([10.0, 10.0, 20.0, 20.0], 1.0, (0, 300)),
+            None
+        );
     }
 
     #[test]
@@ -6020,6 +6185,23 @@ mod geometry_tests {
         assert_eq!(&bgra[0..4], &[160, 120, 80, 255]);
         assert_eq!(&bgra[8..12], &[0, 0, 0, 0]);
 
+        // opaque mode also ignores alpha on xrgb software path without blending over background
+        let t0_xrgb = surface.get_current_texture().expect("opaque xrgb tex");
+        queue
+            .write_texture(t0_xrgb, &rgba_zero_alpha, 8)
+            .expect("write opaque xrgb");
+        let mut xrgb_opaque = vec![0u32; 3 * 2];
+        let rev_op_xrgb = super::present_canvas_surface_to_xrgb(
+            &mut surface,
+            (3, 2),
+            [10, 20, 30],
+            &mut xrgb_opaque,
+        )
+        .expect("present opaque xrgb");
+        assert_eq!(rev_op_xrgb, 2);
+        assert_eq!(xrgb_opaque[0], (80 << 16) | (120 << 8) | 160);
+        assert_eq!(xrgb_opaque[2], (10 << 16) | (20 << 8) | 30);
+
         // premultiplied mode keeps premultiplied alpha and clamps overflowing color channels
         surface
             .configure(GpuCanvasConfiguration {
@@ -6037,18 +6219,18 @@ mod geometry_tests {
         let rev2 =
             super::present_canvas_surface_to_premultiplied_bgra(&mut surface, (2, 2), &mut bgra2)
                 .expect("present premul bgra");
-        assert_eq!(rev2, 2);
+        assert_eq!(rev2, 3);
         assert_eq!(&bgra2[0..4], &[60, 128, 40, 128]);
 
-        // xrgb software bridge pads outside canvas bounds with background color
+        // premultiplied xrgb software bridge composites over background and pads outside bounds
         let t2 = surface.get_current_texture().expect("xrgb tex");
         queue.write_texture(t2, &bgra_in, 8).expect("write xrgb");
         let mut xrgb = vec![0u32; 3 * 2];
         let rev3 =
             super::present_canvas_surface_to_xrgb(&mut surface, (3, 2), [10, 20, 30], &mut xrgb)
                 .expect("present xrgb");
-        assert_eq!(rev3, 3);
-        assert_eq!(xrgb[0], (40 << 16) | (200 << 8) | 60);
+        assert_eq!(rev3, 4);
+        assert_eq!(xrgb[0], (45 << 16) | (210 << 8) | 75);
         assert_eq!(xrgb[2], (10 << 16) | (20 << 8) | 30);
     }
 }

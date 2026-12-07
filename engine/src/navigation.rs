@@ -3379,11 +3379,72 @@ impl Browser {
         }
     }
 
+    // clamps os ime byte offsets to valid utf-8 char boundaries in ascending order
+    pub fn sanitize_ime_cursor_utf8(
+        text: &str,
+        cursor: Option<(usize, usize)>,
+    ) -> Option<(usize, usize)> {
+        let (raw_a, raw_b) = cursor?;
+        let floor_boundary = |mut idx: usize| -> usize {
+            if idx > text.len() {
+                idx = text.len();
+            }
+            while idx > 0 && !text.is_char_boundary(idx) {
+                idx -= 1;
+            }
+            idx
+        };
+        let a = floor_boundary(raw_a);
+        let b = floor_boundary(raw_b);
+        Some((a.min(b), a.max(b)))
+    }
+
+    // converts sanitized utf-8 byte cursor offsets into utf-16 code-unit offsets for dom selection apis
+    pub fn ime_cursor_utf8_to_utf16(
+        text: &str,
+        cursor: Option<(usize, usize)>,
+    ) -> Option<(usize, usize)> {
+        let (start, end) = Self::sanitize_ime_cursor_utf8(text, cursor)?;
+        let start_u16 = text[..start].encode_utf16().count();
+        let end_u16 = start_u16 + text[start..end].encode_utf16().count();
+        Some((start_u16, end_u16))
+    }
+
+    fn find_focused_control_rect(
+        layout: &crate::layout::LayoutBox,
+        ancestor_offset: (f32, f32),
+        out: &mut Option<crate::layout::Rect>,
+    ) {
+        let rect = crate::layout::visual_rect_for(layout, ancestor_offset);
+        if layout.control_focused {
+            *out = Some(match *out {
+                None => rect,
+                Some(prev) => {
+                    let x = prev.x.min(rect.x);
+                    let y = prev.y.min(rect.y);
+                    let right = prev.right().max(rect.right());
+                    let bottom = prev.bottom().max(rect.bottom());
+                    crate::layout::Rect {
+                        x,
+                        y,
+                        width: (right - x).max(0.0),
+                        height: (bottom - y).max(0.0),
+                    }
+                }
+            });
+        }
+        let offset = crate::layout::visual_offset_for(layout, ancestor_offset);
+        for child in &layout.children {
+            Self::find_focused_control_rect(child, offset, out);
+        }
+    }
+
     pub fn composition_update(
         &mut self,
         text: &str,
         cursor: Option<(usize, usize)>,
     ) -> Result<bool, NavigationError> {
+        let cursor = Self::sanitize_ime_cursor_utf8(text, cursor);
         let handled = {
             let page = self.page.as_mut().ok_or(NavigationError::NoPage)?;
             page.runtime
@@ -3395,6 +3456,31 @@ impl Browser {
         } else {
             Ok(handled)
         }
+    }
+
+    // returns the viewport-clamped css bounding box of the focused text control for os ime popups
+    pub fn focused_ime_cursor_rect(&mut self, viewport: Size) -> Option<[f32; 4]> {
+        if !self.page.as_ref()?.runtime.focused_text_control() {
+            return None;
+        }
+        let tree = self.layout(viewport).ok()?;
+        let mut bounds = None;
+        Self::find_focused_control_rect(&tree.root, (0.0, 0.0), &mut bounds);
+        let rect = bounds?;
+        if !rect.x.is_finite()
+            || !rect.y.is_finite()
+            || !rect.width.is_finite()
+            || !rect.height.is_finite()
+        {
+            return None;
+        }
+        let max_w = viewport.width.max(1.0);
+        let max_h = viewport.height.max(1.0);
+        let x = rect.x.clamp(0.0, (max_w - 1.0).max(0.0));
+        let y = rect.y.clamp(0.0, (max_h - 1.0).max(0.0));
+        let w = rect.width.clamp(1.0, (max_w - x).max(1.0));
+        let h = rect.height.clamp(1.0, (max_h - y).max(1.0));
+        Some([x, y, w, h])
     }
 
     pub fn composition_commit(&mut self, text: &str) -> Result<bool, NavigationError> {

@@ -1,5 +1,6 @@
 #[cfg(target_os = "linux")]
 mod deb;
+mod macos;
 #[cfg(target_os = "windows")]
 mod setup;
 
@@ -100,7 +101,10 @@ struct Project {
     icons: Vec<PathBuf>,
     resources: Vec<(PathBuf, PathBuf)>,
     sign_command: Vec<String>,
-    #[cfg_attr(not(target_os = "linux"), expect(dead_code))]
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "macos", test)),
+        allow(dead_code)
+    )]
     mime_types: Vec<String>,
     #[cfg_attr(not(target_os = "linux"), expect(dead_code))]
     categories: Vec<String>,
@@ -158,6 +162,8 @@ fn run() -> Result<(), Box<dyn Error>> {
     println!("{}", setup::write(&project, &app, &output)?.display());
     #[cfg(target_os = "linux")]
     println!("{}", deb::write(&project, &app, &output)?.display());
+    #[cfg(target_os = "macos")]
+    println!("{}", macos::write(&project, &app, &output)?.display());
     Ok(())
 }
 

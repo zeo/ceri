@@ -12902,4 +12902,280 @@ mod tests {
             assert_440hz_tone_samples(&os_opus_left, sample_rate, "platform webm opus reader");
         }
     }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn encode_solid_video_segment(
+        encoder: &ceri_engine::VideoEncoderHost,
+        codec: &str,
+        width: u32,
+        height: u32,
+        bgra: [u8; 4],
+        start_ts_us: i64,
+        count: usize,
+    ) -> Vec<ceri_engine::EncodedVideoPacket> {
+        use ceri_engine::{VideoEncodeOptions, VideoEncoderConfig, VideoFrame};
+        use std::time::Duration;
+
+        let mut cfg = VideoEncoderConfig::new(codec, width, height);
+        cfg.framerate = Some(30.0);
+        cfg.bitrate = Some(400_000);
+        encoder.configure(cfg).expect("configure video segment");
+        let pixels: Vec<u8> = bgra.repeat((width * height) as usize);
+        for i in 0..count {
+            let ts = start_ts_us + i as i64 * 33_333;
+            let frame = VideoFrame {
+                time: ts as f64 / 1_000_000.0,
+                width,
+                height,
+                bgra: pixels.clone(),
+                surface: None,
+            };
+            encoder
+                .encode(
+                    frame,
+                    ts,
+                    Some(33_333),
+                    VideoEncodeOptions { key_frame: i == 0 },
+                )
+                .expect("enqueue segment frame");
+        }
+        let tok = encoder.flush().expect("flush video segment");
+        encoder
+            .wait_flush(tok, Duration::from_secs(10))
+            .expect("wait segment flush");
+        encoder.drain_packets()
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn decode_segment_and_assert_color(
+        decoder: &ceri_engine::VideoDecoderQueue,
+        packets: &[ceri_engine::EncodedVideoPacket],
+        expected_dim: (u32, u32),
+        expect_red: bool,
+        label: &str,
+    ) {
+        use std::time::Duration;
+
+        let dcfg = packets
+            .iter()
+            .find_map(|p| p.decoder_config.clone())
+            .expect("segment must provide decoder config");
+        decoder.configure(dcfg).expect("configure decoder segment");
+        for pkt in packets {
+            decoder.decode(pkt.chunk.clone()).expect("decode chunk");
+        }
+        let tok = decoder.flush().expect("flush decoder segment");
+        decoder
+            .wait_flush(tok, Duration::from_secs(10))
+            .expect("wait decoder segment");
+        let frames = decoder.drain_frames();
+        assert!(
+            frames.len() >= 3,
+            "{label}: expected >= 3 frames, got {}",
+            frames.len()
+        );
+        assert_eq!(
+            (frames[0].frame.width, frames[0].frame.height),
+            expected_dim,
+            "{label}: resolution mismatch"
+        );
+        let f = &frames[0].frame;
+        let owned;
+        let bgra: &[u8] = if !f.bgra.is_empty() {
+            &f.bgra
+        } else {
+            owned = f
+                .surface
+                .as_ref()
+                .expect("frame surface")
+                .read()
+                .expect("surface read");
+            &owned
+        };
+        let mut sum = (0.0f64, 0.0f64, 0.0f64);
+        let n = (bgra.len() / 4).max(1) as f64;
+        for px in bgra.as_chunks::<4>().0 {
+            sum.0 += f64::from(px[0]);
+            sum.1 += f64::from(px[1]);
+            sum.2 += f64::from(px[2]);
+        }
+        let bgr = (sum.0 / n, sum.1 / n, sum.2 / n);
+        if expect_red {
+            assert!(
+                bgr.2 > bgr.0 + 100.0 && bgr.2 > bgr.1 + 100.0,
+                "{label}: expected red, got {bgr:?}"
+            );
+        } else {
+            assert!(
+                bgr.0 > bgr.2 + 100.0 && bgr.0 > bgr.1 + 100.0,
+                "{label}: expected blue, got {bgr:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn video_encoder_decoder_midstream_resolution_change_and_recovery() {
+        use ceri_engine::{MediaEncoder, VideoDecoderQueue, VideoEncoderHost};
+        use std::sync::Arc;
+
+        let platform = Arc::new(DesktopVideo);
+        assert!(platform.encoder_capability_matrix().h264.available());
+
+        // reuse one encoder and one decoder across a mid-stream 64x64 -> 128x96 resolution switch
+        let encoder = VideoEncoderHost::new(platform.clone(), None);
+        let seg1 =
+            encode_solid_video_segment(&encoder, "avc1.42e01e", 64, 64, [20, 20, 230, 255], 0, 4);
+        let seg2 = encode_solid_video_segment(
+            &encoder,
+            "avc1.42e01e",
+            128,
+            96,
+            [230, 40, 20, 255],
+            200_000,
+            4,
+        );
+        encoder.close();
+        assert!(seg1.len() >= 3 && seg2.len() >= 3);
+
+        let decoder = VideoDecoderQueue::new(platform, None);
+        decode_segment_and_assert_color(&decoder, &seg1, (64, 64), true, "midstream 64x64 red");
+        decode_segment_and_assert_color(&decoder, &seg2, (128, 96), false, "midstream 128x96 blue");
+        decoder.close();
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_webm_vp9_opus_container_and_truncated_recovery() {
+        use ceri_engine::{
+            EncodedAudioChunk, EncodedAudioPacket, EncodedChunkKind, EncodedVideoChunk,
+            EncodedVideoPacket, MediaBytes, MediaCodec, VideoDecoderConfig,
+        };
+
+        // mux vp9 keyframes across a mid-stream resolution switch + opus audio into webm
+        let mut mux = MediaSource::webm_muxer();
+        mux.add_video_track(MediaCodec::Vp9, 64, 64, None)
+            .expect("add vp9 track");
+        mux.add_audio_track(MediaCodec::Opus, 48_000, 2, None)
+            .expect("add opus track");
+
+        for i in 0..4i64 {
+            let mut vpkt = EncodedVideoPacket {
+                chunk: EncodedVideoChunk {
+                    kind: if i % 2 == 0 {
+                        EncodedChunkKind::Key
+                    } else {
+                        EncodedChunkKind::Delta
+                    },
+                    timestamp_us: i * 33_000,
+                    duration_us: Some(33_000),
+                    data: MediaBytes::from(vec![0x82, 0x49, 0x83, 0x42, i as u8]),
+                },
+                decoder_config: None,
+            };
+            if i == 2 {
+                let mut resized = VideoDecoderConfig::new("vp09.00.10.08");
+                resized.coded_width = Some(128);
+                resized.coded_height = Some(96);
+                vpkt.decoder_config = Some(resized);
+            }
+            mux.write_video_packet(&vpkt).expect("write vp9 pkt");
+            mux.write_audio_packet(&EncodedAudioPacket {
+                chunk: EncodedAudioChunk {
+                    kind: EncodedChunkKind::Key,
+                    timestamp_us: i * 20_000,
+                    duration_us: Some(20_000),
+                    data: MediaBytes::from(vec![0xFC, 0x10, 0x20, i as u8]),
+                },
+                decoder_config: None,
+            })
+            .expect("write opus pkt");
+        }
+        let webm = mux.finish().expect("finish vp9+opus webm");
+        let demuxed = MediaSource::demux_bytes(&webm).expect("demux vp9+opus webm");
+        assert_eq!(demuxed.video_chunks.len(), 4);
+        assert_eq!(demuxed.audio_chunks.len(), 4);
+        assert_eq!(
+            demuxed.video_config.as_ref().unwrap().codec,
+            "vp09.00.10.08"
+        );
+        assert_eq!(demuxed.audio_config.as_ref().unwrap().codec, "opus");
+
+        // truncated webm prefixes fail or recover cleanly without panic
+        for cut in [4usize, 16, webm.len() / 2, webm.len().saturating_sub(3)] {
+            let _ = MediaSource::demux_bytes(&webm[..cut.min(webm.len())]);
+        }
+    }
+
+    #[test]
+    fn webm_vp9_and_opus_mux_demux_decode_recovery() {
+        use ceri_engine::{AudioDecoderQueue, MediaEncoder, VideoDecoderQueue, VideoEncoderHost};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        assert_webm_vp9_opus_container_and_truncated_recovery();
+
+        // exercise live platform vp9 + opus encode -> webm mux -> demux -> decode when available
+        let platform = Arc::new(DesktopVideo);
+        let matrix = platform.encoder_capability_matrix();
+        if matrix.vp9.available() && matrix.opus.available() {
+            let venc = VideoEncoderHost::new(platform.clone(), None);
+            let vpkts = encode_solid_video_segment(
+                &venc,
+                "vp09.00.10.08",
+                64,
+                64,
+                [20, 20, 230, 255],
+                0,
+                4,
+            );
+            venc.close();
+            let apkts = encode_test_audio_packets(platform.clone(), "opus");
+            if vpkts.len() >= 3 && apkts.len() >= 10 {
+                let mut rec =
+                    MediaSource::media_recorder("video/webm; codecs=\"vp09.00.10.08, opus\"")
+                        .expect("vp9+opus webm recorder");
+                rec.start().expect("start vp9+opus");
+                for p in &vpkts {
+                    rec.push_video_packet(p).expect("push vp9");
+                }
+                for p in &apkts {
+                    rec.push_audio_packet(p).expect("push opus");
+                }
+                let bytes = rec.stop().expect("stop vp9+opus");
+                let demuxed = MediaSource::demux_bytes(&bytes).expect("demux live vp9+opus");
+                if let Some(vcfg) = demuxed.video_config {
+                    let vdec = VideoDecoderQueue::new(platform.clone(), None);
+                    if vdec.is_config_supported(&vcfg).supported {
+                        vdec.configure(vcfg).expect("configure vp9 decoder");
+                        for c in demuxed.video_chunks {
+                            vdec.decode(c).expect("decode vp9");
+                        }
+                        let tok = vdec.flush().expect("flush vp9");
+                        vdec.wait_flush(tok, Duration::from_secs(10))
+                            .expect("wait vp9");
+                        let frames = vdec.drain_frames();
+                        assert!(frames.len() >= 3);
+                        assert_eq!((frames[0].frame.width, frames[0].frame.height), (64, 64));
+                    }
+                    vdec.close();
+                }
+                if let Some(acfg) = demuxed.audio_config {
+                    let adec = AudioDecoderQueue::new(platform, None);
+                    adec.configure(acfg).expect("configure opus");
+                    for c in demuxed.audio_chunks {
+                        adec.decode(c).expect("decode opus");
+                    }
+                    let tok = adec.flush().expect("flush opus");
+                    adec.wait_flush(tok, Duration::from_secs(10))
+                        .expect("wait opus");
+                    let mut left = Vec::new();
+                    for blk in adec.drain_data() {
+                        let mut ch0 = vec![0.0f32; blk.number_of_frames as usize];
+                        blk.copy_to_channel(0, &mut ch0).expect("copy ch0");
+                        left.extend_from_slice(&ch0);
+                    }
+                    assert_440hz_tone_samples(&left, 48_000, "live webm vp9+opus audio");
+                }
+            }
+        }
+    }
 }

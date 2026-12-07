@@ -157,6 +157,8 @@ pub struct InputResult {
     pub cursor: Option<crate::css::Cursor>,
     // a press on an app-region drag area, which the window answers instead of the page
     pub region: Option<RegionPress>,
+    // viewport-clamped css rect [x, y, w, h] of the focused text control for os ime candidate popups
+    pub ime_cursor_area: Option<[i32; 4]>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1442,6 +1444,11 @@ impl EngineHost {
         crate::release_memory();
     }
 
+    // returns the viewport-clamped css bounding box of the focused text control for ime positioning
+    pub fn ime_cursor_area(&mut self) -> Option<[f32; 4]> {
+        self.browser.focused_ime_cursor_rect(self.viewport)
+    }
+
     pub fn viewport(&self) -> Size {
         self.viewport
     }
@@ -1842,10 +1849,13 @@ impl EngineHost {
                 handled: self.browser.insert_text(&text)?,
                 ..InputResult::default()
             },
-            InputEvent::CompositionUpdate { text, cursor } => InputResult {
-                handled: self.browser.composition_update(&text, cursor)?,
-                ..InputResult::default()
-            },
+            InputEvent::CompositionUpdate { text, cursor } => {
+                let cursor = Browser::sanitize_ime_cursor_utf8(&text, cursor);
+                InputResult {
+                    handled: self.browser.composition_update(&text, cursor)?,
+                    ..InputResult::default()
+                }
+            }
             InputEvent::CompositionCommit { text } => InputResult {
                 handled: self.browser.composition_commit(&text)?,
                 ..InputResult::default()
@@ -1881,8 +1891,23 @@ impl EngineHost {
             || result.tasks_run > 0
             || transitioning
             || self.browser.motion_due();
+        let ime_cursor_area = if result.handled {
+            self.browser
+                .focused_ime_cursor_rect(self.viewport)
+                .map(|[x, y, w, h]| {
+                    [
+                        x.round() as i32,
+                        y.round() as i32,
+                        w.round().max(1.0) as i32,
+                        h.round().max(1.0) as i32,
+                    ]
+                })
+        } else {
+            None
+        };
         Ok(InputResult {
             frame_requested: self.dirty,
+            ime_cursor_area,
             ..result
         })
     }
@@ -3926,6 +3951,97 @@ mod tests {
             document.borrow().element_text_content(status).as_deref(),
             Some("start|update:ab|input:abx|input:ab安|end:ab安")
         );
+    }
+
+    #[test]
+    fn host_ime_composition_clamps_utf8_utf16_cursors_and_reports_candidate_rect() {
+        // utf-8 byte offsets clamp cleanly to valid char boundaries and map to utf-16 units
+        let sample = "安😀x";
+        assert_eq!(
+            Browser::sanitize_ime_cursor_utf8(sample, Some((1, 5))),
+            Some((0, 3))
+        );
+        assert_eq!(
+            Browser::sanitize_ime_cursor_utf8(sample, Some((99, 2))),
+            Some((0, 8))
+        );
+        assert_eq!(Browser::sanitize_ime_cursor_utf8(sample, None), None);
+        assert_eq!(
+            Browser::ime_cursor_utf8_to_utf16(sample, Some((3, 7))),
+            Some((1, 3))
+        );
+        assert_eq!(
+            Browser::ime_cursor_utf8_to_utf16(sample, Some((7, 8))),
+            Some((3, 4))
+        );
+
+        let browser = Browser::new(bundle(
+            r#"<div style="padding: 20px 0 0 30px">
+                <input id="box" value="hi" style="display: block; width: 160px; height: 28px">
+            </div><p id="log"></p><script>
+                const box = document.getElementById("box");
+                const log = document.getElementById("log");
+                const out = [];
+                box.addEventListener("compositionstart", () => out.push("start"));
+                box.addEventListener("compositionupdate", (e) => out.push("upd:" + e.data));
+                box.addEventListener("compositionend", (e) => { out.push("end:" + e.data); log.textContent = out.join("|"); });
+            </script>"#,
+        ));
+        let mut host = EngineHost::new(
+            browser,
+            Size {
+                width: 320.0,
+                height: 200.0,
+            },
+        );
+        host.navigate("https://app.ceri.invalid/")
+            .expect("page should load");
+        assert_eq!(host.ime_cursor_area(), None);
+        assert!(host.click_id("box").expect("focus input"));
+        let area = host
+            .ime_cursor_area()
+            .expect("focused text input reports ime candidate rect");
+        assert!(area[0] >= 25.0 && area[1] >= 15.0 && area[2] >= 140.0 && area[3] >= 20.0);
+
+        // mid-codepoint and inverted byte offsets never panic and still report candidate bounds
+        let upd = host
+            .input(InputEvent::CompositionUpdate {
+                text: "安😀".to_string(),
+                cursor: Some((6, 2)),
+            })
+            .expect("composition update");
+        assert!(upd.handled);
+        let upd_area = upd.ime_cursor_area.expect("input result carries ime area");
+        assert!(upd_area[0] >= 25 && upd_area[1] >= 15 && upd_area[2] >= 140 && upd_area[3] >= 20);
+
+        assert!(
+            host.input(InputEvent::CompositionCancel)
+                .expect("composition cancel")
+                .handled
+        );
+        assert!(
+            host.input(InputEvent::CompositionUpdate {
+                text: "東京".to_string(),
+                cursor: Some((0, 6)),
+            })
+            .expect("second composition update")
+            .handled
+        );
+        assert!(
+            host.input(InputEvent::CompositionCommit {
+                text: "東京".to_string(),
+            })
+            .expect("commit")
+            .handled
+        );
+        let doc = host.browser().document().expect("doc");
+        let log = doc.borrow().find_element_by_id("log").expect("log");
+        assert_eq!(
+            doc.borrow().element_text_content(log).as_deref(),
+            Some("start|upd:安😀|upd:|end:|start|upd:東京|end:東京")
+        );
+        let _ = host.input(InputEvent::Blur).expect("blur");
+        assert_eq!(host.ime_cursor_area(), None);
     }
 
     #[test]
