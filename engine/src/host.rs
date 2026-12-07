@@ -749,6 +749,10 @@ pub enum EngineWorkerEvent {
         id: u64,
         json: String,
     },
+    NodeInspected {
+        id: u64,
+        json: String,
+    },
     Pdf {
         request_id: u64,
         result: Result<Vec<u8>, String>,
@@ -797,6 +801,10 @@ pub(crate) enum EngineWorkerCommand {
     QueryDom {
         request_id: u64,
         max_depth: usize,
+    },
+    InspectNode {
+        request_id: u64,
+        node_id: u64,
     },
     PrintPdf {
         request_id: u64,
@@ -1117,6 +1125,15 @@ impl EngineWorker {
         self.queue(EngineWorkerCommand::QueryDom {
             request_id,
             max_depth,
+        })?;
+        Ok(request_id)
+    }
+
+    pub fn inspect_node(&mut self, node_id: u64) -> Result<u64, String> {
+        let request_id = self.next_request();
+        self.queue(EngineWorkerCommand::InspectNode {
+            request_id,
+            node_id,
         })?;
         Ok(request_id)
     }
@@ -1746,6 +1763,13 @@ fn answer(
             id: request_id,
             json: host.dom_tree_json(max_depth),
         },
+        EngineWorkerCommand::InspectNode {
+            request_id,
+            node_id,
+        } => EngineWorkerEvent::NodeInspected {
+            id: request_id,
+            json: host.inspect_node_json(node_id),
+        },
         EngineWorkerCommand::PrintPdf {
             request_id,
             options,
@@ -2002,6 +2026,10 @@ impl EngineHost {
 
     pub fn dom_tree_json(&self, max_depth: usize) -> String {
         self.browser.dom_tree_json(max_depth)
+    }
+
+    pub fn inspect_node_json(&mut self, node_id: u64) -> String {
+        self.browser.inspect_node_json(node_id)
     }
 
     fn count_press(&mut self, x: f32, y: f32) -> u32 {
@@ -6512,6 +6540,118 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         };
         assert_eq!(frame.viewport.width, 160.0);
+        worker.shutdown();
+    }
+
+    #[test]
+    fn wave8_inspect_node_json_and_worker_event() {
+        let mut resources = ResourceBundle::default();
+        resources
+            .insert(
+                "/",
+                "text/html",
+                r#"<!doctype html><html><body style="margin:0"><div id="target" data-kind="box" style="margin:4px 8px; border:2px solid #000; padding:6px 10px; width:100px; height:40px; color:#ff0000">hi</div></body></html>"#,
+            )
+            .expect("insert");
+        let mut browser = Browser::new(resources);
+        browser.set_viewport(
+            Size {
+                width: 320.0,
+                height: 200.0,
+            },
+            1.0,
+        );
+        browser.navigate("https://app.ceri.invalid/").expect("nav");
+        let _ = browser.paint(Size {
+            width: 320.0,
+            height: 200.0,
+        });
+        let tree: serde_json::Value =
+            serde_json::from_str(&browser.dom_tree_json(6)).expect("tree json");
+
+        fn find_id(node: &serde_json::Value, target_id: &str) -> Option<u64> {
+            if node["attrs"]["id"].as_str() == Some(target_id) {
+                return node["id"].as_u64();
+            }
+            node["children"]
+                .as_array()?
+                .iter()
+                .find_map(|child| find_id(child, target_id))
+        }
+        let target_node_id = find_id(&tree, "target").expect("target node id");
+        let inspected: serde_json::Value =
+            serde_json::from_str(&browser.inspect_node_json(target_node_id)).expect("inspected json");
+        assert_eq!(inspected["id"].as_u64(), Some(target_node_id));
+        assert_eq!(inspected["tag"].as_str(), Some("div"));
+        assert_eq!(inspected["attrs"]["data-kind"].as_str(), Some("box"));
+        assert_eq!(
+            inspected["boxModel"]["margin"],
+            serde_json::json!([4.0, 8.0, 4.0, 8.0])
+        );
+        assert_eq!(
+            inspected["boxModel"]["border"],
+            serde_json::json!([2.0, 2.0, 2.0, 2.0])
+        );
+        assert_eq!(
+            inspected["boxModel"]["padding"],
+            serde_json::json!([6.0, 10.0, 6.0, 10.0])
+        );
+        assert_eq!(inspected["boxModel"]["width"].as_f64(), Some(100.0));
+        assert_eq!(inspected["boxModel"]["height"].as_f64(), Some(40.0));
+        let computed = inspected["computed"].as_array().expect("computed array");
+        assert!(computed.iter().any(|pair| {
+            pair[0].as_str() == Some("display") && pair[1].as_str() == Some("block")
+        }));
+        assert_eq!(browser.inspect_node_json(u64::MAX), "null");
+
+        let mut worker = EngineWorker::spawn(
+            Size {
+                width: 320.0,
+                height: 200.0,
+            },
+            || {
+                let mut res = ResourceBundle::default();
+                res.insert("/", "text/html", "<html><body><p id='p'>ok</p></body></html>")
+                    .expect("insert");
+                Ok(Browser::new(res))
+            },
+        )
+        .expect("worker");
+        worker.navigate("https://app.ceri.invalid/").expect("nav");
+        let mut dom_id = None;
+        for _ in 0..200 {
+            for ev in worker.poll() {
+                if matches!(ev, EngineWorkerEvent::Navigated { .. }) {
+                    worker.query_dom(4).expect("query dom");
+                } else if let EngineWorkerEvent::DomTree { json, .. } = ev {
+                    let parsed: serde_json::Value = serde_json::from_str(&json).expect("dom json");
+                    dom_id = find_id(&parsed, "p");
+                }
+            }
+            if dom_id.is_some() {
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let p_id = dom_id.expect("p node id");
+        let req = worker.inspect_node(p_id).expect("inspect request");
+        let mut got = None;
+        for _ in 0..200 {
+            for ev in worker.poll() {
+                if let EngineWorkerEvent::NodeInspected { id, json } = ev
+                    && id == req
+                {
+                    got = Some(json);
+                }
+            }
+            if got.is_some() {
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let node_json: serde_json::Value =
+            serde_json::from_str(&got.expect("NodeInspected")).expect("json");
+        assert_eq!(node_json["tag"].as_str(), Some("p"));
         worker.shutdown();
     }
 }

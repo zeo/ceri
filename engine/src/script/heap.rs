@@ -1747,6 +1747,13 @@ impl Tracer {
                     self.trace_idb_tx(tx);
                 }
             }
+            Value::IndexedDbIndex(index) => {
+                if self.visit_rc(index)
+                    && let Some(tx) = &index.borrow().transaction
+                {
+                    self.trace_idb_tx(tx);
+                }
+            }
             Value::VmIterator(iter) => {
                 if self.visit_rc(iter) {
                     iter.borrow().trace(self);
@@ -1995,9 +2002,23 @@ impl Tracer {
             | Builtin::IndexedDbObjectStoreClear(s)
             | Builtin::IndexedDbObjectStoreCount(s)
             | Builtin::IndexedDbObjectStoreGetAll(s)
-            | Builtin::IndexedDbObjectStoreGetAllKeys(s) => {
+            | Builtin::IndexedDbObjectStoreGetAllKeys(s)
+            | Builtin::IndexedDbObjectStoreCreateIndex(s)
+            | Builtin::IndexedDbObjectStoreDeleteIndex(s)
+            | Builtin::IndexedDbObjectStoreIndex(s) => {
                 if self.visit_rc(s)
                     && let Some(tx) = &s.borrow().transaction
+                {
+                    self.trace_idb_tx(tx);
+                }
+            }
+            Builtin::IndexedDbIndexGet(idx)
+            | Builtin::IndexedDbIndexGetKey(idx)
+            | Builtin::IndexedDbIndexGetAll(idx)
+            | Builtin::IndexedDbIndexGetAllKeys(idx)
+            | Builtin::IndexedDbIndexCount(idx) => {
+                if self.visit_rc(idx)
+                    && let Some(tx) = &idx.borrow().transaction
                 {
                     self.trace_idb_tx(tx);
                 }

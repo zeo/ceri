@@ -748,6 +748,89 @@ fn performance_metrics() -> Vec<Json> {
     metrics
 }
 
+pub(super) fn inspect_node_json(page: &mut super::Page, raw_node_id: u64) -> String {
+    let node = NodeId::from_raw(raw_node_id);
+    let (tag, attrs) = {
+        let doc = page.document.borrow();
+        let Some(element) = doc.element(node) else {
+            return "null".to_string();
+        };
+        let mut attrs = serde_json::Map::new();
+        for (name, value) in &element.attrs {
+            attrs.insert(name.clone(), Json::String(value.clone()));
+        }
+        (element.name.clone(), Json::Object(attrs))
+    };
+
+    let numbers: Option<[f64; 16]> = dom::call(page, node, dom::BOX_MODEL, Vec::new())
+        .ok()
+        .and_then(|called| {
+            let values: Vec<f64> = called
+                .value
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Json::as_f64)
+                .collect();
+            values.try_into().ok()
+        });
+    let box_model = if let Some(n) = numbers {
+        let margin = [n[4], n[5], n[6], n[7]];
+        let border = [n[8], n[9], n[10], n[11]];
+        let padding = [n[12], n[13], n[14], n[15]];
+        let width = (n[2] - border[1] - border[3] - padding[1] - padding[3]).max(0.0);
+        let height = (n[3] - border[0] - border[2] - padding[0] - padding[2]).max(0.0);
+        json!({
+            "margin": margin,
+            "border": border,
+            "padding": padding,
+            "width": width,
+            "height": height,
+            "x": n[0],
+            "y": n[1],
+        })
+    } else {
+        json!({
+            "margin": [0.0, 0.0, 0.0, 0.0],
+            "border": [0.0, 0.0, 0.0, 0.0],
+            "padding": [0.0, 0.0, 0.0, 0.0],
+            "width": 0.0,
+            "height": 0.0,
+            "x": 0.0,
+            "y": 0.0,
+        })
+    };
+
+    let mut pairs: Vec<(String, String)> = dom::call(page, node, styles::COMPUTED_STYLE, Vec::new())
+        .ok()
+        .and_then(|called| {
+            called.value.as_array().map(|arr| {
+                arr.iter()
+                    .filter_map(|pair| {
+                        let name = pair[0].as_str()?;
+                        let value = pair[1].as_str()?;
+                        Some((name.to_string(), value.to_string()))
+                    })
+                    .collect()
+            })
+        })
+        .unwrap_or_default();
+    pairs.sort_by(|a, b| a.0.cmp(&b.0));
+    let computed: Vec<Json> = pairs
+        .into_iter()
+        .map(|(name, value)| json!([name, value]))
+        .collect();
+
+    json!({
+        "id": node.raw(),
+        "tag": tag,
+        "attrs": attrs,
+        "boxModel": box_model,
+        "computed": computed,
+    })
+    .to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

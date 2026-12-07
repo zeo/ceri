@@ -548,6 +548,7 @@ type IndexedDbRequestHandle = Rc<RefCell<IndexedDbRequestData>>;
 type IndexedDbDatabaseHandle = Rc<RefCell<IndexedDbDatabaseData>>;
 type IndexedDbTransactionHandle = Rc<RefCell<IndexedDbTransactionData>>;
 type IndexedDbObjectStoreHandle = Rc<RefCell<IndexedDbObjectStoreData>>;
+type IndexedDbIndexHandle = Rc<RefCell<IndexedDbIndexData>>;
 type IndexedDbNameListHandle = Rc<Vec<String>>;
 type TypedArrayHandle = Rc<RefCell<TypedArrayData>>;
 type CanvasContextHandle = Rc<RefCell<canvas::CanvasContextData>>;
@@ -682,6 +683,7 @@ enum Value {
     IndexedDbDatabase(IndexedDbDatabaseHandle),
     IndexedDbTransaction(IndexedDbTransactionHandle),
     IndexedDbObjectStore(IndexedDbObjectStoreHandle),
+    IndexedDbIndex(IndexedDbIndexHandle),
     IndexedDbNameList(IndexedDbNameListHandle),
     VmIterator(Rc<RefCell<VmIterator>>),
     Builtin(Rc<Builtin>),
@@ -699,7 +701,7 @@ const VALUE_TAG_STRING: u8 = 8;
 const VALUE_TAG_ELEMENT: u8 = 9;
 const VALUE_TAG_BINDING: u8 = 12;
 const VALUE_TAG_CONST_BINDING: u8 = 13;
-const VALUE_TAG_COUNT: u8 = 67;
+const VALUE_TAG_COUNT: u8 = 68;
 
 #[derive(Clone, Debug, PartialEq)]
 enum CloneValue {
@@ -855,6 +857,14 @@ enum Builtin {
     IndexedDbObjectStoreCount(IndexedDbObjectStoreHandle),
     IndexedDbObjectStoreGetAll(IndexedDbObjectStoreHandle),
     IndexedDbObjectStoreGetAllKeys(IndexedDbObjectStoreHandle),
+    IndexedDbObjectStoreCreateIndex(IndexedDbObjectStoreHandle),
+    IndexedDbObjectStoreDeleteIndex(IndexedDbObjectStoreHandle),
+    IndexedDbObjectStoreIndex(IndexedDbObjectStoreHandle),
+    IndexedDbIndexGet(IndexedDbIndexHandle),
+    IndexedDbIndexGetKey(IndexedDbIndexHandle),
+    IndexedDbIndexGetAll(IndexedDbIndexHandle),
+    IndexedDbIndexGetAllKeys(IndexedDbIndexHandle),
+    IndexedDbIndexCount(IndexedDbIndexHandle),
     IndexedDbNameListContains(IndexedDbNameListHandle),
     IndexedDbNameListItem(IndexedDbNameListHandle),
     FormDataAppend(FormDataHandle),
@@ -1879,6 +1889,15 @@ struct IndexedDbStoreData {
     records: BTreeMap<String, IndexedDbRecord>,
     order: Vec<String>,
     next_key: u64,
+    indexes: BTreeMap<String, IndexedDbIndexMeta>,
+    index_order: Vec<String>,
+}
+
+#[derive(Clone)]
+struct IndexedDbIndexMeta {
+    key_path: String,
+    unique: bool,
+    multi_entry: bool,
 }
 
 struct IndexedDbRecord {
@@ -1916,6 +1935,13 @@ struct IndexedDbTransactionData {
 
 struct IndexedDbObjectStoreData {
     database: IndexedDbDatabaseHandle,
+    name: String,
+    transaction: Option<IndexedDbTransactionHandle>,
+}
+
+struct IndexedDbIndexData {
+    database: IndexedDbDatabaseHandle,
+    store_name: String,
     name: String,
     transaction: Option<IndexedDbTransactionHandle>,
 }
@@ -6167,7 +6193,16 @@ impl ScriptRuntime {
                             .is_some_and(|store| store.auto_increment),
                     ))
                 }
-                "indexNames" => Ok(Value::IndexedDbNameList(Rc::new(Vec::new()))),
+                "indexNames" => {
+                    let store = store.borrow();
+                    let database = store.database.borrow();
+                    let order = database
+                        .stores
+                        .get(&store.name)
+                        .map(|s| s.index_order.clone())
+                        .unwrap_or_default();
+                    Ok(Value::IndexedDbNameList(Rc::new(order)))
+                }
                 "transaction" => Ok(store
                     .borrow()
                     .transaction
@@ -6184,8 +6219,68 @@ impl ScriptRuntime {
                 "getAllKeys" => Ok(Value::builtin(Builtin::IndexedDbObjectStoreGetAllKeys(
                     store,
                 ))),
+                "createIndex" => Ok(Value::builtin(Builtin::IndexedDbObjectStoreCreateIndex(
+                    store,
+                ))),
+                "deleteIndex" => Ok(Value::builtin(Builtin::IndexedDbObjectStoreDeleteIndex(
+                    store,
+                ))),
+                "index" => Ok(Value::builtin(Builtin::IndexedDbObjectStoreIndex(store))),
                 _ => Err(runtime_error(format!(
                     "IDBObjectStore has no property {property}"
+                ))),
+            },
+            Value::IndexedDbIndex(index) => match property {
+                "name" => Ok(Value::String(index.borrow().name.clone().into())),
+                "objectStore" => {
+                    let index = index.borrow();
+                    Ok(Value::IndexedDbObjectStore(Rc::new(RefCell::new(
+                        IndexedDbObjectStoreData {
+                            database: index.database.clone(),
+                            name: index.store_name.clone(),
+                            transaction: index.transaction.clone(),
+                        },
+                    ))))
+                }
+                "keyPath" => {
+                    let index = index.borrow();
+                    let database = index.database.borrow();
+                    Ok(database
+                        .stores
+                        .get(&index.store_name)
+                        .and_then(|s| s.indexes.get(&index.name))
+                        .map(|meta| Value::String(meta.key_path.clone().into()))
+                        .unwrap_or(Value::Null))
+                }
+                "unique" => {
+                    let index = index.borrow();
+                    let database = index.database.borrow();
+                    Ok(Value::Bool(
+                        database
+                            .stores
+                            .get(&index.store_name)
+                            .and_then(|s| s.indexes.get(&index.name))
+                            .is_some_and(|meta| meta.unique),
+                    ))
+                }
+                "multiEntry" => {
+                    let index = index.borrow();
+                    let database = index.database.borrow();
+                    Ok(Value::Bool(
+                        database
+                            .stores
+                            .get(&index.store_name)
+                            .and_then(|s| s.indexes.get(&index.name))
+                            .is_some_and(|meta| meta.multi_entry),
+                    ))
+                }
+                "get" => Ok(Value::builtin(Builtin::IndexedDbIndexGet(index))),
+                "getKey" => Ok(Value::builtin(Builtin::IndexedDbIndexGetKey(index))),
+                "getAll" => Ok(Value::builtin(Builtin::IndexedDbIndexGetAll(index))),
+                "getAllKeys" => Ok(Value::builtin(Builtin::IndexedDbIndexGetAllKeys(index))),
+                "count" => Ok(Value::builtin(Builtin::IndexedDbIndexCount(index))),
+                _ => Err(runtime_error(format!(
+                    "IDBIndex has no property {property}"
                 ))),
             },
             Value::IndexedDbNameList(names) => match property {
@@ -6364,6 +6459,7 @@ impl ScriptRuntime {
             | Value::IndexedDbDatabase(_)
             | Value::IndexedDbTransaction(_)
             | Value::IndexedDbObjectStore(_)
+            | Value::IndexedDbIndex(_)
             | Value::IndexedDbNameList(_)) => Self::member_indexed_db(value, property),
             Value::FormData(form_data) => match property {
                 "append" => Ok(Value::builtin(Builtin::FormDataAppend(form_data))),
@@ -9194,14 +9290,6 @@ impl ScriptRuntime {
         };
         if let Some(init) = init {
             let init = init.borrow();
-            if init.keys().any(|key| {
-                !matches!(
-                    key.as_str(),
-                    "method" | "headers" | "body" | "cache" | "redirect" | "signal"
-                )
-            }) {
-                return Err(runtime_error("Request init contains an unsupported key"));
-            }
             if let Some(value) = init.get("method").map(Value::resolve) {
                 method = match value {
                     Value::Undefined => method,
@@ -9611,6 +9699,14 @@ impl ScriptRuntime {
             | Builtin::IndexedDbObjectStoreCount(_)
             | Builtin::IndexedDbObjectStoreGetAll(_)
             | Builtin::IndexedDbObjectStoreGetAllKeys(_)
+            | Builtin::IndexedDbObjectStoreCreateIndex(_)
+            | Builtin::IndexedDbObjectStoreDeleteIndex(_)
+            | Builtin::IndexedDbObjectStoreIndex(_)
+            | Builtin::IndexedDbIndexGet(_)
+            | Builtin::IndexedDbIndexGetKey(_)
+            | Builtin::IndexedDbIndexGetAll(_)
+            | Builtin::IndexedDbIndexGetAllKeys(_)
+            | Builtin::IndexedDbIndexCount(_)
             | Builtin::IndexedDbNameListContains(_)
             | Builtin::IndexedDbNameListItem(_)
             | Builtin::FormDataAppend(_)
@@ -10596,6 +10692,28 @@ impl ScriptRuntime {
             Builtin::IndexedDbObjectStoreGetAllKeys(store) => {
                 self.indexed_db_object_store_get_all(store, &arguments, true)
             }
+            Builtin::IndexedDbObjectStoreCreateIndex(store) => {
+                self.indexed_db_create_index(store, &arguments)
+            }
+            Builtin::IndexedDbObjectStoreDeleteIndex(store) => {
+                self.indexed_db_delete_index(store, &arguments)
+            }
+            Builtin::IndexedDbObjectStoreIndex(store) => {
+                self.indexed_db_object_store_index(store, &arguments)
+            }
+            Builtin::IndexedDbIndexGet(index) => {
+                self.indexed_db_index_query(index, &arguments, true, false)
+            }
+            Builtin::IndexedDbIndexGetKey(index) => {
+                self.indexed_db_index_query(index, &arguments, true, true)
+            }
+            Builtin::IndexedDbIndexGetAll(index) => {
+                self.indexed_db_index_query(index, &arguments, false, false)
+            }
+            Builtin::IndexedDbIndexGetAllKeys(index) => {
+                self.indexed_db_index_query(index, &arguments, false, true)
+            }
+            Builtin::IndexedDbIndexCount(index) => self.indexed_db_index_count(index, &arguments),
             Builtin::IndexedDbNameListContains(names) => {
                 let name = arguments
                     .first()
@@ -13663,6 +13781,8 @@ impl ScriptRuntime {
                     records: BTreeMap::new(),
                     order: Vec::new(),
                     next_key: 1,
+                    indexes: BTreeMap::new(),
+                    index_order: Vec::new(),
                 },
             );
             database_state.store_order.push(name.clone());
@@ -14083,6 +14203,244 @@ impl ScriptRuntime {
     fn indexed_db_clone_value(&mut self, value: &Value) -> Result<Value, ScriptError> {
         clone_payload(value, MAX_IDB_VALUE_BYTES)?.into_value()
     }
+
+    fn indexed_db_create_index(
+        &self,
+        store: IndexedDbObjectStoreHandle,
+        arguments: &[Value],
+    ) -> Result<Value, ScriptError> {
+        let (database, store_name, transaction, mode) = self.indexed_db_store_context(&store)?;
+        if mode != "versionchange" || !database.borrow().upgrade_active {
+            return Err(runtime_error(
+                "IDBObjectStore.createIndex requires an upgrade transaction",
+            ));
+        }
+        let name = indexed_db_name(arguments.first(), "index")?;
+        let key_path = match arguments.get(1).map(Value::resolve) {
+            Some(Value::String(path)) if !path.is_empty() && path.len() <= MAX_IDB_NAME_BYTES => {
+                path.to_string()
+            }
+            _ => return Err(runtime_error("index key path must be a non-empty string")),
+        };
+        let options = match arguments.get(2).map(Value::resolve) {
+            None | Some(Value::Undefined) | Some(Value::Null) => None,
+            Some(Value::Object(options)) => Some(options),
+            Some(_) => return Err(runtime_error("index options must be an object")),
+        };
+        let unique = options
+            .as_ref()
+            .and_then(|o| o.borrow().get("unique").cloned())
+            .is_some_and(|v| v.truthy());
+        let multi_entry = options
+            .as_ref()
+            .and_then(|o| o.borrow().get("multiEntry").cloned())
+            .is_some_and(|v| v.truthy());
+        {
+            let mut db = database.borrow_mut();
+            let store_data = db
+                .stores
+                .get_mut(&store_name)
+                .ok_or_else(|| runtime_error("object store does not exist"))?;
+            if store_data.indexes.contains_key(&name) {
+                return Err(runtime_error("index already exists"));
+            }
+            store_data.indexes.insert(
+                name.clone(),
+                IndexedDbIndexMeta {
+                    key_path,
+                    unique,
+                    multi_entry,
+                },
+            );
+            store_data.index_order.push(name.clone());
+        }
+        Ok(Value::IndexedDbIndex(Rc::new(RefCell::new(
+            IndexedDbIndexData {
+                database,
+                store_name,
+                name,
+                transaction: Some(transaction),
+            },
+        ))))
+    }
+
+    fn indexed_db_delete_index(
+        &self,
+        store: IndexedDbObjectStoreHandle,
+        arguments: &[Value],
+    ) -> Result<Value, ScriptError> {
+        let (database, store_name, _, mode) = self.indexed_db_store_context(&store)?;
+        if mode != "versionchange" || !database.borrow().upgrade_active {
+            return Err(runtime_error(
+                "IDBObjectStore.deleteIndex requires an upgrade transaction",
+            ));
+        }
+        let name = indexed_db_name(arguments.first(), "index")?;
+        let mut db = database.borrow_mut();
+        let store_data = db
+            .stores
+            .get_mut(&store_name)
+            .ok_or_else(|| runtime_error("object store does not exist"))?;
+        if store_data.indexes.remove(&name).is_none() {
+            return Err(runtime_error("index does not exist"));
+        }
+        store_data.index_order.retain(|candidate| candidate != &name);
+        Ok(Value::Undefined)
+    }
+
+    fn indexed_db_object_store_index(
+        &self,
+        store: IndexedDbObjectStoreHandle,
+        arguments: &[Value],
+    ) -> Result<Value, ScriptError> {
+        let (database, store_name, transaction, _) = self.indexed_db_store_context(&store)?;
+        let name = indexed_db_name(arguments.first(), "index")?;
+        {
+            let db = database.borrow();
+            let store_data = db
+                .stores
+                .get(&store_name)
+                .ok_or_else(|| runtime_error("object store does not exist"))?;
+            if !store_data.indexes.contains_key(&name) {
+                return Err(runtime_error("index does not exist"));
+            }
+        }
+        Ok(Value::IndexedDbIndex(Rc::new(RefCell::new(
+            IndexedDbIndexData {
+                database,
+                store_name,
+                name,
+                transaction: Some(transaction),
+            },
+        ))))
+    }
+
+    fn indexed_db_index_records(
+        &self,
+        index: &IndexedDbIndexHandle,
+        key: Option<&Value>,
+        limit: usize,
+    ) -> Result<(IndexedDbTransactionHandle, Vec<(Value, Value)>), ScriptError> {
+        let (database, store_name, index_name, transaction) = {
+            let idx = index.borrow();
+            let store = IndexedDbObjectStoreData {
+                database: idx.database.clone(),
+                name: idx.store_name.clone(),
+                transaction: idx.transaction.clone(),
+            };
+            let handle = Rc::new(RefCell::new(store));
+            let (db, sn, tx, _) = self.indexed_db_store_context(&handle)?;
+            (db, sn, idx.name.clone(), tx)
+        };
+        let key_token = key.map(indexed_db_key_token).transpose()?;
+        let matched = {
+            let db = database.borrow();
+            let store_data = db
+                .stores
+                .get(&store_name)
+                .ok_or_else(|| runtime_error("object store does not exist"))?;
+            let meta = store_data
+                .indexes
+                .get(&index_name)
+                .ok_or_else(|| runtime_error("index does not exist"))?;
+            let mut out = Vec::new();
+            for token in &store_data.order {
+                if out.len() >= limit {
+                    break;
+                }
+                let Some(record) = store_data.records.get(token) else {
+                    continue;
+                };
+                let Some(idx_key) = indexed_db_key_at_path(&record.value, &meta.key_path) else {
+                    continue;
+                };
+                let hit = match &key_token {
+                    Some(target) => indexed_db_key_token(&idx_key).ok().as_ref() == Some(target),
+                    None => true,
+                };
+                if hit {
+                    out.push((record.key.clone(), record.value.clone()));
+                }
+            }
+            out
+        };
+        Ok((transaction, matched))
+    }
+
+    fn indexed_db_index_query(
+        &mut self,
+        index: IndexedDbIndexHandle,
+        arguments: &[Value],
+        single: bool,
+        keys_only: bool,
+    ) -> Result<Value, ScriptError> {
+        let key = if single {
+            Some(indexed_db_key_argument(arguments.first())?)
+        } else {
+            match arguments.first().map(Value::resolve) {
+                None | Some(Value::Undefined) => None,
+                Some(_) => Some(indexed_db_key_argument(arguments.first())?),
+            }
+        };
+        let limit = if single {
+            1
+        } else {
+            let limit = arguments
+                .get(1)
+                .map(Value::number)
+                .transpose()?
+                .unwrap_or(MAX_IDB_RECORDS as f64);
+            if !limit.is_finite() || limit < 0.0 || limit.fract() != 0.0 {
+                return Err(runtime_error("getAll count must be a non-negative integer"));
+            }
+            (limit as usize).min(MAX_IDB_RECORDS)
+        };
+        let (transaction, matched) = self.indexed_db_index_records(&index, key.as_ref(), limit)?;
+        let result = if single {
+            match matched.into_iter().next() {
+                Some((k, v)) => {
+                    if keys_only {
+                        k
+                    } else {
+                        self.indexed_db_clone_value(&v)?
+                    }
+                }
+                None => Value::Undefined,
+            }
+        } else {
+            let mut values = Vec::with_capacity(matched.len());
+            for (k, v) in matched {
+                values.push(if keys_only {
+                    k
+                } else {
+                    self.indexed_db_clone_value(&v)?
+                });
+            }
+            Self::new_array(values)
+        };
+        Ok(self.indexed_db_request(result, None, Some(transaction), None, (0, 0), false))
+    }
+
+    fn indexed_db_index_count(
+        &mut self,
+        index: IndexedDbIndexHandle,
+        arguments: &[Value],
+    ) -> Result<Value, ScriptError> {
+        let key = match arguments.first().map(Value::resolve) {
+            None | Some(Value::Undefined) => None,
+            Some(_) => Some(indexed_db_key_argument(arguments.first())?),
+        };
+        let (transaction, matched) =
+            self.indexed_db_index_records(&index, key.as_ref(), MAX_IDB_RECORDS)?;
+        Ok(self.indexed_db_request(
+            Value::Number(matched.len() as f64),
+            None,
+            Some(transaction),
+            None,
+            (0, 0),
+            false,
+        ))
+    }
 }
 
 fn default_value_for_element(document: &Document, node: NodeId) -> Option<String> {
@@ -14210,6 +14568,7 @@ impl Value {
             Self::IndexedDbDatabase(db) => Self::IndexedDbDatabase(db.clone()),
             Self::IndexedDbTransaction(tx) => Self::IndexedDbTransaction(tx.clone()),
             Self::IndexedDbObjectStore(store) => Self::IndexedDbObjectStore(store.clone()),
+            Self::IndexedDbIndex(index) => Self::IndexedDbIndex(index.clone()),
             Self::IndexedDbNameList(list) => Self::IndexedDbNameList(list.clone()),
             Self::VmIterator(iterator) => Self::VmIterator(iterator.clone()),
             Self::Builtin(builtin) => Self::Builtin(builtin.clone()),
@@ -14342,6 +14701,7 @@ impl Value {
             Self::IndexedDbDatabase(_) => "[object IDBDatabase]".to_string(),
             Self::IndexedDbTransaction(_) => "[object IDBTransaction]".to_string(),
             Self::IndexedDbObjectStore(_) => "[object IDBObjectStore]".to_string(),
+            Self::IndexedDbIndex(_) => "[object IDBIndex]".to_string(),
             Self::IndexedDbNameList(_) => "[object DOMStringList]".to_string(),
             Self::FormData(_) => "[object FormData]".to_string(),
             Self::Blob(_) => "[object Blob]".to_string(),
@@ -16440,6 +16800,8 @@ fn decode_idb_store(
             records,
             order,
             next_key,
+            indexes: BTreeMap::new(),
+            index_order: Vec::new(),
         },
     ))
 }
@@ -18241,6 +18603,7 @@ fn value_typeof(value: &Value) -> &'static str {
         | Value::IndexedDbDatabase(_)
         | Value::IndexedDbTransaction(_)
         | Value::IndexedDbObjectStore(_)
+        | Value::IndexedDbIndex(_)
         | Value::IndexedDbNameList(_)
         | Value::FormData(_)
         | Value::Blob(_)
@@ -18903,6 +19266,7 @@ fn values_equal_slow(left: &Value, right: &Value) -> bool {
         (Value::IndexedDbObjectStore(left), Value::IndexedDbObjectStore(right)) => {
             Rc::ptr_eq(left, right)
         }
+        (Value::IndexedDbIndex(left), Value::IndexedDbIndex(right)) => Rc::ptr_eq(left, right),
         (Value::IndexedDbNameList(left), Value::IndexedDbNameList(right)) => {
             Rc::ptr_eq(left, right)
         }
@@ -28971,6 +29335,81 @@ mod tests {
         assert_eq!(
             doc.borrow().element_text_content(out).as_deref(),
             Some("true|object|function|function|function|true|ok|2|color: red;|false|true|true")
+        );
+    }
+
+    #[test]
+    fn wave8_indexed_db_indexes() {
+        let doc = document("<p id='out'></p>");
+        let mut runtime = ScriptRuntime::new(doc.clone());
+        runtime
+            .execute(
+                r#"
+                const out = document.getElementById("out");
+                const req = indexedDB.open("cache", 1);
+                req.onupgradeneeded = (e) => {
+                    const store = e.target.result.createObjectStore("items", { keyPath: "id" });
+                    const idx = store.createIndex("byExpiry", "state.expiresAt", { unique: false });
+                    if (idx.name !== "byExpiry" || idx.keyPath !== "state.expiresAt") {
+                        throw new Error("bad index metadata");
+                    }
+                    store.put({ id: "a", state: { expiresAt: 100 } });
+                    store.put({ id: "b", state: { expiresAt: 200 } });
+                };
+                req.onsuccess = (e) => {
+                    const db = e.target.result;
+                    const tx = db.transaction("items", "readonly");
+                    const store = tx.objectStore("items");
+                    const idx = store.index("byExpiry");
+                    const r1 = idx.get(200);
+                    const r2 = idx.getAll();
+                    const r3 = idx.count(100);
+                    tx.oncomplete = () => {
+                        out.textContent = [
+                            store.indexNames.contains("byExpiry"),
+                            r1.result.id,
+                            r2.result.length,
+                            r3.result,
+                        ].join("|");
+                    };
+                };
+                "#,
+            )
+            .expect("idb indexes should run");
+        runtime.advance_time(50).expect("advance");
+        let out = doc.borrow().find_element_by_id("out").unwrap();
+        assert_eq!(
+            doc.borrow().element_text_content(out).as_deref(),
+            Some("true|b|2|1")
+        );
+    }
+
+    #[test]
+    fn wave8_request_init_ignores_unknown_keys() {
+        let doc = document("<p id='out'></p>");
+        let mut runtime = ScriptRuntime::with_resources(
+            doc.clone(),
+            ResourceBundle::default(),
+            AppUrl::parse("https://app.ceri.invalid/").expect("base URL"),
+        );
+        runtime
+            .execute(
+                r#"
+                const req = new Request("https://app.ceri.invalid/api", {
+                    method: "POST",
+                    keepalive: true,
+                    credentials: "same-origin",
+                    customUnsupported: 123,
+                    headers: { "x-test": "1" },
+                });
+                document.getElementById("out").textContent = req.method + ":" + req.headers.get("x-test");
+                "#,
+            )
+            .expect("Request should ignore unsupported init keys");
+        let out = doc.borrow().find_element_by_id("out").unwrap();
+        assert_eq!(
+            doc.borrow().element_text_content(out).as_deref(),
+            Some("POST:1")
         );
     }
 }

@@ -465,7 +465,7 @@ fn quad([left, top, right, bottom]: [f64; 4]) -> Json {
     json!([left, top, right, top, right, bottom, left, bottom])
 }
 
-const BOX_MODEL: &str = "function () {
+pub(super) const BOX_MODEL: &str = "function () {
     const rect = this.getBoundingClientRect();
     const style = getComputedStyle(this);
     const edges = (prefix, suffix) => ['top', 'right', 'bottom', 'left']

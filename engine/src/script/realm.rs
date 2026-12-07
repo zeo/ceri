@@ -244,6 +244,8 @@ pub(super) enum Native {
     // a media element's source selection and its events, for one run of its load algorithm
     MediaLoad(crate::dom::NodeId, u64),
     MediaCue(Box<(crate::dom::NodeId, u64, super::media::Cue)>),
+    TextTrack(super::media::TextTrackMember),
+    VttCueConstructor,
     CustomElements(super::custom::RegistryMethod),
     Audio(super::audio::AudioMember),
     AudioConstructor(super::audio::AudioClass),
@@ -338,6 +340,7 @@ impl Native {
                 | Native::UrlConstructor
                 | Native::UrlSearchParamsConstructor
                 | Native::AudioConstructor(_)
+                | Native::VttCueConstructor
         ) || matches!(self, Native::Intl(method) if matches!(**method,
             super::intl::IntlMethod::NumberFormatConstructor
                 | super::intl::IntlMethod::DateTimeFormatConstructor
@@ -493,6 +496,7 @@ pub(super) struct Intrinsics {
     pub(super) shapes: super::geometry_values::ShapeInterfaces,
     pub(super) urls: super::urls::UrlInterfaces,
     pub(super) audio: super::audio::AudioInterfaces,
+    pub(super) text_tracks: super::media::TextTrackInterfaces,
     pub(super) wasm: super::wasm_api::WasmInterfaces,
     pub(super) webgpu: super::webgpu::WebGpuInterfaces,
     pub(super) webcodecs: super::webcodecs::WebCodecsInterfaces,
@@ -931,6 +935,7 @@ struct PlatformWebApiIntrinsics {
     ports: super::messaging::PortInterfaces,
     urls: super::urls::UrlInterfaces,
     audio: super::audio::AudioInterfaces,
+    text_tracks: super::media::TextTrackInterfaces,
     wasm: super::wasm_api::WasmInterfaces,
     webgpu: super::webgpu::WebGpuInterfaces,
     webcodecs: super::webcodecs::WebCodecsInterfaces,
@@ -2616,6 +2621,8 @@ fn init_platform_web_apis(
     let ports = super::messaging::create(build, event_target_prototype, object_prototype, globals);
     let urls = super::urls::create(build, object_prototype, globals);
     let audio = super::audio::create(build, event_target_prototype, object_prototype, globals);
+    let text_tracks =
+        super::media::create_text_tracks(build, event_target_prototype, object_prototype, globals);
     let wasm = super::wasm_api::create(build, object_prototype, error_prototype, error, globals);
     let webgpu = super::webgpu::create(build, object_prototype, globals);
     let webcodecs = super::webcodecs::create(build, object_prototype, globals);
@@ -2628,6 +2635,7 @@ fn init_platform_web_apis(
         ports,
         urls,
         audio,
+        text_tracks,
         wasm,
         webgpu,
         webcodecs,
@@ -2808,6 +2816,7 @@ fn create_intrinsics_inner(
         shapes: platform.shapes,
         urls: platform.urls,
         audio: platform.audio,
+        text_tracks: platform.text_tracks,
         wasm: platform.wasm,
         webgpu: platform.webgpu,
         webcodecs: platform.webcodecs,
@@ -4126,6 +4135,7 @@ impl ScriptRuntime {
                 let (node, generation, cue) = (**cue).clone();
                 self.deliver_media_cue(node, generation, cue)
             }
+            Native::TextTrack(member) => self.call_text_track(*member, this, arguments),
             Native::Audio(member) => self.call_audio(*member, this, arguments),
             Native::AudioStateChange(id) => self.deliver_audio_state(*id),
             Native::AudioWorkletPortPost => self.call_audio_worklet_port_post(arguments),
@@ -5544,6 +5554,7 @@ impl ScriptRuntime {
             | Native::UrlConstructor
             | Native::UrlSearchParamsConstructor
             | Native::AudioConstructor(_)
+            | Native::VttCueConstructor
             | Native::XhrConstructor
             | Native::SocketConstructor
             | Native::NoticeConstructor
@@ -5786,6 +5797,9 @@ impl ScriptRuntime {
                 "Failed to construct '{}': Please use the 'new' operator, this DOM object constructor cannot be called as a function.",
                 super::audio::class_name(*class)
             ))),
+            Native::VttCueConstructor => Err(self.type_error(
+                "Failed to construct 'VTTCue': Please use the 'new' operator, this DOM object constructor cannot be called as a function.",
+            )),
             Native::XhrConstructor => Err(self
                 .type_error("Failed to construct 'XMLHttpRequest': Please use the 'new' operator")),
             Native::SocketConstructor => Err(self
@@ -6315,6 +6329,7 @@ impl ScriptRuntime {
                 self.construct_url_search_params(arguments, new_target)
             }
             Native::AudioConstructor(class) => self.construct_audio(class, arguments, new_target),
+            Native::VttCueConstructor => self.construct_vtt_cue(arguments, new_target),
             Native::Wasm(member) => self.construct_wasm(&member, arguments, new_target),
             Native::WebCodecs(member) => self.construct_webcodecs(&member, arguments, new_target),
             Native::Codec(method) => {

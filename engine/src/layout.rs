@@ -10887,6 +10887,27 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         let mut get_min = |item: &FlexItem<'_>| -> f32 {
             *min_content.get_or_insert_with(|| intrinsic_width_of(item, true))
         };
+        let col_cross = |item: &FlexItem<'_>| {
+            if item.style.width != Length::Auto {
+                None
+            } else if vertical && available_cross.is_none() {
+                if item.style.writing_mode.is_vertical() {
+                    None
+                } else {
+                    let avail =
+                        (content_width - item.cross_margins(row) - item.cross_inner(row))
+                            .max(0.0);
+                    Some(intrinsic_width_of(item, false).min(avail))
+                }
+            } else if !vertical
+                && item.style.writing_mode.is_vertical()
+                && item.align(style.align_items) != AlignItems::Stretch
+            {
+                None
+            } else {
+                Some((content_width - item.cross_margins(row) - item.cross_inner(row)).max(0.0))
+            }
+        };
         item.base = match resolve_main(item.style.flex_basis)
             .or_else(|| resolve_main(main_property))
         {
@@ -10894,25 +10915,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
             None if row && item.style.content_size[0] == ContentSize::Min => get_min(item),
             None if row => intrinsic_width_of(item, false),
             None => {
-                let cross = if item.style.width != Length::Auto {
-                    None
-                } else if vertical && available_cross.is_none() {
-                    if item.style.writing_mode.is_vertical() {
-                        None
-                    } else {
-                        let avail =
-                            (content_width - item.cross_margins(row) - item.cross_inner(row))
-                                .max(0.0);
-                        Some(intrinsic_width_of(item, false).min(avail))
-                    }
-                } else if !vertical
-                    && item.style.writing_mode.is_vertical()
-                    && item.align(style.align_items) != AlignItems::Stretch
-                {
-                    None
-                } else {
-                    Some((content_width - item.cross_margins(row) - item.cross_inner(row)).max(0.0))
-                };
+                let cross = col_cross(item);
                 let measured = lay_out(item, None, cross);
                 let base = measured
                     .as_ref()
@@ -10932,11 +10935,11 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
             item.style.max_height
         };
         item.max_main = resolve_main(max_property).map_or(f32::INFINITY, to_content);
-        // an auto minimum keeps an item from shrinking below its longest word
+        // an auto minimum keeps an item from shrinking below its content minimum
         let specified = resolve_main(main_property).map(to_content);
         item.min_main = match resolve_main(min_property) {
             Some(size) => to_content(size),
-            None if row && item.style.overflow == Overflow::Visible => {
+            None if item.style.overflow == Overflow::Visible => {
                 // a non-flexing item with a definite main size inside max stays frozen at base
                 if resolve_main(item.style.flex_basis).is_none()
                     && specified.is_some()
@@ -10945,9 +10948,22 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
                     && item.style.flex_grow == 0.0
                 {
                     0.0
-                } else {
+                } else if row {
                     let min_width = get_min(item);
                     specified.map_or(min_width, |specified| specified.min(min_width))
+                } else {
+                    let content_height = if let Some(measured) = item.layout.as_ref() {
+                        (measured.rect.height - inner).max(0.0)
+                    } else {
+                        let cross = col_cross(item);
+                        let measured = lay_out(item, None, cross);
+                        let height = measured
+                            .as_ref()
+                            .map_or(0.0, |layout| (layout.rect.height - inner).max(0.0));
+                        item.layout = measured;
+                        height
+                    };
+                    specified.map_or(content_height, |specified| specified.min(content_height))
                 }
             }
             None => 0.0,
@@ -20697,7 +20713,15 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
             return margin.left + margin.right + measured.rect.width;
         }
     }
+    let child_parent = parent.child(&style, font_size, 1.0);
+    let generated = if node.generated.is_none() {
+        node.generated_content(stylesheet, style_state)
+    } else {
+        [None, None]
+    };
     if node.generated.is_none()
+        && generated[0].is_none()
+        && generated[1].is_none()
         && !node.document.has_shadow_roots()
         && node.document.children(node.node).is_empty()
         && !matches!(style.display, Display::Grid | Display::InlineGrid)
@@ -20715,7 +20739,6 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
         .resolve(font_size, font_size)
         .unwrap_or(0.0);
     let font = font_style(&style, font_size);
-    let child_parent = parent.child(&style, font_size, 1.0);
     let mut inline = 0.0_f32;
     let mut widest_block = 0.0_f32;
     let text = *child_parent.text;
@@ -20731,7 +20754,7 @@ fn measure_intrinsic_width(input: MaxContentInput<'_>, minimum: bool) -> f32 {
     let mut children = Vec::new();
     for_each_display_child(
         node,
-        &NO_GENERATED_CONTENT,
+        &generated,
         stylesheet,
         &child_parent,
         style_state,
@@ -31531,6 +31554,71 @@ mod tests {
             (wrap.rect.width - 320.0).abs() < 0.5,
             "compressible images must not expand auto grid item beyond 320px: {:?}",
             wrap.rect
+        );
+    }
+
+    #[test]
+    fn wave8_column_flex_auto_min_height_prevents_section_collapse() {
+        let css = r#"
+            body { margin: 0; display: flex; flex-direction: column; height: 200px; }
+            nav { height: 40px; }
+            main { flex: 1; display: flex; flex-direction: column; }
+            section { padding: 20px 0; }
+            footer { height: 60px; }
+        "#;
+        let doc = Document::parse_markup(
+            r#"<!doctype html><html><body><nav></nav><main><section id="s1"><div style="height:180px"></div></section><section id="s2"><div style="height:150px"></div></section></main><footer id="f"></footer></body></html>"#,
+        )
+        .unwrap();
+        let sheet = Stylesheet::parse(css).unwrap();
+        let result = layout(
+            &doc,
+            &sheet,
+            Size {
+                width: 400.0,
+                height: 200.0,
+            },
+        );
+        let s1 = find_box_by_node(&result.root, doc.find_element_by_id("s1").unwrap()).unwrap();
+        let s2 = find_box_by_node(&result.root, doc.find_element_by_id("s2").unwrap()).unwrap();
+        let footer = find_box_by_node(&result.root, doc.find_element_by_id("f").unwrap()).unwrap();
+        assert!((s1.rect.height - 220.0).abs() < 0.5, "s1 rect={:?}", s1.rect);
+        assert!((s2.rect.height - 190.0).abs() < 0.5, "s2 rect={:?}", s2.rect);
+        assert!(
+            footer.rect.y >= s2.rect.y + s2.rect.height - 0.5,
+            "footer y={} must follow s2 bottom {}",
+            footer.rect.y,
+            s2.rect.y + s2.rect.height
+        );
+    }
+
+    #[test]
+    fn wave8_inline_block_intrinsic_width_includes_before_content() {
+        let css = r#"
+            .icon { display: inline-block; font-size: 20px; }
+            .icon::before { content: "ABC"; }
+        "#;
+        let doc = Document::parse_markup(
+            r#"<!doctype html><html><body><a id="wrap"><span id="ic" class="icon"></span><span id="lbl">Docs</span></a></body></html>"#,
+        )
+        .unwrap();
+        let sheet = Stylesheet::parse(css).unwrap();
+        let result = layout(
+            &doc,
+            &sheet,
+            Size {
+                width: 400.0,
+                height: 200.0,
+            },
+        );
+        let ic = find_box_by_node(&result.root, doc.find_element_by_id("ic").unwrap()).unwrap();
+        let lbl = find_box_by_node(&result.root, doc.find_element_by_id("lbl").unwrap()).unwrap();
+        assert!(ic.rect.width > 10.0, "icon width must include ::before: {:?}", ic.rect);
+        assert!(
+            lbl.rect.x >= ic.rect.x + ic.rect.width - 0.5,
+            "label x={} must not overlap icon right {}",
+            lbl.rect.x,
+            ic.rect.x + ic.rect.width
         );
     }
 }

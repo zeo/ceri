@@ -67,7 +67,7 @@ const PSEUDO_ELEMENTS: [PseudoElement; 10] = [
     PseudoElement::ScrollbarCorner,
 ];
 
-const COMPUTED_STYLE: &str = "function () {
+pub(in crate::navigation) const COMPUTED_STYLE: &str = "function () {
     const style = getComputedStyle(this);
     return Array.from(style, (name) => [name, style.getPropertyValue(name)]);
 }";

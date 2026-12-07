@@ -2,7 +2,8 @@
 // sound, and the element keeps the playback clock, ready state, promises and events of
 // HTMLMediaElement around what those threads hand back
 
-use super::realm::Native;
+use super::object::{JsObject, ObjectClass, ObjectHandle, Property, Slot, new_object};
+use super::realm::{Builder, Native};
 use super::*;
 use crate::audio::{AudioOutput, AudioRender};
 use crate::dom::Namespace;
@@ -31,8 +32,42 @@ pub(super) struct MediaState {
     pub(super) encoder: Option<Arc<dyn MediaEncoder>>,
     pub(super) waker: Option<crate::bridge::Waker>,
     elements: HashMap<NodeId, MediaElement>,
+    track_elements: HashMap<NodeId, ObjectHandle>,
+    track_lists: HashMap<u32, NodeId>,
+    tracks: HashMap<u32, TextTrackData>,
     // set when a connected media element leaves the document so detached trees collect promptly
     reap_detached: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum TextTrackMember {
+    ListLength,
+    ListGetTrackById,
+    ListValues,
+    TrackModeGet,
+    TrackModeSet,
+    TrackCues,
+    TrackActiveCues,
+    TrackAddCue,
+    TrackRemoveCue,
+    CueListLength,
+    CueListGetCueById,
+    CueListValues,
+}
+
+pub(super) struct TextTrackInterfaces {
+    text_track_list: ObjectHandle,
+    text_track: ObjectHandle,
+    text_track_cue_list: ObjectHandle,
+    vtt_cue: ObjectHandle,
+}
+
+struct TextTrackData {
+    mode: String,
+    cue_list: ObjectHandle,
+    active_cue_list: ObjectHandle,
+    cues: Vec<ObjectHandle>,
+    media_node: Option<NodeId>,
 }
 
 impl MediaState {
@@ -43,6 +78,22 @@ impl MediaState {
             }
             for (_, callback) in &element.frame_callbacks {
                 tracer.trace_value(callback);
+            }
+            if let Some(list) = &element.text_tracks {
+                tracer.trace_value(&Value::Object(list.clone()));
+            }
+            for track in &element.added_tracks {
+                tracer.trace_value(&Value::Object(track.clone()));
+            }
+        }
+        for track in self.track_elements.values() {
+            tracer.trace_value(&Value::Object(track.clone()));
+        }
+        for data in self.tracks.values() {
+            tracer.trace_value(&Value::Object(data.cue_list.clone()));
+            tracer.trace_value(&Value::Object(data.active_cue_list.clone()));
+            for cue in &data.cues {
+                tracer.trace_value(&Value::Object(cue.clone()));
             }
         }
     }
@@ -116,6 +167,8 @@ struct MediaElement {
     // frames shown since the element was made, and the callbacks waiting on the next one
     presented: u64,
     frame_callbacks: Vec<(u64, Value)>,
+    text_tracks: Option<ObjectHandle>,
+    added_tracks: Vec<ObjectHandle>,
 }
 
 impl MediaElement {
@@ -154,6 +207,8 @@ impl MediaElement {
             waiters: Vec::new(),
             presented: 0,
             frame_callbacks: Vec::new(),
+            text_tracks: None,
+            added_tracks: Vec::new(),
         }
     }
 
@@ -956,17 +1011,76 @@ impl ScriptRuntime {
         frames
     }
 
-    // the HTMLMediaElement and HTMLVideoElement members, None for any other
+    // the HTMLMediaElement, HTMLVideoElement and HTMLTrackElement members, None for any other
     pub(super) fn media_member(
         &mut self,
         node: NodeId,
         name: &str,
         access: interfaces::Access,
-        first: Value,
+        arguments: &[Value],
     ) -> Result<Option<Value>, ScriptError> {
         use interfaces::Access::{Call, Get, Set};
+        let first = arguments.first().cloned().unwrap_or(Value::Undefined);
+        let is_track = self
+            .document
+            .borrow()
+            .element(node)
+            .is_some_and(|el| el.name == "track" && el.namespace == Namespace::Html);
+        if is_track {
+            let value = match (name, access) {
+                ("track", Get) => Value::Object(self.ensure_track_element_track(node)),
+                ("readyState", Get) => Value::Number(0.0),
+                _ => return Ok(None),
+            };
+            return Ok(Some(value));
+        }
         if !self.is_media_element(node) {
             return Ok(None);
+        }
+        if access == Get && name == "textTracks" {
+            return Ok(Some(Value::Object(self.ensure_text_track_list(node))));
+        }
+        if access == Call && name == "addTextTrack" {
+            let kind = match arguments.first() {
+                Some(v) => self.coerce_string(v.clone())?,
+                None => {
+                    return Err(self.type_error(
+                        "Failed to execute 'addTextTrack' on 'HTMLMediaElement': 1 argument required, but only 0 present.",
+                    ));
+                }
+            };
+            if !matches!(
+                kind.as_str(),
+                "subtitles" | "captions" | "descriptions" | "chapters" | "metadata"
+            ) {
+                return Err(self.type_error(format!(
+                    "Failed to execute 'addTextTrack' on 'HTMLMediaElement': The provided value '{kind}' is not a valid enum value of type TextTrackKind.",
+                )));
+            }
+            let label = match arguments.get(1) {
+                Some(v) if !matches!(v, Value::Undefined) => self.coerce_string(v.clone())?,
+                _ => String::new(),
+            };
+            let language = match arguments.get(2) {
+                Some(v) if !matches!(v, Value::Undefined) => self.coerce_string(v.clone())?,
+                _ => String::new(),
+            };
+            let track = self.create_text_track(
+                &kind,
+                &label,
+                &language,
+                "",
+                "hidden",
+                Some(node),
+            );
+            let element = self
+                .media
+                .elements
+                .entry(node)
+                .or_insert_with(MediaElement::new);
+            element.added_tracks.push(track.clone());
+            self.sync_text_track_list(node);
+            return Ok(Some(Value::Object(track)));
         }
         let now = self.clock;
         let muted_attribute = self.document.borrow().attribute(node, "muted").is_some();
@@ -1028,7 +1142,7 @@ impl ScriptRuntime {
             }
             ("fastSeek", Call) => {
                 let time = self.media_number(first, "fastSeek")?;
-                return self.media_member(node, "currentTime", Set, Value::Number(time));
+                return self.media_member(node, "currentTime", Set, &[Value::Number(time)]);
             }
             ("playbackRate" | "defaultPlaybackRate", Set) => {
                 let rate = self.media_number(first, name)?;
@@ -1261,6 +1375,550 @@ impl ScriptRuntime {
         });
         self.queue_cues(node, vec![Cue::Event("timeupdate"), Cue::Event("pause")]);
     }
+
+    fn ensure_track_element_track(&mut self, track_node: NodeId) -> ObjectHandle {
+        if let Some(existing) = self.media.track_elements.get(&track_node) {
+            return existing.clone();
+        }
+        let (kind, label, language, id, default_flag, parent) = {
+            let doc = self.document.borrow();
+            let raw_kind = doc.attribute(track_node, "kind").unwrap_or("");
+            let kind = match raw_kind.to_ascii_lowercase().as_str() {
+                "subtitles" | "captions" | "descriptions" | "chapters" | "metadata" => {
+                    raw_kind.to_ascii_lowercase()
+                }
+                _ => "subtitles".to_string(),
+            };
+            let label = doc.attribute(track_node, "label").unwrap_or("").to_string();
+            let language = doc.attribute(track_node, "srclang").unwrap_or("").to_string();
+            let id = doc.attribute(track_node, "id").unwrap_or("").to_string();
+            let default_flag = doc.attribute(track_node, "default").is_some();
+            let parent = doc
+                .parent(track_node)
+                .filter(|&p| self.is_media_element(p));
+            (kind, label, language, id, default_flag, parent)
+        };
+        let mode = if default_flag { "showing" } else { "disabled" };
+        let track = self.create_text_track(
+            &kind,
+            &label,
+            &language,
+            &id,
+            mode,
+            parent,
+        );
+        self.media.track_elements.insert(track_node, track.clone());
+        track
+    }
+
+    fn create_text_track(
+        &mut self,
+        kind: &str,
+        label: &str,
+        language: &str,
+        id: &str,
+        mode: &str,
+        media_node: Option<NodeId>,
+    ) -> ObjectHandle {
+        let track = self.new_event_target(self.intrinsics.text_tracks.text_track.clone());
+        let ObjectClass::EventTarget(track_id) = track.borrow().class else {
+            unreachable!("new_event_target makes event targets");
+        };
+        let cue_list = new_object(JsObject::with_prototype(
+            Some(self.intrinsics.text_tracks.text_track_cue_list.clone()),
+            ObjectClass::Ordinary,
+        ));
+        let active_cue_list = new_object(JsObject::with_prototype(
+            Some(self.intrinsics.text_tracks.text_track_cue_list.clone()),
+            ObjectClass::Ordinary,
+        ));
+        {
+            let mut obj = track.borrow_mut();
+            obj.define("kind".to_string(), Property::hidden(Value::String(kind.into())));
+            obj.define("label".to_string(), Property::hidden(Value::String(label.into())));
+            obj.define("language".to_string(), Property::hidden(Value::String(language.into())));
+            obj.define("id".to_string(), Property::hidden(Value::String(id.into())));
+            obj.define(
+                "inBandMetadataTrackDispatchType".to_string(),
+                Property::hidden(Value::String("".into())),
+            );
+            obj.define("oncuechange".to_string(), Property::data(Value::Null));
+        }
+        self.media.tracks.insert(
+            track_id,
+            TextTrackData {
+                mode: mode.to_string(),
+                cue_list,
+                active_cue_list,
+                cues: Vec::new(),
+                media_node,
+            },
+        );
+        track
+    }
+
+    fn collect_media_tracks(&mut self, node: NodeId) -> Vec<ObjectHandle> {
+        let track_nodes: Vec<NodeId> = {
+            let doc = self.document.borrow();
+            doc.children(node)
+                .iter()
+                .copied()
+                .filter(|&child| {
+                    doc.element(child)
+                        .is_some_and(|el| el.name == "track" && el.namespace == Namespace::Html)
+                })
+                .collect()
+        };
+        let mut tracks = Vec::with_capacity(track_nodes.len());
+        for track_node in track_nodes {
+            tracks.push(self.ensure_track_element_track(track_node));
+        }
+        if let Some(element) = self.media.elements.get(&node) {
+            tracks.extend(element.added_tracks.iter().cloned());
+        }
+        tracks
+    }
+
+    fn sync_text_track_list(&mut self, node: NodeId) {
+        let Some(list) = self
+            .media
+            .elements
+            .get(&node)
+            .and_then(|el| el.text_tracks.clone())
+        else {
+            return;
+        };
+        let tracks = self.collect_media_tracks(node);
+        sync_indexed_properties(&list, &tracks);
+    }
+
+    fn ensure_text_track_list(&mut self, node: NodeId) -> ObjectHandle {
+        if let Some(existing) = self
+            .media
+            .elements
+            .get(&node)
+            .and_then(|el| el.text_tracks.clone())
+        {
+            self.sync_text_track_list(node);
+            return existing;
+        }
+        let list = self.new_event_target(self.intrinsics.text_tracks.text_track_list.clone());
+        let ObjectClass::EventTarget(list_id) = list.borrow().class else {
+            unreachable!("new_event_target makes event targets");
+        };
+        {
+            let mut obj = list.borrow_mut();
+            obj.define("onchange".to_string(), Property::data(Value::Null));
+            obj.define("onaddtrack".to_string(), Property::data(Value::Null));
+            obj.define("onremovetrack".to_string(), Property::data(Value::Null));
+        }
+        self.media.track_lists.insert(list_id, node);
+        let element = self
+            .media
+            .elements
+            .entry(node)
+            .or_insert_with(MediaElement::new);
+        element.text_tracks = Some(list.clone());
+        self.sync_text_track_list(node);
+        list
+    }
+
+    pub(super) fn construct_vtt_cue(
+        &mut self,
+        arguments: Vec<Value>,
+        new_target: Value,
+    ) -> Result<Value, ScriptError> {
+        if arguments.len() < 3 {
+            return Err(self.type_error(format!(
+                "Failed to construct 'VTTCue': 3 arguments required, but only {} present.",
+                arguments.len()
+            )));
+        }
+        let start = self.coerce_number(arguments[0].clone())?;
+        let end = self.coerce_number(arguments[1].clone())?;
+        if !start.is_finite() || !end.is_finite() {
+            return Err(self.type_error(
+                "Failed to construct 'VTTCue': The provided double value is non-finite.",
+            ));
+        }
+        let text = self.coerce_string(arguments[2].clone())?;
+        let prototype = match &new_target {
+            Value::Object(_) => self.prototype_from_constructor(&new_target)?,
+            _ => self.intrinsics.text_tracks.vtt_cue.clone(),
+        };
+        let cue = self.new_event_target(prototype);
+        {
+            let mut obj = cue.borrow_mut();
+            obj.define("id".to_string(), Property::data(Value::String("".into())));
+            obj.define("startTime".to_string(), Property::data(Value::Number(start)));
+            obj.define("endTime".to_string(), Property::data(Value::Number(end)));
+            obj.define("pauseOnExit".to_string(), Property::data(Value::Bool(false)));
+            obj.define("text".to_string(), Property::data(Value::String(text.into())));
+            obj.define("vertical".to_string(), Property::data(Value::String("".into())));
+            obj.define("snapToLines".to_string(), Property::data(Value::Bool(true)));
+            obj.define("line".to_string(), Property::data(Value::String("auto".into())));
+            obj.define("lineAlign".to_string(), Property::data(Value::String("start".into())));
+            obj.define("position".to_string(), Property::data(Value::String("auto".into())));
+            obj.define("positionAlign".to_string(), Property::data(Value::String("auto".into())));
+            obj.define("size".to_string(), Property::data(Value::Number(100.0)));
+            obj.define("align".to_string(), Property::data(Value::String("center".into())));
+            obj.define("onenter".to_string(), Property::data(Value::Null));
+            obj.define("onexit".to_string(), Property::data(Value::Null));
+        }
+        Ok(Value::Object(cue))
+    }
+
+    pub(super) fn call_text_track(
+        &mut self,
+        member: TextTrackMember,
+        this: Value,
+        arguments: Vec<Value>,
+    ) -> Result<Value, ScriptError> {
+        use TextTrackMember::*;
+        let Value::Object(obj) = &this else {
+            return Err(self.type_error("Illegal invocation"));
+        };
+        match member {
+            ListLength | ListGetTrackById | ListValues => {
+                let Some(node) = (match obj.borrow().class {
+                    ObjectClass::EventTarget(id) => self.media.track_lists.get(&id).copied(),
+                    _ => None,
+                }) else {
+                    return Err(self.type_error("Illegal invocation"));
+                };
+                let tracks = self.collect_media_tracks(node);
+                sync_indexed_properties(obj, &tracks);
+                match member {
+                    ListLength => Ok(Value::Number(tracks.len() as f64)),
+                    ListGetTrackById => {
+                        let target = match arguments.first() {
+                            Some(v) => self.coerce_string(v.clone())?,
+                            None => {
+                                return Err(self.type_error(
+                                    "Failed to execute 'getTrackById' on 'TextTrackList': 1 argument required, but only 0 present.",
+                                ));
+                            }
+                        };
+                        for track in tracks {
+                            let id = self.get_property(&Value::Object(track.clone()), "id")?;
+                            if self.coerce_string(id)? == target {
+                                return Ok(Value::Object(track));
+                            }
+                        }
+                        Ok(Value::Null)
+                    }
+                    ListValues => {
+                        let list = Self::new_array(tracks.into_iter().map(Value::Object).collect());
+                        let values = self.get_property(&list, "values")?;
+                        self.call_function(values, list, Vec::new())
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            TrackModeGet | TrackModeSet | TrackCues | TrackActiveCues | TrackAddCue
+            | TrackRemoveCue => {
+                let ObjectClass::EventTarget(track_id) = obj.borrow().class else {
+                    return Err(self.type_error("Illegal invocation"));
+                };
+                if !self.media.tracks.contains_key(&track_id) {
+                    return Err(self.type_error("Illegal invocation"));
+                }
+                match member {
+                    TrackModeGet => {
+                        let data = &self.media.tracks[&track_id];
+                        Ok(Value::String(data.mode.clone().into()))
+                    }
+                    TrackModeSet => {
+                        let mode = self.coerce_string(
+                            arguments.first().cloned().unwrap_or(Value::Undefined),
+                        )?;
+                        if matches!(mode.as_str(), "disabled" | "hidden" | "showing")
+                            && let Some(data) = self.media.tracks.get_mut(&track_id)
+                        {
+                            data.mode = mode;
+                        }
+                        Ok(Value::Undefined)
+                    }
+                    TrackCues => {
+                        let data = &self.media.tracks[&track_id];
+                        if data.mode == "disabled" {
+                            Ok(Value::Null)
+                        } else {
+                            Ok(Value::Object(data.cue_list.clone()))
+                        }
+                    }
+                    TrackActiveCues => {
+                        let (mode, media_node, cues, active_list) = {
+                            let data = &self.media.tracks[&track_id];
+                            (
+                                data.mode.clone(),
+                                data.media_node,
+                                data.cues.clone(),
+                                data.active_cue_list.clone(),
+                            )
+                        };
+                        if mode == "disabled" {
+                            return Ok(Value::Null);
+                        }
+                        let now = self.clock;
+                        let current_time = media_node
+                            .and_then(|n| self.media.elements.get(&n))
+                            .map_or(0.0, |el| el.current_time(now));
+                        let mut active = Vec::new();
+                        for cue in cues {
+                            let start = self.get_property(&Value::Object(cue.clone()), "startTime")?;
+                            let end = self.get_property(&Value::Object(cue.clone()), "endTime")?;
+                            if let (Value::Number(s), Value::Number(e)) = (start, end)
+                                && s <= current_time
+                                && current_time < e
+                            {
+                                active.push(cue);
+                            }
+                        }
+                        sync_indexed_properties(&active_list, &active);
+                        Ok(Value::Object(active_list))
+                    }
+                    TrackAddCue => {
+                        let Some(Value::Object(cue)) = arguments.first().cloned() else {
+                            return Err(self.type_error(
+                                "Failed to execute 'addCue' on 'TextTrack': parameter 1 is not of type 'TextTrackCue'.",
+                            ));
+                        };
+                        let data = self.media.tracks.get_mut(&track_id).expect("checked");
+                        if !data.cues.iter().any(|c| ObjectHandle::ptr_eq(c, &cue)) {
+                            data.cues.push(cue);
+                            sync_indexed_properties(&data.cue_list, &data.cues);
+                        }
+                        Ok(Value::Undefined)
+                    }
+                    TrackRemoveCue => {
+                        let Some(Value::Object(cue)) = arguments.first().cloned() else {
+                            return Err(self.type_error(
+                                "Failed to execute 'removeCue' on 'TextTrack': parameter 1 is not of type 'TextTrackCue'.",
+                            ));
+                        };
+                        let data = self.media.tracks.get_mut(&track_id).expect("checked");
+                        if let Some(pos) = data.cues.iter().position(|c| ObjectHandle::ptr_eq(c, &cue)) {
+                            data.cues.remove(pos);
+                            sync_indexed_properties(&data.cue_list, &data.cues);
+                            Ok(Value::Undefined)
+                        } else {
+                            Err(self.throw_value(dom_exception(
+                                "NotFoundError",
+                                "Failed to execute 'removeCue' on 'TextTrack': The cue was not found in this text track.",
+                            )))
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            CueListLength | CueListGetCueById | CueListValues => {
+                let cues = self.find_cue_list_cues(obj)?;
+                match member {
+                    CueListLength => Ok(Value::Number(cues.len() as f64)),
+                    CueListGetCueById => {
+                        let target = match arguments.first() {
+                            Some(v) => self.coerce_string(v.clone())?,
+                            None => {
+                                return Err(self.type_error(
+                                    "Failed to execute 'getCueById' on 'TextTrackCueList': 1 argument required, but only 0 present.",
+                                ));
+                            }
+                        };
+                        if !target.is_empty() {
+                            for cue in cues {
+                                let id = self.get_property(&Value::Object(cue.clone()), "id")?;
+                                if self.coerce_string(id)? == target {
+                                    return Ok(Value::Object(cue));
+                                }
+                            }
+                        }
+                        Ok(Value::Null)
+                    }
+                    CueListValues => {
+                        let list = Self::new_array(cues.into_iter().map(Value::Object).collect());
+                        let values = self.get_property(&list, "values")?;
+                        self.call_function(values, list, Vec::new())
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+    }
+
+    fn find_cue_list_cues(&mut self, cue_list: &ObjectHandle) -> Result<Vec<ObjectHandle>, ScriptError> {
+        let now = self.clock;
+        for data in self.media.tracks.values() {
+            if ObjectHandle::ptr_eq(&data.cue_list, cue_list) {
+                return Ok(data.cues.clone());
+            }
+            if ObjectHandle::ptr_eq(&data.active_cue_list, cue_list) {
+                let current_time = data
+                    .media_node
+                    .and_then(|n| self.media.elements.get(&n))
+                    .map_or(0.0, |el| el.current_time(now));
+                let mut active = Vec::new();
+                for cue in &data.cues {
+                    let cue_ref = cue.borrow();
+                    if let (Some(Value::Number(s)), Some(Value::Number(e))) =
+                        (cue_ref.get("startTime"), cue_ref.get("endTime"))
+                        && *s <= current_time
+                        && current_time < *e
+                    {
+                        active.push(cue.clone());
+                    }
+                }
+                return Ok(active);
+            }
+        }
+        Err(self.type_error("Illegal invocation"))
+    }
+}
+
+fn sync_indexed_properties(object: &ObjectHandle, items: &[ObjectHandle]) {
+    let mut obj = object.borrow_mut();
+    let stale: Vec<String> = obj
+        .keys()
+        .filter(|key| key.parse::<usize>().is_ok_and(|idx| idx >= items.len()))
+        .collect();
+    for key in stale {
+        obj.remove(&key);
+    }
+    for (idx, item) in items.iter().enumerate() {
+        obj.define(
+            idx.to_string(),
+            Property {
+                enumerable: true,
+                ..Property::data(Value::Object(item.clone()))
+            },
+        );
+    }
+}
+
+pub(super) fn create_text_tracks(
+    build: &Builder,
+    event_target: &ObjectHandle,
+    object_prototype: &ObjectHandle,
+    globals: &mut Vec<(&'static str, Value)>,
+) -> TextTrackInterfaces {
+    let native = |m| Native::TextTrack(m);
+    let accessor = |proto: &ObjectHandle, name: &str, get: TextTrackMember, set: Option<TextTrackMember>| {
+        let getter = Value::Object(build.function(native(get), &format!("get {name}"), 0));
+        let setter = set.map(|m| Value::Object(build.function(native(m), &format!("set {name}"), 1)));
+        proto.borrow_mut().define(
+            name.to_string(),
+            Property {
+                slot: Slot::accessor(Some(getter), setter),
+                enumerable: true,
+                writable: false,
+                configurable: true,
+            },
+        );
+    };
+    let method = |proto: &ObjectHandle, name: &str, member: TextTrackMember, len: u32| {
+        let func = build.function(native(member), name, len);
+        proto.borrow_mut().define(
+            name.to_string(),
+            Property {
+                enumerable: true,
+                ..Property::data(Value::Object(func))
+            },
+        );
+    };
+    let tag = |proto: &ObjectHandle, name: &str| {
+        proto.borrow_mut().define(
+            "@@toStringTag".to_string(),
+            Property::hidden(Value::String(name.into())),
+        );
+    };
+
+    let text_track_list = new_object(JsObject::with_prototype(
+        Some(event_target.clone()),
+        ObjectClass::Ordinary,
+    ));
+    accessor(&text_track_list, "length", TextTrackMember::ListLength, None);
+    method(&text_track_list, "getTrackById", TextTrackMember::ListGetTrackById, 1);
+    let list_values = build.function(native(TextTrackMember::ListValues), "values", 0);
+    for key in ["values", "@@iterator"] {
+        text_track_list
+            .borrow_mut()
+            .define(key.to_string(), Property::hidden(Value::Object(list_values.clone())));
+    }
+    tag(&text_track_list, "TextTrackList");
+    let list_ctor = build.constructor(Native::IllegalConstructor, "TextTrackList", 0, &text_track_list);
+    globals.push(("TextTrackList", Value::Object(list_ctor)));
+
+    let text_track = new_object(JsObject::with_prototype(
+        Some(event_target.clone()),
+        ObjectClass::Ordinary,
+    ));
+    accessor(
+        &text_track,
+        "mode",
+        TextTrackMember::TrackModeGet,
+        Some(TextTrackMember::TrackModeSet),
+    );
+    accessor(&text_track, "cues", TextTrackMember::TrackCues, None);
+    accessor(&text_track, "activeCues", TextTrackMember::TrackActiveCues, None);
+    method(&text_track, "addCue", TextTrackMember::TrackAddCue, 1);
+    method(&text_track, "removeCue", TextTrackMember::TrackRemoveCue, 1);
+    tag(&text_track, "TextTrack");
+    let track_ctor = build.constructor(Native::IllegalConstructor, "TextTrack", 0, &text_track);
+    globals.push(("TextTrack", Value::Object(track_ctor)));
+
+    let text_track_cue_list = new_object(JsObject::with_prototype(
+        Some(object_prototype.clone()),
+        ObjectClass::Ordinary,
+    ));
+    accessor(&text_track_cue_list, "length", TextTrackMember::CueListLength, None);
+    method(
+        &text_track_cue_list,
+        "getCueById",
+        TextTrackMember::CueListGetCueById,
+        1,
+    );
+    let cue_values = build.function(native(TextTrackMember::CueListValues), "values", 0);
+    for key in ["values", "@@iterator"] {
+        text_track_cue_list
+            .borrow_mut()
+            .define(key.to_string(), Property::hidden(Value::Object(cue_values.clone())));
+    }
+    tag(&text_track_cue_list, "TextTrackCueList");
+    let cue_list_ctor = build.constructor(
+        Native::IllegalConstructor,
+        "TextTrackCueList",
+        0,
+        &text_track_cue_list,
+    );
+    globals.push(("TextTrackCueList", Value::Object(cue_list_ctor)));
+
+    let text_track_cue = new_object(JsObject::with_prototype(
+        Some(event_target.clone()),
+        ObjectClass::Ordinary,
+    ));
+    tag(&text_track_cue, "TextTrackCue");
+    let cue_ctor = build.constructor(
+        Native::IllegalConstructor,
+        "TextTrackCue",
+        0,
+        &text_track_cue,
+    );
+    globals.push(("TextTrackCue", Value::Object(cue_ctor)));
+
+    let vtt_cue = new_object(JsObject::with_prototype(
+        Some(text_track_cue.clone()),
+        ObjectClass::Ordinary,
+    ));
+    tag(&vtt_cue, "VTTCue");
+    let vtt_ctor = build.constructor(Native::VttCueConstructor, "VTTCue", 3, &vtt_cue);
+    globals.push(("VTTCue", Value::Object(vtt_ctor)));
+
+    TextTrackInterfaces {
+        text_track_list,
+        text_track,
+        text_track_cue_list,
+        vtt_cue,
+    }
 }
 
 #[cfg(test)]
@@ -1465,5 +2123,42 @@ mod tests {
             read_status().as_deref() == Some("detached:4")
         });
         assert_eq!(active_video.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn wave8_media_text_tracks_and_vtt_cue() {
+        let document = Document::parse(
+            "<!doctype html><html><body><video id=\"v\"><track id=\"t1\" kind=\"captions\" label=\"English\" srclang=\"en\" default></video><span id=\"out\"></span></body></html>",
+        )
+        .expect("parse");
+        let dom = Rc::new(RefCell::new(document));
+        let mut runtime = ScriptRuntime::new(dom.clone());
+        let result = runtime
+            .evaluate_script(
+                r#"(() => {
+                    const v = document.getElementById('v');
+                    const elTrack = document.getElementById('t1');
+                    if (v.textTracks !== v.textTracks) throw new Error('not cached');
+                    if (v.textTracks.length !== 1) throw new Error('len ' + v.textTracks.length);
+                    const t0 = v.textTracks[0];
+                    if (t0 !== elTrack.track) throw new Error('track mismatch');
+                    if (t0.mode !== 'showing') throw new Error('mode ' + t0.mode);
+                    if (!(t0.cues instanceof TextTrackCueList)) throw new Error('cues type');
+                    if (!(t0 instanceof EventTarget)) throw new Error('TextTrack EventTarget');
+                    if (!(v.textTracks instanceof EventTarget)) throw new Error('TextTrackList EventTarget');
+                    const cue = new VTTCue(0, 5, 'hello');
+                    cue.id = 'c1';
+                    t0.addCue(cue);
+                    if (t0.cues.length !== 1 || t0.cues.getCueById('c1') !== cue) throw new Error('cue lookup');
+                    if (t0.activeCues.length !== 1) throw new Error('activeCues ' + t0.activeCues.length);
+                    const added = v.addTextTrack('subtitles', 'FR', 'fr');
+                    if (v.textTracks.length !== 2 || added.mode !== 'hidden') throw new Error('addTextTrack');
+                    added.mode = 'disabled';
+                    if (added.cues !== null || added.activeCues !== null) throw new Error('disabled cues');
+                    return Array.from(v.textTracks).map((t) => t.kind + ':' + t.language).join(',');
+                })()"#,
+            )
+            .expect("eval");
+        assert_eq!(result, "captions:en,subtitles:fr");
     }
 }

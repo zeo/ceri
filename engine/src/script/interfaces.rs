@@ -835,6 +835,21 @@ static INTERFACES: &[Interface] = &[
             ("muted", ReadWrite),
             ("defaultMuted", Flag("muted")),
             ("error", ReadOnly),
+            ("textTracks", ReadOnly),
+            ("addTextTrack", Method(1)),
+        ],
+    },
+    Interface {
+        name: "HTMLTrackElement",
+        parent: "HTMLElement",
+        members: &[
+            ("kind", Attr("kind")),
+            ("src", Url("src")),
+            ("srclang", Attr("srclang")),
+            ("label", Attr("label")),
+            ("default", Flag("default")),
+            ("readyState", ReadOnly),
+            ("track", ReadOnly),
         ],
     },
     Interface {
@@ -1161,6 +1176,7 @@ pub(super) fn interface_of(document: &Document, node: NodeId) -> &'static str {
                 "img" => "HTMLImageElement",
                 "video" => "HTMLVideoElement",
                 "audio" => "HTMLAudioElement",
+                "track" => "HTMLTrackElement",
                 "label" => "HTMLLabelElement",
                 "script" => "HTMLScriptElement",
                 "link" => "HTMLLinkElement",
@@ -1737,7 +1753,7 @@ impl ScriptRuntime {
         {
             return Ok(Some(measured));
         }
-        if let Some(value) = self.media_member(node, member.name(), member.access, first.clone())? {
+        if let Some(value) = self.media_member(node, member.name(), member.access, arguments)? {
             return Ok(Some(value));
         }
         if let Some(value) = self.call_dom_document_and_tree_native(

@@ -2693,6 +2693,7 @@ impl AppWindow {
                 | EngineWorkerEvent::Console { .. }
                 | EngineWorkerEvent::Metrics { .. }
                 | EngineWorkerEvent::DomTree { .. }
+                | EngineWorkerEvent::NodeInspected { .. }
                 | EngineWorkerEvent::Pdf { .. } => {}
             }
         }

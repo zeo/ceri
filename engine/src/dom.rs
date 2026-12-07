@@ -30,6 +30,11 @@ impl NodeId {
     }
 
     #[inline]
+    pub fn from_raw(raw: u64) -> Self {
+        Self::new(raw as u32, (raw >> 32) as u32)
+    }
+
+    #[inline]
     pub(crate) fn index(self) -> usize {
         (self.0 >> 32) as usize
     }

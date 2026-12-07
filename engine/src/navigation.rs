@@ -1935,6 +1935,13 @@ impl Browser {
         }
     }
 
+    pub fn inspect_node_json(&mut self, node_id: u64) -> String {
+        let Some(page) = self.page.as_mut() else {
+            return "null".to_string();
+        };
+        inspector::inspect_node_json(page, node_id)
+    }
+
     // paces animation frames and the frames of anything in motion by the display's refresh
     pub fn set_display(&mut self, size: (f32, f32), available: [f32; 4]) {
         self.display = Some((size, available));
@@ -15032,6 +15039,8 @@ A</div>
             "https://github.com/rust-lang/rust",
             "https://www.rust-lang.org/",
             "https://svelte.dev/",
+            "https://htmx.org/",
+            "https://vite.dev/",
         ] {
             if let Some(ref f) = only
                 && !f.split(',').any(|part| target.contains(part))
@@ -15054,7 +15063,9 @@ A</div>
                     browser.set_viewport(viewport, 1.0);
                     let nav = browser.navigate(&target_owned);
                     assert!(nav.is_ok(), "{target_owned} navigate failed: {nav:?}");
-                    let _ = browser.advance_time(50);
+                    let lay = browser.layout(viewport);
+                    assert!(lay.is_ok(), "{target_owned} layout failed: {lay:?}");
+                    let _ = browser.advance_time(750);
                     let lay = browser.layout(viewport);
                     assert!(lay.is_ok(), "{target_owned} layout failed: {lay:?}");
                     let painted = browser.paint(viewport);
