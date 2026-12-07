@@ -1,3 +1,4 @@
+mod archive;
 #[cfg(target_os = "linux")]
 mod deb;
 mod macos;
@@ -22,20 +23,22 @@ const MAX_BUNDLE_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
 
 const HELP: &str = "Usage: ceri_bundle [--debug] [--project PATH] [--output PATH] [--sign-key PATH]\n\
        ceri_bundle --verify ARTIFACT [--public-key PATH] [--sig PATH]\n\
+       ceri_bundle --normalize ARCHIVE --output PATH\n\
 \n\
 Build a ceri app and package it: an app folder, and beside it a per-user setup\n\
 executable on Windows or a Debian package on Linux. The project folder holds the\n\
 app's Cargo.toml and its ceri.json.\n\
 \n\
 Options:\n\
-  -p, --project PATH     App project, defaults to the current directory\n\
-  -o, --output PATH      Bundle destination, defaults to ./dist\n\
-      --sign-key PATH    Ed25519 32-byte raw or 64-hex seed for manifest, sbom, embedded, and detached .sig\n\
-      --debug            Build the debug profile instead of release\n\
-      --verify ARTIFACT  Verify SBOM/SHA-256 and embedded/detached Ed25519 signatures on .deb, .app, .app.tar.gz, or setup.exe\n\
-      --public-key PATH  Trusted Ed25519 32-byte raw or 64-hex public key for --verify\n\
-      --sig PATH         Explicit detached .sig path for --verify (defaults to <ARTIFACT>.sig if present)\n\
-  -h, --help             Show this help\n";
+  -p, --project PATH       App project, defaults to the current directory\n\
+  -o, --output PATH        Bundle destination, defaults to ./dist\n\
+      --sign-key PATH      Ed25519 32-byte raw or 64-hex seed for manifest, sbom, embedded, and detached .sig\n\
+      --debug              Build the debug profile instead of release\n\
+      --verify ARTIFACT    Verify SBOM/SHA-256, deep payload hashes, and Ed25519 signatures on .deb, .app, .tar.gz, .zip, .AppImage, or setup.exe\n\
+      --public-key PATH    Trusted Ed25519 32-byte raw or 64-hex public key for --verify\n\
+      --sig PATH           Explicit detached .sig path for --verify (defaults to <ARTIFACT>.sig if present)\n\
+      --normalize ARCHIVE  Deterministically normalize a .zip, .tar.gz, or .AppImage using SOURCE_DATE_EPOCH\n\
+  -h, --help               Show this help\n";
 
 #[derive(Debug, Eq, PartialEq)]
 struct Options {
@@ -53,9 +56,16 @@ struct VerifyOptions {
 }
 
 #[derive(Debug, Eq, PartialEq)]
+struct NormalizeOptions {
+    input: PathBuf,
+    output: PathBuf,
+}
+
+#[derive(Debug, Eq, PartialEq)]
 enum Action {
     Bundle(Options),
     Verify(VerifyOptions),
+    Normalize(NormalizeOptions),
     Help,
 }
 
@@ -159,6 +169,11 @@ fn run() -> Result<(), Box<dyn Error>> {
             println!("{line}");
             Ok(())
         }
+        Action::Normalize(norm_opts) => {
+            let line = run_normalize(&norm_opts)?;
+            println!("{line}");
+            Ok(())
+        }
         Action::Bundle(options) => run_bundle(options),
     }
 }
@@ -170,17 +185,32 @@ fn run_verify(options: &VerifyOptions) -> Result<String, Box<dyn Error>> {
         options.sig.as_deref(),
     )?;
     Ok(format!(
-        "verified {} {} {} sha256={} public_key={} detached={} embedded={} manifest={} sbom={} files={}",
+        "verified {} {} {} sha256={} payload_sha256={} public_key={} detached={} embedded={} manifest={} sbom={} deep_payload={} files={}",
         report.kind.as_str(),
         report.identifier,
         report.app_version,
         report.artifact_sha256,
+        report.payload_sha256,
         sign::hex_encode(&report.public_key),
         report.detached_verified,
         report.embedded_verified,
         report.manifest_verified,
         report.sbom_verified,
+        report.deep_payload_verified,
         report.file_count,
+    ))
+}
+
+fn run_normalize(options: &NormalizeOptions) -> Result<String, Box<dyn Error>> {
+    let mtime =
+        sign::parse_source_date_epoch(env::var("SOURCE_DATE_EPOCH").ok().as_deref())?.unwrap_or(0);
+    let (kind, sha256) = archive::normalize_artifact_file(&options.input, &options.output, mtime)?;
+    Ok(format!(
+        "normalized {} {} sha256={} mtime={}",
+        kind,
+        options.output.display(),
+        sha256,
+        mtime,
     ))
 }
 
@@ -277,6 +307,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> io::Result<Action> {
     let mut project = None;
     let mut sign_key = None;
     let mut verify_artifact = None;
+    let mut normalize_input = None;
     let mut public_key = None;
     let mut sig_path = None;
     let mut release = true;
@@ -295,6 +326,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> io::Result<Action> {
             Some("-p" | "--project") => &mut project,
             Some("--sign-key") => &mut sign_key,
             Some("--verify") => &mut verify_artifact,
+            Some("--normalize") => &mut normalize_input,
             Some("--public-key") => &mut public_key,
             Some("--sig") => &mut sig_path,
             _ => {
@@ -312,6 +344,22 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> io::Result<Action> {
             .next()
             .ok_or_else(|| invalid_input(format!("{flag} requires a path")))?;
         *slot = Some(PathBuf::from(value));
+    }
+
+    if let Some(input) = normalize_input {
+        if verify_artifact.is_some()
+            || project.is_some()
+            || sign_key.is_some()
+            || public_key.is_some()
+            || sig_path.is_some()
+            || saw_debug
+        {
+            return Err(invalid_input(
+                "--normalize cannot be combined with --verify, --project, --sign-key, --public-key, --sig, or --debug",
+            ));
+        }
+        let output = output.ok_or_else(|| invalid_input("--normalize requires --output <path>"))?;
+        return Ok(Action::Normalize(NormalizeOptions { input, output }));
     }
 
     if let Some(artifact) = verify_artifact {

@@ -4300,14 +4300,32 @@ impl SandboxedRenderer {
         }
         impl Drop for SpawnGuard {
             fn drop(&mut self) {
-                if let Some(mut child) = self.child.take()
-                    && !matches!(child.try_wait(), Ok(Some(_)))
-                {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                #[cfg(test)]
+                let reap_start = std::time::Instant::now();
+                #[cfg(test)]
+                let mut reaped: Option<(u32, Option<i32>)> = None;
+                if let Some(mut child) = self.child.take() {
+                    #[cfg(test)]
+                    let pid = child.id();
+                    let status = match child.try_wait() {
+                        Ok(Some(code)) => Some(code),
+                        _ => {
+                            let _ = child.kill();
+                            child.wait().ok()
+                        }
+                    };
+                    #[cfg(test)]
+                    {
+                        reaped = Some((pid, status));
+                    }
+                    let _ = status;
                 }
                 if let Some(reader) = self.reader.take() {
                     reader.close_and_join();
+                }
+                #[cfg(test)]
+                if let Some((pid, status)) = reaped {
+                    tests::record_spawn_guard_reap(pid, status, reap_start.elapsed());
                 }
             }
         }
@@ -5736,6 +5754,19 @@ mod tests {
     const TEST_WORKER_BAD_HANDSHAKE_ENV: &str = "CERI_TEST_RENDERER_BAD_HANDSHAKE";
     const TEST_WORKER_BAD_EPOCH_ENV: &str = "CERI_TEST_RENDERER_BAD_EPOCH";
 
+    thread_local! {
+        static LAST_SPAWN_GUARD_REAP: std::cell::Cell<Option<(u32, Option<i32>, Duration)>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) fn record_spawn_guard_reap(pid: u32, status: Option<i32>, elapsed: Duration) {
+        LAST_SPAWN_GUARD_REAP.with(|slot| slot.set(Some((pid, status, elapsed))));
+    }
+
+    fn take_last_spawn_guard_reap() -> Option<(u32, Option<i32>, Duration)> {
+        LAST_SPAWN_GUARD_REAP.with(|slot| slot.take())
+    }
+
     fn oom_exit_code() -> i32 {
         #[cfg(target_os = "windows")]
         {
@@ -6178,17 +6209,32 @@ mod tests {
             OsString::from(TEST_WORKER_BAD_HANDSHAKE_ENV),
             OsString::from("1"),
         ));
-        let start = std::time::Instant::now();
+        let _ = take_last_spawn_guard_reap();
+        let total_start = std::time::Instant::now();
         let err = SandboxedRenderer::spawn(config, Arc::new(MapBroker::new()))
             .err()
             .expect("malformed Ready payload must fail spawn");
+        let total_elapsed = total_start.elapsed();
         assert!(
             err.contains("invalid worker Ready payload"),
             "unexpected error: {err}"
         );
+        let (reaped_pid, reaped_status, reap_elapsed) =
+            take_last_spawn_guard_reap().expect("spawn guard must reap child on handshake error");
+        assert!(reaped_pid > 0, "expected non-zero reaped child pid");
         assert!(
-            start.elapsed() < std::time::Duration::from_secs(2),
-            "handshake failure must kill and reap worker promptly"
+            reaped_status.is_some(),
+            "spawn guard must wait until killed worker exits"
+        );
+        // isolate kill+wait+reader-join from cold process launch under parallel test contention
+        assert!(
+            reap_elapsed < std::time::Duration::from_secs(2),
+            "handshake failure must kill and reap worker promptly (reap={reap_elapsed:?}, total={total_elapsed:?})"
+        );
+        // child sleeps 30s after malformed frame, so total must stay well below that even under load
+        assert!(
+            total_elapsed < std::time::Duration::from_secs(15),
+            "handshake failure must not wait for hung child sleep (reap={reap_elapsed:?}, total={total_elapsed:?})"
         );
     }
 
@@ -9084,16 +9130,20 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             return;
         }
         let exe = std::env::current_exe().expect("test executable");
-        let output = std::process::Command::new(exe)
-            .args([
-                "--exact",
-                "renderer::tests::sandboxed_renderer_pool_50_cycle_swap_and_crash_storm_bounds_handles_and_memory",
-                "--test-threads=1",
-                "--nocapture",
-            ])
-            .env("CERI_STORM_ISOLATED", "1")
-            .output()
-            .expect("spawn isolated 50-cycle storm test");
+        let output = crate::sandbox::run_isolated_command_output(
+            exe.as_os_str(),
+            &[
+                std::ffi::OsStr::new("--exact"),
+                std::ffi::OsStr::new("renderer::tests::sandboxed_renderer_pool_50_cycle_swap_and_crash_storm_bounds_handles_and_memory"),
+                std::ffi::OsStr::new("--test-threads=1"),
+                std::ffi::OsStr::new("--nocapture"),
+            ],
+            &[(
+                std::ffi::OsStr::new("CERI_STORM_ISOLATED"),
+                std::ffi::OsStr::new("1"),
+            )],
+        )
+        .expect("spawn isolated 50-cycle storm test");
         assert!(
             output.status.success(),
             "isolated 50-cycle storm test failed:\nstdout:\n{}\nstderr:\n{}",

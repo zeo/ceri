@@ -1203,6 +1203,146 @@ impl GpuQuerySet {
     }
 }
 
+pub const MAX_MULTI_DRAW_COUNT: u32 = 65_536;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PipelineStatisticsQueryDescriptor {
+    pub label: Option<String>,
+    pub count: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PipelineStatisticsQuery {
+    id: u64,
+    count: u32,
+}
+
+impl PipelineStatisticsQuery {
+    pub const fn id(self) -> u64 {
+        self.id
+    }
+
+    pub const fn count(self) -> u32 {
+        self.count
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GpuPipelineStatistics {
+    pub ia_vertices: u64,
+    pub ia_primitives: u64,
+    pub vs_invocations: u64,
+    pub clipper_invocations: u64,
+    pub clipper_primitives: u64,
+    pub ps_invocations: u64,
+    pub cs_invocations: u64,
+}
+
+impl GpuPipelineStatistics {
+    pub const BYTE_SIZE: u64 = 56;
+
+    pub fn to_bytes(self) -> [u8; 56] {
+        let mut out = [0u8; 56];
+        let words = [
+            self.ia_vertices,
+            self.ia_primitives,
+            self.vs_invocations,
+            self.clipper_invocations,
+            self.clipper_primitives,
+            self.ps_invocations,
+            self.cs_invocations,
+        ];
+        for (i, w) in words.into_iter().enumerate() {
+            out[i * 8..i * 8 + 8].copy_from_slice(&w.to_le_bytes());
+        }
+        out
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < Self::BYTE_SIZE as usize {
+            return None;
+        }
+        let read = |i: usize| -> Option<u64> {
+            Some(u64::from_le_bytes(bytes[i * 8..i * 8 + 8].try_into().ok()?))
+        };
+        Some(Self {
+            ia_vertices: read(0)?,
+            ia_primitives: read(1)?,
+            vs_invocations: read(2)?,
+            clipper_invocations: read(3)?,
+            clipper_primitives: read(4)?,
+            ps_invocations: read(5)?,
+            cs_invocations: read(6)?,
+        })
+    }
+
+    pub const fn saturating_add(self, rhs: Self) -> Self {
+        Self {
+            ia_vertices: self.ia_vertices.saturating_add(rhs.ia_vertices),
+            ia_primitives: self.ia_primitives.saturating_add(rhs.ia_primitives),
+            vs_invocations: self.vs_invocations.saturating_add(rhs.vs_invocations),
+            clipper_invocations: self
+                .clipper_invocations
+                .saturating_add(rhs.clipper_invocations),
+            clipper_primitives: self
+                .clipper_primitives
+                .saturating_add(rhs.clipper_primitives),
+            ps_invocations: self.ps_invocations.saturating_add(rhs.ps_invocations),
+            cs_invocations: self.cs_invocations.saturating_add(rhs.cs_invocations),
+        }
+    }
+}
+
+fn validate_multi_indirect_layout(
+    buffer: GpuBuffer,
+    buf_len: u64,
+    offset: u64,
+    elem_size: u64,
+    max_count: u32,
+    stride: u64,
+) -> Result<u64, String> {
+    if !buffer.usage().contains(GpuBufferUsage::INDIRECT) {
+        return Err("multi-draw indirect buffer missing INDIRECT usage".to_string());
+    }
+    if !offset.is_multiple_of(4) {
+        return Err(format!("indirect offset {offset} must be 4-byte aligned"));
+    }
+    if max_count > MAX_MULTI_DRAW_COUNT {
+        return Err(format!(
+            "multi-draw indirect count {max_count} exceeds limit {MAX_MULTI_DRAW_COUNT}"
+        ));
+    }
+    let eff_stride = if stride == 0 { elem_size } else { stride };
+    if eff_stride < elem_size || !eff_stride.is_multiple_of(4) {
+        return Err(format!(
+            "multi-draw indirect stride {stride} must be 0 or >= {elem_size} and 4-byte aligned"
+        ));
+    }
+    if offset > buf_len {
+        return Err(format!(
+            "indirect offset {offset} exceeds buffer size {buf_len}"
+        ));
+    }
+    if max_count > 0 {
+        let last_off = u64::from(max_count - 1)
+            .checked_mul(eff_stride)
+            .and_then(|span| offset.checked_add(span))
+            .ok_or_else(|| "multi-draw indirect offset overflow".to_string())?;
+        if u32::try_from(last_off).is_err() {
+            return Err("multi-draw indirect offset overflows u32".to_string());
+        }
+        let end = last_off
+            .checked_add(elem_size)
+            .ok_or_else(|| "multi-draw indirect range overflow".to_string())?;
+        if end > buf_len {
+            return Err(format!(
+                "multi-draw indirect range {offset}..{end} exceeds buffer size {buf_len}"
+            ));
+        }
+    }
+    Ok(eff_stride)
+}
+
 pub struct GpuExternalTexture {
     device: GpuDevice,
     texture: GpuTexture,
@@ -1994,18 +2134,25 @@ enum GpuCommand {
         pipeline: GpuComputePipeline,
         bind_groups: Vec<(u32, GpuBindGroup)>,
         workgroups: [u32; 3],
+        pipeline_stats_query: Option<(PipelineStatisticsQuery, u32)>,
     },
     ComputeDispatchIndirect {
         pipeline: GpuComputePipeline,
         bind_groups: Vec<(u32, GpuBindGroup)>,
         indirect_buffer: GpuBuffer,
         indirect_offset: u64,
+        pipeline_stats_query: Option<(PipelineStatisticsQuery, u32)>,
+    },
+    ResetPipelineStatisticsQuery {
+        query: PipelineStatisticsQuery,
+        query_index: u32,
     },
     RenderPass {
         color_attachments: Vec<GpuRenderPassColorAttachment>,
         depth_stencil: Option<GpuRenderPassDepthStencilExAttachment>,
         ops: Vec<RenderDrawOp>,
         occlusion_resets: Vec<(GpuQuerySet, u32)>,
+        pipeline_stats_resets: Vec<(PipelineStatisticsQuery, u32)>,
     },
     CopyBufferToBuffer {
         src: GpuBuffer,
@@ -2052,6 +2199,13 @@ enum GpuCommand {
         destination: GpuBuffer,
         destination_offset: u64,
     },
+    ResolvePipelineStatisticsQuery {
+        query: PipelineStatisticsQuery,
+        first_query: u32,
+        query_count: u32,
+        destination: GpuBuffer,
+        destination_offset: u64,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2073,6 +2227,20 @@ enum RenderDrawKind {
         buffer: GpuBuffer,
         offset: u64,
     },
+    MultiIndirect {
+        buffer: GpuBuffer,
+        offset: u64,
+        count_buffer: Option<(GpuBuffer, u64)>,
+        max_count: u32,
+        stride: u64,
+    },
+    MultiIndexedIndirect {
+        buffer: GpuBuffer,
+        offset: u64,
+        count_buffer: Option<(GpuBuffer, u64)>,
+        max_count: u32,
+        stride: u64,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -2085,6 +2253,7 @@ struct RenderDrawOp {
     scissor: Option<[u32; 4]>,
     stencil_reference: u32,
     occlusion_query: Option<(GpuQuerySet, u32)>,
+    pipeline_stats_query: Option<(PipelineStatisticsQuery, u32)>,
     draw: RenderDrawKind,
 }
 
@@ -2184,6 +2353,7 @@ impl GpuRenderBundleEncoder {
                 scissor: None,
                 stencil_reference: 0,
                 occlusion_query: None,
+                pipeline_stats_query: None,
                 draw: RenderDrawKind::NonIndexed {
                     vertex_count,
                     first_vertex,
@@ -2203,6 +2373,7 @@ impl GpuRenderBundleEncoder {
                 scissor: None,
                 stencil_reference: 0,
                 occlusion_query: None,
+                pipeline_stats_query: None,
                 draw: RenderDrawKind::Indexed {
                     index_count,
                     first_index,
@@ -2223,6 +2394,7 @@ impl GpuRenderBundleEncoder {
                 scissor: None,
                 stencil_reference: 0,
                 occlusion_query: None,
+                pipeline_stats_query: None,
                 draw: RenderDrawKind::Indirect {
                     buffer: indirect_buffer,
                     offset: indirect_offset,
@@ -2242,9 +2414,130 @@ impl GpuRenderBundleEncoder {
                 scissor: None,
                 stencil_reference: 0,
                 occlusion_query: None,
+                pipeline_stats_query: None,
                 draw: RenderDrawKind::IndexedIndirect {
                     buffer: indirect_buffer,
                     offset: indirect_offset,
+                },
+            });
+        }
+    }
+
+    pub fn multi_draw_indirect(
+        &mut self,
+        indirect_buffer: GpuBuffer,
+        indirect_offset: u64,
+        draw_count: u32,
+        stride: u64,
+    ) {
+        if let Some(pipeline) = self.pipeline {
+            self.ops.push(RenderDrawOp {
+                pipeline,
+                bind_groups: self.bind_groups.clone(),
+                vertex_buffer: self.vertex_buffer,
+                index_buffer: None,
+                viewport: None,
+                scissor: None,
+                stencil_reference: 0,
+                occlusion_query: None,
+                pipeline_stats_query: None,
+                draw: RenderDrawKind::MultiIndirect {
+                    buffer: indirect_buffer,
+                    offset: indirect_offset,
+                    count_buffer: None,
+                    max_count: draw_count,
+                    stride,
+                },
+            });
+        }
+    }
+
+    pub fn multi_draw_indexed_indirect(
+        &mut self,
+        indirect_buffer: GpuBuffer,
+        indirect_offset: u64,
+        draw_count: u32,
+        stride: u64,
+    ) {
+        if let Some(pipeline) = self.pipeline {
+            self.ops.push(RenderDrawOp {
+                pipeline,
+                bind_groups: self.bind_groups.clone(),
+                vertex_buffer: self.vertex_buffer,
+                index_buffer: self.index_buffer,
+                viewport: None,
+                scissor: None,
+                stencil_reference: 0,
+                occlusion_query: None,
+                pipeline_stats_query: None,
+                draw: RenderDrawKind::MultiIndexedIndirect {
+                    buffer: indirect_buffer,
+                    offset: indirect_offset,
+                    count_buffer: None,
+                    max_count: draw_count,
+                    stride,
+                },
+            });
+        }
+    }
+
+    pub fn multi_draw_indirect_count(
+        &mut self,
+        indirect_buffer: GpuBuffer,
+        indirect_offset: u64,
+        count_buffer: GpuBuffer,
+        count_offset: u64,
+        max_draw_count: u32,
+        stride: u64,
+    ) {
+        if let Some(pipeline) = self.pipeline {
+            self.ops.push(RenderDrawOp {
+                pipeline,
+                bind_groups: self.bind_groups.clone(),
+                vertex_buffer: self.vertex_buffer,
+                index_buffer: None,
+                viewport: None,
+                scissor: None,
+                stencil_reference: 0,
+                occlusion_query: None,
+                pipeline_stats_query: None,
+                draw: RenderDrawKind::MultiIndirect {
+                    buffer: indirect_buffer,
+                    offset: indirect_offset,
+                    count_buffer: Some((count_buffer, count_offset)),
+                    max_count: max_draw_count,
+                    stride,
+                },
+            });
+        }
+    }
+
+    pub fn multi_draw_indexed_indirect_count(
+        &mut self,
+        indirect_buffer: GpuBuffer,
+        indirect_offset: u64,
+        count_buffer: GpuBuffer,
+        count_offset: u64,
+        max_draw_count: u32,
+        stride: u64,
+    ) {
+        if let Some(pipeline) = self.pipeline {
+            self.ops.push(RenderDrawOp {
+                pipeline,
+                bind_groups: self.bind_groups.clone(),
+                vertex_buffer: self.vertex_buffer,
+                index_buffer: self.index_buffer,
+                viewport: None,
+                scissor: None,
+                stencil_reference: 0,
+                occlusion_query: None,
+                pipeline_stats_query: None,
+                draw: RenderDrawKind::MultiIndexedIndirect {
+                    buffer: indirect_buffer,
+                    offset: indirect_offset,
+                    count_buffer: Some((count_buffer, count_offset)),
+                    max_count: max_draw_count,
+                    stride,
                 },
             });
         }
@@ -2269,6 +2562,7 @@ impl GpuCommandEncoder {
             encoder: self,
             pipeline: None,
             bind_groups: Vec::new(),
+            active_pipeline_stats: None,
         }
     }
 
@@ -2305,6 +2599,8 @@ impl GpuCommandEncoder {
             stencil_reference: 0,
             active_occlusion: None,
             occlusion_resets: Vec::new(),
+            active_pipeline_stats: None,
+            pipeline_stats_resets: Vec::new(),
             ops: Vec::new(),
         }
     }
@@ -2406,6 +2702,24 @@ impl GpuCommandEncoder {
         });
     }
 
+    pub fn resolve_pipeline_statistics_query(
+        &mut self,
+        query: PipelineStatisticsQuery,
+        first_query: u32,
+        query_count: u32,
+        destination: GpuBuffer,
+        destination_offset: u64,
+    ) {
+        self.commands
+            .push(GpuCommand::ResolvePipelineStatisticsQuery {
+                query,
+                first_query,
+                query_count,
+                destination,
+                destination_offset,
+            });
+    }
+
     pub fn finish(self) -> GpuCommandBuffer {
         GpuCommandBuffer {
             commands: self.commands,
@@ -2417,6 +2731,7 @@ pub struct GpuComputePass<'a> {
     encoder: &'a mut GpuCommandEncoder,
     pipeline: Option<GpuComputePipeline>,
     bind_groups: Vec<(u32, GpuBindGroup)>,
+    active_pipeline_stats: Option<(PipelineStatisticsQuery, u32)>,
 }
 
 impl GpuComputePass<'_> {
@@ -2436,12 +2751,28 @@ impl GpuComputePass<'_> {
         }
     }
 
+    pub fn begin_pipeline_statistics_query(
+        &mut self,
+        query: PipelineStatisticsQuery,
+        query_index: u32,
+    ) {
+        self.active_pipeline_stats = Some((query, query_index));
+        self.encoder
+            .commands
+            .push(GpuCommand::ResetPipelineStatisticsQuery { query, query_index });
+    }
+
+    pub fn end_pipeline_statistics_query(&mut self) {
+        self.active_pipeline_stats = None;
+    }
+
     pub fn dispatch_workgroups(&mut self, x: u32, y: u32, z: u32) {
         if let Some(pipeline) = self.pipeline {
             self.encoder.commands.push(GpuCommand::ComputeDispatch {
                 pipeline,
                 bind_groups: self.bind_groups.clone(),
                 workgroups: [x, y, z],
+                pipeline_stats_query: self.active_pipeline_stats,
             });
         }
     }
@@ -2459,6 +2790,7 @@ impl GpuComputePass<'_> {
                     bind_groups: self.bind_groups.clone(),
                     indirect_buffer,
                     indirect_offset,
+                    pipeline_stats_query: self.active_pipeline_stats,
                 });
         }
     }
@@ -2477,6 +2809,8 @@ pub struct GpuRenderPass<'a> {
     stencil_reference: u32,
     active_occlusion: Option<(GpuQuerySet, u32)>,
     occlusion_resets: Vec<(GpuQuerySet, u32)>,
+    active_pipeline_stats: Option<(PipelineStatisticsQuery, u32)>,
+    pipeline_stats_resets: Vec<(PipelineStatisticsQuery, u32)>,
     ops: Vec<RenderDrawOp>,
 }
 
@@ -2526,6 +2860,19 @@ impl GpuRenderPass<'_> {
         self.active_occlusion = None;
     }
 
+    pub fn begin_pipeline_statistics_query(
+        &mut self,
+        query: PipelineStatisticsQuery,
+        query_index: u32,
+    ) {
+        self.active_pipeline_stats = Some((query, query_index));
+        self.pipeline_stats_resets.push((query, query_index));
+    }
+
+    pub fn end_pipeline_statistics_query(&mut self) {
+        self.active_pipeline_stats = None;
+    }
+
     pub fn draw(&mut self, vertex_count: u32, first_vertex: u32) {
         if let Some(pipeline) = self.pipeline {
             self.ops.push(RenderDrawOp {
@@ -2537,6 +2884,7 @@ impl GpuRenderPass<'_> {
                 scissor: self.scissor,
                 stencil_reference: self.stencil_reference,
                 occlusion_query: self.active_occlusion,
+                pipeline_stats_query: self.active_pipeline_stats,
                 draw: RenderDrawKind::NonIndexed {
                     vertex_count,
                     first_vertex,
@@ -2556,6 +2904,7 @@ impl GpuRenderPass<'_> {
                 scissor: self.scissor,
                 stencil_reference: self.stencil_reference,
                 occlusion_query: self.active_occlusion,
+                pipeline_stats_query: self.active_pipeline_stats,
                 draw: RenderDrawKind::Indexed {
                     index_count,
                     first_index,
@@ -2576,6 +2925,7 @@ impl GpuRenderPass<'_> {
                 scissor: self.scissor,
                 stencil_reference: self.stencil_reference,
                 occlusion_query: self.active_occlusion,
+                pipeline_stats_query: self.active_pipeline_stats,
                 draw: RenderDrawKind::Indirect {
                     buffer: indirect_buffer,
                     offset: indirect_offset,
@@ -2595,9 +2945,130 @@ impl GpuRenderPass<'_> {
                 scissor: self.scissor,
                 stencil_reference: self.stencil_reference,
                 occlusion_query: self.active_occlusion,
+                pipeline_stats_query: self.active_pipeline_stats,
                 draw: RenderDrawKind::IndexedIndirect {
                     buffer: indirect_buffer,
                     offset: indirect_offset,
+                },
+            });
+        }
+    }
+
+    pub fn multi_draw_indirect(
+        &mut self,
+        indirect_buffer: GpuBuffer,
+        indirect_offset: u64,
+        draw_count: u32,
+        stride: u64,
+    ) {
+        if let Some(pipeline) = self.pipeline {
+            self.ops.push(RenderDrawOp {
+                pipeline,
+                bind_groups: self.bind_groups.clone(),
+                vertex_buffer: self.vertex_buffer,
+                index_buffer: None,
+                viewport: self.viewport,
+                scissor: self.scissor,
+                stencil_reference: self.stencil_reference,
+                occlusion_query: self.active_occlusion,
+                pipeline_stats_query: self.active_pipeline_stats,
+                draw: RenderDrawKind::MultiIndirect {
+                    buffer: indirect_buffer,
+                    offset: indirect_offset,
+                    count_buffer: None,
+                    max_count: draw_count,
+                    stride,
+                },
+            });
+        }
+    }
+
+    pub fn multi_draw_indexed_indirect(
+        &mut self,
+        indirect_buffer: GpuBuffer,
+        indirect_offset: u64,
+        draw_count: u32,
+        stride: u64,
+    ) {
+        if let Some(pipeline) = self.pipeline {
+            self.ops.push(RenderDrawOp {
+                pipeline,
+                bind_groups: self.bind_groups.clone(),
+                vertex_buffer: self.vertex_buffer,
+                index_buffer: self.index_buffer,
+                viewport: self.viewport,
+                scissor: self.scissor,
+                stencil_reference: self.stencil_reference,
+                occlusion_query: self.active_occlusion,
+                pipeline_stats_query: self.active_pipeline_stats,
+                draw: RenderDrawKind::MultiIndexedIndirect {
+                    buffer: indirect_buffer,
+                    offset: indirect_offset,
+                    count_buffer: None,
+                    max_count: draw_count,
+                    stride,
+                },
+            });
+        }
+    }
+
+    pub fn multi_draw_indirect_count(
+        &mut self,
+        indirect_buffer: GpuBuffer,
+        indirect_offset: u64,
+        count_buffer: GpuBuffer,
+        count_offset: u64,
+        max_draw_count: u32,
+        stride: u64,
+    ) {
+        if let Some(pipeline) = self.pipeline {
+            self.ops.push(RenderDrawOp {
+                pipeline,
+                bind_groups: self.bind_groups.clone(),
+                vertex_buffer: self.vertex_buffer,
+                index_buffer: None,
+                viewport: self.viewport,
+                scissor: self.scissor,
+                stencil_reference: self.stencil_reference,
+                occlusion_query: self.active_occlusion,
+                pipeline_stats_query: self.active_pipeline_stats,
+                draw: RenderDrawKind::MultiIndirect {
+                    buffer: indirect_buffer,
+                    offset: indirect_offset,
+                    count_buffer: Some((count_buffer, count_offset)),
+                    max_count: max_draw_count,
+                    stride,
+                },
+            });
+        }
+    }
+
+    pub fn multi_draw_indexed_indirect_count(
+        &mut self,
+        indirect_buffer: GpuBuffer,
+        indirect_offset: u64,
+        count_buffer: GpuBuffer,
+        count_offset: u64,
+        max_draw_count: u32,
+        stride: u64,
+    ) {
+        if let Some(pipeline) = self.pipeline {
+            self.ops.push(RenderDrawOp {
+                pipeline,
+                bind_groups: self.bind_groups.clone(),
+                vertex_buffer: self.vertex_buffer,
+                index_buffer: self.index_buffer,
+                viewport: self.viewport,
+                scissor: self.scissor,
+                stencil_reference: self.stencil_reference,
+                occlusion_query: self.active_occlusion,
+                pipeline_stats_query: self.active_pipeline_stats,
+                draw: RenderDrawKind::MultiIndexedIndirect {
+                    buffer: indirect_buffer,
+                    offset: indirect_offset,
+                    count_buffer: Some((count_buffer, count_offset)),
+                    max_count: max_draw_count,
+                    stride,
                 },
             });
         }
@@ -2637,6 +3108,7 @@ impl GpuRenderPass<'_> {
                 cloned.scissor = self.scissor;
                 cloned.stencil_reference = self.stencil_reference;
                 cloned.occlusion_query = self.active_occlusion;
+                cloned.pipeline_stats_query = self.active_pipeline_stats;
                 self.ops.push(cloned);
             }
         }
@@ -2654,11 +3126,13 @@ impl Drop for GpuRenderPass<'_> {
         let color_attachments = std::mem::take(&mut self.color_attachments);
         let ops = std::mem::take(&mut self.ops);
         let occlusion_resets = std::mem::take(&mut self.occlusion_resets);
+        let pipeline_stats_resets = std::mem::take(&mut self.pipeline_stats_resets);
         self.encoder.commands.push(GpuCommand::RenderPass {
             color_attachments,
             depth_stencil: self.depth_stencil,
             ops,
             occlusion_resets,
+            pipeline_stats_resets,
         });
     }
 }
@@ -7533,6 +8007,12 @@ trait GpuBackend: Send {
 
     fn create_query_set(&mut self, id: u64, desc: &GpuQuerySetDescriptor) -> Result<(), String>;
     fn destroy_query_set(&mut self, id: u64);
+    fn create_pipeline_statistics_query(
+        &mut self,
+        id: u64,
+        desc: &PipelineStatisticsQueryDescriptor,
+    ) -> Result<(), String>;
+    fn destroy_pipeline_statistics_query(&mut self, id: u64);
     fn timestamp_period_ns(&mut self) -> Result<f64, String>;
 
     fn create_sampler(&mut self, id: u64, desc: &GpuSamplerDescriptor) -> Result<(), String>;
@@ -7712,6 +8192,7 @@ mod software {
         textures: HashMap<u64, SwTexture>,
         samplers: HashMap<u64, GpuSamplerDescriptor>,
         query_sets: HashMap<u64, SwQuerySet>,
+        pipeline_stats_queries: HashMap<u64, Vec<GpuPipelineStatistics>>,
         compute_pipelines: HashMap<u64, SwComputePipeline>,
         render_pipelines: HashMap<u64, SwRenderPipeline>,
         clock_origin: Option<std::time::Instant>,
@@ -8490,6 +8971,22 @@ mod software {
             self.query_sets.remove(&id);
         }
 
+        fn create_pipeline_statistics_query(
+            &mut self,
+            id: u64,
+            desc: &PipelineStatisticsQueryDescriptor,
+        ) -> Result<(), String> {
+            self.pipeline_stats_queries.insert(
+                id,
+                vec![GpuPipelineStatistics::default(); desc.count as usize],
+            );
+            Ok(())
+        }
+
+        fn destroy_pipeline_statistics_query(&mut self, id: u64) {
+            self.pipeline_stats_queries.remove(&id);
+        }
+
         fn timestamp_period_ns(&mut self) -> Result<f64, String> {
             Ok(1.0)
         }
@@ -8669,14 +9166,22 @@ mod software {
                         pipeline,
                         bind_groups: bound,
                         workgroups,
+                        pipeline_stats_query,
                     } => {
-                        self.submit_compute(*pipeline, bound, *workgroups, bind_groups)?;
+                        self.submit_compute(
+                            *pipeline,
+                            bound,
+                            *workgroups,
+                            bind_groups,
+                            *pipeline_stats_query,
+                        )?;
                     }
                     GpuCommand::ComputeDispatchIndirect {
                         pipeline,
                         bind_groups: bound,
                         indirect_buffer,
                         indirect_offset,
+                        pipeline_stats_query,
                     } => {
                         let workgroups =
                             self.read_indirect_u32::<3>(*indirect_buffer, *indirect_offset)?;
@@ -8687,20 +9192,33 @@ mod software {
                             ));
                         }
                         if workgroups[0] > 0 && workgroups[1] > 0 && workgroups[2] > 0 {
-                            self.submit_compute(*pipeline, bound, workgroups, bind_groups)?;
+                            self.submit_compute(
+                                *pipeline,
+                                bound,
+                                workgroups,
+                                bind_groups,
+                                *pipeline_stats_query,
+                            )?;
+                        } else if let Some((pq, idx)) = *pipeline_stats_query {
+                            self.validate_pipeline_stats_slot(pq, idx)?;
                         }
+                    }
+                    GpuCommand::ResetPipelineStatisticsQuery { query, query_index } => {
+                        self.submit_reset_pipeline_statistics_query(*query, *query_index)?;
                     }
                     GpuCommand::RenderPass {
                         color_attachments,
                         depth_stencil,
                         ops,
                         occlusion_resets,
+                        pipeline_stats_resets,
                     } => {
                         self.submit_render_pass(
                             color_attachments,
                             *depth_stencil,
                             ops,
                             occlusion_resets,
+                            pipeline_stats_resets,
                             bind_groups,
                         )?;
                     }
@@ -8789,6 +9307,21 @@ mod software {
                     } => {
                         self.submit_resolve_query_set(
                             *query_set,
+                            *first_query,
+                            *query_count,
+                            *destination,
+                            *destination_offset,
+                        )?;
+                    }
+                    GpuCommand::ResolvePipelineStatisticsQuery {
+                        query,
+                        first_query,
+                        query_count,
+                        destination,
+                        destination_offset,
+                    } => {
+                        self.submit_resolve_pipeline_statistics_query(
+                            *query,
                             *first_query,
                             *query_count,
                             *destination,
@@ -8905,7 +9438,11 @@ mod software {
             bound: &[(u32, GpuBindGroup)],
             workgroups: [u32; 3],
             bind_groups: &HashMap<u64, Vec<GpuBindGroupEntry>>,
+            pipeline_stats_query: Option<(PipelineStatisticsQuery, u32)>,
         ) -> Result<(), String> {
+            if let Some((pq, idx)) = pipeline_stats_query {
+                self.validate_pipeline_stats_slot(pq, idx)?;
+            }
             let kernel = self
                 .compute_pipelines
                 .get(&pipeline.id())
@@ -9215,6 +9752,12 @@ mod software {
                         tex.level0_mut().copy_from_slice(level0);
                     }
                 }
+            }
+            if let Some((pq, idx)) = pipeline_stats_query
+                && let Some(slots) = self.pipeline_stats_queries.get_mut(&pq.id())
+                && let Some(slot) = slots.get_mut(idx as usize)
+            {
+                slot.cs_invocations = slot.cs_invocations.saturating_add(total_invocations);
             }
             Ok(())
         }
@@ -9708,6 +10251,189 @@ mod software {
             self.write_buffer(destination.id(), destination_offset, &bytes)
         }
 
+        fn validate_pipeline_stats_slot(
+            &self,
+            query: PipelineStatisticsQuery,
+            query_index: u32,
+        ) -> Result<(), String> {
+            let slots = self
+                .pipeline_stats_queries
+                .get(&query.id())
+                .ok_or_else(|| format!("unknown pipeline statistics query {}", query.id()))?;
+            if (query_index as usize) >= slots.len() {
+                return Err(format!(
+                    "pipeline statistics query index {query_index} exceeds count {}",
+                    slots.len()
+                ));
+            }
+            Ok(())
+        }
+
+        #[cfg_attr(debug_assertions, inline(never))]
+        fn submit_reset_pipeline_statistics_query(
+            &mut self,
+            query: PipelineStatisticsQuery,
+            query_index: u32,
+        ) -> Result<(), String> {
+            let slots = self
+                .pipeline_stats_queries
+                .get_mut(&query.id())
+                .ok_or_else(|| format!("unknown pipeline statistics query {}", query.id()))?;
+            let count = slots.len();
+            let slot = slots.get_mut(query_index as usize).ok_or_else(|| {
+                format!("pipeline statistics query index {query_index} exceeds count {count}")
+            })?;
+            *slot = GpuPipelineStatistics::default();
+            Ok(())
+        }
+
+        #[cfg_attr(debug_assertions, inline(never))]
+        fn submit_resolve_pipeline_statistics_query(
+            &mut self,
+            query: PipelineStatisticsQuery,
+            first_query: u32,
+            query_count: u32,
+            destination: GpuBuffer,
+            destination_offset: u64,
+        ) -> Result<(), String> {
+            if !destination.usage().contains(GpuBufferUsage::COPY_DST) {
+                return Err(
+                    "resolve_pipeline_statistics_query destination missing COPY_DST".to_string(),
+                );
+            }
+            if !destination_offset.is_multiple_of(8) {
+                return Err(format!(
+                    "resolve_pipeline_statistics_query destination_offset {destination_offset} must be 8-byte aligned"
+                ));
+            }
+            let end_query = first_query
+                .checked_add(query_count)
+                .ok_or_else(|| "resolve_pipeline_statistics_query range overflow".to_string())?;
+            let bytes: Vec<u8> = {
+                let slots = self
+                    .pipeline_stats_queries
+                    .get(&query.id())
+                    .ok_or_else(|| format!("unknown pipeline statistics query {}", query.id()))?;
+                if (end_query as usize) > slots.len() {
+                    return Err(format!(
+                        "resolve_pipeline_statistics_query range {first_query}..{end_query} exceeds count {}",
+                        slots.len()
+                    ));
+                }
+                let mut out = Vec::with_capacity(
+                    query_count as usize * GpuPipelineStatistics::BYTE_SIZE as usize,
+                );
+                for stat in &slots[first_query as usize..end_query as usize] {
+                    out.extend_from_slice(&stat.to_bytes());
+                }
+                out
+            };
+            if bytes.is_empty() {
+                return Ok(());
+            }
+            self.write_buffer(destination.id(), destination_offset, &bytes)
+        }
+
+        #[cfg_attr(debug_assertions, inline(never))]
+        fn expand_render_draw(&self, draw: RenderDrawKind) -> Result<Vec<RenderDrawKind>, String> {
+            match draw {
+                RenderDrawKind::MultiIndirect {
+                    buffer,
+                    offset,
+                    count_buffer,
+                    max_count,
+                    stride,
+                } => {
+                    let buf_len = self
+                        .buffers
+                        .get(&buffer.id())
+                        .ok_or_else(|| format!("unknown indirect buffer {}", buffer.id()))?
+                        .data
+                        .len() as u64;
+                    let eff_stride = validate_multi_indirect_layout(
+                        buffer,
+                        buf_len,
+                        offset,
+                        GpuDrawIndirectArgs::BYTE_SIZE,
+                        max_count,
+                        stride,
+                    )?;
+                    let actual_count = if let Some((cb, coff)) = count_buffer {
+                        let raw = u32::from_le_bytes(self.read_indirect_bytes::<4>(cb, coff)?);
+                        raw.min(max_count)
+                    } else {
+                        max_count
+                    };
+                    let mut out = Vec::with_capacity(actual_count as usize);
+                    for i in 0..actual_count {
+                        out.push(RenderDrawKind::Indirect {
+                            buffer,
+                            offset: offset + u64::from(i) * eff_stride,
+                        });
+                    }
+                    Ok(out)
+                }
+                RenderDrawKind::MultiIndexedIndirect {
+                    buffer,
+                    offset,
+                    count_buffer,
+                    max_count,
+                    stride,
+                } => {
+                    let buf_len = self
+                        .buffers
+                        .get(&buffer.id())
+                        .ok_or_else(|| format!("unknown indirect buffer {}", buffer.id()))?
+                        .data
+                        .len() as u64;
+                    let eff_stride = validate_multi_indirect_layout(
+                        buffer,
+                        buf_len,
+                        offset,
+                        GpuDrawIndexedIndirectArgs::BYTE_SIZE,
+                        max_count,
+                        stride,
+                    )?;
+                    let actual_count = if let Some((cb, coff)) = count_buffer {
+                        let raw = u32::from_le_bytes(self.read_indirect_bytes::<4>(cb, coff)?);
+                        raw.min(max_count)
+                    } else {
+                        max_count
+                    };
+                    let mut out = Vec::with_capacity(actual_count as usize);
+                    for i in 0..actual_count {
+                        out.push(RenderDrawKind::IndexedIndirect {
+                            buffer,
+                            offset: offset + u64::from(i) * eff_stride,
+                        });
+                    }
+                    Ok(out)
+                }
+                other => Ok(vec![other]),
+            }
+        }
+
+        fn fullscreen_draw_counts(&self, draw: RenderDrawKind) -> Result<(u64, u64), String> {
+            match draw {
+                RenderDrawKind::NonIndexed { vertex_count, .. } => {
+                    Ok((u64::from(vertex_count.max(3)), 1))
+                }
+                RenderDrawKind::Indexed { index_count, .. } => Ok((u64::from(index_count), 1)),
+                RenderDrawKind::Indirect { buffer, offset } => {
+                    let [vc, ic, _, _] = self.read_indirect_u32::<4>(buffer, offset)?;
+                    Ok((u64::from(vc), u64::from(ic)))
+                }
+                RenderDrawKind::IndexedIndirect { buffer, offset } => {
+                    let [idc, ic, _, _, _] = self.read_indirect_u32::<5>(buffer, offset)?;
+                    Ok((u64::from(idc), u64::from(ic)))
+                }
+                RenderDrawKind::MultiIndirect { .. }
+                | RenderDrawKind::MultiIndexedIndirect { .. } => {
+                    Err("multi-draw must be expanded before execution".to_string())
+                }
+            }
+        }
+
         #[cfg_attr(debug_assertions, inline(never))]
         fn submit_render_pass(
             &mut self,
@@ -9715,6 +10441,7 @@ mod software {
             depth_stencil: Option<GpuRenderPassDepthStencilExAttachment>,
             ops: &[RenderDrawOp],
             occlusion_resets: &[(GpuQuerySet, u32)],
+            pipeline_stats_resets: &[(PipelineStatisticsQuery, u32)],
             bind_groups: &HashMap<u64, Vec<GpuBindGroupEntry>>,
         ) -> Result<(), String> {
             if color_attachments.is_empty() || color_attachments.len() > 4 {
@@ -9739,6 +10466,9 @@ mod software {
                     .get_mut(idx as usize)
                     .ok_or_else(|| format!("occlusion query index {idx} exceeds count {count}"))?;
                 *slot = 0;
+            }
+            for &(pq, idx) in pipeline_stats_resets {
+                self.submit_reset_pipeline_statistics_query(pq, idx)?;
             }
             let mut color_ids: Vec<u64> = Vec::with_capacity(color_attachments.len());
             let mut targets: Vec<SwTexture> = Vec::with_capacity(color_attachments.len());
@@ -9982,12 +10712,14 @@ mod software {
                 }
             }
             let mut occlusion_deltas: Vec<(u64, u32, u64)> = Vec::new();
+            let mut pipeline_stats_deltas: Vec<(u64, u32, GpuPipelineStatistics)> = Vec::new();
             let res = self.execute_render_ops(
                 &mut targets,
                 depth_slot.as_mut().map(|(_, t)| t),
                 ops,
                 bind_groups,
                 &mut occlusion_deltas,
+                &mut pipeline_stats_deltas,
             );
             if res.is_ok() {
                 for (qs_id, idx, samples) in occlusion_deltas {
@@ -9995,6 +10727,13 @@ mod software {
                         && let Some(slot) = set.values.get_mut(idx as usize)
                     {
                         *slot = slot.saturating_add(samples);
+                    }
+                }
+                for (pq_id, idx, stats) in pipeline_stats_deltas {
+                    if let Some(slots) = self.pipeline_stats_queries.get_mut(&pq_id)
+                        && let Some(slot) = slots.get_mut(idx as usize)
+                    {
+                        *slot = slot.saturating_add(stats);
                     }
                 }
                 // resolve msaa color before applying color or depth store discard
@@ -10042,9 +10781,13 @@ mod software {
             ops: &[RenderDrawOp],
             bind_groups: &HashMap<u64, Vec<GpuBindGroupEntry>>,
             occlusion_deltas: &mut Vec<(u64, u32, u64)>,
+            pipeline_stats_deltas: &mut Vec<(u64, u32, GpuPipelineStatistics)>,
         ) -> Result<(), String> {
             let (tw, th, tsc) = (targets[0].width, targets[0].height, targets[0].sample_count);
             for op in ops {
+                if let Some((pq, idx)) = op.pipeline_stats_query {
+                    self.validate_pipeline_stats_slot(pq, idx)?;
+                }
                 let pipe = self
                     .render_pipelines
                     .get(&op.pipeline.id())
@@ -10095,175 +10838,265 @@ mod software {
                 ];
                 let [vx, vy, vw, vh] = viewport;
                 let [min_x, min_y, max_x, max_y] = bounds;
+                let expanded_draws = self.expand_render_draw(op.draw)?;
                 let mut passed = 0u64;
-                match &pipe.kind {
-                    SwRenderKind::Solid {
-                        colors,
-                        uniform_binding,
-                        pos_param,
-                        frag_bindings,
-                        frag_stmts,
-                    } => {
-                        let skip = match op.draw {
-                            RenderDrawKind::Indirect { buffer, offset } => {
-                                let [vc, ic, _, _] = self.read_indirect_u32::<4>(buffer, offset)?;
-                                vc == 0 || ic == 0
-                            }
-                            RenderDrawKind::IndexedIndirect { buffer, offset } => {
-                                let [idc, ic, _, _, _] =
-                                    self.read_indirect_u32::<5>(buffer, offset)?;
-                                idc == 0 || ic == 0
-                            }
-                            _ => false,
-                        };
-                        if skip {
-                            continue;
-                        }
-                        let resolved: Vec<[f32; 4]> = if let Some((grp, bind)) = uniform_binding {
-                            vec![self.read_uniform_vec4(
-                                &op.bind_groups,
-                                bind_groups,
-                                *grp,
-                                *bind,
-                            )?]
-                        } else {
-                            colors.clone()
-                        };
-                        passed = self.draw_solid_with_atomics(
-                            targets,
-                            depth_tex.as_deref_mut(),
-                            op,
-                            &pipe,
-                            &resolved,
-                            pos_param.as_deref(),
+                let mut op_stats = GpuPipelineStatistics::default();
+                for sub_draw in expanded_draws {
+                    let mut sub_op = op.clone();
+                    sub_op.draw = sub_draw;
+                    match &pipe.kind {
+                        SwRenderKind::Solid {
+                            colors,
+                            uniform_binding,
+                            pos_param,
                             frag_bindings,
                             frag_stmts,
-                            bind_groups,
-                            viewport,
-                            bounds,
-                        )?;
-                    }
-                    SwRenderKind::Gradient {
-                        top_left,
-                        bottom_right,
-                    } => {
-                        let skip = match op.draw {
-                            RenderDrawKind::Indirect { buffer, offset } => {
-                                let [vc, ic, _, _] = self.read_indirect_u32::<4>(buffer, offset)?;
-                                vc == 0 || ic == 0
+                        } => {
+                            let (verts, inst) = self.fullscreen_draw_counts(sub_draw)?;
+                            if verts == 0 || inst == 0 {
+                                continue;
                             }
-                            RenderDrawKind::IndexedIndirect { buffer, offset } => {
-                                let [idc, ic, _, _, _] =
-                                    self.read_indirect_u32::<5>(buffer, offset)?;
-                                idc == 0 || ic == 0
-                            }
-                            _ => false,
-                        };
-                        if skip {
-                            continue;
-                        }
-                        let x0 = (vx.max(0.0).floor() as u32).max(min_x).min(max_x);
-                        let y0 = (vy.max(0.0).floor() as u32).max(min_y).min(max_y);
-                        let x1 = ((vx + vw).ceil().max(0.0) as u32).min(max_x);
-                        let y1 = ((vy + vh).ceil().max(0.0) as u32).min(max_y);
-                        for y in y0..y1 {
-                            let v = if vh > 0.0 {
-                                ((y as f32 + 0.5 - vy) / vh).clamp(0.0, 1.0)
+                            let resolved: Vec<[f32; 4]> = if let Some((grp, bind)) = uniform_binding
+                            {
+                                vec![self.read_uniform_vec4(
+                                    &sub_op.bind_groups,
+                                    bind_groups,
+                                    *grp,
+                                    *bind,
+                                )?]
                             } else {
-                                0.0
+                                colors.clone()
                             };
-                            for x in x0..x1 {
-                                let u = if vw > 0.0 {
-                                    ((x as f32 + 0.5 - vx) / vw).clamp(0.0, 1.0)
-                                } else {
-                                    0.0
-                                };
-                                let t = 0.5 * (u + v);
-                                let c = [
-                                    top_left[0] + (bottom_right[0] - top_left[0]) * t,
-                                    top_left[1] + (bottom_right[1] - top_left[1]) * t,
-                                    top_left[2] + (bottom_right[2] - top_left[2]) * t,
-                                    top_left[3] + (bottom_right[3] - top_left[3]) * t,
-                                ];
-                                for s in 0..tsc {
-                                    if test_and_write_depth_stencil_sample(
-                                        depth_tex.as_deref_mut(),
-                                        pipe.depth_stencil,
-                                        op.stencil_reference,
-                                        true,
-                                        x,
-                                        y,
-                                        s,
-                                        0.0,
-                                    ) {
-                                        write_mrt_sample(targets, &pipe.targets, x, y, s, &[c]);
-                                        passed += 1;
+                            let prims = (verts / 3).saturating_mul(inst);
+                            let ia_verts = verts.saturating_mul(inst);
+                            let mut draw_ps = 0u64;
+                            for _ in 0..inst.min(65_536) {
+                                let (p, ps) = self.draw_solid_with_atomics(
+                                    targets,
+                                    depth_tex.as_deref_mut(),
+                                    &sub_op,
+                                    &pipe,
+                                    &resolved,
+                                    pos_param.as_deref(),
+                                    frag_bindings,
+                                    frag_stmts,
+                                    bind_groups,
+                                    viewport,
+                                    bounds,
+                                )?;
+                                passed = passed.saturating_add(p);
+                                draw_ps = draw_ps.saturating_add(ps);
+                            }
+                            op_stats = op_stats.saturating_add(GpuPipelineStatistics {
+                                ia_vertices: ia_verts,
+                                ia_primitives: prims,
+                                vs_invocations: ia_verts,
+                                clipper_invocations: prims,
+                                clipper_primitives: prims,
+                                ps_invocations: draw_ps,
+                                cs_invocations: 0,
+                            });
+                        }
+                        SwRenderKind::Gradient {
+                            top_left,
+                            bottom_right,
+                        } => {
+                            let (verts, inst) = self.fullscreen_draw_counts(sub_draw)?;
+                            if verts == 0 || inst == 0 {
+                                continue;
+                            }
+                            let x0 = (vx.max(0.0).floor() as u32).max(min_x).min(max_x);
+                            let y0 = (vy.max(0.0).floor() as u32).max(min_y).min(max_y);
+                            let x1 = ((vx + vw).ceil().max(0.0) as u32).min(max_x);
+                            let y1 = ((vy + vh).ceil().max(0.0) as u32).min(max_y);
+                            let mut draw_ps = 0u64;
+                            for _ in 0..inst.min(65_536) {
+                                for qy in (y0 & !1..y1).step_by(2) {
+                                    for qx in (x0 & !1..x1).step_by(2) {
+                                        let mut quad_active = false;
+                                        for dy in 0..2 {
+                                            let y = qy + dy;
+                                            if y < y0 || y >= y1 {
+                                                continue;
+                                            }
+                                            let v = if vh > 0.0 {
+                                                ((y as f32 + 0.5 - vy) / vh).clamp(0.0, 1.0)
+                                            } else {
+                                                0.0
+                                            };
+                                            for dx in 0..2 {
+                                                let x = qx + dx;
+                                                if x < x0 || x >= x1 {
+                                                    continue;
+                                                }
+                                                let u = if vw > 0.0 {
+                                                    ((x as f32 + 0.5 - vx) / vw).clamp(0.0, 1.0)
+                                                } else {
+                                                    0.0
+                                                };
+                                                let t = 0.5 * (u + v);
+                                                let c = [
+                                                    top_left[0]
+                                                        + (bottom_right[0] - top_left[0]) * t,
+                                                    top_left[1]
+                                                        + (bottom_right[1] - top_left[1]) * t,
+                                                    top_left[2]
+                                                        + (bottom_right[2] - top_left[2]) * t,
+                                                    top_left[3]
+                                                        + (bottom_right[3] - top_left[3]) * t,
+                                                ];
+                                                for s in 0..tsc {
+                                                    if test_and_write_depth_stencil_sample(
+                                                        depth_tex.as_deref_mut(),
+                                                        pipe.depth_stencil,
+                                                        sub_op.stencil_reference,
+                                                        true,
+                                                        x,
+                                                        y,
+                                                        s,
+                                                        0.0,
+                                                    ) {
+                                                        write_mrt_sample(
+                                                            targets,
+                                                            &pipe.targets,
+                                                            x,
+                                                            y,
+                                                            s,
+                                                            &[c],
+                                                        );
+                                                        passed += 1;
+                                                        quad_active = true;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if quad_active {
+                                            draw_ps += 4;
+                                        }
                                     }
                                 }
                             }
+                            let prims = (verts / 3).saturating_mul(inst);
+                            let ia_verts = verts.saturating_mul(inst);
+                            op_stats = op_stats.saturating_add(GpuPipelineStatistics {
+                                ia_vertices: ia_verts,
+                                ia_primitives: prims,
+                                vs_invocations: ia_verts,
+                                clipper_invocations: prims,
+                                clipper_primitives: prims,
+                                ps_invocations: draw_ps,
+                                cs_invocations: 0,
+                            });
                         }
-                    }
-                    SwRenderKind::VertexColoredTriangles => {
-                        passed = self.draw_vertex_triangles(
-                            targets,
-                            depth_tex.as_deref_mut(),
-                            op,
-                            &pipe,
-                            viewport,
-                            bounds,
-                            false,
-                        )?;
-                    }
-                    SwRenderKind::VertexColoredTriangles3d => {
-                        passed = self.draw_vertex_triangles(
-                            targets,
-                            depth_tex.as_deref_mut(),
-                            op,
-                            &pipe,
-                            viewport,
-                            bounds,
-                            true,
-                        )?;
-                    }
-                    SwRenderKind::TexturedQuad {
-                        uv_scale,
-                        uv_offset,
-                    } => {
-                        passed = self.draw_textured_quad(
-                            targets,
-                            depth_tex.as_deref_mut(),
-                            op,
-                            &pipe,
-                            bind_groups,
-                            viewport,
-                            bounds,
-                            *uv_scale,
-                            *uv_offset,
-                        )?;
-                    }
-                    SwRenderKind::SampleSubresource {
-                        array_layer,
-                        depth_coord,
-                        mip_level,
-                        expected_dim,
-                    } => {
-                        passed = self.draw_sampled_subresource(
-                            targets,
-                            depth_tex.as_deref_mut(),
-                            op,
-                            &pipe,
-                            bind_groups,
-                            viewport,
-                            bounds,
-                            *array_layer,
-                            *depth_coord,
-                            *mip_level,
-                            *expected_dim,
-                        )?;
+                        SwRenderKind::VertexColoredTriangles => {
+                            let (p, st) = self.draw_vertex_triangles(
+                                targets,
+                                depth_tex.as_deref_mut(),
+                                &sub_op,
+                                &pipe,
+                                viewport,
+                                bounds,
+                                false,
+                            )?;
+                            passed = passed.saturating_add(p);
+                            op_stats = op_stats.saturating_add(st);
+                        }
+                        SwRenderKind::VertexColoredTriangles3d => {
+                            let (p, st) = self.draw_vertex_triangles(
+                                targets,
+                                depth_tex.as_deref_mut(),
+                                &sub_op,
+                                &pipe,
+                                viewport,
+                                bounds,
+                                true,
+                            )?;
+                            passed = passed.saturating_add(p);
+                            op_stats = op_stats.saturating_add(st);
+                        }
+                        SwRenderKind::TexturedQuad {
+                            uv_scale,
+                            uv_offset,
+                        } => {
+                            let (verts, inst) = self.fullscreen_draw_counts(sub_draw)?;
+                            if verts == 0 || inst == 0 {
+                                continue;
+                            }
+                            let mut draw_ps = 0u64;
+                            for _ in 0..inst.min(65_536) {
+                                let (p, ps) = self.draw_textured_quad(
+                                    targets,
+                                    depth_tex.as_deref_mut(),
+                                    &sub_op,
+                                    &pipe,
+                                    bind_groups,
+                                    viewport,
+                                    bounds,
+                                    *uv_scale,
+                                    *uv_offset,
+                                )?;
+                                passed = passed.saturating_add(p);
+                                draw_ps = draw_ps.saturating_add(ps);
+                            }
+                            let prims = (verts / 3).saturating_mul(inst);
+                            let ia_verts = verts.saturating_mul(inst);
+                            op_stats = op_stats.saturating_add(GpuPipelineStatistics {
+                                ia_vertices: ia_verts,
+                                ia_primitives: prims,
+                                vs_invocations: ia_verts,
+                                clipper_invocations: prims,
+                                clipper_primitives: prims,
+                                ps_invocations: draw_ps,
+                                cs_invocations: 0,
+                            });
+                        }
+                        SwRenderKind::SampleSubresource {
+                            array_layer,
+                            depth_coord,
+                            mip_level,
+                            expected_dim,
+                        } => {
+                            let (verts, inst) = self.fullscreen_draw_counts(sub_draw)?;
+                            if verts == 0 || inst == 0 {
+                                continue;
+                            }
+                            let mut draw_ps = 0u64;
+                            for _ in 0..inst.min(65_536) {
+                                let (p, ps) = self.draw_sampled_subresource(
+                                    targets,
+                                    depth_tex.as_deref_mut(),
+                                    &sub_op,
+                                    &pipe,
+                                    bind_groups,
+                                    viewport,
+                                    bounds,
+                                    *array_layer,
+                                    *depth_coord,
+                                    *mip_level,
+                                    *expected_dim,
+                                )?;
+                                passed = passed.saturating_add(p);
+                                draw_ps = draw_ps.saturating_add(ps);
+                            }
+                            let prims = (verts / 3).saturating_mul(inst);
+                            let ia_verts = verts.saturating_mul(inst);
+                            op_stats = op_stats.saturating_add(GpuPipelineStatistics {
+                                ia_vertices: ia_verts,
+                                ia_primitives: prims,
+                                vs_invocations: ia_verts,
+                                clipper_invocations: prims,
+                                clipper_primitives: prims,
+                                ps_invocations: draw_ps,
+                                cs_invocations: 0,
+                            });
+                        }
                     }
                 }
                 if let Some((qs, idx)) = op.occlusion_query {
                     occlusion_deltas.push((qs.id(), idx, passed));
+                }
+                if let Some((pq, idx)) = op.pipeline_stats_query {
+                    pipeline_stats_deltas.push((pq.id(), idx, op_stats));
                 }
             }
             Ok(())
@@ -10284,7 +11117,7 @@ mod software {
             bind_groups: &HashMap<u64, Vec<GpuBindGroupEntry>>,
             viewport: [f32; 4],
             bounds: [u32; 4],
-        ) -> Result<u64, String> {
+        ) -> Result<(u64, u64), String> {
             let tsc = targets[0].sample_count;
             let [vx, vy, vw, vh] = viewport;
             let [min_x, min_y, max_x, max_y] = bounds;
@@ -10361,6 +11194,7 @@ mod software {
             let x1 = ((vx + vw).ceil().max(0.0) as u32).min(max_x);
             let y1 = ((vy + vh).ceil().max(0.0) as u32).min(max_y);
             let mut passed = 0u64;
+            let mut ps_invocations = 0u64;
             {
                 let mut frag_map: HashMap<String, wgsl::BoundBufferSlice<'_>> = HashMap::new();
                 for (name, _, _, _, kind, slice) in &mut frag_slices {
@@ -10372,33 +11206,52 @@ mod software {
                         },
                     );
                 }
-                for y in y0..y1 {
-                    for x in x0..x1 {
-                        let mut pixel_passed = false;
-                        for s in 0..tsc {
-                            if test_and_write_depth_stencil_sample(
-                                depth_tex.as_deref_mut(),
-                                pipe.depth_stencil,
-                                op.stencil_reference,
-                                true,
-                                x,
-                                y,
-                                s,
-                                0.0,
-                            ) {
-                                write_mrt_sample(targets, &pipe.targets, x, y, s, resolved);
-                                passed += 1;
-                                pixel_passed = true;
+                for qy in (y0 & !1..y1).step_by(2) {
+                    for qx in (x0 & !1..x1).step_by(2) {
+                        let mut quad_active = false;
+                        for dy in 0..2 {
+                            let y = qy + dy;
+                            if y < y0 || y >= y1 {
+                                continue;
+                            }
+                            for dx in 0..2 {
+                                let x = qx + dx;
+                                if x < x0 || x >= x1 {
+                                    continue;
+                                }
+                                let mut pixel_passed = false;
+                                for s in 0..tsc {
+                                    if test_and_write_depth_stencil_sample(
+                                        depth_tex.as_deref_mut(),
+                                        pipe.depth_stencil,
+                                        op.stencil_reference,
+                                        true,
+                                        x,
+                                        y,
+                                        s,
+                                        0.0,
+                                    ) {
+                                        write_mrt_sample(targets, &pipe.targets, x, y, s, resolved);
+                                        passed += 1;
+                                        pixel_passed = true;
+                                    }
+                                }
+                                if pixel_passed {
+                                    quad_active = true;
+                                }
+                                if pixel_passed && !frag_stmts.is_empty() {
+                                    wgsl::eval_fragment_stmts(
+                                        pos_param,
+                                        [x as f32 + 0.5, y as f32 + 0.5, 0.0, 1.0],
+                                        frag_bindings,
+                                        frag_stmts,
+                                        &mut frag_map,
+                                    )?;
+                                }
                             }
                         }
-                        if pixel_passed && !frag_stmts.is_empty() {
-                            wgsl::eval_fragment_stmts(
-                                pos_param,
-                                [x as f32 + 0.5, y as f32 + 0.5, 0.0, 1.0],
-                                frag_bindings,
-                                frag_stmts,
-                                &mut frag_map,
-                            )?;
+                        if quad_active {
+                            ps_invocations += 4;
                         }
                     }
                 }
@@ -10408,7 +11261,7 @@ mod software {
                     buf.data[start..end].copy_from_slice(&data);
                 }
             }
-            Ok(passed)
+            Ok((passed, ps_invocations))
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -10422,7 +11275,7 @@ mod software {
             viewport: [f32; 4],
             bounds: [u32; 4],
             is_3d: bool,
-        ) -> Result<u64, String> {
+        ) -> Result<(u64, GpuPipelineStatistics), String> {
             let Some((vb, vb_offset)) = op.vertex_buffer else {
                 return Err("vertex colored draw requires a bound vertex buffer".to_string());
             };
@@ -10439,7 +11292,7 @@ mod software {
             let [vx, vy, vw, vh] = viewport;
             let [min_x, min_y, max_x, max_y] = bounds;
 
-            let (resolved_draw, instance_count) = match op.draw {
+            let (resolved_draw, instance_count, ia_verts_per_inst) = match op.draw {
                 RenderDrawKind::NonIndexed {
                     vertex_count,
                     first_vertex,
@@ -10449,6 +11302,7 @@ mod software {
                         first_vertex,
                     },
                     1u32,
+                    vertex_count,
                 ),
                 RenderDrawKind::Indexed {
                     index_count,
@@ -10461,6 +11315,7 @@ mod software {
                         base_vertex,
                     },
                     1u32,
+                    index_count,
                 ),
                 RenderDrawKind::Indirect { buffer, offset } => {
                     let [vertex_count, instance_count, first_vertex, _] =
@@ -10471,6 +11326,7 @@ mod software {
                             first_vertex,
                         },
                         instance_count,
+                        vertex_count,
                     )
                 }
                 RenderDrawKind::IndexedIndirect { buffer, offset } => {
@@ -10483,11 +11339,16 @@ mod software {
                             base_vertex: base_vertex_u32 as i32,
                         },
                         instance_count,
+                        index_count,
                     )
                 }
+                RenderDrawKind::MultiIndirect { .. }
+                | RenderDrawKind::MultiIndexedIndirect { .. } => {
+                    return Err("multi-draw must be expanded before execution".to_string());
+                }
             };
-            if instance_count == 0 {
-                return Ok(0);
+            if instance_count == 0 || ia_verts_per_inst == 0 {
+                return Ok((0, GpuPipelineStatistics::default()));
             }
 
             let indices: Option<(Vec<u32>, i32)> = match resolved_draw {
@@ -10570,8 +11431,28 @@ mod software {
                 &[(0.0, 0.0)]
             };
 
+            let eff_instances = instance_count.min(65_536);
+            let vs_per_inst = match &indices {
+                Some((list, _)) => {
+                    let mut unique = list.clone();
+                    unique.sort_unstable();
+                    unique.dedup();
+                    unique.len() as u64
+                }
+                None => u64::from(ia_verts_per_inst),
+            };
+            let mut stats = GpuPipelineStatistics {
+                ia_vertices: u64::from(ia_verts_per_inst).saturating_mul(u64::from(eff_instances)),
+                ia_primitives: u64::from(ia_verts_per_inst / 3)
+                    .saturating_mul(u64::from(eff_instances)),
+                vs_invocations: vs_per_inst.saturating_mul(u64::from(eff_instances)),
+                clipper_invocations: 0,
+                clipper_primitives: 0,
+                ps_invocations: 0,
+                cs_invocations: 0,
+            };
             let mut passed = 0u64;
-            for _ in 0..instance_count.min(65_536) {
+            for _ in 0..eff_instances {
                 for tri in 0..tri_count {
                     let v_indices = match (&indices, resolved_draw) {
                         (Some((list, base_v)), _) => {
@@ -10608,6 +11489,7 @@ mod software {
                     ) else {
                         continue;
                     };
+                    stats.clipper_invocations = stats.clipper_invocations.saturating_add(1);
                     let edge = |a: [f32; 3], b: [f32; 3], p: [f32; 2]| -> f32 {
                         (p[0] - a[0]) * (b[1] - a[1]) - (p[1] - a[1]) * (b[0] - a[0])
                     };
@@ -10615,6 +11497,22 @@ mod software {
                     if area.abs() < 1e-6 {
                         continue;
                     }
+                    let tri_min_x = p0[0].min(p1[0]).min(p2[0]);
+                    let tri_max_x = p0[0].max(p1[0]).max(p2[0]);
+                    let tri_min_y = p0[1].min(p1[1]).min(p2[1]);
+                    let tri_max_y = p0[1].max(p1[1]).max(p2[1]);
+                    let tri_min_z = p0[2].min(p1[2]).min(p2[2]);
+                    let tri_max_z = p0[2].max(p1[2]).max(p2[2]);
+                    if tri_max_x < vx
+                        || tri_min_x > vx + vw
+                        || tri_max_y < vy
+                        || tri_min_y > vy + vh
+                        || tri_max_z < 0.0
+                        || tri_min_z > 1.0
+                    {
+                        continue;
+                    }
+                    stats.clipper_primitives = stats.clipper_primitives.saturating_add(1);
                     // d3d11 default FrontCounterClockwise=false treats screen-space cw (area < 0) as front
                     let is_front_facing = area < 0.0;
                     let inv = 1.0 / area;
@@ -10636,64 +11534,78 @@ mod software {
                             is_top_left(p1, p0),
                         )
                     };
-                    let x0 = (p0[0].min(p1[0]).min(p2[0]).floor().max(0.0) as u32)
-                        .max(min_x)
-                        .min(max_x);
-                    let y0 = (p0[1].min(p1[1]).min(p2[1]).floor().max(0.0) as u32)
-                        .max(min_y)
-                        .min(max_y);
-                    let x1 = (p0[0].max(p1[0]).max(p2[0]).ceil().max(0.0) as u32).min(max_x);
-                    let y1 = (p0[1].max(p1[1]).max(p2[1]).ceil().max(0.0) as u32).min(max_y);
-                    for y in y0..y1 {
-                        for x in x0..x1 {
-                            for (s_idx, &(ox, oy)) in sample_offsets.iter().enumerate() {
-                                let p = [x as f32 + 0.5 + ox, y as f32 + 0.5 + oy];
-                                let w0 = edge(p1, p2, p) * inv;
-                                let w1 = edge(p2, p0, p) * inv;
-                                let w2 = edge(p0, p1, p) * inv;
-                                let in0 = w0 > 0.0 || (w0 == 0.0 && tl0);
-                                let in1 = w1 > 0.0 || (w1 == 0.0 && tl1);
-                                let in2 = w2 > 0.0 || (w2 == 0.0 && tl2);
-                                if in0 && in1 && in2 {
-                                    let raw_z = w0 * p0[2] + w1 * p1[2] + w2 * p2[2];
-                                    if !(0.0..=1.0).contains(&raw_z) {
-                                        continue;
-                                    }
-                                    let z = (raw_z + tri_bias).clamp(0.0, 1.0);
-                                    if !test_and_write_depth_stencil_sample(
-                                        depth_tex.as_deref_mut(),
-                                        pipe.depth_stencil,
-                                        op.stencil_reference,
-                                        is_front_facing,
-                                        x,
-                                        y,
-                                        s_idx as u32,
-                                        z,
-                                    ) {
-                                        continue;
-                                    }
-                                    let color = [
-                                        w0 * c0[0] + w1 * c1[0] + w2 * c2[0],
-                                        w0 * c0[1] + w1 * c1[1] + w2 * c2[1],
-                                        w0 * c0[2] + w1 * c1[2] + w2 * c2[2],
-                                        w0 * c0[3] + w1 * c1[3] + w2 * c2[3],
-                                    ];
-                                    write_mrt_sample(
-                                        targets,
-                                        &pipe.targets,
-                                        x,
-                                        y,
-                                        s_idx as u32,
-                                        &[color],
-                                    );
-                                    passed += 1;
+                    let x0 = (tri_min_x.floor().max(0.0) as u32).max(min_x).min(max_x);
+                    let y0 = (tri_min_y.floor().max(0.0) as u32).max(min_y).min(max_y);
+                    let x1 = (tri_max_x.ceil().max(0.0) as u32).min(max_x);
+                    let y1 = (tri_max_y.ceil().max(0.0) as u32).min(max_y);
+                    for qy in (y0 & !1..y1).step_by(2) {
+                        for qx in (x0 & !1..x1).step_by(2) {
+                            let mut quad_active = false;
+                            for dy in 0..2 {
+                                let y = qy + dy;
+                                if y < y0 || y >= y1 {
+                                    continue;
                                 }
+                                for dx in 0..2 {
+                                    let x = qx + dx;
+                                    if x < x0 || x >= x1 {
+                                        continue;
+                                    }
+                                    for (s_idx, &(ox, oy)) in sample_offsets.iter().enumerate() {
+                                        let p = [x as f32 + 0.5 + ox, y as f32 + 0.5 + oy];
+                                        let w0 = edge(p1, p2, p) * inv;
+                                        let w1 = edge(p2, p0, p) * inv;
+                                        let w2 = edge(p0, p1, p) * inv;
+                                        let in0 = w0 > 0.0 || (w0 == 0.0 && tl0);
+                                        let in1 = w1 > 0.0 || (w1 == 0.0 && tl1);
+                                        let in2 = w2 > 0.0 || (w2 == 0.0 && tl2);
+                                        if in0 && in1 && in2 {
+                                            let raw_z = w0 * p0[2] + w1 * p1[2] + w2 * p2[2];
+                                            if !(0.0..=1.0).contains(&raw_z) {
+                                                continue;
+                                            }
+                                            // count rasterized 2x2 quads before depth reject to match d3d11 warp ps invocations
+                                            quad_active = true;
+                                            let z = (raw_z + tri_bias).clamp(0.0, 1.0);
+                                            if !test_and_write_depth_stencil_sample(
+                                                depth_tex.as_deref_mut(),
+                                                pipe.depth_stencil,
+                                                op.stencil_reference,
+                                                is_front_facing,
+                                                x,
+                                                y,
+                                                s_idx as u32,
+                                                z,
+                                            ) {
+                                                continue;
+                                            }
+                                            let color = [
+                                                w0 * c0[0] + w1 * c1[0] + w2 * c2[0],
+                                                w0 * c0[1] + w1 * c1[1] + w2 * c2[1],
+                                                w0 * c0[2] + w1 * c1[2] + w2 * c2[2],
+                                                w0 * c0[3] + w1 * c1[3] + w2 * c2[3],
+                                            ];
+                                            write_mrt_sample(
+                                                targets,
+                                                &pipe.targets,
+                                                x,
+                                                y,
+                                                s_idx as u32,
+                                                &[color],
+                                            );
+                                            passed += 1;
+                                        }
+                                    }
+                                }
+                            }
+                            if quad_active {
+                                stats.ps_invocations = stats.ps_invocations.saturating_add(4);
                             }
                         }
                     }
                 }
             }
-            Ok(passed)
+            Ok((passed, stats))
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -10709,22 +11621,8 @@ mod software {
             bounds: [u32; 4],
             uv_scale: [f32; 2],
             uv_offset: [f32; 2],
-        ) -> Result<u64, String> {
+        ) -> Result<(u64, u64), String> {
             let tsc = targets[0].sample_count;
-            let skip = match op.draw {
-                RenderDrawKind::Indirect { buffer, offset } => {
-                    let [vc, ic, _, _] = self.read_indirect_u32::<4>(buffer, offset)?;
-                    vc == 0 || ic == 0
-                }
-                RenderDrawKind::IndexedIndirect { buffer, offset } => {
-                    let [idc, ic, _, _, _] = self.read_indirect_u32::<5>(buffer, offset)?;
-                    idc == 0 || ic == 0
-                }
-                _ => false,
-            };
-            if skip {
-                return Ok(0);
-            }
             let group_id = op
                 .bind_groups
                 .iter()
@@ -10763,39 +11661,57 @@ mod software {
             let x1 = ((vx + vw).ceil().max(0.0) as u32).min(max_x);
             let y1 = ((vy + vh).ceil().max(0.0) as u32).min(max_y);
             let mut passed = 0u64;
-            for y in y0..y1 {
-                let raw_v = if vh > 0.0 {
-                    (y as f32 + 0.5 - vy) / vh
-                } else {
-                    0.0
-                };
-                let v = raw_v * uv_scale[1] + uv_offset[1];
-                for x in x0..x1 {
-                    let raw_u = if vw > 0.0 {
-                        (x as f32 + 0.5 - vx) / vw
-                    } else {
-                        0.0
-                    };
-                    let u = raw_u * uv_scale[0] + uv_offset[0];
-                    let c = sample_texture(src_tex, sampler, u, v);
-                    for s in 0..tsc {
-                        if test_and_write_depth_stencil_sample(
-                            depth_tex.as_deref_mut(),
-                            pipe.depth_stencil,
-                            op.stencil_reference,
-                            true,
-                            x,
-                            y,
-                            s,
-                            0.0,
-                        ) {
-                            write_mrt_sample(targets, &pipe.targets, x, y, s, &[c]);
-                            passed += 1;
+            let mut ps_invocations = 0u64;
+            for qy in (y0 & !1..y1).step_by(2) {
+                for qx in (x0 & !1..x1).step_by(2) {
+                    let mut quad_active = false;
+                    for dy in 0..2 {
+                        let y = qy + dy;
+                        if y < y0 || y >= y1 {
+                            continue;
                         }
+                        let raw_v = if vh > 0.0 {
+                            (y as f32 + 0.5 - vy) / vh
+                        } else {
+                            0.0
+                        };
+                        let v = raw_v * uv_scale[1] + uv_offset[1];
+                        for dx in 0..2 {
+                            let x = qx + dx;
+                            if x < x0 || x >= x1 {
+                                continue;
+                            }
+                            let raw_u = if vw > 0.0 {
+                                (x as f32 + 0.5 - vx) / vw
+                            } else {
+                                0.0
+                            };
+                            let u = raw_u * uv_scale[0] + uv_offset[0];
+                            let c = sample_texture(src_tex, sampler, u, v);
+                            for s in 0..tsc {
+                                if test_and_write_depth_stencil_sample(
+                                    depth_tex.as_deref_mut(),
+                                    pipe.depth_stencil,
+                                    op.stencil_reference,
+                                    true,
+                                    x,
+                                    y,
+                                    s,
+                                    0.0,
+                                ) {
+                                    write_mrt_sample(targets, &pipe.targets, x, y, s, &[c]);
+                                    passed += 1;
+                                    quad_active = true;
+                                }
+                            }
+                        }
+                    }
+                    if quad_active {
+                        ps_invocations += 4;
                     }
                 }
             }
-            Ok(passed)
+            Ok((passed, ps_invocations))
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -10813,7 +11729,7 @@ mod software {
             depth_coord: f32,
             mip_level: f32,
             expected_dim: GpuTextureViewDimension,
-        ) -> Result<u64, String> {
+        ) -> Result<(u64, u64), String> {
             let tsc = targets[0].sample_count;
             let group_id = op
                 .bind_groups
@@ -10860,41 +11776,66 @@ mod software {
             let x1 = ((vx + vw).ceil().max(0.0) as u32).min(max_x);
             let y1 = ((vy + vh).ceil().max(0.0) as u32).min(max_y);
             let mut passed = 0u64;
-            for y in y0..y1 {
-                let v = if vh > 0.0 {
-                    (y as f32 + 0.5 - vy) / vh
-                } else {
-                    0.0
-                };
-                for x in x0..x1 {
-                    let u = if vw > 0.0 {
-                        (x as f32 + 0.5 - vx) / vw
-                    } else {
-                        0.0
-                    };
-                    let c = if expected_dim == GpuTextureViewDimension::D3 {
-                        sample_texture_3d(src_tex, mip_u32, sampler, u, v, depth_coord)
-                    } else {
-                        sample_texture_subresource(src_tex, mip_u32, array_layer, sampler, u, v)
-                    };
-                    for s in 0..tsc {
-                        if test_and_write_depth_stencil_sample(
-                            depth_tex.as_deref_mut(),
-                            pipe.depth_stencil,
-                            op.stencil_reference,
-                            true,
-                            x,
-                            y,
-                            s,
-                            0.0,
-                        ) {
-                            write_mrt_sample(targets, &pipe.targets, x, y, s, &[c]);
-                            passed += 1;
+            let mut ps_invocations = 0u64;
+            for qy in (y0 & !1..y1).step_by(2) {
+                for qx in (x0 & !1..x1).step_by(2) {
+                    let mut quad_active = false;
+                    for dy in 0..2 {
+                        let y = qy + dy;
+                        if y < y0 || y >= y1 {
+                            continue;
                         }
+                        let v = if vh > 0.0 {
+                            (y as f32 + 0.5 - vy) / vh
+                        } else {
+                            0.0
+                        };
+                        for dx in 0..2 {
+                            let x = qx + dx;
+                            if x < x0 || x >= x1 {
+                                continue;
+                            }
+                            let u = if vw > 0.0 {
+                                (x as f32 + 0.5 - vx) / vw
+                            } else {
+                                0.0
+                            };
+                            let c = if expected_dim == GpuTextureViewDimension::D3 {
+                                sample_texture_3d(src_tex, mip_u32, sampler, u, v, depth_coord)
+                            } else {
+                                sample_texture_subresource(
+                                    src_tex,
+                                    mip_u32,
+                                    array_layer,
+                                    sampler,
+                                    u,
+                                    v,
+                                )
+                            };
+                            for s in 0..tsc {
+                                if test_and_write_depth_stencil_sample(
+                                    depth_tex.as_deref_mut(),
+                                    pipe.depth_stencil,
+                                    op.stencil_reference,
+                                    true,
+                                    x,
+                                    y,
+                                    s,
+                                    0.0,
+                                ) {
+                                    write_mrt_sample(targets, &pipe.targets, x, y, s, &[c]);
+                                    passed += 1;
+                                    quad_active = true;
+                                }
+                            }
+                        }
+                    }
+                    if quad_active {
+                        ps_invocations += 4;
                     }
                 }
             }
-            Ok(passed)
+            Ok((passed, ps_invocations))
         }
 
         fn read_uniform_vec4(
@@ -10971,7 +11912,8 @@ mod d3d11 {
         D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT, D3D11_FILTER_MIN_MAG_MIP_POINT,
         D3D11_FILTER_MIN_POINT_MAG_LINEAR_MIP_POINT, D3D11_INPUT_ELEMENT_DESC,
         D3D11_INPUT_PER_VERTEX_DATA, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
-        D3D11_QUERY_DATA_TIMESTAMP_DISJOINT, D3D11_QUERY_DESC, D3D11_QUERY_OCCLUSION,
+        D3D11_QUERY_DATA_PIPELINE_STATISTICS, D3D11_QUERY_DATA_TIMESTAMP_DISJOINT,
+        D3D11_QUERY_DESC, D3D11_QUERY_OCCLUSION, D3D11_QUERY_PIPELINE_STATISTICS,
         D3D11_QUERY_TIMESTAMP, D3D11_QUERY_TIMESTAMP_DISJOINT, D3D11_RASTERIZER_DESC,
         D3D11_RENDER_TARGET_BLEND_DESC, D3D11_RENDER_TARGET_VIEW_DESC,
         D3D11_RENDER_TARGET_VIEW_DESC_0, D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS,
@@ -11320,6 +12262,11 @@ mod d3d11 {
         pending_timestamps: Vec<Option<(ID3D11Query, ID3D11Query, u64)>>,
     }
 
+    struct D3dPipelineStatsSet {
+        resolved: Vec<GpuPipelineStatistics>,
+        pending: Vec<Vec<ID3D11Query>>,
+    }
+
     struct D3dComputePipeline {
         shader: ID3D11ComputeShader,
         bindings: Vec<wgsl::BindingDecl>,
@@ -11352,6 +12299,7 @@ mod d3d11 {
         textures: HashMap<u64, D3dTexture>,
         samplers: HashMap<u64, ID3D11SamplerState>,
         query_sets: HashMap<u64, D3dQuerySet>,
+        pipeline_stats_queries: HashMap<u64, D3dPipelineStatsSet>,
         compute_pipelines: HashMap<u64, D3dComputePipeline>,
         render_pipelines: HashMap<u64, D3dRenderPipeline>,
         clock_origin: std::time::Instant,
@@ -11418,6 +12366,7 @@ mod d3d11 {
                 textures: HashMap::new(),
                 samplers: HashMap::new(),
                 query_sets: HashMap::new(),
+                pipeline_stats_queries: HashMap::new(),
                 compute_pipelines: HashMap::new(),
                 render_pipelines: HashMap::new(),
                 clock_origin: std::time::Instant::now(),
@@ -12730,6 +13679,26 @@ mod d3d11 {
             self.query_sets.remove(&id);
         }
 
+        fn create_pipeline_statistics_query(
+            &mut self,
+            id: u64,
+            desc: &PipelineStatisticsQueryDescriptor,
+        ) -> Result<(), String> {
+            let n = desc.count as usize;
+            self.pipeline_stats_queries.insert(
+                id,
+                D3dPipelineStatsSet {
+                    resolved: vec![GpuPipelineStatistics::default(); n],
+                    pending: vec![Vec::new(); n],
+                },
+            );
+            Ok(())
+        }
+
+        fn destroy_pipeline_statistics_query(&mut self, id: u64) {
+            self.pipeline_stats_queries.remove(&id);
+        }
+
         #[cfg_attr(debug_assertions, inline(never))]
         fn timestamp_period_ns(&mut self) -> Result<f64, String> {
             if let Some(period) = self.cached_timestamp_period_ns {
@@ -13330,12 +14299,14 @@ VSOut vs_main(VSIn i) {
                         pipeline,
                         bind_groups: bound,
                         workgroups,
+                        pipeline_stats_query,
                     } => {
                         self.submit_compute(
                             *pipeline,
                             bound,
                             ComputeDispatch::Direct(*workgroups),
                             bind_groups,
+                            *pipeline_stats_query,
                         )?;
                     }
                     GpuCommand::ComputeDispatchIndirect {
@@ -13343,25 +14314,32 @@ VSOut vs_main(VSIn i) {
                         bind_groups: bound,
                         indirect_buffer,
                         indirect_offset,
+                        pipeline_stats_query,
                     } => {
                         self.submit_compute(
                             *pipeline,
                             bound,
                             ComputeDispatch::Indirect(*indirect_buffer, *indirect_offset),
                             bind_groups,
+                            *pipeline_stats_query,
                         )?;
+                    }
+                    GpuCommand::ResetPipelineStatisticsQuery { query, query_index } => {
+                        self.submit_reset_pipeline_statistics_query(*query, *query_index)?;
                     }
                     GpuCommand::RenderPass {
                         color_attachments,
                         depth_stencil,
                         ops,
                         occlusion_resets,
+                        pipeline_stats_resets,
                     } => {
                         self.submit_render_pass(
                             color_attachments,
                             *depth_stencil,
                             ops,
                             occlusion_resets,
+                            pipeline_stats_resets,
                             bind_groups,
                         )?;
                     }
@@ -13521,6 +14499,21 @@ VSOut vs_main(VSIn i) {
                     } => {
                         self.submit_resolve_query_set(
                             *query_set,
+                            *first_query,
+                            *query_count,
+                            *destination,
+                            *destination_offset,
+                        )?;
+                    }
+                    GpuCommand::ResolvePipelineStatisticsQuery {
+                        query,
+                        first_query,
+                        query_count,
+                        destination,
+                        destination_offset,
+                    } => {
+                        self.submit_resolve_pipeline_statistics_query(
+                            *query,
                             *first_query,
                             *query_count,
                             *destination,
@@ -14249,6 +15242,155 @@ VSOut vs_main(VSIn i) {
             }
             self.write_buffer(destination.id(), destination_offset, &bytes)
         }
+
+        #[cfg_attr(debug_assertions, inline(never))]
+        fn submit_reset_pipeline_statistics_query(
+            &mut self,
+            query: PipelineStatisticsQuery,
+            query_index: u32,
+        ) -> Result<(), String> {
+            let set = self
+                .pipeline_stats_queries
+                .get_mut(&query.id())
+                .ok_or_else(|| format!("unknown pipeline statistics query {}", query.id()))?;
+            if (query_index as usize) >= set.resolved.len() {
+                return Err(format!(
+                    "pipeline statistics query index {query_index} exceeds count {}",
+                    set.resolved.len()
+                ));
+            }
+            set.resolved[query_index as usize] = GpuPipelineStatistics::default();
+            set.pending[query_index as usize].clear();
+            Ok(())
+        }
+
+        #[cfg_attr(debug_assertions, inline(never))]
+        fn submit_resolve_pipeline_statistics_query(
+            &mut self,
+            query: PipelineStatisticsQuery,
+            first_query: u32,
+            query_count: u32,
+            destination: GpuBuffer,
+            destination_offset: u64,
+        ) -> Result<(), String> {
+            if !destination.usage().contains(GpuBufferUsage::COPY_DST) {
+                return Err(
+                    "resolve_pipeline_statistics_query destination missing COPY_DST".to_string(),
+                );
+            }
+            if !destination_offset.is_multiple_of(8) {
+                return Err(format!(
+                    "resolve_pipeline_statistics_query destination_offset {destination_offset} must be 8-byte aligned"
+                ));
+            }
+            let end_query = first_query
+                .checked_add(query_count)
+                .ok_or_else(|| "resolve_pipeline_statistics_query range overflow".to_string())?;
+            let (pending_lists, mut values) = {
+                let set = self
+                    .pipeline_stats_queries
+                    .get_mut(&query.id())
+                    .ok_or_else(|| format!("unknown pipeline statistics query {}", query.id()))?;
+                if (end_query as usize) > set.resolved.len() {
+                    return Err(format!(
+                        "resolve_pipeline_statistics_query range {first_query}..{end_query} exceeds count {}",
+                        set.resolved.len()
+                    ));
+                }
+                let start = first_query as usize;
+                let end = end_query as usize;
+                let pending: Vec<Vec<ID3D11Query>> = (start..end)
+                    .map(|i| std::mem::take(&mut set.pending[i]))
+                    .collect();
+                (pending, set.resolved[start..end].to_vec())
+            };
+            if pending_lists.iter().any(|v| !v.is_empty()) {
+                // safety: flushes submitted queries so pipeline statistics readback completes promptly
+                unsafe {
+                    self.context.Flush();
+                }
+            }
+            for (slot_val, queries) in values.iter_mut().zip(pending_lists) {
+                for q in queries {
+                    let raw: D3D11_QUERY_DATA_PIPELINE_STATISTICS = self.poll_query_data(&q)?;
+                    let delta = GpuPipelineStatistics {
+                        ia_vertices: raw.IAVertices,
+                        ia_primitives: raw.IAPrimitives,
+                        vs_invocations: raw.VSInvocations,
+                        clipper_invocations: raw.CInvocations,
+                        clipper_primitives: raw.CPrimitives,
+                        ps_invocations: raw.PSInvocations,
+                        cs_invocations: raw.CSInvocations,
+                    };
+                    *slot_val = slot_val.saturating_add(delta);
+                }
+            }
+            if let Some(set) = self.pipeline_stats_queries.get_mut(&query.id()) {
+                set.resolved[first_query as usize..end_query as usize].copy_from_slice(&values);
+            }
+            if values.is_empty() {
+                return Ok(());
+            }
+            let mut bytes =
+                Vec::with_capacity(values.len() * GpuPipelineStatistics::BYTE_SIZE as usize);
+            for v in values {
+                bytes.extend_from_slice(&v.to_bytes());
+            }
+            self.write_buffer(destination.id(), destination_offset, &bytes)
+        }
+
+        fn resolve_multi_indirect(
+            &mut self,
+            buffer: GpuBuffer,
+            offset: u64,
+            elem_size: u64,
+            count_buffer: Option<(GpuBuffer, u64)>,
+            max_count: u32,
+            stride: u64,
+        ) -> Result<(ID3D11Buffer, u32, u32, u32), String> {
+            let (ind_res, buf_len) = {
+                let buf = self
+                    .buffers
+                    .get(&buffer.id())
+                    .ok_or_else(|| format!("unknown indirect buffer {}", buffer.id()))?;
+                (buf.resource.clone(), buf.logical_size)
+            };
+            let eff_stride = validate_multi_indirect_layout(
+                buffer, buf_len, offset, elem_size, max_count, stride,
+            )?;
+            let actual_count = if let Some((cb, coff)) = count_buffer {
+                if !cb.usage().contains(GpuBufferUsage::INDIRECT) {
+                    return Err("indirect count buffer missing INDIRECT usage".to_string());
+                }
+                if !coff.is_multiple_of(4) {
+                    return Err(format!(
+                        "indirect count offset {coff} must be 4-byte aligned"
+                    ));
+                }
+                let cb_len = self
+                    .buffers
+                    .get(&cb.id())
+                    .ok_or_else(|| format!("unknown indirect count buffer {}", cb.id()))?
+                    .logical_size;
+                let end = coff
+                    .checked_add(4)
+                    .filter(|&e| e <= cb_len)
+                    .ok_or_else(|| {
+                        format!("indirect count range {coff}..+4 exceeds buffer size {cb_len}")
+                    })?;
+                let _ = end;
+                let bytes = self.read_buffer_unchecked(cb.id(), coff, 4)?;
+                u32::from_le_bytes(bytes.try_into().unwrap()).min(max_count)
+            } else {
+                max_count
+            };
+            let offset_u32 = u32::try_from(offset)
+                .map_err(|_| "multi-draw indirect offset overflows u32".to_string())?;
+            let stride_u32 = u32::try_from(eff_stride)
+                .map_err(|_| "multi-draw indirect stride overflows u32".to_string())?;
+            Ok((ind_res, offset_u32, stride_u32, actual_count))
+        }
+
         fn resolve_indirect_buffer(
             &self,
             buffer: GpuBuffer,
@@ -14286,7 +15428,27 @@ VSOut vs_main(VSIn i) {
             bound: &[(u32, GpuBindGroup)],
             dispatch: ComputeDispatch,
             bind_groups: &HashMap<u64, Vec<GpuBindGroupEntry>>,
+            pipeline_stats_query: Option<(PipelineStatisticsQuery, u32)>,
         ) -> Result<(), String> {
+            let stats_query = if let Some((pq, idx)) = pipeline_stats_query {
+                let set = self
+                    .pipeline_stats_queries
+                    .get(&pq.id())
+                    .ok_or_else(|| format!("unknown pipeline statistics query {}", pq.id()))?;
+                if (idx as usize) >= set.resolved.len() {
+                    return Err(format!(
+                        "pipeline statistics query index {idx} exceeds count {}",
+                        set.resolved.len()
+                    ));
+                }
+                Some((
+                    pq.id(),
+                    idx,
+                    self.create_d3d_query(D3D11_QUERY_PIPELINE_STATISTICS)?,
+                ))
+            } else {
+                None
+            };
             let indirect = match dispatch {
                 ComputeDispatch::Direct(_) => None,
                 ComputeDispatch::Indirect(buf, offset) => Some(self.resolve_indirect_buffer(
@@ -14646,6 +15808,9 @@ VSOut vs_main(VSIn i) {
                     self.context
                         .CSSetSamplers(*slot, Some(std::slice::from_ref(samp)));
                 }
+                if let Some((_, _, q)) = &stats_query {
+                    self.context.Begin(q);
+                }
                 match (dispatch, &indirect) {
                     (ComputeDispatch::Direct(wg), _) => {
                         self.context.Dispatch(wg[0], wg[1], wg[2]);
@@ -14655,8 +15820,16 @@ VSOut vs_main(VSIn i) {
                     }
                     _ => {}
                 }
+                if let Some((_, _, q)) = &stats_query {
+                    self.context.End(q);
+                }
             }
             self.unbind_compute();
+            if let Some((pq_id, idx, q)) = stats_query
+                && let Some(set) = self.pipeline_stats_queries.get_mut(&pq_id)
+            {
+                set.pending[idx as usize].push(q);
+            }
             Ok(())
         }
 
@@ -14732,6 +15905,7 @@ VSOut vs_main(VSIn i) {
             depth_stencil: Option<GpuRenderPassDepthStencilExAttachment>,
             ops: &[RenderDrawOp],
             occlusion_resets: &[(GpuQuerySet, u32)],
+            pipeline_stats_resets: &[(PipelineStatisticsQuery, u32)],
             bind_groups: &HashMap<u64, Vec<GpuBindGroupEntry>>,
         ) -> Result<(), String> {
             if color_attachments.is_empty() || color_attachments.len() > 4 {
@@ -14758,6 +15932,9 @@ VSOut vs_main(VSIn i) {
                 }
                 set.resolved[idx as usize] = 0;
                 set.pending_occlusion[idx as usize].clear();
+            }
+            for &(pq, idx) in pipeline_stats_resets {
+                self.submit_reset_pipeline_statistics_query(pq, idx)?;
             }
             let mut used_ids: Vec<u64> = Vec::with_capacity(color_attachments.len() * 2 + 1);
             let mut rtvs: Vec<Option<ID3D11RenderTargetView>> =
@@ -15045,7 +16222,9 @@ VSOut vs_main(VSIn i) {
                     };
                     let ib_binding = if matches!(
                         op.draw,
-                        RenderDrawKind::Indexed { .. } | RenderDrawKind::IndexedIndirect { .. }
+                        RenderDrawKind::Indexed { .. }
+                            | RenderDrawKind::IndexedIndirect { .. }
+                            | RenderDrawKind::MultiIndexedIndirect { .. }
                     ) {
                         let Some((ib_handle, fmt, ib_offset)) = op.index_buffer else {
                             return Err("draw_indexed requires a bound index buffer".to_string());
@@ -15082,19 +16261,49 @@ VSOut vs_main(VSIn i) {
                     };
                     let indirect_binding = match op.draw {
                         RenderDrawKind::Indirect { buffer, offset } => {
-                            Some(self.resolve_indirect_buffer(
+                            let (res, off) = self.resolve_indirect_buffer(
                                 buffer,
                                 offset,
                                 GpuDrawIndirectArgs::BYTE_SIZE,
-                            )?)
+                            )?;
+                            Some((res, off, 0u32, 1u32))
                         }
                         RenderDrawKind::IndexedIndirect { buffer, offset } => {
-                            Some(self.resolve_indirect_buffer(
+                            let (res, off) = self.resolve_indirect_buffer(
                                 buffer,
                                 offset,
                                 GpuDrawIndexedIndirectArgs::BYTE_SIZE,
-                            )?)
+                            )?;
+                            Some((res, off, 0u32, 1u32))
                         }
+                        RenderDrawKind::MultiIndirect {
+                            buffer,
+                            offset,
+                            count_buffer,
+                            max_count,
+                            stride,
+                        } => Some(self.resolve_multi_indirect(
+                            buffer,
+                            offset,
+                            GpuDrawIndirectArgs::BYTE_SIZE,
+                            count_buffer,
+                            max_count,
+                            stride,
+                        )?),
+                        RenderDrawKind::MultiIndexedIndirect {
+                            buffer,
+                            offset,
+                            count_buffer,
+                            max_count,
+                            stride,
+                        } => Some(self.resolve_multi_indirect(
+                            buffer,
+                            offset,
+                            GpuDrawIndexedIndirectArgs::BYTE_SIZE,
+                            count_buffer,
+                            max_count,
+                            stride,
+                        )?),
                         _ => None,
                     };
                     let ps_cb = if let Some((grp, bind)) = uniform_binding {
@@ -15191,6 +16400,24 @@ VSOut vs_main(VSIn i) {
                     } else {
                         None
                     };
+                    let stats_query = if let Some((pq, idx)) = op.pipeline_stats_query {
+                        let set = self.pipeline_stats_queries.get(&pq.id()).ok_or_else(|| {
+                            format!("unknown pipeline statistics query {}", pq.id())
+                        })?;
+                        if (idx as usize) >= set.resolved.len() {
+                            return Err(format!(
+                                "pipeline statistics query index {idx} exceeds count {}",
+                                set.resolved.len()
+                            ));
+                        }
+                        Some((
+                            pq.id(),
+                            idx,
+                            self.create_d3d_query(D3D11_QUERY_PIPELINE_STATISTICS)?,
+                        ))
+                    } else {
+                        None
+                    };
 
                     let mut ps_uavs: Vec<Option<ID3D11UnorderedAccessView>> = Vec::new();
                     for &(grp, bind) in &ps_uav_bindings {
@@ -15275,6 +16502,9 @@ VSOut vs_main(VSIn i) {
                         if let Some((_, _, q)) = &occ_query {
                             self.context.Begin(q);
                         }
+                        if let Some((_, _, q)) = &stats_query {
+                            self.context.Begin(q);
+                        }
                         match op.draw {
                             RenderDrawKind::NonIndexed {
                                 vertex_count,
@@ -15295,16 +16525,31 @@ VSOut vs_main(VSIn i) {
                                 self.context
                                     .DrawIndexed(index_count, first_index, base_vertex);
                             }
-                            RenderDrawKind::Indirect { .. } => {
-                                if let Some((ind_buf, offset)) = &indirect_binding {
-                                    self.context.DrawInstancedIndirect(ind_buf, *offset);
+                            RenderDrawKind::Indirect { .. }
+                            | RenderDrawKind::MultiIndirect { .. } => {
+                                if let Some((ind_buf, offset, stride, count)) = &indirect_binding {
+                                    for i in 0..*count {
+                                        self.context.DrawInstancedIndirect(
+                                            ind_buf,
+                                            offset.saturating_add(i.saturating_mul(*stride)),
+                                        );
+                                    }
                                 }
                             }
-                            RenderDrawKind::IndexedIndirect { .. } => {
-                                if let Some((ind_buf, offset)) = &indirect_binding {
-                                    self.context.DrawIndexedInstancedIndirect(ind_buf, *offset);
+                            RenderDrawKind::IndexedIndirect { .. }
+                            | RenderDrawKind::MultiIndexedIndirect { .. } => {
+                                if let Some((ind_buf, offset, stride, count)) = &indirect_binding {
+                                    for i in 0..*count {
+                                        self.context.DrawIndexedInstancedIndirect(
+                                            ind_buf,
+                                            offset.saturating_add(i.saturating_mul(*stride)),
+                                        );
+                                    }
                                 }
                             }
+                        }
+                        if let Some((_, _, q)) = &stats_query {
+                            self.context.End(q);
                         }
                         if let Some((_, _, q)) = &occ_query {
                             self.context.End(q);
@@ -15314,6 +16559,11 @@ VSOut vs_main(VSIn i) {
                         && let Some(set) = self.query_sets.get_mut(&qs_id)
                     {
                         set.pending_occlusion[idx as usize].push(q);
+                    }
+                    if let Some((pq_id, idx, q)) = stats_query
+                        && let Some(set) = self.pipeline_stats_queries.get_mut(&pq_id)
+                    {
+                        set.pending[idx as usize].push(q);
                     }
                 }
                 Ok(())
@@ -16239,6 +17489,55 @@ impl GpuDevice {
         self.lock().backend.destroy_query_set(query_set.id());
     }
 
+    pub fn create_pipeline_statistics_query(
+        &self,
+        desc: &PipelineStatisticsQueryDescriptor,
+    ) -> Result<PipelineStatisticsQuery, String> {
+        const MAX_QUERY_COUNT: u32 = 4096;
+        if desc.count == 0 || desc.count > MAX_QUERY_COUNT {
+            return Err(format!(
+                "pipeline statistics query count {} outside 1..={MAX_QUERY_COUNT}",
+                desc.count
+            ));
+        }
+        let mut state = self.lock();
+        let id = state.alloc_id();
+        state.backend.create_pipeline_statistics_query(id, desc)?;
+        Ok(PipelineStatisticsQuery {
+            id,
+            count: desc.count,
+        })
+    }
+
+    pub fn destroy_pipeline_statistics_query(&self, query: PipelineStatisticsQuery) {
+        self.lock()
+            .backend
+            .destroy_pipeline_statistics_query(query.id());
+    }
+
+    pub fn read_pipeline_statistics(
+        &self,
+        buffer: GpuBuffer,
+        offset: u64,
+        count: u32,
+    ) -> Result<Vec<GpuPipelineStatistics>, String> {
+        let byte_len = u64::from(count)
+            .checked_mul(GpuPipelineStatistics::BYTE_SIZE)
+            .ok_or_else(|| "read_pipeline_statistics size overflow".to_string())?;
+        if byte_len == 0 {
+            return Ok(Vec::new());
+        }
+        let raw = self.read_buffer(buffer, offset, byte_len)?;
+        let stride = GpuPipelineStatistics::BYTE_SIZE as usize;
+        let mut out = Vec::with_capacity(count as usize);
+        for chunk in raw.chunks_exact(stride) {
+            let stats = GpuPipelineStatistics::from_bytes(chunk)
+                .ok_or_else(|| "truncated pipeline statistics record".to_string())?;
+            out.push(stats);
+        }
+        Ok(out)
+    }
+
     // imports a decoded video frame as a gpu texture, using shared-handle gpu copy on windows when possible
     #[cfg_attr(debug_assertions, inline(never))]
     pub fn import_external_texture(
@@ -16778,6 +18077,29 @@ fn validate_no_mapped_buffers(
                                     "render pass indirect buffer",
                                 )?;
                             }
+                            RenderDrawKind::MultiIndirect {
+                                buffer,
+                                count_buffer,
+                                ..
+                            }
+                            | RenderDrawKind::MultiIndexedIndirect {
+                                buffer,
+                                count_buffer,
+                                ..
+                            } => {
+                                ensure_buffer_unmapped(
+                                    maps,
+                                    buffer.id(),
+                                    "render pass multi-draw indirect buffer",
+                                )?;
+                                if let Some((cb, _)) = count_buffer {
+                                    ensure_buffer_unmapped(
+                                        maps,
+                                        cb.id(),
+                                        "render pass multi-draw indirect count buffer",
+                                    )?;
+                                }
+                            }
                             _ => {}
                         }
                     }
@@ -16797,7 +18119,16 @@ fn validate_no_mapped_buffers(
                 GpuCommand::ResolveQuerySet { destination, .. } => {
                     ensure_buffer_unmapped(maps, destination.id(), "resolve_query_set")?;
                 }
-                GpuCommand::CopyTextureToTexture { .. } | GpuCommand::WriteTimestamp { .. } => {}
+                GpuCommand::ResolvePipelineStatisticsQuery { destination, .. } => {
+                    ensure_buffer_unmapped(
+                        maps,
+                        destination.id(),
+                        "resolve_pipeline_statistics_query",
+                    )?;
+                }
+                GpuCommand::CopyTextureToTexture { .. }
+                | GpuCommand::WriteTimestamp { .. }
+                | GpuCommand::ResetPipelineStatisticsQuery { .. } => {}
             }
         }
     }
@@ -23474,6 +24805,707 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 GpuTextureFormat::Depth32Float,
             );
             assert_eq!(sw_d32, warp_d32, "depth bias d32f sw vs warp");
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_pipeline_statistics_parity(
+        opts: GpuAdapterOptions,
+    ) -> (Vec<GpuPipelineStatistics>, Vec<u8>) {
+        let adapter = HostGpu::request_adapter(&opts).expect("gpu adapter");
+        let (device, queue) = adapter.request_device().expect("gpu device");
+
+        let stats_q = device
+            .create_pipeline_statistics_query(&PipelineStatisticsQueryDescriptor {
+                label: Some("w27-stats".into()),
+                count: 5,
+            })
+            .expect("create pipeline statistics query");
+        let stats_buf = device
+            .create_buffer(&GpuBufferDescriptor {
+                label: Some("stats-dst".into()),
+                size: 5 * GpuPipelineStatistics::BYTE_SIZE + 16,
+                usage: GpuBufferUsage::COPY_DST | GpuBufferUsage::COPY_SRC,
+                mapped_at_creation: false,
+            })
+            .expect("create stats dst buffer");
+
+        // compute shader with @workgroup_size(4, 2, 1) -> 8 invocations per workgroup
+        let cs_mod = device
+            .create_shader_module(GpuShaderSource::Wgsl(
+                "
+                @group(0) @binding(0) var<storage, read_write> out_buf: array<u32>;
+                @compute @workgroup_size(4, 2, 1)
+                fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+                    let idx: u32 = gid.y * 8u + gid.x;
+                    out_buf[idx] = idx + 1u;
+                }
+                "
+                .to_string(),
+            ))
+            .expect("compile compute shader");
+        let cs_pipe = device
+            .create_compute_pipeline(&GpuComputePipelineDescriptor {
+                label: Some("stats-cs".into()),
+                module: cs_mod,
+                entry_point: "main".into(),
+            })
+            .expect("create compute pipeline");
+        let cs_out = device
+            .create_buffer(&GpuBufferDescriptor {
+                label: Some("cs-out".into()),
+                size: 256,
+                usage: GpuBufferUsage::STORAGE | GpuBufferUsage::COPY_SRC,
+                mapped_at_creation: false,
+            })
+            .expect("create cs out");
+        let cs_bg = device
+            .create_bind_group(&GpuBindGroupDescriptor {
+                label: None,
+                entries: vec![GpuBindGroupEntry {
+                    binding: 0,
+                    resource: GpuBindingResource::Buffer {
+                        buffer: cs_out,
+                        offset: 0,
+                        size: None,
+                    },
+                }],
+            })
+            .expect("create cs bg");
+        let disp_ind = device
+            .create_buffer(&GpuBufferDescriptor {
+                label: Some("disp-ind".into()),
+                size: 32,
+                usage: GpuBufferUsage::INDIRECT | GpuBufferUsage::COPY_DST,
+                mapped_at_creation: false,
+            })
+            .expect("create disp indirect");
+        queue
+            .write_dispatch_indirect_args(
+                disp_ind,
+                0,
+                GpuDispatchIndirectArgs {
+                    workgroup_count_x: 1,
+                    workgroup_count_y: 2,
+                    workgroup_count_z: 1,
+                },
+            )
+            .expect("write disp indirect 0");
+        queue
+            .write_dispatch_indirect_args(
+                disp_ind,
+                16,
+                GpuDispatchIndirectArgs {
+                    workgroup_count_x: 0,
+                    workgroup_count_y: 2,
+                    workgroup_count_z: 1,
+                },
+            )
+            .expect("write disp indirect zero");
+
+        // 8x8 color + depth render target so axis-aligned quads fill exact 2x2 pixel blocks
+        let rt = device
+            .create_texture(&GpuTextureDescriptor {
+                label: Some("stats-rt".into()),
+                width: 8,
+                height: 8,
+                dimension: GpuTextureDimension::D2,
+                format: GpuTextureFormat::Rgba8Unorm,
+                usage: GpuTextureUsage::RENDER_ATTACHMENT | GpuTextureUsage::COPY_SRC,
+                sample_count: 1,
+            })
+            .expect("create rt");
+        let depth = device
+            .create_texture(&GpuTextureDescriptor {
+                label: Some("stats-depth".into()),
+                width: 8,
+                height: 8,
+                dimension: GpuTextureDimension::D2,
+                format: GpuTextureFormat::Depth32Float,
+                usage: GpuTextureUsage::RENDER_ATTACHMENT,
+                sample_count: 1,
+            })
+            .expect("create depth");
+        let tri_mod = device
+            .create_shader_module(GpuShaderSource::Render(
+                GpuRenderProgram::VertexColoredTriangles3d,
+            ))
+            .expect("create tri shader");
+        let tri_pipe = device
+            .create_render_pipeline(&GpuRenderPipelineDescriptor {
+                label: Some("stats-tri".into()),
+                module: tri_mod,
+                vertex_entry: "vs".into(),
+                fragment_entry: "fs".into(),
+                target_format: GpuTextureFormat::Rgba8Unorm,
+                topology: GpuPrimitiveTopology::TriangleList,
+                blend: GpuBlendState::Replace,
+                depth_stencil: Some(GpuDepthStencilState {
+                    format: GpuTextureFormat::Depth32Float,
+                    depth_write_enabled: true,
+                    depth_compare: GpuCompareFunction::Less,
+                }),
+                sample_count: 1,
+            })
+            .expect("create tri pipeline");
+
+        // 3 quads (18 distinct vertices, 6 triangles):
+        // q0 (verts 0..6): full 8x8 quad at z=0.4 (green) -> 2 tris, 64 px
+        // q1 (verts 6..12): full 8x8 quad at z=0.8 (red, occluded by q0 under Less) -> 2 tris, 0 ps
+        // q2 (verts 12..18): offscreen quad at x in [2.0, 3.0] -> 2 tris sent to clipper, 0 clipped prims
+        let mut vbytes = Vec::new();
+        let mut push_quad = |x0: f32, y0: f32, x1: f32, y1: f32, z: f32, c: [f32; 4]| {
+            let pts = [
+                [x0, y0, z],
+                [x1, y0, z],
+                [x1, y1, z],
+                [x0, y0, z],
+                [x1, y1, z],
+                [x0, y1, z],
+            ];
+            for p in pts {
+                for f in [p[0], p[1], p[2], c[0], c[1], c[2], c[3]] {
+                    vbytes.extend_from_slice(&f.to_le_bytes());
+                }
+            }
+        };
+        push_quad(-1.0, -1.0, 1.0, 1.0, 0.4, [0.0, 1.0, 0.0, 1.0]);
+        push_quad(-1.0, -1.0, 1.0, 1.0, 0.8, [1.0, 0.0, 0.0, 1.0]);
+        push_quad(2.0, 2.0, 3.0, 3.0, 0.2, [0.0, 0.0, 1.0, 1.0]);
+        let vb = device
+            .create_buffer(&GpuBufferDescriptor {
+                label: Some("stats-vb".into()),
+                size: vbytes.len() as u64,
+                usage: GpuBufferUsage::VERTEX | GpuBufferUsage::COPY_DST,
+                mapped_at_creation: false,
+            })
+            .expect("create vb");
+        queue.write_buffer(vb, 0, &vbytes).expect("write vb");
+
+        // indexed buffer referencing q0's 6 distinct vertices
+        let ib_words: [u16; 6] = [0, 1, 2, 3, 4, 5];
+        let mut ib_bytes = Vec::new();
+        for w in ib_words {
+            ib_bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        let ib = device
+            .create_buffer(&GpuBufferDescriptor {
+                label: Some("stats-ib".into()),
+                size: 16,
+                usage: GpuBufferUsage::INDEX | GpuBufferUsage::COPY_DST,
+                mapped_at_creation: false,
+            })
+            .expect("create ib");
+        queue.write_buffer(ib, 0, &ib_bytes).expect("write ib");
+
+        let mut enc = device.create_command_encoder();
+        {
+            let mut cp = enc.begin_compute_pass();
+            cp.set_pipeline(cs_pipe);
+            cp.set_bind_group(0, cs_bg);
+            // slot 0: direct (2,1,1) = 16 invocations + indirect (1,2,1) = 16 -> total 32
+            cp.begin_pipeline_statistics_query(stats_q, 0);
+            cp.dispatch_workgroups(2, 1, 1);
+            cp.dispatch_workgroups_indirect(disp_ind, 0);
+            cp.end_pipeline_statistics_query();
+            // slot 1: zero-workgroup indirect dispatch -> 0 invocations
+            cp.begin_pipeline_statistics_query(stats_q, 1);
+            cp.dispatch_workgroups_indirect(disp_ind, 16);
+            cp.end_pipeline_statistics_query();
+        }
+        {
+            let mut rp = enc.begin_render_pass_with_depth(
+                GpuRenderPassColorAttachment {
+                    texture: rt,
+                    resolve_target: None,
+                    load_op: GpuLoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
+                    store_op: GpuStoreOp::Store,
+                },
+                Some(GpuRenderPassDepthStencilAttachment {
+                    texture: depth,
+                    depth_load_op: GpuDepthLoadOp::Clear(1.0),
+                    depth_store_op: GpuStoreOp::Store,
+                }),
+            );
+            rp.set_pipeline(tri_pipe);
+            rp.set_vertex_buffer(vb, 0);
+            rp.set_index_buffer(ib, GpuIndexFormat::Uint16, 0);
+            // slot 2: visible full 8x8 indexed quad (6 verts, 2 prims, 64 ps)
+            rp.begin_pipeline_statistics_query(stats_q, 2);
+            rp.draw_indexed(6, 0, 0);
+            rp.end_pipeline_statistics_query();
+            // slot 3: depth-occluded quad behind z=0.4 (6 verts, 2 prims, 2 clipped, 0 ps)
+            rp.begin_pipeline_statistics_query(stats_q, 3);
+            rp.draw(6, 6);
+            rp.end_pipeline_statistics_query();
+            // slot 4: offscreen quad outside clip frustum (6 verts, 2 prims, 2 cinv, 0 cprim, 0 ps)
+            rp.begin_pipeline_statistics_query(stats_q, 4);
+            rp.draw(6, 12);
+            rp.end_pipeline_statistics_query();
+        }
+        enc.resolve_pipeline_statistics_query(stats_q, 0, 5, stats_buf, 8);
+        queue.submit(&[enc.finish()]).expect("submit stats pass");
+
+        let stats = device
+            .read_pipeline_statistics(stats_buf, 8, 5)
+            .expect("read pipeline statistics");
+        assert_eq!(stats[0].cs_invocations, 32, "compute slot 0");
+        assert_eq!(stats[0].ia_vertices, 0);
+        assert_eq!(stats[1], GpuPipelineStatistics::default(), "zero compute");
+        assert_eq!(stats[2].ia_vertices, 6, "visible ia_vertices");
+        assert_eq!(stats[2].ia_primitives, 2, "visible ia_primitives");
+        assert_eq!(stats[2].vs_invocations, 6, "visible vs_invocations");
+        assert_eq!(stats[2].clipper_invocations, 2, "visible cinv");
+        assert_eq!(stats[2].clipper_primitives, 2, "visible cprim");
+        assert_eq!(
+            stats[2].ps_invocations, 80,
+            "visible ps_invocations (2x2 quads per tri)"
+        );
+        assert_eq!(stats[3].ia_vertices, 6, "occluded ia_vertices");
+        assert_eq!(stats[3].clipper_primitives, 2, "occluded cprim");
+        assert_eq!(
+            stats[3].ps_invocations, 80,
+            "depth-occluded quad rasterizes 2x2 ps quads"
+        );
+        assert_eq!(stats[4].ia_vertices, 6, "offscreen ia_vertices");
+        assert_eq!(stats[4].clipper_invocations, 2, "offscreen cinv");
+        assert_eq!(stats[4].clipper_primitives, 0, "offscreen cprim");
+        assert_eq!(stats[4].ps_invocations, 0, "offscreen ps");
+
+        // validate slot reuse resets prior counters
+        let mut enc2 = device.create_command_encoder();
+        {
+            let mut cp = enc2.begin_compute_pass();
+            cp.set_pipeline(cs_pipe);
+            cp.set_bind_group(0, cs_bg);
+            cp.begin_pipeline_statistics_query(stats_q, 0);
+            cp.dispatch_workgroups(1, 1, 1);
+            cp.end_pipeline_statistics_query();
+        }
+        enc2.resolve_pipeline_statistics_query(stats_q, 0, 1, stats_buf, 0);
+        queue.submit(&[enc2.finish()]).expect("submit stats reuse");
+        let reused = device
+            .read_pipeline_statistics(stats_buf, 0, 1)
+            .expect("read reused stats");
+        assert_eq!(reused[0].cs_invocations, 8, "reset before reuse");
+
+        // reject out-of-bounds query index and unaligned resolve offset
+        let mut bad_enc = device.create_command_encoder();
+        bad_enc.resolve_pipeline_statistics_query(stats_q, 0, 1, stats_buf, 4);
+        assert!(queue.submit(&[bad_enc.finish()]).is_err());
+        let mut bad_enc2 = device.create_command_encoder();
+        bad_enc2.resolve_pipeline_statistics_query(stats_q, 4, 2, stats_buf, 0);
+        assert!(queue.submit(&[bad_enc2.finish()]).is_err());
+
+        device.destroy_pipeline_statistics_query(stats_q);
+        let px = device.read_texture(rt).expect("read stats rt");
+        (stats, px)
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_multi_draw_indirect_count_parity(
+        opts: GpuAdapterOptions,
+    ) -> (Vec<u8>, Vec<u8>, GpuPipelineStatistics, u64) {
+        let adapter = HostGpu::request_adapter(&opts).expect("gpu adapter");
+        let (device, queue) = adapter.request_device().expect("gpu device");
+
+        let rt1 = device
+            .create_texture(&GpuTextureDescriptor {
+                label: Some("mdi-rt1".into()),
+                width: 8,
+                height: 4,
+                dimension: GpuTextureDimension::D2,
+                format: GpuTextureFormat::Rgba8Unorm,
+                usage: GpuTextureUsage::RENDER_ATTACHMENT | GpuTextureUsage::COPY_SRC,
+                sample_count: 1,
+            })
+            .expect("create rt1");
+        let rt2 = device
+            .create_texture(&GpuTextureDescriptor {
+                label: Some("mdi-rt2".into()),
+                width: 8,
+                height: 4,
+                dimension: GpuTextureDimension::D2,
+                format: GpuTextureFormat::Rgba8Unorm,
+                usage: GpuTextureUsage::RENDER_ATTACHMENT | GpuTextureUsage::COPY_SRC,
+                sample_count: 1,
+            })
+            .expect("create rt2");
+        let tri_mod = device
+            .create_shader_module(GpuShaderSource::Render(
+                GpuRenderProgram::VertexColoredTriangles,
+            ))
+            .expect("create mdi shader");
+        let pipe = device
+            .create_render_pipeline(&GpuRenderPipelineDescriptor {
+                label: Some("mdi-tri".into()),
+                module: tri_mod,
+                vertex_entry: "vs".into(),
+                fragment_entry: "fs".into(),
+                target_format: GpuTextureFormat::Rgba8Unorm,
+                topology: GpuPrimitiveTopology::TriangleList,
+                blend: GpuBlendState::Replace,
+                depth_stencil: None,
+                sample_count: 1,
+            })
+            .expect("create mdi pipe");
+
+        // 4 vertical 2x4 strips across 8x4 target:
+        // strip 0 (x in [-1.0, -0.5]): red,   strip 1 ([-0.5, 0.0]): green
+        // strip 2 ([0.0, 0.5]):        blue,  strip 3 ([0.5, 1.0]):  yellow
+        let mut vbytes = Vec::new();
+        let strips = [
+            (-1.0f32, -0.5f32, [1.0f32, 0.0, 0.0, 1.0]),
+            (-0.5, 0.0, [0.0, 1.0, 0.0, 1.0]),
+            (0.0, 0.5, [0.0, 0.0, 1.0, 1.0]),
+            (0.5, 1.0, [1.0, 1.0, 0.0, 1.0]),
+        ];
+        for (x0, x1, c) in strips {
+            let pts = [
+                [x0, -1.0],
+                [x1, -1.0],
+                [x1, 1.0],
+                [x0, -1.0],
+                [x1, 1.0],
+                [x0, 1.0],
+            ];
+            for p in pts {
+                for f in [p[0], p[1], c[0], c[1], c[2], c[3]] {
+                    vbytes.extend_from_slice(&f.to_le_bytes());
+                }
+            }
+        }
+        let vb = device
+            .create_buffer(&GpuBufferDescriptor {
+                label: Some("mdi-vb".into()),
+                size: vbytes.len() as u64,
+                usage: GpuBufferUsage::VERTEX | GpuBufferUsage::COPY_DST,
+                mapped_at_creation: false,
+            })
+            .expect("create mdi vb");
+        queue.write_buffer(vb, 0, &vbytes).expect("write mdi vb");
+
+        // index buffer with 6 indices [0..6] so base_vertex selects each strip
+        let mut ib_bytes = Vec::new();
+        for w in 0u16..6u16 {
+            ib_bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        let ib = device
+            .create_buffer(&GpuBufferDescriptor {
+                label: Some("mdi-ib".into()),
+                size: 16,
+                usage: GpuBufferUsage::INDEX | GpuBufferUsage::COPY_DST,
+                mapped_at_creation: false,
+            })
+            .expect("create mdi ib");
+        queue.write_buffer(ib, 0, &ib_bytes).expect("write mdi ib");
+
+        // non-indexed multi-draw buffer with custom stride = 24 bytes (16B args + 8B padding)
+        let ind_buf = device
+            .create_buffer(&GpuBufferDescriptor {
+                label: Some("mdi-args".into()),
+                size: 128,
+                usage: GpuBufferUsage::INDIRECT | GpuBufferUsage::COPY_DST,
+                mapped_at_creation: false,
+            })
+            .expect("create mdi args");
+        for i in 0u32..4u32 {
+            queue
+                .write_draw_indirect_args(
+                    ind_buf,
+                    8 + u64::from(i) * 24,
+                    GpuDrawIndirectArgs {
+                        vertex_count: 6,
+                        instance_count: 1,
+                        first_vertex: i * 6,
+                        first_instance: 0,
+                    },
+                )
+                .expect("write mdi arg");
+        }
+
+        // indexed multi-draw buffer with custom stride = 28 bytes (20B args + 8B padding)
+        // includes base_vertex = -6 with first_index offset? no: index [0..6] + base_vertex = i*6
+        let idx_ind_buf = device
+            .create_buffer(&GpuBufferDescriptor {
+                label: Some("mdii-args".into()),
+                size: 128,
+                usage: GpuBufferUsage::INDIRECT | GpuBufferUsage::COPY_DST,
+                mapped_at_creation: false,
+            })
+            .expect("create mdii args");
+        for i in 0u32..4u32 {
+            queue
+                .write_draw_indexed_indirect_args(
+                    idx_ind_buf,
+                    4 + u64::from(i) * 28,
+                    GpuDrawIndexedIndirectArgs {
+                        index_count: 6,
+                        instance_count: 1,
+                        first_index: 0,
+                        base_vertex: (i * 6) as i32,
+                        first_instance: 0,
+                    },
+                )
+                .expect("write mdii arg");
+        }
+
+        // compute shader writes dynamic draw counts [2, 99, 0] into an INDIRECT|STORAGE count buffer
+        let count_buf = device
+            .create_buffer(&GpuBufferDescriptor {
+                label: Some("mdi-counts".into()),
+                size: 32,
+                usage: GpuBufferUsage::STORAGE
+                    | GpuBufferUsage::INDIRECT
+                    | GpuBufferUsage::COPY_DST
+                    | GpuBufferUsage::COPY_SRC,
+                mapped_at_creation: false,
+            })
+            .expect("create count buf");
+        let count_cs_mod = device
+            .create_shader_module(GpuShaderSource::Wgsl(
+                "
+                @group(0) @binding(0) var<storage, read_write> counts: array<u32>;
+                @compute @workgroup_size(1, 1, 1)
+                fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+                    counts[0] = 2u;
+                    counts[1] = 99u;
+                    counts[2] = 0u;
+                }
+                "
+                .to_string(),
+            ))
+            .expect("compile count cs");
+        let count_cs = device
+            .create_compute_pipeline(&GpuComputePipelineDescriptor {
+                label: Some("count-cs".into()),
+                module: count_cs_mod,
+                entry_point: "main".into(),
+            })
+            .expect("create count cs");
+        let count_bg = device
+            .create_bind_group(&GpuBindGroupDescriptor {
+                label: None,
+                entries: vec![GpuBindGroupEntry {
+                    binding: 0,
+                    resource: GpuBindingResource::Buffer {
+                        buffer: count_buf,
+                        offset: 0,
+                        size: None,
+                    },
+                }],
+            })
+            .expect("create count bg");
+
+        let stats_q = device
+            .create_pipeline_statistics_query(&PipelineStatisticsQueryDescriptor {
+                label: Some("mdi-stats".into()),
+                count: 1,
+            })
+            .expect("create mdi stats");
+        let occ_q = device
+            .create_query_set(&GpuQuerySetDescriptor {
+                label: Some("mdi-occ".into()),
+                query_type: GpuQueryType::Occlusion,
+                count: 1,
+            })
+            .expect("create mdi occ");
+        let resolve_buf = device
+            .create_buffer(&GpuBufferDescriptor {
+                label: Some("mdi-resolve".into()),
+                size: 128,
+                usage: GpuBufferUsage::COPY_DST | GpuBufferUsage::COPY_SRC,
+                mapped_at_creation: false,
+            })
+            .expect("create resolve buf");
+
+        // record render bundle using multi_draw_indirect_count (raw count=2, max=4, stride=24)
+        let mut be = device
+            .create_render_bundle_encoder(&GpuRenderBundleEncoderDescriptor {
+                label: Some("mdi-bundle".into()),
+                color_format: GpuTextureFormat::Rgba8Unorm,
+                depth_stencil_format: None,
+                sample_count: 1,
+            })
+            .expect("create bundle encoder");
+        be.set_pipeline(pipe);
+        be.set_vertex_buffer(vb, 0);
+        be.multi_draw_indirect_count(ind_buf, 8, count_buf, 0, 4, 24);
+        // zero-count draw (counts[2] = 0) must emit no vertices or pixels
+        be.multi_draw_indirect_count(ind_buf, 8, count_buf, 8, 4, 24);
+        let bundle = be.finish();
+
+        let mut enc = device.create_command_encoder();
+        {
+            let mut cp = enc.begin_compute_pass();
+            cp.set_pipeline(count_cs);
+            cp.set_bind_group(0, count_bg);
+            cp.dispatch_workgroups(1, 1, 1);
+        }
+        // pass 1: replay bundle (2 strips = 12 verts, 4 tris, 16 px) inside stats + occlusion query
+        {
+            let mut rp = enc.begin_render_pass(GpuRenderPassColorAttachment {
+                texture: rt1,
+                resolve_target: None,
+                load_op: GpuLoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
+                store_op: GpuStoreOp::Store,
+            });
+            rp.begin_occlusion_query(occ_q, 0);
+            rp.begin_pipeline_statistics_query(stats_q, 0);
+            rp.execute_bundles(&[&bundle]).expect("execute mdi bundle");
+            rp.end_pipeline_statistics_query();
+            rp.end_occlusion_query();
+        }
+        // pass 2: multi_draw_indexed_indirect_count with raw=99 clamped to max_draw_count=3 (strips 0..3)
+        {
+            let mut rp = enc.begin_render_pass(GpuRenderPassColorAttachment {
+                texture: rt2,
+                resolve_target: None,
+                load_op: GpuLoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
+                store_op: GpuStoreOp::Store,
+            });
+            rp.set_pipeline(pipe);
+            rp.set_vertex_buffer(vb, 0);
+            rp.set_index_buffer(ib, GpuIndexFormat::Uint16, 0);
+            rp.multi_draw_indexed_indirect_count(idx_ind_buf, 4, count_buf, 4, 3, 28);
+            // fixed count=0 must be a validated no-op
+            rp.multi_draw_indexed_indirect(idx_ind_buf, 4, 0, 28);
+        }
+        enc.resolve_pipeline_statistics_query(stats_q, 0, 1, resolve_buf, 0);
+        enc.resolve_query_set(occ_q, 0, 1, resolve_buf, 64);
+        queue.submit(&[enc.finish()]).expect("submit mdi passes");
+
+        let px1 = device.read_texture(rt1).expect("read rt1");
+        let px2 = device.read_texture(rt2).expect("read rt2");
+        let px_at = |buf: &[u8], x: usize, y: usize| -> [u8; 4] {
+            let i = (y * 8 + x) * 4;
+            [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+        };
+        // rt1: strips 0 (red) and 1 (green) drawn; strips 2 and 3 remain cleared black
+        assert_eq!(px_at(&px1, 0, 1), [255, 0, 0, 255], "rt1 strip 0");
+        assert_eq!(px_at(&px1, 2, 1), [0, 255, 0, 255], "rt1 strip 1");
+        assert_eq!(px_at(&px1, 4, 1), [0, 0, 0, 255], "rt1 strip 2 undrawn");
+        assert_eq!(px_at(&px1, 6, 1), [0, 0, 0, 255], "rt1 strip 3 undrawn");
+        // rt2: raw count 99 clamped to max_draw_count 3 -> strips 0, 1, 2 drawn; strip 3 untouched
+        assert_eq!(px_at(&px2, 0, 1), [255, 0, 0, 255], "rt2 strip 0");
+        assert_eq!(px_at(&px2, 2, 1), [0, 255, 0, 255], "rt2 strip 1");
+        assert_eq!(px_at(&px2, 4, 1), [0, 0, 255, 255], "rt2 strip 2");
+        assert_eq!(px_at(&px2, 6, 1), [0, 0, 0, 255], "rt2 strip 3 clamped");
+
+        let st = device
+            .read_pipeline_statistics(resolve_buf, 0, 1)
+            .expect("read mdi stats")[0];
+        let occ = u64::from_le_bytes(
+            device
+                .read_buffer(resolve_buf, 64, 8)
+                .expect("read mdi occ")
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(st.ia_vertices, 12);
+        assert_eq!(st.ia_primitives, 4);
+        assert_eq!(st.vs_invocations, 12);
+        assert_eq!(st.clipper_invocations, 4);
+        assert_eq!(st.clipper_primitives, 4);
+        assert!(
+            st.ps_invocations >= 16,
+            "ps_invocations={}",
+            st.ps_invocations
+        );
+        assert_eq!(occ, 16);
+
+        // strict offset, stride, usage, and count-buffer bounds validation across both backends
+        let non_ind = device
+            .create_buffer(&GpuBufferDescriptor {
+                label: Some("no-ind".into()),
+                size: 64,
+                usage: GpuBufferUsage::COPY_DST,
+                mapped_at_creation: false,
+            })
+            .expect("create non-ind");
+        let run_bad = |f: &dyn Fn(&mut GpuRenderPass<'_>)| -> bool {
+            let mut e = device.create_command_encoder();
+            {
+                let mut rp = e.begin_render_pass(GpuRenderPassColorAttachment {
+                    texture: rt1,
+                    resolve_target: None,
+                    load_op: GpuLoadOp::Load,
+                    store_op: GpuStoreOp::Store,
+                });
+                rp.set_pipeline(pipe);
+                rp.set_vertex_buffer(vb, 0);
+                rp.set_index_buffer(ib, GpuIndexFormat::Uint16, 0);
+                f(&mut rp);
+            }
+            queue.submit(&[e.finish()]).is_err()
+        };
+        assert!(
+            run_bad(&|rp| rp.multi_draw_indirect(ind_buf, 2, 1, 16)),
+            "unaligned offset"
+        );
+        assert!(
+            run_bad(&|rp| rp.multi_draw_indirect(ind_buf, 0, 1, 12)),
+            "stride < 16"
+        );
+        assert!(
+            run_bad(&|rp| rp.multi_draw_indirect(ind_buf, 0, 1, 18)),
+            "unaligned stride"
+        );
+        assert!(
+            run_bad(&|rp| rp.multi_draw_indirect(ind_buf, 116, 1, 16)),
+            "oob single draw"
+        );
+        assert!(
+            run_bad(&|rp| rp.multi_draw_indirect(ind_buf, 8, 6, 24)),
+            "oob multi draw"
+        );
+        assert!(
+            run_bad(&|rp| rp.multi_draw_indexed_indirect(idx_ind_buf, 0, 1, 16)),
+            "indexed stride < 20"
+        );
+        assert!(
+            run_bad(&|rp| rp.multi_draw_indirect(non_ind, 0, 1, 16)),
+            "missing INDIRECT usage"
+        );
+        assert!(
+            run_bad(&|rp| rp.multi_draw_indirect_count(ind_buf, 8, non_ind, 0, 2, 24)),
+            "count missing INDIRECT"
+        );
+        assert!(
+            run_bad(&|rp| rp.multi_draw_indirect_count(ind_buf, 8, count_buf, 2, 2, 24)),
+            "unaligned count offset"
+        );
+        assert!(
+            run_bad(&|rp| rp.multi_draw_indirect_count(ind_buf, 8, count_buf, 30, 2, 24)),
+            "oob count offset"
+        );
+        assert!(
+            run_bad(&|rp| rp.multi_draw_indirect_count(ind_buf, 8, count_buf, 8, 6, 24)),
+            "oob max_count even when count=0"
+        );
+
+        (px1, px2, st, occ)
+    }
+
+    #[test]
+    fn gpu_pipeline_statistics_and_multi_draw_indirect_count_match_across_backends() {
+        let sw_stats = assert_pipeline_statistics_parity(GpuAdapterOptions::software());
+        let sw_mdi = assert_multi_draw_indirect_count_parity(GpuAdapterOptions::software());
+        let _ = (&sw_stats, &sw_mdi);
+        #[cfg(target_os = "windows")]
+        {
+            let warp_stats = assert_pipeline_statistics_parity(GpuAdapterOptions::warp());
+            assert_eq!(sw_stats.0, warp_stats.0, "pipeline statistics sw vs warp");
+            assert_eq!(
+                sw_stats.1, warp_stats.1,
+                "pipeline statistics pixels sw vs warp"
+            );
+
+            let warp_mdi = assert_multi_draw_indirect_count_parity(GpuAdapterOptions::warp());
+            assert_eq!(sw_mdi.0, warp_mdi.0, "mdi bundle rt1 sw vs warp");
+            assert_eq!(sw_mdi.1, warp_mdi.1, "mdi indexed count rt2 sw vs warp");
+            assert_eq!(sw_mdi.2, warp_mdi.2, "mdi pipeline stats sw vs warp");
+            assert_eq!(sw_mdi.3, warp_mdi.3, "mdi occlusion sw vs warp");
         }
     }
 }

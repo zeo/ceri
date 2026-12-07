@@ -1276,17 +1276,31 @@ impl SessionObservability {
         };
         let mut names = HashSet::with_capacity(metrics.len() + 8);
         let mut task_dur = 0.0f64;
-        for item in metrics.iter() {
-            if let Some(name) = item["name"].as_str() {
-                names.insert(name.to_string());
-                if matches!(
-                    name,
-                    "LayoutDuration" | "RecalcStyleDuration" | "ScriptDuration"
-                ) {
-                    task_dur += item["value"].as_f64().unwrap_or(0.0);
-                }
+        metrics.retain_mut(|item| {
+            let Some(name) = item["name"].as_str() else {
+                return false;
+            };
+            let is_task = matches!(
+                name,
+                "LayoutDuration" | "RecalcStyleDuration" | "ScriptDuration"
+            );
+            if !names.insert(name.to_string()) {
+                return false;
             }
-        }
+            let raw = item["value"].as_f64().unwrap_or(0.0);
+            let clean = if raw.is_finite() && raw >= 0.0 {
+                raw
+            } else {
+                0.0
+            };
+            if raw != clean {
+                item["value"] = json!(clean);
+            }
+            if is_task {
+                task_dur += clean;
+            }
+            true
+        });
         let node_count = self
             .fetch_accessibility(Duration::from_millis(500))
             .map_or(1usize, |s| s.nodes.len().max(1));
@@ -1764,17 +1778,41 @@ mod pdf_ua {
         Vec::new()
     }
 
+    fn collect_element_text(elem: &TagElement, out: &mut String) {
+        if let Some(t) = elem.title.as_deref().or(elem.actual_text.as_deref()) {
+            let trimmed = t.trim();
+            if !trimmed.is_empty() {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str(trimmed);
+            }
+        }
+        for child in &elem.children {
+            collect_element_text(child, out);
+        }
+    }
+
     fn collect_headings(elements: &[TagElement], out: &mut Vec<(u8, String, usize, f32)>) {
         for elem in elements {
             if let Some(level) = elem.heading_level {
-                let label = elem
+                let direct = elem
                     .title
                     .as_deref()
                     .or(elem.actual_text.as_deref())
                     .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                if let Some(title) = label {
-                    out.push((level, title.to_string(), 6 + elem.page_idx * 3, elem.y_pt));
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let title = direct.or_else(|| {
+                    let mut nested = String::new();
+                    for child in &elem.children {
+                        collect_element_text(child, &mut nested);
+                    }
+                    let trimmed = nested.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_string())
+                });
+                if let Some(title) = title {
+                    out.push((level, title, 6 + elem.page_idx * 3, elem.y_pt));
                 }
             }
             collect_headings(&elem.children, out);
@@ -1912,10 +1950,15 @@ mod pdf_ua {
                     " /First {first_c} 0 R /Last {last_c} 0 R /Count {child_count}"
                 );
             }
+            let y_pt = if entry.y_pt.is_finite() {
+                entry.y_pt
+            } else {
+                0.0
+            };
             let _ = write!(
                 body,
                 " /Dest [ {} 0 R /XYZ 0 {:.2} null ] >>",
-                entry.page_obj, entry.y_pt
+                entry.page_obj, y_pt
             );
             objects[my_id] = body;
         }
@@ -3847,6 +3890,337 @@ mod tests {
 
         assert_cdp_pdf_ua_and_outlines(&mut socket, &call);
         assert_cdp_network_performance_and_console_polish(&mut socket, &call);
+
+        drop(socket);
+        worker.shutdown();
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_pdf_xref_and_outline_topology(pdf: &[u8]) {
+        let needle = b"startxref\n";
+        let startxref_pos = pdf
+            .windows(needle.len())
+            .rposition(|w| w == needle)
+            .expect("startxref present");
+        let after =
+            std::str::from_utf8(&pdf[startxref_pos + needle.len()..]).expect("utf-8 pdf trailer");
+        let xref_offset: usize = after
+            .lines()
+            .next()
+            .expect("xref offset line")
+            .trim()
+            .parse()
+            .expect("valid xref offset");
+        assert!(
+            pdf.get(xref_offset..xref_offset + 5) == Some(b"xref\n"),
+            "xref offset {xref_offset} must point to xref table"
+        );
+        let xref_section =
+            std::str::from_utf8(&pdf[xref_offset..startxref_pos]).expect("utf-8 xref section");
+        let mut lines = xref_section.lines();
+        assert_eq!(lines.next(), Some("xref"));
+        let header = lines.next().expect("xref range");
+        let count: usize = header
+            .split_whitespace()
+            .nth(1)
+            .expect("xref count")
+            .parse()
+            .expect("numeric xref count");
+        let entries: Vec<&str> = lines.take(count).collect();
+        assert_eq!(entries.len(), count);
+        for (id, entry) in entries.iter().enumerate().skip(1) {
+            let off: usize = entry[..10].parse().expect("object byte offset");
+            let expected = format!("{id} 0 obj\n");
+            assert!(
+                pdf.get(off..off + expected.len()) == Some(expected.as_bytes()),
+                "xref entry {id} at {off} must match object header"
+            );
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_cdp_performance_metrics_edges(
+        socket: &mut TcpStream,
+        call: &dyn Fn(&mut TcpStream, u64, &str, Json) -> Json,
+    ) {
+        let validate_metrics = |metrics: &[Json]| -> std::collections::HashMap<String, f64> {
+            let mut map = std::collections::HashMap::new();
+            for item in metrics {
+                let name = item["name"].as_str().expect("metric name").to_string();
+                let val = item["value"].as_f64().expect("metric value");
+                assert!(
+                    val.is_finite() && val >= 0.0,
+                    "metric {name} must be finite and >= 0, got {val}"
+                );
+                assert!(
+                    map.insert(name.clone(), val).is_none(),
+                    "duplicate metric name {name}"
+                );
+            }
+            for req in [
+                "Timestamp",
+                "Documents",
+                "Frames",
+                "Nodes",
+                "TaskDuration",
+                "LayoutCount",
+                "LayoutDuration",
+                "RecalcStyleCount",
+                "RecalcStyleDuration",
+                "ScriptDuration",
+            ] {
+                assert!(map.contains_key(req), "missing metric {req}");
+            }
+            let sum = map["LayoutDuration"] + map["RecalcStyleDuration"] + map["ScriptDuration"];
+            assert!(
+                map["TaskDuration"] + 1e-9 >= sum,
+                "TaskDuration {} < component sum {sum}",
+                map["TaskDuration"]
+            );
+            map
+        };
+
+        // performance metrics remain readable before explicit enable
+        let before = call(socket, 301, "Performance.getMetrics", json!({}));
+        let m_before = validate_metrics(before["result"]["metrics"].as_array().unwrap());
+
+        // invalid Performance.enable timeDomain and missing/non-string setTimeDomain return -32602
+        assert_eq!(
+            call(
+                socket,
+                302,
+                "Performance.enable",
+                json!({ "timeDomain": "invalid" })
+            )["error"]["code"],
+            -32602
+        );
+        assert_eq!(
+            call(socket, 303, "Performance.setTimeDomain", json!({}))["error"]["code"],
+            -32602
+        );
+        assert_eq!(
+            call(
+                socket,
+                304,
+                "Performance.setTimeDomain",
+                json!({ "timeDomain": 42 })
+            )["error"]["code"],
+            -32602
+        );
+
+        // threadTicks timeDomain + Performance.enable
+        assert!(
+            call(
+                socket,
+                305,
+                "Performance.enable",
+                json!({ "timeDomain": "threadTicks" })
+            )["result"]
+                .is_object()
+        );
+        // mutate DOM via Runtime.evaluate to grow Nodes and verify live reflection
+        assert!(call(socket, 306, "Runtime.enable", json!({}))["result"].is_object());
+        let eval_res = call(
+            socket,
+            307,
+            "Runtime.evaluate",
+            json!({
+                "expression": "(() => { for (let i = 0; i < 10; i++) { const p = document.createElement('p'); p.textContent = 'row ' + i; document.body.appendChild(p); } return document.querySelectorAll('p').length; })()",
+                "returnByValue": true
+            }),
+        );
+        assert!(
+            eval_res["result"]["result"]["value"]
+                .as_f64()
+                .unwrap_or(0.0)
+                >= 10.0
+        );
+
+        let after = call(socket, 308, "Performance.getMetrics", json!({}));
+        let m_after = validate_metrics(after["result"]["metrics"].as_array().unwrap());
+        assert!(
+            m_after["Timestamp"] >= m_before["Timestamp"],
+            "Timestamp must be monotonic"
+        );
+        assert!(
+            m_after["Nodes"] > m_before["Nodes"],
+            "Nodes must reflect live DOM growth ({} -> {})",
+            m_before["Nodes"],
+            m_after["Nodes"]
+        );
+
+        // disabling performance resets profiler phases while keeping valid finite core metrics
+        assert!(call(socket, 309, "Performance.disable", json!({}))["result"].is_object());
+        let disabled = call(socket, 310, "Performance.getMetrics", json!({}));
+        let m_dis = validate_metrics(disabled["result"]["metrics"].as_array().unwrap());
+        assert!(m_dis["Timestamp"] >= m_after["Timestamp"]);
+        assert_eq!(m_dis["Documents"], 1.0);
+        assert_eq!(m_dis["Frames"], 1.0);
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_pdf_ua_bookmark_edge_cases(
+        socket: &mut TcpStream,
+        call: &dyn Fn(&mut TcpStream, u64, &str, Json) -> Json,
+    ) {
+        // 1. multi-page skipped heading levels + special ASCII escaping + UTF-16BE Unicode + empty heading skip
+        let full_res = call(
+            socket,
+            401,
+            "Page.printToPDF",
+            json!({ "printBackground": true, "generateTaggedPDF": true, "generateDocumentOutline": true }),
+        );
+        let full_pdf =
+            crate::image::decode_base64(full_res["result"]["data"].as_str().expect("full pdf"))
+                .expect("decode full pdf");
+        assert_pdf_xref_and_outline_topology(&full_pdf);
+        let text = String::from_utf8_lossy(&full_pdf);
+        assert!(text.contains("/Type /Outlines"), "{text}");
+        assert!(text.contains("/PageMode /UseOutlines"));
+        // skipped level root (h3 before h1) + nested h1 -> h4 -> h2 -> h5 + special chars escaped
+        assert!(
+            text.contains("/Title (Preface \\(v1\\) \\\\ intro)"),
+            "ascii parentheses and backslash must be escaped: {text}"
+        );
+        assert!(text.contains("/Title (Chapter One)"));
+        assert!(text.contains("/Title (Deep Jump H4)"));
+        assert!(text.contains("/Title (Section 1.1)"));
+        assert!(text.contains("/Title (Nested Inline Heading)"));
+        // unicode title "日本語 🚀" encoded as UTF-16BE with FEFF BOM + surrogate pair D83DDE80
+        assert!(
+            text.contains("<FEFF65E5672C8A9E0020D83DDE80>"),
+            "unicode bookmark must use utf-16be bom: {text}"
+        );
+        // multi-page destinations span page 1 (6 0 R), page 2 (9 0 R), and page 3 (12 0 R)
+        assert!(text.contains("/Dest [ 6 0 R /XYZ 0 "));
+        assert!(text.contains("/Dest [ 9 0 R /XYZ 0 "));
+        assert!(text.contains("/Dest [ 12 0 R /XYZ 0 "));
+        // outline linked list siblings (/Next, /Prev) and nested (/First, /Last, /Count)
+        assert!(text.contains("/Next "));
+        assert!(text.contains("/Prev "));
+        assert!(text.contains("/First "));
+        assert!(text.contains("/Last "));
+        assert!(
+            !text.contains("/Title ()"),
+            "empty heading must not emit blank bookmark"
+        );
+        assert!(!text.contains("NaN") && !text.contains("inf"));
+
+        // 2. outlines-only mode (generateTaggedPDF: false, generateDocumentOutline: true)
+        let out_only_res = call(
+            socket,
+            402,
+            "Page.printToPDF",
+            json!({ "generateTaggedPDF": false, "generateDocumentOutline": true }),
+        );
+        let out_only_pdf = crate::image::decode_base64(
+            out_only_res["result"]["data"]
+                .as_str()
+                .expect("outlines only"),
+        )
+        .expect("decode outlines only");
+        assert_pdf_xref_and_outline_topology(&out_only_pdf);
+        let out_only_text = String::from_utf8_lossy(&out_only_pdf);
+        assert!(out_only_text.contains("/Type /Outlines"));
+        assert!(out_only_text.contains("/PageMode /UseOutlines"));
+        assert!(!out_only_text.contains("/StructTreeRoot "));
+        assert!(!out_only_text.contains("/MarkInfo "));
+
+        // 3. remove all headings via JS -> generateDocumentOutline: true omits /Outlines cleanly
+        let _ = call(
+            socket,
+            403,
+            "Runtime.evaluate",
+            json!({
+                "expression": "document.querySelectorAll('h1,h2,h3,h4,h5,h6').forEach(h => h.remove()); true",
+                "returnByValue": true
+            }),
+        );
+        let no_hdr_res = call(
+            socket,
+            404,
+            "Page.printToPDF",
+            json!({ "generateTaggedPDF": true, "generateDocumentOutline": true }),
+        );
+        let no_hdr_pdf = crate::image::decode_base64(
+            no_hdr_res["result"]["data"]
+                .as_str()
+                .expect("no headings pdf"),
+        )
+        .expect("decode no headings pdf");
+        assert_pdf_xref_and_outline_topology(&no_hdr_pdf);
+        let no_hdr_text = String::from_utf8_lossy(&no_hdr_pdf);
+        assert!(no_hdr_text.contains("/StructTreeRoot "));
+        assert!(!no_hdr_text.contains("/Type /Outlines"));
+        assert!(!no_hdr_text.contains("/PageMode /UseOutlines"));
+    }
+
+    #[test]
+    fn cdp_performance_metrics_and_pdf_ua_bookmark_edge_cases() {
+        let _guard = lock(&TEST_LOCK);
+        let address = server_address();
+        let mut resources = ResourceBundle::default();
+        resources
+            .insert(
+                "/index.html",
+                "text/html; charset=utf-8",
+                r#"<!doctype html><html><head><title>CDP Wave 27 Edge</title>
+                <style>
+                    @page { size: 4in 5in; margin: 0.25in; }
+                    .sec { min-height: 500px; }
+                    .pb { break-before: page; }
+                </style></head><body>
+                <main>
+                    <div class="sec">
+                        <h3>Preface (v1) \ intro</h3>
+                        <h2>   </h2>
+                        <h1>Chapter One</h1>
+                        <h4>Deep Jump H4</h4>
+                        <p>Page one body.</p>
+                    </div>
+                    <div class="sec pb">
+                        <h2>Section 1.1</h2>
+                        <h5><span>Nested</span> <em>Inline Heading</em></h5>
+                        <p>Page two body.</p>
+                    </div>
+                    <div class="sec pb">
+                        <h1>日本語 🚀</h1>
+                        <p>Page three body.</p>
+                    </div>
+                </main>
+                </body></html>"#
+                    .as_bytes()
+                    .to_vec(),
+            )
+            .expect("insert edge index");
+        let worker = spawn_live_page_with_resources(resources);
+
+        let (_, list) = exchange(
+            address,
+            "GET /json/list HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        );
+        let body: Vec<Json> = serde_json::from_str(list.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let target_id = body
+            .iter()
+            .find(|entry| entry["title"] == "CDP Wave 27 Edge")
+            .expect("wave 27 edge page listed")["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let (mut socket, accepted) = exchange(address, &handshake(&target_id, ""));
+        assert!(accepted.starts_with("HTTP/1.1 101"), "{accepted}");
+
+        let call = |socket: &mut TcpStream, id: u64, method: &str, params: Json| -> Json {
+            send(
+                socket,
+                &json!({ "id": id, "method": method, "params": params }).to_string(),
+            );
+            recv_reply(socket, id, None)
+        };
+
+        assert_pdf_ua_bookmark_edge_cases(&mut socket, &call);
+        assert_cdp_performance_metrics_edges(&mut socket, &call);
 
         drop(socket);
         worker.shutdown();

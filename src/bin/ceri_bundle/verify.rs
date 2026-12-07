@@ -1,9 +1,10 @@
-// cross-platform offline verifier for ceri_bundle artifacts (.deb, .app, .app.tar.gz, setup.exe):
-// validates sbom sha-256 digests, manifest signatures, and embedded/detached ed25519 signatures
+// cross-platform offline verifier for ceri_bundle artifacts (.deb, .app, .tar.gz, .zip, .AppImage, setup.exe):
+// validates deep payload sha-256 hashes, sbom digests, manifest signatures, and ed25519 signatures
 
+use super::archive;
 use super::sign::{
-    self, DEB_EMBEDDED_SIG_MEMBER, DetachedSignatureEnvelope, MACOS_EMBEDDED_SIG_PATH,
-    MANIFEST_FILENAME, MAX_ARTIFACT_BYTES, MAX_SIGNATURE_BYTES, SIGNATURE_FILENAME,
+    self, BundleSbom, DEB_EMBEDDED_SIG_MEMBER, DetachedSignatureEnvelope, MACOS_EMBEDDED_SIG_PATH,
+    MANIFEST_FILENAME, MAX_ARTIFACT_BYTES, MAX_SIGNATURE_BYTES, SBOM_FILENAME, SIGNATURE_FILENAME,
     VerifiedDetachedSignature, VerifiedManifest,
 };
 use super::{MAX_BUNDLE_FILES, MAX_BUNDLE_TOTAL_BYTES, app_files, read_regular_file_bounded};
@@ -23,6 +24,9 @@ pub(super) enum ArtifactKind {
     Deb,
     MacosAppDir,
     MacosAppArchive,
+    TarGz,
+    Zip,
+    AppImage,
     WindowsSetup,
     AppDirectory,
 }
@@ -33,6 +37,9 @@ impl ArtifactKind {
             Self::Deb => "deb",
             Self::MacosAppDir => "app",
             Self::MacosAppArchive => "app.tar.gz",
+            Self::TarGz => "tar.gz",
+            Self::Zip => "zip",
+            Self::AppImage => "appimage",
             Self::WindowsSetup => "setup.exe",
             Self::AppDirectory => "app-dir",
         }
@@ -43,6 +50,7 @@ impl ArtifactKind {
 pub(super) struct VerifyReport {
     pub(super) kind: ArtifactKind,
     pub(super) artifact_sha256: String,
+    pub(super) payload_sha256: String,
     pub(super) public_key: [u8; 32],
     pub(super) identifier: String,
     pub(super) app_version: String,
@@ -50,6 +58,7 @@ pub(super) struct VerifyReport {
     pub(super) embedded_verified: bool,
     pub(super) manifest_verified: bool,
     pub(super) sbom_verified: bool,
+    pub(super) deep_payload_verified: bool,
     pub(super) file_count: usize,
 }
 
@@ -104,7 +113,19 @@ pub(super) fn verify_artifact_path(
             detached_bytes.as_deref(),
             trusted_key.as_ref(),
         ),
-        ArtifactKind::MacosAppArchive => verify_macos_archive_bytes(
+        ArtifactKind::MacosAppArchive | ArtifactKind::TarGz => verify_tarball_bytes(
+            artifact_name,
+            &bytes,
+            detached_bytes.as_deref(),
+            trusted_key.as_ref(),
+        ),
+        ArtifactKind::Zip => verify_zip_bytes(
+            artifact_name,
+            &bytes,
+            detached_bytes.as_deref(),
+            trusted_key.as_ref(),
+        ),
+        ArtifactKind::AppImage => verify_appimage_bytes(
             artifact_name,
             &bytes,
             detached_bytes.as_deref(),
@@ -143,7 +164,13 @@ fn detect_file_artifact_kind(path: &Path, bytes: &[u8]) -> Result<ArtifactKind, 
         return Ok(ArtifactKind::Deb);
     }
     if bytes.starts_with(&[0x1f, 0x8b]) {
-        return Ok(ArtifactKind::MacosAppArchive);
+        return Ok(ArtifactKind::TarGz);
+    }
+    if bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"PK\x05\x06") {
+        return Ok(ArtifactKind::Zip);
+    }
+    if archive::is_appimage_bytes(bytes) {
+        return Ok(ArtifactKind::AppImage);
     }
     if has_setup_trailer(bytes) {
         return Ok(ArtifactKind::WindowsSetup);
@@ -159,6 +186,15 @@ fn detect_file_artifact_kind(path: &Path, bytes: &[u8]) -> Result<ArtifactKind, 
     if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
         return Err("file has .tar.gz extension but is missing gzip header".to_string());
     }
+    if name.ends_with(".zip") {
+        return Err("file has .zip extension but is missing pkzip header".to_string());
+    }
+    if name.ends_with(".appimage") {
+        return Err(
+            "file has .AppImage extension but is missing ELF AI\\x02 or CERIAI02 trailer"
+                .to_string(),
+        );
+    }
     if name.ends_with(".exe") {
         return Err("executable does not carry a packed CERIPACK setup payload".to_string());
     }
@@ -166,6 +202,110 @@ fn detect_file_artifact_kind(path: &Path, bytes: &[u8]) -> Result<ArtifactKind, 
         "unrecognized ceri bundle artifact format: {}",
         path.display()
     ))
+}
+
+// canonical format-independent sha-256 root over sorted unpacked payload files
+fn compute_payload_root_sha256(entries: &BTreeMap<String, Vec<u8>>) -> String {
+    let mut listing = Vec::new();
+    for (path, bytes) in entries {
+        if sign::is_signature_metadata_file(path) {
+            continue;
+        }
+        let digest = sign::hex_encode(&sign::sha256(bytes));
+        let line = format!("{digest}  {}  {path}\n", bytes.len());
+        listing.extend_from_slice(line.as_bytes());
+    }
+    sign::hex_encode(&sign::sha256(&listing))
+}
+
+// independently verifies every unpacked payload file sha-256 against manifest and sbom entries
+#[cfg_attr(debug_assertions, inline(never))]
+fn verify_deep_payload_hashes(
+    entries: &BTreeMap<String, Vec<u8>>,
+    verified: &VerifiedManifest,
+) -> Result<String, String> {
+    let mut actual_payload: BTreeMap<&str, (&[u8], String)> = BTreeMap::new();
+    for (path, bytes) in entries {
+        if sign::is_signature_metadata_file(path) {
+            continue;
+        }
+        actual_payload.insert(
+            path.as_str(),
+            (bytes.as_slice(), sign::hex_encode(&sign::sha256(bytes))),
+        );
+    }
+
+    let mut manifest_paths = BTreeSet::new();
+    for mf in &verified.manifest.files {
+        if !manifest_paths.insert(mf.path.as_str()) {
+            return Err(format!("duplicate manifest payload entry {:?}", mf.path));
+        }
+        let Some((bytes, sha256)) = actual_payload.get(mf.path.as_str()) else {
+            return Err(format!("deep verify missing payload file {:?}", mf.path));
+        };
+        if bytes.len() as u64 != mf.size {
+            return Err(format!(
+                "deep verify size mismatch for {:?}: actual {} != manifest {}",
+                mf.path,
+                bytes.len(),
+                mf.size
+            ));
+        }
+        if let Some(expected_sha256) = &mf.sha256
+            && expected_sha256 != sha256
+        {
+            return Err(format!("deep verify sha-256 mismatch for {:?}", mf.path));
+        }
+    }
+    for path in actual_payload.keys() {
+        if !manifest_paths.contains(path) {
+            return Err(format!("deep verify found untracked payload file {path:?}"));
+        }
+    }
+    if !actual_payload.contains_key(verified.manifest.executable.as_str()) {
+        return Err(format!(
+            "deep verify missing declared executable {:?}",
+            verified.manifest.executable
+        ));
+    }
+
+    if let Some(sbom_bytes) = entries.get(SBOM_FILENAME) {
+        let sbom: BundleSbom = serde_json::from_slice(sbom_bytes)
+            .map_err(|e| format!("deep verify invalid sbom json: {e}"))?;
+        if sbom.component.identifier != verified.manifest.identifier
+            || sbom.component.version != verified.manifest.app_version
+            || sbom.component.executable != verified.manifest.executable
+        {
+            return Err("deep verify sbom component metadata disagrees with manifest".to_string());
+        }
+        let mut sbom_paths = BTreeSet::new();
+        for sf in &sbom.files {
+            if !sbom_paths.insert(sf.path.as_str()) {
+                return Err(format!("duplicate sbom file entry {:?}", sf.path));
+            }
+            let Some((bytes, sha256)) = actual_payload.get(sf.path.as_str()) else {
+                return Err(format!(
+                    "deep verify sbom references missing file {:?}",
+                    sf.path
+                ));
+            };
+            if bytes.len() as u64 != sf.size || sf.sha256 != *sha256 {
+                return Err(format!(
+                    "deep verify sbom sha-256/size mismatch for {:?}",
+                    sf.path
+                ));
+            }
+        }
+        if sbom_paths != manifest_paths {
+            return Err(
+                "deep verify sbom file set does not match manifest payload set".to_string(),
+            );
+        }
+    } else if verified.sbom_verified {
+        return Err("sbom marked verified but ceri-sbom.json is absent".to_string());
+    }
+
+    Ok(compute_payload_root_sha256(entries))
 }
 
 fn resolve_key(
@@ -201,6 +341,7 @@ fn verify_staged_app_dir(
         .transpose()?;
     let key = resolve_key(trusted_key, candidate.as_ref())?;
     let verified = sign::verify_manifest_signature_entries(&entries, &key)?;
+    let payload_sha256 = verify_deep_payload_hashes(&entries, &verified)?;
     let manifest_sha256 = entries
         .get(MANIFEST_FILENAME)
         .map(|b| sign::hex_encode(&sign::sha256(b)))
@@ -208,6 +349,7 @@ fn verify_staged_app_dir(
     Ok(VerifyReport {
         kind: ArtifactKind::AppDirectory,
         artifact_sha256: manifest_sha256,
+        payload_sha256,
         public_key: verified.public_key,
         identifier: verified.manifest.identifier,
         app_version: verified.manifest.app_version,
@@ -215,6 +357,7 @@ fn verify_staged_app_dir(
         embedded_verified: false,
         manifest_verified: true,
         sbom_verified: verified.sbom_verified,
+        deep_payload_verified: true,
         file_count: verified.manifest.files.len(),
     })
 }
@@ -252,6 +395,7 @@ fn verify_macos_app_dir(
         return Err("macos embedded signature public key does not match trusted key".to_string());
     }
     let verified = sign::verify_manifest_signature_entries(&manifest_entries, &key)?;
+    let payload_sha256 = verify_deep_payload_hashes(&manifest_entries, &verified)?;
     let manifest_sha256 = manifest_entries
         .get(MANIFEST_FILENAME)
         .map(|b| sign::hex_encode(&sign::sha256(b)))
@@ -259,6 +403,7 @@ fn verify_macos_app_dir(
     Ok(VerifyReport {
         kind: ArtifactKind::MacosAppDir,
         artifact_sha256: manifest_sha256,
+        payload_sha256,
         public_key: key,
         identifier: verified.manifest.identifier,
         app_version: verified.manifest.app_version,
@@ -266,6 +411,7 @@ fn verify_macos_app_dir(
         embedded_verified: false,
         manifest_verified: true,
         sbom_verified: verified.sbom_verified,
+        deep_payload_verified: true,
         file_count: verified.manifest.files.len(),
     })
 }
@@ -304,8 +450,43 @@ fn extract_macos_manifest_entries(
     Ok(unpacked)
 }
 
+// strips a single shared top-level wrapper folder (e.g. app/) when locating signed manifest entries
+fn extract_archive_app_entries(
+    raw_entries: &BTreeMap<String, Vec<u8>>,
+) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    let mut normalized = BTreeMap::new();
+    for (k, v) in raw_entries {
+        let p = archive::normalize_archive_path(k)?;
+        normalized.insert(p, v.clone());
+    }
+    if normalized.contains_key(MANIFEST_FILENAME) {
+        return Ok(normalized);
+    }
+    let manifest_path = normalized
+        .keys()
+        .find(|p| p.ends_with(&format!("/{MANIFEST_FILENAME}")))
+        .cloned();
+    if let Some(mpath) = manifest_path {
+        let prefix = &mpath[..mpath.len() - MANIFEST_FILENAME.len()];
+        let mut out = BTreeMap::new();
+        for (p, v) in &normalized {
+            if let Some(rel) = p.strip_prefix(prefix) {
+                if !rel.is_empty() {
+                    out.insert(rel.to_string(), v.clone());
+                }
+            } else {
+                return Err(format!(
+                    "deep verify found unexpected file outside app root: {p:?}"
+                ));
+            }
+        }
+        return Ok(out);
+    }
+    Ok(normalized)
+}
+
 #[cfg_attr(debug_assertions, inline(never))]
-fn verify_macos_archive_bytes(
+fn verify_tarball_bytes(
     artifact_name: &str,
     archive_bytes: &[u8],
     detached_sig: Option<&[u8]>,
@@ -313,6 +494,43 @@ fn verify_macos_archive_bytes(
 ) -> Result<VerifyReport, String> {
     let tar_bytes = gunzip(archive_bytes, MAX_UNPACKED_ARCHIVE_BYTES)?;
     let tar_entries = parse_ustar(&tar_bytes)?;
+    let macos_root = tar_entries.keys().find_map(|p| {
+        let idx = p.find(".app/")?;
+        Some(p[..idx + 5].to_string())
+    });
+    if let Some(root_prefix) = macos_root {
+        return verify_macos_archive_entries(
+            artifact_name,
+            archive_bytes,
+            &tar_bytes,
+            &tar_entries,
+            &root_prefix,
+            detached_sig,
+            trusted_key,
+        );
+    }
+    let app_entries = extract_archive_app_entries(&tar_entries)?;
+    verify_generic_archive_entries(
+        ArtifactKind::TarGz,
+        artifact_name,
+        archive_bytes,
+        &app_entries,
+        detached_sig,
+        None,
+        trusted_key,
+    )
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn verify_macos_archive_entries(
+    artifact_name: &str,
+    archive_bytes: &[u8],
+    tar_bytes: &[u8],
+    tar_entries: &BTreeMap<String, Vec<u8>>,
+    root_prefix: &str,
+    detached_sig: Option<&[u8]>,
+    trusted_key: Option<&[u8; 32]>,
+) -> Result<VerifyReport, String> {
     let sig_suffix = format!("/{MACOS_EMBEDDED_SIG_PATH}");
     let embedded_sig_bytes = tar_entries
         .iter()
@@ -326,14 +544,7 @@ fn verify_macos_archive_bytes(
         .map(sign::extract_detached_public_key)
         .transpose()?;
 
-    let root_prefix = tar_entries
-        .keys()
-        .find_map(|p| {
-            let idx = p.find(".app/")?;
-            Some(p[..idx + 5].to_string())
-        })
-        .ok_or_else(|| "macos archive does not contain a .app root directory".to_string())?;
-    let manifest_entries = extract_macos_manifest_entries(&tar_entries, &root_prefix).ok();
+    let manifest_entries = extract_macos_manifest_entries(tar_entries, root_prefix).ok();
     let manifest_pk = manifest_entries
         .as_ref()
         .and_then(|m| m.get(SIGNATURE_FILENAME))
@@ -361,7 +572,7 @@ fn verify_macos_archive_bytes(
         ver = v.envelope.app_version;
     }
     if embedded_sig_bytes.is_some() {
-        let v = super::macos::verify_embedded_tar_signature(&tar_bytes, &key)?;
+        let v = super::macos::verify_embedded_tar_signature(tar_bytes, &key)?;
         embedded_verified = true;
         if ident.is_empty() {
             ident = v.envelope.identifier;
@@ -370,25 +581,35 @@ fn verify_macos_archive_bytes(
     }
     let mut manifest_verified = false;
     let mut sbom_verified = false;
+    let mut deep_payload_verified = false;
     let mut file_count = 0usize;
-    if let Some(m_entries) = manifest_entries
-        && m_entries.contains_key(SIGNATURE_FILENAME)
-    {
-        let vm = sign::verify_manifest_signature_entries(&m_entries, &key)?;
-        manifest_verified = true;
-        sbom_verified = vm.sbom_verified;
-        file_count = vm.manifest.files.len();
-        if ident.is_empty() {
-            ident = vm.manifest.identifier;
-            ver = vm.manifest.app_version;
+    let payload_sha256 = if let Some(m_entries) = manifest_entries {
+        if m_entries.contains_key(SIGNATURE_FILENAME) || m_entries.contains_key(MANIFEST_FILENAME) {
+            let vm = sign::verify_manifest_signature_entries(&m_entries, &key)?;
+            let root = verify_deep_payload_hashes(&m_entries, &vm)?;
+            manifest_verified = true;
+            sbom_verified = vm.sbom_verified;
+            deep_payload_verified = true;
+            file_count = vm.manifest.files.len();
+            if ident.is_empty() {
+                ident = vm.manifest.identifier;
+                ver = vm.manifest.app_version;
+            }
+            root
+        } else {
+            file_count = m_entries.len();
+            compute_payload_root_sha256(&m_entries)
         }
-    }
+    } else {
+        compute_payload_root_sha256(tar_entries)
+    };
     if !detached_verified && !embedded_verified && !manifest_verified {
         return Err("macos archive carries no verifiable ed25519 signature".to_string());
     }
     Ok(VerifyReport {
         kind: ArtifactKind::MacosAppArchive,
         artifact_sha256: sign::hex_encode(&sign::sha256(archive_bytes)),
+        payload_sha256,
         public_key: key,
         identifier: ident,
         app_version: ver,
@@ -396,11 +617,181 @@ fn verify_macos_archive_bytes(
         embedded_verified,
         manifest_verified,
         sbom_verified,
+        deep_payload_verified,
         file_count,
     })
 }
 
+#[cfg_attr(debug_assertions, inline(never))]
+fn verify_generic_archive_entries(
+    kind: ArtifactKind,
+    artifact_name: &str,
+    artifact_bytes: &[u8],
+    app_entries: &BTreeMap<String, Vec<u8>>,
+    detached_sig: Option<&[u8]>,
+    embedded_sig: Option<(usize, &[u8])>,
+    trusted_key: Option<&[u8; 32]>,
+) -> Result<VerifyReport, String> {
+    let detached_pk = detached_sig
+        .map(sign::extract_detached_public_key)
+        .transpose()?;
+    let embedded_pk = embedded_sig
+        .map(|(_, s)| sign::extract_detached_public_key(s))
+        .transpose()?;
+    let manifest_pk = app_entries
+        .get(SIGNATURE_FILENAME)
+        .map(|s| sign::extract_manifest_public_key(s))
+        .transpose()?;
+
+    let key = resolve_key(
+        trusted_key,
+        detached_pk
+            .as_ref()
+            .or(embedded_pk.as_ref())
+            .or(manifest_pk.as_ref()),
+    )?;
+
+    let mut detached_verified = false;
+    let mut embedded_verified = false;
+    let mut ident = String::new();
+    let mut ver = String::new();
+
+    if let Some(sig) = detached_sig {
+        let v =
+            sign::verify_artifact_signature_bytes(Some(artifact_name), artifact_bytes, sig, &key)?;
+        detached_verified = true;
+        ident = v.envelope.identifier;
+        ver = v.envelope.app_version;
+    }
+    if let Some((sig_offset, sig_bytes)) = embedded_sig {
+        let v = sign::verify_artifact_signature_bytes(
+            None,
+            &artifact_bytes[..sig_offset],
+            sig_bytes,
+            &key,
+        )?;
+        embedded_verified = true;
+        if ident.is_empty() {
+            ident = v.envelope.identifier;
+            ver = v.envelope.app_version;
+        }
+    }
+    let mut manifest_verified = false;
+    let mut sbom_verified = false;
+    let mut deep_payload_verified = false;
+    let mut file_count = app_entries
+        .keys()
+        .filter(|k| !sign::is_signature_metadata_file(k))
+        .count();
+    let payload_sha256 = if app_entries.contains_key(SIGNATURE_FILENAME)
+        || app_entries.contains_key(MANIFEST_FILENAME)
+    {
+        let vm = sign::verify_manifest_signature_entries(app_entries, &key)?;
+        let root = verify_deep_payload_hashes(app_entries, &vm)?;
+        manifest_verified = true;
+        sbom_verified = vm.sbom_verified;
+        deep_payload_verified = true;
+        file_count = vm.manifest.files.len();
+        if ident.is_empty() {
+            ident = vm.manifest.identifier;
+            ver = vm.manifest.app_version;
+        }
+        root
+    } else {
+        compute_payload_root_sha256(app_entries)
+    };
+    if !detached_verified && !embedded_verified && !manifest_verified {
+        return Err(format!(
+            "{} archive carries no verifiable ed25519 signature",
+            kind.as_str()
+        ));
+    }
+    Ok(VerifyReport {
+        kind,
+        artifact_sha256: sign::hex_encode(&sign::sha256(artifact_bytes)),
+        payload_sha256,
+        public_key: key,
+        identifier: ident,
+        app_version: ver,
+        detached_verified,
+        embedded_verified,
+        manifest_verified,
+        sbom_verified,
+        deep_payload_verified,
+        file_count,
+    })
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn verify_zip_bytes(
+    artifact_name: &str,
+    zip_bytes: &[u8],
+    detached_sig: Option<&[u8]>,
+    trusted_key: Option<&[u8; 32]>,
+) -> Result<VerifyReport, String> {
+    let parsed = archive::parse_zip(zip_bytes)?;
+    let raw_map: BTreeMap<String, Vec<u8>> =
+        parsed.into_iter().map(|(k, v)| (k, v.bytes)).collect();
+    let app_entries = extract_archive_app_entries(&raw_map)?;
+    verify_generic_archive_entries(
+        ArtifactKind::Zip,
+        artifact_name,
+        zip_bytes,
+        &app_entries,
+        detached_sig,
+        None,
+        trusted_key,
+    )
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn verify_appimage_bytes(
+    artifact_name: &str,
+    bytes: &[u8],
+    detached_sig: Option<&[u8]>,
+    trusted_key: Option<&[u8; 32]>,
+) -> Result<VerifyReport, String> {
+    let parsed = archive::parse_appimage(bytes)?;
+    let mut lib_prefix: Option<String> = None;
+    for path in parsed.entries.keys() {
+        if let Some(rest) = path.strip_prefix("usr/lib/")
+            && let Some((pkg, _)) = rest.split_once('/')
+        {
+            lib_prefix = Some(format!("usr/lib/{pkg}/"));
+            break;
+        }
+    }
+    let mut app_entries = BTreeMap::new();
+    if let Some(prefix) = &lib_prefix {
+        for (path, entry) in &parsed.entries {
+            if let Some(rel) = path.strip_prefix(prefix.as_str()) {
+                if !rel.is_empty() {
+                    app_entries.insert(rel.to_string(), entry.bytes.clone());
+                }
+            } else if path != "AppRun" && !(path.ends_with(".desktop") && !path.contains('/')) {
+                return Err(format!(
+                    "deep verify found unexpected file outside appimage AppDir payload: {path:?}"
+                ));
+            }
+        }
+    }
+    let embedded = parsed
+        .embedded_sig
+        .as_ref()
+        .map(|(off, sig)| (*off, sig.as_slice()));
+    verify_generic_archive_entries(
+        ArtifactKind::AppImage,
+        artifact_name,
+        bytes,
+        &app_entries,
+        detached_sig,
+        embedded,
+        trusted_key,
+    )
+}
+
 struct ParsedDeb<'a> {
+    control_tar_gz: &'a [u8],
     data_tar_gz: &'a [u8],
     embedded_sig: Option<(usize, &'a [u8])>,
 }
@@ -412,6 +803,7 @@ fn parse_deb_ar(deb_bytes: &[u8]) -> Result<ParsedDeb<'_>, String> {
     }
     let mut cursor = 8usize;
     let mut member_names = Vec::new();
+    let mut control_tar_gz: Option<&[u8]> = None;
     let mut data_tar_gz: Option<&[u8]> = None;
     let mut embedded_sig: Option<(usize, &[u8])> = None;
     while cursor < deb_bytes.len() {
@@ -454,6 +846,9 @@ fn parse_deb_ar(deb_bytes: &[u8]) -> Result<ParsedDeb<'_>, String> {
             if name == "debian-binary" && payload != b"2.0\n" {
                 return Err("unexpected debian-binary version in deb".to_string());
             }
+            if name == "control.tar.gz" {
+                control_tar_gz = Some(payload);
+            }
             if name == "data.tar.gz" {
                 data_tar_gz = Some(payload);
             }
@@ -465,6 +860,7 @@ fn parse_deb_ar(deb_bytes: &[u8]) -> Result<ParsedDeb<'_>, String> {
         return Err(format!("unexpected deb member order {member_names:?}"));
     }
     Ok(ParsedDeb {
+        control_tar_gz: control_tar_gz.ok_or_else(|| "deb missing control.tar.gz".to_string())?,
         data_tar_gz: data_tar_gz.ok_or_else(|| "deb missing data.tar.gz".to_string())?,
         embedded_sig,
     })
@@ -478,6 +874,14 @@ fn verify_deb_bytes(
     trusted_key: Option<&[u8; 32]>,
 ) -> Result<VerifyReport, String> {
     let parsed = parse_deb_ar(deb_bytes)?;
+    let control_tar = gunzip(parsed.control_tar_gz, MAX_UNPACKED_ARCHIVE_BYTES)?;
+    let control_entries = parse_ustar(&control_tar)?;
+    if !control_entries
+        .keys()
+        .any(|k| k == "./control" || k == "control")
+    {
+        return Err("deb control.tar.gz missing control metadata file".to_string());
+    }
     let data_tar = gunzip(parsed.data_tar_gz, MAX_UNPACKED_ARCHIVE_BYTES)?;
     let tar_entries = parse_ustar(&data_tar)?;
 
@@ -546,23 +950,32 @@ fn verify_deb_bytes(
     }
     let mut manifest_verified = false;
     let mut sbom_verified = false;
+    let mut deep_payload_verified = false;
     let mut file_count = 0usize;
-    if app_entries.contains_key(SIGNATURE_FILENAME) || app_entries.contains_key(MANIFEST_FILENAME) {
+    let payload_sha256 = if app_entries.contains_key(SIGNATURE_FILENAME)
+        || app_entries.contains_key(MANIFEST_FILENAME)
+    {
         let vm = sign::verify_manifest_signature_entries(&app_entries, &key)?;
+        let root = verify_deep_payload_hashes(&app_entries, &vm)?;
         manifest_verified = true;
         sbom_verified = vm.sbom_verified;
+        deep_payload_verified = true;
         file_count = vm.manifest.files.len();
         if ident.is_empty() {
             ident = vm.manifest.identifier;
             ver = vm.manifest.app_version;
         }
-    }
+        root
+    } else {
+        compute_payload_root_sha256(&app_entries)
+    };
     if !detached_verified && !embedded_verified && !manifest_verified {
         return Err("deb package carries no verifiable ed25519 signature".to_string());
     }
     Ok(VerifyReport {
         kind: ArtifactKind::Deb,
         artifact_sha256: sign::hex_encode(&sign::sha256(deb_bytes)),
+        payload_sha256,
         public_key: key,
         identifier: ident,
         app_version: ver,
@@ -570,6 +983,7 @@ fn verify_deb_bytes(
         embedded_verified,
         manifest_verified,
         sbom_verified,
+        deep_payload_verified,
         file_count,
     })
 }
@@ -747,13 +1161,21 @@ fn verify_setup_exe_bytes(
 
     let mut manifest_verified = false;
     let mut sbom_verified = false;
+    let mut deep_payload_verified = false;
     let mut file_count = app_entries.len();
-    if app_entries.contains_key(SIGNATURE_FILENAME) || app_entries.contains_key(MANIFEST_FILENAME) {
+    let payload_sha256 = if app_entries.contains_key(SIGNATURE_FILENAME)
+        || app_entries.contains_key(MANIFEST_FILENAME)
+    {
         let vm: VerifiedManifest = sign::verify_manifest_signature_entries(&app_entries, &key)?;
+        let root = verify_deep_payload_hashes(&app_entries, &vm)?;
         manifest_verified = true;
         sbom_verified = vm.sbom_verified;
+        deep_payload_verified = true;
         file_count = vm.manifest.files.len();
-    }
+        root
+    } else {
+        compute_payload_root_sha256(&app_entries)
+    };
 
     if !detached_verified && !embedded_verified && !manifest_verified {
         return Err("setup executable carries no verifiable ed25519 signature".to_string());
@@ -761,6 +1183,7 @@ fn verify_setup_exe_bytes(
     Ok(VerifyReport {
         kind: ArtifactKind::WindowsSetup,
         artifact_sha256: sign::hex_encode(&sign::sha256(exe_bytes)),
+        payload_sha256,
         public_key: key,
         identifier: header.identifier,
         app_version: header.version,
@@ -768,6 +1191,7 @@ fn verify_setup_exe_bytes(
         embedded_verified,
         manifest_verified,
         sbom_verified,
+        deep_payload_verified,
         file_count,
     })
 }
@@ -896,7 +1320,7 @@ pub(super) fn gunzip(input: &[u8], limit: usize) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-fn crc32(bytes: &[u8]) -> u32 {
+pub(super) fn crc32(bytes: &[u8]) -> u32 {
     let mut crc = 0xffff_ffffu32;
     for &b in bytes {
         crc ^= u32::from(b);
@@ -1120,7 +1544,7 @@ fn decode_huffman_block(
 }
 
 #[cfg_attr(debug_assertions, inline(never))]
-fn inflate_raw(input: &[u8], limit: usize) -> Result<Vec<u8>, String> {
+pub(super) fn inflate_raw(input: &[u8], limit: usize) -> Result<Vec<u8>, String> {
     let mut reader = BitReader::new(input);
     let mut out = Vec::new();
     loop {
@@ -1535,6 +1959,349 @@ mod tests {
         assert_verify_macos_artifacts(&root, &app, &seed, &pk_path, &wrong_pk_path);
         assert_verify_setup_artifact(&root, &app, &exe_name, &seed, &pk_path, &wrong_pk_path);
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    type RawZipInput<'a> = (&'a str, &'a [u8], u16, u16, &'a [u8], bool);
+
+    fn build_non_deterministic_zip(entries: &[RawZipInput<'_>], comment: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut cd = Vec::new();
+        for &(name, data, dos_time, dos_date, extra, executable) in entries {
+            let local_off = out.len() as u32;
+            let crc = crc32(data);
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0x0800u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&dos_time.to_le_bytes());
+            out.extend_from_slice(&dos_date.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&(extra.len() as u16).to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(extra);
+            out.extend_from_slice(data);
+
+            let mode: u32 = if executable { 0o100_755 } else { 0o100_644 };
+            cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            cd.extend_from_slice(&((3u16 << 8) | 20u16).to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&0x0800u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&dos_time.to_le_bytes());
+            cd.extend_from_slice(&dos_date.to_le_bytes());
+            cd.extend_from_slice(&crc.to_le_bytes());
+            cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&(extra.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&(mode << 16).to_le_bytes());
+            cd.extend_from_slice(&local_off.to_le_bytes());
+            cd.extend_from_slice(name.as_bytes());
+            cd.extend_from_slice(extra);
+        }
+        let cd_off = out.len() as u32;
+        let cd_len = cd.len() as u32;
+        out.extend_from_slice(&cd);
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&cd_len.to_le_bytes());
+        out.extend_from_slice(&cd_off.to_le_bytes());
+        out.extend_from_slice(&(comment.len() as u16).to_le_bytes());
+        out.extend_from_slice(comment);
+        out
+    }
+
+    #[test]
+    fn deterministic_zip_tar_gz_and_appimage_normalization_produces_identical_digests() {
+        let mtime = 1_700_000_000u64;
+        let bin = b"\x7fELF_NORM_BIN_0123456789".repeat(8);
+        let css = b"body { background: #102030; color: #f0f0f0; }\n".repeat(16);
+
+        // zip: reversed entry order, distinct timestamps, Info-ZIP extra blocks, and archive comments
+        let ut_extra_a = [0x55u8, 0x54, 0x05, 0x00, 0x01, 0x11, 0x22, 0x33, 0x44];
+        let ut_extra_b = [0x55u8, 0x54, 0x05, 0x00, 0x01, 0xaa, 0xbb, 0xcc, 0xdd];
+        let zip_a = build_non_deterministic_zip(
+            &[
+                ("assets/style.css", &css, 0x1234, 0x5678, &ut_extra_a, false),
+                ("demo", &bin, 0x2222, 0x5800, &ut_extra_a, true),
+            ],
+            b"build-host-alpha",
+        );
+        let zip_b = build_non_deterministic_zip(
+            &[
+                ("./demo", &bin, 0x9999, 0x5900, &ut_extra_b, true),
+                ("./assets\\style.css", &css, 0x8888, 0x5a00, &[], false),
+            ],
+            b"build-host-beta",
+        );
+        assert_ne!(zip_a, zip_b);
+        let norm_zip_a = archive::normalize_zip(&zip_a, mtime).expect("normalize zip a");
+        let norm_zip_b = archive::normalize_zip(&zip_b, mtime).expect("normalize zip b");
+        assert_eq!(norm_zip_a, norm_zip_b, "normalized zips must be bit-exact");
+        let parsed_zip = archive::parse_zip(&norm_zip_a).expect("parse normalized zip");
+        assert!(parsed_zip["demo"].executable);
+        assert!(!parsed_zip["assets/style.css"].executable);
+        assert_eq!(parsed_zip["assets/style.css"].bytes, css);
+
+        // reject zip local/central crc header desync polyglot
+        let mut desync = norm_zip_a.clone();
+        desync[14] ^= 0x01;
+        assert!(archive::parse_zip(&desync).is_err());
+
+        // tar.gz: different uid/gid/uname/mtime/path-prefix + dirty gzip header mtime/fname
+        let mut raw_tar_a = BTreeMap::new();
+        raw_tar_a.insert("./assets/style.css".to_string(), css.clone());
+        raw_tar_a.insert("./demo".to_string(), bin.clone());
+        let mut gz_a = gzip(&build_ustar_bytes(&raw_tar_a, 1_600_000_000));
+        // inject non-zero gzip header mtime into gz_a
+        gz_a[4..8].copy_from_slice(&1_650_000_000u32.to_le_bytes());
+
+        let mut raw_tar_b = BTreeMap::new();
+        raw_tar_b.insert("demo".to_string(), bin.clone());
+        raw_tar_b.insert("assets/style.css".to_string(), css.clone());
+        let mut tar_b = build_ustar_bytes(&raw_tar_b, 1_750_000_000);
+        // mark demo executable bit and dirty uid/uname on tar_b then recompute checksum
+        let mut off = 0usize;
+        while off + 512 <= tar_b.len() && tar_b[off] != 0 {
+            let hdr = &mut tar_b[off..off + 512];
+            let size_txt = std::str::from_utf8(&hdr[124..136])
+                .unwrap()
+                .trim_matches(|c: char| c == '\0' || c.is_ascii_whitespace());
+            let sz = usize::from_str_radix(size_txt, 8).unwrap();
+            hdr[108..116].copy_from_slice(b"0001750\0");
+            hdr[265..269].copy_from_slice(b"bob\0");
+            hdr[148..156].fill(b' ');
+            let sum: u64 = hdr.iter().map(|&b| u64::from(b)).sum();
+            let cstr = format!("{sum:06o}\0 ");
+            hdr[148..156].copy_from_slice(cstr.as_bytes());
+            off += 512 + sz.next_multiple_of(512);
+        }
+        let gz_b = gzip(&tar_b);
+        assert_ne!(gz_a, gz_b);
+        let norm_tgz_a = archive::normalize_tar_gz(&gz_a, mtime).expect("normalize tgz a");
+        let norm_tgz_b = archive::normalize_tar_gz(&gz_b, mtime).expect("normalize tgz b");
+        assert_eq!(
+            norm_tgz_a, norm_tgz_b,
+            "normalized tarballs must be bit-exact"
+        );
+
+        // appimage: dirty elf e_ident padding bytes 11..16 + different appdir build mtimes
+        let mut app_map = BTreeMap::new();
+        app_map.insert("demo".to_string(), bin);
+        app_map.insert("assets/style.css".to_string(), css);
+        let mut ai_a = archive::build_deterministic_appimage(
+            "dev.ceri.norm",
+            "1.0.0",
+            "demo",
+            &app_map,
+            1_600_000_000,
+            "x86_64",
+            None,
+        )
+        .expect("build appimage a");
+        ai_a[11..16].copy_from_slice(b"DIRTY");
+        let ai_b = archive::build_deterministic_appimage(
+            "dev.ceri.norm",
+            "1.0.0",
+            "demo",
+            &app_map,
+            1_750_000_000,
+            "x86_64",
+            None,
+        )
+        .expect("build appimage b");
+        assert_ne!(ai_a, ai_b);
+        let norm_ai_a = archive::normalize_appimage(&ai_a, mtime).expect("normalize appimage a");
+        let norm_ai_b = archive::normalize_appimage(&ai_b, mtime).expect("normalize appimage b");
+        assert_eq!(
+            norm_ai_a, norm_ai_b,
+            "normalized appimages must be bit-exact"
+        );
+        assert_eq!(&norm_ai_a[8..11], archive::APPIMAGE_TYPE2_MAGIC);
+        assert_eq!(&norm_ai_a[11..16], &[0u8; 5]);
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_cross_format_deep_verify(
+        root: &Path,
+        app: &Path,
+        exe_name: &str,
+        seed: &[u8; 32],
+        pk_path: &Path,
+    ) {
+        let mtime = 1_700_000_000u64;
+        let mut raw_entries = BTreeMap::new();
+        let mut archive_entries = BTreeMap::new();
+        for (rel, full) in app_files(app).unwrap() {
+            let bytes = std::fs::read(full).unwrap();
+            let executable = rel == exe_name;
+            archive_entries.insert(
+                format!("app/{rel}"),
+                archive::ArchiveEntry {
+                    bytes: bytes.clone(),
+                    executable,
+                },
+            );
+            raw_entries.insert(rel, bytes);
+        }
+
+        // build all 5 file bundle formats + staged app dir from the same signed payload
+        let deb_path = root.join("demo_1.2.3_amd64.deb");
+        std::fs::write(
+            &deb_path,
+            build_signed_test_deb(app, "demo", mtime, Some(seed)),
+        )
+        .unwrap();
+
+        let setup_path = root.join("VerifyApp_1.2.3_x64-setup.exe");
+        std::fs::write(
+            &setup_path,
+            build_signed_test_setup(app, exe_name, Some(seed)),
+        )
+        .unwrap();
+
+        let zip_path = root.join("demo-1.2.3.zip");
+        let zip_bytes = archive::build_deterministic_zip(&archive_entries, mtime).unwrap();
+        std::fs::write(&zip_path, &zip_bytes).unwrap();
+        let (zip_sig, _) =
+            sign::sign_artifact_detached(&zip_path, "dev.ceri.verify", "1.2.3", Some(mtime), seed)
+                .unwrap();
+
+        let tgz_path = root.join("demo-1.2.3.tar.gz");
+        let tgz_bytes = archive::build_deterministic_tar_gz(&archive_entries, mtime).unwrap();
+        std::fs::write(&tgz_path, &tgz_bytes).unwrap();
+        let (tgz_sig, _) =
+            sign::sign_artifact_detached(&tgz_path, "dev.ceri.verify", "1.2.3", Some(mtime), seed)
+                .unwrap();
+
+        let ai_path = root.join("demo-1.2.3-x86_64.AppImage");
+        let ai_bytes = archive::build_deterministic_appimage(
+            "dev.ceri.verify",
+            "1.2.3",
+            "demo",
+            &raw_entries,
+            mtime,
+            "x86_64",
+            Some(seed),
+        )
+        .unwrap();
+        std::fs::write(&ai_path, &ai_bytes).unwrap();
+        let (ai_sig, _) =
+            sign::sign_artifact_detached(&ai_path, "dev.ceri.verify", "1.2.3", Some(mtime), seed)
+                .unwrap();
+
+        let r_dir = verify_artifact_path(app, Some(pk_path), None).expect("verify app dir");
+        let r_deb = verify_artifact_path(&deb_path, Some(pk_path), None).expect("verify deb");
+        let r_setup = verify_artifact_path(&setup_path, Some(pk_path), None).expect("verify setup");
+        let r_zip =
+            verify_artifact_path(&zip_path, Some(pk_path), Some(&zip_sig)).expect("verify zip");
+        let r_tgz =
+            verify_artifact_path(&tgz_path, Some(pk_path), Some(&tgz_sig)).expect("verify tgz");
+        let r_ai =
+            verify_artifact_path(&ai_path, Some(pk_path), Some(&ai_sig)).expect("verify appimage");
+
+        assert_eq!(r_zip.kind, ArtifactKind::Zip);
+        assert_eq!(r_tgz.kind, ArtifactKind::TarGz);
+        assert_eq!(r_ai.kind, ArtifactKind::AppImage);
+        assert!(r_ai.embedded_verified && r_ai.detached_verified);
+        for rep in [&r_dir, &r_deb, &r_setup, &r_zip, &r_tgz, &r_ai] {
+            assert!(rep.manifest_verified && rep.sbom_verified && rep.deep_payload_verified);
+            assert_eq!(
+                rep.payload_sha256, r_dir.payload_sha256,
+                "deep payload root hash must match across {:?}",
+                rep.kind
+            );
+        }
+
+        // cli verify output includes payload_sha256 and deep_payload=true
+        let cli_line = run_verify(&VerifyOptions {
+            artifact: ai_path.clone(),
+            public_key: Some(pk_path.to_path_buf()),
+            sig: None,
+        })
+        .expect("cli verify appimage");
+        assert!(cli_line.contains("verified appimage dev.ceri.verify 1.2.3"));
+        assert!(cli_line.contains("deep_payload=true"));
+        assert!(cli_line.contains(&format!("payload_sha256={}", r_dir.payload_sha256)));
+
+        // injecting an untracked file into zip must be rejected by deep payload verification
+        let mut injected = archive_entries.clone();
+        injected.insert(
+            "app/evil.sh".to_string(),
+            archive::ArchiveEntry {
+                bytes: b"#!/bin/sh\necho pwn\n".to_vec(),
+                executable: true,
+            },
+        );
+        let bad_zip = root.join("injected.zip");
+        std::fs::write(
+            &bad_zip,
+            archive::build_deterministic_zip(&injected, mtime).unwrap(),
+        )
+        .unwrap();
+        assert!(verify_artifact_path(&bad_zip, Some(pk_path), None).is_err());
+
+        // injecting an extra file outside AppDir usr/lib/<pkg>/ must be rejected
+        let mut bad_app_entries = raw_entries.clone();
+        bad_app_entries.insert("extra_payload.dat".to_string(), b"rogue".to_vec());
+        let bad_ai = root.join("injected.AppImage");
+        std::fs::write(
+            &bad_ai,
+            archive::build_deterministic_appimage(
+                "dev.ceri.verify",
+                "1.2.3",
+                "demo",
+                &bad_app_entries,
+                mtime,
+                "x86_64",
+                Some(seed),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(verify_artifact_path(&bad_ai, Some(pk_path), None).is_err());
+
+        // cli --normalize roundtrip across zip, tar.gz, and appimage
+        let norm_zip_out = root.join("norm.zip");
+        let (k_zip, sha_zip) = archive::normalize_artifact_file(&zip_path, &norm_zip_out, mtime)
+            .expect("normalize zip file");
+        assert_eq!(k_zip, "zip");
+        assert_eq!(sha_zip, r_zip.artifact_sha256);
+        let norm_tgz_out = root.join("norm.tar.gz");
+        let (k_tgz, sha_tgz) = archive::normalize_artifact_file(&tgz_path, &norm_tgz_out, mtime)
+            .expect("normalize tgz file");
+        assert_eq!(k_tgz, "tar.gz");
+        assert_eq!(sha_tgz, r_tgz.artifact_sha256);
+    }
+
+    #[test]
+    fn verify_cli_deep_payload_checks_zip_tarball_appimage_and_cross_format_root_hash() {
+        let root = test_temp_dir("deep-payload");
+        let app = root.join("app");
+        std::fs::create_dir_all(app.join("assets")).unwrap();
+        let exe_name = executable_name("demo");
+        std::fs::write(app.join(&exe_name), b"\x7fELF_DEMO_BINARY_W27").unwrap();
+        std::fs::write(app.join("assets/theme.css"), b"body { color: #224466; }").unwrap();
+
+        let seed = [0x42u8; 32];
+        let pub_key = sign::ed25519_public_key(&seed);
+        let pk_path = root.join("release.pub");
+        std::fs::write(&pk_path, format!("{}\n", sign::hex_encode(&pub_key))).unwrap();
+
+        sign::sign_app_manifest(&app, "dev.ceri.verify", "1.2.3", &exe_name, &seed)
+            .expect("sign app manifest + sbom");
+
+        assert_cross_format_deep_verify(&root, &app, &exe_name, &seed, &pk_path);
         let _ = std::fs::remove_dir_all(&root);
     }
 }
