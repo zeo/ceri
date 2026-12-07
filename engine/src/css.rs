@@ -1221,7 +1221,7 @@ impl Color {
         if input.trim().eq_ignore_ascii_case("currentcolor") {
             return None;
         }
-        crate::colors::parse(input, Self::BLACK)
+        parse_color_with_current(input, Self::BLACK)
     }
 }
 
@@ -1679,7 +1679,7 @@ type CascadeStyleEntry = (CascadeStyleKey, Rc<Cascade>, Rc<Style>);
 
 #[derive(Default)]
 struct StyleMemo {
-    entries: HashMap<(NodeId, Option<PseudoElement>), Vec<MemoizedStyle>>,
+    entries: HashMap<(NodeId, u32), Vec<MemoizedStyle>>,
     // keeps the Rc<Cascade> alive so its pointer stays unique for the duration of the pass
     by_cascade: HashMap<u64, Vec<CascadeStyleEntry>>,
     // the distinct styles of the pass by a hash of a few fields, so the many elements a page
@@ -1744,7 +1744,7 @@ impl StyleMemo {
 }
 
 // the content string of each generated box asked about, which layout asks on every visit
-type ContentMemo = HashMap<(NodeId, Option<PseudoElement>), Option<String>>;
+type ContentMemo = HashMap<(NodeId, u32), Option<String>>;
 
 // the declaration that won each property of an element, with its rank and place in the order
 type Cascade = HashMap<String, (Specificity, usize, String)>;
@@ -1942,9 +1942,9 @@ struct Cascades {
     hovered: Option<NodeId>,
     // the style pass the matching was last checked in
     pass: u64,
-    entries: HashMap<(NodeId, Option<PseudoElement>), KeptCascade>,
+    entries: HashMap<(NodeId, u32), KeptCascade>,
     // pseudo-elements present in entries, so localized invalidation removes them without scanning
-    seen_pseudos: Vec<PseudoElement>,
+    seen_pseudos: Vec<u32>,
     // the distinct cascades kept, by a hash of their declarations, so the many elements a
     // page styles alike hold one between them
     shared: HashMap<u64, Vec<std::rc::Weak<Cascade>>>,
@@ -3210,6 +3210,7 @@ pub(crate) struct Gradient {
     pub(crate) kind: GradientKind,
     pub(crate) repeating: bool,
     pub(crate) stops: Vec<GradientStop>,
+    pub(crate) interpolation: Option<ColorInterpolation>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -3632,6 +3633,7 @@ pub(crate) enum BlendMode {
     Saturation,
     Color,
     Luminosity,
+    PlusLighter,
 }
 
 impl BlendMode {
@@ -3653,6 +3655,7 @@ impl BlendMode {
             "saturation" => Some(Self::Saturation),
             "color" => Some(Self::Color),
             "luminosity" => Some(Self::Luminosity),
+            "plus-lighter" => Some(Self::PlusLighter),
             _ => None,
         }
     }
@@ -5202,6 +5205,7 @@ pub(crate) struct Style {
     pub opacity: f32,
     pub(crate) mix_blend_mode: BlendMode,
     pub(crate) overlay: Overlay,
+    pub(crate) view_transition_name: Option<ViewTransitionName>,
     pub(crate) isolate: bool,
     pub(crate) backgrounds: Option<LayerList>,
     pub(crate) masks: Option<LayerList>,
@@ -5452,6 +5456,7 @@ impl Style {
             opacity: 1.0,
             mix_blend_mode: BlendMode::Normal,
             overlay: Overlay::None,
+            view_transition_name: None,
             isolate: false,
             backgrounds: None,
             masks: None,
@@ -6276,6 +6281,7 @@ impl BucketSet {
         false
     }
 
+    #[inline(always)]
     fn for_each_candidate(
         &self,
         subject: &Element,
@@ -6345,7 +6351,11 @@ impl BucketSet {
 #[derive(Clone, Debug, Default)]
 struct RuleIndex {
     normal: BucketSet,
+    before: Option<Box<BucketSet>>,
+    after: Option<Box<BucketSet>>,
+    backdrop: Option<Box<BucketSet>>,
     by_pseudo: HashMap<PseudoElement, BucketSet>,
+    has_vt_pseudos: bool,
 }
 
 impl RuleIndex {
@@ -6410,7 +6420,25 @@ impl RuleIndex {
                 let entry = SelectorEntry::new(position, selector_index, selector, subject);
                 let target = match subject.pseudo_element {
                     None => &mut index.normal,
-                    Some(pseudo) => index.by_pseudo.entry(pseudo).or_default(),
+                    Some(PseudoElement::Before) => {
+                        index.before.get_or_insert_with(Default::default)
+                    }
+                    Some(PseudoElement::After) => index.after.get_or_insert_with(Default::default),
+                    Some(PseudoElement::Backdrop) => {
+                        index.backdrop.get_or_insert_with(Default::default)
+                    }
+                    Some(pseudo) => {
+                        if matches!(
+                            pseudo,
+                            PseudoElement::ViewTransitionGroup(ViewTransitionTarget::Any)
+                                | PseudoElement::ViewTransitionImagePair(ViewTransitionTarget::Any)
+                                | PseudoElement::ViewTransitionOld(ViewTransitionTarget::Any)
+                                | PseudoElement::ViewTransitionNew(ViewTransitionTarget::Any)
+                        ) {
+                            index.has_vt_pseudos = true;
+                        }
+                        index.by_pseudo.entry(pseudo).or_default()
+                    }
                 };
                 if let Some(id) = subject.id.as_ref() {
                     target.by_id.entry(id.clone()).or_default().push(entry);
@@ -6458,17 +6486,45 @@ impl RuleIndex {
     fn buckets(&self, pseudo: Option<PseudoElement>) -> Option<&BucketSet> {
         match pseudo {
             None => Some(&self.normal),
+            Some(PseudoElement::Before) => self.before.as_deref(),
+            Some(PseudoElement::After) => self.after.as_deref(),
+            Some(PseudoElement::Backdrop) => self.backdrop.as_deref(),
             Some(pseudo) => self.by_pseudo.get(&pseudo),
         }
     }
 
+    #[inline]
+    fn wildcard_buckets(&self, pseudo: Option<PseudoElement>) -> Option<&BucketSet> {
+        if !self.has_vt_pseudos {
+            return None;
+        }
+        let wild = pseudo.and_then(PseudoElement::wildcard_fallback)?;
+        self.by_pseudo.get(&wild)
+    }
+
+    #[inline]
+    fn for_each_bucket(&self, pseudo: Option<PseudoElement>, mut visit: impl FnMut(&BucketSet)) {
+        if let Some(buckets) = self.buckets(pseudo) {
+            visit(buckets);
+        }
+        if let Some(buckets) = self.wildcard_buckets(pseudo) {
+            visit(buckets);
+        }
+    }
+
+    #[inline]
     fn has_candidates(
         &self,
         subject: &Element,
         pseudo: Option<PseudoElement>,
         is_root: bool,
     ) -> bool {
-        self.buckets(pseudo)
+        if let Some(buckets) = self.buckets(pseudo)
+            && buckets.has_candidates(subject, is_root)
+        {
+            return true;
+        }
+        self.wildcard_buckets(pseudo)
             .is_some_and(|buckets| buckets.has_candidates(subject, is_root))
     }
 
@@ -6477,10 +6533,15 @@ impl RuleIndex {
         subject: &Element,
         pseudo: Option<PseudoElement>,
         is_root: bool,
-        check: impl FnMut(SelectorEntry) -> bool,
+        mut check: impl FnMut(SelectorEntry) -> bool,
     ) -> bool {
-        self.buckets(pseudo)
-            .is_some_and(|buckets| buckets.any_candidate(subject, is_root, check))
+        if let Some(buckets) = self.buckets(pseudo)
+            && buckets.any_candidate(subject, is_root, &mut check)
+        {
+            return true;
+        }
+        self.wildcard_buckets(pseudo)
+            .is_some_and(|buckets| buckets.any_candidate(subject, is_root, &mut check))
     }
 
     fn rule_candidates(
@@ -6489,11 +6550,10 @@ impl RuleIndex {
         pseudo: Option<PseudoElement>,
         is_root: bool,
     ) -> Vec<usize> {
-        let Some(buckets) = self.buckets(pseudo) else {
-            return Vec::new();
-        };
         let mut rules = Vec::new();
-        buckets.for_each_candidate(subject, is_root, |entry| rules.push(entry.rule as usize));
+        self.for_each_bucket(pseudo, |buckets| {
+            buckets.for_each_candidate(subject, is_root, |entry| rules.push(entry.rule as usize));
+        });
         rules.sort_unstable();
         rules.dedup();
         rules
@@ -9908,7 +9968,7 @@ impl Stylesheet {
         if !self.has_generated_content() && !context.document.has_shadow_roots() {
             return None;
         }
-        let key = (context.node, context.pseudo);
+        let key = (context.node, pseudo_cache_key(context.pseudo));
         let known = CONTENT_MEMO.with(|memo| memo.borrow().as_ref()?.get(&key).cloned());
         if let Some(content) = known {
             return content;
@@ -10005,7 +10065,7 @@ impl Stylesheet {
     }
 
     pub(crate) fn style_for_rc(&self, context: StyleContext<'_>) -> Rc<Style> {
-        let key = (context.node, context.pseudo);
+        let key = (context.node, pseudo_cache_key(context.pseudo));
         let environment = layout_environment();
         let zero_font = ZERO_FONT.with(std::cell::Cell::get);
         let lookup = STYLE_MEMO.with(|memo| {
@@ -11627,11 +11687,98 @@ impl Stylesheet {
             host_only,
         } = target;
         let is_root = is_root_element(document, node, state);
-        let Some(buckets) = self.index.buckets(pseudo) else {
-            return;
-        };
         let elem_bloom = element.class_bloom();
         let active_flags = active_state_flags(state);
+        if let Some(buckets) = self.index.buckets(pseudo) {
+            buckets.for_each_candidate(element, is_root, |entry| {
+                if !entry.passes_prefilter(elem_bloom, ancestors, active_flags) {
+                    return;
+                }
+                let Some(rule) = self.rules.get(entry.rule as usize) else {
+                    return;
+                };
+                let selector = &rule.selectors[entry.selector_index()];
+                if host_only && !selector.names_host() {
+                    return;
+                }
+                if !rule.applies(document, node, state) {
+                    return;
+                }
+                let proximity = if rule.scopes == 0 {
+                    let ok = if pseudo.is_none() {
+                        selector.matches_part_element(
+                            selector.parts.len() - 1,
+                            element,
+                            document,
+                            node,
+                            state,
+                        )
+                    } else {
+                        selector.matches_checked_element(element, document, node, pseudo, state)
+                    };
+                    if !ok {
+                        return;
+                    }
+                    0
+                } else {
+                    let Some(hops) = match_scoped_rule(
+                        &self.scope_chains[rule.scopes as usize - 1],
+                        selector,
+                        document,
+                        node,
+                        pseudo,
+                        state,
+                    ) else {
+                        return;
+                    };
+                    scope_proximity_bits(hops)
+                };
+                matched.push(MatchedRuleKey {
+                    author,
+                    rule: entry.rule,
+                    specificity: selector.specificity(),
+                    proximity,
+                });
+            });
+        }
+        if self.index.has_vt_pseudos
+            && let Some(buckets) = self.index.wildcard_buckets(pseudo)
+        {
+            self.collect_matched_rules_in_buckets(
+                buckets,
+                target,
+                is_root,
+                elem_bloom,
+                ancestors,
+                active_flags,
+                author,
+                matched,
+            );
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn collect_matched_rules_in_buckets(
+        &self,
+        buckets: &BucketSet,
+        target: CascadeTarget<'_>,
+        is_root: bool,
+        elem_bloom: u64,
+        ancestors: u128,
+        active_flags: u8,
+        author: bool,
+        matched: &mut Vec<MatchedRuleKey>,
+    ) {
+        let CascadeTarget {
+            element,
+            document,
+            node,
+            pseudo,
+            state,
+            host_only,
+        } = target;
         buckets.for_each_candidate(element, is_root, |entry| {
             if !entry.passes_prefilter(elem_bloom, ancestors, active_flags) {
                 return;
@@ -11698,11 +11845,92 @@ impl Stylesheet {
             host_only,
         } = target;
         let is_root = is_root_element(document, node, state);
-        let Some(buckets) = self.index.buckets(pseudo) else {
-            return;
-        };
         let elem_bloom = element.class_bloom();
         let active_flags = active_state_flags(state);
+        if let Some(buckets) = self.index.buckets(pseudo) {
+            buckets.for_each_candidate(element, is_root, |entry| {
+                if !entry.passes_prefilter(elem_bloom, ancestors, active_flags) {
+                    return;
+                }
+                let Some(rule) = self.rules.get(entry.rule as usize) else {
+                    return;
+                };
+                let selector = &rule.selectors[entry.selector_index()];
+                if host_only && !selector.names_host() {
+                    return;
+                }
+                if !rule.applies(document, node, state) {
+                    return;
+                }
+                let proximity = if rule.scopes == 0 {
+                    let ok = if pseudo.is_none() {
+                        selector.matches_part_element(
+                            selector.parts.len() - 1,
+                            element,
+                            document,
+                            node,
+                            state,
+                        )
+                    } else {
+                        selector.matches_checked_element(element, document, node, pseudo, state)
+                    };
+                    if !ok {
+                        return;
+                    }
+                    0
+                } else {
+                    let Some(hops) = match_scoped_rule(
+                        &self.scope_chains[rule.scopes as usize - 1],
+                        selector,
+                        document,
+                        node,
+                        pseudo,
+                        state,
+                    ) else {
+                        return;
+                    };
+                    scope_proximity_bits(hops)
+                };
+                let specificity = selector.specificity();
+                push_rule_declarations(rule, specificity, proximity, values);
+            });
+        }
+        if self.index.has_vt_pseudos
+            && let Some(buckets) = self.index.wildcard_buckets(pseudo)
+        {
+            self.collect_declarations_in_buckets(
+                buckets,
+                target,
+                is_root,
+                elem_bloom,
+                ancestors,
+                active_flags,
+                values,
+            );
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn collect_declarations_in_buckets<'a>(
+        &'a self,
+        buckets: &BucketSet,
+        target: CascadeTarget<'_>,
+        is_root: bool,
+        elem_bloom: u64,
+        ancestors: u128,
+        active_flags: u8,
+        values: &mut HashMap<Cow<'a, str>, (Specificity, usize, Cow<'a, str>)>,
+    ) {
+        let CascadeTarget {
+            element,
+            document,
+            node,
+            pseudo,
+            state,
+            host_only,
+        } = target;
         buckets.for_each_candidate(element, is_root, |entry| {
             if !entry.passes_prefilter(elem_bloom, ancestors, active_flags) {
                 return;
@@ -11829,6 +12057,113 @@ impl Stylesheet {
             || with_user_agent_sheet(|ua| ua.styled_pseudo_elements.contains(&pseudo))
     }
 
+    // computes style and animation timing for a view-transition pseudo-element on the root
+    #[cfg_attr(debug_assertions, inline(never))]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn view_transition_pseudo_style(
+        &self,
+        document: &Document,
+        root_node: NodeId,
+        pseudo: PseudoElement,
+        only_child: bool,
+        parent_pointer_events: bool,
+        elapsed_ms: u64,
+        parent: (f32, Color, FontWeight, SharedText),
+        state: &StyleState,
+        inherited_timing: (u64, u64, Timing),
+    ) -> (Box<Style>, u64, u64, Timing, bool) {
+        let prev_only = VT_ONLY_CHILD.with(|flag| flag.replace(only_child));
+        let mut vt_state = state.clone();
+        vt_state.clock = elapsed_ms;
+        let cascaded =
+            self.cascaded_values_with_memo(document, root_node, Some(pseudo), &vt_state, false);
+        let mut builder = AnimationBuilder::default();
+        let mut has_explicit_duration = false;
+        let mut has_explicit_delay = false;
+        let mut has_explicit_timing = false;
+        let mut inherit_duration = false;
+        let mut inherit_delay = false;
+        let mut inherit_timing = false;
+        for (property, (_, _, value)) in cascaded.iter() {
+            let trimmed = value.trim();
+            if property == "animation-duration" && trimmed.eq_ignore_ascii_case("inherit") {
+                inherit_duration = true;
+                continue;
+            }
+            if property == "animation-delay" && trimmed.eq_ignore_ascii_case("inherit") {
+                inherit_delay = true;
+                continue;
+            }
+            if property == "animation-timing-function" && trimmed.eq_ignore_ascii_case("inherit") {
+                inherit_timing = true;
+                continue;
+            }
+            if builder.apply(property, value) {
+                match property.as_str() {
+                    "animation" => {
+                        has_explicit_duration = true;
+                        has_explicit_delay = true;
+                        has_explicit_timing = true;
+                    }
+                    "animation-duration" => has_explicit_duration = true,
+                    "animation-delay" => has_explicit_delay = true,
+                    "animation-timing-function" => has_explicit_timing = true,
+                    _ => {}
+                }
+            }
+        }
+        let has_custom_anim = builder
+            .animation
+            .as_ref()
+            .is_some_and(|a| self.keyframes.iter().any(|f| f.name == a.name));
+        let duration = if inherit_duration && !has_explicit_duration {
+            inherited_timing.0
+        } else if let Some(d) = builder.duration {
+            d
+        } else if let Some(a) = &builder.animation {
+            a.duration
+        } else {
+            inherited_timing.0
+        };
+        let delay = if inherit_delay && !has_explicit_delay {
+            inherited_timing.1
+        } else if let Some(d) = builder.delay {
+            d
+        } else if let Some(a) = &builder.animation {
+            a.delay
+        } else {
+            inherited_timing.1
+        };
+        let timing = if inherit_timing && !has_explicit_timing {
+            inherited_timing.2
+        } else if let Some(t) = builder.timing {
+            t
+        } else if let Some(a) = &builder.animation {
+            a.timing
+        } else {
+            inherited_timing.2
+        };
+        let mut style = self.style_for(StyleContext {
+            document,
+            node: root_node,
+            pseudo: Some(pseudo),
+            parent_font_size: parent.0,
+            parent_color: parent.1,
+            parent_weight: parent.2,
+            parent_text: parent.3,
+            state: &vt_state,
+        });
+        if !cascaded.contains_key("pointer-events")
+            || cascaded
+                .get("pointer-events")
+                .is_some_and(|(_, _, v)| v.trim().eq_ignore_ascii_case("inherit"))
+        {
+            style.pointer_events = parent_pointer_events;
+        }
+        VT_ONLY_CHILD.with(|flag| flag.set(prev_only));
+        (Box::new(style), duration, delay, timing, has_custom_anim)
+    }
+
     pub(crate) fn font_faces(&self) -> &[FontFaceRule] {
         &self.font_faces
     }
@@ -11896,8 +12231,8 @@ impl Stylesheet {
     // change, and everything where :has() can
     fn drop_reached_cascades(
         &self,
-        entries: &mut HashMap<(NodeId, Option<PseudoElement>), KeptCascade>,
-        seen_pseudos: &[PseudoElement],
+        entries: &mut HashMap<(NodeId, u32), KeptCascade>,
+        seen_pseudos: &[u32],
         document: &Document,
         since: u64,
     ) {
@@ -11942,9 +12277,9 @@ impl Stylesheet {
                     if !visited.insert(node) {
                         return false;
                     }
-                    entries.remove(&(node, None));
-                    for &pseudo in seen_pseudos {
-                        entries.remove(&(node, Some(pseudo)));
+                    entries.remove(&(node, 0));
+                    for &pseudo_key in seen_pseudos {
+                        entries.remove(&(node, pseudo_key));
                     }
                     true
                 });
@@ -12256,7 +12591,8 @@ impl Stylesheet {
             .element(node)
             .and_then(|element| element.attr("style"))
             .filter(|_| pseudo.is_none() && !document.style_blocked(node));
-        let key = (node, pseudo);
+        let pseudo_key = pseudo_cache_key(pseudo);
+        let key = (node, pseudo_key);
         {
             let mut cascades = self.cascades.borrow_mut();
             let pass = STYLE_PASS.with(std::cell::Cell::get);
@@ -12320,10 +12656,8 @@ impl Stylesheet {
         }
         let values = self.cascade_shared(document, node, pseudo, state);
         let mut cascades = self.cascades.borrow_mut();
-        if let Some(pseudo) = pseudo
-            && !cascades.seen_pseudos.contains(&pseudo)
-        {
-            cascades.seen_pseudos.push(pseudo);
+        if pseudo_key != 0 && !cascades.seen_pseudos.contains(&pseudo_key) {
+            cascades.seen_pseudos.push(pseudo_key);
         }
         cascades
             .entries
@@ -13079,9 +13413,90 @@ struct CompoundSelector {
     pseudo_element: Option<PseudoElement>,
     shadow_pseudo: Option<ShadowPseudo>,
     part_hover: bool,
+    vt_only_child: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ViewTransitionName(std::num::NonZeroU32);
+
+thread_local! {
+    static VIEW_TRANSITION_NAMES: RefCell<crate::intern::Table<String>> =
+        RefCell::new(crate::intern::Table::new());
+    static VT_ONLY_CHILD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+impl ViewTransitionName {
+    const ROOT: Self = Self(std::num::NonZeroU32::new(1).unwrap());
+
+    pub(crate) fn intern(name: &str) -> Self {
+        if name == "root" {
+            return Self::ROOT;
+        }
+        let id = VIEW_TRANSITION_NAMES.with(|table| {
+            let mut table = table.borrow_mut();
+            table
+                .find(name)
+                .unwrap_or_else(|| table.insert(name, Rc::new(name.to_string())))
+        });
+        Self(std::num::NonZeroU32::new(id + 2).expect("interned view-transition-name id"))
+    }
+
+    pub(crate) fn as_string(self) -> String {
+        if self == Self::ROOT {
+            return "root".to_string();
+        }
+        VIEW_TRANSITION_NAMES.with(|table| {
+            table
+                .borrow()
+                .get(self.0.get() - 2)
+                .map(|s| (*s).clone())
+                .unwrap_or_default()
+        })
+    }
+}
+
+fn is_valid_view_transition_ident(value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("none")
+        || CSS_WIDE_KEYWORDS.contains(&trimmed.to_ascii_lowercase().as_str())
+    {
+        return false;
+    }
+    let mut chars = trimmed.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    let valid_start =
+        first.is_ascii_alphabetic() || first == '_' || first == '-' || !first.is_ascii();
+    if !valid_start {
+        return false;
+    }
+    // css custom-ident forbids `--` starting with only dashes if empty, and digits right after `-`
+    if first == '-'
+        && let Some(second) = trimmed.chars().nth(1)
+        && second.is_ascii_digit()
+    {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || !c.is_ascii())
+}
+
+fn parse_view_transition_name(value: &str) -> Option<Option<ViewTransitionName>> {
+    let trimmed = value.trim();
+    if trimmed.eq_ignore_ascii_case("none") {
+        return Some(None);
+    }
+    is_valid_view_transition_ident(trimmed).then(|| Some(ViewTransitionName::intern(trimmed)))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ViewTransitionTarget {
+    Any,
+    Named(ViewTransitionName),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PseudoElement {
     Before,
     After,
@@ -13100,9 +13515,66 @@ pub(crate) enum PseudoElement {
     ScrollbarCorner,
     // the box a modal dialog lays over the page beneath it
     Backdrop,
+    // css view transitions level 1 pseudo-element tree
+    ViewTransition,
+    ViewTransitionGroup(ViewTransitionTarget),
+    ViewTransitionImagePair(ViewTransitionTarget),
+    ViewTransitionOld(ViewTransitionTarget),
+    ViewTransitionNew(ViewTransitionTarget),
     // a pseudo-element the engine does not draw, such as ::placeholder; its rules parse and
     // never apply
     Unrendered,
+}
+
+#[inline]
+fn pseudo_cache_key(pseudo: Option<PseudoElement>) -> u32 {
+    match pseudo {
+        None => 0,
+        Some(p) => p.packed_key(),
+    }
+}
+
+impl PseudoElement {
+    #[inline]
+    fn packed_key(self) -> u32 {
+        match self {
+            Self::Before => 1,
+            Self::After => 2,
+            Self::Placeholder => 3,
+            Self::Selection => 4,
+            Self::Marker => 5,
+            Self::SliderTrack => 6,
+            Self::SliderThumb => 7,
+            Self::Scrollbar => 8,
+            Self::ScrollbarTrack => 9,
+            Self::ScrollbarThumb => 10,
+            Self::ScrollbarCorner => 11,
+            Self::Backdrop => 12,
+            Self::ViewTransition => 13,
+            Self::Unrendered => 14,
+            Self::ViewTransitionGroup(t) => (15 << 27) | t.key(),
+            Self::ViewTransitionImagePair(t) => (16 << 27) | t.key(),
+            Self::ViewTransitionOld(t) => (17 << 27) | t.key(),
+            Self::ViewTransitionNew(t) => (18 << 27) | t.key(),
+        }
+    }
+}
+
+impl std::hash::Hash for PseudoElement {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.packed_key().hash(state);
+    }
+}
+
+impl ViewTransitionTarget {
+    #[inline]
+    fn key(self) -> u32 {
+        match self {
+            Self::Any => 0,
+            Self::Named(n) => n.0.get(),
+        }
+    }
 }
 
 impl PseudoElement {
@@ -13120,8 +13592,48 @@ impl PseudoElement {
             Self::ScrollbarThumb => "::-webkit-scrollbar-thumb",
             Self::ScrollbarCorner => "::-webkit-scrollbar-corner",
             Self::Backdrop => "::backdrop",
+            Self::ViewTransition => "::view-transition",
+            Self::ViewTransitionGroup(_) => "::view-transition-group",
+            Self::ViewTransitionImagePair(_) => "::view-transition-image-pair",
+            Self::ViewTransitionOld(_) => "::view-transition-old",
+            Self::ViewTransitionNew(_) => "::view-transition-new",
             Self::Unrendered => "::unrendered",
         }
+    }
+
+    pub(crate) fn wildcard_fallback(self) -> Option<Self> {
+        match self {
+            Self::ViewTransitionGroup(ViewTransitionTarget::Named(_)) => {
+                Some(Self::ViewTransitionGroup(ViewTransitionTarget::Any))
+            }
+            Self::ViewTransitionImagePair(ViewTransitionTarget::Named(_)) => {
+                Some(Self::ViewTransitionImagePair(ViewTransitionTarget::Any))
+            }
+            Self::ViewTransitionOld(ViewTransitionTarget::Named(_)) => {
+                Some(Self::ViewTransitionOld(ViewTransitionTarget::Any))
+            }
+            Self::ViewTransitionNew(ViewTransitionTarget::Named(_)) => {
+                Some(Self::ViewTransitionNew(ViewTransitionTarget::Any))
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn specificity_type_count(self) -> u32 {
+        match self {
+            Self::ViewTransitionGroup(ViewTransitionTarget::Any)
+            | Self::ViewTransitionImagePair(ViewTransitionTarget::Any)
+            | Self::ViewTransitionOld(ViewTransitionTarget::Any)
+            | Self::ViewTransitionNew(ViewTransitionTarget::Any) => 0,
+            _ => 1,
+        }
+    }
+
+    pub(crate) fn is_view_transition_leaf(self) -> bool {
+        matches!(
+            self,
+            Self::ViewTransitionOld(_) | Self::ViewTransitionNew(_)
+        )
     }
 
     pub(crate) fn is_control_part(self) -> bool {
@@ -13134,6 +13646,15 @@ impl PseudoElement {
                 | Self::ScrollbarThumb
                 | Self::ScrollbarCorner
         )
+    }
+}
+
+#[inline]
+fn pseudo_matches(rule: Option<PseudoElement>, query: Option<PseudoElement>) -> bool {
+    match (rule, query) {
+        (a, b) if a == b => true,
+        (Some(r), Some(q)) => q.wildcard_fallback() == Some(r),
+        _ => false,
     }
 }
 
@@ -13488,9 +14009,10 @@ impl Selector {
             return false;
         };
         last.compound.shadow_pseudo.is_none()
-            && last.compound.pseudo_element == pseudo
+            && pseudo_matches(last.compound.pseudo_element, pseudo)
             && (!last.compound.part_hover
                 || pseudo.is_some_and(|part| state.hovered_part == Some((node, part))))
+            && (!last.compound.vt_only_child || VT_ONLY_CHILD.with(std::cell::Cell::get))
             && self.matches_part_element(self.parts.len() - 1, element, document, node, state)
     }
 
@@ -13601,9 +14123,14 @@ impl Selector {
                 candidate.is_some_and(|c| self.matches_part(index - 1, document, c, state))
             }
             Some(Combinator::Descendant) => {
+                let prev = &self.parts[index - 1].compound;
+                let prev_bloom = prev.class_bloom;
+                let prev_tag = prev.tag.as_deref();
                 let mut cur = node;
                 while let Some(ancestor) = document.parent(cur) {
                     if let Some(el) = document.element(ancestor)
+                        && (el.class_bloom() & prev_bloom) == prev_bloom
+                        && prev_tag.is_none_or(|t| t == el.name)
                         && self.matches_part_element(index - 1, el, document, ancestor, state)
                     {
                         return true;
@@ -13814,6 +14341,7 @@ impl CompoundSelector {
             .any(|pseudo| matches!(pseudo, PseudoClass::Host(_)))
     }
 
+    #[inline]
     fn matches(
         &self,
         element: &Element,
@@ -13821,8 +14349,8 @@ impl CompoundSelector {
         node: NodeId,
         state: &StyleState,
     ) -> bool {
-        self.tag.as_deref().is_none_or(|tag| tag == element.name)
-            && (element.class_bloom() & self.class_bloom) == self.class_bloom
+        (element.class_bloom() & self.class_bloom) == self.class_bloom
+            && self.tag.as_deref().is_none_or(|tag| tag == element.name)
             && self
                 .id
                 .as_deref()
@@ -13876,10 +14404,13 @@ impl CompoundSelector {
             u32::from(self.id.is_some()) + pseudo_specificity.0 + shadow_specificity.0,
             (self.classes.len() + self.attributes.len()) as u32
                 + u32::from(self.part_hover)
+                + u32::from(self.vt_only_child)
                 + pseudo_specificity.1
                 + shadow_specificity.1,
             u32::from(self.tag.is_some())
-                + u32::from(self.pseudo_element.is_some())
+                + self
+                    .pseudo_element
+                    .map_or(0, PseudoElement::specificity_type_count)
                 + pseudo_specificity.2
                 + shadow_specificity.2,
         )
@@ -14895,6 +15426,7 @@ fn parse_compound_selector(source: &str, cursor: &mut usize) -> Result<CompoundS
         pseudo_element: None,
         shadow_pseudo: None,
         part_hover: false,
+        vt_only_child: false,
     };
     let start = *cursor;
     while *cursor < source.len() {
@@ -14979,6 +15511,50 @@ fn parse_compound_selector(source: &str, cursor: &mut usize) -> Result<CompoundS
                     });
                     continue;
                 }
+                if double && name == "view-transition" {
+                    if selector.shadow_pseudo.is_some() || selector.pseudo_element.is_some() {
+                        return Err(format!("selector has two pseudo elements: {source}"));
+                    }
+                    if source.as_bytes().get(*cursor) == Some(&b'(') {
+                        return Err(format!("::view-transition takes no argument: {source}"));
+                    }
+                    selector.pseudo_element = Some(PseudoElement::ViewTransition);
+                    continue;
+                }
+                if double
+                    && matches!(
+                        name.as_str(),
+                        "view-transition-group"
+                            | "view-transition-image-pair"
+                            | "view-transition-old"
+                            | "view-transition-new"
+                    )
+                {
+                    if selector.shadow_pseudo.is_some() || selector.pseudo_element.is_some() {
+                        return Err(format!("selector has two pseudo elements: {source}"));
+                    }
+                    if source.as_bytes().get(*cursor) != Some(&b'(') {
+                        return Err(format!("::{name} requires an argument: {source}"));
+                    }
+                    let argument = parse_function_argument(source, cursor)?;
+                    let trimmed = argument.trim();
+                    let target = if trimmed == "*" {
+                        ViewTransitionTarget::Any
+                    } else if is_valid_view_transition_ident(trimmed) {
+                        ViewTransitionTarget::Named(ViewTransitionName::intern(trimmed))
+                    } else {
+                        return Err(format!("invalid ::{name} argument: {source}"));
+                    };
+                    selector.pseudo_element = Some(match name.as_str() {
+                        "view-transition-group" => PseudoElement::ViewTransitionGroup(target),
+                        "view-transition-image-pair" => {
+                            PseudoElement::ViewTransitionImagePair(target)
+                        }
+                        "view-transition-old" => PseudoElement::ViewTransitionOld(target),
+                        _ => PseudoElement::ViewTransitionNew(target),
+                    });
+                    continue;
+                }
                 let element = match name.as_str() {
                     "before" => Some(PseudoElement::Before),
                     "after" => Some(PseudoElement::After),
@@ -15025,6 +15601,14 @@ fn parse_compound_selector(source: &str, cursor: &mut usize) -> Result<CompoundS
                         .is_some_and(PseudoElement::is_control_part)
                 {
                     selector.part_hover = true;
+                    continue;
+                }
+                if name == "only-child"
+                    && selector
+                        .pseudo_element
+                        .is_some_and(PseudoElement::is_view_transition_leaf)
+                {
+                    selector.vt_only_child = true;
                     continue;
                 }
                 let functional = source.as_bytes().get(*cursor) == Some(&b'(');
@@ -18940,6 +19524,7 @@ fn reset_property(style: &mut Style, from: &Style, property: &str) {
         "opacity" => style.opacity = from.opacity,
         "mix-blend-mode" => style.mix_blend_mode = from.mix_blend_mode,
         "overlay" => style.overlay = from.overlay,
+        "view-transition-name" => style.view_transition_name = from.view_transition_name,
         "isolation" => style.isolate = from.isolate,
         "anchor-name" => mutate_anchor_style(style, |data| {
             data.anchor_names = from
@@ -19584,6 +20169,7 @@ const SUPPORTED_PROPERTIES: &[&str] = &[
     "border-end-end-radius",
     "overflow-inline",
     "overflow-block",
+    "view-transition-name",
     "width",
     "z-index",
 ];
@@ -19959,6 +20545,12 @@ pub(crate) fn supports_declaration(property: &str, value: &str) -> bool {
                 || lower.contains("var(")
                 || matches!(lower.as_str(), "none" | "auto")
         }
+        "view-transition-name" => {
+            let lower = value.trim().to_ascii_lowercase();
+            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
+                || lower.contains("var(")
+                || parse_view_transition_name(value).is_some()
+        }
         "transition-behavior" => {
             let lower = value.trim().to_ascii_lowercase();
             CSS_WIDE_KEYWORDS.contains(&lower.as_str())
@@ -20169,6 +20761,40 @@ pub(crate) fn supports_declaration(property: &str, value: &str) -> bool {
             CSS_WIDE_KEYWORDS.contains(&lower.as_str())
                 || lower.contains("var(")
                 || matches!(lower.as_str(), "auto" | "srgb" | "linearrgb")
+        }
+        "color"
+        | "background-color"
+        | "border-top-color"
+        | "border-right-color"
+        | "border-bottom-color"
+        | "border-left-color"
+        | "outline-color"
+        | "text-decoration-color" => {
+            let lower = value.trim().to_ascii_lowercase();
+            CSS_WIDE_KEYWORDS.contains(&lower.as_str())
+                || lower.contains("var(")
+                || lower == "currentcolor"
+                || crate::colors::names_system_color(&lower)
+                || parse_color(value).is_some()
+        }
+        "background-image" => {
+            let lower = value.trim().to_ascii_lowercase();
+            if CSS_WIDE_KEYWORDS.contains(&lower.as_str()) || lower.contains("var(") {
+                true
+            } else {
+                split_top_level(value).into_iter().all(|part| {
+                    let p = part.trim().to_ascii_lowercase();
+                    if p.starts_with("linear-gradient(")
+                        || p.starts_with("repeating-linear-gradient(")
+                        || p.starts_with("radial-gradient(")
+                        || p.starts_with("repeating-radial-gradient(")
+                    {
+                        parse_gradient(part.trim()).is_some()
+                    } else {
+                        true
+                    }
+                })
+            }
         }
         _ => true,
     }
@@ -20415,6 +21041,12 @@ select { padding: 1px 20px 1px 4px; text-align: start; background-color: white }
 button, select, meter, progress, input[type="button" i], input[type="submit" i], input[type="reset" i], input[type="color" i], input[type="search" i] { box-sizing: border-box }
 [popover]:not(:popover-open):not(dialog[open]) { display: none }
 [popover]:popover-open { overlay: auto }
+:popover-open::backdrop { display: block; position: fixed; inset: 0; pointer-events: none !important; background-color: transparent }
+:root { view-transition-name: root }
+::view-transition { display: block; position: fixed; inset: 0; pointer-events: none }
+::view-transition-group(*) { display: block; position: absolute; top: 0; left: 0; animation-duration: 0.25s; animation-fill-mode: both }
+::view-transition-image-pair(*) { display: block; position: absolute; inset: 0; isolation: isolate; animation-duration: inherit; animation-fill-mode: inherit }
+::view-transition-old(*), ::view-transition-new(*) { display: block; position: absolute; inset: 0; width: 100%; height: 100%; animation-duration: inherit; animation-fill-mode: inherit; mix-blend-mode: plus-lighter }
 [popover] { position: fixed; inset: 0; width: fit-content; height: fit-content; margin: auto; border: solid; padding: 0.25em; overflow: auto; color: CanvasText; background-color: Canvas }
 input[type="checkbox" i], input[type="radio" i] { box-sizing: border-box; width: 13px; height: 13px; margin: 3px 3px 3px 4px; padding: 0; border: 1px solid #767676; border-radius: 2px; background-color: white }
 input[type="radio" i] { border-radius: 50%; margin: 3px 3px 0 5px }
@@ -20431,19 +21063,22 @@ button:disabled, select:disabled, input[type="button" i]:disabled, input[type="s
 select:disabled { opacity: 0.7 }
 "#;
 
+#[cfg_attr(debug_assertions, inline(never))]
+fn parse_user_agent_sheet() -> Box<Stylesheet> {
+    let mut sheet = Stylesheet::parse(USER_AGENT_CSS).expect("the user agent stylesheet parses");
+    for rule in &mut sheet.rules {
+        rule.layer = USER_AGENT_LAYER;
+    }
+    Box::new(sheet)
+}
+
 thread_local! {
     // parsed once per engine thread and dropped cleanly when the thread exits
-    static USER_AGENT_SHEET: Stylesheet = {
-        let mut sheet = Stylesheet::parse(USER_AGENT_CSS).expect("the user agent stylesheet parses");
-        for rule in &mut sheet.rules {
-            rule.layer = USER_AGENT_LAYER;
-        }
-        sheet
-    };
+    static USER_AGENT_SHEET: Box<Stylesheet> = parse_user_agent_sheet();
 }
 
 fn with_user_agent_sheet<R>(f: impl FnOnce(&Stylesheet) -> R) -> R {
-    USER_AGENT_SHEET.with(f)
+    USER_AGENT_SHEET.with(|sheet| f(sheet))
 }
 
 // what the cascade is collecting declarations for
@@ -20464,7 +21099,7 @@ thread_local! {
 }
 
 pub(crate) fn parse_color(value: &str) -> Option<Color> {
-    crate::colors::parse(value, CURRENT_COLOR.with(std::cell::Cell::get))
+    parse_color_with_current(value, CURRENT_COLOR.with(std::cell::Cell::get))
 }
 
 fn ascii_lower<'a>(value: &'a str) -> Cow<'a, str> {
@@ -20989,6 +21624,11 @@ fn apply_declaration(style: &mut Style, property: &str, value: &str) {
             "none" => style.overlay = Overlay::None,
             _ => {}
         },
+        "view-transition-name" => {
+            if let Some(name) = parse_view_transition_name(value) {
+                style.view_transition_name = name;
+            }
+        }
         "container-type" => style.container_type = parse_container_type(value),
         "container-name" => style.container_name = parse_container_name(value),
         "container" => {
@@ -22187,22 +22827,45 @@ fn parse_gradient(value: &str) -> Option<Gradient> {
     };
     let parts = split_top_level(arguments);
     let first = parts.first()?.trim();
+    let (interpolation, first_clean) = color5::extract_gradient_interpolation(first)?;
+    let default_radial = || {
+        GradientKind::Radial(Box::new(Radial {
+            circle: false,
+            size: RadialSize::FarthestCorner,
+            center: (Length::percent(50.0), Length::percent(50.0)),
+        }))
+    };
     let (kind, stops) = match name {
-        "linear-gradient" => match parse_linear_direction(first) {
-            Some(kind) => (kind, &parts[1..]),
-            None => (GradientKind::Linear(180.0), &parts[..]),
-        },
-        "radial-gradient" => match parse_radial_shape(first) {
-            Some(kind) => (kind, &parts[1..]),
-            None => (
-                GradientKind::Radial(Box::new(Radial {
-                    circle: false,
-                    size: RadialSize::FarthestCorner,
-                    center: (Length::percent(50.0), Length::percent(50.0)),
-                })),
-                &parts[..],
-            ),
-        },
+        "linear-gradient" => {
+            if first_clean.is_empty() {
+                if interpolation.is_some() {
+                    (GradientKind::Linear(180.0), &parts[1..])
+                } else {
+                    return None;
+                }
+            } else if let Some(kind) = parse_linear_direction(&first_clean) {
+                (kind, &parts[1..])
+            } else if interpolation.is_some() {
+                return None;
+            } else {
+                (GradientKind::Linear(180.0), &parts[..])
+            }
+        }
+        "radial-gradient" => {
+            if first_clean.is_empty() {
+                if interpolation.is_some() {
+                    (default_radial(), &parts[1..])
+                } else {
+                    return None;
+                }
+            } else if let Some(kind) = parse_radial_shape(&first_clean) {
+                (kind, &parts[1..])
+            } else if interpolation.is_some() {
+                return None;
+            } else {
+                (default_radial(), &parts[..])
+            }
+        }
         _ => return None,
     };
     let mut parsed = Vec::new();
@@ -22236,6 +22899,7 @@ fn parse_gradient(value: &str) -> Option<Gradient> {
         kind,
         repeating,
         stops: parsed,
+        interpolation,
     })
 }
 
@@ -22474,8 +23138,17 @@ fn initial_animatable_value(property: &str) -> Option<&'static str> {
         | "outline-width" => "3px",
         "opacity" | "flex-shrink" => "1",
         "flex-grow" => "0",
-        "box-shadow" | "text-shadow" | "clip-path" | "transform" | "translate" | "rotate"
-        | "scale" | "overlay" | "float" | "clear" => "none",
+        "box-shadow"
+        | "text-shadow"
+        | "clip-path"
+        | "transform"
+        | "translate"
+        | "rotate"
+        | "scale"
+        | "overlay"
+        | "view-transition-name"
+        | "float"
+        | "clear" => "none",
         "background-color" => "transparent",
         "visibility" | "content-visibility" | "overflow" => "visible",
         "position" => "static",
@@ -24652,9 +25325,8 @@ fn default_display(name: &str) -> Display {
         "caption" => Display::TableCaption,
         "col" => Display::TableColumn,
         "colgroup" => Display::TableColumnGroup,
-        "head" | "link" | "meta" | "noscript" | "script" | "style" | "template" | "title" => {
-            Display::None
-        }
+        "head" | "link" | "meta" | "noscript" | "script" | "style" | "template" | "title"
+        | "::backdrop" => Display::None,
         _ => Display::Inline,
     }
 }
@@ -24715,6 +25387,1752 @@ fn unshift_rules(rules: &mut [Rule], shifts: &[(usize, usize)]) {
     for rule in rules {
         rule.header = shifted(rule.header.start, true)..shifted(rule.header.end, false);
         rule.block = shifted(rule.block.start, false)..shifted(rule.block.end, true);
+    }
+}
+
+pub(crate) use color5::{
+    ColorInterpolation, interpolate_color_strings, mix_srgb_colors_in_space,
+    parse_color_with_current,
+};
+
+mod color5 {
+    use super::Color;
+
+    const MAX_COLOR_DEPTH: usize = 16;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub(crate) enum ColorSpace {
+        Srgb,
+        SrgbLinear,
+        DisplayP3,
+        A98Rgb,
+        ProphotoRgb,
+        Rec2020,
+        XyzD65,
+        XyzD50,
+        Lab,
+        Lch,
+        Oklab,
+        Oklch,
+        Hsl,
+        Hwb,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub(crate) enum HueArc {
+        Shorter,
+        Longer,
+        Increasing,
+        Decreasing,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub(crate) struct ColorInterpolation {
+        pub(crate) space: ColorSpace,
+        pub(crate) hue: HueArc,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Kind {
+        Red,
+        Green,
+        Blue,
+        Lightness,
+        Colorfulness,
+        OpponentA,
+        OpponentB,
+        Hue,
+        Whiteness,
+        Blackness,
+    }
+
+    impl ColorSpace {
+        fn parse_mix(name: &str) -> Option<Self> {
+            match name {
+                "srgb" => Some(Self::Srgb),
+                "srgb-linear" => Some(Self::SrgbLinear),
+                "display-p3" => Some(Self::DisplayP3),
+                "a98-rgb" => Some(Self::A98Rgb),
+                "prophoto-rgb" => Some(Self::ProphotoRgb),
+                "rec2020" => Some(Self::Rec2020),
+                "xyz" | "xyz-d65" => Some(Self::XyzD65),
+                "xyz-d50" => Some(Self::XyzD50),
+                "lab" => Some(Self::Lab),
+                "lch" => Some(Self::Lch),
+                "oklab" => Some(Self::Oklab),
+                "oklch" => Some(Self::Oklch),
+                "hsl" => Some(Self::Hsl),
+                "hwb" => Some(Self::Hwb),
+                _ => None,
+            }
+        }
+
+        fn parse_color_fn(name: &str) -> Option<Self> {
+            match name {
+                "srgb" => Some(Self::Srgb),
+                "srgb-linear" => Some(Self::SrgbLinear),
+                "display-p3" => Some(Self::DisplayP3),
+                "a98-rgb" => Some(Self::A98Rgb),
+                "prophoto-rgb" => Some(Self::ProphotoRgb),
+                "rec2020" => Some(Self::Rec2020),
+                "xyz" | "xyz-d65" => Some(Self::XyzD65),
+                "xyz-d50" => Some(Self::XyzD50),
+                _ => None,
+            }
+        }
+
+        fn is_polar(self) -> bool {
+            matches!(self, Self::Lch | Self::Oklch | Self::Hsl | Self::Hwb)
+        }
+
+        fn hue_index(self) -> Option<usize> {
+            match self {
+                Self::Lch | Self::Oklch => Some(2),
+                Self::Hsl | Self::Hwb => Some(0),
+                _ => None,
+            }
+        }
+
+        fn kinds(self) -> [Kind; 3] {
+            match self {
+                Self::Srgb
+                | Self::SrgbLinear
+                | Self::DisplayP3
+                | Self::A98Rgb
+                | Self::ProphotoRgb
+                | Self::Rec2020
+                | Self::XyzD65
+                | Self::XyzD50 => [Kind::Red, Kind::Green, Kind::Blue],
+                Self::Lab | Self::Oklab => [Kind::Lightness, Kind::OpponentA, Kind::OpponentB],
+                Self::Lch | Self::Oklch => [Kind::Lightness, Kind::Colorfulness, Kind::Hue],
+                Self::Hsl => [Kind::Hue, Kind::Colorfulness, Kind::Lightness],
+                Self::Hwb => [Kind::Hue, Kind::Whiteness, Kind::Blackness],
+            }
+        }
+    }
+
+    impl HueArc {
+        fn parse(name: &str) -> Option<Self> {
+            match name {
+                "shorter" => Some(Self::Shorter),
+                "longer" => Some(Self::Longer),
+                "increasing" => Some(Self::Increasing),
+                "decreasing" => Some(Self::Decreasing),
+                _ => None,
+            }
+        }
+
+        fn unwrap(self, from: f64, to: f64) -> (f64, f64) {
+            let from = from.rem_euclid(360.0);
+            let to = to.rem_euclid(360.0);
+            let delta = to - from;
+            match self {
+                Self::Shorter if delta > 180.0 => (from + 360.0, to),
+                Self::Shorter if delta < -180.0 => (from, to + 360.0),
+                Self::Longer if delta > 0.0 && delta < 180.0 => (from + 360.0, to),
+                Self::Longer if delta > -180.0 && delta <= 0.0 => (from, to + 360.0),
+                Self::Increasing if delta < 0.0 => (from, to + 360.0),
+                Self::Decreasing if delta > 0.0 => (from + 360.0, to),
+                _ => (from, to),
+            }
+        }
+    }
+
+    type Matrix = [[f64; 3]; 3];
+
+    const LINEAR_SRGB_TO_XYZ: Matrix = [
+        [
+            0.412_390_799_265_959_3,
+            0.357_584_339_383_878,
+            0.180_480_788_401_834_3,
+        ],
+        [
+            0.212_639_005_871_510_27,
+            0.715_168_678_767_756,
+            0.072_192_315_360_733_71,
+        ],
+        [
+            0.019_330_818_715_591_82,
+            0.119_194_779_794_625_98,
+            0.950_532_152_249_660_7,
+        ],
+    ];
+    const XYZ_TO_LINEAR_SRGB: Matrix = [
+        [
+            3.240_969_941_904_522_6,
+            -1.537_383_177_570_094,
+            -0.498_610_760_293_003_4,
+        ],
+        [
+            -0.969_243_636_280_879_6,
+            1.875_967_501_507_720_2,
+            0.041_555_057_407_175_59,
+        ],
+        [
+            0.055_630_079_696_993_66,
+            -0.203_976_958_888_976_52,
+            1.056_971_514_242_878_6,
+        ],
+    ];
+    const LINEAR_P3_TO_XYZ: Matrix = [
+        [
+            0.486_570_948_648_216,
+            0.265_667_693_169_093,
+            0.198_217_285_234_362_5,
+        ],
+        [
+            0.228_974_564_069_748_7,
+            0.691_738_521_836_506_2,
+            0.079_286_914_093_745,
+        ],
+        [0.0, 0.045_113_381_858_902_6, 1.043_944_368_900_976],
+    ];
+    const XYZ_TO_LINEAR_P3: Matrix = [
+        [
+            2.493_496_911_941_426_3,
+            -0.931_383_617_919_124_2,
+            -0.402_710_784_450_717,
+        ],
+        [
+            -0.829_488_969_561_574_9,
+            1.762_664_060_318_346_5,
+            0.023_624_685_841_943_6,
+        ],
+        [
+            0.035_845_830_243_784_5,
+            -0.076_172_389_268_041_8,
+            0.956_884_524_007_687_1,
+        ],
+    ];
+    const LINEAR_A98_TO_XYZ: Matrix = [
+        [
+            0.576_669_042_910_130_5,
+            0.185_558_237_906_546_3,
+            0.188_228_646_234_994_7,
+        ],
+        [
+            0.297_344_975_250_536,
+            0.627_363_566_255_466_1,
+            0.075_291_458_493_997_9,
+        ],
+        [
+            0.027_031_361_386_412_3,
+            0.070_688_852_535_827_2,
+            0.991_337_536_837_638_6,
+        ],
+    ];
+    const XYZ_TO_LINEAR_A98: Matrix = [
+        [
+            2.041_587_903_810_746_5,
+            -0.565_006_974_278_859_7,
+            -0.344_731_350_778_329_7,
+        ],
+        [
+            -0.969_243_636_280_879_8,
+            1.875_967_501_507_720_6,
+            0.041_555_057_407_175_6,
+        ],
+        [
+            0.013_444_280_632_031_2,
+            -0.118_362_392_231_018_4,
+            1.015_174_994_391_205_8,
+        ],
+    ];
+    const LINEAR_PROPHOTO_TO_XYZ_D50: Matrix = [
+        [
+            0.797_760_489_672_302_6,
+            0.135_185_837_175_740_3,
+            0.031_349_349_581_524_8,
+        ],
+        [
+            0.288_071_128_229_293_4,
+            0.711_843_217_810_101_3,
+            0.000_085_653_960_605_3,
+        ],
+        [0.0, 0.0, 0.825_104_602_510_460_1],
+    ];
+    const XYZ_D50_TO_LINEAR_PROPHOTO: Matrix = [
+        [
+            1.345_798_973_102_828_1,
+            -0.255_580_100_079_975_4,
+            -0.051_106_285_067_534,
+        ],
+        [
+            -0.544_622_493_902_834_7,
+            1.508_232_741_313_278_3,
+            0.020_536_032_391_479_7,
+        ],
+        [0.0, 0.0, 1.211_967_545_638_945_2],
+    ];
+    const LINEAR_REC2020_TO_XYZ: Matrix = [
+        [
+            0.636_958_048_301_291_1,
+            0.144_616_903_586_208_4,
+            0.168_880_975_164_172_1,
+        ],
+        [
+            0.262_700_212_011_267,
+            0.677_998_071_518_870_9,
+            0.059_301_716_469_862,
+        ],
+        [0.0, 0.028_072_693_049_087_4, 1.060_985_057_710_790_9],
+    ];
+    const XYZ_TO_LINEAR_REC2020: Matrix = [
+        [
+            1.716_651_187_971_268_3,
+            -0.355_670_783_776_392_6,
+            -0.253_366_281_373_659_9,
+        ],
+        [
+            -0.666_684_351_832_489_2,
+            1.616_481_236_634_939_3,
+            0.015_768_545_813_911_1,
+        ],
+        [
+            0.017_639_857_445_310_8,
+            -0.042_770_613_257_808_5,
+            0.942_103_121_235_473_9,
+        ],
+    ];
+    const D65_TO_D50: Matrix = [
+        [
+            1.047_929_820_840_548_8,
+            0.022_946_793_341_019_088,
+            -0.050_192_229_543_135_57,
+        ],
+        [
+            0.029_627_815_688_159_344,
+            0.990_434_484_573_249,
+            -0.017_073_825_029_385_14,
+        ],
+        [
+            -0.009_243_058_152_591_178,
+            0.015_055_144_896_577_895,
+            0.751_874_289_958_000_8,
+        ],
+    ];
+    const D50_TO_D65: Matrix = [
+        [
+            0.955_473_452_704_218_2,
+            -0.023_098_536_874_261_423,
+            0.063_259_308_661_021_7,
+        ],
+        [
+            -0.028_369_706_963_208_136,
+            1.009_995_458_005_822_6,
+            0.021_041_398_966_943_008,
+        ],
+        [
+            0.012_314_001_688_319_899,
+            -0.020_507_696_433_477_912,
+            1.330_365_936_608_075_3,
+        ],
+    ];
+    const XYZ_TO_LMS: Matrix = [
+        [
+            0.819_022_437_996_703,
+            0.361_906_260_052_890_4,
+            -0.128_873_781_520_987_9,
+        ],
+        [
+            0.032_983_653_932_388_5,
+            0.929_286_861_586_343_4,
+            0.036_144_666_350_642_4,
+        ],
+        [
+            0.048_177_189_359_624_2,
+            0.264_239_531_752_730_8,
+            0.633_547_828_469_430_9,
+        ],
+    ];
+    const LMS_TO_OKLAB: Matrix = [
+        [
+            0.210_454_268_309_314,
+            0.793_617_774_702_305_4,
+            -0.004_072_043_011_619_3,
+        ],
+        [
+            1.977_998_532_431_168_4,
+            -2.428_592_242_048_58,
+            0.450_593_709_617_411,
+        ],
+        [
+            0.025_904_042_465_547_8,
+            0.782_771_712_457_529_6,
+            -0.808_675_754_923_077_4,
+        ],
+    ];
+    const OKLAB_TO_LMS: Matrix = [
+        [1.0, 0.396_337_777_376_174_9, 0.215_803_757_309_913_6],
+        [1.0, -0.105_561_345_815_658_6, -0.063_854_172_825_813_3],
+        [1.0, -0.089_484_177_529_811_9, -1.291_485_548_019_409_2],
+    ];
+    const LMS_TO_XYZ: Matrix = [
+        [
+            1.226_879_875_845_924_3,
+            -0.557_814_994_460_217_1,
+            0.281_391_045_665_964_7,
+        ],
+        [
+            -0.040_575_745_214_800_8,
+            1.112_286_803_280_317,
+            -0.071_611_058_065_516_4,
+        ],
+        [
+            -0.076_372_936_674_660_1,
+            -0.421_493_332_402_243_2,
+            1.586_924_019_836_781_6,
+        ],
+    ];
+    const D50_WHITE: [f64; 3] = [0.3457 / 0.3585, 1.0, (1.0 - 0.3457 - 0.3585) / 0.3585];
+    const LAB_EPSILON: f64 = 216.0 / 24389.0;
+    const LAB_KAPPA: f64 = 24389.0 / 27.0;
+    const REC2020_ALPHA: f64 = 1.099_296_826_809_44;
+    const REC2020_BETA: f64 = 0.018_053_968_510_807;
+
+    #[inline]
+    fn mat_mul(m: &Matrix, v: [f64; 3]) -> [f64; 3] {
+        [
+            m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
+            m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
+            m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
+        ]
+    }
+
+    fn srgb_to_linear(v: f64) -> f64 {
+        if v.abs() <= 0.04045 {
+            v / 12.92
+        } else {
+            v.signum() * ((v.abs() + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    fn linear_to_srgb(v: f64) -> f64 {
+        if v.abs() <= 0.003_130_8 {
+            v * 12.92
+        } else {
+            v.signum() * (1.055 * v.abs().powf(1.0 / 2.4) - 0.055)
+        }
+    }
+
+    fn a98_to_linear(v: f64) -> f64 {
+        v.signum() * v.abs().powf(563.0 / 256.0)
+    }
+
+    fn linear_to_a98(v: f64) -> f64 {
+        v.signum() * v.abs().powf(256.0 / 563.0)
+    }
+
+    fn prophoto_to_linear(v: f64) -> f64 {
+        if v.abs() <= 16.0 / 512.0 {
+            v / 16.0
+        } else {
+            v.signum() * v.abs().powf(1.8)
+        }
+    }
+
+    fn linear_to_prophoto(v: f64) -> f64 {
+        if v.abs() >= 1.0 / 512.0 {
+            v.signum() * v.abs().powf(1.0 / 1.8)
+        } else {
+            16.0 * v
+        }
+    }
+
+    fn rec2020_to_linear(v: f64) -> f64 {
+        if v.abs() < REC2020_BETA * 4.5 {
+            v / 4.5
+        } else {
+            v.signum() * ((v.abs() + REC2020_ALPHA - 1.0) / REC2020_ALPHA).powf(1.0 / 0.45)
+        }
+    }
+
+    fn linear_to_rec2020(v: f64) -> f64 {
+        if v.abs() > REC2020_BETA {
+            v.signum() * (REC2020_ALPHA * v.abs().powf(0.45) - (REC2020_ALPHA - 1.0))
+        } else {
+            4.5 * v
+        }
+    }
+
+    fn to_polar([l, a, b]: [f64; 3]) -> [f64; 3] {
+        [l, a.hypot(b), b.atan2(a).to_degrees().rem_euclid(360.0)]
+    }
+
+    fn from_polar([l, c, h]: [f64; 3]) -> [f64; 3] {
+        let (sin, cos) = h.to_radians().sin_cos();
+        [l, c * cos, c * sin]
+    }
+
+    fn lab_to_xyz([l, a, b]: [f64; 3]) -> [f64; 3] {
+        let f1 = (l + 16.0) / 116.0;
+        let f0 = a / 500.0 + f1;
+        let f2 = f1 - b / 200.0;
+        let cube = |f: f64| {
+            let p = f * f * f;
+            if p > LAB_EPSILON {
+                p
+            } else {
+                (116.0 * f - 16.0) / LAB_KAPPA
+            }
+        };
+        let y = if l > LAB_KAPPA * LAB_EPSILON {
+            f1 * f1 * f1
+        } else {
+            l / LAB_KAPPA
+        };
+        mat_mul(
+            &D50_TO_D65,
+            [cube(f0) * D50_WHITE[0], y, cube(f2) * D50_WHITE[2]],
+        )
+    }
+
+    fn xyz_to_lab(xyz: [f64; 3]) -> [f64; 3] {
+        let d50 = mat_mul(&D65_TO_D50, xyz);
+        let f = |i: usize| {
+            let v = d50[i] / D50_WHITE[i];
+            if v > LAB_EPSILON {
+                v.cbrt()
+            } else {
+                (LAB_KAPPA * v + 16.0) / 116.0
+            }
+        };
+        let (x, y, z) = (f(0), f(1), f(2));
+        [116.0 * y - 16.0, 500.0 * (x - y), 200.0 * (y - z)]
+    }
+
+    fn oklab_to_xyz(oklab: [f64; 3]) -> [f64; 3] {
+        mat_mul(
+            &LMS_TO_XYZ,
+            mat_mul(&OKLAB_TO_LMS, oklab).map(|v| v * v * v),
+        )
+    }
+
+    fn xyz_to_oklab(xyz: [f64; 3]) -> [f64; 3] {
+        mat_mul(&LMS_TO_OKLAB, mat_mul(&XYZ_TO_LMS, xyz).map(f64::cbrt))
+    }
+
+    fn hsl_to_srgb([h, s, l]: [f64; 3]) -> [f64; 3] {
+        let h = h.rem_euclid(360.0);
+        let s = s / 100.0;
+        let l = l / 100.0;
+        let a = s * l.min(1.0 - l);
+        let f = |n: f64| {
+            let k = (n + h / 30.0).rem_euclid(12.0);
+            l - a * (k - 3.0).min(9.0 - k).clamp(-1.0, 1.0)
+        };
+        [f(0.0), f(8.0), f(4.0)]
+    }
+
+    fn srgb_to_hsl([r, g, b]: [f64; 3]) -> [f64; 3] {
+        let max = r.max(g).max(b);
+        let min = r.min(g).min(b);
+        let d = max - min;
+        let l = (min + max) * 0.5;
+        let mut h = 0.0;
+        let mut s = if l == 0.0 || l == 1.0 {
+            0.0
+        } else {
+            (max - l) / l.min(1.0 - l)
+        };
+        if d > 1e-12 {
+            h = if (max - r).abs() <= 1e-12 {
+                (g - b) / d + if g < b { 6.0 } else { 0.0 }
+            } else if (max - g).abs() <= 1e-12 {
+                (b - r) / d + 2.0
+            } else {
+                (r - g) / d + 4.0
+            } * 60.0;
+        }
+        if s < 0.0 {
+            h += 180.0;
+            s = -s;
+        }
+        [h.rem_euclid(360.0), s * 100.0, l * 100.0]
+    }
+
+    fn hwb_to_srgb([h, w, bk]: [f64; 3]) -> [f64; 3] {
+        let w = w / 100.0;
+        let bk = bk / 100.0;
+        if w + bk >= 1.0 {
+            let gray = w / (w + bk);
+            return [gray, gray, gray];
+        }
+        let rgb = hsl_to_srgb([h, 100.0, 50.0]);
+        rgb.map(|c| c * (1.0 - w - bk) + w)
+    }
+
+    fn srgb_to_hwb([r, g, b]: [f64; 3]) -> [f64; 3] {
+        let [h, _, _] = srgb_to_hsl([r, g, b]);
+        let max = r.max(g).max(b);
+        let min = r.min(g).min(b);
+        [h, min * 100.0, (1.0 - max) * 100.0]
+    }
+
+    fn to_xyz(space: ColorSpace, v: [f64; 3]) -> [f64; 3] {
+        match space {
+            ColorSpace::Srgb => mat_mul(&LINEAR_SRGB_TO_XYZ, v.map(srgb_to_linear)),
+            ColorSpace::SrgbLinear => mat_mul(&LINEAR_SRGB_TO_XYZ, v),
+            ColorSpace::DisplayP3 => mat_mul(&LINEAR_P3_TO_XYZ, v.map(srgb_to_linear)),
+            ColorSpace::A98Rgb => mat_mul(&LINEAR_A98_TO_XYZ, v.map(a98_to_linear)),
+            ColorSpace::ProphotoRgb => mat_mul(
+                &D50_TO_D65,
+                mat_mul(&LINEAR_PROPHOTO_TO_XYZ_D50, v.map(prophoto_to_linear)),
+            ),
+            ColorSpace::Rec2020 => mat_mul(&LINEAR_REC2020_TO_XYZ, v.map(rec2020_to_linear)),
+            ColorSpace::XyzD65 => v,
+            ColorSpace::XyzD50 => mat_mul(&D50_TO_D65, v),
+            ColorSpace::Lab => lab_to_xyz(v),
+            ColorSpace::Lch => lab_to_xyz(from_polar(v)),
+            ColorSpace::Oklab => oklab_to_xyz(v),
+            ColorSpace::Oklch => oklab_to_xyz(from_polar(v)),
+            ColorSpace::Hsl => mat_mul(&LINEAR_SRGB_TO_XYZ, hsl_to_srgb(v).map(srgb_to_linear)),
+            ColorSpace::Hwb => mat_mul(&LINEAR_SRGB_TO_XYZ, hwb_to_srgb(v).map(srgb_to_linear)),
+        }
+    }
+
+    fn from_xyz(space: ColorSpace, xyz: [f64; 3]) -> [f64; 3] {
+        match space {
+            ColorSpace::Srgb => mat_mul(&XYZ_TO_LINEAR_SRGB, xyz).map(linear_to_srgb),
+            ColorSpace::SrgbLinear => mat_mul(&XYZ_TO_LINEAR_SRGB, xyz),
+            ColorSpace::DisplayP3 => mat_mul(&XYZ_TO_LINEAR_P3, xyz).map(linear_to_srgb),
+            ColorSpace::A98Rgb => mat_mul(&XYZ_TO_LINEAR_A98, xyz).map(linear_to_a98),
+            ColorSpace::ProphotoRgb => {
+                mat_mul(&XYZ_D50_TO_LINEAR_PROPHOTO, mat_mul(&D65_TO_D50, xyz))
+                    .map(linear_to_prophoto)
+            }
+            ColorSpace::Rec2020 => mat_mul(&XYZ_TO_LINEAR_REC2020, xyz).map(linear_to_rec2020),
+            ColorSpace::XyzD65 => xyz,
+            ColorSpace::XyzD50 => mat_mul(&D65_TO_D50, xyz),
+            ColorSpace::Lab => xyz_to_lab(xyz),
+            ColorSpace::Lch => to_polar(xyz_to_lab(xyz)),
+            ColorSpace::Oklab => xyz_to_oklab(xyz),
+            ColorSpace::Oklch => to_polar(xyz_to_oklab(xyz)),
+            ColorSpace::Hsl => srgb_to_hsl(mat_mul(&XYZ_TO_LINEAR_SRGB, xyz).map(linear_to_srgb)),
+            ColorSpace::Hwb => srgb_to_hwb(mat_mul(&XYZ_TO_LINEAR_SRGB, xyz).map(linear_to_srgb)),
+        }
+    }
+
+    #[inline]
+    fn in_srgb_gamut(rgb: [f64; 3]) -> bool {
+        rgb.iter().all(|&c| (-1e-6..=1.0 + 1e-6).contains(&c))
+    }
+
+    #[inline]
+    fn delta_e_ok(a: [f64; 3], b: [f64; 3]) -> f64 {
+        let dl = a[0] - b[0];
+        let da = a[1] - b[1];
+        let db = a[2] - b[2];
+        (dl * dl + da * da + db * db).sqrt()
+    }
+
+    // w3c css color 4 binary-search oklch chroma reduction to preserve lightness and hue
+    fn gamut_map_xyz_to_srgb(xyz: [f64; 3]) -> [f64; 3] {
+        if !xyz.iter().all(|v| v.is_finite()) {
+            return [0.0, 0.0, 0.0];
+        }
+        let srgb = from_xyz(ColorSpace::Srgb, xyz);
+        if in_srgb_gamut(srgb) {
+            return srgb.map(|c| c.clamp(0.0, 1.0));
+        }
+        let origin_oklab = xyz_to_oklab(xyz);
+        let [l, c, h] = to_polar(origin_oklab);
+        if !l.is_finite() || !c.is_finite() || !h.is_finite() || l <= 0.0 {
+            return [0.0, 0.0, 0.0];
+        }
+        if l >= 1.0 {
+            return [1.0, 1.0, 1.0];
+        }
+        const JND: f64 = 0.02;
+        const EPSILON: f64 = 0.0001;
+        let mut clipped = srgb.map(|v| v.clamp(0.0, 1.0));
+        let clipped_oklab = xyz_to_oklab(to_xyz(ColorSpace::Srgb, clipped));
+        if delta_e_ok(origin_oklab, clipped_oklab) < JND {
+            return clipped;
+        }
+        let mut min = 0.0;
+        let mut max = c.min(10.0);
+        let mut min_in_gamut = true;
+        for _ in 0..64 {
+            if max - min <= EPSILON {
+                break;
+            }
+            let chroma = (min + max) * 0.5;
+            let current_oklab = from_polar([l, chroma, h]);
+            let current_srgb = from_xyz(ColorSpace::Srgb, oklab_to_xyz(current_oklab));
+            if min_in_gamut && in_srgb_gamut(current_srgb) {
+                min = chroma;
+            } else {
+                clipped = current_srgb.map(|v| v.clamp(0.0, 1.0));
+                let clipped_ok = xyz_to_oklab(to_xyz(ColorSpace::Srgb, clipped));
+                let e = delta_e_ok(current_oklab, clipped_ok);
+                if e < JND {
+                    if JND - e < EPSILON {
+                        return clipped;
+                    }
+                    min_in_gamut = false;
+                    min = chroma;
+                } else {
+                    max = chroma;
+                }
+            }
+        }
+        clipped
+    }
+
+    #[inline]
+    fn to_u8(v: f64) -> u8 {
+        (v.clamp(0.0, 1.0) * 255.0).round() as u8
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    struct HighColor {
+        space: ColorSpace,
+        values: [Option<f64>; 3],
+        alpha: Option<f64>,
+    }
+
+    impl HighColor {
+        fn of_srgb(color: Color) -> Self {
+            Self {
+                space: ColorSpace::Srgb,
+                values: [
+                    Some(f64::from(color.red) / 255.0),
+                    Some(f64::from(color.green) / 255.0),
+                    Some(f64::from(color.blue) / 255.0),
+                ],
+                alpha: Some(f64::from(color.alpha) / 255.0),
+            }
+        }
+
+        fn convert(self, target: ColorSpace) -> Self {
+            let mut values = if self.space == target {
+                self.values
+            } else {
+                let xyz = to_xyz(self.space, self.values.map(|v| v.unwrap_or(0.0)));
+                let mut out = from_xyz(target, xyz).map(Some);
+                let src_kinds = self.space.kinds();
+                let dst_kinds = target.kinds();
+                for (val, kind) in self.values.iter().zip(src_kinds) {
+                    if val.is_none()
+                        && let Some(idx) = dst_kinds.iter().position(|other| *other == kind)
+                    {
+                        out[idx] = None;
+                    }
+                }
+                out
+            };
+            match target {
+                ColorSpace::Lch | ColorSpace::Oklch => {
+                    if values[1].is_some_and(|c| c.abs() < 1e-4) {
+                        values[2] = None;
+                    }
+                }
+                ColorSpace::Hsl => {
+                    let s_zero = values[1].is_some_and(|s| s.abs() < 1e-4);
+                    let l_ext = values[2].is_some_and(|l| l <= 1e-4 || l >= 100.0 - 1e-4);
+                    if s_zero || l_ext {
+                        values[0] = None;
+                    }
+                }
+                ColorSpace::Hwb => {
+                    if let (Some(w), Some(bk)) = (values[1], values[2])
+                        && w + bk >= 100.0 - 1e-4
+                    {
+                        values[0] = None;
+                    }
+                }
+                _ => {}
+            }
+            Self {
+                space: target,
+                values,
+                alpha: self.alpha,
+            }
+        }
+
+        fn to_srgb_gamut_mapped(self) -> Color {
+            let raw = self.values.map(|v| v.unwrap_or(0.0));
+            let srgb = match self.space {
+                ColorSpace::Srgb if in_srgb_gamut(raw) => raw.map(|c| c.clamp(0.0, 1.0)),
+                _ => gamut_map_xyz_to_srgb(to_xyz(self.space, raw)),
+            };
+            Color::rgba(
+                to_u8(srgb[0]),
+                to_u8(srgb[1]),
+                to_u8(srgb[2]),
+                to_u8(self.alpha.unwrap_or(0.0)),
+            )
+        }
+    }
+
+    fn mix_high(
+        first: HighColor,
+        second: HighColor,
+        first_share: f64,
+        second_share: f64,
+        alpha_scale: f64,
+        interp: ColorInterpolation,
+    ) -> HighColor {
+        let first = first.convert(interp.space);
+        let second = second.convert(interp.space);
+        let (a0, a1, alpha_out) = match (first.alpha, second.alpha) {
+            (Some(a0), Some(a1)) => {
+                let a = a0 * first_share + a1 * second_share;
+                (a0, a1, Some(a * alpha_scale))
+            }
+            (Some(a), None) | (None, Some(a)) => (a, a, Some(a * alpha_scale)),
+            (None, None) => (0.0, 0.0, None),
+        };
+        let interp_alpha = a0 * first_share + a1 * second_share;
+        let hue_idx = interp.space.hue_index();
+        let mut values = [None; 3];
+        for (i, slot) in values.iter_mut().enumerate() {
+            let (from, to) = match (first.values[i], second.values[i]) {
+                (Some(f), Some(t)) => (f, t),
+                (Some(only), None) | (None, Some(only)) => (only, only),
+                (None, None) => continue,
+            };
+            *slot = Some(if hue_idx == Some(i) {
+                let (f, t) = interp.hue.unwrap(from, to);
+                (f * first_share + t * second_share).rem_euclid(360.0)
+            } else if interp_alpha <= 1e-12 {
+                from * first_share + to * second_share
+            } else {
+                (from * a0 * first_share + to * a1 * second_share) / interp_alpha
+            });
+        }
+        HighColor {
+            space: interp.space,
+            values,
+            alpha: alpha_out,
+        }
+    }
+
+    fn split_fn(text: &str) -> Option<(&str, &str)> {
+        let open = text.find('(')?;
+        let close = text.strip_suffix(')')?;
+        Some((text[..open].trim(), close[open + 1..].trim()))
+    }
+
+    fn top_level_commas(text: &str) -> Option<Vec<&str>> {
+        let mut parts = Vec::new();
+        let mut depth = 0_i32;
+        let mut start = 0;
+        for (idx, b) in text.bytes().enumerate() {
+            match b {
+                b'(' => depth += 1,
+                b')' => {
+                    depth -= 1;
+                    if depth < 0 {
+                        return None;
+                    }
+                }
+                b',' if depth == 0 => {
+                    parts.push(text[start..idx].trim());
+                    start = idx + 1;
+                }
+                _ => {}
+            }
+        }
+        if depth != 0 {
+            return None;
+        }
+        parts.push(text[start..].trim());
+        Some(parts)
+    }
+
+    // splits space-separated functional arguments keeping balanced parens and standalone slashes
+    fn tokenize_space_args(text: &str) -> Option<Vec<&str>> {
+        let bytes = text.as_bytes();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            if bytes[i] == b'/' {
+                out.push("/");
+                i += 1;
+                continue;
+            }
+            let start = i;
+            let mut depth = 0_i32;
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'(' => {
+                        depth += 1;
+                        i += 1;
+                    }
+                    b')' => {
+                        depth -= 1;
+                        if depth < 0 {
+                            return None;
+                        }
+                        i += 1;
+                    }
+                    b'/' if depth == 0 => break,
+                    b if b.is_ascii_whitespace() && depth == 0 => break,
+                    _ => i += 1,
+                }
+            }
+            if depth != 0 {
+                return None;
+            }
+            if i > start {
+                out.push(&text[start..i]);
+            }
+        }
+        Some(out)
+    }
+
+    const MAX_MATH_DEPTH: usize = 64;
+
+    struct MathParser<'a> {
+        src: &'a str,
+        pos: usize,
+        depth: usize,
+        vars: &'a [(&'static str, f64)],
+        percent_basis: Option<f64>,
+        allow_angles: bool,
+    }
+
+    impl<'a> MathParser<'a> {
+        fn skip_ws(&mut self) {
+            let b = self.src.as_bytes();
+            while self.pos < b.len() && b[self.pos].is_ascii_whitespace() {
+                self.pos += 1;
+            }
+        }
+
+        fn peek(&mut self) -> Option<u8> {
+            self.skip_ws();
+            self.src.as_bytes().get(self.pos).copied()
+        }
+
+        fn parse_expr(&mut self) -> Option<f64> {
+            if self.depth >= MAX_MATH_DEPTH {
+                return None;
+            }
+            self.depth += 1;
+            let out = self.parse_expr_inner();
+            self.depth -= 1;
+            out
+        }
+
+        fn parse_expr_inner(&mut self) -> Option<f64> {
+            let mut left = self.parse_term()?;
+            loop {
+                match self.peek() {
+                    Some(b'+') => {
+                        self.pos += 1;
+                        left += self.parse_term()?;
+                    }
+                    Some(b'-') => {
+                        self.pos += 1;
+                        left -= self.parse_term()?;
+                    }
+                    _ => break,
+                }
+            }
+            left.is_finite().then_some(left)
+        }
+
+        fn parse_term(&mut self) -> Option<f64> {
+            let mut left = self.parse_unary()?;
+            loop {
+                match self.peek() {
+                    Some(b'*') => {
+                        self.pos += 1;
+                        left *= self.parse_unary()?;
+                    }
+                    Some(b'/') => {
+                        self.pos += 1;
+                        let right = self.parse_unary()?;
+                        if right == 0.0 {
+                            return None;
+                        }
+                        left /= right;
+                    }
+                    _ => break,
+                }
+            }
+            left.is_finite().then_some(left)
+        }
+
+        fn parse_unary(&mut self) -> Option<f64> {
+            let mut sign = 1.0;
+            while let Some(b) = self.peek() {
+                match b {
+                    b'+' => self.pos += 1,
+                    b'-' => {
+                        self.pos += 1;
+                        sign = -sign;
+                    }
+                    _ => break,
+                }
+            }
+            self.parse_primary().map(|v| v * sign)
+        }
+
+        fn parse_fn_args(&mut self) -> Option<Vec<f64>> {
+            if self.peek() != Some(b'(') {
+                return None;
+            }
+            self.pos += 1;
+            let mut args = Vec::new();
+            args.push(self.parse_expr()?);
+            while self.peek() == Some(b',') {
+                self.pos += 1;
+                args.push(self.parse_expr()?);
+            }
+            if self.peek() != Some(b')') {
+                return None;
+            }
+            self.pos += 1;
+            Some(args)
+        }
+
+        fn parse_primary(&mut self) -> Option<f64> {
+            let ch = self.peek()?;
+            if ch == b'(' {
+                self.pos += 1;
+                let v = self.parse_expr()?;
+                if self.peek() != Some(b')') {
+                    return None;
+                }
+                self.pos += 1;
+                return Some(v);
+            }
+            let b = self.src.as_bytes();
+            if ch.is_ascii_digit() || ch == b'.' {
+                let start = self.pos;
+                while self.pos < b.len() && (b[self.pos].is_ascii_digit() || b[self.pos] == b'.') {
+                    self.pos += 1;
+                }
+                if self.pos + 1 < b.len()
+                    && matches!(b[self.pos], b'e' | b'E')
+                    && (b[self.pos + 1].is_ascii_digit()
+                        || (matches!(b[self.pos + 1], b'+' | b'-')
+                            && b.get(self.pos + 2).is_some_and(u8::is_ascii_digit)))
+                {
+                    self.pos += 2;
+                    while self.pos < b.len() && b[self.pos].is_ascii_digit() {
+                        self.pos += 1;
+                    }
+                }
+                let num = self.src[start..self.pos].parse::<f64>().ok()?;
+                let ustart = self.pos;
+                while self.pos < b.len()
+                    && (b[self.pos].is_ascii_alphabetic() || b[self.pos] == b'%')
+                {
+                    self.pos += 1;
+                }
+                let unit = &self.src[ustart..self.pos];
+                return match unit {
+                    "" => Some(num),
+                    "%" => self.percent_basis.map(|basis| num / 100.0 * basis),
+                    _ if self.allow_angles && unit.eq_ignore_ascii_case("deg") => Some(num),
+                    _ if self.allow_angles && unit.eq_ignore_ascii_case("grad") => Some(num * 0.9),
+                    _ if self.allow_angles && unit.eq_ignore_ascii_case("rad") => {
+                        Some(num * 180.0 / std::f64::consts::PI)
+                    }
+                    _ if self.allow_angles && unit.eq_ignore_ascii_case("turn") => {
+                        Some(num * 360.0)
+                    }
+                    _ => None,
+                };
+            }
+            if ch.is_ascii_alphabetic() {
+                let start = self.pos;
+                while self.pos < b.len()
+                    && (b[self.pos].is_ascii_alphanumeric() || b[self.pos] == b'-')
+                {
+                    self.pos += 1;
+                }
+                let ident = self.src[start..self.pos].to_ascii_lowercase();
+                if self.peek() == Some(b'(') {
+                    let args = self.parse_fn_args()?;
+                    return match (ident.as_str(), args.as_slice()) {
+                        ("calc", [v]) => Some(*v),
+                        ("min", list) if !list.is_empty() => list.iter().copied().reduce(f64::min),
+                        ("max", list) if !list.is_empty() => list.iter().copied().reduce(f64::max),
+                        // css values 4 defines clamp(min, val, max) as max(min, min(val, max))
+                        ("clamp", [lo, v, hi]) => Some(lo.max(v.min(*hi))),
+                        ("abs", [v]) => Some(v.abs()),
+                        ("sign", [v]) => Some(if *v > 0.0 {
+                            1.0
+                        } else if *v < 0.0 {
+                            -1.0
+                        } else {
+                            0.0
+                        }),
+                        ("round", [v]) => Some(v.round()),
+                        ("sqrt", [v]) if *v >= 0.0 => Some(v.sqrt()),
+                        ("pow", [a, b]) => Some(a.powf(*b)).filter(|v| v.is_finite()),
+                        ("mod", [a, b]) if *b != 0.0 => Some(a.rem_euclid(*b)),
+                        ("rem", [a, b]) if *b != 0.0 => Some(a % b),
+                        ("sin", [v]) => Some(v.sin()),
+                        ("cos", [v]) => Some(v.cos()),
+                        ("tan", [v]) => Some(v.tan()),
+                        _ => None,
+                    };
+                }
+                if ident == "pi" {
+                    return Some(std::f64::consts::PI);
+                }
+                if ident == "e" {
+                    return Some(std::f64::consts::E);
+                }
+                return self.vars.iter().find(|(k, _)| *k == ident).map(|(_, v)| *v);
+            }
+            None
+        }
+    }
+
+    fn eval_math(
+        text: &str,
+        vars: &[(&'static str, f64)],
+        percent_basis: Option<f64>,
+        allow_angles: bool,
+    ) -> Option<f64> {
+        let mut parser = MathParser {
+            src: text.trim(),
+            pos: 0,
+            depth: 0,
+            vars,
+            percent_basis,
+            allow_angles,
+        };
+        let value = parser.parse_expr()?;
+        parser.skip_ws();
+        (parser.pos == parser.src.len() && value.is_finite()).then_some(value)
+    }
+
+    fn parse_channel(
+        token: &str,
+        vars: &[(&'static str, f64)],
+        missing_vars: &[(&'static str, bool)],
+        percent_basis: Option<f64>,
+        allow_angles: bool,
+    ) -> Option<Option<f64>> {
+        let trimmed = token.trim();
+        if trimmed.eq_ignore_ascii_case("none") {
+            return Some(None);
+        }
+        // direct reference to a missing origin channel stays missing per css color 5
+        for &(name, missing) in missing_vars {
+            if missing && trimmed.eq_ignore_ascii_case(name) {
+                return Some(None);
+            }
+        }
+        // forbid bare unparenthesized expressions outside math functions
+        if !trimmed.contains('(') && trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
+            return None;
+        }
+        eval_math(trimmed, vars, percent_basis, allow_angles).map(Some)
+    }
+
+    fn parse_percent_value(token: &str) -> Option<f64> {
+        let trimmed = token.trim();
+        if let Some(raw) = trimmed.strip_suffix('%') {
+            let v = raw.trim().parse::<f64>().ok()?;
+            return v.is_finite().then_some(v / 100.0);
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("calc(")
+            || lower.starts_with("min(")
+            || lower.starts_with("max(")
+            || lower.starts_with("clamp(")
+        {
+            return eval_math(trimmed, &[], Some(1.0), false);
+        }
+        None
+    }
+
+    fn split_channels_and_alpha<'a>(
+        tokens: &'a [&'a str],
+    ) -> Option<(&'a [&'a str], Option<&'a str>)> {
+        match tokens {
+            [_, _, _] => Some((&tokens[0..3], None)),
+            [_, _, _, "/", alpha] => Some((&tokens[0..3], Some(*alpha))),
+            _ => None,
+        }
+    }
+
+    type ChannelVars<'a> = (&'a [(&'static str, f64)], &'a [(&'static str, bool)]);
+
+    fn parse_origin_and_rest(inner: &str) -> Option<(&str, Vec<&str>)> {
+        let tokens = tokenize_space_args(inner)?;
+        if tokens.len() < 5 || !tokens[0].eq_ignore_ascii_case("from") {
+            return None;
+        }
+        Some((tokens[1], tokens[2..].to_vec()))
+    }
+
+    fn parse_relative_rgb(inner: &str, current: Color, depth: usize) -> Option<HighColor> {
+        let (origin_str, rest) = parse_origin_and_rest(inner)?;
+        let (ch, alpha_tok) = split_channels_and_alpha(&rest)?;
+        let origin = parse_high(origin_str, current, depth + 1)?.convert(ColorSpace::Srgb);
+        let r0 = origin.values[0].unwrap_or(0.0) * 255.0;
+        let g0 = origin.values[1].unwrap_or(0.0) * 255.0;
+        let b0 = origin.values[2].unwrap_or(0.0) * 255.0;
+        let a0 = origin.alpha.unwrap_or(0.0);
+        let vars = [("r", r0), ("g", g0), ("b", b0), ("alpha", a0)];
+        let missing = [
+            ("r", origin.values[0].is_none()),
+            ("g", origin.values[1].is_none()),
+            ("b", origin.values[2].is_none()),
+            ("alpha", origin.alpha.is_none()),
+        ];
+        let r = parse_channel(ch[0], &vars, &missing, Some(255.0), false)?.map(|v| v / 255.0);
+        let g = parse_channel(ch[1], &vars, &missing, Some(255.0), false)?.map(|v| v / 255.0);
+        let b = parse_channel(ch[2], &vars, &missing, Some(255.0), false)?.map(|v| v / 255.0);
+        let alpha = match alpha_tok {
+            Some(tok) => {
+                parse_channel(tok, &vars, &missing, Some(1.0), false)?.map(|v| v.clamp(0.0, 1.0))
+            }
+            None => origin.alpha,
+        };
+        Some(HighColor {
+            space: ColorSpace::Srgb,
+            values: [r, g, b],
+            alpha,
+        })
+    }
+
+    fn parse_relative_hsl(inner: &str, current: Color, depth: usize) -> Option<HighColor> {
+        let (origin_str, rest) = parse_origin_and_rest(inner)?;
+        let (ch, alpha_tok) = split_channels_and_alpha(&rest)?;
+        let origin = parse_high(origin_str, current, depth + 1)?.convert(ColorSpace::Hsl);
+        let h0 = origin.values[0].unwrap_or(0.0);
+        let s0 = origin.values[1].unwrap_or(0.0);
+        let l0 = origin.values[2].unwrap_or(0.0);
+        let a0 = origin.alpha.unwrap_or(0.0);
+        let vars = [("h", h0), ("s", s0), ("l", l0), ("alpha", a0)];
+        let missing = [
+            ("h", origin.values[0].is_none()),
+            ("s", origin.values[1].is_none()),
+            ("l", origin.values[2].is_none()),
+            ("alpha", origin.alpha.is_none()),
+        ];
+        let h = parse_channel(ch[0], &vars, &missing, None, true)?.map(|v| v.rem_euclid(360.0));
+        let s = parse_channel(ch[1], &vars, &missing, Some(100.0), false)?.map(|v| v.max(0.0));
+        let l = parse_channel(ch[2], &vars, &missing, Some(100.0), false)?;
+        let alpha = match alpha_tok {
+            Some(tok) => {
+                parse_channel(tok, &vars, &missing, Some(1.0), false)?.map(|v| v.clamp(0.0, 1.0))
+            }
+            None => origin.alpha,
+        };
+        Some(HighColor {
+            space: ColorSpace::Hsl,
+            values: [h, s, l],
+            alpha,
+        })
+    }
+
+    fn parse_relative_hwb(inner: &str, current: Color, depth: usize) -> Option<HighColor> {
+        let (origin_str, rest) = parse_origin_and_rest(inner)?;
+        let (ch, alpha_tok) = split_channels_and_alpha(&rest)?;
+        let origin = parse_high(origin_str, current, depth + 1)?.convert(ColorSpace::Hwb);
+        let h0 = origin.values[0].unwrap_or(0.0);
+        let w0 = origin.values[1].unwrap_or(0.0);
+        let b0 = origin.values[2].unwrap_or(0.0);
+        let a0 = origin.alpha.unwrap_or(0.0);
+        let vars = [("h", h0), ("w", w0), ("b", b0), ("alpha", a0)];
+        let missing = [
+            ("h", origin.values[0].is_none()),
+            ("w", origin.values[1].is_none()),
+            ("b", origin.values[2].is_none()),
+            ("alpha", origin.alpha.is_none()),
+        ];
+        let h = parse_channel(ch[0], &vars, &missing, None, true)?.map(|v| v.rem_euclid(360.0));
+        let w = parse_channel(ch[1], &vars, &missing, Some(100.0), false)?;
+        let b = parse_channel(ch[2], &vars, &missing, Some(100.0), false)?;
+        let alpha = match alpha_tok {
+            Some(tok) => {
+                parse_channel(tok, &vars, &missing, Some(1.0), false)?.map(|v| v.clamp(0.0, 1.0))
+            }
+            None => origin.alpha,
+        };
+        Some(HighColor {
+            space: ColorSpace::Hwb,
+            values: [h, w, b],
+            alpha,
+        })
+    }
+
+    fn parse_lab_or_lch(
+        space: ColorSpace,
+        inner: &str,
+        current: Color,
+        depth: usize,
+    ) -> Option<HighColor> {
+        if inner.contains(',')
+            && !inner.to_ascii_lowercase().contains("min(")
+            && !inner.to_ascii_lowercase().contains("max(")
+            && !inner.to_ascii_lowercase().contains("clamp(")
+            && !inner.to_ascii_lowercase().contains("color-mix(")
+            && !inner.to_ascii_lowercase().contains("pow(")
+            && !inner.to_ascii_lowercase().contains("mod(")
+            && !inner.to_ascii_lowercase().contains("rem(")
+        {
+            return None;
+        }
+        let tokens = tokenize_space_args(inner)?;
+        let (origin, rest) = if tokens
+            .first()
+            .is_some_and(|t| t.eq_ignore_ascii_case("from"))
+        {
+            if tokens.len() < 5 {
+                return None;
+            }
+            let origin = parse_high(tokens[1], current, depth + 1)?.convert(space);
+            (Some(origin), &tokens[2..])
+        } else {
+            (None, tokens.as_slice())
+        };
+        let (ch, alpha_tok) = split_channels_and_alpha(rest)?;
+        let (l_max, c_max, ab_max) = match space {
+            ColorSpace::Lab | ColorSpace::Lch => (100.0, 150.0, 125.0),
+            _ => (1.0, 0.4, 0.4),
+        };
+        let names = if space.is_polar() {
+            ["l", "c", "h"]
+        } else {
+            ["l", "a", "b"]
+        };
+        let vars_buf;
+        let miss_buf;
+        let (vars, missing): ChannelVars<'_> = match origin {
+            Some(o) => {
+                vars_buf = [
+                    (names[0], o.values[0].unwrap_or(0.0)),
+                    (names[1], o.values[1].unwrap_or(0.0)),
+                    (names[2], o.values[2].unwrap_or(0.0)),
+                    ("alpha", o.alpha.unwrap_or(0.0)),
+                ];
+                miss_buf = [
+                    (names[0], o.values[0].is_none()),
+                    (names[1], o.values[1].is_none()),
+                    (names[2], o.values[2].is_none()),
+                    ("alpha", o.alpha.is_none()),
+                ];
+                (&vars_buf, &miss_buf)
+            }
+            None => (&[], &[]),
+        };
+        let l =
+            parse_channel(ch[0], vars, missing, Some(l_max), false)?.map(|v| v.clamp(0.0, l_max));
+        let (v1, v2) = if space.is_polar() {
+            let c = parse_channel(ch[1], vars, missing, Some(c_max), false)?.map(|v| v.max(0.0));
+            let h = parse_channel(ch[2], vars, missing, None, true)?.map(|v| v.rem_euclid(360.0));
+            (c, h)
+        } else {
+            let a = parse_channel(ch[1], vars, missing, Some(ab_max), false)?;
+            let b = parse_channel(ch[2], vars, missing, Some(ab_max), false)?;
+            (a, b)
+        };
+        let alpha = match alpha_tok {
+            Some(tok) => {
+                parse_channel(tok, vars, missing, Some(1.0), false)?.map(|v| v.clamp(0.0, 1.0))
+            }
+            None => origin.map_or(Some(1.0), |o| o.alpha),
+        };
+        Some(HighColor {
+            space,
+            values: [l, v1, v2],
+            alpha,
+        })
+    }
+
+    fn parse_color_function(inner: &str, current: Color, depth: usize) -> Option<HighColor> {
+        let tokens = tokenize_space_args(inner)?;
+        let (origin_str, space_tok, rest) = if tokens
+            .first()
+            .is_some_and(|t| t.eq_ignore_ascii_case("from"))
+        {
+            if tokens.len() < 6 {
+                return None;
+            }
+            (Some(tokens[1]), tokens[2], &tokens[3..])
+        } else {
+            if tokens.len() < 4 {
+                return None;
+            }
+            (None, tokens[0], &tokens[1..])
+        };
+        let space = ColorSpace::parse_color_fn(&space_tok.to_ascii_lowercase())?;
+        let (ch, alpha_tok) = split_channels_and_alpha(rest)?;
+        let origin = match origin_str {
+            Some(src) => Some(parse_high(src, current, depth + 1)?.convert(space)),
+            None => None,
+        };
+        let names = if matches!(space, ColorSpace::XyzD65 | ColorSpace::XyzD50) {
+            ["x", "y", "z"]
+        } else {
+            ["r", "g", "b"]
+        };
+        let vars_buf;
+        let miss_buf;
+        let (vars, missing): ChannelVars<'_> = match origin {
+            Some(o) => {
+                vars_buf = [
+                    (names[0], o.values[0].unwrap_or(0.0)),
+                    (names[1], o.values[1].unwrap_or(0.0)),
+                    (names[2], o.values[2].unwrap_or(0.0)),
+                    ("alpha", o.alpha.unwrap_or(0.0)),
+                ];
+                miss_buf = [
+                    (names[0], o.values[0].is_none()),
+                    (names[1], o.values[1].is_none()),
+                    (names[2], o.values[2].is_none()),
+                    ("alpha", o.alpha.is_none()),
+                ];
+                (&vars_buf, &miss_buf)
+            }
+            None => (&[], &[]),
+        };
+        let c0 = parse_channel(ch[0], vars, missing, Some(1.0), false)?;
+        let c1 = parse_channel(ch[1], vars, missing, Some(1.0), false)?;
+        let c2 = parse_channel(ch[2], vars, missing, Some(1.0), false)?;
+        let alpha = match alpha_tok {
+            Some(tok) => {
+                parse_channel(tok, vars, missing, Some(1.0), false)?.map(|v| v.clamp(0.0, 1.0))
+            }
+            None => origin.map_or(Some(1.0), |o| o.alpha),
+        };
+        Some(HighColor {
+            space,
+            values: [c0, c1, c2],
+            alpha,
+        })
+    }
+
+    fn parse_direct_legacy_with_calc(name: &str, inner: &str) -> Option<HighColor> {
+        let tokens = tokenize_space_args(inner)?;
+        let (ch, alpha_tok) = split_channels_and_alpha(&tokens)?;
+        let alpha = match alpha_tok {
+            Some(tok) => parse_channel(tok, &[], &[], Some(1.0), false)?.map(|v| v.clamp(0.0, 1.0)),
+            None => Some(1.0),
+        };
+        match name {
+            "rgb" | "rgba" => {
+                let r = parse_channel(ch[0], &[], &[], Some(255.0), false)?.map(|v| v / 255.0);
+                let g = parse_channel(ch[1], &[], &[], Some(255.0), false)?.map(|v| v / 255.0);
+                let b = parse_channel(ch[2], &[], &[], Some(255.0), false)?.map(|v| v / 255.0);
+                Some(HighColor {
+                    space: ColorSpace::Srgb,
+                    values: [r, g, b],
+                    alpha,
+                })
+            }
+            "hsl" | "hsla" => {
+                let h = parse_channel(ch[0], &[], &[], None, true)?.map(|v| v.rem_euclid(360.0));
+                let s = parse_channel(ch[1], &[], &[], Some(100.0), false)?.map(|v| v.max(0.0));
+                let l = parse_channel(ch[2], &[], &[], Some(100.0), false)?;
+                Some(HighColor {
+                    space: ColorSpace::Hsl,
+                    values: [h, s, l],
+                    alpha,
+                })
+            }
+            "hwb" => {
+                let h = parse_channel(ch[0], &[], &[], None, true)?.map(|v| v.rem_euclid(360.0));
+                let w = parse_channel(ch[1], &[], &[], Some(100.0), false)?;
+                let b = parse_channel(ch[2], &[], &[], Some(100.0), false)?;
+                Some(HighColor {
+                    space: ColorSpace::Hwb,
+                    values: [h, w, b],
+                    alpha,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn parse_color_interpolation(text: &str) -> Option<ColorInterpolation> {
+        let lower = text.trim().to_ascii_lowercase();
+        let rest = lower.strip_prefix("in")?.trim_start();
+        if rest.len() == lower.len() - 2 {
+            return None;
+        }
+        let mut words = rest.split_whitespace();
+        let space = ColorSpace::parse_mix(words.next()?)?;
+        let hue = match (words.next(), words.next(), words.next()) {
+            (None, ..) => HueArc::Shorter,
+            (Some(arc), Some("hue"), None) if space.is_polar() => HueArc::parse(arc)?,
+            _ => return None,
+        };
+        Some(ColorInterpolation { space, hue })
+    }
+
+    // extracts an optional css color 4 `in <space> [<arc> hue]` clause from a gradient prelude
+    pub(crate) fn extract_gradient_interpolation(
+        first: &str,
+    ) -> Option<(Option<ColorInterpolation>, String)> {
+        let words = super::split_words(first);
+        let Some(in_idx) = words.iter().position(|w| w.eq_ignore_ascii_case("in")) else {
+            return Some((None, first.trim().to_string()));
+        };
+        // ensure there is not a second `in` token
+        if words[in_idx + 1..]
+            .iter()
+            .any(|w| w.eq_ignore_ascii_case("in"))
+        {
+            return None;
+        }
+        let space_word = words.get(in_idx + 1)?.to_ascii_lowercase();
+        let space = ColorSpace::parse_mix(&space_word)?;
+        let (hue, consumed) = if let (Some(arc_w), Some(hue_w)) =
+            (words.get(in_idx + 2), words.get(in_idx + 3))
+            && hue_w.eq_ignore_ascii_case("hue")
+        {
+            if !space.is_polar() {
+                return None;
+            }
+            (HueArc::parse(&arc_w.to_ascii_lowercase())?, 4)
+        } else {
+            (HueArc::Shorter, 2)
+        };
+        let mut remainder = Vec::with_capacity(words.len() - consumed);
+        remainder.extend_from_slice(&words[..in_idx]);
+        remainder.extend_from_slice(&words[in_idx + consumed..]);
+        Some((Some(ColorInterpolation { space, hue }), remainder.join(" ")))
+    }
+
+    fn parse_mix_item(
+        text: &str,
+        current: Color,
+        depth: usize,
+    ) -> Option<(HighColor, Option<f64>)> {
+        let tokens = tokenize_space_args(text)?;
+        match tokens.as_slice() {
+            [only] => Some((parse_high(only, current, depth + 1)?, None)),
+            [first, second] => {
+                if let Some(p) = parse_percent_value(second) {
+                    if !(0.0..=1.0).contains(&p) {
+                        return None;
+                    }
+                    return Some((parse_high(first, current, depth + 1)?, Some(p)));
+                }
+                if let Some(p) = parse_percent_value(first) {
+                    if !(0.0..=1.0).contains(&p) {
+                        return None;
+                    }
+                    return Some((parse_high(second, current, depth + 1)?, Some(p)));
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn parse_color_mix(inner: &str, current: Color, depth: usize) -> Option<HighColor> {
+        let parts = top_level_commas(inner)?;
+        let [method, first_str, second_str] = parts.as_slice() else {
+            return None;
+        };
+        let interp = parse_color_interpolation(method)?;
+        let (first, p1) = parse_mix_item(first_str, current, depth)?;
+        let (second, p2) = parse_mix_item(second_str, current, depth)?;
+        let (p1, p2) = match (p1, p2) {
+            (None, None) => (0.5, 0.5),
+            (Some(a), None) => (a, 1.0 - a),
+            (None, Some(b)) => (1.0 - b, b),
+            (Some(a), Some(b)) => (a, b),
+        };
+        let total = p1 + p2;
+        if total <= 0.0 {
+            return None;
+        }
+        let alpha_scale = total.min(1.0);
+        Some(mix_high(
+            first,
+            second,
+            p1 / total,
+            p2 / total,
+            alpha_scale,
+            interp,
+        ))
+    }
+
+    fn inner_starts_with_from(inner: &str) -> bool {
+        let bytes = inner.as_bytes();
+        bytes.len() >= 5
+            && bytes[..4].eq_ignore_ascii_case(b"from")
+            && (bytes[4].is_ascii_whitespace() || bytes[4] == b'(')
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn parse_high(input: &str, current: Color, depth: usize) -> Option<HighColor> {
+        if depth > MAX_COLOR_DEPTH {
+            return None;
+        }
+        let trimmed = input.trim();
+        if !trimmed.contains('(') {
+            return crate::colors::parse(trimmed, current).map(HighColor::of_srgb);
+        }
+        let (name_raw, inner) = split_fn(trimmed)?;
+        let name = name_raw.to_ascii_lowercase();
+        match name.as_str() {
+            "color-mix" => parse_color_mix(inner, current, depth),
+            "lab" => parse_lab_or_lch(ColorSpace::Lab, inner, current, depth),
+            "lch" => parse_lab_or_lch(ColorSpace::Lch, inner, current, depth),
+            "oklab" => parse_lab_or_lch(ColorSpace::Oklab, inner, current, depth),
+            "oklch" => parse_lab_or_lch(ColorSpace::Oklch, inner, current, depth),
+            "color" => parse_color_function(inner, current, depth),
+            "rgb" | "rgba" => {
+                if inner_starts_with_from(inner) {
+                    parse_relative_rgb(inner, current, depth)
+                } else if !inner.contains(',') {
+                    parse_direct_legacy_with_calc(&name, inner)
+                } else {
+                    crate::colors::parse(trimmed, current).map(HighColor::of_srgb)
+                }
+            }
+            "hsl" | "hsla" => {
+                if inner_starts_with_from(inner) {
+                    parse_relative_hsl(inner, current, depth)
+                } else if !inner.contains(',') {
+                    parse_direct_legacy_with_calc(&name, inner)
+                } else {
+                    crate::colors::parse(trimmed, current).map(HighColor::of_srgb)
+                }
+            }
+            "hwb" => {
+                if inner_starts_with_from(inner) {
+                    parse_relative_hwb(inner, current, depth)
+                } else if !inner.contains(',') {
+                    parse_direct_legacy_with_calc(&name, inner)
+                } else {
+                    crate::colors::parse(trimmed, current).map(HighColor::of_srgb)
+                }
+            }
+            _ => None,
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn parse_functional_color(trimmed: &str, open: usize, current: Color) -> Option<Color> {
+        let name = trimmed[..open].trim();
+        let inner = trimmed[open + 1..].strip_suffix(')')?.trim();
+        // keep simple rgb/rgba/hsl/hsla/hwb on the fast srgb path
+        if matches!(name.as_bytes().first(), Some(b'r' | b'R' | b'h' | b'H'))
+            && (name.eq_ignore_ascii_case("rgb")
+                || name.eq_ignore_ascii_case("rgba")
+                || name.eq_ignore_ascii_case("hsl")
+                || name.eq_ignore_ascii_case("hsla")
+                || name.eq_ignore_ascii_case("hwb"))
+            && !inner_starts_with_from(inner)
+            && !inner.as_bytes().contains(&b'(')
+        {
+            return crate::colors::parse(trimmed, current);
+        }
+        parse_high(trimmed, current, 0).map(HighColor::to_srgb_gamut_mapped)
+    }
+
+    #[inline]
+    pub(crate) fn parse_color_with_current(input: &str, current: Color) -> Option<Color> {
+        let trimmed = input.trim();
+        let Some(open) = trimmed.as_bytes().iter().position(|&b| b == b'(') else {
+            return crate::colors::parse(trimmed, current);
+        };
+        parse_functional_color(trimmed, open, current)
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub(crate) fn mix_srgb_colors_in_space(
+        left: Color,
+        right: Color,
+        ratio: f32,
+        interp: ColorInterpolation,
+    ) -> Color {
+        let t = f64::from(ratio.clamp(0.0, 1.0));
+        mix_high(
+            HighColor::of_srgb(left),
+            HighColor::of_srgb(right),
+            1.0 - t,
+            t,
+            1.0,
+            interp,
+        )
+        .to_srgb_gamut_mapped()
+    }
+
+    fn is_modern_color_syntax(text: &str) -> bool {
+        let t = text.trim();
+        let Some(open) = t.find('(') else {
+            return false;
+        };
+        let name = t[..open].trim();
+        if name.eq_ignore_ascii_case("oklch")
+            || name.eq_ignore_ascii_case("oklab")
+            || name.eq_ignore_ascii_case("lab")
+            || name.eq_ignore_ascii_case("lch")
+            || name.eq_ignore_ascii_case("color")
+            || name.eq_ignore_ascii_case("color-mix")
+        {
+            return true;
+        }
+        t[open + 1..]
+            .strip_suffix(')')
+            .is_some_and(|inner| inner_starts_with_from(inner.trim()))
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub(crate) fn interpolate_color_strings(from: &str, to: &str, progress: f32) -> Option<Color> {
+        if from.trim().eq_ignore_ascii_case("currentcolor")
+            || to.trim().eq_ignore_ascii_case("currentcolor")
+        {
+            return None;
+        }
+        if is_modern_color_syntax(from) || is_modern_color_syntax(to) {
+            let start = parse_high(from, Color::BLACK, 0)?;
+            let end = parse_high(to, Color::BLACK, 0)?;
+            let t = f64::from(progress.clamp(0.0, 1.0));
+            return Some(
+                mix_high(
+                    start,
+                    end,
+                    1.0 - t,
+                    t,
+                    1.0,
+                    ColorInterpolation {
+                        space: ColorSpace::Oklab,
+                        hue: HueArc::Shorter,
+                    },
+                )
+                .to_srgb_gamut_mapped(),
+            );
+        }
+        let start = parse_color_with_current(from, Color::BLACK)?;
+        let end = parse_color_with_current(to, Color::BLACK)?;
+        let ratio = progress.clamp(0.0, 1.0);
+        if start.alpha == 255 && end.alpha == 255 {
+            return Some(start.mix(end, ratio));
+        }
+        let a0 = f32::from(start.alpha) / 255.0;
+        let a1 = f32::from(end.alpha) / 255.0;
+        let alpha = a0 + (a1 - a0) * ratio;
+        if alpha <= 1e-6 {
+            return Some(Color::transparent());
+        }
+        let inv = 1.0 / alpha;
+        let channel = |c0: u8, c1: u8| {
+            let premul = f32::from(c0) * a0 * (1.0 - ratio) + f32::from(c1) * a1 * ratio;
+            (premul * inv).round().clamp(0.0, 255.0) as u8
+        };
+        Some(Color::rgba(
+            channel(start.red, end.red),
+            channel(start.green, end.green),
+            channel(start.blue, end.blue),
+            (alpha * 255.0).round().clamp(0.0, 255.0) as u8,
+        ))
     }
 }
 
@@ -25013,7 +27431,11 @@ mod tests {
             filters(&hovered),
             crate::filter::parse("brightness(1.15)").unwrap()
         );
+        check_scrollbar_control_parts(&stylesheet);
+    }
 
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn check_scrollbar_control_parts(stylesheet: &Stylesheet) {
         let scroller = placed(&Element::new("div"), &[]);
         let part = |pseudo: PseudoElement, hovered_part: Option<PseudoElement>| {
             stylesheet.style_for(StyleContext {

@@ -856,7 +856,7 @@ fn parse_paint(value: &str, current: Color) -> Option<Paint> {
             },
             _ => PaintServerRef {
                 id: handle,
-                fallback: Some(crate::colors::parse(&lower, current)?),
+                fallback: Some(crate::css::parse_color_with_current(&lower, current)?),
                 fallback_current: false,
             },
         };
@@ -870,7 +870,7 @@ fn parse_paint(value: &str, current: Color) -> Option<Paint> {
     match lower {
         "none" | "" => Some(Paint::None),
         "currentcolor" => Some(Paint::CurrentColor),
-        _ => crate::colors::parse(lower, current).map(Paint::Color),
+        _ => crate::css::parse_color_with_current(lower, current).map(Paint::Color),
     }
 }
 
@@ -4177,7 +4177,7 @@ fn parse_filter_color(element: &Element, style: &Style) -> Color {
             if trimmed.eq_ignore_ascii_case("currentcolor") {
                 Some(style.color)
             } else {
-                crate::colors::parse(&trimmed.to_ascii_lowercase(), style.color)
+                crate::css::parse_color_with_current(trimmed, style.color)
             }
         })
         .or(style_flood)

@@ -149,11 +149,13 @@ pub struct LayoutBox {
     pub(crate) radii: CornerRadii,
     pub opacity: f32,
     pub(crate) mix_blend_mode: crate::css::BlendMode,
+    pub(crate) view_transition_name: Option<crate::css::ViewTransitionName>,
+    pub(crate) view_transition_snapshot: Option<Box<crate::dom::ViewTransitionSnapshot>>,
     // first on top, as declared
     pub shadows: Vec<ResolvedShadow>,
     pub(crate) filters: crate::filter::Filters,
     pub(crate) border: BoxBorder,
-    pub(crate) outline: Option<BoxOutline>,
+    pub(crate) outline: Option<Box<BoxOutline>>,
     pub text: Vec<TextRun>,
     pub(crate) control_value: Option<String>,
     pub(crate) control_selection: Option<Box<(usize, usize, bool)>>,
@@ -241,6 +243,8 @@ pub struct LayoutDocument {
     pub(crate) fonts: Option<LayoutFonts>,
     // true when scroll-driven animations depend on scroll container offsets
     pub(crate) has_scroll_timeline: bool,
+    // topmost open modal dialog in the top layer so content outside it is inert to hit-testing
+    pub(crate) topmost_modal: Option<NodeId>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -340,13 +344,15 @@ pub(crate) struct BoxOutline {
     pub(crate) offset: f32,
 }
 
-fn box_outline(style: &Style) -> Option<BoxOutline> {
+fn box_outline(style: &Style) -> Option<Box<BoxOutline>> {
     let side = style.outline.side;
-    (side.used_width() > 0.0).then(|| BoxOutline {
-        width: side.used_width(),
-        style: side.style,
-        color: side.color.unwrap_or(style.color),
-        offset: style.outline.offset,
+    (side.used_width() > 0.0).then(|| {
+        Box::new(BoxOutline {
+            width: side.used_width(),
+            style: side.style,
+            color: side.color.unwrap_or(style.color),
+            offset: style.outline.offset,
+        })
     })
 }
 
@@ -1694,6 +1700,8 @@ pub fn layout_with_state(
         radii: SQUARE_CORNERS,
         opacity: 1.0,
         mix_blend_mode: crate::css::BlendMode::Normal,
+        view_transition_name: None,
+        view_transition_snapshot: None,
         shadows: Vec::new(),
         filters: crate::filter::Filters::default(),
         border: BoxBorder::NONE,
@@ -1853,6 +1861,12 @@ pub fn layout_with_state(
             root_font,
         );
     }
+    let topmost_modal = style_state
+        .top_layer
+        .iter()
+        .rev()
+        .copied()
+        .find(|node| !style_state.popovers.contains(node));
     LayoutDocument {
         viewport,
         root,
@@ -1860,6 +1874,7 @@ pub fn layout_with_state(
         prose_selections: Vec::new(),
         fonts: Some(LayoutFonts(crate::font::active_fonts())),
         has_scroll_timeline,
+        topmost_modal,
     }
 }
 
@@ -2188,8 +2203,8 @@ fn collect_anchors_and_targets(
 
     let establishes_cb = layout.position != Position::Static
         || layout.transform.is_some()
-        || !layout.filters.own.is_empty()
-        || !layout.filters.backdrop.is_empty()
+        || !layout.filters.own().is_empty()
+        || !layout.filters.backdrop().is_empty()
         || layout.preserve_3d;
     let (next_cb_node, next_cb_rect) = if layout.is_document() {
         (
@@ -2925,7 +2940,7 @@ fn replace_at_path(root: &mut LayoutBox, path: &[usize], replacement: Box<Layout
         root.has_child_shift = flags.has_child_shift;
         root.has_sticky = root.position == Position::Sticky || flags.has_sticky;
         root.has_stacking_descendant = flags.has_stacking_descendant;
-        root.has_backdrop_filter = !root.filters.backdrop.is_empty() || flags.has_backdrop_filter;
+        root.has_backdrop_filter = !root.filters.backdrop().is_empty() || flags.has_backdrop_filter;
         root.has_blend_descendant = flags.has_blend_descendant;
         root.has_blend_subtree =
             root.mix_blend_mode != crate::css::BlendMode::Normal || flags.has_blend_subtree;
@@ -3980,7 +3995,384 @@ fn layout_document_children(
         }
         children.append(&mut layer);
     }
+    if let Some(vt) = document
+        .view_transition()
+        .filter(|vt| vt.phase == crate::dom::ViewTransitionPhase::Animating)
+    {
+        append_view_transition_overlay(
+            &mut children,
+            document,
+            stylesheet,
+            viewport,
+            &root_parent,
+            style_state,
+            vt,
+        );
+    }
     children
+}
+
+#[inline]
+pub(crate) fn top_layer_order(layout: &LayoutBox) -> u8 {
+    if !layout.top_layer {
+        0
+    } else if layout.tag == "::view-transition" {
+        2
+    } else {
+        1
+    }
+}
+
+fn hide_view_transition_participants(
+    boxes: &mut [Rc<LayoutBox>],
+    names: &[crate::css::ViewTransitionName],
+) {
+    for item in boxes.iter_mut() {
+        let matches = item
+            .view_transition_name
+            .is_some_and(|n| names.contains(&n));
+        if matches {
+            let b = Rc::make_mut(item);
+            b.visible = false;
+            // hide descendants of a captured named subtree so live dom does not double-paint
+            hide_subtree_boxes(&mut b.children);
+            continue;
+        }
+        if !item.children.is_empty() {
+            let b = Rc::make_mut(item);
+            hide_view_transition_participants(&mut b.children, names);
+        }
+    }
+}
+
+fn hide_subtree_boxes(boxes: &mut [Rc<LayoutBox>]) {
+    for item in boxes.iter_mut() {
+        let b = Rc::make_mut(item);
+        b.visible = false;
+        if !b.children.is_empty() {
+            hide_subtree_boxes(&mut b.children);
+        }
+    }
+}
+
+fn vt_progress(
+    elapsed: u64,
+    delay: u64,
+    duration: u64,
+    timing: crate::css::Timing,
+    reduced: bool,
+) -> f32 {
+    if reduced || duration == 0 {
+        return if elapsed >= delay { 1.0 } else { 0.0 };
+    }
+    if elapsed <= delay {
+        return 0.0;
+    }
+    let raw = ((elapsed - delay) as f32 / duration as f32).clamp(0.0, 1.0);
+    timing.apply(raw)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_vt_box(
+    node: NodeId,
+    tag: String,
+    rect: Rect,
+    style: &Style,
+    font_size: f32,
+    opacity: f32,
+    snapshot: Option<crate::dom::ViewTransitionSnapshot>,
+    children: Vec<Rc<LayoutBox>>,
+) -> LayoutBox {
+    let filters = crate::filter::Filters::of(style, font_size);
+    let flags = child_flags(&children);
+    let has_backdrop_filter = !filters.backdrop().is_empty() || flags.has_backdrop_filter;
+    let has_blend_descendant = flags.has_blend_subtree;
+    let has_blend_subtree =
+        style.mix_blend_mode != crate::css::BlendMode::Normal || has_blend_descendant;
+    let radii = resolve_corner_radii(style.border_radius, rect.width, rect.height, font_size);
+    let border = BoxBorder::of(style);
+    let b = border.widths;
+    let clip_path = style
+        .clip_path
+        .and_then(|cp| {
+            cp.resolve_in_boxes(
+                crate::clip_path::ClipBoxes {
+                    width: rect.width,
+                    height: rect.height,
+                    border: [b.top, b.right, b.bottom, b.left],
+                    padding: [0.0; 4],
+                    margin: [0.0; 4],
+                    radii,
+                },
+                font_size,
+            )
+        })
+        .map(Box::new);
+    let transform = if style.has_transform() {
+        let matrix = [
+            style.translate_property,
+            style.rotate_property,
+            style.scale_property,
+            style.transform,
+        ]
+        .into_iter()
+        .flatten()
+        .fold(crate::transform::Matrix::IDENTITY, |m, list| {
+            m.multiply(&list.matrix(rect.width, rect.height, font_size))
+        });
+        if matrix.is_identity() {
+            None
+        } else {
+            let ox = style
+                .transform_origin
+                .0
+                .resolve(rect.width, font_size)
+                .unwrap_or(rect.width * 0.5);
+            let oy = style
+                .transform_origin
+                .1
+                .resolve(rect.height, font_size)
+                .unwrap_or(rect.height * 0.5);
+            Some(Box::new(matrix.about(ox, oy)))
+        }
+    } else {
+        None
+    };
+    let creates_stacking_context = style.isolate
+        || opacity < 1.0
+        || style.mix_blend_mode != crate::css::BlendMode::Normal
+        || !filters.own().is_empty()
+        || !filters.backdrop().is_empty()
+        || transform.is_some()
+        || clip_path.is_some();
+    LayoutBox {
+        tag,
+        background: style.background,
+        backgrounds: style.layers(),
+        masks: style.mask_layers(),
+        radii,
+        opacity,
+        mix_blend_mode: style.mix_blend_mode,
+        view_transition_name: None,
+        view_transition_snapshot: snapshot.map(Box::new),
+        shadows: resolve_shadows(style.shadows, rect.width, font_size),
+        filters,
+        border,
+        outline: box_outline(style),
+        clip_path,
+        transform,
+        position: style.position,
+        creates_stacking_context,
+        visible: style.visibility == Visibility::Visible,
+        pointer_events: style.pointer_events,
+        children,
+        has_stacking_descendant: flags.has_stacking_descendant || creates_stacking_context,
+        has_backdrop_filter,
+        has_blend_descendant,
+        has_blend_subtree,
+        ..anonymous_box(node, rect, Vec::new(), (font_size, style.cursor), opacity)
+    }
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn append_view_transition_overlay(
+    children: &mut Vec<Rc<LayoutBox>>,
+    document: &Document,
+    stylesheet: &Stylesheet,
+    viewport: Size,
+    root_parent: &ParentStyle,
+    style_state: &StyleState,
+    vt: &crate::dom::ViewTransitionSession,
+) {
+    let Some(root_el) = document.document_element() else {
+        return;
+    };
+    let interned_names: Vec<crate::css::ViewTransitionName> = vt
+        .ordered_names
+        .iter()
+        .map(|name| crate::css::ViewTransitionName::intern(name))
+        .collect();
+    hide_view_transition_participants(children, &interned_names);
+    let elapsed = style_state.clock.saturating_sub(vt.started_at);
+    let parent_tuple = (
+        root_parent.font_size,
+        root_parent.color,
+        root_parent.weight,
+        root_parent.text.clone(),
+    );
+    let default_timing = (vt.default_duration, 0_u64, crate::css::Timing::EASE);
+    let (vt_style, ..) = stylesheet.view_transition_pseudo_style(
+        document,
+        root_el,
+        PseudoElement::ViewTransition,
+        false,
+        true,
+        elapsed,
+        parent_tuple.clone(),
+        style_state,
+        default_timing,
+    );
+    if vt_style.display == Display::None {
+        return;
+    }
+    let mut group_boxes = Vec::with_capacity(vt.ordered_names.len());
+    for (name, &vt_name) in vt.ordered_names.iter().zip(&interned_names) {
+        let old_cap = vt.old_captures.get(name);
+        let new_cap = vt.new_captures.get(name);
+        if old_cap.is_none() && new_cap.is_none() {
+            continue;
+        }
+        let target = crate::css::ViewTransitionTarget::Named(vt_name);
+        let (group_style, g_dur, g_del, g_tim, _) = stylesheet.view_transition_pseudo_style(
+            document,
+            root_el,
+            PseudoElement::ViewTransitionGroup(target),
+            false,
+            vt_style.pointer_events,
+            elapsed,
+            parent_tuple.clone(),
+            style_state,
+            default_timing,
+        );
+        if group_style.display == Display::None {
+            continue;
+        }
+        let gt = vt_progress(elapsed, g_del, g_dur, g_tim, style_state.reduced_motion);
+        let group_rect = match (old_cap, new_cap) {
+            (Some(old), Some(new)) => Rect {
+                x: old.rect.0 + (new.rect.0 - old.rect.0) * gt,
+                y: old.rect.1 + (new.rect.1 - old.rect.1) * gt,
+                width: (old.rect.2 + (new.rect.2 - old.rect.2) * gt).max(0.0),
+                height: (old.rect.3 + (new.rect.3 - old.rect.3) * gt).max(0.0),
+            },
+            (Some(only), None) | (None, Some(only)) => Rect {
+                x: only.rect.0,
+                y: only.rect.1,
+                width: only.rect.2.max(0.0),
+                height: only.rect.3.max(0.0),
+            },
+            (None, None) => continue,
+        };
+        let group_timing = (g_dur, g_del, g_tim);
+        let (pair_style, p_dur, p_del, p_tim, _) = stylesheet.view_transition_pseudo_style(
+            document,
+            root_el,
+            PseudoElement::ViewTransitionImagePair(target),
+            false,
+            group_style.pointer_events,
+            elapsed,
+            parent_tuple.clone(),
+            style_state,
+            group_timing,
+        );
+        let pair_timing = (p_dur, p_del, p_tim);
+        let mut pair_children = Vec::new();
+        if let Some(old) = old_cap {
+            let only_child = new_cap.is_none();
+            let (old_style, o_dur, o_del, o_tim, custom) = stylesheet.view_transition_pseudo_style(
+                document,
+                root_el,
+                PseudoElement::ViewTransitionOld(target),
+                only_child,
+                pair_style.pointer_events,
+                elapsed,
+                parent_tuple.clone(),
+                style_state,
+                pair_timing,
+            );
+            if old_style.display != Display::None {
+                let ot = vt_progress(elapsed, o_del, o_dur, o_tim, style_state.reduced_motion);
+                let op = if custom {
+                    old_style.opacity
+                } else {
+                    (old_style.opacity * (1.0 - ot)).clamp(0.0, 1.0)
+                };
+                pair_children.push(Rc::new(make_vt_box(
+                    root_el,
+                    format!("::view-transition-old({name})"),
+                    group_rect,
+                    &old_style,
+                    root_parent.font_size,
+                    op,
+                    old.snapshot.clone(),
+                    Vec::new(),
+                )));
+            }
+        }
+        if let Some(new) = new_cap {
+            let only_child = old_cap.is_none();
+            let (new_style, n_dur, n_del, n_tim, custom) = stylesheet.view_transition_pseudo_style(
+                document,
+                root_el,
+                PseudoElement::ViewTransitionNew(target),
+                only_child,
+                pair_style.pointer_events,
+                elapsed,
+                parent_tuple.clone(),
+                style_state,
+                pair_timing,
+            );
+            if new_style.display != Display::None {
+                let nt = vt_progress(elapsed, n_del, n_dur, n_tim, style_state.reduced_motion);
+                let op = if custom {
+                    new_style.opacity
+                } else {
+                    (new_style.opacity * nt).clamp(0.0, 1.0)
+                };
+                pair_children.push(Rc::new(make_vt_box(
+                    root_el,
+                    format!("::view-transition-new({name})"),
+                    group_rect,
+                    &new_style,
+                    root_parent.font_size,
+                    op,
+                    new.snapshot.clone(),
+                    Vec::new(),
+                )));
+            }
+        }
+        let pair_box = make_vt_box(
+            root_el,
+            format!("::view-transition-image-pair({name})"),
+            group_rect,
+            &pair_style,
+            root_parent.font_size,
+            pair_style.opacity,
+            None,
+            pair_children,
+        );
+        let group_box = make_vt_box(
+            root_el,
+            format!("::view-transition-group({name})"),
+            group_rect,
+            &group_style,
+            root_parent.font_size,
+            group_style.opacity,
+            None,
+            vec![Rc::new(pair_box)],
+        );
+        group_boxes.push(Rc::new(group_box));
+    }
+    let mut overlay = make_vt_box(
+        root_el,
+        "::view-transition".to_string(),
+        Rect {
+            x: 0.0,
+            y: 0.0,
+            width: viewport.width,
+            height: viewport.height,
+        },
+        &vt_style,
+        root_parent.font_size,
+        vt_style.opacity,
+        None,
+        group_boxes,
+    );
+    overlay.top_layer = true;
+    overlay.z_index = i32::MAX;
+    overlay.creates_stacking_context = true;
+    overlay.has_stacking_descendant = true;
+    children.push(Rc::new(overlay));
 }
 
 impl LayoutDocument {
@@ -4759,7 +5151,123 @@ impl LayoutDocument {
     }
 
     pub fn hit_test(&self, x: f32, y: f32) -> Option<NodeId> {
-        hit_test_box(&self.root, x, y, Some(self.root.rect), (0.0, 0.0)).map(|hit| hit.layout.node)
+        let hit = hit_test_box(&self.root, x, y, Some(self.root.rect), (0.0, 0.0))?;
+        if let Some(modal) = self.topmost_modal
+            && !self.is_hit_inside_modal_or_above(hit.layout.node, modal)
+        {
+            return None;
+        }
+        Some(hit.layout.node)
+    }
+
+    fn is_hit_inside_modal_or_above(&self, target: NodeId, modal: NodeId) -> bool {
+        fn box_contains_node(layout: &LayoutBox, node: NodeId) -> bool {
+            if layout.node == node {
+                return true;
+            }
+            layout
+                .children
+                .iter()
+                .any(|child| box_contains_node(child, node))
+        }
+        let mut at_or_above = false;
+        for child in &self.root.children {
+            if child.top_layer && child.node == modal {
+                at_or_above = true;
+            }
+            if at_or_above && child.top_layer && box_contains_node(child, target) {
+                return true;
+            }
+        }
+        false
+    }
+
+    // captures rgba snapshots for every rendered element carrying view-transition-name
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub fn capture_view_transition_snapshots(
+        &self,
+    ) -> Result<Vec<crate::dom::ViewTransitionCapture>, &'static str> {
+        fn collect<'a>(
+            layout: &'a LayoutBox,
+            ancestor_offset: (f32, f32),
+            out: &mut Vec<(String, &'a LayoutBox, Rect, (f32, f32))>,
+        ) {
+            if layout.tag == "::view-transition" {
+                return;
+            }
+            let rect = visual_rect_for(layout, ancestor_offset);
+            if layout.visible
+                && let Some(vt_name) = layout.view_transition_name
+                && rect.width > 0.0
+                && rect.height > 0.0
+            {
+                out.push((vt_name.as_string(), layout, rect, ancestor_offset));
+            }
+            let child_offset = visual_offset_for(layout, ancestor_offset);
+            for child in &layout.children {
+                collect(child, child_offset, out);
+            }
+        }
+        let mut found = Vec::new();
+        collect(&self.root, (0.0, 0.0), &mut found);
+        let mut seen = crate::hashing::HashMap::default();
+        for (name, layout, ..) in &found {
+            if let Some(&prev_node) = seen.get(name.as_str())
+                && prev_node != layout.node
+            {
+                return Err("duplicate view-transition-name");
+            }
+            seen.insert(name.as_str(), layout.node);
+        }
+        let mut full_canvas = None;
+        let mut captures = Vec::with_capacity(found.len());
+        let mut emitted = crate::hashing::HashSet::default();
+        for (name, layout, rect, ancestor_offset) in found {
+            if !emitted.insert(name.clone()) {
+                continue;
+            }
+            let (capture_rect, snapshot) = if name == "root" {
+                let canvas = full_canvas.get_or_insert_with(|| self.paint());
+                (
+                    (0.0, 0.0, self.viewport.width, self.viewport.height),
+                    crate::dom::ViewTransitionSnapshot {
+                        width: canvas.width(),
+                        height: canvas.height(),
+                        pixels: Rc::new(canvas.rgba_pixels().to_vec()),
+                    },
+                )
+            } else {
+                (
+                    (rect.x, rect.y, rect.width, rect.height),
+                    crate::paint::paint_isolated_box(self, layout, ancestor_offset),
+                )
+            };
+            captures.push(crate::dom::ViewTransitionCapture {
+                name,
+                node: layout.node,
+                rect: capture_rect,
+                opacity: layout.opacity,
+                radii: layout.radii,
+                snapshot: Some(snapshot),
+            });
+        }
+        Ok(captures)
+    }
+
+    // lays out a document at an explicit animation clock and reduced-motion flag
+    pub fn layout_at(
+        document: &Document,
+        stylesheet: &Stylesheet,
+        viewport: Size,
+        clock: u64,
+        reduced_motion: bool,
+    ) -> LayoutDocument {
+        let state = StyleState {
+            clock,
+            reduced_motion,
+            ..StyleState::default()
+        };
+        layout_with_state(document, stylesheet, viewport, &state)
     }
 
     // lays out and paginates a document under @media print and @page rules
@@ -5838,7 +6346,7 @@ fn hit_test_context_in_local(
     let inside_layout = contains_point(rect, x, y);
     if inside_overflow_corners(layout, rect, x, y) {
         let mut contexts = stacking_context_entries(layout, clip, ancestor_offset);
-        contexts.sort_by_key(|entry| (entry.z_index, entry.order));
+        contexts.sort_by_key(|entry| (top_layer_order(entry.layout), entry.z_index, entry.order));
         for entry in contexts.iter().rev().filter(|entry| entry.z_index >= 0) {
             if !entry_inside_clippers(entry, x, y) {
                 continue;
@@ -5932,6 +6440,7 @@ fn has_own_surface(layout: &LayoutBox) -> bool {
             || layout.outline.is_some()
             || layout.control.is_some()
             || layout.svg.is_some()
+            || layout.view_transition_snapshot.is_some()
             || !layout.text.is_empty()
             || layout.children.iter().any(|child| child.inline))
 }
@@ -8657,7 +9166,7 @@ fn layout_skipped_element_box(
     };
     let (overflow, overflow_axes) = effective_overflow(style);
     let filters = crate::filter::Filters::of(style, font_size);
-    let has_backdrop_filter = !filters.backdrop.is_empty();
+    let has_backdrop_filter = !filters.backdrop().is_empty();
     let mut layout = LayoutBox {
         node: node.node,
         tag: name.to_string(),
@@ -8676,6 +9185,8 @@ fn layout_skipped_element_box(
         radii: resolve_corner_radii(style.border_radius, rect.width, rect.height, font_size),
         opacity: style.opacity * parent_opacity,
         mix_blend_mode: style.mix_blend_mode,
+        view_transition_name: style.view_transition_name,
+        view_transition_snapshot: None,
         shadows: resolve_shadows(style.shadows, content_width, font_size),
         filters,
         border: BoxBorder::of(style),
@@ -8978,7 +9489,7 @@ fn finish_block_layout_box(input: BlockBoxFinish<'_>) -> LayoutBox {
     let has_sticky = style.position == Position::Sticky || flags.has_sticky;
     let has_stacking_descendant = flags.has_stacking_descendant;
     let filters = crate::filter::Filters::of(style, font_size);
-    let has_backdrop_filter = !filters.backdrop.is_empty() || flags.has_backdrop_filter;
+    let has_backdrop_filter = !filters.backdrop().is_empty() || flags.has_backdrop_filter;
     let has_blend_descendant = flags.has_blend_descendant;
     let has_blend_subtree =
         style.mix_blend_mode != crate::css::BlendMode::Normal || flags.has_blend_subtree;
@@ -9001,6 +9512,8 @@ fn finish_block_layout_box(input: BlockBoxFinish<'_>) -> LayoutBox {
         radii: resolve_corner_radii(style.border_radius, rect.width, rect.height, font_size),
         opacity: style.opacity * parent_opacity,
         mix_blend_mode: style.mix_blend_mode,
+        view_transition_name: style.view_transition_name,
+        view_transition_snapshot: None,
         shadows: resolve_shadows(style.shadows, content_width, font_size),
         filters,
         border: BoxBorder::of(style),
@@ -9233,6 +9746,8 @@ fn anonymous_box(
         radii: SQUARE_CORNERS,
         opacity,
         mix_blend_mode: crate::css::BlendMode::Normal,
+        view_transition_name: None,
+        view_transition_snapshot: None,
         shadows: Vec::new(),
         filters: crate::filter::Filters::default(),
         border: BoxBorder::NONE,
@@ -9288,7 +9803,7 @@ pub(crate) fn part_box(
     (font_size, cursor): (f32, Cursor),
 ) -> LayoutBox {
     let filters = crate::filter::Filters::of(style, font_size);
-    let has_backdrop_filter = !filters.backdrop.is_empty();
+    let has_backdrop_filter = !filters.backdrop().is_empty();
     let has_blend_subtree = style.mix_blend_mode != crate::css::BlendMode::Normal;
     LayoutBox {
         tag: pseudo.tag().to_string(),
@@ -9296,6 +9811,8 @@ pub(crate) fn part_box(
         backgrounds: style.layers(),
         radii: resolve_corner_radii(style.border_radius, rect.width, rect.height, font_size),
         mix_blend_mode: style.mix_blend_mode,
+        view_transition_name: style.view_transition_name,
+        view_transition_snapshot: None,
         shadows: resolve_shadows(style.shadows, rect.width, font_size),
         filters,
         border: BoxBorder::of(style),
@@ -10676,7 +11193,7 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
     let has_sticky = style.position == Position::Sticky || flags.has_sticky;
     let has_stacking_descendant = flags.has_stacking_descendant;
     let filters = crate::filter::Filters::of(style, font_size);
-    let has_backdrop_filter = !filters.backdrop.is_empty() || flags.has_backdrop_filter;
+    let has_backdrop_filter = !filters.backdrop().is_empty() || flags.has_backdrop_filter;
     let has_blend_descendant = flags.has_blend_descendant;
     let has_blend_subtree =
         style.mix_blend_mode != crate::css::BlendMode::Normal || flags.has_blend_subtree;
@@ -10701,6 +11218,8 @@ fn layout_flex_element(input: FlexLayoutInput<'_>) -> LayoutBox {
         radii: resolve_corner_radii(style.border_radius, rect.width, rect.height, font_size),
         opacity: box_opacity,
         mix_blend_mode: style.mix_blend_mode,
+        view_transition_name: style.view_transition_name,
+        view_transition_snapshot: None,
         shadows: resolve_shadows(style.shadows, content_width, font_size),
         filters,
         border: BoxBorder::of(style),
@@ -11746,7 +12265,7 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
     let has_sticky = style.position == Position::Sticky || flags.has_sticky;
     let has_stacking_descendant = flags.has_stacking_descendant;
     let filters = crate::filter::Filters::of(style, font_size);
-    let has_backdrop_filter = !filters.backdrop.is_empty() || flags.has_backdrop_filter;
+    let has_backdrop_filter = !filters.backdrop().is_empty() || flags.has_backdrop_filter;
     let has_blend_descendant = flags.has_blend_descendant;
     let has_blend_subtree =
         style.mix_blend_mode != crate::css::BlendMode::Normal || flags.has_blend_subtree;
@@ -11771,6 +12290,8 @@ fn layout_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         radii: resolve_corner_radii(style.border_radius, rect.width, rect.height, font_size),
         opacity: box_opacity,
         mix_blend_mode: style.mix_blend_mode,
+        view_transition_name: style.view_transition_name,
+        view_transition_snapshot: None,
         shadows: resolve_shadows(style.shadows, content_width, font_size),
         filters,
         border: BoxBorder::of(style),
@@ -12773,7 +13294,7 @@ fn layout_vertical_block_element(
     let has_sticky = style.position == Position::Sticky || flags.has_sticky;
     let has_stacking_descendant = flags.has_stacking_descendant;
     let filters = crate::filter::Filters::of(style, font_size);
-    let has_backdrop_filter = !filters.backdrop.is_empty() || flags.has_backdrop_filter;
+    let has_backdrop_filter = !filters.backdrop().is_empty() || flags.has_backdrop_filter;
     let has_blend_descendant = flags.has_blend_descendant;
     let has_blend_subtree =
         style.mix_blend_mode != crate::css::BlendMode::Normal || flags.has_blend_subtree;
@@ -12798,6 +13319,8 @@ fn layout_vertical_block_element(
         radii: resolve_corner_radii(style.border_radius, rect.width, rect.height, font_size),
         opacity: box_opacity,
         mix_blend_mode: style.mix_blend_mode,
+        view_transition_name: style.view_transition_name,
+        view_transition_snapshot: None,
         shadows: resolve_shadows(style.shadows, final_content_width, font_size),
         filters,
         border: BoxBorder::of(style),
@@ -13915,7 +14438,7 @@ fn layout_multicol_element(
     let has_sticky = style.position == Position::Sticky || flags.has_sticky;
     let has_stacking_descendant = flags.has_stacking_descendant;
     let filters = crate::filter::Filters::of(style, font_size);
-    let has_backdrop_filter = !filters.backdrop.is_empty() || flags.has_backdrop_filter;
+    let has_backdrop_filter = !filters.backdrop().is_empty() || flags.has_backdrop_filter;
     let has_blend_descendant = flags.has_blend_descendant;
     let has_blend_subtree =
         style.mix_blend_mode != crate::css::BlendMode::Normal || flags.has_blend_subtree;
@@ -13940,6 +14463,8 @@ fn layout_multicol_element(
         radii: resolve_corner_radii(style.border_radius, rect.width, rect.height, font_size),
         opacity: box_opacity,
         mix_blend_mode: style.mix_blend_mode,
+        view_transition_name: style.view_transition_name,
+        view_transition_snapshot: None,
         shadows: resolve_shadows(style.shadows, content_width, font_size),
         filters,
         border: BoxBorder::of(style),
@@ -14270,6 +14795,7 @@ fn paginate_document(
             prose_selections: Vec::new(),
             fonts: full.fonts.clone(),
             has_scroll_timeline: false,
+            topmost_modal: None,
         }
     };
 
@@ -14930,7 +15456,7 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
     let has_sticky = style.position == Position::Sticky || flags.has_sticky;
     let has_stacking_descendant = flags.has_stacking_descendant;
     let filters = crate::filter::Filters::of(style, font_size);
-    let has_backdrop_filter = !filters.backdrop.is_empty() || flags.has_backdrop_filter;
+    let has_backdrop_filter = !filters.backdrop().is_empty() || flags.has_backdrop_filter;
     let has_blend_descendant = flags.has_blend_descendant;
     let has_blend_subtree =
         style.mix_blend_mode != crate::css::BlendMode::Normal || flags.has_blend_subtree;
@@ -14955,6 +15481,8 @@ fn layout_vertical_grid_element(input: GridLayoutInput<'_>) -> LayoutBox {
         radii: resolve_corner_radii(style.border_radius, rect.width, rect.height, font_size),
         opacity: box_opacity,
         mix_blend_mode: style.mix_blend_mode,
+        view_transition_name: style.view_transition_name,
+        view_transition_snapshot: None,
         shadows: resolve_shadows(style.shadows, final_content_width, font_size),
         filters,
         border: BoxBorder::of(style),
@@ -16739,7 +17267,7 @@ fn finalize_subgrid(
     let has_sticky = sub.style.position == Position::Sticky || flags.has_sticky;
     let has_stacking_descendant = flags.has_stacking_descendant;
     let filters = crate::filter::Filters::of(&sub.style, sub.font_size);
-    let has_backdrop_filter = !filters.backdrop.is_empty() || flags.has_backdrop_filter;
+    let has_backdrop_filter = !filters.backdrop().is_empty() || flags.has_backdrop_filter;
     let has_blend_descendant = flags.has_blend_descendant;
     let has_blend_subtree =
         sub.style.mix_blend_mode != crate::css::BlendMode::Normal || flags.has_blend_subtree;
@@ -16770,6 +17298,8 @@ fn finalize_subgrid(
         ),
         opacity: box_opacity,
         mix_blend_mode: sub.style.mix_blend_mode,
+        view_transition_name: sub.style.view_transition_name,
+        view_transition_snapshot: None,
         shadows: resolve_shadows(sub.style.shadows, content_width, sub.font_size),
         filters,
         border: BoxBorder::of(&sub.style),
@@ -19393,7 +19923,7 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
     let has_sticky = style.position == Position::Sticky || flags.has_sticky;
     let has_stacking_descendant = flags.has_stacking_descendant;
     let filters = crate::filter::Filters::of(style, font_size);
-    let has_backdrop_filter = !filters.backdrop.is_empty() || flags.has_backdrop_filter;
+    let has_backdrop_filter = !filters.backdrop().is_empty() || flags.has_backdrop_filter;
     let has_blend_descendant = flags.has_blend_descendant;
     let has_blend_subtree =
         style.mix_blend_mode != crate::css::BlendMode::Normal || flags.has_blend_subtree;
@@ -19418,6 +19948,8 @@ fn layout_table_element(input: GridLayoutInput<'_>) -> LayoutBox {
         radii: resolve_corner_radii(style.border_radius, rect.width, rect.height, font_size),
         opacity: box_opacity,
         mix_blend_mode: style.mix_blend_mode,
+        view_transition_name: style.view_transition_name,
+        view_transition_snapshot: None,
         shadows: resolve_shadows(style.shadows, content_width, font_size),
         filters,
         border: if use_collapsed_grid {
@@ -25588,6 +26120,8 @@ impl LayoutBox {
             radii,
             opacity,
             mix_blend_mode,
+            view_transition_name: _,
+            view_transition_snapshot,
             shadows,
             filters,
             border,
@@ -25647,6 +26181,7 @@ impl LayoutBox {
             && *radii == other.radii
             && *opacity == other.opacity
             && *mix_blend_mode == other.mix_blend_mode
+            && *view_transition_snapshot == other.view_transition_snapshot
             && *shadows == other.shadows
             && *filters == other.filters
             && *border == other.border
@@ -26802,7 +27337,7 @@ mod tests {
         // the thumb keeps its own colors and paints through its filter as a layer of its own
         assert_eq!(thumb.background, Color::opaque(64, 64, 64));
         assert!(matches!(
-            thumb.filters.own[..],
+            thumb.filters.own()[..],
             [crate::filter::Filter::Matrix(_)]
         ));
         assert!(thumb.creates_stacking_context && !track.creates_stacking_context);
@@ -28953,7 +29488,8 @@ mod tests {
             "<p>words that wrap over the width</p><div id='tall'></div>",
         );
         let document = Document::parse_markup(markup).expect("document should parse");
-        let stylesheet = Stylesheet::parse(&document.style_text()).expect("css should parse");
+        let stylesheet =
+            Box::new(Stylesheet::parse(&document.style_text()).expect("css should parse"));
         let list = document
             .find_element_by_id("list")
             .expect("the list exists");
@@ -28988,6 +29524,11 @@ mod tests {
                 "{list_from},{root_from} to {list_to},{root_to}"
             );
         }
+        check_sticky_rescroll_none(size);
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn check_sticky_rescroll_none(size: Size) {
         let sticky = Document::parse_markup(
             "<style>p { position: sticky; top: 0 } div { height: 300px }</style><p>s</p><div></div>",
         )

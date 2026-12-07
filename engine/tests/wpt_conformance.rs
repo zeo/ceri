@@ -10408,3 +10408,1168 @@ mod backdrop_filter_and_compositing_polish {
         );
     }
 }
+
+mod css_color_5_and_gamut_mapping {
+    use super::*;
+    use ceri_engine::Color;
+
+    fn render_swatch_bg(css_color: &str) -> [u8; 4] {
+        let html = format!(
+            "<!doctype html><html><head><style>* {{ margin: 0; padding: 0; }} \
+             body {{ background: #ffffff; color: #00aa44; }} \
+             #sw {{ width: 40px; height: 40px; background-color: {css_color}; }}</style></head>\
+             <body><div id='sw'></div></body></html>"
+        );
+        let mut host = open_host(
+            &html,
+            Size {
+                width: 60.0,
+                height: 60.0,
+            },
+        );
+        let canvas = render_frame(&mut host);
+        pixel_at(&canvas, 20, 20)
+    }
+
+    #[test]
+    fn color_mix_rectangular_and_polar_spaces_with_hue_arcs() {
+        let srgb = Color::parse("color-mix(in srgb, #ff0000, #0000ff)").expect("srgb mix");
+        assert_eq!(srgb, Color::opaque(128, 0, 128));
+
+        let srgb_lin =
+            Color::parse("color-mix(in srgb-linear, #ff0000, #0000ff)").expect("srgb-linear mix");
+        assert!(srgb_lin.red > 170 && srgb_lin.blue > 170 && srgb_lin.green == 0);
+
+        // hsl shorter arc from red (0deg) to blue (240deg) goes through magenta (300deg)
+        let hsl_short =
+            Color::parse("color-mix(in hsl shorter hue, red, blue)").expect("hsl shorter");
+        assert!(hsl_short.red > 220 && hsl_short.blue > 220 && hsl_short.green < 20);
+
+        // hsl longer arc from red (0deg) to blue (240deg) goes through green (120deg)
+        let hsl_long = Color::parse("color-mix(in hsl longer hue, red, blue)").expect("hsl longer");
+        assert!(
+            hsl_long.green > 220 && hsl_long.red < 20 && hsl_long.blue < 20,
+            "hsl longer hue should pass through green, got {hsl_long:?}"
+        );
+
+        // increasing hue 0->240 passes through 120 (green); decreasing 0->240 passes through 300 (magenta)
+        let hsl_inc = Color::parse("color-mix(in hsl increasing hue, red, blue)").expect("hsl inc");
+        let hsl_dec = Color::parse("color-mix(in hsl decreasing hue, red, blue)").expect("hsl dec");
+        assert!(hsl_inc.green > 220 && hsl_inc.red < 20);
+        assert!(hsl_dec.red > 220 && hsl_dec.blue > 220 && hsl_dec.green < 20);
+
+        // hwb longer hue also crosses green
+        let hwb_long = Color::parse("color-mix(in hwb longer hue, red, blue)").expect("hwb longer");
+        assert!(hwb_long.green > 220 && hwb_long.red < 20);
+
+        // oklch shorter vs longer hue produce distinct perceptual midpoints
+        let ok_short =
+            Color::parse("color-mix(in oklch shorter hue, red, blue)").expect("oklch shorter");
+        let ok_long =
+            Color::parse("color-mix(in oklch longer hue, red, blue)").expect("oklch longer");
+        assert!(ok_short.red > 120 && ok_short.blue > 120 && ok_short.green < 80);
+        assert!(
+            ok_long.green > ok_short.green + 80,
+            "oklch longer hue should pass through green-cyan: short={ok_short:?} long={ok_long:?}"
+        );
+
+        // rectangular spaces reject hue interpolation keywords
+        assert!(Color::parse("color-mix(in srgb longer hue, red, blue)").is_none());
+        assert!(Color::parse("color-mix(in oklab shorter hue, red, blue)").is_none());
+        assert!(Color::parse("color-mix(in lab increasing hue, red, blue)").is_none());
+    }
+
+    #[test]
+    fn color_mix_percentage_normalization_alpha_scaling_and_calc() {
+        // sum < 100% normalizes proportions and scales alpha by the sum
+        let sub = Color::parse("color-mix(in srgb, red 20%, blue 20%)").expect("sub 100%");
+        assert_eq!(sub.red, 128);
+        assert_eq!(sub.green, 0);
+        assert_eq!(sub.blue, 128);
+        assert!(
+            (i16::from(sub.alpha) - 102).abs() <= 1,
+            "alpha={}",
+            sub.alpha
+        );
+
+        // sum > 100% normalizes proportionally with full alpha
+        let over = Color::parse("color-mix(in srgb, red 60%, blue 60%)").expect("over 100%");
+        assert_eq!(over, Color::opaque(128, 0, 128));
+
+        // percentage can precede the color and use calc()
+        let rev = Color::parse("color-mix(in srgb, 25% red, white)").expect("leading pct");
+        assert_eq!(rev, Color::opaque(255, 191, 191));
+        let calced =
+            Color::parse("color-mix(in srgb, red calc(10% + 15%), white)").expect("calc pct");
+        assert_eq!(calced, Color::opaque(255, 191, 191));
+
+        // both 0% or out-of-range percentages are invalid
+        assert!(Color::parse("color-mix(in srgb, red 0%, blue 0%)").is_none());
+        assert!(Color::parse("color-mix(in srgb, red -10%, blue)").is_none());
+        assert!(Color::parse("color-mix(in srgb, red 110%, blue)").is_none());
+    }
+
+    #[test]
+    fn color_mix_missing_none_and_powerless_hue_carryforward() {
+        // white has powerless hue in oklch, so mixing with red keeps red's hue
+        let pink = Color::parse("color-mix(in oklch, white, red)").expect("white+red");
+        assert!(pink.red > 230 && pink.green > 100 && pink.blue > 100);
+
+        // explicit none hue borrows the partner hue
+        let borrowed = Color::parse("color-mix(in hsl, hsl(none 100% 50%), hsl(120 100% 50%))")
+            .expect("none hue");
+        assert_eq!(borrowed, Color::opaque(0, 255, 0));
+
+        // nested color-mix and currentcolor resolve inside paint
+        let p = render_swatch_bg(
+            "color-mix(in srgb, color-mix(in srgb, currentColor 50%, #ff0000), #000000 0%)",
+        );
+        assert!(
+            p[0] > 115 && p[1] > 75 && p[2] > 25,
+            "nested currentColor mix: {p:?}"
+        );
+    }
+
+    #[test]
+    fn wide_gamut_oklch_oklab_lab_lch_and_color_fn_gamut_mapping() {
+        // in-gamut oklch/oklab/lab/lch match reference srgb closely
+        let ok = Color::parse("oklch(70% 0.1 200)").expect("oklch");
+        assert!((i16::from(ok.red) - 64).abs() <= 2 && (i16::from(ok.green) - 177).abs() <= 2);
+
+        let lab = Color::parse("lab(50 40 -20)").expect("lab");
+        assert!((i16::from(lab.red) - 171).abs() <= 2 && (i16::from(lab.green) - 90).abs() <= 2);
+
+        let lch = Color::parse("lch(60 50 120)").expect("lch");
+        assert!((i16::from(lch.red) - 118).abs() <= 2 && (i16::from(lch.green) - 156).abs() <= 2);
+
+        let oklab = Color::parse("oklab(0.6 0.1 -0.1)").expect("oklab");
+        assert!(
+            (i16::from(oklab.red) - 159).abs() <= 2 && (i16::from(oklab.blue) - 186).abs() <= 2
+        );
+
+        // out-of-gamut high-chroma oklch(90% 0.4 140) must gamut-map via chroma reduction,
+        // preserving high lightness rather than raw-clipping to dark (0, 255, 0)
+        let mapped = Color::parse("oklch(90% 0.4 140)").expect("gamut mapped oklch");
+        assert!(
+            mapped.green > 235 && mapped.red > 80 && mapped.blue > 40,
+            "oklch chroma-reduction GMA should preserve 90% lightness, got {mapped:?}"
+        );
+
+        // display-p3, rec2020, a98-rgb, prophoto-rgb color() functions parse and gamut map
+        let p3_red = Color::parse("color(display-p3 1 0 0)").expect("display-p3 red");
+        assert!(p3_red.red > 230 && p3_red.green < 80 && p3_red.blue < 80);
+        let p3_gray = Color::parse("color(display-p3 0.4 0.4 0.4)").expect("display-p3 gray");
+        assert_eq!(p3_gray, Color::opaque(102, 102, 102));
+        assert!(Color::parse("color(a98-rgb 0.2 0.6 0.4)").is_some());
+        assert!(Color::parse("color(prophoto-rgb 0.5 0.5 0.5)").is_some());
+        assert!(Color::parse("color(rec2020 0.5 0.5 0.5)").is_some());
+        assert!(Color::parse("color(xyz-d65 0.4 0.4 0.4)").is_some());
+        assert!(Color::parse("color(xyz-d50 0.4 0.4 0.4)").is_some());
+    }
+
+    #[test]
+    fn relative_color_syntax_rgb_and_hsl_with_calc_and_alpha() {
+        // rgb channel scaling with calc()
+        let dark = Color::parse("rgb(from #ff6432 calc(r * 0.5) calc(g * 0.5) calc(b * 0.5))")
+            .expect("rgb rcs");
+        assert_eq!(dark, Color::opaque(128, 50, 25));
+
+        // explicit / alpha overrides origin alpha; omitted / alpha preserves origin alpha
+        let half = Color::parse("rgb(from #336699 r g b / 50%)").expect("rgb rcs alpha");
+        assert_eq!(half, Color::rgba(0x33, 0x66, 0x99, 128));
+        let keep_alpha =
+            Color::parse("rgb(from rgb(255 0 0 / 0.4) g r b)").expect("preserve origin alpha");
+        assert!((i16::from(keep_alpha.alpha) - 102).abs() <= 1);
+        assert_eq!(
+            (keep_alpha.red, keep_alpha.green, keep_alpha.blue),
+            (0, 255, 0)
+        );
+
+        // alpha keyword inside calc()
+        let scaled_alpha = Color::parse("rgb(from rgb(0 0 255 / 0.8) r g b / calc(alpha * 0.5))")
+            .expect("calc alpha");
+        assert!((i16::from(scaled_alpha.alpha) - 102).abs() <= 1 && scaled_alpha.blue == 255);
+
+        // hsl hue rotation and saturation/lightness shift
+        let rot = Color::parse("hsl(from red calc(h + 120) s l)").expect("hsl +120");
+        assert_eq!(rot, Color::opaque(0, 255, 0));
+        let rot_turn = Color::parse("hsl(from red calc(h + 0.5turn) s l)").expect("hsl +0.5turn");
+        assert_eq!(rot_turn, Color::opaque(0, 255, 255));
+        let shifted = Color::parse("hsl(from hsl(200 40% 50%) h calc(s + 20%) calc(l - 10%))")
+            .expect("hsl shift");
+        let expected = Color::parse("hsl(200 60% 40%)").expect("hsl expected");
+        assert_eq!(shifted, expected);
+
+        // hwb relative color
+        let hwb_rot = Color::parse("hwb(from red calc(h + 240) w b)").expect("hwb +240");
+        assert_eq!(hwb_rot, Color::opaque(0, 0, 255));
+    }
+
+    #[test]
+    fn relative_color_syntax_oklch_oklab_lab_lch_and_nesting() {
+        // oklch lightness override and complementary hue rotation
+        let lighter = Color::parse("oklch(from #336699 0.8 c h)").expect("oklch L=0.8");
+        let base = Color::parse("#336699").expect("base");
+        assert!(
+            u16::from(lighter.red) + u16::from(lighter.green) + u16::from(lighter.blue)
+                > u16::from(base.red) + u16::from(base.green) + u16::from(base.blue) + 180,
+            "oklch 0.8 L should lighten #336699: base={base:?} lighter={lighter:?}"
+        );
+
+        let comp = Color::parse("oklch(from firebrick l c calc(h + 180))").expect("oklch comp");
+        assert!(
+            comp.green > comp.red && comp.blue > comp.red,
+            "complement of red: {comp:?}"
+        );
+
+        // oklab lightness bump
+        let ok_bump = Color::parse("oklab(from rebeccapurple calc(l + 0.15) a b)").expect("oklab");
+        let orig = Color::parse("rebeccapurple").expect("rebeccapurple");
+        assert!(ok_bump.red > orig.red && ok_bump.blue > orig.blue);
+
+        // lab and lch relative syntax
+        let lab_rel = Color::parse("lab(from #4080c0 calc(l + 15) a b)").expect("lab rcs");
+        assert!(lab_rel.blue > 0xc0);
+        let lch_rel = Color::parse("lch(from red l 0 h)").expect("lch achromatic");
+        assert!((i16::from(lch_rel.red) - i16::from(lch_rel.green)).abs() <= 2);
+        assert!((i16::from(lch_rel.green) - i16::from(lch_rel.blue)).abs() <= 2);
+
+        // color(from ... display-p3 ...) and nested relative syntax
+        let p3_rel = Color::parse("color(from #00ff00 display-p3 r g b)").expect("p3 rcs");
+        assert!(p3_rel.green > 245 && p3_rel.red < 10 && p3_rel.blue < 10);
+        let nested =
+            Color::parse("rgb(from oklch(from red l c calc(h + 120)) r g b)").expect("nested rcs");
+        assert!(nested.green > nested.red);
+
+        // currentcolor as origin color in relative syntax
+        let sw = render_swatch_bg("rgb(from currentColor b g r)");
+        assert_eq!(&sw[..3], &[0x44, 0xaa, 0x00]);
+
+        // wrong channel name for space must be rejected
+        assert!(Color::parse("oklch(from red r c h)").is_none());
+        assert!(Color::parse("rgb(from red h g b)").is_none());
+        assert!(Color::parse("hsl(from red r s l)").is_none());
+    }
+
+    #[test]
+    fn css_color_4_gradients_in_oklch_oklab_and_hsl_longer_hue() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; }
+            .bar { width: 200px; height: 40px; }
+            #srgb { background: linear-gradient(90deg in srgb, #ff0000, #0000ff); }
+            #hsl_long { background: linear-gradient(90deg in hsl longer hue, #ff0000, #0000ff); }
+            #oklch_long { background: linear-gradient(in oklch longer hue to right, #ff0000, #0000ff); }
+            #rad_oklab { background: radial-gradient(circle in oklab, #ff0000, #00ff00); }
+        </style></head><body>
+            <div id="srgb" class="bar"></div>
+            <div id="hsl_long" class="bar"></div>
+            <div id="oklch_long" class="bar"></div>
+            <div id="rad_oklab" class="bar"></div>
+        </body></html>"#;
+
+        let mut host = open_host(
+            html,
+            Size {
+                width: 200.0,
+                height: 180.0,
+            },
+        );
+        let canvas = render_frame(&mut host);
+        let mid_srgb = pixel_at(&canvas, 100, 20);
+        let mid_hsl = pixel_at(&canvas, 100, 60);
+        let mid_oklch = pixel_at(&canvas, 100, 100);
+        let mid_rad = pixel_at(&canvas, 100, 140);
+
+        assert!(mid_srgb[0] > 110 && mid_srgb[2] > 110 && mid_srgb[1] < 10);
+        assert!(
+            mid_hsl[1] > 210 && mid_hsl[0] < 30 && mid_hsl[2] < 30,
+            "hsl longer hue gradient midpoint should be green: {mid_hsl:?}"
+        );
+        assert!(
+            mid_oklch[1] > 125 && mid_oklch[0] < 20 && mid_oklch[2] < 60,
+            "oklch longer hue gradient midpoint should traverse green: {mid_oklch:?}"
+        );
+        // radial center is pure red
+        assert!(
+            mid_rad[0] > 230 && mid_rad[1] < 30,
+            "radial center: {mid_rad:?}"
+        );
+    }
+
+    #[test]
+    fn css_color_5_wide_gamut_transition_interpolates_in_oklab() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; }
+            #box {
+                width: 80px; height: 80px;
+                background-color: oklch(0.6279 0.2577 29.23);
+                transition: background-color 200ms linear;
+            }
+            #box.blue { background-color: oklch(0.4520 0.3132 264.05); }
+        </style></head><body><div id="box"></div></body></html>"#;
+
+        let mut host = open_host(
+            html,
+            Size {
+                width: 100.0,
+                height: 100.0,
+            },
+        );
+        let _ = render_frame(&mut host);
+        set_attr(&mut host, "box", "class", "blue");
+        host.input(InputEvent::AdvanceTime(1)).expect("sample");
+        host.input(InputEvent::AdvanceTime(100)).expect("mid");
+        let canvas = render_frame(&mut host);
+        let mid = pixel_at(&canvas, 40, 40);
+        // oklab midpoint between red and blue has non-zero green (~83), unlike srgb (128, 0, 128)
+        assert!(
+            mid[1] > 50 && mid[0] > 100 && mid[2] > 120,
+            "oklch transition should interpolate in oklab (green > 50), got {mid:?}"
+        );
+    }
+
+    #[test]
+    fn css_color_5_works_in_borders_svg_and_css_supports() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; }
+            #b {
+                width: 40px; height: 40px;
+                border: 10px solid color-mix(in hsl longer hue, red, blue);
+                background: white;
+            }
+        </style></head><body>
+            <div id="b"></div>
+            <svg width="40" height="40">
+                <rect width="40" height="40" fill="hsl(from red calc(h + 240) s l)" />
+            </svg>
+            <div id="out"></div>
+            <script>
+                const ok = [
+                    CSS.supports("color", "color-mix(in hsl longer hue, red, blue)"),
+                    CSS.supports("color", "oklch(from #336699 0.8 c h)"),
+                    CSS.supports("color", "rgb(from red calc(r * 0.5) g b / 50%)"),
+                    CSS.supports("color", "color(display-p3 1 0.5 0)"),
+                    CSS.supports("background-image", "linear-gradient(in oklch longer hue, red, blue)"),
+                    !CSS.supports("color", "oklch(from red r c h)"),
+                    !CSS.supports("color", "color-mix(in srgb longer hue, red, blue)")
+                ];
+                document.getElementById("out").textContent = ok.every(Boolean) ? "PASS" : JSON.stringify(ok);
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+        assert_eq!(text_of(&mut host, "out"), "PASS");
+        // border at (5, 20) is hsl longer-hue red+blue = green
+        let border_px = pixel_at(&canvas, 5, 20);
+        assert!(
+            border_px[1] > 220 && border_px[0] < 20,
+            "border color-mix: {border_px:?}"
+        );
+        // svg rect below 60px box is hsl(from red +240) = blue
+        let svg_px = pixel_at(&canvas, 20, 75);
+        assert!(
+            svg_px[2] > 220 && svg_px[0] < 20,
+            "svg rcs fill: {svg_px:?}"
+        );
+    }
+
+    #[test]
+    fn mix_blend_mode_plus_lighter_additive_compositing() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            #iso { position: relative; width: 100px; height: 100px; isolation: isolate; }
+            #a, #b { position: absolute; inset: 0; mix-blend-mode: plus-lighter; }
+            #a { background: #ff0000; opacity: 0.5; }
+            #b { background: #ff0000; opacity: 0.5; }
+        </style></head><body><div id="iso"><div id="a"></div><div id="b"></div></div></body></html>"#;
+
+        let mut host = open_host(
+            html,
+            Size {
+                width: 120.0,
+                height: 120.0,
+            },
+        );
+        let canvas = render_frame(&mut host);
+        let p = pixel_at(&canvas, 50, 50);
+        // 0.5 red + 0.5 red under plus-lighter inside isolated group yields opaque red (no white bleed)
+        assert!(
+            p[0] > 250 && p[1] < 5 && p[2] < 5,
+            "plus-lighter 50%+50% red should be solid red, got {p:?}"
+        );
+    }
+
+    #[test]
+    fn color_mix_with_display_p3_and_nested_relative_colors() {
+        let mixed = Color::parse(
+            "color-mix(in display-p3, rgb(from #ff0000 r g b), oklch(from #0000ff l c h))",
+        )
+        .expect("p3 nested rcs mix");
+        assert!(mixed.red > 110 && mixed.blue > 110 && mixed.green < 40);
+
+        let achromatic = Color::parse("color-mix(in oklch, oklch(0.8 0 none), oklch(0.4 0 none))")
+            .expect("achromatic mix");
+        assert!((i16::from(achromatic.red) - i16::from(achromatic.green)).abs() <= 1);
+        assert!((i16::from(achromatic.green) - i16::from(achromatic.blue)).abs() <= 1);
+    }
+
+    #[test]
+    fn relative_color_calc_math_functions_min_max_clamp_abs() {
+        let clamped =
+            Color::parse("rgb(from #ff0000 clamp(0, calc(r - 155), 255) max(20, g) min(50, 200))")
+                .expect("rgb clamp/min/max");
+        assert_eq!(clamped, Color::opaque(100, 20, 50));
+
+        // inverted clamp bounds resolve to min per css values 4 instead of panicking
+        let inverted =
+            Color::parse("rgb(from #ff0000 clamp(120, r, 40) g b)").expect("inverted clamp");
+        assert_eq!(inverted, Color::opaque(120, 0, 0));
+
+        // extreme chroma terminates cleanly without overflow or infinite loop
+        assert!(Color::parse("oklch(0.5 1e50 140)").is_some());
+        assert!(Color::parse("oklch(0.5 1e300 140)").is_some());
+
+        // excessive math nesting is rejected cleanly without stack overflow
+        let deep = format!(
+            "rgb(from red calc({}1{}) g b)",
+            "(".repeat(100),
+            ")".repeat(100)
+        );
+        assert!(Color::parse(&deep).is_none());
+
+        let abs_ok = Color::parse("oklab(from oklab(0.6 -0.1 0.1) l abs(a) b)").expect("abs(a)");
+        let direct = Color::parse("oklab(0.6 0.1 0.1)").expect("direct oklab");
+        assert_eq!(abs_ok, direct);
+    }
+}
+
+mod css_view_transitions_level_1 {
+    use super::*;
+
+    fn find_box_tag(
+        root: &ceri_engine::LayoutDocument,
+        tag: &str,
+    ) -> Option<(f32, f32, f32, f32, f32)> {
+        let mut stack = vec![&root.root];
+        while let Some(b) = stack.pop() {
+            if b.tag == tag {
+                return Some((b.rect.x, b.rect.y, b.rect.width, b.rect.height, b.opacity));
+            }
+            for child in b.children.iter().rev() {
+                stack.push(child);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn view_transition_name_supports_and_pseudo_selector_validation() {
+        let html = r#"<!doctype html><html><head><style>
+            #card { view-transition-name: hero-card; }
+            ::view-transition { pointer-events: none; }
+            ::view-transition-group(*) { animation-duration: 300ms; }
+            ::view-transition-group(hero-card) { animation-duration: 500ms; }
+            ::view-transition-image-pair(hero-card) { isolation: isolate; }
+            ::view-transition-old(hero-card):only-child { opacity: 0.5; }
+            ::view-transition-new(hero-card):only-child { opacity: 0.8; }
+        </style></head><body>
+            <div id="card"></div>
+            <div id="out"></div>
+            <script>
+                const checks = [
+                    CSS.supports("view-transition-name", "none"),
+                    CSS.supports("view-transition-name", "hero-card"),
+                    !CSS.supports("view-transition-name", "123bad"),
+                    !CSS.supports("view-transition-name", "two words"),
+                    CSS.supports("selector(::view-transition)"),
+                    CSS.supports("selector(::view-transition-group(*))"),
+                    CSS.supports("selector(::view-transition-group(hero))"),
+                    CSS.supports("selector(::view-transition-image-pair(*))"),
+                    CSS.supports("selector(::view-transition-old(hero))"),
+                    CSS.supports("selector(::view-transition-new(hero):only-child)"),
+                    !CSS.supports("selector(::view-transition(foo))"),
+                    !CSS.supports("selector(::view-transition-group(none))"),
+                    !CSS.supports("selector(::view-transition-group())")
+                ];
+                document.getElementById("out").textContent = checks.every(Boolean) ? "PASS" : JSON.stringify(checks);
+            </script>
+        </body></html>"#;
+
+        assert_script_pass(html);
+    }
+
+    #[test]
+    fn view_transition_pseudo_specificity_wildcard_zero_vs_named() {
+        let css = r#"
+            :root { view-transition-name: none; }
+            * { margin: 0; padding: 0; }
+            #hero { position: absolute; left: 0; top: 0; width: 40px; height: 40px; background: #ff0000; view-transition-name: hero; }
+            ::view-transition-group(hero) { animation-duration: 400ms; animation-timing-function: linear; }
+            ::view-transition-group(*) { animation-duration: 100ms; animation-timing-function: linear; }
+        "#;
+        let sheet = Stylesheet::parse(css).expect("sheet");
+        let mut doc =
+            Document::parse("<html><body><div id='hero'></div></body></html>").expect("doc");
+        let vp = Size {
+            width: 200.0,
+            height: 100.0,
+        };
+
+        let old_layout = LayoutDocument::layout_at(&doc, &sheet, vp, 0, false);
+        doc.start_view_transition(0);
+        let old_snaps = old_layout.capture_view_transition_snapshots().expect("old");
+        doc.capture_view_transition_old(old_snaps)
+            .expect("capture old");
+
+        let hero = doc.find_element_by_id("hero").expect("hero");
+        doc.set_style_property(hero, "left", "100px".to_string());
+        let new_layout = LayoutDocument::layout_at(&doc, &sheet, vp, 0, false);
+        let new_snaps = new_layout.capture_view_transition_snapshots().expect("new");
+        doc.activate_view_transition(new_snaps, 0)
+            .expect("activate");
+
+        // at t=200ms, named (400ms) beats later wildcard (100ms) so hero is halfway at x=50, not x=100
+        let mid = LayoutDocument::layout_at(&doc, &sheet, vp, 200, false);
+        let (x, _, _, _, _) = find_box_tag(&mid, "::view-transition-group(hero)").expect("group");
+        assert!(
+            (x - 50.0).abs() < 1.5,
+            "named ::view-transition-group(hero) (0,0,1) must beat later wildcard (*) (0,0,0), got x={x}"
+        );
+    }
+
+    #[test]
+    fn view_transition_snapshot_state_machine_lifecycle_and_skip() {
+        let sheet = Stylesheet::parse(":root { view-transition-name: root; }").expect("sheet");
+        let mut doc = Document::parse("<html><body><div>hello</div></body></html>").expect("doc");
+        let vp = Size {
+            width: 120.0,
+            height: 80.0,
+        };
+        assert_eq!(doc.view_transition_phase_name(), "idle");
+
+        doc.start_view_transition(100);
+        assert_eq!(doc.view_transition_phase_name(), "capturing-old");
+        let old = LayoutDocument::layout_at(&doc, &sheet, vp, 100, false)
+            .capture_view_transition_snapshots()
+            .expect("old");
+        doc.capture_view_transition_old(old).expect("capture old");
+        assert_eq!(doc.view_transition_phase_name(), "updating-dom");
+
+        let new = LayoutDocument::layout_at(&doc, &sheet, vp, 100, false)
+            .capture_view_transition_snapshots()
+            .expect("new");
+        doc.activate_view_transition(new, 100).expect("activate");
+        assert_eq!(doc.view_transition_phase_name(), "animating");
+        assert!(doc.has_active_view_transition());
+        assert_eq!(doc.view_transition_group_names(), vec!["root".to_string()]);
+
+        assert!(doc.advance_view_transition(200, 250));
+        assert_eq!(doc.view_transition_phase_name(), "animating");
+        assert!(!doc.advance_view_transition(350, 250));
+        assert_eq!(doc.view_transition_phase_name(), "finished");
+        assert!(!doc.has_active_view_transition());
+
+        doc.start_view_transition(400);
+        doc.skip_view_transition();
+        assert_eq!(doc.view_transition_phase_name(), "skipped");
+        assert!(doc.view_transition_group_names().is_empty());
+    }
+
+    #[test]
+    fn view_transition_duplicate_name_aborts_and_skips_transition() {
+        let css = ".dup { width: 30px; height: 30px; view-transition-name: card; }";
+        let sheet = Stylesheet::parse(css).expect("sheet");
+        let mut doc = Document::parse(
+            "<html><body><div class='dup'></div><div class='dup'></div></body></html>",
+        )
+        .expect("doc");
+        let vp = Size {
+            width: 100.0,
+            height: 100.0,
+        };
+        let lay = LayoutDocument::layout_at(&doc, &sheet, vp, 0, false);
+        assert_eq!(
+            lay.capture_view_transition_snapshots().unwrap_err(),
+            "duplicate view-transition-name"
+        );
+
+        // duplicate name during activation skips the active transition
+        let ok_doc_css = ":root { view-transition-name: none; } #a, #b { width: 20px; height: 20px; } #a { view-transition-name: card; }";
+        let ok_sheet = Stylesheet::parse(ok_doc_css).expect("sheet");
+        doc = Document::parse("<html><body><div id='a'></div><div id='b'></div></body></html>")
+            .expect("doc");
+        doc.start_view_transition(0);
+        let old = LayoutDocument::layout_at(&doc, &ok_sheet, vp, 0, false)
+            .capture_view_transition_snapshots()
+            .expect("single card");
+        doc.capture_view_transition_old(old).expect("old ok");
+        let b = doc.find_element_by_id("b").expect("b");
+        doc.set_style_property(b, "view-transition-name", "card".to_string());
+        let dup = LayoutDocument::layout_at(&doc, &ok_sheet, vp, 0, false)
+            .capture_view_transition_snapshots();
+        assert_eq!(dup.unwrap_err(), "duplicate view-transition-name");
+        doc.skip_view_transition();
+        assert_eq!(doc.view_transition_phase_name(), "skipped");
+    }
+
+    #[test]
+    fn view_transition_group_geometry_morph_and_crossfade_pixels() {
+        let css = r#"
+            * { margin: 0; padding: 0; }
+            :root { view-transition-name: none; }
+            body { background: #ffffff; }
+            #hero {
+                position: absolute; left: 10px; top: 10px; width: 40px; height: 40px;
+                background: #ff0000; view-transition-name: hero;
+            }
+            ::view-transition-group(hero) { animation-duration: 200ms; animation-timing-function: linear; }
+        "#;
+        let sheet = Stylesheet::parse(css).expect("sheet");
+        let mut doc =
+            Document::parse("<html><body><div id='hero'></div></body></html>").expect("doc");
+        let vp = Size {
+            width: 220.0,
+            height: 120.0,
+        };
+
+        let old_layout = LayoutDocument::layout_at(&doc, &sheet, vp, 0, false);
+        doc.start_view_transition(0);
+        let old_snaps = old_layout.capture_view_transition_snapshots().expect("old");
+        doc.capture_view_transition_old(old_snaps)
+            .expect("capture old");
+
+        let hero = doc.find_element_by_id("hero").expect("hero");
+        doc.set_style_property(hero, "left", "110px".to_string());
+        doc.set_style_property(hero, "width", "80px".to_string());
+        doc.set_style_property(hero, "height", "80px".to_string());
+        doc.set_style_property(hero, "background", "#0000ff".to_string());
+
+        let new_layout = LayoutDocument::layout_at(&doc, &sheet, vp, 0, false);
+        let new_snaps = new_layout.capture_view_transition_snapshots().expect("new");
+        doc.activate_view_transition(new_snaps, 0)
+            .expect("activate");
+
+        // at t=100ms (50% linear), group rect is (60, 10, 60x60) and old red + new blue crossfade to purple
+        let mid_layout = LayoutDocument::layout_at(&doc, &sheet, vp, 100, false);
+        let (x, y, w, h, _) =
+            find_box_tag(&mid_layout, "::view-transition-group(hero)").expect("hero group");
+        assert!((x - 60.0).abs() < 0.5 && (y - 10.0).abs() < 0.5);
+        assert!((w - 60.0).abs() < 0.5 && (h - 60.0).abs() < 0.5);
+
+        let canvas = mid_layout.paint();
+        let center = pixel_at(&canvas, 90, 40);
+        assert!(
+            center[0] > 115
+                && center[0] < 140
+                && center[1] < 10
+                && center[2] > 115
+                && center[2] < 140,
+            "mid cross-fade should be purple ~(128,0,128), got {center:?}"
+        );
+        // live #hero at x=160 (outside morphing 60..120) must be hidden while animating
+        let live_spot = pixel_at(&canvas, 160, 40);
+        assert_eq!(
+            &live_spot[..3],
+            &[255, 255, 255],
+            "live #hero should be hidden during transition"
+        );
+    }
+
+    #[test]
+    fn view_transition_old_only_and_new_only_with_only_child_selector() {
+        let css = r#"
+            * { margin: 0; padding: 0; }
+            :root { view-transition-name: none; }
+            #exit { position: absolute; left: 10px; top: 10px; width: 40px; height: 40px; background: #ff0000; view-transition-name: exit; }
+            #enter { position: absolute; left: 80px; top: 10px; width: 40px; height: 40px; background: #00aa00; view-transition-name: enter; }
+            ::view-transition-group(*) { animation-duration: 200ms; animation-timing-function: linear; }
+            ::view-transition-old(exit):only-child { opacity: 0.5; }
+            ::view-transition-new(enter):only-child { opacity: 0.8; }
+        "#;
+        let sheet = Stylesheet::parse(css).expect("sheet");
+        let mut doc =
+            Document::parse("<html><body><div id='exit'></div></body></html>").expect("doc");
+        let vp = Size {
+            width: 160.0,
+            height: 80.0,
+        };
+
+        doc.start_view_transition(0);
+        let old_snaps = LayoutDocument::layout_at(&doc, &sheet, vp, 0, false)
+            .capture_view_transition_snapshots()
+            .expect("old");
+        doc.capture_view_transition_old(old_snaps)
+            .expect("capture old");
+
+        let exit_el = doc.find_element_by_id("exit").expect("exit");
+        doc.remove(exit_el);
+        let body = doc.find_element_by_selector("body").expect("body");
+        let enter_el = doc.create_element("div");
+        doc.set_attribute(enter_el, "id", "enter".to_string());
+        doc.append_child(body, enter_el).expect("append");
+
+        let new_snaps = LayoutDocument::layout_at(&doc, &sheet, vp, 0, false)
+            .capture_view_transition_snapshots()
+            .expect("new");
+        doc.activate_view_transition(new_snaps, 0)
+            .expect("activate");
+
+        let mid = LayoutDocument::layout_at(&doc, &sheet, vp, 100, false);
+        // exit has only old (0.5 * 0.5 = 0.25); enter has only new (0.8 * 0.5 = 0.40)
+        let (_, _, _, _, exit_op) =
+            find_box_tag(&mid, "::view-transition-old(exit)").expect("old exit");
+        let (_, _, _, _, enter_op) =
+            find_box_tag(&mid, "::view-transition-new(enter)").expect("new enter");
+        assert!(find_box_tag(&mid, "::view-transition-new(exit)").is_none());
+        assert!(find_box_tag(&mid, "::view-transition-old(enter)").is_none());
+        assert!(
+            (exit_op - 0.25).abs() < 0.02,
+            "exit :only-child opacity={exit_op}"
+        );
+        assert!(
+            (enter_op - 0.40).abs() < 0.02,
+            "enter :only-child opacity={enter_op}"
+        );
+    }
+
+    #[test]
+    fn view_transition_custom_keyframes_and_reduced_motion() {
+        let css = r#"
+            * { margin: 0; padding: 0; }
+            :root { view-transition-name: none; }
+            @keyframes custom-hold { from { opacity: 0.9; } to { opacity: 0.9; } }
+            #hero { position: absolute; left: 0; top: 0; width: 40px; height: 40px; background: #ff0000; view-transition-name: hero; }
+            ::view-transition-group(hero) { animation-duration: 200ms; animation-timing-function: linear; }
+            ::view-transition-old(hero) { animation: custom-hold 200ms linear both; }
+        "#;
+        let sheet = Stylesheet::parse(css).expect("sheet");
+        let mut doc =
+            Document::parse("<html><body><div id='hero'></div></body></html>").expect("doc");
+        let vp = Size {
+            width: 200.0,
+            height: 80.0,
+        };
+
+        doc.start_view_transition(0);
+        let old = LayoutDocument::layout_at(&doc, &sheet, vp, 0, false)
+            .capture_view_transition_snapshots()
+            .expect("old");
+        doc.capture_view_transition_old(old).expect("old");
+        let hero = doc.find_element_by_id("hero").expect("hero");
+        doc.set_style_property(hero, "left", "100px".to_string());
+        let new = LayoutDocument::layout_at(&doc, &sheet, vp, 0, false)
+            .capture_view_transition_snapshots()
+            .expect("new");
+        doc.activate_view_transition(new, 0).expect("activate");
+
+        let mid = LayoutDocument::layout_at(&doc, &sheet, vp, 100, false);
+        let (_, _, _, _, old_op) = find_box_tag(&mid, "::view-transition-old(hero)").expect("old");
+        assert!(
+            (old_op - 0.9).abs() < 0.02,
+            "custom @keyframes should hold opacity 0.9, got {old_op}"
+        );
+
+        // reduced motion jumps group immediately to final rect at t=10ms
+        let reduced = LayoutDocument::layout_at(&doc, &sheet, vp, 10, true);
+        let (rx, _, _, _, _) =
+            find_box_tag(&reduced, "::view-transition-group(hero)").expect("group");
+        assert!(
+            (rx - 100.0).abs() < 0.5,
+            "reduced motion should snap to x=100, got {rx}"
+        );
+    }
+
+    #[test]
+    fn view_transition_overlay_paints_above_top_layer_and_pointer_passthrough() {
+        let css = r#"
+            * { margin: 0; padding: 0; }
+            :root { view-transition-name: none; }
+            #btn { position: absolute; left: 10px; top: 10px; width: 60px; height: 60px; background: #00aa00; }
+            #hero { position: absolute; left: 10px; top: 10px; width: 60px; height: 60px; background: #ff0000; view-transition-name: hero; }
+            ::view-transition-group(hero) { animation-duration: 200ms; animation-timing-function: linear; }
+        "#;
+        let sheet = Stylesheet::parse(css).expect("sheet");
+        let mut doc = Document::parse(
+            "<html><body><button id='btn'></button><div id='hero'></div></body></html>",
+        )
+        .expect("doc");
+        let vp = Size {
+            width: 120.0,
+            height: 100.0,
+        };
+
+        doc.start_view_transition(0);
+        let old = LayoutDocument::layout_at(&doc, &sheet, vp, 0, false)
+            .capture_view_transition_snapshots()
+            .expect("old");
+        doc.capture_view_transition_old(old).expect("old");
+        let new = LayoutDocument::layout_at(&doc, &sheet, vp, 0, false)
+            .capture_view_transition_snapshots()
+            .expect("new");
+        doc.activate_view_transition(new, 0).expect("activate");
+
+        let mid = LayoutDocument::layout_at(&doc, &sheet, vp, 50, false);
+        let btn = doc.find_element_by_id("btn").expect("btn");
+        // ::view-transition has ua pointer-events: none so hit_test reaches #btn underneath
+        assert_eq!(mid.hit_test(30.0, 30.0), Some(btn));
+        // snapshot overlay still paints red on top
+        let canvas = mid.paint();
+        let p = pixel_at(&canvas, 30, 30);
+        assert!(
+            p[0] > 240 && p[1] < 10 && p[2] < 10,
+            "overlay paints red: {p:?}"
+        );
+    }
+
+    #[test]
+    fn view_transition_js_start_view_transition_promise_ordering() {
+        let html = r#"<!doctype html><html><body>
+            <div id="stage">before</div>
+            <div id="out"></div>
+            <script>
+                const log = [];
+                const vt = document.startViewTransition(() => {
+                    log.push("update");
+                    document.getElementById("stage").textContent = "after";
+                });
+                log.push("active:" + (document.activeViewTransition === vt));
+                vt.updateCallbackDone.then(() => log.push("updated"));
+                vt.ready.then(() => log.push("ready"));
+                vt.finished.then(() => {
+                    log.push("finished");
+                    log.push("cleared:" + (document.activeViewTransition === null));
+                    log.push("text:" + document.getElementById("stage").textContent);
+                    document.getElementById("out").textContent =
+                        log.join(",") === "active:true,update,updated,ready,finished,cleared:true,text:after"
+                            ? "PASS" : log.join(",");
+                });
+            </script>
+        </body></html>"#;
+
+        assert_script_pass(html);
+    }
+
+    #[test]
+    fn view_transition_completion_cleans_overlay_and_restores_live_dom() {
+        let css = r#"
+            * { margin: 0; padding: 0; }
+            :root { view-transition-name: none; }
+            body { background: #ffffff; }
+            #hero { position: absolute; left: 10px; top: 10px; width: 40px; height: 40px; background: #ff0000; view-transition-name: hero; }
+            ::view-transition-group(hero) { animation-duration: 200ms; animation-timing-function: linear; }
+        "#;
+        let sheet = Stylesheet::parse(css).expect("sheet");
+        let mut doc =
+            Document::parse("<html><body><div id='hero'></div></body></html>").expect("doc");
+        let vp = Size {
+            width: 160.0,
+            height: 80.0,
+        };
+
+        doc.start_view_transition(0);
+        let old = LayoutDocument::layout_at(&doc, &sheet, vp, 0, false)
+            .capture_view_transition_snapshots()
+            .expect("old");
+        doc.capture_view_transition_old(old).expect("old");
+        let hero = doc.find_element_by_id("hero").expect("hero");
+        doc.set_style_property(hero, "left", "100px".to_string());
+        doc.set_style_property(hero, "background", "#0000ff".to_string());
+        let new = LayoutDocument::layout_at(&doc, &sheet, vp, 0, false)
+            .capture_view_transition_snapshots()
+            .expect("new");
+        doc.activate_view_transition(new, 0).expect("activate");
+
+        assert!(!doc.advance_view_transition(250, 200));
+        let done = LayoutDocument::layout_at(&doc, &sheet, vp, 250, false);
+        assert!(find_box_tag(&done, "::view-transition").is_none());
+        let canvas = done.paint();
+        assert_eq!(&pixel_at(&canvas, 120, 30)[..3], &[0, 0, 255]);
+        assert_eq!(&pixel_at(&canvas, 25, 30)[..3], &[255, 255, 255]);
+    }
+}
+
+mod top_layer_backdrop_polish {
+    use super::*;
+
+    fn click_at(host: &mut EngineHost, x: f32, y: f32) {
+        host.input(InputEvent::PointerDown {
+            x,
+            y,
+            button: PointerButton::Primary,
+        })
+        .expect("down");
+        host.input(InputEvent::PointerUp {
+            x,
+            y,
+            button: PointerButton::Primary,
+        })
+        .expect("up");
+        host.input(InputEvent::Click { x, y }).expect("click");
+    }
+
+    #[test]
+    fn dialog_modal_backdrop_paints_over_max_z_index_and_blocks_background_clicks() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            #bg { position: fixed; left: 0; top: 0; width: 400px; height: 300px; z-index: 2147483647; background: #00aa00; border: none; }
+            #dlg { margin: 0; left: 150px; top: 100px; width: 100px; height: 80px; border: none; padding: 0; background: #0000ff; }
+            #dlg::backdrop { background: #ff0000; }
+        </style></head><body>
+            <button id="bg">bg</button>
+            <dialog id="dlg"></dialog>
+            <div id="out">none</div>
+            <script>
+                document.getElementById("bg").addEventListener("click", () => {
+                    document.getElementById("out").textContent = "bg-clicked";
+                });
+                document.getElementById("dlg").addEventListener("click", () => {
+                    document.getElementById("out").textContent = "dlg-clicked";
+                });
+                document.getElementById("dlg").showModal();
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+        // top-layer ::backdrop paints over z-index: 2147483647 green #bg
+        assert_eq!(&pixel_at(&canvas, 20, 20)[..3], &[255, 0, 0]);
+        // dialog itself paints over its backdrop
+        assert_eq!(&pixel_at(&canvas, 180, 130)[..3], &[0, 0, 255]);
+
+        // clicking outside dialog hits ::backdrop (which routes to #dlg), never #bg
+        click_at(&mut host, 20.0, 20.0);
+        assert_eq!(text_of(&mut host, "out"), "dlg-clicked");
+    }
+
+    #[test]
+    fn dialog_modal_inertness_blocks_clicks_even_with_shrunken_or_hidden_backdrop() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; }
+            #bg { position: fixed; left: 0; top: 0; width: 60px; height: 60px; border: none; background: #00aa00; }
+            #dlg { margin: 0; left: 150px; top: 100px; width: 100px; height: 80px; border: none; padding: 0; background: #0000ff; }
+            #dlg::backdrop { inset: 80px; pointer-events: none; }
+            #inner { width: 100px; height: 80px; border: none; background: #0000ff; }
+        </style></head><body>
+            <button id="bg">bg</button>
+            <dialog id="dlg"><button id="inner">in</button></dialog>
+            <div id="out">none</div>
+            <script>
+                document.getElementById("bg").addEventListener("click", () => {
+                    document.getElementById("out").textContent = "bg";
+                });
+                document.getElementById("inner").addEventListener("click", () => {
+                    document.getElementById("out").textContent = "inner";
+                });
+                document.getElementById("dlg").showModal();
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let _ = render_frame(&mut host);
+
+        // click background button at (20, 20): must be inert despite shrunken pointer-events:none backdrop
+        click_at(&mut host, 20.0, 20.0);
+        assert_eq!(text_of(&mut host, "out"), "none");
+
+        // click inside modal dialog still reaches #inner
+        click_at(&mut host, 180.0, 130.0);
+        assert_eq!(text_of(&mut host, "out"), "inner");
+    }
+
+    #[test]
+    fn popover_backdrop_ua_fixed_inset_paints_and_pointer_events_none_light_dismiss() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            #bg { position: fixed; left: 0; top: 0; width: 80px; height: 80px; border: none; background: #00aa00; }
+            #pop { margin: 0; left: 160px; top: 100px; width: 80px; height: 60px; border: none; padding: 0; background: #0000ff; }
+            /* author only sets background and tries pointer-events:auto; ua !important keeps light-dismiss working */
+            #pop::backdrop { background: rgba(255, 0, 0, 0.5); pointer-events: auto; }
+        </style></head><body>
+            <button id="bg">bg</button>
+            <div id="pop" popover>hi</div>
+            <div id="out">init</div>
+            <script>
+                document.getElementById("pop").showPopover();
+                document.getElementById("bg").addEventListener("click", () => {
+                    const open = document.getElementById("pop").matches(":popover-open");
+                    document.getElementById("out").textContent = "bg-hit:" + open;
+                });
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+        // ua :popover-open::backdrop sets fixed inset:0 so (200, 20) over white body is tinted pink
+        let p = pixel_at(&canvas, 200, 20);
+        assert!(
+            p[0] > 245 && p[1] > 115 && p[1] < 140 && p[2] > 115 && p[2] < 140,
+            "popover ::backdrop should tint white body to ~(255,128,128), got {p:?}"
+        );
+
+        // clicking #bg at (20, 20) passes through popover::backdrop, light-dismisses #pop, and clicks #bg
+        click_at(&mut host, 20.0, 20.0);
+        assert_eq!(text_of(&mut host, "out"), "bg-hit:false");
+    }
+
+    #[test]
+    fn top_layer_backdrop_filter_inverts_page_without_affecting_dialog() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; }
+            body { background: #0000ff; }
+            #dlg { margin: 0; left: 150px; top: 100px; width: 100px; height: 80px; border: none; padding: 0; background: #ff0000; }
+            #dlg::backdrop { background: transparent; backdrop-filter: invert(1); }
+        </style></head><body>
+            <dialog id="dlg"></dialog>
+            <script>document.getElementById("dlg").showModal();</script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+        // backdrop outside dialog inverts blue body to yellow
+        let bd = pixel_at(&canvas, 30, 30);
+        assert!(
+            bd[0] > 245 && bd[1] > 245 && bd[2] < 10,
+            "backdrop invert: {bd:?}"
+        );
+        // dialog itself paints on top of its backdrop, untouched red
+        let dlg = pixel_at(&canvas, 180, 130);
+        assert_eq!(&dlg[..3], &[255, 0, 0]);
+    }
+
+    #[test]
+    fn stacked_top_layer_modals_and_popovers_preserve_backdrop_interleaving() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; }
+            #d1 { margin: 0; left: 20px; top: 20px; width: 200px; height: 150px; border: none; padding: 0; background: #00aa00; }
+            #d1::backdrop { background: #222222; }
+            #p2 { margin: 0; left: 120px; top: 80px; width: 80px; height: 60px; border: none; padding: 0; background: #0000ff; }
+            #p2::backdrop { background: rgba(255, 0, 0, 0.5); }
+        </style></head><body>
+            <dialog id="d1"></dialog>
+            <div id="p2" popover></div>
+            <div id="out">none</div>
+            <script>
+                document.getElementById("d1").showModal();
+                document.getElementById("p2").showPopover();
+                document.getElementById("p2").addEventListener("click", () => {
+                    document.getElementById("out").textContent = "p2-clicked";
+                });
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+        // over #d1 (50, 50), #p2::backdrop (50% red) paints over green #d1
+        let over_d1 = pixel_at(&canvas, 50, 50);
+        assert!(
+            over_d1[0] > 115 && over_d1[1] > 70 && over_d1[1] < 105,
+            "second top-layer backdrop should paint over first dialog: {over_d1:?}"
+        );
+        // #p2 itself paints solid blue over its own backdrop
+        assert_eq!(&pixel_at(&canvas, 150, 100)[..3], &[0, 0, 255]);
+
+        // clicking #p2 opened on top of modal #d1 is not blocked by #d1's inertness
+        click_at(&mut host, 150.0, 100.0);
+        assert_eq!(text_of(&mut host, "out"), "p2-clicked");
+    }
+
+    #[test]
+    fn non_modal_dialog_has_no_backdrop_and_closing_modal_restores_clicks() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            #bg { position: fixed; left: 0; top: 0; width: 60px; height: 60px; border: none; background: #00aa00; }
+            #dlg { margin: 0; left: 150px; top: 100px; width: 80px; height: 60px; border: none; padding: 0; background: #0000ff; }
+            #dlg::backdrop { background: #ff0000; }
+        </style></head><body>
+            <button id="bg">bg</button>
+            <dialog id="dlg" open><button id="close-dlg">x</button></dialog>
+            <button id="snap">s</button>
+            <div id="out">0</div>
+            <script>
+                let n = 0;
+                document.getElementById("bg").addEventListener("click", () => {
+                    n += 1;
+                    document.getElementById("out").textContent = String(n);
+                });
+                document.getElementById("snap").addEventListener("click", () => {
+                    const d = document.getElementById("dlg");
+                    if (d.open) d.close();
+                    else d.showModal();
+                });
+                document.getElementById("close-dlg").addEventListener("click", () => {
+                    document.getElementById("dlg").close();
+                });
+            </script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let c0 = render_frame(&mut host);
+        // non-modal <dialog open> renders no ::backdrop, leaving white body at (200, 20)
+        assert_eq!(&pixel_at(&c0, 200, 20)[..3], &[255, 255, 255]);
+        // background button is clickable
+        click_at(&mut host, 20.0, 20.0);
+        assert_eq!(text_of(&mut host, "out"), "1");
+
+        // close non-modal then open modal -> red backdrop paints
+        snap(&mut host);
+        snap(&mut host);
+        let c1 = render_frame(&mut host);
+        assert_eq!(&pixel_at(&c1, 200, 20)[..3], &[255, 0, 0]);
+        // close modal via button inside dialog -> backdrop gone and clicks restored
+        assert!(host.click_id("close-dlg").expect("close modal"));
+        let c2 = render_frame(&mut host);
+        assert_eq!(&pixel_at(&c2, 200, 20)[..3], &[255, 255, 255]);
+        click_at(&mut host, 20.0, 20.0);
+        assert_eq!(text_of(&mut host, "out"), "2");
+    }
+
+    #[test]
+    fn backdrop_inherits_custom_properties_and_supports_color_5() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; }
+            body { background: #ffffff; }
+            #dlg {
+                --tint: hsl(from red calc(h + 120) s l);
+                margin: 0; left: 150px; top: 100px; width: 80px; height: 60px; border: none; padding: 0; background: #0000ff;
+            }
+            #dlg::backdrop { background: var(--tint); }
+        </style></head><body>
+            <dialog id="dlg"></dialog>
+            <script>document.getElementById("dlg").showModal();</script>
+        </body></html>"#;
+
+        let mut host = open_host(html, VIEWPORT);
+        let canvas = render_frame(&mut host);
+        // ::backdrop inherits --tint from originating <dialog> and resolves relative hsl to green
+        assert_eq!(&pixel_at(&canvas, 30, 30)[..3], &[0, 255, 0]);
+    }
+
+    #[test]
+    fn svg_data_url_renders_with_outlined_parse_svg_and_color_5() {
+        let html = r#"<!doctype html><html><head><style>
+            * { margin: 0; padding: 0; }
+            img { display: block; width: 40px; height: 40px; }
+        </style></head><body>
+            <img src="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20width='40'%20height='40'%3E%3Crect%20width='40'%20height='40'%20fill='hsl(from%20red%20calc(h%20%2B%20240)%20s%20l)'/%3E%3C/svg%3E" />
+        </body></html>"#;
+
+        let mut host = open_host(
+            html,
+            Size {
+                width: 60.0,
+                height: 60.0,
+            },
+        );
+        let canvas = render_frame(&mut host);
+        let p = pixel_at(&canvas, 20, 20);
+        assert!(
+            p[2] > 240 && p[0] < 10 && p[1] < 10,
+            "data url svg with Color 5 fill: {p:?}"
+        );
+    }
+}

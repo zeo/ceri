@@ -369,8 +369,12 @@ pub fn rasterize_icon(bytes: &[u8], size: u32) -> Option<(Vec<u8>, u32)> {
     Some((rgba, size))
 }
 
-pub(crate) fn parse_svg(source: &str) -> Result<Image, ImageError> {
-    let document = Document::parse_markup(source).map_err(|error| ImageError(error.to_string()))?;
+#[cfg_attr(debug_assertions, inline(never))]
+fn parse_svg_document(
+    source: &str,
+) -> Result<(Box<Document>, crate::dom::NodeId, u32, u32), ImageError> {
+    let document =
+        Box::new(Document::parse_markup(source).map_err(|error| ImageError(error.to_string()))?);
     let root_node = document
         .element_children(document.root())
         .find(|&node| {
@@ -413,22 +417,45 @@ pub(crate) fn parse_svg(source: &str) -> Result<Image, ImageError> {
     if (width as usize).saturating_mul(height as usize) > MAX_IMAGE_PIXELS {
         return Err(ImageError("SVG image is too large".to_string()));
     }
-    let mut image = Image::new(width, height);
-    let stylesheet = crate::css::Stylesheet::parse("").map_err(ImageError)?;
+    Ok((document, root_node, width, height))
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn empty_svg_stylesheet() -> Result<Box<crate::css::Stylesheet>, ImageError> {
+    crate::css::Stylesheet::parse("")
+        .map(Box::new)
+        .map_err(ImageError)
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn build_svg_scene(
+    document: &Document,
+    stylesheet: &crate::css::Stylesheet,
+    root_node: crate::dom::NodeId,
+    width: u32,
+    height: u32,
+) -> Result<crate::svg::Scene, ImageError> {
     let state = crate::css::StyleState::default();
     let (style, font_size) = stylesheet
-        .computed_style(&document, root_node, &state)
+        .computed_style(document, root_node, &state)
         .ok_or_else(|| ImageError("SVG has no root element".to_string()))?;
     let style_of = |node, parent: &crate::css::Style, parent_font_size| {
-        stylesheet.child_style(&document, node, parent, parent_font_size, &state)
+        stylesheet.child_style(document, node, parent, parent_font_size, &state)
     };
-    let scene = crate::svg::build(
-        &document,
+    Ok(crate::svg::build(
+        document,
         root_node,
         (&style, font_size),
         (0.0, 0.0, width as f32, height as f32),
         &style_of,
-    );
+    ))
+}
+
+pub(crate) fn parse_svg(source: &str) -> Result<Image, ImageError> {
+    let (document, root_node, width, height) = parse_svg_document(source)?;
+    let mut image = Image::new(width, height);
+    let stylesheet = empty_svg_stylesheet()?;
+    let scene = build_svg_scene(&document, &stylesheet, root_node, width, height)?;
     crate::svg::rasterize(&scene, &mut image, crate::svg::IDENTITY);
     Ok(image)
 }

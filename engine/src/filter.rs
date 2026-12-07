@@ -20,13 +20,35 @@ pub(crate) enum Filter<L = f32> {
 
 // a box's filter and backdrop-filter lists, resolved to css pixels
 #[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct Filters {
-    pub(crate) own: Vec<Filter>,
-    pub(crate) backdrop: Vec<Filter>,
+struct FiltersInner {
+    own: Vec<Filter>,
+    backdrop: Vec<Filter>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Filters(Option<Box<FiltersInner>>);
+
 impl Filters {
+    #[inline]
+    pub(crate) fn own(&self) -> &[Filter] {
+        self.0.as_deref().map_or(&[], |inner| &inner.own)
+    }
+
+    #[inline]
+    pub(crate) fn backdrop(&self) -> &[Filter] {
+        self.0.as_deref().map_or(&[], |inner| &inner.backdrop)
+    }
+
+    #[inline]
     pub(crate) fn of(style: &Style, font_size: f32) -> Self {
+        if style.filter.is_none() && style.backdrop_filter.is_none() {
+            return Self(None);
+        }
+        Self::resolve_non_empty(style, font_size)
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn resolve_non_empty(style: &Style, font_size: f32) -> Self {
         let resolve = |list: Option<FilterList>| {
             list.map_or_else(Vec::new, |list| {
                 let length = |length: Length| {
@@ -53,9 +75,12 @@ impl Filters {
                     .collect()
             })
         };
-        Self {
-            own: resolve(style.filter),
-            backdrop: resolve(style.backdrop_filter),
+        let own = resolve(style.filter);
+        let backdrop = resolve(style.backdrop_filter);
+        if own.is_empty() && backdrop.is_empty() {
+            Self(None)
+        } else {
+            Self(Some(Box::new(FiltersInner { own, backdrop })))
         }
     }
 }

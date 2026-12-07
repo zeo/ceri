@@ -642,6 +642,48 @@ pub struct Document {
     has_inline_scroll_timeline: bool,
     // custom properties registered via register_property (CSS.registerProperty)
     registered_properties: Vec<crate::css::PropertyRegistration>,
+    // active view transition snapshot state machine, boxed to keep document compact
+    view_transition: Option<Box<ViewTransitionSession>>,
+    next_view_transition_id: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ViewTransitionPhase {
+    #[default]
+    Idle,
+    CapturingOld,
+    UpdatingDom,
+    Animating,
+    Finished,
+    Skipped,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ViewTransitionSnapshot {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Rc<Vec<u8>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ViewTransitionCapture {
+    pub name: String,
+    pub node: NodeId,
+    pub rect: (f32, f32, f32, f32),
+    pub opacity: f32,
+    pub radii: [(f32, f32); 4],
+    pub snapshot: Option<ViewTransitionSnapshot>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ViewTransitionSession {
+    pub id: u64,
+    pub phase: ViewTransitionPhase,
+    pub started_at: u64,
+    pub default_duration: u64,
+    pub ordered_names: Vec<String>,
+    pub old_captures: HashMap<String, ViewTransitionCapture>,
+    pub new_captures: HashMap<String, ViewTransitionCapture>,
 }
 
 // a face a FontFace object loaded and document.fonts holds
@@ -796,6 +838,8 @@ impl Document {
             has_bidi_content: false,
             has_inline_scroll_timeline: false,
             registered_properties: Vec::new(),
+            view_transition: None,
+            next_view_transition_id: 1,
         };
         document.root = document.allocate(NodeKind::Document);
         document.orphans.clear();
@@ -1158,6 +1202,148 @@ impl Document {
 
     pub fn version(&self) -> u64 {
         self.version
+    }
+
+    pub fn start_view_transition(&mut self, clock_ms: u64) -> u64 {
+        let id = self.next_view_transition_id;
+        self.next_view_transition_id = self.next_view_transition_id.saturating_add(1);
+        self.view_transition = Some(Box::new(ViewTransitionSession {
+            id,
+            phase: ViewTransitionPhase::CapturingOld,
+            started_at: clock_ms,
+            default_duration: 250,
+            ordered_names: Vec::new(),
+            old_captures: HashMap::default(),
+            new_captures: HashMap::default(),
+        }));
+        self.version = self.version.saturating_add(1);
+        id
+    }
+
+    pub fn capture_view_transition_old(
+        &mut self,
+        captures: Vec<ViewTransitionCapture>,
+    ) -> Result<(), &'static str> {
+        let Some(session) = self.view_transition.as_deref_mut() else {
+            return Err("no active view transition");
+        };
+        if session.phase != ViewTransitionPhase::CapturingOld {
+            return Err("view transition is not capturing old snapshots");
+        }
+        let mut map = HashMap::default();
+        let mut order = Vec::with_capacity(captures.len());
+        for capture in captures {
+            if map.contains_key(&capture.name) {
+                self.skip_view_transition();
+                return Err("duplicate view-transition-name");
+            }
+            order.push(capture.name.clone());
+            map.insert(capture.name.clone(), capture);
+        }
+        session.old_captures = map;
+        session.ordered_names = order;
+        session.phase = ViewTransitionPhase::UpdatingDom;
+        self.version = self.version.saturating_add(1);
+        Ok(())
+    }
+
+    pub fn activate_view_transition(
+        &mut self,
+        captures: Vec<ViewTransitionCapture>,
+        clock_ms: u64,
+    ) -> Result<(), &'static str> {
+        let Some(session) = self.view_transition.as_deref_mut() else {
+            return Err("no active view transition");
+        };
+        if !matches!(
+            session.phase,
+            ViewTransitionPhase::UpdatingDom | ViewTransitionPhase::CapturingOld
+        ) {
+            return Err("view transition cannot activate from current phase");
+        }
+        let mut map = HashMap::default();
+        let mut new_order = Vec::new();
+        for capture in captures {
+            if map.contains_key(&capture.name) {
+                self.skip_view_transition();
+                return Err("duplicate view-transition-name");
+            }
+            if !session.old_captures.contains_key(&capture.name) {
+                new_order.push(capture.name.clone());
+            }
+            map.insert(capture.name.clone(), capture);
+        }
+        session.new_captures = map;
+        session.ordered_names.extend(new_order);
+        session.started_at = clock_ms;
+        session.phase = ViewTransitionPhase::Animating;
+        self.version = self.version.saturating_add(1);
+        Ok(())
+    }
+
+    pub fn advance_view_transition(&mut self, clock_ms: u64, max_duration_ms: u64) -> bool {
+        let Some(session) = self.view_transition.as_deref_mut() else {
+            return false;
+        };
+        if session.phase != ViewTransitionPhase::Animating {
+            return false;
+        }
+        let duration = if max_duration_ms == 0 {
+            session.default_duration
+        } else {
+            max_duration_ms
+        };
+        if clock_ms.saturating_sub(session.started_at) >= duration {
+            session.phase = ViewTransitionPhase::Finished;
+            session.old_captures.clear();
+            session.new_captures.clear();
+            session.ordered_names.clear();
+            self.version = self.version.saturating_add(1);
+            return false;
+        }
+        true
+    }
+
+    pub fn skip_view_transition(&mut self) {
+        if let Some(session) = self.view_transition.as_deref_mut() {
+            session.phase = ViewTransitionPhase::Skipped;
+            session.old_captures.clear();
+            session.new_captures.clear();
+            session.ordered_names.clear();
+            self.version = self.version.saturating_add(1);
+        }
+    }
+
+    pub fn view_transition(&self) -> Option<&ViewTransitionSession> {
+        self.view_transition.as_deref()
+    }
+
+    pub fn view_transition_phase(&self) -> ViewTransitionPhase {
+        self.view_transition
+            .as_deref()
+            .map_or(ViewTransitionPhase::Idle, |session| session.phase)
+    }
+
+    pub fn has_active_view_transition(&self) -> bool {
+        self.view_transition_phase() == ViewTransitionPhase::Animating
+    }
+
+    pub fn view_transition_phase_name(&self) -> &'static str {
+        match self.view_transition_phase() {
+            ViewTransitionPhase::Idle => "idle",
+            ViewTransitionPhase::CapturingOld => "capturing-old",
+            ViewTransitionPhase::UpdatingDom => "updating-dom",
+            ViewTransitionPhase::Animating => "animating",
+            ViewTransitionPhase::Finished => "finished",
+            ViewTransitionPhase::Skipped => "skipped",
+        }
+    }
+
+    pub fn view_transition_group_names(&self) -> Vec<String> {
+        self.view_transition
+            .as_deref()
+            .map(|session| session.ordered_names.clone())
+            .unwrap_or_default()
     }
 
     pub(crate) fn structural_stamp(&self) -> u64 {

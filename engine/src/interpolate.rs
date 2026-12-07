@@ -36,8 +36,8 @@ pub(crate) fn interpolate_value(
     if property == "content-visibility" {
         return Some(interpolate_keyword_around(from, to, "hidden", progress));
     }
-    if let (Some(start), Some(end)) = (Color::parse(from), Color::parse(to)) {
-        return Some(color_text(premul_mix(start, end, progress)));
+    if let Some(mixed) = crate::css::interpolate_color_strings(from, to, progress) {
+        return Some(color_text(mixed));
     }
     if property == "box-shadow" {
         return Some(
@@ -253,10 +253,12 @@ fn tokenize(value: &str) -> Option<Vec<Token<'_>>> {
                         | "rgba"
                         | "hsl"
                         | "hsla"
+                        | "hwb"
                         | "oklab"
                         | "oklch"
                         | "lab"
                         | "lch"
+                        | "color"
                         | "color-mix"
                 )
             {

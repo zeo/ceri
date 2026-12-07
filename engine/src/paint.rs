@@ -8,7 +8,7 @@ use crate::layout::{
     BoxBorder, ControlPaint, CornerRadii, ImageLayer, LayoutBox, LayoutDocument, PaintDiff,
     ProseSpan, Rect, ResolvedEdges, SQUARE_CORNERS, Scrollbar, StackingContextEntry, TextRun,
     ThumbPlacement, collect_3d_planes, for_each_paint_order, overflow_clip_rect, part_box,
-    scrollbar_metrics, stacking_context_entries, thumb_placement, translate_rect,
+    scrollbar_metrics, stacking_context_entries, thumb_placement, top_layer_order, translate_rect,
     user_scroll_range, visual_offset_for, visual_rect_for,
 };
 use crate::png::encode_png;
@@ -489,6 +489,11 @@ impl Canvas {
             let opaque_color = color.alpha == 255;
             let color_alpha = u16::from(color.alpha);
             if !glyph.subpixels {
+                let src_rgb = u64::from(color.red)
+                    | (u64::from(color.blue) << 16)
+                    | (u64::from(color.green) << 32)
+                    | (255_u64 << 48);
+                let solid = [color.red, color.green, color.blue, 255];
                 for row in row_start..row_end {
                     let pixel_y = (y + row as i32) as usize;
                     let row_pixels = &mut self.pixels[pixel_y * stride..(pixel_y + 1) * stride];
@@ -497,24 +502,32 @@ impl Canvas {
                     let src_row = &glyph.coverage[glyph_row + col_start..glyph_row + col_end];
                     if opaque_color {
                         for (pixel, &raw) in dst_row.iter_mut().zip(src_row.iter()) {
+                            if raw == 0 {
+                                continue;
+                            }
                             let coverage = gamma[usize::from(raw)];
-                            if coverage != 0 {
-                                blend_rgba(
-                                    pixel,
-                                    Color {
-                                        alpha: coverage,
-                                        ..color
-                                    },
-                                );
+                            if coverage == 255 {
+                                *pixel = solid;
+                            } else if coverage != 0 {
+                                let a = u64::from(coverage);
+                                blend_rgba_premul(pixel, src_rgb * a, 255 - a);
                             }
                         }
                     } else {
                         for (pixel, &raw) in dst_row.iter_mut().zip(src_row.iter()) {
+                            if raw == 0 {
+                                continue;
+                            }
                             let coverage = gamma[usize::from(raw)];
                             if coverage != 0 {
                                 let prod = color_alpha * u16::from(coverage);
                                 let alpha = ((prod + 1 + (prod >> 8)) >> 8) as u8;
-                                blend_rgba(pixel, Color { alpha, ..color });
+                                if alpha == 255 {
+                                    *pixel = solid;
+                                } else if alpha != 0 {
+                                    let a = u64::from(alpha);
+                                    blend_rgba_premul(pixel, src_rgb * a, 255 - a);
+                                }
                             }
                         }
                     }
@@ -590,31 +603,71 @@ impl Canvas {
         let source = [color.red, color.green, color.blue].map(i32::from);
         let stride = self.width as usize * 4;
         if unmasked {
-            let alpha_scale = (color.alpha < 255).then_some(i32::from(color.alpha) + 1);
-            for row in row_start..row_end {
-                let pixel_y = (y + row as i32) as usize;
-                let row_pixels = &mut self.pixels[pixel_y * stride..(pixel_y + 1) * stride];
-                let glyph_row = row * glyph.width;
-                for column in col_start..col_end {
-                    let at = (glyph_row + column) * 3;
-                    let mut masks = [0, 1, 2].map(|channel| {
-                        let five = i32::from(
-                            tables[channel][usize::from(glyph.coverage[at + channel])] >> 3,
-                        );
-                        five + (five >> 4)
-                    });
-                    if masks == [0; 3] {
-                        continue;
+            let dst_left = (x + col_start as i32) as usize;
+            let dst_right = (x + col_end as i32) as usize;
+            let [t0, t1, t2] = tables;
+            let [sr, sg, sb] = source;
+            if color.alpha == 255 {
+                for row in row_start..row_end {
+                    let pixel_y = (y + row as i32) as usize;
+                    let row_pixels = &mut self.pixels[pixel_y * stride..(pixel_y + 1) * stride];
+                    let dst_row = &mut row_pixels.as_chunks_mut::<4>().0[dst_left..dst_right];
+                    let glyph_row = row * glyph.width;
+                    let src_row = glyph.coverage
+                        [(glyph_row + col_start) * 3..(glyph_row + col_end) * 3]
+                        .as_chunks::<3>()
+                        .0;
+                    for (dst, &[cr, cg, cb]) in dst_row.iter_mut().zip(src_row.iter()) {
+                        if (cr | cg | cb) == 0 {
+                            continue;
+                        }
+                        let f0 = i32::from(t0[usize::from(cr)] >> 3);
+                        let f1 = i32::from(t1[usize::from(cg)] >> 3);
+                        let f2 = i32::from(t2[usize::from(cb)] >> 3);
+                        let m0 = f0 + (f0 >> 4);
+                        let m1 = f1 + (f1 >> 4);
+                        let m2 = f2 + (f2 >> 4);
+                        if (m0 | m1 | m2) == 0 {
+                            continue;
+                        }
+                        let d0 = i32::from(dst[0]);
+                        let d1 = i32::from(dst[1]);
+                        let d2 = i32::from(dst[2]);
+                        dst[0] = (d0 + (((sr - d0) * m0) >> 5)) as u8;
+                        dst[1] = (d1 + (((sg - d1) * m1) >> 5)) as u8;
+                        dst[2] = (d2 + (((sb - d2) * m2) >> 5)) as u8;
                     }
-                    if let Some(alpha) = alpha_scale {
-                        masks = masks.map(|mask| (mask * alpha) >> 8);
-                    }
-                    let index = (x + column as i32) as usize * 4;
-                    for channel in 0..3 {
-                        let destination = i32::from(row_pixels[index + channel]);
-                        row_pixels[index + channel] = (destination
-                            + (((source[channel] - destination) * masks[channel]) >> 5))
-                            as u8;
+                }
+            } else {
+                let alpha = i32::from(color.alpha) + 1;
+                for row in row_start..row_end {
+                    let pixel_y = (y + row as i32) as usize;
+                    let row_pixels = &mut self.pixels[pixel_y * stride..(pixel_y + 1) * stride];
+                    let dst_row = &mut row_pixels.as_chunks_mut::<4>().0[dst_left..dst_right];
+                    let glyph_row = row * glyph.width;
+                    let src_row = glyph.coverage
+                        [(glyph_row + col_start) * 3..(glyph_row + col_end) * 3]
+                        .as_chunks::<3>()
+                        .0;
+                    for (dst, &[cr, cg, cb]) in dst_row.iter_mut().zip(src_row.iter()) {
+                        if (cr | cg | cb) == 0 {
+                            continue;
+                        }
+                        let f0 = i32::from(t0[usize::from(cr)] >> 3);
+                        let f1 = i32::from(t1[usize::from(cg)] >> 3);
+                        let f2 = i32::from(t2[usize::from(cb)] >> 3);
+                        let m0 = ((f0 + (f0 >> 4)) * alpha) >> 8;
+                        let m1 = ((f1 + (f1 >> 4)) * alpha) >> 8;
+                        let m2 = ((f2 + (f2 >> 4)) * alpha) >> 8;
+                        if (m0 | m1 | m2) == 0 {
+                            continue;
+                        }
+                        let d0 = i32::from(dst[0]);
+                        let d1 = i32::from(dst[1]);
+                        let d2 = i32::from(dst[2]);
+                        dst[0] = (d0 + (((sr - d0) * m0) >> 5)) as u8;
+                        dst[1] = (d1 + (((sg - d1) * m1) >> 5)) as u8;
+                        dst[2] = (d2 + (((sb - d2) * m2) >> 5)) as u8;
                     }
                 }
             }
@@ -1399,6 +1452,94 @@ impl Canvas {
 
         match steady {
             Steady::AlongRows => {
+                if let Paint::Solid(color) = *paint {
+                    if color.alpha == 0 {
+                        return;
+                    }
+                    for &[left, top, right, bottom] in boxes {
+                        let whole_box = device.contains_whole_rect(left, top, right, bottom);
+                        let unmasked_box = self.masks_cover_rect(left, top, right, bottom);
+                        if whole_box && unmasked_box {
+                            let start_off = left as usize * 4;
+                            let end_off = right as usize * 4;
+                            for pixel_y in top..bottom {
+                                let at = pixel_y as usize * stride;
+                                fill_solid_span(
+                                    &mut self.pixels[at + start_off..at + end_off],
+                                    color,
+                                );
+                            }
+                            continue;
+                        }
+                        let straight_box = (!whole_box)
+                            .then_some(straight_mid)
+                            .flatten()
+                            .map(|mid| device.whole_run(mid, left..right));
+                        for pixel_y in top..bottom {
+                            let row = pixel_y as f32 + 0.5;
+                            let whole = if whole_box {
+                                left..right
+                            } else if let Some(ref straight) = straight_box
+                                && row >= straight_top
+                                && row <= straight_bot
+                            {
+                                straight.clone()
+                            } else {
+                                device.whole_run(row, left..right)
+                            };
+                            if whole.start > left || whole.end < right {
+                                if unmasked_box {
+                                    let row_pixels = &mut self.pixels[pixel_y as usize * stride
+                                        ..(pixel_y as usize + 1) * stride];
+                                    let pixels = row_pixels.as_chunks_mut::<4>().0;
+                                    for pixel_x in (left..whole.start).chain(whole.end..right) {
+                                        let coverage = device.coverage((pixel_x as f32 + 0.5, row));
+                                        if coverage > 0.0 {
+                                            blend_rgba(
+                                                &mut pixels[pixel_x as usize],
+                                                color.scale_alpha(coverage.min(1.0)),
+                                            );
+                                        }
+                                    }
+                                } else {
+                                    for pixel_x in (left..whole.start).chain(whole.end..right) {
+                                        let coverage = device.coverage((pixel_x as f32 + 0.5, row));
+                                        if coverage > 0.0 {
+                                            self.blend_pixel(
+                                                pixel_x,
+                                                pixel_y,
+                                                color.scale_alpha(coverage.min(1.0)),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            if whole.is_empty() {
+                                continue;
+                            }
+                            let at = pixel_y as usize * stride;
+                            if unmasked_box {
+                                let run =
+                                    at + whole.start as usize * 4..at + whole.end as usize * 4;
+                                fill_solid_span(&mut self.pixels[run], color);
+                            } else {
+                                let unmasked = self.masks_whole_run(row, whole.clone());
+                                for pixel_x in whole.start..unmasked.start {
+                                    self.blend_pixel(pixel_x, pixel_y, color);
+                                }
+                                if !unmasked.is_empty() {
+                                    let run = at + unmasked.start as usize * 4
+                                        ..at + unmasked.end as usize * 4;
+                                    fill_solid_span(&mut self.pixels[run], color);
+                                }
+                                for pixel_x in unmasked.end..whole.end {
+                                    self.blend_pixel(pixel_x, pixel_y, color);
+                                }
+                            }
+                        }
+                    }
+                    return;
+                }
                 let mut whole_all = [false; ClipList::MAX];
                 let mut unmasked_all = [false; ClipList::MAX];
                 let mut straight_whole: [Option<std::ops::Range<u32>>; ClipList::MAX] =
@@ -1744,6 +1885,15 @@ impl Canvas {
         } else {
             (0.0, 0.0, None)
         };
+        let (outer_st, outer_sb) = {
+            let top_c = outer.radii[0].1.max(outer.radii[1].1).min(outer.height);
+            let bot_c = outer.radii[2].1.max(outer.radii[3].1).min(outer.height);
+            (
+                outer.y + top_c.max(0.5),
+                outer.y + outer.height - bot_c.max(0.5),
+            )
+        };
+        let mut straight_vertical_row: Option<Vec<(usize, Color)>> = None;
         for pixel_y in top..bottom {
             let row = pixel_y as f32 + 0.5;
             // the ring leaves out what lies whole inside the inner shape
@@ -1765,6 +1915,52 @@ impl Canvas {
                     let row_pixels = &mut self.pixels
                         [pixel_y as usize * stride..(pixel_y as usize + 1) * stride];
                     let pixels = row_pixels.as_chunks_mut::<4>().0;
+                    // rows clear of both inner and outer corners repeat identical border edges
+                    if row >= outer_st
+                        && row <= outer_sb
+                        && (!hollow || (row >= inner_st && row <= inner_sb))
+                    {
+                        let cached = straight_vertical_row.get_or_insert_with(|| {
+                            let mut samples = Vec::new();
+                            for pixel_x in (left..inside.start).chain(inside.end..right) {
+                                let center = (pixel_x as f32 + 0.5, row);
+                                let mut coverage = outer.coverage(center);
+                                if hollow {
+                                    coverage *= 1.0 - inner.coverage(center);
+                                }
+                                if coverage > 0.0 {
+                                    let blended = color.scale_alpha(coverage.min(1.0));
+                                    if blended.alpha != 0 {
+                                        samples.push((pixel_x as usize, blended));
+                                    }
+                                }
+                            }
+                            samples
+                        });
+                        for &(px, blended) in cached.iter() {
+                            blend_rgba(&mut pixels[px], blended);
+                        }
+                        continue;
+                    }
+                    // rows completely outside the inner shape skip inner coverage and fill whole spans
+                    if !hollow || inner.y - row >= 0.5 || row - inner.y - inner.height >= 0.5 {
+                        let whole = outer.whole_run(row, left..right);
+                        for pixel_x in (left..whole.start).chain(whole.end..right) {
+                            let center = (pixel_x as f32 + 0.5, row);
+                            let coverage = outer.coverage(center);
+                            if coverage > 0.0 {
+                                blend_rgba(
+                                    &mut pixels[pixel_x as usize],
+                                    color.scale_alpha(coverage.min(1.0)),
+                                );
+                            }
+                        }
+                        if !whole.is_empty() {
+                            let run = whole.start as usize * 4..whole.end as usize * 4;
+                            fill_solid_span(&mut row_pixels[run], color);
+                        }
+                        continue;
+                    }
                     for pixel_x in (left..inside.start).chain(inside.end..right) {
                         let center = (pixel_x as f32 + 0.5, row);
                         let mut coverage = outer.coverage(center);
@@ -2291,14 +2487,22 @@ impl Canvas {
                 let sx = (left as i32 - reach_left) as usize;
                 let count = (right - left) as usize;
                 if unmasked_all {
+                    let src_rgb = u64::from(color.red)
+                        | (u64::from(color.blue) << 16)
+                        | (u64::from(color.green) << 32)
+                        | (255_u64 << 48);
+                    let solid = [color.red, color.green, color.blue, 255];
                     for pixel_y in top..bottom {
                         let sy = (pixel_y as i32 - reach_top) as usize;
                         let src = &mask[sy * mw + sx..sy * mw + sx + count];
                         let row_start = pixel_y as usize * stride + left as usize * 4;
                         let dst = &mut self.pixels[row_start..row_start + count * 4];
                         for (pixel, &alpha) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src) {
-                            if alpha != 0 {
-                                blend_rgba(pixel, Color { alpha, ..color });
+                            if alpha == 255 {
+                                *pixel = solid;
+                            } else if alpha != 0 {
+                                let a = u64::from(alpha);
+                                blend_rgba_premul(pixel, src_rgb * a, 255 - a);
                             }
                         }
                     }
@@ -3186,7 +3390,11 @@ fn blend_channel(mode: BlendMode, b: f32, s: f32) -> f32 {
         }
         BlendMode::Difference => (b - s).abs(),
         BlendMode::Exclusion => b + s - 2.0 * b * s,
-        BlendMode::Hue | BlendMode::Saturation | BlendMode::Color | BlendMode::Luminosity => s,
+        BlendMode::Hue
+        | BlendMode::Saturation
+        | BlendMode::Color
+        | BlendMode::Luminosity
+        | BlendMode::PlusLighter => s,
     }
 }
 
@@ -3218,6 +3426,20 @@ fn blend_premultiplied_over(dst: &mut [u8; 4], src: [f32; 4], factor: f32, mode:
         (src[2] / src[3]).clamp(0.0, 1.0),
     ];
     let ba = f32::from(dst[3]) / 255.0;
+    if mode == BlendMode::PlusLighter {
+        let out_a = (sa + ba).min(1.0);
+        dst[0] = (sa * cs[0] * 255.0 + f32::from(dst[0]))
+            .round()
+            .clamp(0.0, 255.0) as u8;
+        dst[1] = (sa * cs[1] * 255.0 + f32::from(dst[1]))
+            .round()
+            .clamp(0.0, 255.0) as u8;
+        dst[2] = (sa * cs[2] * 255.0 + f32::from(dst[2]))
+            .round()
+            .clamp(0.0, 255.0) as u8;
+        dst[3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+        return;
+    }
     if ba <= 0.0 {
         dst[0] = (sa * cs[0] * 255.0).round().clamp(0.0, 255.0) as u8;
         dst[1] = (sa * cs[1] * 255.0).round().clamp(0.0, 255.0) as u8;
@@ -3373,16 +3595,12 @@ fn blend_step3_row(
         let p5 = u32::from_ne_bytes(block[5][0]);
         let p6 = u32::from_ne_bytes(block[6][0]);
         let p7 = u32::from_ne_bytes(block[7][0]);
-        if ((p0 ^ cur_in)
-            | (p1 ^ cur_in)
-            | (p2 ^ cur_in)
-            | (p3 ^ cur_in)
-            | (p4 ^ cur_in)
-            | (p5 ^ cur_in)
-            | (p6 ^ cur_in)
-            | (p7 ^ cur_in))
-            == 0
+        if ((p0 ^ p1) | (p0 ^ p2) | (p0 ^ p3) | (p0 ^ p4) | (p0 ^ p5) | (p0 ^ p6) | (p0 ^ p7)) == 0
         {
+            if p0 != cur_in {
+                cur_in = p0;
+                cur_out = lookup(block[0][0]);
+            }
             block[0][0] = cur_out;
             block[1][0] = cur_out;
             block[2][0] = cur_out;
@@ -3419,6 +3637,82 @@ fn blend_step3_row(
             cur_out = lookup(*pixel);
         }
         *pixel = cur_out;
+    }
+    *last_in = cur_in;
+    *last_out = cur_out;
+}
+
+#[inline(always)]
+fn blend_strided_row(
+    span: &mut [[u8; 4]],
+    step: usize,
+    last_in: &mut u32,
+    last_out: &mut [u8; 4],
+    mut lookup: impl FnMut([u8; 4]) -> [u8; 4],
+) {
+    let mut cur_in = *last_in;
+    let mut cur_out = *last_out;
+    let len = span.len();
+    let stride8 = step * 8;
+    let mut idx = 0;
+    while idx + stride8 <= len {
+        let i1 = idx + step;
+        let i2 = i1 + step;
+        let i3 = i2 + step;
+        let i4 = i3 + step;
+        let i5 = i4 + step;
+        let i6 = i5 + step;
+        let i7 = i6 + step;
+        let p0 = u32::from_ne_bytes(span[idx]);
+        let p1 = u32::from_ne_bytes(span[i1]);
+        let p2 = u32::from_ne_bytes(span[i2]);
+        let p3 = u32::from_ne_bytes(span[i3]);
+        let p4 = u32::from_ne_bytes(span[i4]);
+        let p5 = u32::from_ne_bytes(span[i5]);
+        let p6 = u32::from_ne_bytes(span[i6]);
+        let p7 = u32::from_ne_bytes(span[i7]);
+        if ((p0 ^ cur_in)
+            | (p1 ^ cur_in)
+            | (p2 ^ cur_in)
+            | (p3 ^ cur_in)
+            | (p4 ^ cur_in)
+            | (p5 ^ cur_in)
+            | (p6 ^ cur_in)
+            | (p7 ^ cur_in))
+            == 0
+        {
+            span[idx] = cur_out;
+            span[i1] = cur_out;
+            span[i2] = cur_out;
+            span[i3] = cur_out;
+            span[i4] = cur_out;
+            span[i5] = cur_out;
+            span[i6] = cur_out;
+            span[i7] = cur_out;
+        } else {
+            let mut k = idx;
+            for _ in 0..8 {
+                let pixel = &mut span[k];
+                let current = u32::from_ne_bytes(*pixel);
+                if current != cur_in {
+                    cur_in = current;
+                    cur_out = lookup(*pixel);
+                }
+                *pixel = cur_out;
+                k += step;
+            }
+        }
+        idx += stride8;
+    }
+    while idx < len {
+        let pixel = &mut span[idx];
+        let current = u32::from_ne_bytes(*pixel);
+        if current != cur_in {
+            cur_in = current;
+            cur_out = lookup(*pixel);
+        }
+        *pixel = cur_out;
+        idx += step;
     }
     *last_in = cur_in;
     *last_out = cur_out;
@@ -3694,15 +3988,13 @@ impl DownColumns {
                                     last_x,
                                     stride,
                                     |span| {
-                                        for chunk in span.chunks_mut(step) {
-                                            let pixel = &mut chunk[0];
-                                            let current = u32::from_ne_bytes(*pixel);
-                                            if current != last_in {
-                                                last_in = current;
-                                                last_out = lut_fn(*pixel);
-                                            }
-                                            *pixel = last_out;
-                                        }
+                                        blend_strided_row(
+                                            span,
+                                            step,
+                                            &mut last_in,
+                                            &mut last_out,
+                                            lut_fn,
+                                        )
                                     },
                                 );
                             }
@@ -3742,15 +4034,13 @@ impl DownColumns {
                                     last_x,
                                     stride,
                                     |span| {
-                                        for chunk in span.chunks_mut(step) {
-                                            let pixel = &mut chunk[0];
-                                            let current = u32::from_ne_bytes(*pixel);
-                                            if current != last_in {
-                                                last_in = current;
-                                                last_out = lut_fn(*pixel);
-                                            }
-                                            *pixel = last_out;
-                                        }
+                                        blend_strided_row(
+                                            span,
+                                            step,
+                                            &mut last_in,
+                                            &mut last_out,
+                                            lut_fn,
+                                        )
                                     },
                                 );
                             }
@@ -3906,9 +4196,17 @@ impl DownColumns {
 
 fn fill_solid_span(row: &mut [u8], color: Color) {
     if color.alpha == 255 {
-        row.as_chunks_mut::<4>()
-            .0
-            .fill([color.red, color.green, color.blue, 255]);
+        let px = [color.red, color.green, color.blue, 255];
+        if row.len() >= 16 {
+            let pair = pack_two_pixels(px).to_ne_bytes();
+            let (pairs, rem) = row.as_chunks_mut::<8>();
+            pairs.fill(pair);
+            if rem.len() >= 4 {
+                rem[..4].copy_from_slice(&px);
+            }
+        } else {
+            row.as_chunks_mut::<4>().0.fill(px);
+        }
         return;
     }
     let inverse = 255 - u64::from(color.alpha);
@@ -4048,11 +4346,17 @@ impl DeviceBounds {
 type Extent = (Rect, bool);
 type Extents = crate::hashing::HashMap<(usize, [u32; 2]), Extent>;
 
+#[derive(Default)]
+struct ExtentsCache {
+    active: bool,
+    map: Extents,
+}
+
 thread_local! {
     // the extent of each box asked about while one layout paints, by the box's address and
     // the offset it was asked at: the paint asks at every box on its way down, and each
     // answer walks the whole subtree
-    static EXTENTS: RefCell<Option<Extents>> = const { RefCell::new(None) };
+    static EXTENTS: RefCell<ExtentsCache> = RefCell::new(ExtentsCache::default());
 }
 
 struct MemoizedExtents {
@@ -4062,7 +4366,11 @@ struct MemoizedExtents {
 impl Drop for MemoizedExtents {
     fn drop(&mut self) {
         if self.began {
-            EXTENTS.with(|extents| *extents.borrow_mut() = None);
+            EXTENTS.with(|extents| {
+                let mut cache = extents.borrow_mut();
+                cache.active = false;
+                cache.map.clear();
+            });
         }
     }
 }
@@ -4070,10 +4378,11 @@ impl Drop for MemoizedExtents {
 // the boxes asked about must stay where and as they are while the guard lives
 fn memoize_extents() -> MemoizedExtents {
     EXTENTS.with(|extents| {
-        let mut extents = extents.borrow_mut();
-        let began = extents.is_none();
+        let mut cache = extents.borrow_mut();
+        let began = !cache.active;
         if began {
-            *extents = Some(crate::hashing::HashMap::default());
+            cache.active = true;
+            cache.map.clear();
         }
         MemoizedExtents { began }
     })
@@ -4086,22 +4395,39 @@ fn subtree_bounds(layout_box: &LayoutBox, ancestor_offset: (f32, f32)) -> Rect {
 
 fn subtree_extent(layout_box: &LayoutBox, ancestor_offset: (f32, f32)) -> Extent {
     if layout_box.children.is_empty() {
-        return measure_subtree_extent(layout_box, ancestor_offset);
+        return measure_subtree_extent_with(layout_box, ancestor_offset, None);
+    }
+    EXTENTS.with(|extents| {
+        let mut cache = extents.borrow_mut();
+        if cache.active {
+            subtree_extent_with(layout_box, ancestor_offset, Some(&mut cache.map))
+        } else {
+            measure_subtree_extent_with(layout_box, ancestor_offset, None)
+        }
+    })
+}
+
+fn subtree_extent_with(
+    layout_box: &LayoutBox,
+    ancestor_offset: (f32, f32),
+    mut extents: Option<&mut Extents>,
+) -> Extent {
+    if layout_box.children.is_empty() {
+        return measure_subtree_extent_with(layout_box, ancestor_offset, extents);
     }
     let key = (
         std::ptr::from_ref(layout_box) as usize,
         [ancestor_offset.0.to_bits(), ancestor_offset.1.to_bits()],
     );
-    let known = EXTENTS.with(|extents| extents.borrow().as_ref()?.get(&key).copied());
-    if let Some(extent) = known {
+    if let Some(map) = extents.as_deref()
+        && let Some(&extent) = map.get(&key)
+    {
         return extent;
     }
-    let extent = measure_subtree_extent(layout_box, ancestor_offset);
-    EXTENTS.with(|extents| {
-        if let Some(extents) = extents.borrow_mut().as_mut() {
-            extents.insert(key, extent);
-        }
-    });
+    let extent = measure_subtree_extent_with(layout_box, ancestor_offset, extents.as_deref_mut());
+    if let Some(map) = extents {
+        map.insert(key, extent);
+    }
     extent
 }
 
@@ -4168,7 +4494,11 @@ fn text_run_ink(run: &TextRun, offset: (f32, f32)) -> Rect {
     bounds
 }
 
-fn measure_subtree_extent(layout_box: &LayoutBox, ancestor_offset: (f32, f32)) -> Extent {
+fn measure_subtree_extent_with(
+    layout_box: &LayoutBox,
+    ancestor_offset: (f32, f32),
+    mut extents: Option<&mut Extents>,
+) -> Extent {
     let offset = visual_offset_for(layout_box, ancestor_offset);
     let box_rect = visual_rect_for(layout_box, ancestor_offset);
     let mut bounds = box_rect;
@@ -4182,18 +4512,21 @@ fn measure_subtree_extent(layout_box: &LayoutBox, ancestor_offset: (f32, f32)) -
     if layout_box.control_value.is_some() {
         bounds = union_rect(bounds, outset_rect(box_rect, layout_box.font_size * 0.5));
     }
-    for shadow in layout_box.shadows.iter().filter(|shadow| !shadow.inset) {
-        let reach = shadow.blur + shadow.spread.max(0.0) + 1.0;
-        bounds = union_rect(
-            bounds,
-            Rect {
-                x: box_rect.x + shadow.offset_x - reach,
-                y: box_rect.y + shadow.offset_y - reach,
-                width: box_rect.width + reach * 2.0,
-                height: box_rect.height + reach * 2.0,
-            },
-        );
+    if !layout_box.shadows.is_empty() {
+        for shadow in layout_box.shadows.iter().filter(|shadow| !shadow.inset) {
+            let reach = shadow.blur + shadow.spread.max(0.0) + 1.0;
+            bounds = union_rect(
+                bounds,
+                Rect {
+                    x: box_rect.x + shadow.offset_x - reach,
+                    y: box_rect.y + shadow.offset_y - reach,
+                    width: box_rect.width + reach * 2.0,
+                    height: box_rect.height + reach * 2.0,
+                },
+            );
+        }
     }
+    let own_filters = layout_box.filters.own();
     let content_clip = (layout_box.overflow.clips() || layout_box.is_document())
         .then(|| translate_rect(overflow_clip_rect(layout_box), offset));
     // when a clip rectangle lies completely inside bounds, children and text cannot expand bounds
@@ -4204,10 +4537,10 @@ fn measure_subtree_extent(layout_box: &LayoutBox, ancestor_offset: (f32, f32)) -
         && clip.right() <= bounds.right()
         && clip.bottom() <= bounds.bottom()
     {
-        return (
-            outset_rect(bounds, crate::filter::reach(&layout_box.filters.own)),
-            true,
-        );
+        if !own_filters.is_empty() {
+            bounds = outset_rect(bounds, crate::filter::reach(own_filters));
+        }
+        return (bounds, true);
     }
     for run in &layout_box.text {
         let glyphs = text_run_ink(run, offset);
@@ -4221,7 +4554,8 @@ fn measure_subtree_extent(layout_box: &LayoutBox, ancestor_offset: (f32, f32)) -
     }
     let mut finite = true;
     for child in &layout_box.children {
-        let (child_bounds, child_finite) = placed_extent(child, offset);
+        let (child_bounds, child_finite) =
+            placed_extent_with(child, offset, extents.as_deref_mut());
         finite &= child_finite;
         if let Some(clip) = content_clip {
             if let Some(visible) = intersect_clip(Some(clip), child_bounds) {
@@ -4231,20 +4565,35 @@ fn measure_subtree_extent(layout_box: &LayoutBox, ancestor_offset: (f32, f32)) -
             bounds = union_rect(bounds, child_bounds);
         }
     }
-    (
-        outset_rect(bounds, crate::filter::reach(&layout_box.filters.own)),
-        finite,
-    )
+    if !own_filters.is_empty() {
+        bounds = outset_rect(bounds, crate::filter::reach(own_filters));
+    }
+    (bounds, finite)
 }
 
 // a subtree's extent where it lands in its parent's space: a transformed one paints inside
 // where its corners land, as paint maps it about the border box corner, and one that turns
 // away from the viewer is out of reach
 fn placed_extent(layout_box: &LayoutBox, ancestor_offset: (f32, f32)) -> Extent {
+    EXTENTS.with(|extents| {
+        let mut cache = extents.borrow_mut();
+        if cache.active {
+            placed_extent_with(layout_box, ancestor_offset, Some(&mut cache.map))
+        } else {
+            placed_extent_with(layout_box, ancestor_offset, None)
+        }
+    })
+}
+
+fn placed_extent_with(
+    layout_box: &LayoutBox,
+    ancestor_offset: (f32, f32),
+    extents: Option<&mut Extents>,
+) -> Extent {
     if layout_box.preserve_3d {
-        return placed_3d_extent(layout_box, ancestor_offset);
+        return placed_3d_extent_with(layout_box, ancestor_offset, extents);
     }
-    let (bounds, finite) = subtree_extent(layout_box, ancestor_offset);
+    let (bounds, finite) = subtree_extent_with(layout_box, ancestor_offset, extents);
     let Some(transform) = layout_box.transform.as_deref() else {
         return (bounds, finite);
     };
@@ -4283,6 +4632,21 @@ fn placed_extent(layout_box: &LayoutBox, ancestor_offset: (f32, f32)) -> Extent 
 }
 
 fn own_surface_extent(layout_box: &LayoutBox, ancestor_offset: (f32, f32)) -> Extent {
+    EXTENTS.with(|extents| {
+        let mut cache = extents.borrow_mut();
+        if cache.active {
+            own_surface_extent_with(layout_box, ancestor_offset, Some(&mut cache.map))
+        } else {
+            own_surface_extent_with(layout_box, ancestor_offset, None)
+        }
+    })
+}
+
+fn own_surface_extent_with(
+    layout_box: &LayoutBox,
+    ancestor_offset: (f32, f32),
+    mut extents: Option<&mut Extents>,
+) -> Extent {
     let offset = visual_offset_for(layout_box, ancestor_offset);
     let box_rect = visual_rect_for(layout_box, ancestor_offset);
     let mut bounds = box_rect;
@@ -4313,17 +4677,23 @@ fn own_surface_extent(layout_box: &LayoutBox, ancestor_offset: (f32, f32)) -> Ex
     }
     let mut finite = true;
     for child in layout_box.children.iter().filter(|child| child.inline) {
-        let (child_bounds, child_finite) = placed_extent(child, offset);
+        let (child_bounds, child_finite) =
+            placed_extent_with(child, offset, extents.as_deref_mut());
         finite &= child_finite;
         bounds = union_rect(bounds, child_bounds);
     }
-    (
-        outset_rect(bounds, crate::filter::reach(&layout_box.filters.own)),
-        finite,
-    )
+    let own_filters = layout_box.filters.own();
+    if !own_filters.is_empty() {
+        bounds = outset_rect(bounds, crate::filter::reach(own_filters));
+    }
+    (bounds, finite)
 }
 
-fn placed_3d_extent(layout_box: &LayoutBox, ancestor_offset: (f32, f32)) -> Extent {
+fn placed_3d_extent_with(
+    layout_box: &LayoutBox,
+    ancestor_offset: (f32, f32),
+    mut extents: Option<&mut Extents>,
+) -> Extent {
     let planes = collect_3d_planes(layout_box, ancestor_offset);
     let mut combined: Option<Rect> = None;
     for plane in planes {
@@ -4331,9 +4701,9 @@ fn placed_3d_extent(layout_box: &LayoutBox, ancestor_offset: (f32, f32)) -> Exte
             continue;
         }
         let (bounds, finite) = if plane.own_surface_only {
-            own_surface_extent(plane.layout, plane.ancestor_offset)
+            own_surface_extent_with(plane.layout, plane.ancestor_offset, extents.as_deref_mut())
         } else {
-            subtree_extent(plane.layout, plane.ancestor_offset)
+            subtree_extent_with(plane.layout, plane.ancestor_offset, extents.as_deref_mut())
         };
         if !finite {
             return (combined.unwrap_or(bounds), false);
@@ -4409,7 +4779,7 @@ fn fades_without_layer(layout_box: &LayoutBox) -> bool {
         && layout_box.shadows.is_empty()
         && layout_box.mix_blend_mode == BlendMode::Normal
         && !layout_box.has_blend_descendant
-        && layout_box.filters.backdrop.is_empty()
+        && layout_box.filters.backdrop().is_empty()
         && !layout_box.has_backdrop_filter
         && usize::from(!layout_box.border.is_none())
             + usize::from(layout_box.background.alpha > 0)
@@ -4421,7 +4791,7 @@ fn fades_without_layer(layout_box: &LayoutBox) -> bool {
 
 fn has_backdrop_descendant(layout_box: &LayoutBox) -> bool {
     layout_box.has_backdrop_filter
-        && (layout_box.filters.backdrop.is_empty()
+        && (layout_box.filters.backdrop().is_empty()
             || layout_box
                 .children
                 .iter()
@@ -4567,22 +4937,23 @@ impl Shape {
         } else {
             (curve(0), curve(1))
         };
-        let middle = self.x + self.width / 2.0;
+        let middle = self.x + self.width * 0.5;
+        let right_bound = self.x + self.width;
+        let near_edge = near.map(|radius| self.x + radius);
+        let far_edge = far.map(|radius| right_bound - radius);
         let holds = |pixel: u32| {
             let x = pixel as f32 + 0.5;
             self.x - x <= -0.5
                 && x - self.x - self.width <= -0.5
                 && if x > middle {
-                    far.is_none_or(|radius| x - (self.x + self.width - radius) <= 0.0)
+                    far_edge.is_none_or(|edge| x <= edge)
                 } else {
-                    near.is_none_or(|radius| self.x + radius - x <= 0.0)
+                    near_edge.is_none_or(|edge| x >= edge)
                 }
         };
-        let left_edge = near.map_or(self.x + 0.5, |radius| {
-            (self.x + 0.5).max((self.x + radius).min(middle))
-        });
-        let right_edge = far.map_or(self.x + self.width - 0.5, |radius| {
-            (self.x + self.width - 0.5).min((self.x + self.width - radius).max(middle))
+        let left_edge = near_edge.map_or(self.x + 0.5, |edge| (self.x + 0.5).max(edge.min(middle)));
+        let right_edge = far_edge.map_or(right_bound - 0.5, |edge| {
+            (right_bound - 0.5).min(edge.max(middle))
         });
         let lo = (left_edge - 0.5)
             .floor()
@@ -4714,6 +5085,7 @@ struct Ramp {
     shape: RampShape,
     repeating: bool,
     stops: Vec<(f32, [f32; 4])>,
+    interpolation: Option<crate::css::ColorInterpolation>,
     // the length of the gradient line or ray in device pixels
     reach: f32,
     // the colors a few times a device pixel apart along it, made when a fill first asks for
@@ -4875,6 +5247,7 @@ impl Ramp {
             shape,
             repeating,
             stops,
+            interpolation: gradient.interpolation,
             reach,
             table: std::cell::OnceCell::new(),
         })
@@ -4959,6 +5332,7 @@ impl Ramp {
         })
     }
 
+    #[inline]
     fn sample(&self, offset: f32) -> Color {
         let stops = &self.stops;
         let (first, last) = (stops[0].0, stops[stops.len() - 1].0);
@@ -4974,6 +5348,9 @@ impl Ramp {
         ) {
             (Some(before), Some(after)) => {
                 let ratio = (offset - before.0) / (after.0 - before.0);
+                if let Some(interp) = self.interpolation {
+                    return sample_ramp_in_space(before.1, after.1, ratio, interp);
+                }
                 std::array::from_fn(|channel| {
                     before.1[channel] + (after.1[channel] - before.1[channel]) * ratio
                 })
@@ -4983,6 +5360,22 @@ impl Ramp {
         };
         premul_to_color(color)
     }
+}
+
+#[cold]
+#[inline(never)]
+fn sample_ramp_in_space(
+    before: [f32; 4],
+    after: [f32; 4],
+    ratio: f32,
+    interp: crate::css::ColorInterpolation,
+) -> Color {
+    crate::css::mix_srgb_colors_in_space(
+        premul_to_color(before),
+        premul_to_color(after),
+        ratio,
+        interp,
+    )
 }
 
 #[inline]
@@ -5911,7 +6304,12 @@ fn paint_outline(
     opacity: f32,
     clip: Option<Rect>,
 ) {
-    let Some(outline) = layout_box.outline.filter(|_| layout_box.visible) else {
+    let Some(outline) = layout_box
+        .outline
+        .as_deref()
+        .copied()
+        .filter(|_| layout_box.visible)
+    else {
         return;
     };
     let inner = Shape::from_rect(rect, layout_box.radii).outset(outline.offset);
@@ -6240,8 +6638,8 @@ fn border_edge_rects(rect: Rect, widths: ResolvedEdges) -> [Rect; 4] {
 fn can_split_rect_or_text(layout_box: &LayoutBox, depth: usize) -> bool {
     (depth > 2 || !matches!(layout_box.tag.as_str(), "html" | "body"))
         && layout_box.transform.is_none()
-        && layout_box.filters.own.is_empty()
-        && layout_box.filters.backdrop.is_empty()
+        && layout_box.filters.own().is_empty()
+        && layout_box.filters.backdrop().is_empty()
         && layout_box.masks.is_empty()
         && layout_box.clip_path.is_none()
         && layout_box.shadows.is_empty()
@@ -6407,7 +6805,7 @@ fn changed_area(
     };
     match diff {
         PaintDiff::Same => {
-            if old.transform.is_some() || !old.filters.own.is_empty() {
+            if old.transform.is_some() || !old.filters.own().is_empty() {
                 if old.children == new.children && offsets.0 == offsets.1 {
                     return true;
                 }
@@ -6438,7 +6836,7 @@ fn changed_area(
         }
         PaintDiff::ScrollContentOnly
             if old.transform.is_none()
-                && old.filters.own.is_empty()
+                && old.filters.own().is_empty()
                 && offsets.0 == offsets.1
                 && overflow_clip_rect(old) == overflow_clip_rect(new)
                 && (user_scroll_range(old) != (0.0, 0.0))
@@ -6975,7 +7373,7 @@ pub(crate) fn scroll_repaint(
     };
     for &(layout_box, ancestor_offset) in &chain {
         if layout_box.transform.is_some()
-            || !layout_box.filters.own.is_empty()
+            || !layout_box.filters.own().is_empty()
             || !layout_box.masks.is_empty()
             || layout_box.clip_path.is_some()
         {
@@ -7000,6 +7398,7 @@ pub(crate) fn scroll_repaint(
             || layout_box.svg.is_some()
             || layout_box
                 .outline
+                .as_deref()
                 .is_some_and(|outline| outline.offset < 0.0)
         {
             return None;
@@ -7456,8 +7855,8 @@ fn find_occluder_walk(
     if layout_box.opacity < 1.0
         || layout_box.mix_blend_mode != BlendMode::Normal
         || layout_box.transform.is_some()
-        || !layout_box.filters.own.is_empty()
-        || !layout_box.filters.backdrop.is_empty()
+        || !layout_box.filters.own().is_empty()
+        || !layout_box.filters.backdrop().is_empty()
         || !layout_box.masks.is_empty()
         || layout_box.clip_path.is_some()
     {
@@ -7548,7 +7947,7 @@ fn find_occluder_walk(
         };
     if is_context {
         let mut contexts = stacking_context_entries(layout_box, Some(clip), ancestor_offset);
-        contexts.sort_by_key(|entry| (entry.z_index, entry.order));
+        contexts.sort_by_key(|entry| (top_layer_order(entry.layout), entry.z_index, entry.order));
         let visit_entry = |entry: &StackingContextEntry<'_>,
                            stack: &mut Vec<*const LayoutBox>,
                            masks: &mut Vec<Shape>,
@@ -7563,8 +7962,8 @@ fn find_occluder_walk(
             for &(clipper, clipper_offset) in &entry.clippers {
                 if clipper.opacity < 1.0
                     || clipper.transform.is_some()
-                    || !clipper.filters.own.is_empty()
-                    || !clipper.filters.backdrop.is_empty()
+                    || !clipper.filters.own().is_empty()
+                    || !clipper.filters.backdrop().is_empty()
                     || !clipper.masks.is_empty()
                     || clipper.clip_path.is_some()
                 {
@@ -7646,8 +8045,8 @@ fn find_occluders_multi_walk(
     if active.is_empty()
         || layout_box.opacity < 1.0
         || layout_box.transform.is_some()
-        || !layout_box.filters.own.is_empty()
-        || !layout_box.filters.backdrop.is_empty()
+        || !layout_box.filters.own().is_empty()
+        || !layout_box.filters.backdrop().is_empty()
         || !layout_box.masks.is_empty()
         || layout_box.clip_path.is_some()
     {
@@ -7762,7 +8161,7 @@ fn find_occluders_multi_walk(
         };
     if is_context {
         let mut contexts = stacking_context_entries(layout_box, None, ancestor_offset);
-        contexts.sort_by_key(|entry| (entry.z_index, entry.order));
+        contexts.sort_by_key(|entry| (top_layer_order(entry.layout), entry.z_index, entry.order));
         let visit_entry = |entry: &StackingContextEntry<'_>,
                            stack: &mut Vec<*const LayoutBox>,
                            masks: &mut Vec<Shape>,
@@ -7774,8 +8173,8 @@ fn find_occluders_multi_walk(
             for &(clipper, clipper_offset) in &entry.clippers {
                 if clipper.opacity < 1.0
                     || clipper.transform.is_some()
-                    || !clipper.filters.own.is_empty()
-                    || !clipper.filters.backdrop.is_empty()
+                    || !clipper.filters.own().is_empty()
+                    || !clipper.filters.backdrop().is_empty()
                     || !clipper.masks.is_empty()
                     || clipper.clip_path.is_some()
                 {
@@ -8202,8 +8601,8 @@ fn paint_context_multi(
     if skip.is_none()
         && (layout_box.transform.is_some()
             || layout_box.preserve_3d
-            || !layout_box.filters.own.is_empty()
-            || !layout_box.filters.backdrop.is_empty()
+            || !layout_box.filters.own().is_empty()
+            || !layout_box.filters.backdrop().is_empty()
             || layout_box.mix_blend_mode != BlendMode::Normal
             || (layout_box.creates_stacking_context
                 && layout_box.has_blend_descendant
@@ -8254,7 +8653,7 @@ fn paint_context_multi(
     canvas.opaque &=
         !scrolls_in_own_layer(canvas, layout_box) && !floats_in_own_layer(canvas, layout_box);
     let mut contexts = stacking_context_entries(layout_box, None, ancestor_offset);
-    contexts.sort_by_key(|entry| (entry.z_index, entry.order));
+    contexts.sort_by_key(|entry| (top_layer_order(entry.layout), entry.z_index, entry.order));
     for entry in contexts.iter().filter(|entry| entry.z_index < 0) {
         paint_context_entry_multi(
             canvas,
@@ -8653,8 +9052,8 @@ fn paint_context(
         if let Some(translation) = full.translation().filter(|_| {
             layout_box.svg.is_some()
                 && layout_box.children.is_empty()
-                && layout_box.filters.own.is_empty()
-                && layout_box.filters.backdrop.is_empty()
+                && layout_box.filters.own().is_empty()
+                && layout_box.filters.backdrop().is_empty()
                 && !layout_box.has_backdrop_filter
                 && layout_box.mix_blend_mode == BlendMode::Normal
                 && !layout_box.has_blend_descendant
@@ -8695,7 +9094,7 @@ fn paint_context(
             layer_scale *= (MAX_TRANSFORM_LAYER_PIXELS / area).sqrt();
         }
         let mut layer = Canvas::transparent(bounds, layer_scale);
-        if skip.is_none() && !layout_box.filters.backdrop.is_empty() {
+        if skip.is_none() && !layout_box.filters.backdrop().is_empty() {
             paint_transformed_backdrop(canvas, &mut layer, layout_box, images, rect, &full);
         }
         paint_context_contents(
@@ -8711,7 +9110,7 @@ fn paint_context(
             &mut None,
         );
         // the filter acts in the box's own space, before the transform
-        filter_layer(&mut layer, &layout_box.filters.own);
+        filter_layer(&mut layer, layout_box.filters.own());
         if layout_box.mix_blend_mode != BlendMode::Normal {
             canvas.composite_transformed_blended(
                 layer,
@@ -8725,8 +9124,8 @@ fn paint_context(
         }
         return;
     }
-    let has_backdrop = !layout_box.filters.backdrop.is_empty();
-    let needs_own_filter = !layout_box.filters.own.is_empty();
+    let has_backdrop = !layout_box.filters.backdrop().is_empty();
+    let needs_own_filter = !layout_box.filters.own().is_empty();
     let needs_blend = layout_box.mix_blend_mode != BlendMode::Normal;
     let needs_isolation = layout_box.creates_stacking_context
         && layout_box.has_blend_descendant
@@ -8758,7 +9157,7 @@ fn paint_context(
     if needs_own_filter {
         paint_filtered(
             canvas,
-            &layout_box.filters.own,
+            layout_box.filters.own(),
             (subtree_bounds(layout_box, ancestor_offset), clip),
             opacity,
             layout_box.mix_blend_mode,
@@ -8855,7 +9254,7 @@ fn paint_3d_context(
             continue;
         }
         if plane.matrix.is_identity()
-            && plane.layout.filters.own.is_empty()
+            && plane.layout.filters.own().is_empty()
             && plane.layout.mix_blend_mode == BlendMode::Normal
             && !plane.layout.has_blend_descendant
             && (plane.opacity >= 1.0 || fades_without_layer(plane.layout))
@@ -8924,7 +9323,7 @@ fn paint_3d_context(
                 &mut None,
             );
         }
-        filter_layer(&mut layer, &plane.layout.filters.own);
+        filter_layer(&mut layer, plane.layout.filters.own());
         if plane.layout.mix_blend_mode != BlendMode::Normal {
             canvas.composite_transformed_blended(
                 layer,
@@ -9054,7 +9453,7 @@ fn capture_backdrop_layer(
     images: &[ImageLayer],
     rect: Rect,
 ) -> Option<Canvas> {
-    let filters = &layout_box.filters.backdrop;
+    let filters = layout_box.filters.backdrop();
     if filters.is_empty() {
         return None;
     }
@@ -9120,7 +9519,7 @@ fn paint_transformed_backdrop(
     rect: Rect,
     full: &crate::transform::Matrix,
 ) {
-    let filters = &layout_box.filters.backdrop;
+    let filters = layout_box.filters.backdrop();
     if filters.is_empty()
         || rect.width <= 0.0
         || rect.height <= 0.0
@@ -9237,7 +9636,7 @@ fn paint_context_contents(
     canvas.opaque &=
         !scrolls_in_own_layer(canvas, layout_box) && !floats_in_own_layer(canvas, layout_box);
     let mut contexts = stacking_context_entries(layout_box, clip, ancestor_offset);
-    contexts.sort_by_key(|entry| (entry.z_index, entry.order));
+    contexts.sort_by_key(|entry| (top_layer_order(entry.layout), entry.z_index, entry.order));
     for entry in contexts.iter().filter(|entry| entry.z_index < 0) {
         paint_context_entry(canvas, entry, images, prose_selections, skip);
     }
@@ -9587,7 +9986,141 @@ fn paint_box_surface(
             opacity,
         );
     }
+    if let Some(snapshot) = layout_box.view_transition_snapshot.as_deref() {
+        paint_view_transition_snapshot(canvas, snapshot, surface, content_clip, opacity);
+    }
     content_clip
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn paint_view_transition_snapshot(
+    canvas: &mut Canvas,
+    snapshot: &crate::dom::ViewTransitionSnapshot,
+    surface: Shape,
+    clip: Option<Rect>,
+    opacity: f32,
+) {
+    if snapshot.width == 0
+        || snapshot.height == 0
+        || surface.width <= 0.0
+        || surface.height <= 0.0
+        || opacity <= 0.0
+        || canvas.scale <= 0.0
+        || !canvas.scale.is_finite()
+    {
+        return;
+    }
+    let area = Rect {
+        x: surface.x,
+        y: surface.y,
+        width: surface.width,
+        height: surface.height,
+    };
+    let Some(bounds) = intersect_clip(clip, area) else {
+        return;
+    };
+    let scale = canvas.scale;
+    let shift = canvas.shift;
+    let left = ((bounds.x - shift.0) * scale).floor().max(0.0) as u32;
+    let top = ((bounds.y - shift.1) * scale).floor().max(0.0) as u32;
+    let right = ((bounds.x - shift.0 + bounds.width) * scale)
+        .ceil()
+        .max(0.0)
+        .min(canvas.width as f32) as u32;
+    let bottom = ((bounds.y - shift.1 + bounds.height) * scale)
+        .ceil()
+        .max(0.0)
+        .min(canvas.height as f32) as u32;
+    if left >= right || top >= bottom {
+        return;
+    }
+    let device_shape = canvas.device_shape(surface);
+    let rounded = !device_shape.is_square();
+    let sw = snapshot.width as f32;
+    let sh = snapshot.height as f32;
+    let pixels = snapshot.pixels.as_slice();
+    let opacity = opacity.clamp(0.0, 1.0);
+    for py in top..bottom {
+        let ly = (py as f32 + 0.5) / scale + shift.1;
+        let v = ((ly - surface.y) / surface.height).clamp(0.0, 1.0);
+        let sy = ((v * sh).floor() as u32).min(snapshot.height - 1);
+        for px in left..right {
+            let cov = if rounded {
+                device_shape.coverage((px as f32 + 0.5, py as f32 + 0.5))
+            } else {
+                1.0
+            };
+            if cov <= 0.0 {
+                continue;
+            }
+            let lx = (px as f32 + 0.5) / scale + shift.0;
+            let u = ((lx - surface.x) / surface.width).clamp(0.0, 1.0);
+            let sx = ((u * sw).floor() as u32).min(snapshot.width - 1);
+            let idx = (sy as usize)
+                .saturating_mul(snapshot.width as usize)
+                .saturating_add(sx as usize)
+                .saturating_mul(4);
+            let Some(p) = pixels.get(idx..idx + 4) else {
+                continue;
+            };
+            if p[3] == 0 {
+                continue;
+            }
+            // unpremultiply canvas buffer pixels before blend_pixel re-premultiplies them
+            let color = if p[3] == 255 {
+                Color::opaque(p[0], p[1], p[2])
+            } else {
+                let a = f32::from(p[3]) / 255.0;
+                Color::rgba(
+                    (f32::from(p[0]) / a).round().clamp(0.0, 255.0) as u8,
+                    (f32::from(p[1]) / a).round().clamp(0.0, 255.0) as u8,
+                    (f32::from(p[2]) / a).round().clamp(0.0, 255.0) as u8,
+                    p[3],
+                )
+            };
+            canvas.blend_pixel(px, py, color.scale_alpha(opacity * cov));
+        }
+    }
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+pub(crate) fn paint_isolated_box(
+    document: &LayoutDocument,
+    layout_box: &LayoutBox,
+    ancestor_offset: (f32, f32),
+) -> crate::dom::ViewTransitionSnapshot {
+    let rect = visual_rect_for(layout_box, ancestor_offset);
+    let bounds = Rect {
+        x: if rect.x.is_finite() { rect.x } else { 0.0 },
+        y: if rect.y.is_finite() { rect.y } else { 0.0 },
+        // bound offscreen snapshot allocation to avoid oom on giant elements
+        width: if rect.width.is_finite() {
+            rect.width.clamp(1.0, 4096.0)
+        } else {
+            1.0
+        },
+        height: if rect.height.is_finite() {
+            rect.height.clamp(1.0, 4096.0)
+        } else {
+            1.0
+        },
+    };
+    let mut canvas = Canvas::transparent(bounds, 1.0);
+    let mut skip = None;
+    paint_context(
+        &mut canvas,
+        layout_box,
+        &document.images,
+        &document.prose_selections,
+        Some(bounds),
+        ancestor_offset,
+        &mut skip,
+    );
+    crate::dom::ViewTransitionSnapshot {
+        width: canvas.width,
+        height: canvas.height,
+        pixels: Rc::new(canvas.pixels),
+    }
 }
 
 // a scene rasterized over its whole viewport at one scale and subpixel offset
@@ -9896,6 +10429,11 @@ fn paint_box_surface_multi(
         let snapped = canvas.snap_rect(rect);
         for &clip in content_clips.as_slice() {
             paint_svg(canvas, scene, snapped, surface, Some(clip), opacity);
+        }
+    }
+    if let Some(snapshot) = layout_box.view_transition_snapshot.as_deref() {
+        for &clip in content_clips.as_slice() {
+            paint_view_transition_snapshot(canvas, snapshot, surface, Some(clip), opacity);
         }
     }
 }
@@ -12628,6 +13166,7 @@ mod tests {
                 (0.5317, [200.0, 0.0, 90.0, 0.9]),
                 (0.8, [0.0, 0.0, 0.0, 0.0]),
             ],
+            interpolation: None,
             reach: 225.0,
             table: std::cell::OnceCell::new(),
         };
@@ -12689,6 +13228,7 @@ mod tests {
                     (0.6, [5.0, 60.0, 110.0, 0.5]),
                     (1.0, [0.0, 0.0, 0.0, 0.0]),
                 ],
+                interpolation: None,
                 reach: 60.0,
                 table: std::cell::OnceCell::new(),
             })
@@ -13349,6 +13889,8 @@ mod tests {
                 radii: SQUARE_CORNERS,
                 opacity: 1.0,
                 mix_blend_mode: BlendMode::Normal,
+                view_transition_name: None,
+                view_transition_snapshot: None,
                 shadows: Vec::new(),
                 filters: Default::default(),
                 border: BoxBorder::NONE,
@@ -13422,6 +13964,7 @@ mod tests {
             }],
             fonts: None,
             has_scroll_timeline: false,
+            topmost_modal: None,
         };
 
         let canvas = paint(&document);
@@ -14054,6 +14597,8 @@ mod tests {
                 radii: SQUARE_CORNERS,
                 opacity: 1.0,
                 mix_blend_mode: BlendMode::Normal,
+                view_transition_name: None,
+                view_transition_snapshot: None,
                 shadows: Vec::new(),
                 filters: Default::default(),
                 border: BoxBorder::NONE,
@@ -14122,6 +14667,7 @@ mod tests {
             prose_selections: Vec::new(),
             fonts: None,
             has_scroll_timeline: false,
+            topmost_modal: None,
         };
         let canvas = paint(&document);
         assert!(canvas.non_background_pixels() > 0);
@@ -14212,6 +14758,8 @@ mod tests {
                 radii: SQUARE_CORNERS,
                 opacity: 1.0,
                 mix_blend_mode: BlendMode::Normal,
+                view_transition_name: None,
+                view_transition_snapshot: None,
                 shadows: Vec::new(),
                 filters: Default::default(),
                 border: BoxBorder::NONE,
@@ -14300,6 +14848,7 @@ mod tests {
             prose_selections: Vec::new(),
             fonts: None,
             has_scroll_timeline: false,
+            topmost_modal: None,
         };
         let canvas = paint(&document);
         let selection_index = ((20 * canvas.width() + 9) * 4) as usize;
