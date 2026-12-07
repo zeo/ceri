@@ -151,6 +151,10 @@ impl AudioRender {
         self.mix().running = running;
     }
 
+    pub fn is_running(&self) -> bool {
+        self.mix().running
+    }
+
     pub(crate) fn set_feed(&self, feed: Feed) {
         self.mix().feed = Some(feed);
     }
@@ -244,15 +248,33 @@ impl Clock {
         let thread = std::thread::Builder::new()
             .name("ceri-audio-clock".to_string())
             .spawn(move || {
-                let began = Instant::now();
+                let max_slice = (rate as usize / 10).max(1);
+                let mut began = Instant::now();
                 let mut done = 0u64;
                 let mut scratch = Vec::new();
                 while !stopped.load(Ordering::Acquire) {
+                    if !render.is_running() {
+                        // wait for set_running(true) before anchoring the wall clock so cold startup never drops frames
+                        std::thread::park_timeout(Duration::from_millis(1));
+                        began = Instant::now();
+                        done = 0;
+                        continue;
+                    }
                     std::thread::park_timeout(TICK);
+                    if !render.is_running() {
+                        began = Instant::now();
+                        done = 0;
+                        continue;
+                    }
                     let due = (began.elapsed().as_secs_f64() * f64::from(rate)) as u64;
-                    scratch.resize(2 * (due - done) as usize, 0.0);
-                    render.render(&mut scratch, 2);
-                    done = due;
+                    let mut remaining = due.saturating_sub(done) as usize;
+                    while remaining > 0 && !stopped.load(Ordering::Acquire) && render.is_running() {
+                        let take = remaining.min(max_slice);
+                        scratch.resize(2 * take, 0.0);
+                        render.render(&mut scratch, 2);
+                        done += take as u64;
+                        remaining -= take;
+                    }
                 }
             })
             .ok();

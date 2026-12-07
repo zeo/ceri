@@ -3549,6 +3549,33 @@ impl MediaSource {
     pub fn demux_bytes(bytes: &[u8]) -> Result<DemuxedMedia, String> {
         ContainerDemuxer::demux(bytes)
     }
+
+    pub fn parse_content_range(header: &str) -> Result<HttpContentRange, String> {
+        HttpContentRange::parse(header)
+    }
+
+    pub fn format_byte_range(start: u64, end_inclusive: u64) -> Result<String, String> {
+        Ok(HttpByteRange::closed(start, end_inclusive)?.to_header_value())
+    }
+
+    pub fn open_range_demuxer(
+        fetcher: Arc<dyn ByteRangeFetcher>,
+        chunk_size: usize,
+    ) -> Result<ProgressiveMediaDemuxer, String> {
+        ProgressiveMediaDemuxer::open(fetcher, chunk_size, 8 * 1024 * 1024)
+    }
+
+    pub fn open_http_range_demuxer(
+        addr: std::net::SocketAddr,
+        host: impl Into<String>,
+        path: impl Into<String>,
+        chunk_size: usize,
+    ) -> Result<ProgressiveMediaDemuxer, String> {
+        Self::open_range_demuxer(
+            Arc::new(TcpHttpRangeFetcher::new(addr, host, path)),
+            chunk_size,
+        )
+    }
 }
 
 fn is_annex_b(data: &[u8]) -> bool {
@@ -5858,6 +5885,25 @@ fn parse_esds_asc(fullbox_body: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
+struct IndexedMp4Sample {
+    offset: u64,
+    size: u32,
+    pts_us: i64,
+    duration_us: u64,
+    kind: EncodedChunkKind,
+}
+
+struct IndexedMp4Track {
+    track_id: u32,
+    is_video: bool,
+    timescale: u32,
+    duration: u64,
+    next_dts_ticks: i64,
+    video_config: Option<VideoDecoderConfig>,
+    audio_config: Option<AudioDecoderConfig>,
+    samples: Vec<IndexedMp4Sample>,
+}
+
 struct ParsedMp4Track {
     track_id: u32,
     is_video: bool,
@@ -5999,11 +6045,11 @@ fn parse_mp4_stsd(
 }
 
 #[cfg_attr(debug_assertions, inline(never))]
-fn parse_mp4_trak(
+fn parse_mp4_trak_index(
     trak_body: &[u8],
-    full_file: &[u8],
+    total_file_len: u64,
     depth: usize,
-) -> Result<Option<ParsedMp4Track>, String> {
+) -> Result<Option<IndexedMp4Track>, String> {
     if depth > MAX_DEMUX_BOX_DEPTH {
         return Err("mp4 box nesting exceeded depth limit".to_string());
     }
@@ -6237,49 +6283,43 @@ fn parse_mp4_trak(
     }
 
     let mut dts_ticks = 0i64;
-    let mut video_chunks = Vec::new();
-    let mut audio_chunks = Vec::new();
+    let mut samples = Vec::with_capacity(sample_count);
     for i in 0..sample_count {
-        let start = usize::try_from(sample_offsets[i])
-            .map_err(|_| "mp4 sample offset overflows usize".to_string())?;
-        let size = sample_sizes[i] as usize;
-        let end = start
-            .checked_add(size)
-            .filter(|&e| e <= full_file.len())
+        let offset = sample_offsets[i];
+        let size = sample_sizes[i];
+        let end = offset
+            .checked_add(u64::from(size))
+            .filter(|&e| e <= total_file_len)
             .ok_or_else(|| "mp4 sample range extends past end of file".to_string())?;
+        let _ = end;
         let cts = ctts_flat.get(i).copied().unwrap_or(0);
         let pts_us = ticks_to_us(dts_ticks.saturating_add(cts), timescale);
-        let dur_us = ticks_to_us(i64::from(deltas[i]), timescale).max(0) as u64;
+        let duration_us = ticks_to_us(i64::from(deltas[i]), timescale).max(0) as u64;
         dts_ticks = dts_ticks.saturating_add(i64::from(deltas[i]));
-        let kind = match &sync_samples {
-            None => EncodedChunkKind::Key,
-            Some(keys) => {
-                if keys.binary_search(&((i + 1) as u32)).is_ok() {
-                    EncodedChunkKind::Key
-                } else {
-                    EncodedChunkKind::Delta
+        let kind = if !is_video {
+            EncodedChunkKind::Key
+        } else {
+            match &sync_samples {
+                None => EncodedChunkKind::Key,
+                Some(keys) => {
+                    if keys.binary_search(&((i + 1) as u32)).is_ok() {
+                        EncodedChunkKind::Key
+                    } else {
+                        EncodedChunkKind::Delta
+                    }
                 }
             }
         };
-        let data = MediaBytes::from(full_file[start..end].to_vec());
-        if is_video {
-            video_chunks.push(EncodedVideoChunk {
-                kind,
-                timestamp_us: pts_us,
-                duration_us: Some(dur_us),
-                data,
-            });
-        } else {
-            audio_chunks.push(EncodedAudioChunk {
-                kind: EncodedChunkKind::Key,
-                timestamp_us: pts_us,
-                duration_us: Some(dur_us),
-                data,
-            });
-        }
+        samples.push(IndexedMp4Sample {
+            offset,
+            size,
+            pts_us,
+            duration_us,
+            kind,
+        });
     }
 
-    Ok(Some(ParsedMp4Track {
+    Ok(Some(IndexedMp4Track {
         track_id,
         is_video,
         timescale,
@@ -6287,6 +6327,50 @@ fn parse_mp4_trak(
         next_dts_ticks: dts_ticks,
         video_config: video_cfg,
         audio_config: audio_cfg,
+        samples,
+    }))
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn parse_mp4_trak(
+    trak_body: &[u8],
+    full_file: &[u8],
+    depth: usize,
+) -> Result<Option<ParsedMp4Track>, String> {
+    let Some(indexed) = parse_mp4_trak_index(trak_body, full_file.len() as u64, depth)? else {
+        return Ok(None);
+    };
+    let mut video_chunks = Vec::new();
+    let mut audio_chunks = Vec::new();
+    for sample in indexed.samples {
+        let start = usize::try_from(sample.offset)
+            .map_err(|_| "mp4 sample offset overflows usize".to_string())?;
+        let end = start + sample.size as usize;
+        let data = MediaBytes::from(full_file[start..end].to_vec());
+        if indexed.is_video {
+            video_chunks.push(EncodedVideoChunk {
+                kind: sample.kind,
+                timestamp_us: sample.pts_us,
+                duration_us: Some(sample.duration_us),
+                data,
+            });
+        } else {
+            audio_chunks.push(EncodedAudioChunk {
+                kind: EncodedChunkKind::Key,
+                timestamp_us: sample.pts_us,
+                duration_us: Some(sample.duration_us),
+                data,
+            });
+        }
+    }
+    Ok(Some(ParsedMp4Track {
+        track_id: indexed.track_id,
+        is_video: indexed.is_video,
+        timescale: indexed.timescale,
+        duration: indexed.duration,
+        next_dts_ticks: indexed.next_dts_ticks,
+        video_config: indexed.video_config,
+        audio_config: indexed.audio_config,
         video_chunks,
         audio_chunks,
     }))
@@ -7024,10 +7108,1754 @@ fn demux_wav(bytes: &[u8]) -> Result<DemuxedMedia, String> {
     })
 }
 
+const MAX_RANGE_BODY_BYTES: usize = 32 * 1024 * 1024;
+const MAX_RANGE_HEADERS_BYTES: usize = 64 * 1024;
+const MAX_PROGRESSIVE_BOXES: usize = 4096;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HttpByteRange {
+    Closed { start: u64, end_inclusive: u64 },
+    From { start: u64 },
+    Suffix { length: u64 },
+}
+
+impl HttpByteRange {
+    pub fn closed(start: u64, end_inclusive: u64) -> Result<Self, String> {
+        if start > end_inclusive {
+            return Err(format!("invalid byte range {start}-{end_inclusive}"));
+        }
+        Ok(Self::Closed {
+            start,
+            end_inclusive,
+        })
+    }
+
+    pub fn to_header_value(self) -> String {
+        match self {
+            Self::Closed {
+                start,
+                end_inclusive,
+            } => format!("bytes={start}-{end_inclusive}"),
+            Self::From { start } => format!("bytes={start}-"),
+            Self::Suffix { length } => format!("bytes=-{length}"),
+        }
+    }
+
+    // resolves an rfc 9110 single byte-range specifier against total_len; returns None for 416
+    pub fn parse_request(header: &str, total_len: u64) -> Result<Option<(u64, u64)>, String> {
+        let trimmed = header.trim();
+        let Some((unit, spec)) = trimmed.split_once('=') else {
+            return Err("range header missing '='".to_string());
+        };
+        if !unit.trim().eq_ignore_ascii_case("bytes") {
+            return Err(format!("unsupported range unit '{unit}'"));
+        }
+        let spec = spec.trim();
+        if spec.is_empty() || spec.contains(',') {
+            return Err("only single byte-range specifiers are supported".to_string());
+        }
+        let Some((lo, hi)) = spec.split_once('-') else {
+            return Err("range specifier missing '-'".to_string());
+        };
+        let lo = lo.trim();
+        let hi = hi.trim();
+        if lo.is_empty() && hi.is_empty() {
+            return Err("empty byte range specifier".to_string());
+        }
+        if total_len == 0 {
+            return Ok(None);
+        }
+        if lo.is_empty() {
+            let suffix: u64 = hi
+                .parse()
+                .map_err(|_| format!("invalid suffix range length '{hi}'"))?;
+            if suffix == 0 {
+                return Ok(None);
+            }
+            let start = total_len.saturating_sub(suffix);
+            return Ok(Some((start, total_len - 1)));
+        }
+        let start: u64 = lo
+            .parse()
+            .map_err(|_| format!("invalid range start '{lo}'"))?;
+        if start >= total_len {
+            return Ok(None);
+        }
+        if hi.is_empty() {
+            return Ok(Some((start, total_len - 1)));
+        }
+        let end: u64 = hi
+            .parse()
+            .map_err(|_| format!("invalid range end '{hi}'"))?;
+        if end < start {
+            return Err(format!("range end {end} precedes start {start}"));
+        }
+        Ok(Some((start, end.min(total_len - 1))))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HttpContentRange {
+    Satisfied {
+        start: u64,
+        end_inclusive: u64,
+        total: Option<u64>,
+    },
+    Unsatisfied {
+        total: u64,
+    },
+}
+
+impl HttpContentRange {
+    pub fn parse(header: &str) -> Result<Self, String> {
+        let trimmed = header.trim();
+        let mut parts = trimmed.split_ascii_whitespace();
+        let Some(unit) = parts.next() else {
+            return Err("empty Content-Range header".to_string());
+        };
+        if !unit.eq_ignore_ascii_case("bytes") {
+            return Err(format!("unsupported Content-Range unit '{unit}'"));
+        }
+        let Some(range_resp) = parts.next() else {
+            return Err("Content-Range missing range response".to_string());
+        };
+        if parts.next().is_some() {
+            return Err("unexpected trailing tokens in Content-Range".to_string());
+        }
+        let Some((span, total_str)) = range_resp.split_once('/') else {
+            return Err("Content-Range missing '/'".to_string());
+        };
+        if span == "*" {
+            if total_str == "*" {
+                return Err("Content-Range 'bytes */*' is invalid".to_string());
+            }
+            let total: u64 = total_str
+                .parse()
+                .map_err(|_| format!("invalid Content-Range total '{total_str}'"))?;
+            return Ok(Self::Unsatisfied { total });
+        }
+        let Some((start_str, end_str)) = span.split_once('-') else {
+            return Err("Content-Range span missing '-'".to_string());
+        };
+        let start: u64 = start_str
+            .parse()
+            .map_err(|_| format!("invalid Content-Range start '{start_str}'"))?;
+        let end_inclusive: u64 = end_str
+            .parse()
+            .map_err(|_| format!("invalid Content-Range end '{end_str}'"))?;
+        if start > end_inclusive {
+            return Err(format!(
+                "Content-Range start {start} exceeds end {end_inclusive}"
+            ));
+        }
+        let total = if total_str == "*" {
+            None
+        } else {
+            let t: u64 = total_str
+                .parse()
+                .map_err(|_| format!("invalid Content-Range total '{total_str}'"))?;
+            if end_inclusive >= t {
+                return Err(format!(
+                    "Content-Range end {end_inclusive} out of bounds for total {t}"
+                ));
+            }
+            Some(t)
+        };
+        Ok(Self::Satisfied {
+            start,
+            end_inclusive,
+            total,
+        })
+    }
+
+    pub fn to_header_value(self) -> String {
+        match self {
+            Self::Satisfied {
+                start,
+                end_inclusive,
+                total: Some(total),
+            } => format!("bytes {start}-{end_inclusive}/{total}"),
+            Self::Satisfied {
+                start,
+                end_inclusive,
+                total: None,
+            } => format!("bytes {start}-{end_inclusive}/*"),
+            Self::Unsatisfied { total } => format!("bytes */{total}"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HttpRangeRequest {
+    pub range: HttpByteRange,
+    pub if_range: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HttpRangeResponse {
+    pub status: u16,
+    pub content_range: Option<HttpContentRange>,
+    pub content_length: Option<u64>,
+    pub accept_ranges: bool,
+    pub etag: Option<String>,
+    pub content_type: Option<String>,
+    pub body: Vec<u8>,
+}
+
+pub trait ByteRangeFetcher: Send + Sync {
+    fn fetch_range(&self, req: &HttpRangeRequest) -> Result<HttpRangeResponse, String>;
+}
+
+pub struct TcpHttpRangeFetcher {
+    addr: std::net::SocketAddr,
+    host: String,
+    path: String,
+    timeout: std::time::Duration,
+}
+
+impl TcpHttpRangeFetcher {
+    pub fn new(
+        addr: std::net::SocketAddr,
+        host: impl Into<String>,
+        path: impl Into<String>,
+    ) -> Self {
+        Self {
+            addr,
+            host: host.into(),
+            path: path.into(),
+            timeout: std::time::Duration::from_secs(5),
+        }
+    }
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn decode_http_chunked_body(raw: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        let Some(rel_end) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
+            return Err("truncated chunked transfer size line".to_string());
+        };
+        let line = std::str::from_utf8(&raw[pos..pos + rel_end])
+            .map_err(|_| "non-utf8 chunked size line".to_string())?;
+        let hex = line.split(';').next().unwrap_or("").trim();
+        let size =
+            usize::from_str_radix(hex, 16).map_err(|_| format!("invalid chunked size '{hex}'"))?;
+        pos += rel_end + 2;
+        if size == 0 {
+            return Ok(out);
+        }
+        let end = pos
+            .checked_add(size)
+            .filter(|&e| e + 2 <= raw.len())
+            .ok_or_else(|| "truncated chunked transfer payload".to_string())?;
+        if out.len().saturating_add(size) > MAX_RANGE_BODY_BYTES {
+            return Err("chunked range response exceeded size cap".to_string());
+        }
+        out.extend_from_slice(&raw[pos..end]);
+        if &raw[end..end + 2] != b"\r\n" {
+            return Err("missing crlf after chunked transfer payload".to_string());
+        }
+        pos = end + 2;
+    }
+    Err("unterminated chunked transfer body".to_string())
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn parse_http_range_wire_response(wire: &[u8]) -> Result<HttpRangeResponse, String> {
+    let Some(hdr_end) = wire.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Err("http range response missing header terminator".to_string());
+    };
+    let head = std::str::from_utf8(&wire[..hdr_end])
+        .map_err(|_| "http range response headers are not utf-8".to_string())?;
+    let mut lines = head.split("\r\n");
+    let status_line = lines
+        .next()
+        .ok_or_else(|| "http range response missing status line".to_string())?;
+    let status: u16 = status_line
+        .split_ascii_whitespace()
+        .nth(1)
+        .ok_or_else(|| format!("malformed http status line '{status_line}'"))?
+        .parse()
+        .map_err(|_| format!("invalid http status code in '{status_line}'"))?;
+
+    let mut content_range = None;
+    let mut content_length = None;
+    let mut accept_ranges = false;
+    let mut etag = None;
+    let mut content_type = None;
+    let mut chunked = false;
+
+    for line in lines {
+        let Some((name, val)) = line.split_once(':') else {
+            continue;
+        };
+        let name = name.trim();
+        let val = val.trim();
+        if name.eq_ignore_ascii_case("content-range") {
+            content_range = Some(HttpContentRange::parse(val)?);
+        } else if name.eq_ignore_ascii_case("content-length") {
+            content_length = Some(
+                val.parse::<u64>()
+                    .map_err(|_| format!("invalid Content-Length '{val}'"))?,
+            );
+        } else if name.eq_ignore_ascii_case("accept-ranges") {
+            accept_ranges = val
+                .split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("bytes"));
+        } else if name.eq_ignore_ascii_case("etag") {
+            etag = Some(val.to_string());
+        } else if name.eq_ignore_ascii_case("content-type") {
+            content_type = Some(val.to_string());
+        } else if name.eq_ignore_ascii_case("transfer-encoding")
+            && val.to_ascii_lowercase().contains("chunked")
+        {
+            chunked = true;
+        }
+    }
+
+    let raw_body = &wire[hdr_end + 4..];
+    let body = if chunked {
+        decode_http_chunked_body(raw_body)?
+    } else if let Some(cl) = content_length {
+        let want = usize::try_from(cl)
+            .ok()
+            .filter(|&n| n <= MAX_RANGE_BODY_BYTES)
+            .ok_or_else(|| format!("http range response Content-Length {cl} exceeds limit"))?;
+        if raw_body.len() < want {
+            return Err(format!(
+                "truncated http range body: got {} bytes, expected {want}",
+                raw_body.len()
+            ));
+        }
+        raw_body[..want].to_vec()
+    } else {
+        raw_body.to_vec()
+    };
+
+    Ok(HttpRangeResponse {
+        status,
+        content_range,
+        content_length,
+        accept_ranges: accept_ranges || status == 206,
+        etag,
+        content_type,
+        body,
+    })
+}
+
+impl ByteRangeFetcher for TcpHttpRangeFetcher {
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn fetch_range(&self, req: &HttpRangeRequest) -> Result<HttpRangeResponse, String> {
+        use std::io::{Read, Write};
+
+        let mut stream = std::net::TcpStream::connect_timeout(&self.addr, self.timeout)
+            .map_err(|e| format!("http range connect failed: {e}"))?;
+        let _ = stream.set_read_timeout(Some(self.timeout));
+        let _ = stream.set_write_timeout(Some(self.timeout));
+
+        let mut raw_req = format!(
+            "GET {} HTTP/1.1\r\nHost: {}\r\nRange: {}\r\n",
+            self.path,
+            self.host,
+            req.range.to_header_value()
+        );
+        if let Some(if_range) = &req.if_range {
+            raw_req.push_str(&format!("If-Range: {if_range}\r\n"));
+        }
+        raw_req.push_str("Connection: close\r\n\r\n");
+        stream
+            .write_all(raw_req.as_bytes())
+            .map_err(|e| format!("http range write failed: {e}"))?;
+
+        let mut wire = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if wire.len().saturating_add(n) > MAX_RANGE_BODY_BYTES + MAX_RANGE_HEADERS_BYTES
+                    {
+                        return Err("http range response exceeded maximum size".to_string());
+                    }
+                    wire.extend_from_slice(&buf[..n]);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(format!("http range read failed: {e}")),
+            }
+        }
+        parse_http_range_wire_response(&wire)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CachedByteSpan {
+    start: u64,
+    data: Vec<u8>,
+    pinned: bool,
+    last_touch: u64,
+}
+
+impl CachedByteSpan {
+    fn end(&self) -> u64 {
+        self.start.saturating_add(self.data.len() as u64)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ByteRangeBuffer {
+    spans: Vec<CachedByteSpan>,
+    chunk_size: usize,
+    max_cached_bytes: usize,
+    total_length: Option<u64>,
+    touch_seq: u64,
+}
+
+impl ByteRangeBuffer {
+    pub fn new(chunk_size: usize, max_cached_bytes: usize) -> Self {
+        let chunk_size = chunk_size.max(64);
+        Self {
+            spans: Vec::new(),
+            chunk_size,
+            max_cached_bytes: max_cached_bytes.max(chunk_size),
+            total_length: None,
+            touch_seq: 0,
+        }
+    }
+
+    pub fn set_total_length(&mut self, total: u64) {
+        self.total_length = Some(total);
+    }
+
+    pub fn total_length(&self) -> Option<u64> {
+        self.total_length
+    }
+
+    pub fn total_cached_bytes(&self) -> usize {
+        self.spans.iter().map(|s| s.data.len()).sum()
+    }
+
+    pub fn clear(&mut self) {
+        self.spans.clear();
+        self.total_length = None;
+    }
+
+    pub fn buffered_ranges(&self) -> Vec<(u64, u64)> {
+        self.spans.iter().map(|s| (s.start, s.end())).collect()
+    }
+
+    pub fn is_cached(&self, start: u64, len: usize) -> bool {
+        if len == 0 {
+            return true;
+        }
+        let Some(end) = start.checked_add(len as u64) else {
+            return false;
+        };
+        let mut cursor = start;
+        for span in &self.spans {
+            if span.end() <= cursor {
+                continue;
+            }
+            if span.start > cursor {
+                return false;
+            }
+            cursor = span.end().min(end);
+            if cursor >= end {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub fn insert_range(&mut self, start: u64, data: &[u8], pinned: bool) -> Result<(), String> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let end = start
+            .checked_add(data.len() as u64)
+            .ok_or_else(|| "byte range overflow".to_string())?;
+        if let Some(total) = self.total_length
+            && end > total
+        {
+            return Err(format!(
+                "inserted range {start}..{end} exceeds total length {total}"
+            ));
+        }
+        self.touch_seq = self.touch_seq.saturating_add(1);
+        let touch = self.touch_seq;
+
+        let mut merged_start = start;
+        let mut merged_end = end;
+        let mut merged_pinned = pinned;
+        let mut first_overlap = None;
+        let mut last_overlap = 0usize;
+
+        for (i, span) in self.spans.iter().enumerate() {
+            if span.end() < start {
+                continue;
+            }
+            if span.start > end {
+                break;
+            }
+            if first_overlap.is_none() {
+                first_overlap = Some(i);
+            }
+            last_overlap = i;
+            merged_start = merged_start.min(span.start);
+            merged_end = merged_end.max(span.end());
+            merged_pinned |= span.pinned;
+        }
+
+        let Some(first) = first_overlap else {
+            let pos = self.spans.partition_point(|s| s.start < start);
+            self.spans.insert(
+                pos,
+                CachedByteSpan {
+                    start,
+                    data: data.to_vec(),
+                    pinned,
+                    last_touch: touch,
+                },
+            );
+            return Ok(());
+        };
+
+        let merged_len = usize::try_from(merged_end - merged_start)
+            .map_err(|_| "merged byte range exceeds address space".to_string())?;
+        let mut merged_data = vec![0u8; merged_len];
+        for span in &self.spans[first..=last_overlap] {
+            let off = (span.start - merged_start) as usize;
+            merged_data[off..off + span.data.len()].copy_from_slice(&span.data);
+        }
+        let new_off = (start - merged_start) as usize;
+        merged_data[new_off..new_off + data.len()].copy_from_slice(data);
+
+        self.spans.splice(
+            first..=last_overlap,
+            std::iter::once(CachedByteSpan {
+                start: merged_start,
+                data: merged_data,
+                pinned: merged_pinned,
+                last_touch: touch,
+            }),
+        );
+        Ok(())
+    }
+
+    pub fn read_cached(&mut self, start: u64, len: usize) -> Option<Vec<u8>> {
+        if !self.is_cached(start, len) {
+            return None;
+        }
+        if len == 0 {
+            return Some(Vec::new());
+        }
+        self.touch_seq = self.touch_seq.saturating_add(1);
+        let touch = self.touch_seq;
+        let end = start + len as u64;
+        let mut out = Vec::with_capacity(len);
+        let mut cursor = start;
+        for span in &mut self.spans {
+            if span.end() <= cursor {
+                continue;
+            }
+            if span.start > cursor {
+                return None;
+            }
+            span.last_touch = touch;
+            let take_end = span.end().min(end);
+            let s_off = (cursor - span.start) as usize;
+            let e_off = (take_end - span.start) as usize;
+            out.extend_from_slice(&span.data[s_off..e_off]);
+            cursor = take_end;
+            if cursor >= end {
+                break;
+            }
+        }
+        (out.len() == len).then_some(out)
+    }
+
+    pub fn next_missing_range(&self, start: u64, len: usize) -> Option<(u64, u64)> {
+        if len == 0 {
+            return None;
+        }
+        let req_end = start.saturating_add(len as u64);
+        let mut missing_start = start;
+        let mut next_cached_start: Option<u64> = None;
+
+        for span in &self.spans {
+            if span.end() <= missing_start {
+                continue;
+            }
+            if span.start <= missing_start {
+                missing_start = span.end();
+                if missing_start >= req_end {
+                    return None;
+                }
+            } else {
+                next_cached_start = Some(span.start);
+                break;
+            }
+        }
+
+        let desired_end_excl = req_end.max(missing_start.saturating_add(self.chunk_size as u64));
+        let capped_end_excl = match (next_cached_start, self.total_length) {
+            (Some(nc), Some(tot)) => desired_end_excl.min(nc).min(tot),
+            (Some(nc), None) => desired_end_excl.min(nc),
+            (None, Some(tot)) => desired_end_excl.min(tot),
+            (None, None) => desired_end_excl,
+        };
+        if capped_end_excl <= missing_start {
+            return None;
+        }
+        Some((missing_start, capped_end_excl - 1))
+    }
+
+    // evicts non-pinned spans farthest from keep_near to stay within memory budget
+    pub fn evict_to_budget(&mut self, keep_near: u64) {
+        while self.total_cached_bytes() > self.max_cached_bytes {
+            let victim = self
+                .spans
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| !s.pinned)
+                .max_by_key(|(_, s)| {
+                    let dist = if keep_near < s.start {
+                        s.start - keep_near
+                    } else if keep_near > s.end() {
+                        keep_near - s.end()
+                    } else {
+                        0
+                    };
+                    (dist, std::cmp::Reverse(s.last_touch))
+                })
+                .map(|(i, _)| i);
+            match victim {
+                Some(idx) => {
+                    self.spans.remove(idx);
+                }
+                None => break,
+            }
+        }
+    }
+}
+
+pub struct SeekableRangeStream {
+    fetcher: Arc<dyn ByteRangeFetcher>,
+    buffer: ByteRangeBuffer,
+    etag: Option<String>,
+    content_type: Option<String>,
+    accept_ranges: bool,
+    fetch_count: usize,
+    bytes_fetched: u64,
+    revalidations: usize,
+}
+
+impl SeekableRangeStream {
+    pub fn new(
+        fetcher: Arc<dyn ByteRangeFetcher>,
+        chunk_size: usize,
+        max_cached_bytes: usize,
+    ) -> Self {
+        Self {
+            fetcher,
+            buffer: ByteRangeBuffer::new(chunk_size, max_cached_bytes),
+            etag: None,
+            content_type: None,
+            accept_ranges: true,
+            fetch_count: 0,
+            bytes_fetched: 0,
+            revalidations: 0,
+        }
+    }
+
+    pub fn total_length(&self) -> Option<u64> {
+        self.buffer.total_length()
+    }
+
+    pub fn accept_ranges(&self) -> bool {
+        self.accept_ranges
+    }
+
+    pub fn etag(&self) -> Option<&str> {
+        self.etag.as_deref()
+    }
+
+    pub fn content_type(&self) -> Option<&str> {
+        self.content_type.as_deref()
+    }
+
+    pub fn fetch_count(&self) -> usize {
+        self.fetch_count
+    }
+
+    pub fn bytes_fetched(&self) -> u64 {
+        self.bytes_fetched
+    }
+
+    pub fn revalidations(&self) -> usize {
+        self.revalidations
+    }
+
+    pub fn buffered_ranges(&self) -> Vec<(u64, u64)> {
+        self.buffer.buffered_ranges()
+    }
+
+    pub fn total_cached_bytes(&self) -> usize {
+        self.buffer.total_cached_bytes()
+    }
+
+    pub fn is_cached(&self, offset: u64, len: usize) -> bool {
+        self.buffer.is_cached(offset, len)
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub fn read_exact_at(&mut self, offset: u64, len: usize, pin: bool) -> Result<Vec<u8>, String> {
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let Some(end_excl) = offset.checked_add(len as u64) else {
+            return Err("byte range read offset overflow".to_string());
+        };
+        for _ in 0..64 {
+            if let Some(total) = self.buffer.total_length()
+                && end_excl > total
+            {
+                return Err(format!(
+                    "range read {offset}..{end_excl} exceeds media length {total}"
+                ));
+            }
+            if let Some(bytes) = self.buffer.read_cached(offset, len) {
+                return Ok(bytes);
+            }
+            let Some((req_start, req_end)) = self.buffer.next_missing_range(offset, len) else {
+                return Err(format!(
+                    "unable to satisfy range read {offset}..{end_excl} from stream"
+                ));
+            };
+            let req = HttpRangeRequest {
+                range: HttpByteRange::closed(req_start, req_end)?,
+                if_range: self.etag.clone(),
+            };
+            let resp = self.fetcher.fetch_range(&req)?;
+            self.fetch_count = self.fetch_count.saturating_add(1);
+            self.bytes_fetched = self.bytes_fetched.saturating_add(resp.body.len() as u64);
+            if self.content_type.is_none() {
+                self.content_type = resp.content_type.clone();
+            }
+
+            match resp.status {
+                206 => {
+                    let Some(HttpContentRange::Satisfied {
+                        start,
+                        end_inclusive,
+                        total,
+                    }) = resp.content_range
+                    else {
+                        return Err(
+                            "http 206 response missing satisfied Content-Range header".to_string()
+                        );
+                    };
+                    let expected_len = end_inclusive
+                        .checked_sub(start)
+                        .and_then(|d| d.checked_add(1))
+                        .ok_or_else(|| "http 206 Content-Range span overflow".to_string())?;
+                    if expected_len != resp.body.len() as u64 {
+                        return Err(format!(
+                            "http 206 body length {} does not match Content-Range span {expected_len}",
+                            resp.body.len()
+                        ));
+                    }
+                    if start > req_start || end_inclusive < req_start {
+                        return Err(format!(
+                            "http 206 Content-Range {start}-{end_inclusive} does not cover requested start {req_start}"
+                        ));
+                    }
+                    let etag_changed = match (&self.etag, &resp.etag) {
+                        (Some(prev), Some(next)) => prev != next,
+                        _ => false,
+                    };
+                    let total_changed = match (self.buffer.total_length(), total) {
+                        (Some(prev), Some(next)) => prev != next,
+                        _ => false,
+                    };
+                    if etag_changed || total_changed {
+                        self.buffer.clear();
+                        self.revalidations = self.revalidations.saturating_add(1);
+                    }
+                    if let Some(et) = resp.etag {
+                        self.etag = Some(et);
+                    }
+                    if let Some(tot) = total {
+                        self.buffer.set_total_length(tot);
+                    }
+                    self.accept_ranges = true;
+                    self.buffer.insert_range(start, &resp.body, pin)?;
+                    self.buffer.evict_to_budget(offset);
+                }
+                200 => {
+                    let had_cached = self.buffer.total_cached_bytes() > 0;
+                    let etag_changed = match (&self.etag, &resp.etag) {
+                        (Some(prev), Some(next)) => prev != next,
+                        _ => false,
+                    };
+                    if had_cached || etag_changed {
+                        self.buffer.clear();
+                        if had_cached {
+                            self.revalidations = self.revalidations.saturating_add(1);
+                        }
+                    }
+                    if let Some(et) = resp.etag {
+                        self.etag = Some(et);
+                    }
+                    self.accept_ranges = resp.accept_ranges;
+                    let total = resp.body.len() as u64;
+                    self.buffer.set_total_length(total);
+                    self.buffer.insert_range(0, &resp.body, false)?;
+                }
+                416 => {
+                    if let Some(HttpContentRange::Unsatisfied { total }) = resp.content_range {
+                        self.buffer.set_total_length(total);
+                        if end_excl > total {
+                            return Err(format!(
+                                "http 416 range {offset}..{end_excl} exceeds media length {total}"
+                            ));
+                        }
+                        continue;
+                    }
+                    return Err("http 416 range not satisfiable".to_string());
+                }
+                other => {
+                    return Err(format!("unexpected http range status {other}"));
+                }
+            }
+        }
+        Err("exceeded maximum range fetches for single read".to_string())
+    }
+
+    pub fn read_up_to(
+        &mut self,
+        offset: u64,
+        max_len: usize,
+        pin: bool,
+    ) -> Result<Vec<u8>, String> {
+        let len = match self.buffer.total_length() {
+            Some(total) if offset >= total => return Ok(Vec::new()),
+            Some(total) => (total - offset).min(max_len as u64) as usize,
+            None => max_len,
+        };
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        match self.read_exact_at(offset, len, pin) {
+            Ok(bytes) => Ok(bytes),
+            Err(_) if self.buffer.total_length().is_some() => {
+                let total = self.buffer.total_length().unwrap();
+                if offset >= total {
+                    return Ok(Vec::new());
+                }
+                let avail = (total - offset).min(max_len as u64) as usize;
+                self.read_exact_at(offset, avail, pin)
+            }
+            Err(err) => Err(err),
+        }
+    }
+}
+
+struct WebmClusterIndexEntry {
+    body_offset: u64,
+    body_len: usize,
+    timecode_us: i64,
+}
+
+enum ProgressiveIndex {
+    Mp4 {
+        video_samples: Vec<IndexedMp4Sample>,
+        audio_samples: Vec<IndexedMp4Sample>,
+        video_cursor: usize,
+        audio_cursor: usize,
+    },
+    Webm {
+        ts_scale_ns: u64,
+        video_track_num: Option<u64>,
+        audio_track_num: Option<u64>,
+        clusters: Vec<WebmClusterIndexEntry>,
+        cluster_cursor: usize,
+        buffered_video: VecDeque<EncodedVideoChunk>,
+        buffered_audio: VecDeque<EncodedAudioChunk>,
+    },
+    Wav {
+        format: crate::audio::WaveFormat,
+        frame_bytes: usize,
+        data_offset: u64,
+        total_frames: usize,
+        frame_cursor: usize,
+    },
+}
+
+pub struct ProgressiveMediaDemuxer {
+    stream: SeekableRangeStream,
+    container: ContainerKind,
+    mime_type: String,
+    duration_us: u64,
+    video_config: Option<VideoDecoderConfig>,
+    audio_config: Option<AudioDecoderConfig>,
+    index: ProgressiveIndex,
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn parse_progressive_mp4(
+    stream: &mut SeekableRangeStream,
+) -> Result<
+    (
+        u64,
+        Option<VideoDecoderConfig>,
+        Option<AudioDecoderConfig>,
+        ProgressiveIndex,
+    ),
+    String,
+> {
+    let mut pos = 0u64;
+    let mut moov_range: Option<(u64, usize)> = None;
+    for _ in 0..MAX_PROGRESSIVE_BOXES {
+        if let Some(total) = stream.total_length()
+            && pos >= total
+        {
+            break;
+        }
+        let hdr = stream.read_up_to(pos, 16, true)?;
+        if hdr.len() < 8 {
+            break;
+        }
+        let size32 = read_be_u32(&hdr, 0)?;
+        let tag: [u8; 4] = hdr[4..8].try_into().unwrap();
+        let (hdr_len, total_len) = match size32 {
+            0 => {
+                let total = stream.total_length().ok_or_else(|| {
+                    "mp4 unbounded box requires known Content-Range total".to_string()
+                })?;
+                (8u64, total.saturating_sub(pos))
+            }
+            1 => {
+                if hdr.len() < 16 {
+                    return Err("truncated mp4 largesize box header".to_string());
+                }
+                let large = read_be_u64(&hdr, 8)?;
+                if large < 16 {
+                    return Err("invalid mp4 largesize box header".to_string());
+                }
+                (16u64, large)
+            }
+            n if n < 8 => return Err(format!("invalid mp4 box size {n}")),
+            n => (8u64, u64::from(n)),
+        };
+        let next = pos
+            .checked_add(total_len)
+            .ok_or_else(|| "mp4 box offset overflow".to_string())?;
+        if &tag == b"moov" {
+            let body_len = usize::try_from(total_len - hdr_len)
+                .ok()
+                .filter(|&n| n <= MAX_RANGE_BODY_BYTES)
+                .ok_or_else(|| "mp4 moov box exceeds maximum size".to_string())?;
+            moov_range = Some((pos + hdr_len, body_len));
+            break;
+        }
+        // skip mdat/free/ftyp bodies without fetching them over http 206
+        pos = next;
+    }
+
+    let (moov_off, moov_len) =
+        moov_range.ok_or_else(|| "progressive mp4 stream missing moov box".to_string())?;
+    let moov_body = stream.read_exact_at(moov_off, moov_len, true)?;
+    let total_file_len = stream
+        .total_length()
+        .unwrap_or_else(|| moov_off.saturating_add(moov_len as u64));
+
+    let moov_boxes = iter_mp4_boxes(&moov_body)?;
+    let mut duration_us = 0u64;
+    if let Some(mvhd) = moov_boxes.iter().find(|b| &b.tag == b"mvhd")
+        && let Some(&version) = mvhd.body.first()
+    {
+        if version == 0 && mvhd.body.len() >= 20 {
+            let ts = read_be_u32(mvhd.body, 12)?;
+            let dur = u64::from(read_be_u32(mvhd.body, 16)?);
+            if ts > 0 {
+                duration_us = ((u128::from(dur) * 1_000_000) / u128::from(ts)) as u64;
+            }
+        } else if version == 1 && mvhd.body.len() >= 32 {
+            let ts = read_be_u32(mvhd.body, 20)?;
+            let dur = read_be_u64(mvhd.body, 24)?;
+            if ts > 0 {
+                duration_us = ((u128::from(dur) * 1_000_000) / u128::from(ts)) as u64;
+            }
+        }
+    }
+
+    let mut video_config = None;
+    let mut audio_config = None;
+    let mut video_samples = Vec::new();
+    let mut audio_samples = Vec::new();
+    for trak in moov_boxes.iter().filter(|b| &b.tag == b"trak") {
+        let Some(parsed) = parse_mp4_trak_index(trak.body, total_file_len, 1)? else {
+            continue;
+        };
+        let track_dur_us =
+            ((u128::from(parsed.duration) * 1_000_000) / u128::from(parsed.timescale)) as u64;
+        duration_us = duration_us.max(track_dur_us);
+        if parsed.is_video && video_config.is_none() {
+            video_config = parsed.video_config;
+            video_samples = parsed.samples;
+        } else if !parsed.is_video && audio_config.is_none() {
+            audio_config = parsed.audio_config;
+            audio_samples = parsed.samples;
+        }
+    }
+    Ok((
+        duration_us,
+        video_config,
+        audio_config,
+        ProgressiveIndex::Mp4 {
+            video_samples,
+            audio_samples,
+            video_cursor: 0,
+            audio_cursor: 0,
+        },
+    ))
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn parse_progressive_wav(
+    stream: &mut SeekableRangeStream,
+) -> Result<(u64, ProgressiveIndex), String> {
+    let riff = stream.read_exact_at(0, 12, true)?;
+    if &riff[0..4] != b"RIFF" || &riff[8..12] != b"WAVE" {
+        return Err("invalid wav header".to_string());
+    }
+    let mut pos = 12u64;
+    let mut format = None;
+    let mut data_span: Option<(u64, u64)> = None;
+    for _ in 0..MAX_PROGRESSIVE_BOXES {
+        if let Some(total) = stream.total_length()
+            && pos + 8 > total
+        {
+            break;
+        }
+        let hdr = stream.read_up_to(pos, 8, true)?;
+        if hdr.len() < 8 {
+            break;
+        }
+        let id = &hdr[0..4];
+        let size = u64::from(u32::from_le_bytes(hdr[4..8].try_into().unwrap()));
+        let body_start = pos + 8;
+        if id == b"fmt " {
+            let fmt_len = usize::try_from(size)
+                .ok()
+                .filter(|&n| n <= 65_536)
+                .ok_or_else(|| "wav fmt chunk size invalid".to_string())?;
+            let fmt_body = stream.read_exact_at(body_start, fmt_len, true)?;
+            format = crate::audio::wave_format(&fmt_body);
+        } else if id == b"data" {
+            let clamped = match stream.total_length() {
+                Some(total) => size.min(total.saturating_sub(body_start)),
+                None => size,
+            };
+            data_span = Some((body_start, clamped));
+            if format.is_some() {
+                break;
+            }
+        }
+        let padded = size.saturating_add(size & 1);
+        pos = body_start.saturating_add(padded);
+    }
+    let format = format.ok_or_else(|| "wav stream missing valid fmt chunk".to_string())?;
+    let (data_offset, data_size) =
+        data_span.ok_or_else(|| "wav stream missing data chunk".to_string())?;
+    let frame_bytes = format
+        .width
+        .checked_mul(format.channels)
+        .filter(|&n| n > 0)
+        .ok_or_else(|| "invalid wav frame size".to_string())?;
+    let total_frames = (data_size as usize) / frame_bytes;
+    let duration_us =
+        ((u128::from(total_frames as u64) * 1_000_000) / u128::from(format.rate.max(1))) as u64;
+    Ok((
+        duration_us,
+        ProgressiveIndex::Wav {
+            format,
+            frame_bytes,
+            data_offset,
+            total_frames,
+            frame_cursor: 0,
+        },
+    ))
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn parse_progressive_webm(
+    stream: &mut SeekableRangeStream,
+) -> Result<
+    (
+        u64,
+        Option<VideoDecoderConfig>,
+        Option<AudioDecoderConfig>,
+        ProgressiveIndex,
+    ),
+    String,
+> {
+    let read_header_at = |stream: &mut SeekableRangeStream,
+                          off: u64,
+                          pin: bool|
+     -> Result<Option<(u32, u64, bool, u64)>, String> {
+        let probe = stream.read_up_to(off, 16, pin)?;
+        if probe.is_empty() {
+            return Ok(None);
+        }
+        let mut p = 0usize;
+        let id = read_ebml_id(&probe, &mut p)?;
+        let (size, unknown) = read_ebml_vint(&probe, &mut p)?;
+        Ok(Some((id, size, unknown, p as u64)))
+    };
+
+    // walk top-level EBML + Segment header without loading cluster payloads
+    let Some((ebml_id, ebml_size, ebml_unk, ebml_hdr_len)) = read_header_at(stream, 0, true)?
+    else {
+        return Err("empty webm stream".to_string());
+    };
+    if ebml_id != 0x1A45DFA3 || ebml_unk {
+        return Err("webm stream missing valid ebml header".to_string());
+    }
+    let seg_off = ebml_hdr_len.saturating_add(ebml_size);
+    let Some((seg_id, seg_size, seg_unk, seg_hdr_len)) = read_header_at(stream, seg_off, true)?
+    else {
+        return Err("webm stream missing segment element".to_string());
+    };
+    if seg_id != 0x18538067 {
+        return Err("webm stream expected segment element".to_string());
+    }
+    let seg_body_start = seg_off + seg_hdr_len;
+    let seg_end = if seg_unk {
+        stream.total_length().unwrap_or(u64::MAX)
+    } else {
+        seg_body_start.saturating_add(seg_size)
+    };
+
+    let mut ts_scale_ns = 1_000_000u64;
+    let mut info_duration_ticks = 0.0f64;
+    let mut video_track_num = None;
+    let mut audio_track_num = None;
+    let mut video_config = None;
+    let mut audio_config = None;
+    let mut clusters = Vec::new();
+
+    let mut pos = seg_body_start;
+    for _ in 0..MAX_PROGRESSIVE_BOXES {
+        if pos >= seg_end {
+            break;
+        }
+        if let Some(total) = stream.total_length()
+            && pos >= total
+        {
+            break;
+        }
+        let Some((id, size, unknown, hdr_len)) = read_header_at(stream, pos, true)? else {
+            break;
+        };
+        let body_off = pos + hdr_len;
+        let body_len = if unknown {
+            let end = stream.total_length().unwrap_or(seg_end).min(seg_end);
+            end.saturating_sub(body_off)
+        } else {
+            size
+        };
+        match id {
+            0x1549A966 => {
+                let len = usize::try_from(body_len)
+                    .ok()
+                    .filter(|&n| n <= 1024 * 1024)
+                    .ok_or_else(|| "webm info element too large".to_string())?;
+                let body = stream.read_exact_at(body_off, len, true)?;
+                for sub in iter_ebml_elements(&body)? {
+                    match sub.id {
+                        0x2AD7B1 => ts_scale_ns = read_ebml_uint_val(sub.body)?.max(1),
+                        0x4489 => info_duration_ticks = read_ebml_float_val(sub.body)?,
+                        _ => {}
+                    }
+                }
+            }
+            0x1654AE6B => {
+                let len = usize::try_from(body_len)
+                    .ok()
+                    .filter(|&n| n <= 4 * 1024 * 1024)
+                    .ok_or_else(|| "webm tracks element too large".to_string())?;
+                let body = stream.read_exact_at(body_off, len, true)?;
+                for track_el in iter_ebml_elements(&body)? {
+                    if track_el.id != 0xAE {
+                        continue;
+                    }
+                    let mut track_num = 0u64;
+                    let mut track_type = 0u64;
+                    let mut codec_id = String::new();
+                    let mut codec_priv = None;
+                    let mut width = 0u32;
+                    let mut height = 0u32;
+                    let mut sample_rate = 48_000u32;
+                    let mut channels = 2u32;
+                    for field in iter_ebml_elements(track_el.body)? {
+                        match field.id {
+                            0xD7 => track_num = read_ebml_uint_val(field.body)?,
+                            0x83 => track_type = read_ebml_uint_val(field.body)?,
+                            0x86 => codec_id = String::from_utf8_lossy(field.body).into_owned(),
+                            0x63A2 => codec_priv = Some(field.body.to_vec()),
+                            0xE0 => {
+                                for vf in iter_ebml_elements(field.body)? {
+                                    if vf.id == 0xB0 {
+                                        width = read_ebml_uint_val(vf.body)? as u32;
+                                    } else if vf.id == 0xBA {
+                                        height = read_ebml_uint_val(vf.body)? as u32;
+                                    }
+                                }
+                            }
+                            0xE1 => {
+                                for af in iter_ebml_elements(field.body)? {
+                                    if af.id == 0xB5 {
+                                        let sr = read_ebml_float_val(af.body)?;
+                                        if sr.is_finite() && sr >= 1.0 {
+                                            sample_rate = sr.round() as u32;
+                                        }
+                                    } else if af.id == 0x9F {
+                                        channels = (read_ebml_uint_val(af.body)? as u32).max(1);
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if track_type == 1 && video_config.is_none() {
+                        let codec_str = match codec_id.as_str() {
+                            "V_VP9" => Some("vp09.00.10.08"),
+                            "V_AV1" => Some("av01.0.04M.08"),
+                            _ => None,
+                        };
+                        if let Some(codec_str) = codec_str {
+                            let mut cfg = VideoDecoderConfig::new(codec_str);
+                            cfg.coded_width = (width > 0).then_some(width);
+                            cfg.coded_height = (height > 0).then_some(height);
+                            cfg.description = codec_priv.map(MediaBytes::from);
+                            video_config = Some(cfg);
+                            video_track_num = Some(track_num);
+                        }
+                    } else if track_type == 2 && audio_config.is_none() && codec_id == "A_OPUS" {
+                        let mut cfg = AudioDecoderConfig::new("opus", sample_rate, channels);
+                        cfg.description = codec_priv.map(MediaBytes::from);
+                        audio_config = Some(cfg);
+                        audio_track_num = Some(track_num);
+                    }
+                }
+            }
+            0x1F43B675 => {
+                // probe only the leading 20 bytes of each cluster to read its Timecode (0xE7)
+                let probe_len = body_len.min(20) as usize;
+                let probe = stream.read_exact_at(body_off, probe_len, false)?;
+                let mut cluster_ts = 0i64;
+                let mut cp = 0usize;
+                if cp < probe.len()
+                    && let Ok(sub_id) = read_ebml_id(&probe, &mut cp)
+                    && sub_id == 0xE7
+                    && let Ok((ts_len, false)) = read_ebml_vint(&probe, &mut cp)
+                {
+                    let end = cp.saturating_add(ts_len as usize);
+                    if end <= probe.len()
+                        && let Ok(raw_ts) = read_ebml_uint_val(&probe[cp..end])
+                    {
+                        cluster_ts = raw_ts as i64;
+                    }
+                }
+                let timecode_us = ((i128::from(cluster_ts) * i128::from(ts_scale_ns)) / 1_000)
+                    .clamp(i128::from(i64::MIN), i128::from(i64::MAX))
+                    as i64;
+                let clen = usize::try_from(body_len)
+                    .ok()
+                    .filter(|&n| n <= MAX_RANGE_BODY_BYTES)
+                    .ok_or_else(|| "webm cluster exceeds maximum size".to_string())?;
+                clusters.push(WebmClusterIndexEntry {
+                    body_offset: body_off,
+                    body_len: clen,
+                    timecode_us,
+                });
+            }
+            _ => {}
+        }
+        if unknown {
+            break;
+        }
+        pos = body_off.saturating_add(body_len);
+    }
+
+    let duration_us = if info_duration_ticks.is_finite() && info_duration_ticks > 0.0 {
+        (info_duration_ticks * (ts_scale_ns as f64) / 1_000.0).round() as u64
+    } else {
+        clusters
+            .last()
+            .map(|c| c.timecode_us.max(0) as u64)
+            .unwrap_or(0)
+    };
+    Ok((
+        duration_us,
+        video_config,
+        audio_config,
+        ProgressiveIndex::Webm {
+            ts_scale_ns,
+            video_track_num,
+            audio_track_num,
+            clusters,
+            cluster_cursor: 0,
+            buffered_video: VecDeque::new(),
+            buffered_audio: VecDeque::new(),
+        },
+    ))
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn decode_webm_cluster_into(
+    body: &[u8],
+    ts_scale_ns: u64,
+    video_track_num: Option<u64>,
+    audio_track_num: Option<u64>,
+    video_out: &mut VecDeque<EncodedVideoChunk>,
+    audio_out: &mut VecDeque<EncodedAudioChunk>,
+) -> Result<(), String> {
+    let mut cluster_ts = 0i64;
+    for sub in iter_ebml_elements(body)? {
+        match sub.id {
+            0xE7 => cluster_ts = read_ebml_uint_val(sub.body)? as i64,
+            0xA3 => {
+                let mut pos = 0usize;
+                let (trk, _) = read_ebml_vint(sub.body, &mut pos)?;
+                if pos + 3 > sub.body.len() {
+                    return Err("truncated webm simple block".to_string());
+                }
+                let rel_ts = i16::from_be_bytes([sub.body[pos], sub.body[pos + 1]]);
+                let flags = sub.body[pos + 2];
+                pos += 3;
+                let payload = &sub.body[pos..];
+                let ts_ticks = cluster_ts.saturating_add(i64::from(rel_ts));
+                let ts_us = ((i128::from(ts_ticks) * i128::from(ts_scale_ns)) / 1_000)
+                    .clamp(i128::from(i64::MIN), i128::from(i64::MAX))
+                    as i64;
+                let kind = if (flags & 0x80) != 0 {
+                    EncodedChunkKind::Key
+                } else {
+                    EncodedChunkKind::Delta
+                };
+                if Some(trk) == video_track_num {
+                    video_out.push_back(EncodedVideoChunk {
+                        kind,
+                        timestamp_us: ts_us,
+                        duration_us: None,
+                        data: MediaBytes::from(payload.to_vec()),
+                    });
+                } else if Some(trk) == audio_track_num {
+                    audio_out.push_back(EncodedAudioChunk {
+                        kind: EncodedChunkKind::Key,
+                        timestamp_us: ts_us,
+                        duration_us: None,
+                        data: MediaBytes::from(payload.to_vec()),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+impl ProgressiveMediaDemuxer {
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub fn open(
+        fetcher: Arc<dyn ByteRangeFetcher>,
+        chunk_size: usize,
+        max_cached_bytes: usize,
+    ) -> Result<Self, String> {
+        let mut stream = SeekableRangeStream::new(fetcher, chunk_size, max_cached_bytes);
+        let probe = stream.read_up_to(0, 16, true)?;
+        let container = ContainerDemuxer::detect(&probe)
+            .ok_or_else(|| "unrecognized progressive media container header".to_string())?;
+        let (mime_type, duration_us, video_config, audio_config, index) = match container {
+            ContainerKind::Mp4 => {
+                let (dur, vc, ac, idx) = parse_progressive_mp4(&mut stream)?;
+                let mime = if vc.is_some() {
+                    "video/mp4"
+                } else {
+                    "audio/mp4"
+                };
+                (mime.to_string(), dur, vc, ac, idx)
+            }
+            ContainerKind::Webm => {
+                let (dur, vc, ac, idx) = parse_progressive_webm(&mut stream)?;
+                let mime = if vc.is_some() {
+                    "video/webm"
+                } else {
+                    "audio/webm"
+                };
+                (mime.to_string(), dur, vc, ac, idx)
+            }
+            ContainerKind::Wav => {
+                let (dur, idx) = parse_progressive_wav(&mut stream)?;
+                ("audio/wav".to_string(), dur, None, None, idx)
+            }
+        };
+        Ok(Self {
+            stream,
+            container,
+            mime_type,
+            duration_us,
+            video_config,
+            audio_config,
+            index,
+        })
+    }
+
+    pub fn container(&self) -> ContainerKind {
+        self.container
+    }
+
+    pub fn mime_type(&self) -> &str {
+        &self.mime_type
+    }
+
+    pub fn duration_us(&self) -> u64 {
+        self.duration_us
+    }
+
+    pub fn video_config(&self) -> Option<&VideoDecoderConfig> {
+        self.video_config.as_ref()
+    }
+
+    pub fn audio_config(&self) -> Option<&AudioDecoderConfig> {
+        self.audio_config.as_ref()
+    }
+
+    pub fn stream(&self) -> &SeekableRangeStream {
+        &self.stream
+    }
+
+    pub fn seek_video(&mut self, target_pts_us: i64) -> Option<usize> {
+        match &mut self.index {
+            ProgressiveIndex::Mp4 {
+                video_samples,
+                video_cursor,
+                ..
+            } => {
+                if video_samples.is_empty() {
+                    return None;
+                }
+                let mut best: Option<(i64, usize)> = None;
+                let mut first_key: Option<usize> = None;
+                for (i, s) in video_samples.iter().enumerate() {
+                    if s.kind != EncodedChunkKind::Key {
+                        continue;
+                    }
+                    if first_key.is_none() {
+                        first_key = Some(i);
+                    }
+                    if s.pts_us <= target_pts_us && best.is_none_or(|(bp, _)| s.pts_us >= bp) {
+                        best = Some((s.pts_us, i));
+                    }
+                }
+                let idx = best.map(|(_, i)| i).or(first_key).unwrap_or(0);
+                *video_cursor = idx;
+                Some(idx)
+            }
+            ProgressiveIndex::Webm {
+                clusters,
+                cluster_cursor,
+                buffered_video,
+                buffered_audio,
+                ..
+            } => {
+                if clusters.is_empty() {
+                    return None;
+                }
+                let mut chosen = 0usize;
+                for (i, c) in clusters.iter().enumerate() {
+                    if c.timecode_us <= target_pts_us {
+                        chosen = i;
+                    }
+                }
+                *cluster_cursor = chosen;
+                buffered_video.clear();
+                buffered_audio.clear();
+                Some(chosen)
+            }
+            ProgressiveIndex::Wav { .. } => None,
+        }
+    }
+
+    pub fn seek_audio(&mut self, target_pts_us: i64) -> Option<usize> {
+        match &mut self.index {
+            ProgressiveIndex::Mp4 {
+                audio_samples,
+                audio_cursor,
+                ..
+            } => {
+                if audio_samples.is_empty() {
+                    return None;
+                }
+                let mut best: Option<(i64, usize)> = None;
+                for (i, s) in audio_samples.iter().enumerate() {
+                    if s.pts_us <= target_pts_us && best.is_none_or(|(bp, _)| s.pts_us >= bp) {
+                        best = Some((s.pts_us, i));
+                    }
+                }
+                let idx = best.map(|(_, i)| i).unwrap_or(0);
+                *audio_cursor = idx;
+                Some(idx)
+            }
+            ProgressiveIndex::Webm { .. } => self.seek_video(target_pts_us),
+            ProgressiveIndex::Wav {
+                format,
+                total_frames,
+                frame_cursor,
+                ..
+            } => {
+                let target_frame = if target_pts_us <= 0 {
+                    0
+                } else {
+                    (((target_pts_us as u128) * u128::from(format.rate)) / 1_000_000) as usize
+                }
+                .min(*total_frames);
+                *frame_cursor = target_frame;
+                Some(target_frame)
+            }
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub fn read_next_video_chunk(&mut self) -> Result<Option<EncodedVideoChunk>, String> {
+        match &mut self.index {
+            ProgressiveIndex::Mp4 {
+                video_samples,
+                video_cursor,
+                ..
+            } => {
+                let Some(sample) = video_samples.get(*video_cursor) else {
+                    return Ok(None);
+                };
+                let data = self
+                    .stream
+                    .read_exact_at(sample.offset, sample.size as usize, false)?;
+                *video_cursor += 1;
+                Ok(Some(EncodedVideoChunk {
+                    kind: sample.kind,
+                    timestamp_us: sample.pts_us,
+                    duration_us: Some(sample.duration_us),
+                    data: MediaBytes::from(data),
+                }))
+            }
+            ProgressiveIndex::Webm {
+                ts_scale_ns,
+                video_track_num,
+                audio_track_num,
+                clusters,
+                cluster_cursor,
+                buffered_video,
+                buffered_audio,
+            } => {
+                while buffered_video.is_empty() {
+                    let Some(cluster) = clusters.get(*cluster_cursor) else {
+                        return Ok(None);
+                    };
+                    let body =
+                        self.stream
+                            .read_exact_at(cluster.body_offset, cluster.body_len, false)?;
+                    *cluster_cursor += 1;
+                    decode_webm_cluster_into(
+                        &body,
+                        *ts_scale_ns,
+                        *video_track_num,
+                        *audio_track_num,
+                        buffered_video,
+                        buffered_audio,
+                    )?;
+                }
+                Ok(buffered_video.pop_front())
+            }
+            ProgressiveIndex::Wav { .. } => Ok(None),
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub fn read_next_audio_chunk(&mut self) -> Result<Option<EncodedAudioChunk>, String> {
+        match &mut self.index {
+            ProgressiveIndex::Mp4 {
+                audio_samples,
+                audio_cursor,
+                ..
+            } => {
+                let Some(sample) = audio_samples.get(*audio_cursor) else {
+                    return Ok(None);
+                };
+                let data = self
+                    .stream
+                    .read_exact_at(sample.offset, sample.size as usize, false)?;
+                *audio_cursor += 1;
+                Ok(Some(EncodedAudioChunk {
+                    kind: EncodedChunkKind::Key,
+                    timestamp_us: sample.pts_us,
+                    duration_us: Some(sample.duration_us),
+                    data: MediaBytes::from(data),
+                }))
+            }
+            ProgressiveIndex::Webm {
+                ts_scale_ns,
+                video_track_num,
+                audio_track_num,
+                clusters,
+                cluster_cursor,
+                buffered_video,
+                buffered_audio,
+            } => {
+                while buffered_audio.is_empty() {
+                    let Some(cluster) = clusters.get(*cluster_cursor) else {
+                        return Ok(None);
+                    };
+                    let body =
+                        self.stream
+                            .read_exact_at(cluster.body_offset, cluster.body_len, false)?;
+                    *cluster_cursor += 1;
+                    decode_webm_cluster_into(
+                        &body,
+                        *ts_scale_ns,
+                        *video_track_num,
+                        *audio_track_num,
+                        buffered_video,
+                        buffered_audio,
+                    )?;
+                }
+                Ok(buffered_audio.pop_front())
+            }
+            ProgressiveIndex::Wav { .. } => Ok(None),
+        }
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    pub fn read_next_pcm_chunk(
+        &mut self,
+        max_frames: usize,
+    ) -> Result<Option<DecodedAudioData>, String> {
+        let ProgressiveIndex::Wav {
+            format,
+            frame_bytes,
+            data_offset,
+            total_frames,
+            frame_cursor,
+        } = &mut self.index
+        else {
+            return Ok(None);
+        };
+        if *frame_cursor >= *total_frames || max_frames == 0 {
+            return Ok(None);
+        }
+        let take = max_frames.min(*total_frames - *frame_cursor);
+        let start_byte = *data_offset + (*frame_cursor as u64) * (*frame_bytes as u64);
+        let raw = self
+            .stream
+            .read_exact_at(start_byte, take * *frame_bytes, false)?;
+        let ts_us = (((*frame_cursor as i128) * 1_000_000) / i128::from(format.rate.max(1))) as i64;
+        let mut samples = Vec::with_capacity(take * format.channels);
+        for frame in raw.chunks_exact(*frame_bytes) {
+            for slot in frame.chunks_exact(format.width) {
+                samples.push((format.sample)(slot));
+            }
+        }
+        *frame_cursor += take;
+        Ok(Some(DecodedAudioData::from_interleaved(
+            ts_us,
+            format.rate,
+            format.channels as u32,
+            samples,
+        )))
+    }
+
+    // maps currently cached byte ranges onto coalesced (start_us, end_us) media time spans
+    pub fn buffered_time_ranges(&self) -> Vec<(u64, u64)> {
+        let mut ranges: Vec<(u64, u64)> = Vec::new();
+        let push_range = |ranges: &mut Vec<(u64, u64)>, s: u64, e: u64| {
+            if e <= s {
+                return;
+            }
+            if let Some(last) = ranges.last_mut()
+                && s <= last.1
+            {
+                last.1 = last.1.max(e);
+                return;
+            }
+            ranges.push((s, e));
+        };
+        match &self.index {
+            ProgressiveIndex::Mp4 {
+                video_samples,
+                audio_samples,
+                ..
+            } => {
+                let primary = if !video_samples.is_empty() {
+                    video_samples
+                } else {
+                    audio_samples
+                };
+                for s in primary {
+                    if self.stream.is_cached(s.offset, s.size as usize) {
+                        let start = s.pts_us.max(0) as u64;
+                        let end = start.saturating_add(s.duration_us.max(1));
+                        push_range(&mut ranges, start, end);
+                    }
+                }
+            }
+            ProgressiveIndex::Webm { clusters, .. } => {
+                for (i, c) in clusters.iter().enumerate() {
+                    if self.stream.is_cached(c.body_offset, c.body_len) {
+                        let start = c.timecode_us.max(0) as u64;
+                        let end = clusters
+                            .get(i + 1)
+                            .map(|next| next.timecode_us.max(0) as u64)
+                            .unwrap_or(self.duration_us)
+                            .max(start + 1);
+                        push_range(&mut ranges, start, end);
+                    }
+                }
+            }
+            ProgressiveIndex::Wav {
+                format,
+                frame_bytes,
+                data_offset,
+                total_frames,
+                ..
+            } => {
+                let data_end = *data_offset + (*total_frames as u64) * (*frame_bytes as u64);
+                for (bs, be) in self.stream.buffered_ranges() {
+                    let s = bs.max(*data_offset);
+                    let e = be.min(data_end);
+                    if e <= s {
+                        continue;
+                    }
+                    let sf = (s - *data_offset) / (*frame_bytes as u64);
+                    let ef = (e - *data_offset) / (*frame_bytes as u64);
+                    let sus =
+                        ((u128::from(sf) * 1_000_000) / u128::from(format.rate.max(1))) as u64;
+                    let eus =
+                        ((u128::from(ef) * 1_000_000) / u128::from(format.rate.max(1))) as u64;
+                    push_range(&mut ranges, sus, eus);
+                }
+            }
+        }
+        ranges
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     // a surface whose first read fails
     struct Flaky(AtomicUsize);
@@ -9197,5 +11025,528 @@ mod tests {
         assert_crafted_mp4_many_chunk_stsc_is_linear_time();
         assert_fmp4_multi_fragment_bframe_ctts_and_keyframe_seek();
         assert_mp4_fmp4_and_ebml_truncation_and_corrupt_fuzz_resilience();
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn spawn_range_http_server(
+        body: Vec<u8>,
+        etag: &'static str,
+        content_type: &'static str,
+    ) -> (
+        std::net::SocketAddr,
+        Arc<AtomicBool>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback range server");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let addr = listener.local_addr().expect("local addr");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = stop.clone();
+
+        let handle = std::thread::spawn(move || {
+            while !stop_srv.load(Ordering::Acquire) {
+                let Ok((mut sock, _)) = listener.accept() else {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    continue;
+                };
+                let _ = sock.set_nonblocking(false);
+                let _ = sock.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                let mut req_buf = Vec::new();
+                let mut tmp = [0u8; 1024];
+                while let Ok(n) = sock.read(&mut tmp) {
+                    if n == 0 {
+                        break;
+                    }
+                    req_buf.extend_from_slice(&tmp[..n]);
+                    if req_buf.windows(4).any(|w| w == b"\r\n\r\n") || req_buf.len() > 16384 {
+                        break;
+                    }
+                }
+                let text = String::from_utf8_lossy(&req_buf);
+                let mut range_hdr = None;
+                let mut if_range_hdr = None;
+                for line in text.split("\r\n").skip(1) {
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("range") {
+                            range_hdr = Some(v.trim().to_string());
+                        } else if k.trim().eq_ignore_ascii_case("if-range") {
+                            if_range_hdr = Some(v.trim().to_string());
+                        }
+                    }
+                }
+                let if_range_ok = if_range_hdr.as_deref().is_none_or(|v| v == etag);
+                if let Some(rh) = range_hdr
+                    && if_range_ok
+                {
+                    match HttpByteRange::parse_request(&rh, body.len() as u64) {
+                        Ok(Some((s, e))) => {
+                            let slice = &body[s as usize..=e as usize];
+                            let cr = HttpContentRange::Satisfied {
+                                start: s,
+                                end_inclusive: e,
+                                total: Some(body.len() as u64),
+                            }
+                            .to_header_value();
+                            let resp = format!(
+                                "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nETag: {etag}\r\nContent-Type: {content_type}\r\nContent-Range: {cr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                slice.len()
+                            );
+                            let _ = sock.write_all(resp.as_bytes());
+                            let _ = sock.write_all(slice);
+                        }
+                        _ => {
+                            let cr = HttpContentRange::Unsatisfied {
+                                total: body.len() as u64,
+                            }
+                            .to_header_value();
+                            let resp = format!(
+                                "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: {cr}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = sock.write_all(resp.as_bytes());
+                        }
+                    }
+                } else {
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nETag: {etag}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes());
+                    let _ = sock.write_all(&body);
+                }
+            }
+        });
+        (addr, stop, handle)
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_http_range_parsers_and_cache_eviction() {
+        assert_eq!(
+            MediaSource::format_byte_range(0, 1023).unwrap(),
+            "bytes=0-1023"
+        );
+        assert!(MediaSource::format_byte_range(10, 5).is_err());
+        assert_eq!(
+            MediaSource::parse_content_range("BYTES 0-511/4096").unwrap(),
+            HttpContentRange::Satisfied {
+                start: 0,
+                end_inclusive: 511,
+                total: Some(4096)
+            }
+        );
+        assert_eq!(
+            MediaSource::parse_content_range("bytes 100-199/*").unwrap(),
+            HttpContentRange::Satisfied {
+                start: 100,
+                end_inclusive: 199,
+                total: None
+            }
+        );
+        assert_eq!(
+            MediaSource::parse_content_range("bytes */2048").unwrap(),
+            HttpContentRange::Unsatisfied { total: 2048 }
+        );
+        for bad in [
+            "",
+            "items 0-1/2",
+            "bytes */*",
+            "bytes 10-5/20",
+            "bytes 0-20/20",
+            "bytes 0-5/10 extra",
+            "bytes abc-def/10",
+        ] {
+            assert!(
+                MediaSource::parse_content_range(bad).is_err(),
+                "must reject malformed Content-Range: {bad}"
+            );
+        }
+        assert_eq!(
+            HttpByteRange::parse_request("bytes=0-99", 50).unwrap(),
+            Some((0, 49))
+        );
+        assert_eq!(
+            HttpByteRange::parse_request("bytes=40-", 50).unwrap(),
+            Some((40, 49))
+        );
+        assert_eq!(
+            HttpByteRange::parse_request("bytes=-10", 50).unwrap(),
+            Some((40, 49))
+        );
+        assert_eq!(
+            HttpByteRange::parse_request("bytes=50-60", 50).unwrap(),
+            None
+        );
+        assert_eq!(HttpByteRange::parse_request("bytes=-0", 50).unwrap(), None);
+
+        // sparse buffer coalescing, pinned retention, and farthest-first eviction
+        let mut buf = ByteRangeBuffer::new(128, 300);
+        buf.set_total_length(2000);
+        buf.insert_range(0, &[1u8; 100], true).unwrap();
+        buf.insert_range(100, &[2u8; 50], false).unwrap();
+        // adjacent spans coalesce and preserve pinned=true
+        assert_eq!(buf.buffered_ranges(), vec![(0, 150)]);
+        buf.insert_range(500, &[3u8; 100], false).unwrap();
+        buf.insert_range(1200, &[4u8; 100], false).unwrap();
+        assert_eq!(buf.total_cached_bytes(), 350);
+        // evict keeping near offset 1250 -> drops non-pinned 500..600 while preserving pinned 0..150
+        buf.evict_to_budget(1250);
+        assert_eq!(buf.buffered_ranges(), vec![(0, 150), (1200, 1300)]);
+        assert_eq!(buf.read_cached(98, 4).unwrap(), vec![1, 1, 2, 2]);
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_non_faststart_mp4_http_206_progressive_seek() {
+        // build an mp4 with 8 video frames (2 keyframes at 0us and 400_000us) + large padded samples
+        // and move moov to the tail after mdat so opening MUST skip over mdat via HTTP 206
+        let mut mux = MediaSource::mp4_muxer();
+        let mut vcfg = VideoDecoderConfig::new("avc1.42e01e");
+        vcfg.coded_width = Some(160);
+        vcfg.coded_height = Some(90);
+        vcfg.description = Some(MediaBytes::from(vec![
+            1, 0x42, 0xe0, 0x1e, 0xff, 0xe1, 0, 4, 0x67, 0x42, 0xe0, 0x1e, 1, 0, 2, 0x68, 0xce,
+        ]));
+        let mut acfg = AudioDecoderConfig::new("mp4a.40.2", 48_000, 2);
+        acfg.description = Some(MediaBytes::from(vec![0x11, 0x90]));
+
+        for i in 0..8usize {
+            let mut frame = vec![0u8; 2048];
+            frame[0..4].copy_from_slice(&(2044u32).to_be_bytes());
+            frame[4] = if i % 4 == 0 { 0x65 } else { 0x41 };
+            frame[5] = i as u8;
+            mux.write_video_packet(&EncodedVideoPacket {
+                chunk: EncodedVideoChunk {
+                    kind: if i % 4 == 0 {
+                        EncodedChunkKind::Key
+                    } else {
+                        EncodedChunkKind::Delta
+                    },
+                    timestamp_us: (i as i64) * 100_000,
+                    duration_us: Some(100_000),
+                    data: MediaBytes::from(frame),
+                },
+                decoder_config: (i == 0).then(|| vcfg.clone()),
+            })
+            .unwrap();
+            mux.write_audio_packet(&EncodedAudioPacket {
+                chunk: EncodedAudioChunk {
+                    kind: EncodedChunkKind::Key,
+                    timestamp_us: (i as i64) * 100_000,
+                    duration_us: Some(100_000),
+                    data: MediaBytes::from(vec![0xA0 + i as u8; 512]),
+                },
+                decoder_config: (i == 0).then(|| acfg.clone()),
+            })
+            .unwrap();
+        }
+        let faststart_mp4 = mux.finish().expect("finish mp4");
+        // reorder [ftyp, moov, mdat] -> [ftyp, mdat, moov] and shift stco chunk offsets accordingly
+        let top = iter_mp4_boxes(&faststart_mp4).unwrap();
+        let ftyp_slice = &faststart_mp4[top[0].offset..top[1].offset];
+        let moov_slice = &faststart_mp4[top[1].offset..top[2].offset];
+        let mdat_slice = &faststart_mp4[top[2].offset..];
+        let shift = -(moov_slice.len() as i64);
+        let mut shifted_moov = moov_slice.to_vec();
+        // patch stco chunk offsets in shifted_moov so they point to mdat at ftyp.len()
+        let mut scan = 0usize;
+        while scan + 12 <= shifted_moov.len() {
+            if &shifted_moov[scan + 4..scan + 8] == b"stco" {
+                let count = read_be_u32(&shifted_moov, scan + 12).unwrap() as usize;
+                for k in 0..count {
+                    let at = scan + 16 + k * 4;
+                    let old_off = read_be_u32(&shifted_moov, at).unwrap() as i64;
+                    let new_off = (old_off + shift) as u32;
+                    shifted_moov[at..at + 4].copy_from_slice(&new_off.to_be_bytes());
+                }
+            }
+            scan += 1;
+        }
+        let mut tail_moov_mp4 = Vec::with_capacity(faststart_mp4.len());
+        tail_moov_mp4.extend_from_slice(ftyp_slice);
+        tail_moov_mp4.extend_from_slice(mdat_slice);
+        tail_moov_mp4.extend_from_slice(&shifted_moov);
+
+        // verify baseline full-file demux accepts the tail-moov mp4
+        let baseline = ContainerDemuxer::demux(&tail_moov_mp4).expect("baseline tail-moov demux");
+        assert_eq!(baseline.video_chunks.len(), 8);
+        assert_eq!(baseline.audio_chunks.len(), 8);
+
+        let (addr, stop, srv) =
+            spawn_range_http_server(tail_moov_mp4.clone(), "\"mp4-v1\"", "video/mp4");
+        let fetcher = Arc::new(TcpHttpRangeFetcher::new(addr, "127.0.0.1", "/clip.mp4"));
+        let mut prog = MediaSource::open_range_demuxer(fetcher, 512).expect("open 206 mp4");
+        assert_eq!(prog.container(), ContainerKind::Mp4);
+        assert_eq!(
+            prog.stream().total_length(),
+            Some(tail_moov_mp4.len() as u64)
+        );
+        assert!(prog.stream().accept_ranges());
+        assert_eq!(prog.stream().etag(), Some("\"mp4-v1\""));
+        // opening tail-moov mp4 skipped mdat completely: fetched far less than half the file
+        let open_bytes = prog.stream().bytes_fetched();
+        assert!(
+            open_bytes < (tail_moov_mp4.len() as u64) / 2,
+            "open should skip mdat: fetched {open_bytes} of {}",
+            tail_moov_mp4.len()
+        );
+
+        // seek directly to 550ms -> snaps to keyframe 4 (400ms) and fetches only that late window
+        assert_eq!(prog.seek_video(550_000), Some(4));
+        let v4 = prog.read_next_video_chunk().unwrap().expect("v4");
+        assert_eq!(v4.kind, EncodedChunkKind::Key);
+        assert_eq!(v4.timestamp_us, 400_000);
+        assert_eq!(v4.data, baseline.video_chunks[4].data);
+        let v5 = prog.read_next_video_chunk().unwrap().expect("v5");
+        assert_eq!(v5.timestamp_us, 500_000);
+        assert_eq!(v5.data, baseline.video_chunks[5].data);
+
+        assert_eq!(prog.seek_audio(620_000), Some(6));
+        let a6 = prog.read_next_audio_chunk().unwrap().expect("a6");
+        assert_eq!(a6.timestamp_us, 600_000);
+        assert_eq!(a6.data, baseline.audio_chunks[6].data);
+
+        // buffered_time_ranges reports the fetched 400ms..600ms video span without 0..400ms
+        let buffered = prog.buffered_time_ranges();
+        assert!(
+            buffered.iter().any(|&(s, e)| s <= 400_000 && e >= 600_000),
+            "expected 400..600ms buffered, got {buffered:?}"
+        );
+        assert!(
+            prog.stream().bytes_fetched() < tail_moov_mp4.len() as u64,
+            "sparse seek must not download entire file"
+        );
+
+        stop.store(true, Ordering::Release);
+        let _ = srv.join();
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_webm_and_wav_http_206_progressive_seek() {
+        // 1. multi-cluster webm over real HTTP 206 (40s spacing creates 3 clusters)
+        let mut webm = MediaSource::webm_muxer();
+        let mut vcfg = VideoDecoderConfig::new("vp09.00.10.08");
+        vcfg.coded_width = Some(320);
+        vcfg.coded_height = Some(180);
+        let acfg = AudioDecoderConfig::new("opus", 48_000, 2);
+        for c in 0..3usize {
+            let ts = (c as i64) * 40_000_000;
+            webm.write_video_packet(&EncodedVideoPacket {
+                chunk: EncodedVideoChunk {
+                    kind: EncodedChunkKind::Key,
+                    timestamp_us: ts,
+                    duration_us: Some(33_333),
+                    data: MediaBytes::from(vec![0x50 + c as u8; 1536]),
+                },
+                decoder_config: (c == 0).then(|| vcfg.clone()),
+            })
+            .unwrap();
+            webm.write_audio_packet(&EncodedAudioPacket {
+                chunk: EncodedAudioChunk {
+                    kind: EncodedChunkKind::Key,
+                    timestamp_us: ts + 10_000,
+                    duration_us: Some(20_000),
+                    data: MediaBytes::from(vec![0xC0 + c as u8; 256]),
+                },
+                decoder_config: (c == 0).then(|| acfg.clone()),
+            })
+            .unwrap();
+        }
+        let webm_bytes = webm.finish().expect("finish webm");
+        let (addr, stop, srv) =
+            spawn_range_http_server(webm_bytes.clone(), "\"webm-v1\"", "video/webm");
+        let fetcher = Arc::new(TcpHttpRangeFetcher::new(addr, "127.0.0.1", "/stream.webm"));
+        let mut prog = MediaSource::open_range_demuxer(fetcher, 256).expect("open 206 webm");
+        assert_eq!(prog.container(), ContainerKind::Webm);
+        assert!(prog.video_config().is_some());
+        assert!(prog.audio_config().is_some());
+        let after_open = prog.stream().bytes_fetched();
+        assert!(
+            after_open < webm_bytes.len() as u64,
+            "webm open must skip cluster payloads ({after_open} vs {})",
+            webm_bytes.len()
+        );
+        // seek straight to cluster 2 (80_000_000 us)
+        assert_eq!(prog.seek_video(80_050_000), Some(2));
+        let v2 = prog.read_next_video_chunk().unwrap().expect("webm v2");
+        assert_eq!(v2.timestamp_us, 80_000_000);
+        assert_eq!(&v2.data[..4], &[0x52, 0x52, 0x52, 0x52]);
+        let a2 = prog.read_next_audio_chunk().unwrap().expect("webm a2");
+        assert_eq!(a2.timestamp_us, 80_010_000);
+        assert_eq!(&a2.data[..4], &[0xC2, 0xC2, 0xC2, 0xC2]);
+        stop.store(true, Ordering::Release);
+        let _ = srv.join();
+
+        // 2. seekable wav over real HTTP 206
+        let mut wav = MediaSource::wav_muxer(8_000, 1, false).expect("wav");
+        let pcm: Vec<f32> = (0..8_000)
+            .map(|i| if i >= 4_000 { 0.5 } else { -0.5 })
+            .collect();
+        wav.write_interleaved_f32(&pcm).unwrap();
+        let wav_bytes = wav.finish().expect("finish wav");
+        let (waddr, wstop, wsrv) =
+            spawn_range_http_server(wav_bytes.clone(), "\"wav-v1\"", "audio/wav");
+        let wfetch = Arc::new(TcpHttpRangeFetcher::new(waddr, "127.0.0.1", "/tone.wav"));
+        let mut wprog = MediaSource::open_range_demuxer(wfetch, 256).expect("open 206 wav");
+        assert_eq!(wprog.container(), ContainerKind::Wav);
+        assert_eq!(wprog.duration_us(), 1_000_000);
+        assert!(wprog.stream().bytes_fetched() < 1024);
+        assert_eq!(wprog.seek_audio(500_000), Some(4_000));
+        let chunk = wprog.read_next_pcm_chunk(128).unwrap().expect("wav chunk");
+        assert_eq!(chunk.timestamp_us, 500_000);
+        assert_eq!(chunk.number_of_frames, 128);
+        assert!((chunk.samples[0] - 0.5).abs() < 0.01);
+        assert!(
+            wprog
+                .buffered_time_ranges()
+                .iter()
+                .any(|&(s, e)| s <= 500_000 && e >= 516_000)
+        );
+        wstop.store(true, Ordering::Release);
+        let _ = wsrv.join();
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_http_206_protocol_edge_cases() {
+        struct MockRangeServer {
+            mode: Mutex<u8>,
+            body_v1: Vec<u8>,
+            body_v2: Vec<u8>,
+        }
+        impl ByteRangeFetcher for MockRangeServer {
+            fn fetch_range(&self, req: &HttpRangeRequest) -> Result<HttpRangeResponse, String> {
+                let mode = *self.mode.lock().unwrap();
+                match mode {
+                    // mode 0: 200 OK fallback (server ignores Range)
+                    0 => Ok(HttpRangeResponse {
+                        status: 200,
+                        content_range: None,
+                        content_length: Some(self.body_v1.len() as u64),
+                        accept_ranges: false,
+                        etag: Some("\"v1\"".into()),
+                        content_type: Some("application/octet-stream".into()),
+                        body: self.body_v1.clone(),
+                    }),
+                    // mode 1: 206 with ETag v1
+                    1 => {
+                        let HttpByteRange::Closed {
+                            start,
+                            end_inclusive,
+                        } = req.range
+                        else {
+                            return Err("expected closed range".into());
+                        };
+                        if start >= self.body_v1.len() as u64 {
+                            return Ok(HttpRangeResponse {
+                                status: 416,
+                                content_range: Some(HttpContentRange::Unsatisfied {
+                                    total: self.body_v1.len() as u64,
+                                }),
+                                content_length: Some(0),
+                                accept_ranges: true,
+                                etag: Some("\"v1\"".into()),
+                                content_type: None,
+                                body: Vec::new(),
+                            });
+                        }
+                        let end = end_inclusive.min(self.body_v1.len() as u64 - 1);
+                        Ok(HttpRangeResponse {
+                            status: 206,
+                            content_range: Some(HttpContentRange::Satisfied {
+                                start,
+                                end_inclusive: end,
+                                total: Some(self.body_v1.len() as u64),
+                            }),
+                            content_length: Some(end - start + 1),
+                            accept_ranges: true,
+                            etag: Some("\"v1\"".into()),
+                            content_type: None,
+                            body: self.body_v1[start as usize..=end as usize].to_vec(),
+                        })
+                    }
+                    // mode 2: resource mutated -> If-Range mismatch triggers 200 OK with v2
+                    2 => Ok(HttpRangeResponse {
+                        status: 200,
+                        content_range: None,
+                        content_length: Some(self.body_v2.len() as u64),
+                        accept_ranges: true,
+                        etag: Some("\"v2\"".into()),
+                        content_type: None,
+                        body: self.body_v2.clone(),
+                    }),
+                    // mode 3: misbehaving 206 (body truncated relative to Content-Range)
+                    _ => Ok(HttpRangeResponse {
+                        status: 206,
+                        content_range: Some(HttpContentRange::Satisfied {
+                            start: 0,
+                            end_inclusive: 63,
+                            total: Some(128),
+                        }),
+                        content_length: Some(64),
+                        accept_ranges: true,
+                        etag: None,
+                        content_type: None,
+                        body: vec![0u8; 10],
+                    }),
+                }
+            }
+        }
+
+        let srv = Arc::new(MockRangeServer {
+            mode: Mutex::new(0),
+            body_v1: (0u8..=255).collect(),
+            body_v2: (0u8..=255).rev().collect(),
+        });
+
+        // 200 OK fallback caches full entity; subsequent reads cost 0 extra fetches
+        let mut s200 = SeekableRangeStream::new(srv.clone(), 64, 1024);
+        assert_eq!(
+            s200.read_exact_at(10, 4, false).unwrap(),
+            vec![10, 11, 12, 13]
+        );
+        assert!(!s200.accept_ranges());
+        assert_eq!(s200.fetch_count(), 1);
+        assert_eq!(
+            s200.read_exact_at(200, 4, false).unwrap(),
+            vec![200, 201, 202, 203]
+        );
+        assert_eq!(s200.fetch_count(), 1);
+
+        // 206 followed by 416 out-of-range and If-Range ETag revalidation to v2
+        *srv.mode.lock().unwrap() = 1;
+        let mut s206 = SeekableRangeStream::new(srv.clone(), 64, 1024);
+        assert_eq!(s206.read_exact_at(0, 4, false).unwrap(), vec![0, 1, 2, 3]);
+        assert_eq!(s206.etag(), Some("\"v1\""));
+        assert!(s206.read_exact_at(300, 4, false).is_err());
+        // resource changes on server -> next uncached range triggers If-Range mismatch -> 200 v2
+        *srv.mode.lock().unwrap() = 2;
+        assert_eq!(
+            s206.read_exact_at(128, 4, false).unwrap(),
+            vec![127, 126, 125, 124]
+        );
+        assert_eq!(s206.etag(), Some("\"v2\""));
+        assert_eq!(s206.revalidations(), 1);
+        // previously cached offset 0 was invalidated and now serves v2
+        assert_eq!(
+            s206.read_exact_at(0, 4, false).unwrap(),
+            vec![255, 254, 253, 252]
+        );
+
+        // misbehaving 206 response with mismatched body length is rejected cleanly
+        *srv.mode.lock().unwrap() = 3;
+        let mut sbad = SeekableRangeStream::new(srv, 64, 1024);
+        assert!(
+            sbad.read_exact_at(0, 16, false)
+                .unwrap_err()
+                .contains("Content-Range")
+        );
+    }
+
+    #[test]
+    fn http_206_partial_content_progressive_range_demux_and_seeking() {
+        assert_http_range_parsers_and_cache_eviction();
+        assert_non_faststart_mp4_http_206_progressive_seek();
+        assert_webm_and_wav_http_206_progressive_seek();
+        assert_http_206_protocol_edge_cases();
     }
 }

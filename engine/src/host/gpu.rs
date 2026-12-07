@@ -758,7 +758,7 @@ pub struct GpuDepthStencilState {
     pub depth_compare: GpuCompareFunction,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GpuDepthStencilExState {
     pub format: GpuTextureFormat,
     pub depth_write_enabled: bool,
@@ -767,6 +767,9 @@ pub struct GpuDepthStencilExState {
     pub stencil_back: GpuStencilFaceState,
     pub stencil_read_mask: u32,
     pub stencil_write_mask: u32,
+    pub depth_bias: i32,
+    pub depth_bias_slope_scale: f32,
+    pub depth_bias_clamp: f32,
 }
 
 impl GpuDepthStencilExState {
@@ -785,6 +788,9 @@ impl GpuDepthStencilExState {
             stencil_back: face,
             stencil_read_mask: 0xff,
             stencil_write_mask: 0xff,
+            depth_bias: 0,
+            depth_bias_slope_scale: 0.0,
+            depth_bias_clamp: 0.0,
         }
     }
 }
@@ -1934,7 +1940,7 @@ pub struct GpuRenderPipelineDescriptor {
     pub sample_count: u32,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct GpuRenderPipelineExDescriptor {
     pub label: Option<String>,
     pub module: GpuShaderModule,
@@ -2713,6 +2719,7 @@ mod wgsl {
         Texture2dF32,
         Texture3dF32,
         StorageTexture2dRgba8Write,
+        StorageTexture3dRgba8Write,
         Sampler,
     }
 
@@ -3728,6 +3735,24 @@ mod wgsl {
                         ));
                     }
                     BindingKind::StorageTexture2dRgba8Write
+                }
+                "texture_storage_3d" => {
+                    self.expect(&Token::LAngle)?;
+                    let fmt = self.expect_ident()?;
+                    self.expect(&Token::Comma)?;
+                    let access = self.expect_ident()?;
+                    self.expect(&Token::RAngle)?;
+                    if fmt != "rgba8unorm" || access != "write" {
+                        return Err(format!(
+                            "wgsl texture_storage_3d<{fmt}, {access}> unsupported (expected rgba8unorm, write)"
+                        ));
+                    }
+                    if b >= MAX_UAV_SLOTS {
+                        return Err(format!(
+                            "wgsl storage texture binding {b} exceeds limit {MAX_UAV_SLOTS}"
+                        ));
+                    }
+                    BindingKind::StorageTexture3dRgba8Write
                 }
                 "sampler" => {
                     if b >= MAX_SAMPLER_SLOTS {
@@ -4958,6 +4983,19 @@ mod wgsl {
                         decl.binding
                     );
                 }
+                BindingKind::StorageTexture3dRgba8Write => {
+                    if decl.binding >= MAX_UAV_SLOTS {
+                        return Err(format!(
+                            "storage texture binding {} exceeds d3d11 uav slot limit {MAX_UAV_SLOTS}",
+                            decl.binding
+                        ));
+                    }
+                    let _ = writeln!(
+                        out,
+                        "RWTexture3D<unorm float4> {ident} : register(u{});",
+                        decl.binding
+                    );
+                }
                 BindingKind::Sampler => {
                     if decl.binding >= MAX_SAMPLER_SLOTS {
                         return Err(format!(
@@ -5040,7 +5078,7 @@ mod wgsl {
                         decl.name, decl.name, decl.name
                     );
                 }
-                BindingKind::Texture3dF32 => {
+                BindingKind::Texture3dF32 | BindingKind::StorageTexture3dRgba8Write => {
                     let _ = writeln!(
                         out,
                         "    uint3 _dim_{}; {ident}.GetDimensions(_dim_{}.x, _dim_{}.y, _dim_{}.z);",
@@ -5190,15 +5228,20 @@ mod wgsl {
                 | BindingKind::Texture2dF32
                 | BindingKind::Texture3dF32
                 | BindingKind::StorageTexture2dRgba8Write
+                | BindingKind::StorageTexture3dRgba8Write
                 | BindingKind::Sampler => None,
             })
     }
 
     #[cfg(target_os = "windows")]
     fn is_texture_3d(bindings: &[BindingDecl], name: &str) -> bool {
-        bindings
-            .iter()
-            .any(|d| d.name == name && matches!(d.kind, BindingKind::Texture3dF32))
+        bindings.iter().any(|d| {
+            d.name == name
+                && matches!(
+                    d.kind,
+                    BindingKind::Texture3dF32 | BindingKind::StorageTexture3dRgba8Write
+                )
+        })
     }
 
     #[cfg(target_os = "windows")]
@@ -5770,10 +5813,17 @@ mod wgsl {
                 let c = emit_expr(&store.coords, bindings, workgroup_vars)?;
                 let val = emit_expr(&store.value, bindings, workgroup_vars)?;
                 let ident = hlsl_ident(&store.texture);
-                let _ = writeln!(
-                    out,
-                    "{pad}{ident}[uint2((uint)(({c}).x), (uint)(({c}).y))] = ({val});"
-                );
+                if is_texture_3d(bindings, &store.texture) {
+                    let _ = writeln!(
+                        out,
+                        "{pad}{ident}[uint3((uint)(({c}).x), (uint)(({c}).y), (uint)(({c}).z))] = ({val});"
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "{pad}{ident}[uint2((uint)(({c}).x), (uint)(({c}).y))] = ({val});"
+                    );
+                }
             }
             Stmt::Atomic(astmt) => {
                 emit_atomic_stmt(astmt, bindings, workgroup_vars, locals, out, indent)?;
@@ -6475,7 +6525,7 @@ mod wgsl {
                 Ok(())
             }
             Stmt::TextureStore(store) => {
-                let coords = eval_expr(
+                let coords_val = eval_expr(
                     &store.coords,
                     kernel,
                     &inv.ids,
@@ -6484,8 +6534,7 @@ mod wgsl {
                     samplers,
                     wg_mem,
                     &inv.locals,
-                )?
-                .as_uvec2()?;
+                )?;
                 let rgba = eval_expr(
                     &store.value,
                     kernel,
@@ -6503,19 +6552,32 @@ mod wgsl {
                 if !tex.writable {
                     return Err(format!("wgsl texture '{}' is not writable", store.texture));
                 }
-                if coords[0] < tex.width
-                    && coords[1] < tex.height
-                    && let Some(level0) = tex.subresources.first_mut()
-                {
-                    let at = ((coords[1] as usize) * (tex.width as usize) + coords[0] as usize) * 4;
-                    if at + 4 <= level0.len() {
-                        let q = |c: f32| (c.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-                        level0[at..at + 4].copy_from_slice(&[
-                            q(rgba[0]),
-                            q(rgba[1]),
-                            q(rgba[2]),
-                            q(rgba[3]),
-                        ]);
+                let q = |c: f32| (c.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                let px = [q(rgba[0]), q(rgba[1]), q(rgba[2]), q(rgba[3])];
+                if tex.view_dimension == super::GpuTextureViewDimension::D3 {
+                    let coords = coords_val.as_uvec3()?;
+                    if coords[0] < tex.width
+                        && coords[1] < tex.height
+                        && coords[2] < tex.depth
+                        && let Some(slice) = tex.subresources.get_mut(coords[2] as usize)
+                    {
+                        let at =
+                            ((coords[1] as usize) * (tex.width as usize) + coords[0] as usize) * 4;
+                        if at + 4 <= slice.len() {
+                            slice[at..at + 4].copy_from_slice(&px);
+                        }
+                    }
+                } else {
+                    let coords = coords_val.as_uvec2()?;
+                    if coords[0] < tex.width
+                        && coords[1] < tex.height
+                        && let Some(level0) = tex.subresources.first_mut()
+                    {
+                        let at =
+                            ((coords[1] as usize) * (tex.width as usize) + coords[0] as usize) * 4;
+                        if at + 4 <= level0.len() {
+                            level0[at..at + 4].copy_from_slice(&px);
+                        }
                     }
                 }
                 Ok(())
@@ -7797,6 +7859,53 @@ mod software {
         true
     }
 
+    // matches d3d11/webgpu depth bias formula for both unorm24 and float32 depth formats
+    fn compute_triangle_depth_bias(
+        state: Option<GpuDepthStencilExState>,
+        p0: [f32; 3],
+        p1: [f32; 3],
+        p2: [f32; 3],
+        inv_area: f32,
+    ) -> f32 {
+        let Some(ds) = state else {
+            return 0.0;
+        };
+        if ds.depth_bias == 0 && ds.depth_bias_slope_scale == 0.0 {
+            return 0.0;
+        }
+        let dw0_dx = (p2[1] - p1[1]) * inv_area;
+        let dw1_dx = (p0[1] - p2[1]) * inv_area;
+        let dw2_dx = (p1[1] - p0[1]) * inv_area;
+        let dw0_dy = -(p2[0] - p1[0]) * inv_area;
+        let dw1_dy = -(p0[0] - p2[0]) * inv_area;
+        let dw2_dy = -(p1[0] - p0[0]) * inv_area;
+        let dz_dx = dw0_dx * p0[2] + dw1_dx * p1[2] + dw2_dx * p2[2];
+        let dz_dy = dw0_dy * p0[2] + dw1_dy * p1[2] + dw2_dy * p2[2];
+        let max_slope = dz_dx.abs().max(dz_dy.abs());
+        let unit = match ds.format {
+            GpuTextureFormat::Depth32Float => {
+                let max_z = p0[2].abs().max(p1[2].abs()).max(p2[2].abs());
+                let exp = if max_z == 0.0 {
+                    -126
+                } else {
+                    ((max_z.to_bits() >> 23) & 0xff) as i32 - 127
+                };
+                2.0_f32.powi(exp - 23)
+            }
+            GpuTextureFormat::Depth24Plus | GpuTextureFormat::Depth24PlusStencil8 => {
+                1.0 / 16_777_215.0_f32
+            }
+            _ => 0.0,
+        };
+        let mut bias = (ds.depth_bias as f32) * unit + ds.depth_bias_slope_scale * max_slope;
+        if ds.depth_bias_clamp > 0.0 {
+            bias = bias.min(ds.depth_bias_clamp);
+        } else if ds.depth_bias_clamp < 0.0 {
+            bias = bias.max(ds.depth_bias_clamp);
+        }
+        bias
+    }
+
     fn write_texel_sample(
         tex: &mut SwTexture,
         x: u32,
@@ -8915,9 +9024,10 @@ mod software {
                         if !tex.usage.contains(GpuTextureUsage::STORAGE_BINDING)
                             || tex.sample_count != 1
                             || tex.format != GpuTextureFormat::Rgba8Unorm
+                            || tex.view_dimension != GpuTextureViewDimension::D2
                         {
                             return Err(
-                                "compute storage texture requires non-MSAA Rgba8Unorm texture with STORAGE_BINDING"
+                                "compute texture_storage_2d requires non-MSAA 2D Rgba8Unorm texture with STORAGE_BINDING"
                                     .to_string(),
                             );
                         }
@@ -8928,10 +9038,50 @@ mod software {
                             height: tex.height,
                             depth: 1,
                             mip_level_count: 1,
-                            view_dimension: tex.view_dimension,
+                            view_dimension: GpuTextureViewDimension::D2,
                             format: tex.format,
                             writable: true,
                             subresources: vec![tex.level0().to_vec()],
+                        });
+                    }
+                    wgsl::BindingKind::StorageTexture3dRgba8Write => {
+                        let GpuBindingResource::StorageTexture(tex_handle) = entry.resource else {
+                            return Err(
+                                "compute texture_storage_3d binding expects StorageTexture resource"
+                                    .to_string(),
+                            );
+                        };
+                        let tex = self.textures.get(&tex_handle.id()).ok_or_else(|| {
+                            format!("unknown bound storage texture {}", tex_handle.id())
+                        })?;
+                        if !tex.usage.contains(GpuTextureUsage::STORAGE_BINDING)
+                            || tex.sample_count != 1
+                            || tex.format != GpuTextureFormat::Rgba8Unorm
+                            || tex.view_dimension != GpuTextureViewDimension::D3
+                        {
+                            return Err(
+                                "compute texture_storage_3d requires non-MSAA 3D Rgba8Unorm texture with STORAGE_BINDING"
+                                    .to_string(),
+                            );
+                        }
+                        let mut slices = Vec::with_capacity(tex.array_layers as usize);
+                        for z in 0..tex.array_layers {
+                            let s = tex
+                                .slice_bytes(0, z)
+                                .ok_or_else(|| "missing 3d storage texture slice".to_string())?;
+                            slices.push(s.to_vec());
+                        }
+                        owned_textures.push(OwnedComputeTex {
+                            name: decl.name.clone(),
+                            tex_id: tex_handle.id(),
+                            width: tex.width,
+                            height: tex.height,
+                            depth: tex.array_layers,
+                            mip_level_count: 1,
+                            view_dimension: GpuTextureViewDimension::D3,
+                            format: tex.format,
+                            writable: true,
+                            subresources: slices,
                         });
                     }
                     wgsl::BindingKind::Sampler => {
@@ -9054,9 +9204,16 @@ mod software {
             for owned in owned_textures {
                 if owned.writable
                     && let Some(tex) = self.textures.get_mut(&owned.tex_id)
-                    && let Some(level0) = owned.subresources.first()
                 {
-                    tex.level0_mut().copy_from_slice(level0);
+                    if owned.view_dimension == GpuTextureViewDimension::D3 {
+                        for (z, slice) in owned.subresources.iter().enumerate() {
+                            if let Some(dst) = tex.slice_bytes_mut(0, z as u32) {
+                                dst.copy_from_slice(slice);
+                            }
+                        }
+                    } else if let Some(level0) = owned.subresources.first() {
+                        tex.level0_mut().copy_from_slice(level0);
+                    }
                 }
             }
             Ok(())
@@ -10461,6 +10618,7 @@ mod software {
                     // d3d11 default FrontCounterClockwise=false treats screen-space cw (area < 0) as front
                     let is_front_facing = area < 0.0;
                     let inv = 1.0 / area;
+                    let tri_bias = compute_triangle_depth_bias(pipe.depth_stencil, p0, p1, p2, inv);
                     // d3d11 top-left fill rule prevents double-rasterizing shared triangle edges
                     let is_top_left = |a: [f32; 3], b: [f32; 3]| -> bool {
                         b[1] < a[1] || (b[1] == a[1] && b[0] > a[0])
@@ -10497,10 +10655,11 @@ mod software {
                                 let in1 = w1 > 0.0 || (w1 == 0.0 && tl1);
                                 let in2 = w2 > 0.0 || (w2 == 0.0 && tl2);
                                 if in0 && in1 && in2 {
-                                    let z = w0 * p0[2] + w1 * p1[2] + w2 * p2[2];
-                                    if !(0.0..=1.0).contains(&z) {
+                                    let raw_z = w0 * p0[2] + w1 * p1[2] + w2 * p2[2];
+                                    if !(0.0..=1.0).contains(&raw_z) {
                                         continue;
                                     }
+                                    let z = (raw_z + tri_bias).clamp(0.0, 1.0);
                                     if !test_and_write_depth_stencil_sample(
                                         depth_tex.as_deref_mut(),
                                         pipe.depth_stencil,
@@ -10823,10 +10982,10 @@ mod d3d11 {
         D3D11_STENCIL_OP_DECR_SAT, D3D11_STENCIL_OP_INCR, D3D11_STENCIL_OP_INCR_SAT,
         D3D11_STENCIL_OP_INVERT, D3D11_STENCIL_OP_KEEP, D3D11_STENCIL_OP_REPLACE,
         D3D11_STENCIL_OP_ZERO, D3D11_TEX2D_ARRAY_SRV, D3D11_TEX2D_SRV, D3D11_TEX2D_UAV,
-        D3D11_TEX2DMS_DSV, D3D11_TEX2DMS_RTV, D3D11_TEX3D_SRV, D3D11_TEXCUBE_SRV,
+        D3D11_TEX2DMS_DSV, D3D11_TEX2DMS_RTV, D3D11_TEX3D_SRV, D3D11_TEX3D_UAV, D3D11_TEXCUBE_SRV,
         D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE_ADDRESS_MIRROR, D3D11_TEXTURE_ADDRESS_MODE,
         D3D11_TEXTURE_ADDRESS_WRAP, D3D11_TEXTURE2D_DESC, D3D11_TEXTURE3D_DESC,
-        D3D11_UAV_DIMENSION_BUFFER, D3D11_UAV_DIMENSION_TEXTURE2D,
+        D3D11_UAV_DIMENSION_BUFFER, D3D11_UAV_DIMENSION_TEXTURE2D, D3D11_UAV_DIMENSION_TEXTURE3D,
         D3D11_UNORDERED_ACCESS_VIEW_DESC, D3D11_UNORDERED_ACCESS_VIEW_DESC_0, D3D11_USAGE_DEFAULT,
         D3D11_USAGE_STAGING, D3D11_VIEWPORT, ID3D11Asynchronous, ID3D11BlendState, ID3D11Buffer,
         ID3D11ComputeShader, ID3D11DepthStencilState, ID3D11DepthStencilView, ID3D11Device,
@@ -11172,6 +11331,7 @@ mod d3d11 {
         layout: Option<ID3D11InputLayout>,
         vertex_stride: u32,
         blend: ID3D11BlendState,
+        rasterizer: Option<ID3D11RasterizerState>,
         target_formats: Vec<GpuTextureFormat>,
         depth_stencil: Option<ID3D11DepthStencilState>,
         depth_format: Option<GpuTextureFormat>,
@@ -11296,6 +11456,38 @@ mod d3d11 {
             unsafe { self.device.CreateBlendState(&desc, Some(&mut blend)) }
                 .map_err(|e| format!("CreateBlendState failed: {e}"))?;
             blend.ok_or_else(|| "CreateBlendState returned none".to_string())
+        }
+
+        fn make_rasterizer(
+            &self,
+            sample_count: u32,
+            ds: Option<GpuDepthStencilExState>,
+        ) -> Result<Option<ID3D11RasterizerState>, String> {
+            let Some(ds) = ds else {
+                return Ok(None);
+            };
+            if ds.depth_bias == 0 && ds.depth_bias_slope_scale == 0.0 && ds.depth_bias_clamp == 0.0
+            {
+                return Ok(None);
+            }
+            let rs_desc = D3D11_RASTERIZER_DESC {
+                FillMode: D3D11_FILL_SOLID,
+                CullMode: D3D11_CULL_NONE,
+                DepthBias: ds.depth_bias,
+                DepthBiasClamp: ds.depth_bias_clamp,
+                SlopeScaledDepthBias: ds.depth_bias_slope_scale,
+                DepthClipEnable: true.into(),
+                ScissorEnable: true.into(),
+                MultisampleEnable: (sample_count > 1).into(),
+                ..Default::default()
+            };
+            let mut rs = None;
+            // safety: creates solid no-cull scissor-enabled rasterizer with configured depth bias
+            unsafe { self.device.CreateRasterizerState(&rs_desc, Some(&mut rs)) }
+                .map_err(|e| format!("CreateRasterizerState depth bias failed: {e}"))?;
+            Ok(Some(rs.ok_or_else(|| {
+                "CreateRasterizerState returned none".to_string()
+            })?))
         }
 
         fn make_depth_stencil(
@@ -11898,6 +12090,9 @@ mod d3d11 {
                 if desc.usage.contains(GpuTextureUsage::TEXTURE_BINDING) {
                     bind_flags |= D3D11_BIND_SHADER_RESOURCE.0 as u32;
                 }
+                if desc.usage.contains(GpuTextureUsage::STORAGE_BINDING) {
+                    bind_flags |= D3D11_BIND_UNORDERED_ACCESS.0 as u32;
+                }
                 if bind_flags == 0 {
                     bind_flags = D3D11_BIND_SHADER_RESOURCE.0 as u32;
                 }
@@ -11945,6 +12140,32 @@ mod d3d11 {
                 } else {
                     None
                 };
+                let uav = if desc.usage.contains(GpuTextureUsage::STORAGE_BINDING) {
+                    let uav_desc = D3D11_UNORDERED_ACCESS_VIEW_DESC {
+                        Format: fmt,
+                        ViewDimension: D3D11_UAV_DIMENSION_TEXTURE3D,
+                        Anonymous: D3D11_UNORDERED_ACCESS_VIEW_DESC_0 {
+                            Texture3D: D3D11_TEX3D_UAV {
+                                MipSlice: 0,
+                                FirstWSlice: 0,
+                                WSize: desc.depth_or_array_layers,
+                            },
+                        },
+                    };
+                    let mut uav_out = None;
+                    // safety: 3d texture created with unordered_access bind flag
+                    unsafe {
+                        self.device.CreateUnorderedAccessView(
+                            &resource,
+                            Some(&uav_desc),
+                            Some(&mut uav_out),
+                        )
+                    }
+                    .map_err(|e| format!("d3d11 CreateUnorderedAccessView 3d failed: {e}"))?;
+                    uav_out
+                } else {
+                    None
+                };
                 self.textures.insert(
                     id,
                     D3dTexture {
@@ -11960,7 +12181,7 @@ mod d3d11 {
                         rtv: None,
                         dsv: None,
                         srv,
-                        uav: None,
+                        uav,
                         #[cfg(feature = "windowed")]
                         shared_export: None,
                     },
@@ -13071,6 +13292,7 @@ VSOut vs_main(VSIn i) {
                 None
             };
             let blend = self.make_blend(&desc.targets)?;
+            let rasterizer = self.make_rasterizer(desc.sample_count, desc.depth_stencil)?;
             let depth_stencil = match desc.depth_stencil {
                 Some(ds) => Some(self.make_depth_stencil(ds)?),
                 None => None,
@@ -13083,6 +13305,7 @@ VSOut vs_main(VSIn i) {
                     layout,
                     vertex_stride,
                     blend,
+                    rasterizer,
                     target_formats: desc.targets.iter().map(|t| t.format).collect(),
                     depth_stencil,
                     depth_format: desc.depth_stencil.map(|ds| ds.format),
@@ -13681,7 +13904,11 @@ VSOut vs_main(VSIn i) {
                     dtex.mip_level_count,
                 )
             };
-            if src_is_3d && dst_is_3d {
+            let same_3d_sub = src_is_3d
+                && dst_is_3d
+                && src.texture.id() == dst.texture.id()
+                && src.mip_level == dst.mip_level;
+            if src_is_3d && dst_is_3d && !same_3d_sub {
                 let src_box = D3D11_BOX {
                     left: src.origin[0],
                     top: src.origin[1],
@@ -13730,7 +13957,7 @@ VSOut vs_main(VSIn i) {
                     }
                 }
             } else {
-                // cross-dimension 2d<->3d slice copy via cpu staging
+                // cross-dimension 2d<->3d or same-subresource overlapping 3d copy via staged slices
                 let (bpp, smw) = {
                     let stex = self.textures.get(&src.texture.id()).unwrap();
                     (
@@ -13741,6 +13968,7 @@ VSOut vs_main(VSIn i) {
                 let row_bytes = size.width as usize * bpp;
                 let src_stride = smw * bpp;
                 let sx_off = src.origin[0] as usize * bpp;
+                let mut staged_slices = Vec::with_capacity(size.depth_or_array_layers as usize);
                 for l in 0..size.depth_or_array_layers {
                     let slice = self.read_texture_subresource(
                         src.texture.id(),
@@ -13752,6 +13980,10 @@ VSOut vs_main(VSIn i) {
                         let at = (src.origin[1] as usize + y) * src_stride + sx_off;
                         packed.extend_from_slice(&slice[at..at + row_bytes]);
                     }
+                    staged_slices.push(packed);
+                }
+                for (l_idx, packed) in staged_slices.into_iter().enumerate() {
+                    let l = l_idx as u32;
                     let dst_box = D3D11_BOX {
                         left: dst.origin[0],
                         top: dst.origin[1],
@@ -14263,9 +14495,44 @@ VSOut vs_main(VSIn i) {
                             let tex = self.textures.get(&tex_handle.id()).ok_or_else(|| {
                                 format!("unknown bound storage texture {}", tex_handle.id())
                             })?;
-                            if tex.sample_count != 1 || tex.format != GpuTextureFormat::Rgba8Unorm {
+                            if tex.sample_count != 1
+                                || tex.format != GpuTextureFormat::Rgba8Unorm
+                                || tex.view_dimension != GpuTextureViewDimension::D2
+                            {
                                 return Err(
-                                    "compute storage texture requires non-MSAA Rgba8Unorm texture"
+                                    "compute texture_storage_2d requires non-MSAA 2D Rgba8Unorm texture"
+                                        .to_string(),
+                                );
+                            }
+                            let uav = tex.uav.clone().ok_or_else(|| {
+                                "compute storage texture missing STORAGE_BINDING usage".to_string()
+                            })?;
+                            uavs.push((decl.binding, Some(uav)));
+                        }
+                        wgsl::BindingKind::StorageTexture3dRgba8Write => {
+                            if decl.binding >= wgsl::MAX_UAV_SLOTS {
+                                return Err(format!(
+                                    "compute uav slot {} exceeds d3d11 limit {}",
+                                    decl.binding,
+                                    wgsl::MAX_UAV_SLOTS
+                                ));
+                            }
+                            let GpuBindingResource::StorageTexture(tex_handle) = entry.resource
+                            else {
+                                return Err(
+                                    "compute texture_storage_3d binding expects StorageTexture resource"
+                                        .to_string(),
+                                );
+                            };
+                            let tex = self.textures.get(&tex_handle.id()).ok_or_else(|| {
+                                format!("unknown bound storage texture {}", tex_handle.id())
+                            })?;
+                            if tex.sample_count != 1
+                                || tex.format != GpuTextureFormat::Rgba8Unorm
+                                || tex.view_dimension != GpuTextureViewDimension::D3
+                            {
+                                return Err(
+                                    "compute texture_storage_3d requires non-MSAA 3D Rgba8Unorm texture"
                                         .to_string(),
                                 );
                             }
@@ -14628,14 +14895,14 @@ VSOut vs_main(VSIn i) {
             };
             let dsv_ref = dsv_info.as_ref().map(|(dsv, _, _, _, _, _)| dsv);
             let rs = if target_sc > 1 {
-                &self.rasterizer_msaa
+                self.rasterizer_msaa.clone()
             } else {
-                &self.rasterizer
+                self.rasterizer.clone()
             };
             // safety: binds render targets, optional dsv, and rasterizer for this pass
             unsafe {
                 self.context.OMSetRenderTargets(Some(&rtvs), dsv_ref);
-                self.context.RSSetState(rs);
+                self.context.RSSetState(&rs);
                 for slot in &color_slots {
                     if let GpuLoadOp::Clear(rgba) = slot.load_op {
                         self.context.ClearRenderTargetView(&slot.rtv, &rgba);
@@ -14670,6 +14937,7 @@ VSOut vs_main(VSIn i) {
                         layout,
                         vertex_stride,
                         blend,
+                        pipe_rs,
                         target_formats,
                         ds_state,
                         ds_fmt,
@@ -14689,6 +14957,7 @@ VSOut vs_main(VSIn i) {
                             p.layout.clone(),
                             p.vertex_stride,
                             p.blend.clone(),
+                            p.rasterizer.clone(),
                             p.target_formats.clone(),
                             p.depth_stencil.clone(),
                             p.depth_format,
@@ -14970,6 +15239,7 @@ VSOut vs_main(VSIn i) {
                             self.context.OMSetRenderTargets(Some(&rtvs), dsv_ref);
                             had_ps_uavs = false;
                         }
+                        self.context.RSSetState(pipe_rs.as_ref().unwrap_or(&rs));
                         self.context.RSSetViewports(Some(&[vp]));
                         self.context.RSSetScissorRects(Some(&[scissor]));
                         self.context.OMSetBlendState(&blend, None, u32::MAX);
@@ -15177,6 +15447,44 @@ struct ComputePipelineCacheKey {
     entry_point: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct DepthStencilCacheKey {
+    format: GpuTextureFormat,
+    depth_write_enabled: bool,
+    depth_compare: GpuCompareFunction,
+    stencil_front: GpuStencilFaceState,
+    stencil_back: GpuStencilFaceState,
+    stencil_read_mask: u32,
+    stencil_write_mask: u32,
+    depth_bias: i32,
+    depth_bias_slope_scale_bits: u32,
+    depth_bias_clamp_bits: u32,
+}
+
+impl DepthStencilCacheKey {
+    fn from_state(ds: GpuDepthStencilExState) -> Self {
+        let canon = |v: f32| {
+            if v == 0.0 {
+                0.0f32.to_bits()
+            } else {
+                v.to_bits()
+            }
+        };
+        Self {
+            format: ds.format,
+            depth_write_enabled: ds.depth_write_enabled,
+            depth_compare: ds.depth_compare,
+            stencil_front: ds.stencil_front,
+            stencil_back: ds.stencil_back,
+            stencil_read_mask: ds.stencil_read_mask,
+            stencil_write_mask: ds.stencil_write_mask,
+            depth_bias: ds.depth_bias,
+            depth_bias_slope_scale_bits: canon(ds.depth_bias_slope_scale),
+            depth_bias_clamp_bits: canon(ds.depth_bias_clamp),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct RenderPipelineCacheKey {
     shader: ShaderCacheKey,
@@ -15184,7 +15492,7 @@ struct RenderPipelineCacheKey {
     fragment_entry: String,
     targets: Vec<GpuColorTargetState>,
     topology: GpuPrimitiveTopology,
-    depth_stencil: Option<GpuDepthStencilExState>,
+    depth_stencil: Option<DepthStencilCacheKey>,
     sample_count: u32,
 }
 
@@ -15847,13 +16155,8 @@ impl GpuDevice {
                 if desc.format.is_depth() {
                     return Err("3d texture cannot use a depth texture format".to_string());
                 }
-                if desc.usage.contains(GpuTextureUsage::RENDER_ATTACHMENT)
-                    || desc.usage.contains(GpuTextureUsage::STORAGE_BINDING)
-                {
-                    return Err(
-                        "3d texture does not support RENDER_ATTACHMENT or STORAGE_BINDING usage"
-                            .to_string(),
-                    );
+                if desc.usage.contains(GpuTextureUsage::RENDER_ATTACHMENT) {
+                    return Err("3d texture does not support RENDER_ATTACHMENT usage".to_string());
                 }
             }
             _ => {}
@@ -16255,13 +16558,19 @@ impl GpuDevice {
                 desc.sample_count
             ));
         }
-        if let Some(ds) = desc.depth_stencil
-            && !ds.format.is_depth()
-        {
-            return Err(format!(
-                "render pipeline depth_stencil format {:?} is not a depth format",
-                ds.format
-            ));
+        if let Some(ds) = desc.depth_stencil {
+            if !ds.format.is_depth() {
+                return Err(format!(
+                    "render pipeline depth_stencil format {:?} is not a depth format",
+                    ds.format
+                ));
+            }
+            if !ds.depth_bias_slope_scale.is_finite() || !ds.depth_bias_clamp.is_finite() {
+                return Err(
+                    "render pipeline depth_bias_slope_scale and depth_bias_clamp must be finite"
+                        .to_string(),
+                );
+            }
         }
         let mut state = self.lock();
         let artifact = state
@@ -16279,7 +16588,7 @@ impl GpuDevice {
                     fragment_entry: desc.fragment_entry.clone(),
                     targets: desc.targets.clone(),
                     topology: desc.topology,
-                    depth_stencil: desc.depth_stencil,
+                    depth_stencil: desc.depth_stencil.map(DepthStencilCacheKey::from_state),
                     sample_count: desc.sample_count,
                 });
         if let Some(key) = &cache_key
@@ -21672,6 +21981,9 @@ mod tests {
                         stencil_back: back,
                         stencil_read_mask: read_mask,
                         stencil_write_mask: write_mask,
+                        depth_bias: 0,
+                        depth_bias_slope_scale: 0.0,
+                        depth_bias_clamp: 0.0,
                     }),
                     sample_count: 1,
                 })
@@ -22527,6 +22839,641 @@ mod tests {
             for (i, (&a, &b)) in sw_3d.2.iter().zip(&warp_3d.2).enumerate() {
                 assert!(a.abs_diff(b) <= 1, "3d render byte {i}: sw={a} warp={b}");
             }
+        }
+    }
+
+    type Storage3dCopyOutput = (Vec<u32>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>);
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_storage_texture_3d_and_copy_parity(opts: GpuAdapterOptions) -> Storage3dCopyOutput {
+        let adapter = HostGpu::request_adapter(&opts).expect("gpu adapter");
+        let (device, queue) = adapter.request_device().expect("gpu device");
+
+        let vol_a = device
+            .create_texture_ex(&GpuTextureExDescriptor {
+                label: Some("storage-vol-a".into()),
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 4,
+                mip_level_count: 2,
+                view_dimension: GpuTextureViewDimension::D3,
+                format: GpuTextureFormat::Rgba8Unorm,
+                usage: GpuTextureUsage::STORAGE_BINDING
+                    | GpuTextureUsage::TEXTURE_BINDING
+                    | GpuTextureUsage::COPY_SRC
+                    | GpuTextureUsage::COPY_DST,
+                sample_count: 1,
+            })
+            .expect("create 3d storage texture a");
+        let vol_b = device
+            .create_texture_ex(&GpuTextureExDescriptor {
+                label: Some("storage-vol-b".into()),
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 4,
+                mip_level_count: 2,
+                view_dimension: GpuTextureViewDimension::D3,
+                format: GpuTextureFormat::Rgba8Unorm,
+                usage: GpuTextureUsage::COPY_SRC | GpuTextureUsage::COPY_DST,
+                sample_count: 1,
+            })
+            .expect("create 3d texture b");
+        let slice_2d = device
+            .create_texture(&GpuTextureDescriptor {
+                label: Some("slice-2d".into()),
+                width: 4,
+                height: 4,
+                format: GpuTextureFormat::Rgba8Unorm,
+                usage: GpuTextureUsage::STORAGE_BINDING
+                    | GpuTextureUsage::COPY_SRC
+                    | GpuTextureUsage::COPY_DST,
+                dimension: GpuTextureDimension::D2,
+                sample_count: 1,
+            })
+            .expect("create 2d texture");
+        let arr_2d = device
+            .create_texture_ex(&GpuTextureExDescriptor {
+                label: Some("arr-2d".into()),
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 2,
+                mip_level_count: 1,
+                view_dimension: GpuTextureViewDimension::D2Array,
+                format: GpuTextureFormat::Rgba8Unorm,
+                usage: GpuTextureUsage::COPY_SRC | GpuTextureUsage::COPY_DST,
+                sample_count: 1,
+            })
+            .expect("create 2d array");
+        let meta_buf = device
+            .create_buffer(&GpuBufferDescriptor {
+                label: Some("vol3d-meta".into()),
+                size: 16,
+                usage: GpuBufferUsage::STORAGE | GpuBufferUsage::COPY_SRC,
+                mapped_at_creation: false,
+            })
+            .expect("meta buf");
+
+        // compute shader writes every voxel of a 4x4x4 texture_storage_3d and reports textureDimensions
+        let wgsl_3d = r#"
+@group(0) @binding(0) var dst_vol: texture_storage_3d<rgba8unorm, write>;
+@group(0) @binding(1) var<storage, read_write> meta: array<u32>;
+
+@compute @workgroup_size(4, 4, 4)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let dims = textureDimensions(dst_vol);
+    if (gid.x == 0u && gid.y == 0u && gid.z == 0u) {
+        meta[0u] = dims.x;
+        meta[1u] = dims.y;
+        meta[2u] = dims.z;
+        meta[3u] = 77u;
+    }
+    if (gid.x < dims.x && gid.y < dims.y && gid.z < dims.z) {
+        let r = f32(gid.x * 60u + 15u) / 255.0;
+        let g = f32(gid.y * 60u + 10u) / 255.0;
+        let b = f32(gid.z * 60u + 25u) / 255.0;
+        textureStore(dst_vol, vec3<u32>(gid.x, gid.y, gid.z), vec4<f32>(r, g, b, 1.0));
+    }
+}
+"#;
+        let mod_3d = device
+            .create_shader_module(GpuShaderSource::Wgsl(wgsl_3d.into()))
+            .expect("parse texture_storage_3d wgsl");
+        let pipe_3d = device
+            .create_compute_pipeline(&GpuComputePipelineDescriptor {
+                label: None,
+                module: mod_3d,
+                entry_point: "main".into(),
+            })
+            .expect("create 3d storage compute pipeline");
+
+        // binding a 2d texture to a texture_storage_3d slot must fail cleanly
+        let bad_bg = device
+            .create_bind_group(&GpuBindGroupDescriptor {
+                label: None,
+                entries: vec![
+                    GpuBindGroupEntry {
+                        binding: 0,
+                        resource: GpuBindingResource::StorageTexture(slice_2d),
+                    },
+                    GpuBindGroupEntry {
+                        binding: 1,
+                        resource: GpuBindingResource::Buffer {
+                            buffer: meta_buf,
+                            offset: 0,
+                            size: Some(16),
+                        },
+                    },
+                ],
+            })
+            .expect("bad bg");
+        let mut bad_enc = device.create_command_encoder();
+        {
+            let mut pass = bad_enc.begin_compute_pass();
+            pass.set_pipeline(pipe_3d);
+            pass.set_bind_group(0, bad_bg);
+            pass.dispatch_workgroups(1, 1, 1);
+        }
+        assert!(
+            queue.submit(&[bad_enc.finish()]).is_err(),
+            "2d texture bound to texture_storage_3d must error"
+        );
+
+        let bg = device
+            .create_bind_group(&GpuBindGroupDescriptor {
+                label: None,
+                entries: vec![
+                    GpuBindGroupEntry {
+                        binding: 0,
+                        resource: GpuBindingResource::StorageTexture(vol_a),
+                    },
+                    GpuBindGroupEntry {
+                        binding: 1,
+                        resource: GpuBindingResource::Buffer {
+                            buffer: meta_buf,
+                            offset: 0,
+                            size: Some(16),
+                        },
+                    },
+                ],
+            })
+            .expect("bg 3d");
+
+        // seed vol_a mip 1 (2x2x2) via buffer-to-texture for 3d mip copy verification
+        let mip1_stage = device
+            .create_buffer(&GpuBufferDescriptor {
+                label: None,
+                size: 256 * 4,
+                usage: GpuBufferUsage::COPY_SRC | GpuBufferUsage::COPY_DST,
+                mapped_at_creation: false,
+            })
+            .expect("mip1 stage");
+        let mut mip1_bytes = vec![0u8; 256 * 4];
+        for z in 0..2usize {
+            for y in 0..2usize {
+                for x in 0..2usize {
+                    let at = (z * 2 + y) * 256 + x * 4;
+                    mip1_bytes[at..at + 4].copy_from_slice(&[
+                        (x * 80 + 20) as u8,
+                        (y * 80 + 30) as u8,
+                        (z * 120 + 40) as u8,
+                        255,
+                    ]);
+                }
+            }
+        }
+        queue.write_buffer(mip1_stage, 0, &mip1_bytes).unwrap();
+
+        let mut enc = device.create_command_encoder();
+        {
+            let mut pass = enc.begin_compute_pass();
+            pass.set_pipeline(pipe_3d);
+            pass.set_bind_group(0, bg);
+            pass.dispatch_workgroups(1, 1, 1);
+        }
+        enc.copy_buffer_to_texture_ex(
+            mip1_stage,
+            GpuTexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: 256,
+                rows_per_image: Some(2),
+            },
+            GpuTexelCopyTextureInfo {
+                texture: vol_a,
+                mip_level: 1,
+                origin: [0, 0, 0],
+            },
+            GpuExtent3d {
+                width: 2,
+                height: 2,
+                depth_or_array_layers: 2,
+            },
+        );
+        // 3d -> 3d sub-box copy with non-zero xyz origin across 2 slices
+        enc.copy_texture_to_texture(
+            GpuTexelCopyTextureInfo {
+                texture: vol_a,
+                mip_level: 0,
+                origin: [1, 1, 1],
+            },
+            GpuTexelCopyTextureInfo {
+                texture: vol_b,
+                mip_level: 0,
+                origin: [0, 0, 2],
+            },
+            GpuExtent3d {
+                width: 3,
+                height: 2,
+                depth_or_array_layers: 2,
+            },
+        );
+        // 3d -> 3d mip 1 slice copy
+        enc.copy_texture_to_texture(
+            GpuTexelCopyTextureInfo {
+                texture: vol_a,
+                mip_level: 1,
+                origin: [0, 0, 0],
+            },
+            GpuTexelCopyTextureInfo {
+                texture: vol_b,
+                mip_level: 1,
+                origin: [0, 0, 0],
+            },
+            GpuExtent3d {
+                width: 2,
+                height: 2,
+                depth_or_array_layers: 2,
+            },
+        );
+        // 3d -> 2d single slice copy (z=3) and 2d -> 3d injection back into vol_b z=0
+        enc.copy_texture_to_texture(
+            GpuTexelCopyTextureInfo {
+                texture: vol_a,
+                mip_level: 0,
+                origin: [0, 0, 3],
+            },
+            GpuTexelCopyTextureInfo {
+                texture: slice_2d,
+                mip_level: 0,
+                origin: [0, 0, 0],
+            },
+            GpuExtent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 1,
+            },
+        );
+        enc.copy_texture_to_texture(
+            GpuTexelCopyTextureInfo {
+                texture: slice_2d,
+                mip_level: 0,
+                origin: [0, 0, 0],
+            },
+            GpuTexelCopyTextureInfo {
+                texture: vol_b,
+                mip_level: 0,
+                origin: [0, 0, 0],
+            },
+            GpuExtent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 1,
+            },
+        );
+        // 3d -> 2d-array multi-slice copy (z=1..3 -> layers 0..2), then 2d-array -> 3d (vol_b z=1)
+        enc.copy_texture_to_texture(
+            GpuTexelCopyTextureInfo {
+                texture: vol_a,
+                mip_level: 0,
+                origin: [0, 0, 1],
+            },
+            GpuTexelCopyTextureInfo {
+                texture: arr_2d,
+                mip_level: 0,
+                origin: [0, 0, 0],
+            },
+            GpuExtent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 2,
+            },
+        );
+        enc.copy_texture_to_texture(
+            GpuTexelCopyTextureInfo {
+                texture: arr_2d,
+                mip_level: 0,
+                origin: [0, 0, 0],
+            },
+            GpuTexelCopyTextureInfo {
+                texture: vol_b,
+                mip_level: 0,
+                origin: [0, 0, 1],
+            },
+            GpuExtent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 1,
+            },
+        );
+        // overlapping same-texture 3d self-copy: shift z=0..2 forward into z=1..3 on vol_a
+        enc.copy_texture_to_texture(
+            GpuTexelCopyTextureInfo {
+                texture: vol_a,
+                mip_level: 0,
+                origin: [0, 0, 0],
+            },
+            GpuTexelCopyTextureInfo {
+                texture: vol_a,
+                mip_level: 0,
+                origin: [0, 0, 1],
+            },
+            GpuExtent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 2,
+            },
+        );
+        queue
+            .submit(&[enc.finish()])
+            .expect("submit 3d storage/copy");
+
+        let meta_bytes = device.read_buffer(meta_buf, 0, 16).expect("read meta");
+        let meta: Vec<u32> = meta_bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        assert_eq!(meta, vec![4, 4, 4, 77]);
+
+        // verify overlapping self-copy preserved slice 0 into slice 1 and original slice 1 into slice 2
+        let vol_a_s0 = device.read_texture_subresource(vol_a, 0, 0).unwrap();
+        let vol_a_s1 = device.read_texture_subresource(vol_a, 0, 1).unwrap();
+        let vol_a_s2 = device.read_texture_subresource(vol_a, 0, 2).unwrap();
+        let vol_a_s3 = device.read_texture_subresource(vol_a, 0, 3).unwrap();
+        assert_eq!(vol_a_s1, vol_a_s0, "self-copy z=0 -> z=1");
+        assert_eq!(&vol_a_s2[0..4], &[15, 10, 85, 255], "self-copy z=1 -> z=2");
+        assert_eq!(&vol_a_s3[0..4], &[15, 10, 205, 255], "untouched z=3");
+
+        let mut vol_b_all = Vec::new();
+        for z in 0..4 {
+            vol_b_all.extend_from_slice(&device.read_texture_subresource(vol_b, 0, z).unwrap());
+        }
+        // vol_b z=0 came from vol_a z=3 via slice_2d
+        assert_eq!(&vol_b_all[0..4], &[15, 10, 205, 255]);
+        // vol_b z=2 (0,0) came from vol_a z=1 (1,1)
+        let z2_off = 2 * 4 * 4 * 4;
+        assert_eq!(&vol_b_all[z2_off..z2_off + 4], &[75, 70, 85, 255]);
+        // vol_b z=3 (2,1) came from vol_a z=2 (3,2)
+        let z3_off = 3 * 4 * 4 * 4 + (4 + 2) * 4;
+        assert_eq!(&vol_b_all[z3_off..z3_off + 4], &[195, 130, 145, 255]);
+
+        let vol_b_mip1_z1 = device.read_texture_subresource(vol_b, 1, 1).unwrap();
+        assert_eq!(&vol_b_mip1_z1[0..4], &[20, 30, 160, 255]);
+
+        let slice_2d_px = device.read_texture(slice_2d).unwrap();
+        assert_eq!(slice_2d_px, vol_a_s3);
+
+        let arr_l1 = device.read_texture_subresource(arr_2d, 0, 1).unwrap();
+        assert_eq!(&arr_l1[0..4], &[15, 10, 145, 255]);
+
+        let mut vol_a_all = Vec::new();
+        vol_a_all.extend_from_slice(&vol_a_s0);
+        vol_a_all.extend_from_slice(&vol_a_s1);
+        vol_a_all.extend_from_slice(&vol_a_s2);
+        vol_a_all.extend_from_slice(&vol_a_s3);
+        (meta, vol_a_all, vol_b_all, vol_b_mip1_z1, arr_l1)
+    }
+
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn assert_depth_bias_rasterizer_parity(
+        opts: GpuAdapterOptions,
+        depth_format: GpuTextureFormat,
+    ) -> Vec<u8> {
+        let adapter = HostGpu::request_adapter(&opts).expect("gpu adapter");
+        let (device, queue) = adapter.request_device().expect("gpu device");
+        let w = 8u32;
+        let h = 4u32;
+
+        let rt = device
+            .create_texture(&GpuTextureDescriptor {
+                label: Some("bias-rt".into()),
+                width: w,
+                height: h,
+                format: GpuTextureFormat::Rgba8Unorm,
+                usage: GpuTextureUsage::RENDER_ATTACHMENT | GpuTextureUsage::COPY_SRC,
+                dimension: GpuTextureDimension::D2,
+                sample_count: 1,
+            })
+            .expect("rt");
+        let ds_tex = device
+            .create_texture(&GpuTextureDescriptor {
+                label: Some("bias-ds".into()),
+                width: w,
+                height: h,
+                format: depth_format,
+                usage: GpuTextureUsage::RENDER_ATTACHMENT,
+                dimension: GpuTextureDimension::D2,
+                sample_count: 1,
+            })
+            .expect("ds");
+
+        let tri_mod = device
+            .create_shader_module(GpuShaderSource::Render(
+                GpuRenderProgram::VertexColoredTriangles3d,
+            ))
+            .expect("tri3d mod");
+
+        // non-finite depth bias fields must fail validation cleanly
+        let bad_pipe = device.create_render_pipeline_ex(&GpuRenderPipelineExDescriptor {
+            label: None,
+            module: tri_mod,
+            vertex_entry: "vs".into(),
+            fragment_entry: "fs".into(),
+            targets: vec![GpuColorTargetState::new(
+                GpuTextureFormat::Rgba8Unorm,
+                GpuBlendState::Replace,
+                GpuColorWrite::ALL,
+            )],
+            topology: GpuPrimitiveTopology::TriangleList,
+            depth_stencil: Some(GpuDepthStencilExState {
+                depth_bias_slope_scale: f32::NAN,
+                ..GpuDepthStencilExState::from_depth(GpuDepthStencilState {
+                    format: depth_format,
+                    depth_write_enabled: true,
+                    depth_compare: GpuCompareFunction::Less,
+                })
+            }),
+            sample_count: 1,
+        });
+        assert!(bad_pipe.is_err(), "non-finite depth bias must be rejected");
+
+        let mk_pipe = |cmp: GpuCompareFunction,
+                       write: bool,
+                       bias: i32,
+                       slope: f32,
+                       clamp: f32|
+         -> GpuRenderPipeline {
+            device
+                .create_render_pipeline_ex(&GpuRenderPipelineExDescriptor {
+                    label: None,
+                    module: tri_mod,
+                    vertex_entry: "vs".into(),
+                    fragment_entry: "fs".into(),
+                    targets: vec![GpuColorTargetState::new(
+                        GpuTextureFormat::Rgba8Unorm,
+                        GpuBlendState::Replace,
+                        GpuColorWrite::ALL,
+                    )],
+                    topology: GpuPrimitiveTopology::TriangleList,
+                    depth_stencil: Some(GpuDepthStencilExState {
+                        depth_bias: bias,
+                        depth_bias_slope_scale: slope,
+                        depth_bias_clamp: clamp,
+                        ..GpuDepthStencilExState::from_depth(GpuDepthStencilState {
+                            format: depth_format,
+                            depth_write_enabled: write,
+                            depth_compare: cmp,
+                        })
+                    }),
+                    sample_count: 1,
+                })
+                .expect("bias pipe")
+        };
+
+        let p_base = mk_pipe(GpuCompareFunction::Always, true, 0, 0.0, 0.0);
+        // constant bias: +1000 pushes coplanar z=0.5 behind (Less fails); -1000 pulls in front (Less passes)
+        let p_const_pos = mk_pipe(GpuCompareFunction::Less, false, 1000, 0.0, 0.0);
+        let p_const_neg = mk_pipe(GpuCompareFunction::Less, false, -1000, 0.0, 0.0);
+        // slope bias on sloped quad (dz/dx = 0.05): +2.0 pushes behind; -2.0 pulls in front
+        let p_slope_pos = mk_pipe(GpuCompareFunction::Less, false, 0, 2.0, 0.0);
+        let p_slope_neg = mk_pipe(GpuCompareFunction::Less, false, 0, -2.0, 0.0);
+        // positive clamp caps huge positive bias at +0.05 (so z=0.50 + 0.05 = 0.55 < 0.60 passes Less)
+        let p_clamp_pos = mk_pipe(GpuCompareFunction::Less, false, 50_000_000, 0.0, 0.05);
+        // negative clamp floors huge negative bias at -0.05 (so z=0.50 - 0.05 = 0.45 > 0.40 fails Less)
+        let p_clamp_neg = mk_pipe(GpuCompareFunction::Less, false, -50_000_000, 0.0, -0.05);
+
+        let mut verts: Vec<f32> = Vec::new();
+        let mut push_quad = |x0: f32, x1: f32, z0: f32, z1: f32, c: [f32; 4]| {
+            let quad = [
+                (x0, 1.0, z0),
+                (x1, 1.0, z1),
+                (x0, -1.0, z0),
+                (x1, 1.0, z1),
+                (x1, -1.0, z1),
+                (x0, -1.0, z0),
+            ];
+            for (x, y, z) in quad {
+                verts.extend_from_slice(&[x, y, z, c[0], c[1], c[2], c[3]]);
+            }
+        };
+        let red = [1.0, 0.0, 0.0, 1.0];
+        let green = [0.0, 1.0, 0.0, 1.0];
+        let blue = [0.0, 0.0, 1.0, 1.0];
+        let yellow = [1.0, 1.0, 0.0, 1.0];
+
+        push_quad(-1.0, -0.5, 0.50, 0.50, red);
+        push_quad(-1.0, -0.5, 0.50, 0.50, blue);
+        push_quad(-1.0, -0.5, 0.50, 0.50, green);
+        push_quad(-0.5, 0.0, 0.40, 0.60, red);
+        push_quad(-0.5, 0.0, 0.40, 0.60, blue);
+        push_quad(-0.5, 0.0, 0.40, 0.60, green);
+        push_quad(0.0, 0.5, 0.60, 0.60, red);
+        push_quad(0.0, 0.5, 0.50, 0.50, yellow);
+        push_quad(0.5, 1.0, 0.40, 0.40, red);
+        push_quad(0.5, 1.0, 0.50, 0.50, blue);
+
+        let mut vb_bytes = Vec::with_capacity(verts.len() * 4);
+        for v in &verts {
+            vb_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let vb = device
+            .create_buffer(&GpuBufferDescriptor {
+                label: None,
+                size: vb_bytes.len() as u64,
+                usage: GpuBufferUsage::VERTEX | GpuBufferUsage::COPY_DST,
+                mapped_at_creation: false,
+            })
+            .expect("vb");
+        queue.write_buffer(vb, 0, &vb_bytes).unwrap();
+
+        let mut enc = device.create_command_encoder();
+        {
+            let mut pass = enc.begin_render_pass_ex(GpuRenderPassDescriptor {
+                color_attachments: vec![GpuRenderPassColorAttachment {
+                    texture: rt,
+                    resolve_target: None,
+                    load_op: GpuLoadOp::Clear([0.0, 0.0, 0.0, 1.0]),
+                    store_op: GpuStoreOp::Store,
+                }],
+                depth_stencil_attachment: Some(GpuRenderPassDepthStencilExAttachment {
+                    texture: ds_tex,
+                    depth_load_op: GpuDepthLoadOp::Clear(1.0),
+                    depth_store_op: GpuStoreOp::Store,
+                    stencil_load_op: None,
+                    stencil_store_op: None,
+                }),
+            });
+            pass.set_vertex_buffer(vb, 0);
+            pass.set_pipeline(p_base);
+            pass.draw(6, 0);
+            pass.draw(6, 18);
+            pass.draw(6, 36);
+            pass.draw(6, 48);
+            pass.set_pipeline(p_const_pos);
+            pass.draw(6, 6);
+            pass.set_pipeline(p_const_neg);
+            pass.draw(6, 12);
+            pass.set_pipeline(p_slope_pos);
+            pass.draw(6, 24);
+            pass.set_pipeline(p_slope_neg);
+            pass.draw(6, 30);
+            pass.set_pipeline(p_clamp_pos);
+            pass.draw(6, 42);
+            pass.set_pipeline(p_clamp_neg);
+            pass.draw(6, 54);
+        }
+        queue.submit(&[enc.finish()]).expect("submit bias pass");
+
+        let px = device.read_texture(rt).expect("read bias rt");
+        let at = |x: usize, y: usize| -> [u8; 4] {
+            let i = (y * w as usize + x) * 4;
+            [px[i], px[i + 1], px[i + 2], px[i + 3]]
+        };
+        assert_eq!(
+            at(0, 1),
+            [0, 255, 0, 255],
+            "const bias strip ({depth_format:?})"
+        );
+        assert_eq!(
+            at(2, 1),
+            [0, 255, 0, 255],
+            "slope bias strip ({depth_format:?})"
+        );
+        assert_eq!(
+            at(4, 1),
+            [255, 255, 0, 255],
+            "pos clamp strip ({depth_format:?})"
+        );
+        assert_eq!(
+            at(6, 1),
+            [255, 0, 0, 255],
+            "neg clamp strip ({depth_format:?})"
+        );
+        px
+    }
+
+    #[test]
+    fn gpu_depth_bias_storage_3d_and_copy_3d_match_across_backends() {
+        let sw_3d = assert_storage_texture_3d_and_copy_parity(GpuAdapterOptions::software());
+        let sw_d24 = assert_depth_bias_rasterizer_parity(
+            GpuAdapterOptions::software(),
+            GpuTextureFormat::Depth24PlusStencil8,
+        );
+        let sw_d32 = assert_depth_bias_rasterizer_parity(
+            GpuAdapterOptions::software(),
+            GpuTextureFormat::Depth32Float,
+        );
+        let _ = (&sw_3d, &sw_d24, &sw_d32);
+        #[cfg(target_os = "windows")]
+        {
+            let warp_3d = assert_storage_texture_3d_and_copy_parity(GpuAdapterOptions::warp());
+            assert_eq!(sw_3d.0, warp_3d.0, "storage 3d meta sw vs warp");
+            assert_eq!(sw_3d.1, warp_3d.1, "storage 3d vol_a self-copy sw vs warp");
+            assert_eq!(sw_3d.2, warp_3d.2, "storage 3d vol_b copies sw vs warp");
+            assert_eq!(sw_3d.3, warp_3d.3, "storage 3d mip1 copy sw vs warp");
+            assert_eq!(sw_3d.4, warp_3d.4, "storage 3d -> 2d array copy sw vs warp");
+
+            let warp_d24 = assert_depth_bias_rasterizer_parity(
+                GpuAdapterOptions::warp(),
+                GpuTextureFormat::Depth24PlusStencil8,
+            );
+            assert_eq!(sw_d24, warp_d24, "depth bias d24s8 sw vs warp");
+
+            let warp_d32 = assert_depth_bias_rasterizer_parity(
+                GpuAdapterOptions::warp(),
+                GpuTextureFormat::Depth32Float,
+            );
+            assert_eq!(sw_d32, warp_d32, "depth bias d32f sw vs warp");
         }
     }
 }

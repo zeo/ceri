@@ -12,6 +12,19 @@ use std::time::{Duration, Instant};
 // how long the thread runs without speakers before it looks for them again
 const RETRY: Duration = Duration::from_secs(1);
 const TICK: Duration = Duration::from_millis(10);
+// ceiling on how far an unpaced virtual sink may outrun the wall clock
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+const MAX_STREAM_AHEAD: Duration = Duration::from_millis(120);
+
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+fn stream_ahead_wait(rendered_frames: u64, rate: u32, elapsed: Duration) -> Option<Duration> {
+    if rate == 0 {
+        return None;
+    }
+    let rendered = Duration::from_secs_f64(rendered_frames as f64 / f64::from(rate));
+    let budget = elapsed.saturating_add(MAX_STREAM_AHEAD);
+    rendered.checked_sub(budget).filter(|wait| !wait.is_zero())
+}
 
 #[derive(Default)]
 pub(crate) struct DesktopAudio;
@@ -65,15 +78,33 @@ impl Drop for Speakers {
 
 // renders by the wall clock for a while, so the context's time moves on with no device
 fn pace(render: &AudioRender, rate: u32, stop: &AtomicBool, span: Duration) {
-    let began = Instant::now();
+    let max_slice = (rate as usize / 10).max(1);
+    let span_start = Instant::now();
+    let mut began = span_start;
     let mut done = 0u64;
     let mut scratch = Vec::new();
-    while !stop.load(Ordering::Acquire) && began.elapsed() < span {
+    while !stop.load(Ordering::Acquire) && span_start.elapsed() < span {
+        if !render.is_running() {
+            std::thread::park_timeout(TICK);
+            began = Instant::now();
+            done = 0;
+            continue;
+        }
         std::thread::park_timeout(TICK);
+        if !render.is_running() {
+            began = Instant::now();
+            done = 0;
+            continue;
+        }
         let due = (began.elapsed().as_secs_f64() * f64::from(rate)) as u64;
-        scratch.resize(2 * (due - done) as usize, 0.0);
-        render.render(&mut scratch, 2);
-        done = due;
+        let mut remaining = due.saturating_sub(done) as usize;
+        while remaining > 0 && !stop.load(Ordering::Acquire) && render.is_running() {
+            let take = remaining.min(max_slice);
+            scratch.resize(2 * take, 0.0);
+            render.render(&mut scratch, 2);
+            done += take as u64;
+            remaining -= take;
+        }
     }
 }
 
@@ -318,7 +349,10 @@ mod speakers {
 
 #[cfg(not(target_os = "windows"))]
 mod speakers {
-    use super::{AtomicBool, AudioRender, Ordering, RETRY, Sender, pace};
+    use super::{
+        AtomicBool, AudioRender, Duration, Instant, Ordering, RETRY, Sender, TICK, pace,
+        stream_ahead_wait,
+    };
     use std::ffi::{c_char, c_int, c_void};
     use std::sync::OnceLock;
 
@@ -798,21 +832,52 @@ mod speakers {
         };
         let _ = opened.send(Ok(rate));
         let mut stream = Some(stream);
-        let mut chunk = vec![0.0; 2 * (rate as usize / 100).max(1)];
+        let chunk_frames = (rate as usize / 100).max(1);
+        let mut chunk = vec![0.0; 2 * chunk_frames];
+        let mut ever_ran = false;
+        let mut stream_started = Instant::now();
+        let mut stream_frames = 0u64;
         while !stop.load(Ordering::Acquire) {
-            let playing = match &stream {
+            if !render.is_running() {
+                // avoid filling the blocking pulse/alsa prebuffer with uncounted silence before startup
+                let wait = if ever_ran {
+                    TICK
+                } else {
+                    Duration::from_millis(1)
+                };
+                std::thread::park_timeout(wait);
+                stream_started = Instant::now();
+                stream_frames = 0;
+                continue;
+            }
+            if !ever_ran {
+                ever_ran = true;
+                stream_started = Instant::now();
+                stream_frames = 0;
+            }
+            match &stream {
                 Some(current) => {
                     render.render(&mut chunk, 2);
-                    current.write(&chunk, stop)
+                    if current.write(&chunk, stop) {
+                        stream_frames += chunk_frames as u64;
+                        if let Some(wait) =
+                            stream_ahead_wait(stream_frames, rate, stream_started.elapsed())
+                        {
+                            std::thread::park_timeout(wait.min(TICK));
+                        }
+                    } else if !stop.load(Ordering::Acquire) {
+                        // drop failing stream so the next turn paces by wall clock before retrying open
+                        drop(stream.take());
+                    }
                 }
                 None => {
                     pace(render, rate, stop, RETRY);
-                    false
+                    if !stop.load(Ordering::Acquire) {
+                        stream = Stream::open(rate);
+                        stream_started = Instant::now();
+                        stream_frames = 0;
+                    }
                 }
-            };
-            if !playing && !stop.load(Ordering::Acquire) {
-                drop(stream.take());
-                stream = Stream::open(rate);
             }
         }
     }
@@ -820,10 +885,10 @@ mod speakers {
 
 #[cfg(test)]
 mod tests {
-    use super::DesktopAudio;
+    use super::{DesktopAudio, stream_ahead_wait};
     use ceri_engine::{Browser, ResourceBundle};
     use std::rc::Rc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn a_context_keeps_time_on_the_speakers_or_by_the_clock_without_them() {
@@ -835,10 +900,16 @@ mod tests {
                 b"<script>
                     const context = new AudioContext();
                     console.log(context.sampleRate + ' ' + context.state);
+                    let closed = false;
+                    setInterval(() => {
+                        if (!closed) {
+                            console.log(String(context.currentTime));
+                        }
+                    }, 10);
                     setTimeout(() => {
-                        console.log(String(context.currentTime));
+                        closed = true;
                         context.close().then(() => console.log(context.state));
-                    }, 300);
+                    }, 10000);
                 </script>"
                     .to_vec(),
             )
@@ -847,15 +918,73 @@ mod tests {
         browser
             .navigate("https://app.ceri.invalid/")
             .expect("the page should load");
-        std::thread::sleep(Duration::from_millis(300));
-        browser.advance_time(300).expect("the timer should run");
         let logs = browser.console_logs();
         let (rate, state) = logs[0].split_once(' ').expect("rate and state");
         assert!((3000..=768_000).contains(&rate.parse::<u32>().expect("a rate")));
         assert_eq!(state, "running");
-        let elapsed: f64 = logs[1].parse().expect("a time");
-        assert!((0.15..2.0).contains(&elapsed), "{elapsed}");
-        assert_eq!(logs[2], "closed");
+
+        let sample_time = |browser: &mut Browser| -> f64 {
+            let before = browser.console_logs().len();
+            browser
+                .advance_time(10)
+                .expect("the sample timer should run");
+            let logs = browser.console_logs();
+            assert!(logs.len() > before, "sample timer did not emit currentTime");
+            logs.last().expect("a time").parse().expect("numeric time")
+        };
+
+        // synchronize past cold pulse/alsa/wasapi prebuffer startup before measuring steady-state pace
+        let warmup_deadline = Instant::now() + Duration::from_secs(3);
+        let mut audio_start = sample_time(&mut browser);
+        let mut advanced_ms = 10u64;
+        while audio_start < 0.06 && Instant::now() < warmup_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+            audio_start = sample_time(&mut browser);
+            advanced_ms += 10;
+        }
+        assert!(
+            audio_start >= 0.06,
+            "audio clock failed to advance past startup prebuffer: {audio_start}"
+        );
+
+        let wall_start = Instant::now();
+        std::thread::sleep(Duration::from_millis(200));
+        let audio_end = sample_time(&mut browser);
+        advanced_ms += 10;
+        let wall_elapsed = wall_start.elapsed().as_secs_f64();
+        let audio_delta = audio_end - audio_start;
+        let max_expected = wall_elapsed * 2.5 + 0.15;
+        assert!(
+            (0.08..=max_expected).contains(&audio_delta),
+            "audio clock delta {audio_delta:.4}s out of bounds [0.08, {max_expected:.4}] for wall {wall_elapsed:.4}s (start={audio_start:.4}, end={audio_end:.4})"
+        );
+
+        let to_close = 10_000u64.saturating_sub(advanced_ms).saturating_add(10);
+        browser
+            .advance_time(to_close)
+            .expect("the close timer should run");
+        assert_eq!(
+            browser.console_logs().last().map(String::as_str),
+            Some("closed")
+        );
+    }
+
+    #[test]
+    fn stream_ahead_wait_bounds_unpaced_sinks_without_slowing_real_hardware() {
+        // real hardware within 120ms prebuffer budget incurs zero throttling
+        assert_eq!(stream_ahead_wait(4_800, 48_000, Duration::ZERO), None);
+        assert_eq!(
+            stream_ahead_wait(19_200, 48_000, Duration::from_millis(300)),
+            None
+        );
+        // runaway sink 200ms ahead of wall clock + 120ms headroom is paced by ~80ms
+        let wait = stream_ahead_wait(14_400, 48_000, Duration::from_millis(100))
+            .expect("runaway sink must be throttled");
+        assert!(
+            (Duration::from_millis(75)..=Duration::from_millis(85)).contains(&wait),
+            "{wait:?}"
+        );
+        assert_eq!(stream_ahead_wait(480, 0, Duration::ZERO), None);
     }
 
     #[cfg(target_os = "linux")]
