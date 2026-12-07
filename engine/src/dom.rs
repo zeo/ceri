@@ -1149,7 +1149,7 @@ impl Document {
             .children(parent)
             .iter()
             .position(|&child| child == id)?;
-        if record {
+        if record && (self.mutations.is_some() || self.element_changes.is_some()) {
             let previous = index
                 .checked_sub(1)
                 .map(|previous| self.children(parent)[previous]);
@@ -2440,7 +2440,7 @@ impl Document {
             data.children.splice(index..index, inserted.iter().copied());
         }
         let count = inserted.len();
-        if !inserted.is_empty() {
+        if !inserted.is_empty() && (self.mutations.is_some() || self.element_changes.is_some()) {
             let siblings = self.children(parent);
             let previous = index.checked_sub(1).map(|previous| siblings[previous]);
             let next = siblings.get(index + count).copied();

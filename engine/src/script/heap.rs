@@ -1776,6 +1776,7 @@ impl Tracer {
             | Builtin::LocationAssign
             | Builtin::LocationReplace
             | Builtin::LocationReload
+            | Builtin::LocationToString
             | Builtin::WindowScrollTo
             | Builtin::WindowScrollBy
             | Builtin::WindowAlert
@@ -1857,16 +1858,6 @@ impl Tracer {
             | Builtin::SubtleVerify
             | Builtin::CryptoGetRandomValues
             | Builtin::CryptoRandomUuid
-            | Builtin::HeadersAppend(_)
-            | Builtin::HeadersDelete(_)
-            | Builtin::HeadersGet(_)
-            | Builtin::HeadersGetSetCookie(_)
-            | Builtin::HeadersHas(_)
-            | Builtin::HeadersKeys(_)
-            | Builtin::HeadersValues(_)
-            | Builtin::HeadersEntries(_)
-            | Builtin::HeadersForEach(_)
-            | Builtin::HeadersSet(_)
             | Builtin::CanvasGradientAddColorStop(_)
             | Builtin::CanvasPatternSetTransform(_)
             | Builtin::ClipboardGetData(_)

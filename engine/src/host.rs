@@ -1288,8 +1288,14 @@ fn run_live_engine_worker(
             }
             other => other,
         };
-        let elapsed = last_tick.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
-        last_tick += Duration::from_millis(elapsed);
+        let raw_elapsed = last_tick.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+        let max_step = if last_frame.is_none() { 50 } else { 1000 };
+        let elapsed = raw_elapsed.min(max_step);
+        if raw_elapsed > max_step {
+            last_tick = Instant::now();
+        } else {
+            last_tick += Duration::from_millis(elapsed);
+        }
         // the clock starts with the first page
         if host.browser.current_url().is_some()
             && let Err(error) = host.input(InputEvent::AdvanceTime(elapsed))
@@ -1333,6 +1339,11 @@ fn run_live_engine_worker(
             Some(command) => answer(&mut host, command, &accessibility),
             None => None,
         };
+        if is_nav_cmd {
+            // do not charge navigation fetch/parse time as elapsed timer backlog on the new page
+            last_tick = Instant::now();
+            last_frame = None;
+        }
         host.browser.flush_inspector();
         if let Some(event) = event {
             if accessibility.is_active()
@@ -6384,5 +6395,78 @@ mod tests {
             worker.render().unwrap_err(),
             "engine worker is unavailable"
         );
+    }
+
+    #[test]
+    fn wave6_live_worker_renders_first_frame_promptly_after_slow_nav() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        struct SlowSite;
+        impl ResourceProvider for SlowSite {
+            fn provide(&self, _url: &AppUrl) -> Result<Option<Resource>, NavigationError> {
+                thread::sleep(Duration::from_millis(250));
+                let html = r#"<!doctype html><html><body>
+                <div id="ticks">0</div>
+                <script>
+                    let n = 0;
+                    setInterval(() => {
+                        n += 1;
+                        document.getElementById("ticks").textContent = String(n);
+                    }, 10);
+                </script>
+                </body></html>"#;
+                Ok(Some(Resource::new("text/html", html.as_bytes().to_vec())))
+            }
+        }
+
+        let (wake_tx, _wake_rx) = mpsc::channel();
+        let notify = Arc::new(move || {
+            let _ = wake_tx.send(());
+        });
+        let mut worker = EngineWorker::spawn_live(
+            Size {
+                width: 160.0,
+                height: 120.0,
+            },
+            || {
+                Ok(
+                    Browser::with_resource_provider(ResourceBundle::default(), Rc::new(SlowSite))
+                        .with_see_through(true),
+                )
+            },
+            notify,
+        )
+        .expect("worker should start");
+
+        worker.navigate("https://app.ceri.invalid/").expect("nav");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            assert!(Instant::now() < deadline, "timed out waiting for Navigated");
+            if worker
+                .poll()
+                .iter()
+                .any(|e| matches!(e, EngineWorkerEvent::Navigated { .. }))
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        worker.render().expect("render");
+        let frame = loop {
+            assert!(Instant::now() < deadline, "timed out waiting for Frame");
+            if let Some(frame) = worker.poll().into_iter().find_map(|e| match e {
+                EngineWorkerEvent::Frame {
+                    result: Ok(Some(frame)),
+                    ..
+                } => Some(frame),
+                _ => None,
+            }) {
+                break frame;
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(frame.viewport.width, 160.0);
+        worker.shutdown();
     }
 }

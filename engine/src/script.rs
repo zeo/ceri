@@ -763,6 +763,20 @@ enum CloneValue {
     },
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum HeadersMember {
+    Append,
+    Delete,
+    Get,
+    GetSetCookie,
+    Has,
+    Keys,
+    Values,
+    Entries,
+    ForEach,
+    Set,
+}
+
 #[derive(Clone)]
 enum Builtin {
     CeriInvoke,
@@ -783,6 +797,7 @@ enum Builtin {
     LocationAssign,
     LocationReplace,
     LocationReload,
+    LocationToString,
     WindowScrollTo,
     WindowScrollBy,
     WindowAlert,
@@ -951,16 +966,6 @@ enum Builtin {
     RequestUint8(RequestHandle),
     RequestBlob(RequestHandle),
     RequestFormData(RequestHandle),
-    HeadersAppend(HeadersHandle),
-    HeadersDelete(HeadersHandle),
-    HeadersGet(HeadersHandle),
-    HeadersGetSetCookie(HeadersHandle),
-    HeadersHas(HeadersHandle),
-    HeadersKeys(HeadersHandle),
-    HeadersValues(HeadersHandle),
-    HeadersEntries(HeadersHandle),
-    HeadersForEach(HeadersHandle),
-    HeadersSet(HeadersHandle),
     ResponseClone(ResponseHandle),
     ResponseText(ResponseHandle),
     ResponseJson(ResponseHandle),
@@ -1238,6 +1243,8 @@ pub struct ScriptRuntime {
     // what URL.createObjectURL has handed out and not taken back: the type and bytes by url
     object_urls: HashMap<String, (String, Vec<u8>)>,
     image_loads: HashMap<NodeId, images::ImageLoad>,
+    link_loads: HashMap<NodeId, (u64, String)>,
+    next_link_generation: u64,
     // the classic script element running, which document.currentScript names
     current_script: Option<NodeId>,
     media: media::MediaState,
@@ -2559,6 +2566,8 @@ impl ScriptRuntime {
             images: RefCell::default(),
             object_urls: HashMap::default(),
             image_loads: HashMap::default(),
+            link_loads: HashMap::default(),
+            next_link_generation: 0,
             current_script: None,
             media: media::MediaState::default(),
             dialogs: HashMap::default(),
@@ -3132,11 +3141,12 @@ impl ScriptRuntime {
             Some(old_parent) => self.refresh_select_state_after_move(old_parent, node),
             None => {
                 // scan inserted nodes without allocating a full subtree vec on leaf inserts
-                let (has_select, parent_in_select, has_script) = {
+                let (has_select, parent_in_select, has_script, has_link) = {
                     let document = self.document.borrow();
                     let connected = document.is_connected(parent);
                     let mut found_select = false;
                     let mut found_script = false;
+                    let mut found_link = false;
                     let mut stack = Vec::new();
                     for &child in &inserted {
                         if let Some(element) = document.element(child) {
@@ -3144,9 +3154,13 @@ impl ScriptRuntime {
                                 found_select = true;
                             } else if connected && element.name == "script" {
                                 found_script = true;
+                            } else if connected && element.name == "link" {
+                                found_link = true;
                             }
                             let kids = document.children(child);
-                            if !kids.is_empty() && (!found_select || (connected && !found_script)) {
+                            if !kids.is_empty()
+                                && (!found_select || (connected && (!found_script || !found_link)))
+                            {
                                 stack.extend_from_slice(kids);
                                 while let Some(candidate) = stack.pop() {
                                     if let Some(el) = document.element(candidate) {
@@ -3154,8 +3168,12 @@ impl ScriptRuntime {
                                             found_select = true;
                                         } else if connected && el.name == "script" {
                                             found_script = true;
+                                        } else if connected && el.name == "link" {
+                                            found_link = true;
                                         }
-                                        if found_select && (!connected || found_script) {
+                                        if found_select
+                                            && (!connected || (found_script && found_link))
+                                        {
                                             stack.clear();
                                             break;
                                         }
@@ -3172,7 +3190,7 @@ impl ScriptRuntime {
                         .element(parent)
                         .is_some_and(|element| element.name == "select")
                         || document.select_ancestor(parent).is_some();
-                    (found_select, in_select, found_script)
+                    (found_select, in_select, found_script, found_link)
                 };
                 if has_select || parent_in_select {
                     for &child in &inserted {
@@ -3182,10 +3200,14 @@ impl ScriptRuntime {
                 if has_script {
                     self.prepare_inserted_scripts(&inserted)?;
                 }
+                if has_link {
+                    self.prepare_inserted_links(&inserted);
+                }
                 return Ok(inserted);
             }
         }
         self.prepare_inserted_scripts(&inserted)?;
+        self.prepare_inserted_links(&inserted);
         Ok(inserted)
     }
 
@@ -5975,6 +5997,7 @@ impl ScriptRuntime {
             "assign" => Ok(Value::builtin(Builtin::LocationAssign)),
             "replace" => Ok(Value::builtin(Builtin::LocationReplace)),
             "reload" => Ok(Value::builtin(Builtin::LocationReload)),
+            "toString" => Ok(Value::builtin(Builtin::LocationToString)),
             _ => Err(runtime_error(format!(
                 "location has no property {property}"
             ))),
@@ -6437,11 +6460,24 @@ impl ScriptRuntime {
                 ))),
             },
             Value::ResponseConstructor => match property {
+                "prototype" => Ok(Value::Object(self.intrinsics.hosts["Response"].clone())),
                 "error" => Ok(Value::builtin(Builtin::ResponseErrorConstructor)),
                 "json" => Ok(Value::builtin(Builtin::ResponseJsonConstructor)),
                 "redirect" => Ok(Value::builtin(Builtin::ResponseRedirectConstructor)),
                 _ => Err(runtime_error(format!(
                     "Response has no property {property}"
+                ))),
+            },
+            Value::RequestConstructor => match property {
+                "prototype" => Ok(Value::Object(self.intrinsics.hosts["Request"].clone())),
+                _ => Err(runtime_error(format!(
+                    "Request has no property {property}"
+                ))),
+            },
+            Value::HeadersConstructor => match property {
+                "prototype" => Ok(Value::Object(self.intrinsics.hosts["Headers"].clone())),
+                _ => Err(runtime_error(format!(
+                    "Headers has no property {property}"
                 ))),
             },
             Value::Request(request) => match property {
@@ -6470,19 +6506,7 @@ impl ScriptRuntime {
                 "formData" => Ok(Value::builtin(Builtin::RequestFormData(request))),
                 _ => Err(runtime_error(format!("request has no property {property}"))),
             },
-            Value::Headers(headers) => match property {
-                "append" => Ok(Value::builtin(Builtin::HeadersAppend(headers))),
-                "delete" => Ok(Value::builtin(Builtin::HeadersDelete(headers))),
-                "get" => Ok(Value::builtin(Builtin::HeadersGet(headers))),
-                "getSetCookie" => Ok(Value::builtin(Builtin::HeadersGetSetCookie(headers))),
-                "has" => Ok(Value::builtin(Builtin::HeadersHas(headers))),
-                "keys" => Ok(Value::builtin(Builtin::HeadersKeys(headers))),
-                "values" => Ok(Value::builtin(Builtin::HeadersValues(headers))),
-                "entries" | "@@iterator" => Ok(Value::builtin(Builtin::HeadersEntries(headers))),
-                "forEach" => Ok(Value::builtin(Builtin::HeadersForEach(headers))),
-                "set" => Ok(Value::builtin(Builtin::HeadersSet(headers))),
-                _ => Err(runtime_error(format!("headers has no property {property}"))),
-            },
+            Value::Headers(_) => Err(runtime_error(format!("headers has no property {property}"))),
             Value::Iterator(iterator) => match property {
                 "length" => {
                     let iterator = iterator.borrow();
@@ -8735,6 +8759,12 @@ impl ScriptRuntime {
                 self.update_image(node);
                 self.load_media(node);
             }
+            3 if name.eq_ignore_ascii_case("rel") => {
+                self.prepare_link(node);
+            }
+            4 if name.eq_ignore_ascii_case("href") => {
+                self.prepare_link(node);
+            }
             5 => {
                 if changed
                     && name.eq_ignore_ascii_case("value")
@@ -9500,6 +9530,7 @@ impl ScriptRuntime {
             | Builtin::LocationAssign
             | Builtin::LocationReplace
             | Builtin::LocationReload
+            | Builtin::LocationToString
             | Builtin::HistoryPushState
             | Builtin::HistoryReplaceState
             | Builtin::HistoryBack
@@ -9617,17 +9648,7 @@ impl ScriptRuntime {
             | Builtin::RequestJson(_)
             | Builtin::RequestBytes(_)
             | Builtin::RequestBlob(_)
-            | Builtin::RequestFormData(_)
-            | Builtin::HeadersAppend(_)
-            | Builtin::HeadersDelete(_)
-            | Builtin::HeadersGet(_)
-            | Builtin::HeadersGetSetCookie(_)
-            | Builtin::HeadersHas(_)
-            | Builtin::HeadersKeys(_)
-            | Builtin::HeadersValues(_)
-            | Builtin::HeadersEntries(_)
-            | Builtin::HeadersForEach(_)
-            | Builtin::HeadersSet(_)) => self.call_builtin_fetch_crypto_headers(builtin, arguments),
+            | Builtin::RequestFormData(_)) => self.call_builtin_fetch_crypto_headers(builtin, arguments),
             builtin @ (Builtin::ResponseErrorConstructor
             | Builtin::ResponseJsonConstructor
             | Builtin::ResponseRedirectConstructor
@@ -10172,6 +10193,9 @@ impl ScriptRuntime {
             Builtin::LocationReload => {
                 self.queue_navigation(NavigationRequest::Traverse { delta: 0 });
                 Ok(Value::Undefined)
+            }
+            Builtin::LocationToString => {
+                Ok(Value::String(self.location.borrow().to_string().into()))
             }
             Builtin::HistoryPushState => {
                 let state = arguments.first().cloned().unwrap_or(Value::Null);
@@ -11420,7 +11444,21 @@ impl ScriptRuntime {
                     Err(error) => Ok(Value::Promise(self.rejected_promise(error.message))),
                 }
             }
-            Builtin::HeadersAppend(headers) => {
+            _ => unreachable!(),
+        }
+    }
+
+    fn call_headers(
+        &mut self,
+        member: HeadersMember,
+        this: Value,
+        arguments: Vec<Value>,
+    ) -> Result<Value, ScriptError> {
+        let Value::Headers(headers) = this.resolve() else {
+            return Err(self.type_error("Illegal invocation"));
+        };
+        match member {
+            HeadersMember::Append => {
                 let (name, value) = normalized_header_pair(&arguments)?;
                 let mut headers = headers.borrow_mut();
                 if !headers.mutable {
@@ -11429,7 +11467,7 @@ impl ScriptRuntime {
                 headers.append(name, value);
                 Ok(Value::Undefined)
             }
-            Builtin::HeadersDelete(headers) => {
+            HeadersMember::Delete => {
                 let name = normalized_header_name(&arguments)?;
                 let mut headers = headers.borrow_mut();
                 if !headers.mutable {
@@ -11438,7 +11476,7 @@ impl ScriptRuntime {
                 headers.delete(&name);
                 Ok(Value::Undefined)
             }
-            Builtin::HeadersGet(headers) => {
+            HeadersMember::Get => {
                 let name = normalized_header_name(&arguments)?;
                 Ok(headers
                     .borrow()
@@ -11448,7 +11486,7 @@ impl ScriptRuntime {
                     .map(|text| Value::String(text.into()))
                     .unwrap_or(Value::Null))
             }
-            Builtin::HeadersGetSetCookie(headers) => Ok(Self::new_array(
+            HeadersMember::GetSetCookie => Ok(Self::new_array(
                 headers
                     .borrow()
                     .set_cookies
@@ -11456,11 +11494,11 @@ impl ScriptRuntime {
                     .map(|cookie| Value::String(cookie.clone().into()))
                     .collect(),
             )),
-            Builtin::HeadersHas(headers) => {
+            HeadersMember::Has => {
                 let name = normalized_header_name(&arguments)?;
                 Ok(Value::Bool(headers.borrow().values.contains_key(&name)))
             }
-            Builtin::HeadersKeys(headers) => Ok(iterator_value(
+            HeadersMember::Keys => Ok(iterator_value(
                 headers
                     .borrow()
                     .iter_pairs()
@@ -11468,7 +11506,7 @@ impl ScriptRuntime {
                     .map(|(name, _)| Value::String(name.into()))
                     .collect(),
             )),
-            Builtin::HeadersValues(headers) => Ok(iterator_value(
+            HeadersMember::Values => Ok(iterator_value(
                 headers
                     .borrow()
                     .iter_pairs()
@@ -11476,7 +11514,7 @@ impl ScriptRuntime {
                     .map(|(_, value)| Value::String(value.into()))
                     .collect(),
             )),
-            Builtin::HeadersEntries(headers) => Ok(iterator_value(
+            HeadersMember::Entries => Ok(iterator_value(
                 headers
                     .borrow()
                     .iter_pairs()
@@ -11489,7 +11527,7 @@ impl ScriptRuntime {
                     })
                     .collect(),
             )),
-            Builtin::HeadersForEach(headers) => {
+            HeadersMember::ForEach => {
                 let callback = arguments.first().cloned().unwrap_or(Value::Undefined);
                 if !is_callable(&callback) {
                     return Err(runtime_error("headers.forEach callback must be a function"));
@@ -11509,7 +11547,7 @@ impl ScriptRuntime {
                 }
                 Ok(Value::Undefined)
             }
-            Builtin::HeadersSet(headers) => {
+            HeadersMember::Set => {
                 let (name, value) = normalized_header_pair(&arguments)?;
                 let mut headers = headers.borrow_mut();
                 if !headers.mutable {
@@ -11518,7 +11556,6 @@ impl ScriptRuntime {
                 headers.set(name, value);
                 Ok(Value::Undefined)
             }
-            _ => unreachable!(),
         }
     }
 
@@ -19421,6 +19458,8 @@ impl ScriptRuntime {
             interrupted: _,
             retained_orphans: _,
             orphan_recheck_at: _,
+            link_loads: _,
+            next_link_generation: _,
         } = self;
 
         self.trace_roots_realms_and_events(tracer);

@@ -7424,6 +7424,15 @@ pub(crate) fn scroll_repaint(
     if !flat && canvas_background(&after.root).is_some_and(|root| !root.backgrounds.is_empty()) {
         return None;
     }
+    // a transparent frame only lacks a solid base when ancestors or root paint partial alpha
+    if canvas.background.alpha == 0
+        && !flat
+        && (chain.iter().any(|&(b, _)| b.background.alpha > 0)
+            || canvas_background(&after.root)
+                .is_some_and(|root| !matches!(root.background.alpha, 0 | 255)))
+    {
+        return None;
+    }
     let width = canvas.width as f32;
     let height = canvas.height as f32;
     // a pixel the clip's edge crosses blends what lies on both sides, so it paints again; an

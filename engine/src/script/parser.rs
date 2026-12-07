@@ -89,6 +89,8 @@ pub(super) struct Parser<'a> {
     eval_context: Option<EvalContext>,
     // incremented whenever tokens/lexer are truncated and rescanned in place
     rescan_count: usize,
+    // memoized byte offsets where try_arrow already failed under the same async/generator state
+    failed_arrows: HashSet<(usize, bool, bool, bool)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -282,6 +284,7 @@ impl<'a> Parser<'a> {
             labels: Vec::new(),
             eval_context: None,
             rescan_count: 0,
+            failed_arrows: HashSet::default(),
         }
     }
 
@@ -295,6 +298,7 @@ impl<'a> Parser<'a> {
             labels: Vec::new(),
             eval_context: None,
             rescan_count: 0,
+            failed_arrows: HashSet::default(),
         }
     }
 
@@ -1948,6 +1952,15 @@ impl<'a> Parser<'a> {
         self.fill(0)?;
         let saved_position = self.position;
         let saved_head = self.tokens[saved_position].clone();
+        let arrow_key = (
+            saved_head.start,
+            is_async,
+            self.context.in_generator,
+            self.context.in_async,
+        );
+        if self.failed_arrows.contains(&arrow_key) {
+            return Ok(None);
+        }
         let saved_previous_end = self.previous_end;
         let saved_context = self.context;
         let saved_rescans = self.rescan_count;
@@ -1966,6 +1979,7 @@ impl<'a> Parser<'a> {
         };
         self.context = saved_context;
         if !arrow_follows {
+            self.failed_arrows.insert(arrow_key);
             if self.rescan_count != saved_rescans {
                 self.tokens.truncate(saved_position);
                 self.tokens.push(saved_head.clone());
@@ -4650,5 +4664,20 @@ mod tests {
         assert!(parse_script("({ a } = (r = new ec({ name: `${t.name}#start`, k: 1 })));").is_ok());
         assert!(parse_script("(b = pma(`/goto?url=${b}`, a, 'x'));").is_ok());
         assert!(parse_script("async(a = `x${b}y`);").is_ok());
+    }
+
+    #[test]
+    fn wave6_nested_parenthesized_assignments_avoid_arrow_backtrack_blowup() {
+        let mut expr = "1".to_string();
+        for i in 0..40 {
+            expr = format!("(v{i} = {expr})");
+        }
+        let started = std::time::Instant::now();
+        assert!(parse_script(&format!("{expr};")).is_ok());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "nested parenthesized assignments took too long: {:?}",
+            started.elapsed()
+        );
     }
 }

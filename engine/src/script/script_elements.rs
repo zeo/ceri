@@ -200,6 +200,146 @@ impl ScriptRuntime {
         }
         true
     }
+
+    // link elements inserted or updated while connected load external stylesheets and fire load or error
+    pub(super) fn prepare_inserted_links(&mut self, inserted: &[NodeId]) {
+        let links: Vec<NodeId> = {
+            let document = self.document.borrow();
+            inserted
+                .iter()
+                .filter(|&&node| document.is_connected(node))
+                .flat_map(|&node| document.subtree(node))
+                .filter(|&node| {
+                    document
+                        .element(node)
+                        .is_some_and(|element| element.name == "link")
+                })
+                .collect()
+        };
+        for link in links {
+            self.prepare_link(link);
+        }
+    }
+
+    pub(super) fn prepare_link(&mut self, node: NodeId) {
+        let key = {
+            let document = self.document.borrow();
+            if !document.is_connected(node) {
+                return;
+            }
+            let Some(element) = document.element(node).filter(|el| el.name == "link") else {
+                return;
+            };
+            let is_sheet = element.attr("rel").is_some_and(|rel| {
+                rel.split_ascii_whitespace()
+                    .any(|token| token.eq_ignore_ascii_case("stylesheet"))
+            });
+            let href = element.attr("href").map(str::trim).filter(|s| !s.is_empty());
+            match (is_sheet, href) {
+                (true, Some(href)) => {
+                    if href.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data:")) {
+                        href.to_string()
+                    } else if let Some(base) = &self.base_url {
+                        base.resolve(href)
+                            .map(|url| url.to_string())
+                            .unwrap_or_else(|_| href.to_string())
+                    } else {
+                        href.to_string()
+                    }
+                }
+                _ => return,
+            }
+        };
+        if self
+            .link_loads
+            .get(&node)
+            .is_some_and(|(_, existing)| existing == &key)
+        {
+            return;
+        }
+        self.next_link_generation = self.next_link_generation.wrapping_add(1);
+        let generation = self.next_link_generation;
+        self.link_loads.insert(node, (generation, key));
+        self.schedule_native_task(Native::LinkElement(node, generation));
+    }
+
+    pub(super) fn run_link_element(
+        &mut self,
+        node: NodeId,
+        generation: u64,
+    ) -> Result<Value, ScriptError> {
+        if self
+            .link_loads
+            .get(&node)
+            .is_none_or(|(current, _)| *current != generation)
+        {
+            return Ok(Value::Undefined);
+        }
+        let loaded = self.load_stylesheet_link(node);
+        self.report_refusals();
+        let event_type = if loaded { "load" } else { "error" };
+        let event = self.new_event("Event", event_type.to_string(), false, false, false, true);
+        self.dispatch(&event, events::ListenerTarget::Node(node))?;
+        Ok(Value::Undefined)
+    }
+
+    fn load_stylesheet_link(&mut self, node: NodeId) -> bool {
+        let (href, nonce) = {
+            let document = self.document.borrow();
+            if !document.is_connected(node) {
+                return false;
+            }
+            let Some(element) = document.element(node).filter(|el| el.name == "link") else {
+                return false;
+            };
+            let is_sheet = element.attr("rel").is_some_and(|rel| {
+                rel.split_ascii_whitespace()
+                    .any(|token| token.eq_ignore_ascii_case("stylesheet"))
+            });
+            let Some(href) = element.attr("href").map(str::trim).filter(|s| !s.is_empty()) else {
+                return false;
+            };
+            if !is_sheet {
+                return false;
+            }
+            (href.to_string(), element.attr("nonce").map(str::to_string))
+        };
+        let initiator = crate::csp::Initiator {
+            nonce: nonce.as_deref(),
+            parser_inserted: false,
+        };
+        let policies = self.content_security_policy();
+        if href.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data:")) {
+            let check = policies.url(crate::csp::Directive::StyleElem, &href, initiator);
+            if !self.permits(check) {
+                return false;
+            }
+            return crate::image::decode_data_url(&href).is_some_and(|(mime, body)| {
+                crate::navigation::is_css(&crate::navigation::Resource::new(mime, body))
+            });
+        }
+        let Some(base) = self.base_url.as_ref() else {
+            return false;
+        };
+        let Ok(url) = base.resolve(&href) else {
+            return false;
+        };
+        let check = policies.url(
+            crate::csp::Directive::StyleElem,
+            &url.to_string(),
+            initiator,
+        );
+        if !self.permits(check) {
+            return false;
+        }
+        let resources = self.resources.clone().unwrap_or_default();
+        let provider = self.resource_provider.clone();
+        let Ok(Some(resource)) = resolve_runtime_resource(&resources, provider.as_deref(), &url)
+        else {
+            return false;
+        };
+        crate::navigation::is_css(&resource)
+    }
 }
 
 #[cfg(test)]

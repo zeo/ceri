@@ -1177,6 +1177,9 @@ impl ScriptRuntime {
             Value::FileList(_) => intrinsics.hosts["FileList"].clone(),
             Value::CanvasContext(_) => intrinsics.hosts["CanvasRenderingContext2D"].clone(),
             Value::IndexedDbFactory(_) => intrinsics.hosts["IDBFactory"].clone(),
+            Value::Headers(_) => intrinsics.hosts["Headers"].clone(),
+            Value::Request(_) => intrinsics.hosts["Request"].clone(),
+            Value::Response(_) => intrinsics.hosts["Response"].clone(),
             value if is_callable(value) => intrinsics.function_prototype.clone(),
             _ => intrinsics.object_prototype.clone(),
         })

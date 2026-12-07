@@ -856,7 +856,12 @@ impl ScriptRuntime {
         if !self.permits(check) {
             return None;
         }
-        let parsed = AppUrl::parse(url).ok();
+        let parsed = self
+            .base_url
+            .as_ref()
+            .and_then(|base| base.resolve(url).ok())
+            .or_else(|| AppUrl::parse_web(url).ok())
+            .or_else(|| AppUrl::parse(url).ok());
         if let (Some(parsed), Some(provider)) = (&parsed, &self.resource_provider)
             && let Some(source) = provider.media(parsed)
         {

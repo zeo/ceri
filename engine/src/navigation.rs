@@ -4459,8 +4459,6 @@ impl Browser {
                             && Arc::ptr_eq(&before.image, &after.image)
                     })
             })
-            // moved pixels are filled in behind over a flat colour, which a clear frame lacks
-            .filter(|_| !self.see_through)
             .and_then(|last| crate::paint::scroll_repaint(&last.canvas, &last.layout, &layout));
         let damage = match painted.as_ref() {
             _ if scrolled.is_some() => crate::paint::Damage::Nothing,
@@ -5536,7 +5534,7 @@ pub(crate) fn refresh_stylesheet(
     inputs.sheets = sheets;
 }
 
-fn is_css(resource: &Resource) -> bool {
+pub(crate) fn is_css(resource: &Resource) -> bool {
     resource
         .mime_type
         .split(';')
@@ -15011,9 +15009,10 @@ A</div>
             "https://nextjs.org/",
             "https://linear.app/",
             "https://www.youtube.com/",
-            "https://stackoverflow.com/questions",
+            "https://docs.rs/",
             "https://crates.io/",
             "https://duckduckgo.com/",
+            "https://tailwindcss.com/",
         ] {
             if let Some(ref f) = only
                 && !f.split(',').any(|part| target.contains(part))
@@ -15129,5 +15128,271 @@ A</div>
         browser.trim_runtime();
         assert_eq!(browser.evaluate_script("bump({ v: 99 })").as_deref(), Ok("100"));
         assert!(browser.paint(viewport).is_ok());
+    }
+
+    #[test]
+    fn wave6_dynamic_link_stylesheet_fires_load_error_and_applies_styles() {
+        struct LinkProvider;
+        impl ResourceProvider for LinkProvider {
+            fn provide(&self, _url: &AppUrl) -> Result<Option<Resource>, NavigationError> {
+                Ok(None)
+            }
+            fn provide_response(
+                &self,
+                request: &ResourceRequest,
+            ) -> Result<Option<ResourceResponse>, NavigationError> {
+                let res = match request.url().path() {
+                    "/" => ResourceResponse::new(
+                        200,
+                        "text/html",
+                        BTreeMap::new(),
+                        br#"<!doctype html><html><head></head><body>
+                        <div id="box">hi</div>
+                        <script>
+                            window.__events = [];
+                            const ok = document.createElement("link");
+                            ok.rel = "stylesheet";
+                            ok.href = "/late.css";
+                            ok.addEventListener("load", () => window.__events.push("ok-load"));
+                            ok.addEventListener("error", () => window.__events.push("ok-err"));
+                            document.head.appendChild(ok);
+
+                            const bad = document.createElement("link");
+                            bad.rel = "stylesheet";
+                            bad.href = "/missing.css";
+                            bad.addEventListener("load", () => window.__events.push("bad-load"));
+                            bad.addEventListener("error", () => window.__events.push("bad-err"));
+                            document.head.appendChild(bad);
+                        </script>
+                        </body></html>"#
+                            .to_vec(),
+                    ),
+                    "/late.css" => ResourceResponse::new(
+                        200,
+                        "text/css",
+                        BTreeMap::new(),
+                        b"#box { width: 140px; height: 48px; }".to_vec(),
+                    ),
+                    _ => ResourceResponse::new(404, "text/plain", BTreeMap::new(), b"missing".to_vec()),
+                };
+                Ok(Some(res?))
+            }
+        }
+        let mut browser =
+            Browser::with_resource_provider(ResourceBundle::default(), Rc::new(LinkProvider))
+                .with_web_mode(true);
+        let viewport = Size {
+            width: 300.0,
+            height: 200.0,
+        };
+        browser.set_viewport(viewport, 1.0);
+        browser
+            .navigate("https://site.test/")
+            .expect("navigate should succeed");
+        let _ = browser.advance_time(50);
+        assert_eq!(
+            browser.evaluate_script("window.__events.join(',')").as_deref(),
+            Ok("ok-load,bad-err")
+        );
+        let layout = browser.layout(viewport).expect("layout should succeed");
+        let box_node = browser
+            .document()
+            .unwrap()
+            .borrow()
+            .find_element_by_id("box")
+            .unwrap();
+        let rect = find_node_box(&layout.root, box_node).expect("box").rect;
+        assert_eq!(rect.width, 140.0);
+        assert_eq!(rect.height, 48.0);
+    }
+
+    #[test]
+    fn wave6_location_to_string_and_headers_prototype_proxy() {
+        let mut browser = Browser::new(bundle(
+            r#"<!doctype html><html><body><script>
+                window.__out = {
+                    locStr: window.location.toString(),
+                    urlFromLocStr: new URL(window.location.toString()).href,
+                    urlFromLoc: new URL(window.location).href,
+                    hasReqProto: typeof Request.prototype === "object",
+                    hasRespProto: typeof Response.prototype === "object",
+                    hasHdrProto: typeof Headers.prototype === "object" && typeof Headers.prototype.set === "function",
+                };
+                window.__seen = [];
+                window.Headers.prototype.set = new Proxy(window.Headers.prototype.set, {
+                    apply(target, thisArg, args) {
+                        window.__seen.push(args[0] + "=" + args[1]);
+                        return Reflect.apply(target, thisArg, args);
+                    }
+                });
+                const h = new Headers();
+                h.set("X-Test", "abc");
+                window.__out.hdrVal = h.get("x-test");
+                window.__out.seen = window.__seen.join(",");
+            </script></body></html>"#,
+        ));
+        browser
+            .navigate("https://app.ceri.invalid/login?a=1")
+            .expect("navigate should succeed");
+        let logs = browser.take_console_logs();
+        assert!(!logs.iter().any(|(lvl, _)| lvl == "error"), "logs={logs:?}");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    "JSON.stringify([window.__out.locStr === window.location.href, window.__out.urlFromLocStr === window.location.href, window.__out.urlFromLoc === window.location.href, window.__out.hasReqProto, window.__out.hasRespProto, window.__out.hasHdrProto, window.__out.hdrVal, window.__out.seen])"
+                )
+                .as_deref(),
+            Ok(r#"[true,true,true,true,true,true,"abc","X-Test=abc"]"#)
+        );
+    }
+
+    #[test]
+    fn wave6_see_through_scroll_repaint_matches_full_paint() {
+        for body_bg in ["transparent", "#ffffff"] {
+            let html = format!(
+                r#"<!doctype html><html><body style="margin:0;background:{body_bg};">
+                <div style="height:400px;">
+                    <div style="height:60px;background:#e11d48;">top</div>
+                    <div style="height:180px;background:#2563eb;">mid</div>
+                    <div style="height:160px;background:#16a34a;">bot</div>
+                </div></body></html>"#
+            );
+            let viewport = Size {
+                width: 120.0,
+                height: 100.0,
+            };
+            let mut browser = Browser::new(bundle(&html)).with_see_through(true);
+            browser.set_viewport(viewport, 1.0);
+            browser
+                .navigate("https://app.ceri.invalid/")
+                .expect("navigate should succeed");
+            let first_layout = browser.layout(viewport).expect("layout 1");
+            let first_canvas = browser.paint(viewport).expect("paint 1");
+            browser.set_document_scroll_offset(0.0, 40.0);
+            let scrolled_layout = browser.layout(viewport).expect("layout 2");
+            assert!(
+                crate::paint::scroll_repaint(&first_canvas, &first_layout, &scrolled_layout)
+                    .is_some(),
+                "expected scroll_repaint fast path for see_through body_bg={body_bg}"
+            );
+            let incremental = browser.paint(viewport).expect("paint 2");
+
+            let mut fresh = Browser::new(bundle(&html)).with_see_through(true);
+            fresh.set_viewport(viewport, 1.0);
+            fresh
+                .navigate("https://app.ceri.invalid/")
+                .expect("fresh navigate");
+            fresh.set_document_scroll_offset(0.0, 40.0);
+            let reference = fresh.paint(viewport).expect("fresh paint");
+            assert_eq!(
+                incremental.rgba_pixels(),
+                reference.rgba_pixels(),
+                "see_through scroll_repaint diverged for body_bg={body_bg}"
+            );
+        }
+    }
+
+    #[test]
+    fn wave6_web_mode_media_and_webgl() {
+        struct MediaProvider;
+        impl ResourceProvider for MediaProvider {
+            fn provide(&self, _url: &AppUrl) -> Result<Option<Resource>, NavigationError> {
+                Ok(None)
+            }
+            fn provide_response(
+                &self,
+                request: &ResourceRequest,
+            ) -> Result<Option<ResourceResponse>, NavigationError> {
+                let res = match request.url().path() {
+                    "/" => ResourceResponse::new(
+                        200,
+                        "text/html",
+                        BTreeMap::new(),
+                        br##"<!doctype html><html><body style="margin:0;">
+                        <video id="vid" src="https://media.test/clip.mp4" width="40" height="20"></video>
+                        <audio id="aud" src="https://media.test/tone.bin"></audio>
+                        <canvas id="c2d" width="32" height="32"></canvas>
+                        <canvas id="glc" width="32" height="32"></canvas>
+                        <script>
+                            const c2 = document.getElementById("c2d").getContext("2d");
+                            c2.fillStyle = "#ff0000";
+                            c2.fillRect(0, 0, 16, 16);
+                            const px2 = c2.getImageData(4, 4, 1, 1).data;
+
+                            const gl = document.getElementById("glc").getContext("webgl");
+                            gl.clearColor(0, 1, 0, 1);
+                            gl.clear(gl.COLOR_BUFFER_BIT);
+                            const glPx = new Uint8Array(4);
+                            gl.readPixels(4, 4, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, glPx);
+
+                            const vid = document.getElementById("vid");
+                            const aud = document.getElementById("aud");
+                            vid.play().catch(() => {});
+                            window.__media = {
+                                px2: [px2[0], px2[1], px2[2], px2[3]],
+                                glPx: [glPx[0], glPx[1], glPx[2], glPx[3]],
+                                vidSrc: vid.src,
+                                audSrc: aud.src,
+                                vidPaused: vid.paused,
+                            };
+                        </script>
+                        </body></html>"##
+                            .to_vec(),
+                    ),
+                    "/clip.mp4" => ResourceResponse::new(
+                        200,
+                        "video/mp4",
+                        BTreeMap::new(),
+                        b"reel".to_vec(),
+                    ),
+                    "/tone.bin" => ResourceResponse::new(
+                        200,
+                        "application/octet-stream",
+                        BTreeMap::new(),
+                        vec![0u8; 32],
+                    ),
+                    _ => ResourceResponse::new(404, "text/plain", BTreeMap::new(), Vec::new()),
+                };
+                Ok(Some(res?))
+            }
+        }
+        let mut browser =
+            Browser::with_resource_provider(ResourceBundle::default(), Rc::new(MediaProvider))
+                .with_web_mode(true)
+                .with_media_decoder(Arc::new(Reel));
+        let viewport = Size {
+            width: 240.0,
+            height: 160.0,
+        };
+        browser.set_viewport(viewport, 1.0);
+        browser
+            .navigate("https://site.test/")
+            .expect("navigate should succeed");
+        for _ in 0..500 {
+            browser.pump().expect("pump");
+            let _ = browser.advance_time(16);
+            if browser
+                .evaluate_script("document.getElementById('vid').readyState >= 2")
+                .as_deref()
+                == Ok("true")
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let logs = browser.take_console_logs();
+        assert!(!logs.iter().any(|(lvl, _)| lvl == "error"), "logs={logs:?}");
+        assert_eq!(
+            browser
+                .evaluate_script(
+                    "JSON.stringify([window.__media.px2, window.__media.glPx, window.__media.vidSrc, window.__media.audSrc, window.__media.vidPaused, document.getElementById('vid').readyState >= 2])"
+                )
+                .as_deref(),
+            Ok(
+                r#"[[255,0,0,255],[0,255,0,255],"https://media.test/clip.mp4","https://media.test/tone.bin",false,true]"#
+            )
+        );
+        let painted = browser.paint(viewport).expect("paint should succeed");
+        assert!(painted.non_background_pixels() > 0);
     }
 }

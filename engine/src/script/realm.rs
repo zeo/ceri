@@ -234,6 +234,9 @@ pub(super) enum Native {
     ImageDeliver(crate::dom::NodeId, u64),
     // an inserted script element's load and run, as a task
     ScriptElement(crate::dom::NodeId),
+    // an inserted or updated stylesheet link's fetch and load/error event, as a task
+    LinkElement(crate::dom::NodeId, u64),
+    Headers(super::HeadersMember),
     // a dialog reporting that it closed
     DialogClose(crate::dom::NodeId),
     // a popover's queued toggle event
@@ -2388,6 +2391,43 @@ fn init_intl_and_hosts(
         globals.push((name, Value::Object(constructor)));
         hosts.insert(*name, prototype);
     }
+    let headers_proto = plain(object_prototype);
+    build.value(&headers_proto, "@@toStringTag", Value::String("Headers".into()));
+    build.value(&headers_proto, "constructor", Value::HeadersConstructor);
+    for (name, member, length) in [
+        ("append", super::HeadersMember::Append, 2),
+        ("delete", super::HeadersMember::Delete, 1),
+        ("get", super::HeadersMember::Get, 1),
+        ("getSetCookie", super::HeadersMember::GetSetCookie, 0),
+        ("has", super::HeadersMember::Has, 1),
+        ("keys", super::HeadersMember::Keys, 0),
+        ("values", super::HeadersMember::Values, 0),
+        ("forEach", super::HeadersMember::ForEach, 1),
+        ("set", super::HeadersMember::Set, 2),
+    ] {
+        build.method(&headers_proto, name, Native::Headers(member), length);
+    }
+    let entries_fn = Value::Object(build.function(
+        Native::Headers(super::HeadersMember::Entries),
+        "entries",
+        0,
+    ));
+    headers_proto
+        .borrow_mut()
+        .define("entries".to_string(), Property::hidden(entries_fn.clone()));
+    headers_proto
+        .borrow_mut()
+        .define("@@iterator".to_string(), Property::hidden(entries_fn));
+    hosts.insert("Headers", headers_proto);
+    for (name, ctor) in [
+        ("Request", Value::RequestConstructor),
+        ("Response", Value::ResponseConstructor),
+    ] {
+        let proto = plain(object_prototype);
+        build.value(&proto, "@@toStringTag", Value::String(name.into()));
+        build.value(&proto, "constructor", ctor);
+        hosts.insert(name, proto);
+    }
     if let Some(named_node_map) = hosts.get("NamedNodeMap") {
         build.method(named_node_map, "@@iterator", Native::ArrayValues, 0);
         build.method(
@@ -4077,6 +4117,8 @@ impl ScriptRuntime {
             Native::XhrDeliver(id, generation) => self.deliver_xhr(*id, *generation),
             Native::ImageDeliver(node, generation) => self.deliver_image(*node, *generation),
             Native::ScriptElement(node) => self.run_script_element(*node),
+            Native::LinkElement(node, generation) => self.run_link_element(*node, *generation),
+            Native::Headers(member) => self.call_headers(*member, this, arguments),
             Native::DialogClose(node) => self.deliver_dialog_close(*node),
             Native::PopoverToggle(node) => self.deliver_popover_toggle(*node),
             Native::MediaLoad(node, generation) => self.deliver_media_load(*node, *generation),
